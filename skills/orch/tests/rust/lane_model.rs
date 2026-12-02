@@ -21,7 +21,7 @@ use agent_runtime::reading::Reading;
 use serde_json::{Value, json};
 use support::*;
 
-const ITEM: &str = "KEN-R";
+const ITEM: &str = "KEN-2131";
 
 /// The settings a row's request runs under, over the runner's own.
 type Settings = &'static [(&'static str, &'static str)];
@@ -567,7 +567,7 @@ fn a_record_naming_no_class_or_reason_is_refused_before_anything_stops() {
                 "refusal": {
                     "key": "model-recovery-unprepared",
                     "fields": [["item", ITEM], ["cause", "class-unrecorded"]],
-                    "text": "refused model-recovery-unprepared: [(\"item\", \"KEN-R\"), (\"cause\", \"class-unrecorded\")]",
+                    "text": "refused model-recovery-unprepared: [(\"item\", \"KEN-2131\"), (\"cause\", \"class-unrecorded\")]",
                 },
             }),
             "{name}: {}",

@@ -195,7 +195,7 @@ fn a_launch_never_confirms_when_its_harness_execs_a_shell_before_capture() {
     let tools = dir.path().join("tools");
     std::fs::create_dir(&tools).unwrap();
     runner.tools = Some(tools.clone());
-    let (request, env) = copilot_survivor(dir.path(), &runner, &tools, "KEN-CAPTURE");
+    let (request, env) = copilot_survivor(dir.path(), &runner, &tools, "KEN-2132");
 
     // The harness stays foreground until the test releases it through the
     // terminal. The shell that replaces it draws Copilot's framed composer.
@@ -293,7 +293,7 @@ fn a_launch_whose_harness_dies_before_drawing_never_confirms() {
     let runner = Runner::new(&server, "stub-dying");
     runner.init_fleet();
     for n in 0..12 {
-        let item = format!("KEN-D{n}");
+        let item = format!("KEN-2133{n}");
         let report = effect_report(&runner.op_fleet(&launch_request(&item, runner.state_dir())));
         assert_eq!(report["intent"]["outcome"], "failed", "{item}");
         assert_eq!(report["lane"]["status"], "stopped", "{item}");
@@ -1431,7 +1431,7 @@ fn a_launch_whose_server_was_replaced_fails_on_reconcile_and_closes() {
     let mut runner = Runner::new(&first, "stub-unconfirmed");
     runner.verify = Some(1);
     runner.init_fleet();
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-C", runner.state_dir())));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2135", runner.state_dir())));
     assert_eq!(report["intent"]["outcome"], "unconfirmed");
     let killed = tmux(&first.socket, &["kill-server"]);
     assert!(killed.status.success());
@@ -1446,7 +1446,7 @@ fn a_launch_whose_server_was_replaced_fails_on_reconcile_and_closes() {
     assert_eq!(again["intent"]["outcome"], "failed", "{again}");
     assert_eq!(again["intent"]["observation"]["cause"], "server-replaced");
     assert_eq!(runner.fleet()["lanes"][0]["status"], "stopped");
-    let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-C")));
+    let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-2135")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert_eq!(closed["lane"]["status"], "done");
     assert_eq!(
@@ -1467,7 +1467,7 @@ fn a_close_supersedes_a_launch_that_never_drew() {
     let mut runner = Runner::new(&server, "stub-unconfirmed");
     runner.verify = Some(1);
     runner.init_fleet();
-    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-P", runner.state_dir())));
+    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-2136", runner.state_dir())));
     assert_eq!(launched["intent"]["outcome"], "unconfirmed");
     let launch_id = launched["intent"]["id"].as_str().unwrap().to_owned();
     let pane = launched["intent"]["phase"]["pane"]
@@ -1476,7 +1476,7 @@ fn a_close_supersedes_a_launch_that_never_drew() {
         .to_owned();
     let harness_pid = server.harness_pid(&pane);
     assert!(live(harness_pid));
-    let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-P")));
+    let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-2136")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert_eq!(closed["lane"]["status"], "done");
     assert_eq!(closed["intent"]["observation"]["stop"], "pane-foreground");
@@ -1508,11 +1508,11 @@ fn a_superseding_close_stops_the_relaunched_harness_not_the_lane_s_earlier_word(
     runner.verify = Some(1);
     runner.init_fleet();
     let mut fleet = runner.fleet();
-    let mut stopped = lane("KEN-H", "stopped", &runner, Value::Null);
+    let mut stopped = lane("KEN-2134", "stopped", &runner, Value::Null);
     stopped["harness"] = json!("codex");
     fleet["lanes"] = json!([stopped]);
     runner.write_fleet(&fleet);
-    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-H", runner.state_dir())));
+    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-2134", runner.state_dir())));
     assert_eq!(launched["intent"]["outcome"], "unconfirmed");
     assert_eq!(
         runner.fleet()["lanes"][0]["harness"],
@@ -1525,7 +1525,7 @@ fn a_superseding_close_stops_the_relaunched_harness_not_the_lane_s_earlier_word(
         .to_owned();
     let harness_pid = server.harness_pid(&pane);
     assert!(live(harness_pid));
-    let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-H")));
+    let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-2134")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert_eq!(closed["lane"]["status"], "done");
     assert_eq!(closed["intent"]["observation"]["stop"], "pane-foreground");
@@ -3815,7 +3815,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     let request = |account: &Path| {
         json!({
             "op": "launch-lane",
-            "item": "KEN-R",
+            "item": "KEN-2137",
             "harness": "claude",
             "mail_root": runner.state_dir().display().to_string(),
             "account": account.display().to_string(),
@@ -3832,7 +3832,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
         .as_str()
         .expect("the fixed session id is bound")
         .to_owned();
-    effect_report(&runner.op_fleet(&terminal_close("KEN-R")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2137")));
     // Another account: fresh, never a resume the destination cannot honour.
     let switched = effect_report(&runner.op_fleet(&request(&b)));
     assert_eq!(switched["intent"]["outcome"], "confirmed", "{switched}");
@@ -3843,7 +3843,9 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     );
     let rebound = switched["lane"]["session_id"].as_str().unwrap().to_owned();
     assert_ne!(rebound, bound, "a fresh session, not the old id");
-    let context = runner.state_dir().join("tmp/lane-mail/KEN-R/context.json");
+    let context = runner
+        .state_dir()
+        .join("tmp/lane-mail/KEN-2137/context.json");
     let old_pane = switched["lane"]["launch"]["pane"].as_str().unwrap();
     let mut reading = json!({
         "harness": "claude",
@@ -3852,7 +3854,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
         "tokens": 42,
     });
     std::fs::write(&context, reading.to_string()).unwrap();
-    effect_report(&runner.op_fleet(&terminal_close("KEN-R")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2137")));
     // Hold the launching runtime's Enter reply after the harness registers
     // so its real opening record and receipt go through crash recovery.
     let hook = tmux(
@@ -3866,7 +3868,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     );
     assert!(hook.status.success(), "{}", stderr(&hook));
     let mut owner = runner.spawn_op_fleet(&request(&b), &[], runner.state_dir());
-    wait_for_phase(&runner, "launch-session:KEN-R", "opening");
+    wait_for_phase(&runner, "launch-session:KEN-2137", "opening");
     let deadline = Instant::now() + Duration::from_secs(10);
     let (intent_id, pane) = loop {
         let fleet = runner.fleet();
@@ -3900,7 +3902,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     reading["pane_key"] = json!(format!("{} {pane}", server.pid));
     let kept: Value = serde_json::from_slice(&std::fs::read(&context).unwrap()).unwrap();
     assert_eq!(kept, reading);
-    effect_report(&runner.op_fleet(&terminal_close("KEN-R")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2137")));
     // The same account with the session file gone: fresh again.
     std::fs::remove_file(project_dir(&b, runner.state_dir()).join(format!("{rebound}.jsonl")))
         .unwrap();
@@ -3913,7 +3915,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     );
     assert!(!context.exists());
     let held = missing["lane"]["session_id"].as_str().unwrap().to_owned();
-    effect_report(&runner.op_fleet(&terminal_close("KEN-R")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2137")));
     // Another account whose `projects` leads to `b`'s: the bound session
     // resumes there, on the new account. Its seat stands outside `/tmp`, as
     // an operator's does, since the confinement mounts a private `/tmp`
@@ -4218,7 +4220,7 @@ fn a_crash_at_the_first_wait_after_the_window_opened_write_reads_the_receipt() {
     let tools = dir.path().join("tools");
     std::fs::create_dir_all(&tools).unwrap();
     runner.tools = Some(tools.clone());
-    let (request, env) = copilot_survivor(dir.path(), &runner, &tools, "KEN-C");
+    let (request, env) = copilot_survivor(dir.path(), &runner, &tools, "KEN-2135");
     let mut held: Vec<(&str, &str)> = env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
     held.extend([
         ("TMUX_REAL", real.as_str()),
@@ -4691,7 +4693,7 @@ fn a_send_reply_reported_failed_that_ran_the_line_reads_the_receipt() {
         ),
     );
     runner.tools = Some(tools.clone());
-    let (request, env) = copilot_survivor(dir.path(), &runner, &tools, "KEN-N");
+    let (request, env) = copilot_survivor(dir.path(), &runner, &tools, "KEN-2138");
     let env: Vec<(&str, &str)> = env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
     let report = effect_report(&runner.op_fleet_env(&request, &env));
     let receipt: Value =
@@ -6593,7 +6595,7 @@ impl MergedLane {
         let replies = runner.state_dir().join("linear.json");
         let item = json!({
             "issues bulk-get": {"body": {"issues": {"nodes": [
-                {"identifier": "KEN-W", "state": {"type": "started"}, "description": POST_MERGE_ONLY, "children": {"nodes": []}}
+                {"identifier": "KEN-2139", "state": {"type": "started"}, "description": POST_MERGE_ONLY, "children": {"nodes": []}}
             ]}}},
             "graphql BoxItem": {"body": {"issue": {"description": POST_MERGE_ONLY, "state": {"name": "Verifying", "type": "started"}}}},
         });
@@ -6628,7 +6630,7 @@ impl MergedLane {
         runner.tools = Some(tools);
         let wt = dir.path().join("wt");
         add_fixture_worktree(&repo, &wt);
-        let launched = effect_report(&runner.op_fleet(&launch_request("KEN-W", &wt)));
+        let launched = effect_report(&runner.op_fleet(&launch_request("KEN-2139", &wt)));
         assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
         let view = launched["intent"]["seat_view"].as_str().unwrap_or_default();
         if cfg!(target_os = "linux") {
@@ -6639,7 +6641,7 @@ impl MergedLane {
         fleet["lanes"][0]["cycle"] = json!({"pr": 7});
         fleet["lanes"][0]["repo"] = json!("o/r");
         runner.write_fleet(&fleet);
-        let record = support::item_record(runner.state_dir(), "KEN-W");
+        let record = support::item_record(runner.state_dir(), "KEN-2139");
         std::fs::write(&record, "{}\n").unwrap();
         let saw = runner.state_dir().join("release-saw-harness");
         let cli = runner.state_dir().join("worktree-recording");
@@ -6666,7 +6668,7 @@ impl MergedLane {
     }
 
     fn close(&self) -> Value {
-        let close = json!({"op": "close-lane", "item": "KEN-W"});
+        let close = json!({"op": "close-lane", "item": "KEN-2139"});
         let worktree = [("WORKTREE_CLI", self.cli.as_str())];
         reply(&self.runner.op_fleet_in(&self.repo, &close, &worktree))
     }
@@ -6734,7 +6736,7 @@ fn a_confined_lanes_close_out_stamp_of_this_attempt_ends_its_merged_lane() {
 
     let removed = lane.runner.run_in(
         &lane.repo,
-        &["state", "remove", "--item", "KEN-W"],
+        &["state", "remove", "--item", "KEN-2139"],
         &[("AGENT_RUNTIME_CONFINED", "1")],
     );
     assert_eq!(
@@ -7518,7 +7520,7 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
     let path = tool_path(&[&bin]);
     let trees = root.join("trees").display().to_string();
     let created = program(worktree_cli())
-        .args(["create", "KEN-C", "--no-checkout"])
+        .args(["create", "KEN-2135", "--no-checkout"])
         .env("PATH", &path)
         .env("WORKTREE_BASE_DIR", &trees)
         .current_dir(&repo)
@@ -7534,7 +7536,7 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
         wt.starts_with(&trees) && !checked_out(&wt),
         "the cloud launch's tree is a claim under the row's root"
     );
-    let request = cloud_relaunch("KEN-C", &runner, &wt);
+    let request = cloud_relaunch("KEN-2135", &runner, &wt);
     let cli = worktree_cli();
     let report = effect_report(&runner.op_fleet_env(
         &request,
@@ -7574,7 +7576,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
     let cases = [
         (
             "refused",
-            "KEN-F",
+            "KEN-2140",
             true,
             "echo 'worktree-reuse-refused: no' >&2; exit 1",
             "failed",
@@ -7583,7 +7585,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
         ),
         (
             "owned",
-            "KEN-O",
+            "KEN-2141",
             true,
             "exit 75",
             "failed",
@@ -7592,7 +7594,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
         ),
         (
             "elsewhere",
-            "KEN-E",
+            "KEN-2142",
             true,
             "echo /nonexistent-tree",
             "failed",
@@ -7601,7 +7603,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
         ),
         (
             "unrebased",
-            "KEN-U",
+            "KEN-2143",
             true,
             "git checkout-index -a && git config --worktree kendex-worktree.checkoutMode checkout && pwd -P; exit 76",
             "confirmed",
@@ -7610,7 +7612,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
         ),
         (
             "checkout",
-            "KEN-K",
+            "KEN-2144",
             false,
             "exit 1",
             "confirmed",
@@ -8027,18 +8029,18 @@ fn a_launch_writes_its_marker_and_mailbox_before_the_window_and_a_crash_between_
         ("TMUX_HOLD_VERB", "new-window"),
         ("TMUX_HOLD_MARK", mark_s.as_str()),
     ];
-    let mut request = launch_request("KEN-M", runner.state_dir());
+    let mut request = launch_request("KEN-2145", runner.state_dir());
     request["refresh"] = json!(true);
     let mut child = runner.spawn_op_fleet(&request, &shim_env, &holddir);
     await_hold(&mut child, &mark, "new-window");
     // Held before the window: the record stands.
     assert_eq!(
-        marker_of(&root, "KEN-M").as_deref(),
+        marker_of(&root, "KEN-2145").as_deref(),
         Some(format!("{}\n", root.display()).as_str()),
         "the marker holds the lane's root before any window"
     );
     assert!(
-        std::fs::metadata(root.join("tmp").join("lane-mail").join("KEN-M"))
+        std::fs::metadata(root.join("tmp").join("lane-mail").join("KEN-2145"))
             .is_ok_and(|m| m.is_dir()),
         "the lane's mailbox stands before any window"
     );
@@ -8069,7 +8071,7 @@ fn a_launch_writes_its_marker_and_mailbox_before_the_window_and_a_crash_between_
     );
     // A launch that is no refresh lane removes the record, so a relaunch
     // states it again.
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-N", runner.state_dir())));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2138", runner.state_dir())));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert!(
         std::fs::metadata(root.join(".git").join("lane-refresh")).is_err(),
@@ -8138,7 +8140,7 @@ fn a_launch_builds_its_installs_runtimes_before_the_window_and_a_failed_build_op
     let before = shared_files(&shared);
 
     let out = runner.op_fleet_env(
-        &launch_request("KEN-B", runner.state_dir()),
+        &launch_request("KEN-2146", runner.state_dir()),
         &[("FAKE_CARGO_EXIT", "1")],
     );
     let report = effect_report(&out);
@@ -8156,9 +8158,9 @@ fn a_launch_builds_its_installs_runtimes_before_the_window_and_a_failed_build_op
         "the setup's own refusal, its first build's: {report}"
     );
     assert_eq!(server.panes().len(), 1, "no window opened");
-    assert!(!root.join("tmp/lane-mail/KEN-B/seat-views").exists());
+    assert!(!root.join("tmp/lane-mail/KEN-2146/seat-views").exists());
 
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-C", runner.state_dir())));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2135", runner.state_dir())));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     let own = root.join("tmp/runtime-cache");
     let built = |kind: fn(&std::fs::FileType) -> bool| -> Vec<String> {
@@ -8209,7 +8211,7 @@ fn a_launch_builds_its_installs_runtimes_before_the_window_and_a_failed_build_op
     }
     std::fs::remove_dir_all(&own).unwrap();
     let before = shared_files(&shared);
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-D", runner.state_dir())));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2133", runner.state_dir())));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(
         std::fs::read_to_string(&log).unwrap().lines().count(),
@@ -8271,7 +8273,7 @@ fn a_confined_launch_s_setup_that_writes_the_home_or_the_shared_cache_is_refused
             .env
             .push((name.to_owned(), value.display().to_string()));
     }
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-Y", runner.state_dir())));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2147", runner.state_dir())));
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     let observation = &report["intent"]["observation"];
     assert_eq!(observation["cause"], "runtime-unbuilt", "{report}");
@@ -8307,7 +8309,7 @@ fn a_launch_with_no_tmux_refuses_before_its_intent_persists() {
     runner.init_fleet();
     let path = path_without(&dir.path().join("no-tmux"), &["tmux"]);
     let out = runner.op_fleet_env(
-        &launch_request("KEN-R", runner.state_dir()),
+        &launch_request("KEN-2137", runner.state_dir()),
         &[("PATH", &path)],
     );
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
@@ -8387,7 +8389,7 @@ impl HostedLaunch {
         world
     }
 
-    /// The world over the shipped ssh provider ([`SshHost`]) for `KEN-H`,
+    /// The world over the shipped ssh provider ([`SshHost`]) for `KEN-2134`,
     /// its log the provider's, the runner's account holding the credentials
     /// a create copies and its path holding the host's `ssh`.
     fn ssh(server: &Server, dir: &Path) -> HostedLaunch {
@@ -8400,7 +8402,7 @@ impl HostedLaunch {
             .join("skills")
             .join("orch")
             .join("scripts");
-        let host = SshHost::new(dir, &scripts, "KEN-H");
+        let host = SshHost::new(dir, &scripts, "KEN-2134");
         std::fs::write(runner.state_dir().join("setup-token"), "claude-token-row\n").unwrap();
         std::fs::write(runner.state_dir().join("auth.json"), "{\"seed\":\"row\"}\n").unwrap();
         runner.tools = Some(host.tools.clone());
@@ -8448,7 +8450,7 @@ impl HostedLaunch {
         assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
         let retired = effect_report(&self.runner.op_fleet(&json!({
             "op": "close-owned-resources",
-            "item": "KEN-H",
+            "item": "KEN-2134",
             "no_landing": {"reason": "wrong-approach", "source": "overseer", "interrupt": true},
         })));
         assert_eq!(retired["intent"]["outcome"], "confirmed", "{retired}");
@@ -8463,7 +8465,7 @@ impl HostedLaunch {
         self.scripts.join(PROVIDER).display().to_string()
     }
 
-    /// The provider's answers for one launch of `KEN-H`: the static ssh
+    /// The provider's answers for one launch of `KEN-2134`: the static ssh
     /// line with a local pane, a create naming this disk's worktree, the
     /// worktree's `.git` naming a clone, no marker until the launch puts
     /// one (its second read answers the root), the launch record `record`,
@@ -8475,19 +8477,19 @@ impl HostedLaunch {
         let host = self.host();
         let answers = json!({
             "capabilities": {"stdout": "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\n"},
-            "ownership --item KEN-H": {"exit": 2},
-            format!("create --item KEN-H --repo o/r --harness claude --account {account}"):
+            "ownership --item KEN-2134": {"exit": 2},
+            format!("create --item KEN-2134 --repo o/r --harness claude --account {account}"):
                 {"stdout": format!("ssh-target=lane.example\tpath={host}\tremote-prefix=exec bash -c\n")},
-            format!("cat --item KEN-H {host}/.git"): {"stdout": "gitdir: /srv/clone/.git/worktrees/lane\n"},
-            "cat --item KEN-H /srv/clone/.git/lane-mail/ken-h": {"exit": 2},
-            "cat --item KEN-H /srv/clone/.git/lane-mail/ken-h#2": {"stdout": format!("{host}\n")},
-            "touch --item KEN-H": {},
-            "put --item KEN-H /srv/clone/.git/lane-mail/ken-h": {},
-            format!("cat --item KEN-H {host}/tmp/lane-mail/KEN-H/session-rows.jsonl"): {"exit": 2},
-            "cat --item KEN-H /srv/clone/.git/lane-launch/ken-h.json": {"stdout": record.to_string()},
-            format!("put --item KEN-H {HOST_GIT_DIR}/lane-refresh"): {},
-            format!("put --item KEN-H {HOST_GIT_DIR}/lane-read-only"): {},
-            "cat --item KEN-H .claude/settings.json": {"stdout": "{\"skipDangerousModePermissionPrompt\": true}\n"},
+            format!("cat --item KEN-2134 {host}/.git"): {"stdout": "gitdir: /srv/clone/.git/worktrees/lane\n"},
+            "cat --item KEN-2134 /srv/clone/.git/lane-mail/ken-2134": {"exit": 2},
+            "cat --item KEN-2134 /srv/clone/.git/lane-mail/ken-2134#2": {"stdout": format!("{host}\n")},
+            "touch --item KEN-2134": {},
+            "put --item KEN-2134 /srv/clone/.git/lane-mail/ken-2134": {},
+            format!("cat --item KEN-2134 {host}/tmp/lane-mail/KEN-2134/session-rows.jsonl"): {"exit": 2},
+            "cat --item KEN-2134 /srv/clone/.git/lane-launch/ken-2134.json": {"stdout": record.to_string()},
+            format!("put --item KEN-2134 {HOST_GIT_DIR}/lane-refresh"): {},
+            format!("put --item KEN-2134 {HOST_GIT_DIR}/lane-read-only"): {},
+            "cat --item KEN-2134 .claude/settings.json": {"stdout": "{\"skipDangerousModePermissionPrompt\": true}\n"},
         });
         std::fs::write(
             self.scripts.join("lane-host.json"),
@@ -8507,7 +8509,7 @@ impl HostedLaunch {
     /// The bytes of each `put` of `path`, in the order the provider took
     /// them.
     fn puts(&self, path: &str) -> Vec<String> {
-        let line = format!("ORCH_LANE_HOST={PROVIDER} put --item KEN-H {path}");
+        let line = format!("ORCH_LANE_HOST={PROVIDER} put --item KEN-2134 {path}");
         self.calls()
             .iter()
             .enumerate()
@@ -8522,7 +8524,7 @@ impl HostedLaunch {
     fn request(&self) -> Value {
         json!({
             "op": "launch-lane",
-            "item": "KEN-H",
+            "item": "KEN-2134",
             "harness": "claude",
             "mail_root": self.runner.state_dir().display().to_string(),
             "account": self.runner.state_dir().display().to_string(),
@@ -8709,9 +8711,9 @@ fn hosted_mail_root_reaches_the_watch_and_context_report() {
     world.runner.write_fleet(&fleet);
     let lane = world.reconcile_launch();
     assert_eq!(lane["mail_root"], lane["checkout"]);
-    world.hosted_mail(&["notice", "--item", "KEN-H"]);
+    world.hosted_mail(&["notice", "--item", "KEN-2134"]);
     std::fs::write(
-        world.host_path.join("tmp/lane-mail/KEN-H/context.json"),
+        world.host_path.join("tmp/lane-mail/KEN-2134/context.json"),
         r#"{"harness":"claude","tokens":1234,"window":200000,"at":"2026-01-29T15:20:00Z"}"#,
     )
     .unwrap();
@@ -8723,7 +8725,7 @@ fn hosted_mail_root_reaches_the_watch_and_context_report() {
     assert!(refused.is_empty(), "{refused:?}");
     assert!(
         mail.events.iter().any(|e| matches!(
-            e, Event::LaneNotice { item, .. } if item == "KEN-H"
+            e, Event::LaneNotice { item, .. } if item == "KEN-2134"
         )),
         "mail: {mail:?}; context: {read:?}"
     );
@@ -8740,10 +8742,10 @@ fn hosted_mail_root_reaches_close_ask_and_last_mail() {
     let world = HostedLaunch::ssh(&server, dir.path());
     world.interrupt_launch(&server);
     world.reconcile_launch();
-    let ask = world.hosted_mail(&["ask", "--item", "KEN-H"]);
+    let ask = world.hosted_mail(&["ask", "--item", "KEN-2134"]);
     let id = ask.trim().strip_prefix("id=").unwrap();
 
-    let close = terminal_close("KEN-H");
+    let close = terminal_close("KEN-2134");
     let blocked = effect_report(&world.runner.op_fleet(&close));
     assert_eq!(
         blocked["intent"]["observation"]["cause"], "ask-unanswered",
@@ -8751,8 +8753,8 @@ fn hosted_mail_root_reaches_close_ask_and_last_mail() {
     );
     assert_eq!(blocked["intent"]["observation"]["ask"], id);
 
-    world.hosted_mail(&["send", "--item", "KEN-H", "--re", id]);
-    world.hosted_mail(&["notice", "--item", "KEN-H"]);
+    world.hosted_mail(&["send", "--item", "KEN-2134", "--re", id]);
+    world.hosted_mail(&["notice", "--item", "KEN-2134"]);
     let closed = effect_report(&world.runner.op_fleet(&close));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     let last = &closed["intent"]["observation"]["mail"];
@@ -8904,25 +8906,25 @@ fn hosted_mail_root_missing_at_confirmation_requires_launch_proof() {
     assert!(
         refused
             .iter()
-            .any(|r| r.target == "KEN-H" && r.cause.contains("mail-root-unrecorded")),
+            .any(|r| r.target == "KEN-2134" && r.cause.contains("mail-root-unrecorded")),
         "{refused:?}"
     );
     assert!(
         mail.changes.iter().all(|change| match change {
             Change::Pass { .. } => true,
-            Change::Set { identity, .. } | Change::Clear { identity, .. } => identity != "KEN-H",
+            Change::Set { identity, .. } | Change::Clear { identity, .. } => identity != "KEN-2134",
         }),
         "{mail:?}"
     );
 
     world.runner.write_fleet(&confirmed);
-    world.hosted_mail(&["notice", "--item", "KEN-H"]);
+    world.hosted_mail(&["notice", "--item", "KEN-2134"]);
     let (mail, refused) = world.watch_mail();
     assert!(refused.is_empty(), "{refused:?}");
     assert!(
         mail.events
             .iter()
-            .any(|event| matches!(event, Event::LaneNotice { item, .. } if item == "KEN-H")),
+            .any(|event| matches!(event, Event::LaneNotice { item, .. } if item == "KEN-2134")),
         "{mail:?}"
     );
     assert!(lane["mail_root"].is_null(), "{lane}");
@@ -8946,7 +8948,7 @@ enum HostedCloseFailure {
 }
 
 fn seed_parked_hosted_lane(world: &HostedLaunch) {
-    let mut prior = lane("KEN-H", "parked", &world.runner, Value::Null);
+    let mut prior = lane("KEN-2134", "parked", &world.runner, Value::Null);
     prior["host"] = json!(world.provider());
     prior["kind"] = json!("ssh");
     prior["repo"] = json!("o/r");
@@ -8997,7 +8999,7 @@ impl HostedCloseFailure {
         let mut answers: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let account = world.runner.state_dir().display();
         let base_create =
-            format!("create --item KEN-H --repo o/r --harness claude --account {account}");
+            format!("create --item KEN-2134 --repo o/r --harness claude --account {account}");
         let flags = if admission { " --admission" } else { "" };
         let create = format!("{base_create}{flags}");
         let fresh_create = answers[base_create.as_str()].clone();
@@ -9008,7 +9010,7 @@ impl HostedCloseFailure {
                 fresh_create["stdout"].as_str().unwrap().trim_end(),
             ),
         });
-        answers["list"] = json!({"stdout": "o/r/KEN-H\trunning\t-\tsandbox-a\n"});
+        answers["list"] = json!({"stdout": "o/r/KEN-2134\trunning\t-\tsandbox-a\n"});
         let caps = answers["capabilities"]["stdout"]
             .as_str()
             .unwrap()
@@ -9022,13 +9024,12 @@ impl HostedCloseFailure {
         }
         match self {
             Self::CreateRefused => {
-                answers[create.as_str()] =
-                    json!({"exit": 1, "stderr": "lane-host-fixture: create-failed item=KEN-H\n"});
+                answers[create.as_str()] = json!({"exit": 1, "stderr": "lane-host-fixture: create-failed item=KEN-2134\n"});
             }
             Self::RetryFailed => {
                 answers[create.as_str()] = accepted.clone();
                 answers[format!("{base_create} --relaunch{flags}")] = accepted;
-                answers["wait --item KEN-H"] = json!({"exit": 1});
+                answers["wait --item KEN-2134"] = json!({"exit": 1});
             }
             Self::CreateUnknown => {
                 answers[create.as_str()] = json!({"exit": 255});
@@ -9039,15 +9040,15 @@ impl HostedCloseFailure {
                 seed_parked_hosted_lane(world);
                 let caps = answers["capabilities"]["stdout"].as_str().unwrap();
                 answers["capabilities"]["stdout"] = json!(caps.replace("park=none", "park=verb"));
-                answers["start --item KEN-H"] = json!({
-                    "exit": 1, "stderr": "lane-host-fixture: item-unknown item=KEN-H\n",
+                answers["start --item KEN-2134"] = json!({
+                    "exit": 1, "stderr": "lane-host-fixture: item-unknown item=KEN-2134\n",
                 });
                 answers["list"] = json!({
                     "after": &create,
-                    "unmet": {"stdout": "o/r/KEN-H\tstopped\t-\told-sandbox\n"},
-                    "stdout": "o/r/KEN-H\trunning\t-\tfresh-sandbox\n",
+                    "unmet": {"stdout": "o/r/KEN-2134\tstopped\t-\told-sandbox\n"},
+                    "stdout": "o/r/KEN-2134\trunning\t-\tfresh-sandbox\n",
                 });
-                answers[format!("put --item KEN-H {HOST_GIT_DIR}/lane-refresh")] =
+                answers[format!("put --item KEN-2134 {HOST_GIT_DIR}/lane-refresh")] =
                     json!({"exit": 1});
             }
             Self::WindowHook => {
@@ -9056,7 +9057,7 @@ impl HostedCloseFailure {
                 answers["list"] = json!({
                     "after": &create,
                     "unmet": {"stdout": ""},
-                    "stdout": "o/r/KEN-H\trunning\t-\tfresh-sandbox\n",
+                    "stdout": "o/r/KEN-2134\trunning\t-\tfresh-sandbox\n",
                 });
             }
         }
@@ -9088,7 +9089,7 @@ impl HostedCloseFailure {
                 assert_eq!(
                     verbs
                         .iter()
-                        .filter(|verb| *verb == "wait --item KEN-H")
+                        .filter(|verb| *verb == "wait --item KEN-2134")
                         .count(),
                     2
                 );
@@ -9102,10 +9103,10 @@ impl HostedCloseFailure {
             Self::FreshRelaunch => {
                 let start = verbs
                     .iter()
-                    .position(|verb| verb == "start --item KEN-H")
+                    .position(|verb| verb == "start --item KEN-2134")
                     .unwrap();
                 let created = verbs.iter().position(|verb| *verb == create).unwrap();
-                let marker = format!("put --item KEN-H {HOST_GIT_DIR}/lane-refresh");
+                let marker = format!("put --item KEN-2134 {HOST_GIT_DIR}/lane-refresh");
                 let marked = verbs.iter().position(|verb| *verb == marker).unwrap();
                 assert!(start < created && created < marked, "{self:?}: {verbs:?}");
                 assert!(
@@ -9178,7 +9179,7 @@ fn hosted_mail_root_pending_at_close_is_unread() {
     let world = HostedLaunch::new(&server, dir.path(), json!({}));
     failure.launch(&world, &server, false);
     let before_close = world.calls().len();
-    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
     let reading = &closed["intent"]["observation"];
     assert_eq!(closed["intent"]["outcome"], "unconfirmed", "{closed}");
     assert_eq!(reading["mail"], "unread", "{reading}");
@@ -9222,24 +9223,24 @@ fn a_hosted_failed_launch_closes_only_with_provider_proof() {
             } else {
                 "handed=no started=no since=2026-12-01T11:00:00Z"
             };
-            answers["ownership --item KEN-H"] = match evidence {
+            answers["ownership --item KEN-2134"] = match evidence {
                 "owned" => json!({"stdout": format!(
-                    "ownership item=KEN-H repo=o/r proof=sandbox-a.4 {no_start}\n"
+                    "ownership item=KEN-2134 repo=o/r proof=sandbox-a.4 {no_start}\n"
                 )}),
-                "foreign" => json!({"exit": 75, "stderr": "ownership-foreign item=KEN-H\n"}),
+                "foreign" => json!({"exit": 75, "stderr": "ownership-foreign item=KEN-2134\n"}),
                 "admitted" => {
-                    json!({"stdout": "ownership item=KEN-H repo=o/r proof=sandbox-a.5 handed=yes started=yes since=2026-12-01T11:00:00Z\n"})
+                    json!({"stdout": "ownership item=KEN-2134 repo=o/r proof=sandbox-a.5 handed=yes started=yes since=2026-12-01T11:00:00Z\n"})
                 }
                 _ => unreachable!(),
             };
-            let guard = "close --item KEN-H --if-unstarted sandbox-a.4 --preserve-branch";
+            let guard = "close --item KEN-2134 --if-unstarted sandbox-a.4 --preserve-branch";
             answers[guard] = json!({"stdout": "preserved=absent\nkept=none\n"});
             std::fs::write(&path, answers.to_string()).unwrap();
             let before_close = world.verbs().len();
             let close = reply(
                 &world
                     .runner
-                    .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+                    .op_fleet(&json!({"op": "close-lane", "item": "KEN-2134"})),
             );
             let verbs = world.verbs();
             let calls = &verbs[before_close..];
@@ -9293,7 +9294,7 @@ fn a_hosted_failed_launch_closes_only_with_provider_proof() {
                 );
             }
             assert!(
-                calls.iter().any(|verb| verb == "ownership --item KEN-H"),
+                calls.iter().any(|verb| verb == "ownership --item KEN-2134"),
                 "{label}: {calls:?}"
             );
             assert!(
@@ -9309,7 +9310,7 @@ fn a_hosted_failed_launch_closes_only_with_provider_proof() {
 #[test]
 fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
     let start_absent = json!({
-        "exit": 1, "stderr": "lane-host-fixture: item-unknown item=KEN-H\n"
+        "exit": 1, "stderr": "lane-host-fixture: item-unknown item=KEN-2134\n"
     });
     for (case, start, create_exit, held_step) in [
         ("refused replacement", start_absent.clone(), Some(1), None),
@@ -9339,27 +9340,27 @@ fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
         let caps = caps.replace("park=none", "park=verb");
         answers["capabilities"]["stdout"] =
             json!(format!("{caps}\tadmission=verb\tpreserve-branch=verb\n"));
-        answers["start --item KEN-H"] = start;
+        answers["start --item KEN-2134"] = start;
         let account = world.runner.state_dir().display();
         let fresh = format!(
-            "create --item KEN-H --repo o/r --harness claude --account {account} --admission"
+            "create --item KEN-2134 --repo o/r --harness claude --account {account} --admission"
         );
         if let Some(exit) = create_exit {
             answers[fresh.as_str()] = json!({"exit": exit});
             answers["list"] = json!({
                 "after": &fresh,
-                "unmet": {"stdout": "o/r/KEN-H\tstopped\t-\told-sandbox\n"},
-                "stdout": "o/r/KEN-H\trunning\t-\treplacement\n"
+                "unmet": {"stdout": "o/r/KEN-2134\tstopped\t-\told-sandbox\n"},
+                "stdout": "o/r/KEN-2134\trunning\t-\treplacement\n"
             });
         } else {
-            answers["list"] = json!({"stdout": "o/r/KEN-H\tstopped\t-\told-sandbox\n"});
+            answers["list"] = json!({"stdout": "o/r/KEN-2134\tstopped\t-\told-sandbox\n"});
         }
-        answers["ownership --item KEN-H"] = json!({
+        answers["ownership --item KEN-2134"] = json!({
             "exit": 75,
-            "stderr": "ownership-foreign item=KEN-H fix=inspect-owner\n",
+            "stderr": "ownership-foreign item=KEN-2134 fix=inspect-owner\n",
         });
-        let ordinary = "close --item KEN-H --preserve-branch";
-        let guarded = "close --item KEN-H --if-unstarted replacement.1 --preserve-branch";
+        let ordinary = "close --item KEN-2134 --preserve-branch";
+        let guarded = "close --item KEN-2134 --if-unstarted replacement.1 --preserve-branch";
         answers[ordinary] = json!({"stdout": "preserved=absent\nkept=none\n"});
         answers[guarded] = answers[ordinary].clone();
         std::fs::write(&path, answers.to_string()).unwrap();
@@ -9384,7 +9385,7 @@ fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
             "{case}: {launch_calls:?}"
         );
         let before_close = launch_calls.len();
-        let request = json!({"op": "close-lane", "item": "KEN-H"});
+        let request = json!({"op": "close-lane", "item": "KEN-2134"});
         let closed = reply(&world.runner.op_fleet(&request));
         let verbs = world.verbs();
         let after_close = &verbs[before_close..];
@@ -9394,7 +9395,7 @@ fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
             "{case}: {closed}"
         );
         assert!(
-            after_close.iter().any(|v| v == "ownership --item KEN-H"),
+            after_close.iter().any(|v| v == "ownership --item KEN-2134"),
             "{case}: {after_close:?}"
         );
         assert!(
@@ -9417,14 +9418,15 @@ fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
             refusal_field(&closed, "cause").unwrap()
         };
         assert_eq!(
-            cause, "root-pending ownership exit=75 ownership-foreign item=KEN-H fix=inspect-owner",
+            cause,
+            "root-pending ownership exit=75 ownership-foreign item=KEN-2134 fix=inspect-owner",
             "{case}"
         );
         if create_exit.is_none() {
             continue;
         }
-        answers["ownership --item KEN-H"] = json!({
-            "stdout": "ownership item=KEN-H repo=o/r proof=replacement.1 handed=no started=no since=2026-12-01T11:00:00Z\n"
+        answers["ownership --item KEN-2134"] = json!({
+            "stdout": "ownership item=KEN-2134 repo=o/r proof=replacement.1 handed=no started=no since=2026-12-01T11:00:00Z\n"
         });
         std::fs::write(&path, answers.to_string()).unwrap();
         let before_retry = verbs.len();
@@ -9459,9 +9461,9 @@ fn a_parked_detached_relaunch_keeps_ownership_evidence_after_dispatch() {
             .trim_end()
             .replace("park=none", "park=verb");
         let start = if start_refused {
-            json!({"exit": 1, "stderr": "start-refused item=KEN-H\n"})
+            json!({"exit": 1, "stderr": "start-refused item=KEN-2134\n"})
         } else {
-            json!({"stdout": "sandbox-started item=KEN-H\n"})
+            json!({"stdout": "sandbox-started item=KEN-2134\n"})
         };
         let first_status = if start_refused {
             "exited\n"
@@ -9470,25 +9472,25 @@ fn a_parked_detached_relaunch_keeps_ownership_evidence_after_dispatch() {
         };
         let account = world.runner.state_dir().display();
         let create = format!(
-            "create --item KEN-H --repo o/r --harness claude --account {account} --relaunch --admission"
+            "create --item KEN-2134 --repo o/r --harness claude --account {account} --relaunch --admission"
         );
-        let admit = "admit --item KEN-H --proof sandbox-a.4";
-        let ordinary = "close --item KEN-H --preserve-branch";
+        let admit = "admit --item KEN-2134 --proof sandbox-a.4";
+        let ordinary = "close --item KEN-2134 --preserve-branch";
         world.plant_detached("exec true", json!({
             "capabilities": {"stdout": format!("{caps}\tadmission=verb\tpreserve-branch=verb\n")},
-            "start --item KEN-H": start,
+            "start --item KEN-2134": start,
             &create: {"stdout": format!(
                 "ssh-target=lane.example\tpath={}\tremote-prefix=exec true\tproof=sandbox-a.4\n",
                 world.host()
             )},
-            admit: {"stdout": "admit item=KEN-H proof=sandbox-a.5\n"},
-            "status --item KEN-H --harness claude#1": {"stdout": first_status},
-            "status --item KEN-H --harness claude": {"stdout": "exited\n"},
-            "capture --item KEN-H": {"exit": 1},
-            "stop --item KEN-H --harness claude": {"exit": 255},
-            "list": {"stdout": "o/r/KEN-H\tstopped\t-\told-sandbox\n"},
-            "ownership --item KEN-H": {
-                "stdout": "ownership item=KEN-H repo=o/r proof=sandbox-a.5 handed=yes started=yes since=2026-12-01T11:00:00Z\n"
+            admit: {"stdout": "admit item=KEN-2134 proof=sandbox-a.5\n"},
+            "status --item KEN-2134 --harness claude#1": {"stdout": first_status},
+            "status --item KEN-2134 --harness claude": {"stdout": "exited\n"},
+            "capture --item KEN-2134": {"exit": 1},
+            "stop --item KEN-2134 --harness claude": {"exit": 255},
+            "list": {"stdout": "o/r/KEN-2134\tstopped\t-\told-sandbox\n"},
+            "ownership --item KEN-2134": {
+                "stdout": "ownership item=KEN-2134 repo=o/r proof=sandbox-a.5 handed=yes started=yes since=2026-12-01T11:00:00Z\n"
             },
             ordinary: {"stdout": "preserved=absent\nkept=none\n"},
         }));
@@ -9528,7 +9530,7 @@ fn a_parked_detached_relaunch_keeps_ownership_evidence_after_dispatch() {
         let close = reply(
             &world
                 .runner
-                .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+                .op_fleet(&json!({"op": "close-lane", "item": "KEN-2134"})),
         );
         let verbs = world.verbs();
         let after_close = &verbs[before_close.len()..];
@@ -9557,7 +9559,7 @@ fn a_parked_detached_relaunch_keeps_ownership_evidence_after_dispatch() {
             assert!(
                 after_close
                     .iter()
-                    .any(|verb| verb == "ownership --item KEN-H"),
+                    .any(|verb| verb == "ownership --item KEN-2134"),
                 "{verbs:?}"
             );
             assert!(
@@ -9577,21 +9579,21 @@ fn a_refused_ownership_read_preserves_the_provider_reason() {
     let path = world.scripts.join("lane-host.json");
     let mut answers: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     for status in [2, 75] {
-        answers["ownership --item KEN-H"] = json!({
+        answers["ownership --item KEN-2134"] = json!({
             "exit": status,
-            "stderr": "provider-notice\nprovider-refused item=KEN-H fix=retry-ownership\n",
+            "stderr": "provider-notice\nprovider-refused item=KEN-2134 fix=retry-ownership\n",
         });
         std::fs::write(&path, answers.to_string()).unwrap();
         let close = reply(
             &world
                 .runner
-                .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+                .op_fleet(&json!({"op": "close-lane", "item": "KEN-2134"})),
         );
         assert_eq!(close["refusal"]["key"], "mail-read-failed", "{close}");
         assert_eq!(
             refusal_field(&close, "cause").unwrap(),
             format!(
-                "root-pending ownership exit={status} provider-refused item=KEN-H fix=retry-ownership"
+                "root-pending ownership exit={status} provider-refused item=KEN-2134 fix=retry-ownership"
             ),
         );
     }
@@ -9603,9 +9605,9 @@ fn a_refused_ownership_read_preserves_the_provider_reason() {
 fn a_guarded_close_settles_only_the_provider_owned_instance() {
     for cause in [
         Some(
-            "close-proof-changed item=KEN-H expected=sandbox-a.4 found=sandbox-b.1 started=no fix=lane-host-daytona ownership --item KEN-H",
+            "close-proof-changed item=KEN-2134 expected=sandbox-a.4 found=sandbox-b.1 started=no fix=lane-host-daytona ownership --item KEN-2134",
         ),
-        Some("close-preserve-failed item=KEN-H cause=push-refused fix=retry-push"),
+        Some("close-preserve-failed item=KEN-2134 cause=push-refused fix=retry-push"),
         None,
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -9615,21 +9617,21 @@ fn a_guarded_close_settles_only_the_provider_owned_instance() {
         failure.launch(&world, &server, true);
         let path = world.scripts.join("lane-host.json");
         let mut answers: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let guard = "close --item KEN-H --if-unstarted sandbox-a.4 --preserve-branch";
-        answers["ownership --item KEN-H"] = if let Some(cause) = cause {
+        let guard = "close --item KEN-2134 --if-unstarted sandbox-a.4 --preserve-branch";
+        answers["ownership --item KEN-2134"] = if let Some(cause) = cause {
             answers[guard] = json!({"exit": 75, "stderr": format!("{cause}\n")});
-            json!({"stdout": "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=yes started=no\n"})
+            json!({"stdout": "ownership item=KEN-2134 repo=o/r proof=sandbox-a.4 handed=yes started=no\n"})
         } else {
-            json!({"stdout": "ownership-none item=KEN-H\n"})
+            json!({"stdout": "ownership-none item=KEN-2134\n"})
         };
-        answers["close --item KEN-H --preserve-branch"] =
+        answers["close --item KEN-2134 --preserve-branch"] =
             json!({"stdout": "preserved=absent\nkept=none\n"});
         std::fs::write(&path, answers.to_string()).unwrap();
         let before_close = world.verbs().len();
         let close = reply(
             &world
                 .runner
-                .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+                .op_fleet(&json!({"op": "close-lane", "item": "KEN-2134"})),
         );
         let verbs = world.verbs();
         let closes: Vec<_> = verbs[before_close..]
@@ -9690,7 +9692,8 @@ fn hosted_start_admission_uses_the_handoff_proof_and_refuses_before_execution() 
         answers["capabilities"]["stdout"] =
             json!(format!("{caps}\tadmission=verb\tpreserve-branch=verb\n"));
         let account = world.runner.state_dir().display();
-        let create = format!("create --item KEN-H --repo o/r --harness claude --account {account}");
+        let create =
+            format!("create --item KEN-2134 --repo o/r --harness claude --account {account}");
         let line = answers[create.as_str()]["stdout"]
             .as_str()
             .unwrap()
@@ -9701,16 +9704,17 @@ fn hosted_start_admission_uses_the_handoff_proof_and_refuses_before_execution() 
             json!({"stdout": format!("{line}\tproof=sandbox-a.4\n")})
         };
         if preparing {
-            answers["wait --item KEN-H"] = json!({"stdout": "tree=unrebased\tproof=sandbox-a.4\n"});
+            answers["wait --item KEN-2134"] =
+                json!({"stdout": "tree=unrebased\tproof=sandbox-a.4\n"});
         }
-        let admit = "admit --item KEN-H --proof sandbox-a.4";
+        let admit = "admit --item KEN-2134 --proof sandbox-a.4";
         answers[admit] = if refused {
-            json!({"exit": 75, "stderr": "admit-proof-changed item=KEN-H expected=sandbox-a.4 found=sandbox-b.1 fix=lane-host-daytona ownership --item KEN-H\n"})
+            json!({"exit": 75, "stderr": "admit-proof-changed item=KEN-2134 expected=sandbox-a.4 found=sandbox-b.1 fix=lane-host-daytona ownership --item KEN-2134\n"})
         } else {
-            json!({"stdout": "admit item=KEN-H proof=sandbox-a.5\n"})
+            json!({"stdout": "admit item=KEN-2134 proof=sandbox-a.5\n"})
         };
-        answers["ownership --item KEN-H"] = json!({
-            "stdout": "ownership item=KEN-H repo=o/r proof=sandbox-b.1 handed=yes started=no\n",
+        answers["ownership --item KEN-2134"] = json!({
+            "stdout": "ownership item=KEN-2134 repo=o/r proof=sandbox-b.1 handed=yes started=no\n",
         });
         std::fs::write(&path, answers.to_string()).unwrap();
         let panes = server.panes();
@@ -9893,7 +9897,7 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
         world.runner.state_dir().display().to_string(),
         "the checkout the launch ran from stays beside the host's root"
     );
-    assert_eq!(lane["window"], "fleet:KEN-H");
+    assert_eq!(lane["window"], "fleet:KEN-2134");
     assert_eq!(lane["session_id"], Value::Null);
     assert_eq!(lane["session_rows_at_launch"], 0);
     assert_eq!(report["intent"]["observation"]["note"], "session-hosted");
@@ -9905,25 +9909,27 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
         vec![
             format!("ORCH_LANE_HOST={PROVIDER} capabilities"),
             format!(
-                "ORCH_LANE_HOST={PROVIDER} create --item KEN-H --repo o/r --harness claude --account {account}"
+                "ORCH_LANE_HOST={PROVIDER} create --item KEN-2134 --repo o/r --harness claude --account {account}"
             ),
-            format!("ORCH_LANE_HOST={PROVIDER} cat --item KEN-H /"),
-            format!("ORCH_LANE_HOST={PROVIDER} cat --item KEN-H .claude/settings.json"),
-            format!("ORCH_LANE_HOST={PROVIDER} cat --item KEN-H {host}/.git"),
-            format!("ORCH_LANE_HOST={PROVIDER} cat --item KEN-H {clone}/.git/lane-mail/ken-h"),
+            format!("ORCH_LANE_HOST={PROVIDER} cat --item KEN-2134 /"),
+            format!("ORCH_LANE_HOST={PROVIDER} cat --item KEN-2134 .claude/settings.json"),
+            format!("ORCH_LANE_HOST={PROVIDER} cat --item KEN-2134 {host}/.git"),
             format!(
-                "ORCH_LANE_HOST={PROVIDER} cat --item KEN-H {clone}/.git/lane-launch/ken-h.json"
-            ),
-            format!(
-                "ORCH_LANE_HOST={PROVIDER} put --item KEN-H {clone}/.git/worktrees/lane/lane-refresh"
+                "ORCH_LANE_HOST={PROVIDER} cat --item KEN-2134 {clone}/.git/lane-mail/ken-2134"
             ),
             format!(
-                "ORCH_LANE_HOST={PROVIDER} put --item KEN-H {clone}/.git/worktrees/lane/lane-read-only"
+                "ORCH_LANE_HOST={PROVIDER} cat --item KEN-2134 {clone}/.git/lane-launch/ken-2134.json"
             ),
             format!(
-                "ORCH_LANE_HOST={PROVIDER} cat --item KEN-H --session-rows {host}/tmp/lane-mail/KEN-H/session-rows.jsonl"
+                "ORCH_LANE_HOST={PROVIDER} put --item KEN-2134 {clone}/.git/worktrees/lane/lane-refresh"
             ),
-            format!("ORCH_LANE_HOST={PROVIDER} touch --item KEN-H"),
+            format!(
+                "ORCH_LANE_HOST={PROVIDER} put --item KEN-2134 {clone}/.git/worktrees/lane/lane-read-only"
+            ),
+            format!(
+                "ORCH_LANE_HOST={PROVIDER} cat --item KEN-2134 --session-rows {host}/tmp/lane-mail/KEN-2134/session-rows.jsonl"
+            ),
+            format!("ORCH_LANE_HOST={PROVIDER} touch --item KEN-2134"),
         ],
         "the provider's verbs in order, each under the record's host: the marker the create wrote is read before the record"
     );
@@ -9964,7 +9970,7 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
             .trim(),
         "claude"
     );
-    effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+    effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
 }
 
 #[test]
@@ -10018,8 +10024,8 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
         let server = Server::start(&root, "fleet");
         let world = HostedLaunch::new(&server, &root, json!({}));
         let git = root.join("clone/.git").display().to_string();
-        let marker = format!("{git}/lane-mail/ken-h");
-        let record = format!("{git}/lane-launch/ken-h.json");
+        let marker = format!("{git}/lane-mail/ken-2134");
+        let record = format!("{git}/lane-launch/ken-2134.json");
         let worktree = world.host();
         let account = world.runner.state_dir().display().to_string();
         let pi_root = root.join("pi-agent");
@@ -10028,20 +10034,20 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
             format!("\t{}", field.replace("{pi-root}", pi_root))
         });
         world.plant_detached("exec bash -c", json!({
-            format!("create --item KEN-H --repo o/r --harness {harness} --account {account}"):
+            format!("create --item KEN-2134 --repo o/r --harness {harness} --account {account}"):
                 {"stdout": format!("ssh-target=lane.example\tpath={worktree}\tremote-prefix=exec bash -c{create_home}\n")},
-            format!("cat --item KEN-H {worktree}/.git"):
+            format!("cat --item KEN-2134 {worktree}/.git"):
                 {"stdout": format!("gitdir: {git}/worktrees/lane\n")},
-            format!("cat --item KEN-H {marker}"): {"stdout": format!("{worktree}\n")},
-            format!("cat --item KEN-H {record}"):
+            format!("cat --item KEN-2134 {marker}"): {"stdout": format!("{worktree}\n")},
+            format!("cat --item KEN-2134 {record}"):
                 {"stdout": json!({"identity_file": format!("{git}/lane-host-pid"), "runtime": runtime}).to_string()},
-            format!("cat --item KEN-H {pi_root}/."):
+            format!("cat --item KEN-2134 {pi_root}/."):
                 {"exit": 1, "stderr": "cat: Is a directory\n"},
-            format!("cat --item KEN-H {pi_root}/settings.json"):
+            format!("cat --item KEN-2134 {pi_root}/settings.json"):
                 {"stdout": r#"{"compaction":{"enabled":true}}"#},
-            format!("cat --item KEN-H {worktree}/.pi/settings.json"): {"exit": 2},
-            format!("put --item KEN-H {git}/worktrees/lane/lane-refresh"): {},
-            format!("put --item KEN-H {git}/worktrees/lane/lane-read-only"): {},
+            format!("cat --item KEN-2134 {worktree}/.pi/settings.json"): {"exit": 2},
+            format!("put --item KEN-2134 {git}/worktrees/lane/lane-refresh"): {},
+            format!("put --item KEN-2134 {git}/worktrees/lane/lane-read-only"): {},
         }));
         std::fs::write(
             world.scripts.join("development-root"),
@@ -10060,14 +10066,14 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
         let report = effect_report(&world.runner.op_fleet(&request));
         let verbs = world.verbs();
         for verb in &verbs {
-            if verb == "cat --item KEN-H /"
-                || (home.is_some() && verb == "cat --item KEN-H .copilot/.")
+            if verb == "cat --item KEN-2134 /"
+                || (home.is_some() && verb == "cat --item KEN-2134 .copilot/.")
             {
                 continue;
             }
             if let Some(path) = verb
-                .strip_prefix("cat --item KEN-H ")
-                .or_else(|| verb.strip_prefix("put --item KEN-H "))
+                .strip_prefix("cat --item KEN-2134 ")
+                .or_else(|| verb.strip_prefix("put --item KEN-2134 "))
             {
                 assert!(Path::new(path).starts_with(&root), "{verb}");
             }
@@ -10104,11 +10110,11 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
                 json!({"skipDangerousModePermissionPrompt": true, "env": {"DISABLE_AUTO_COMPACT": "1"}})
             );
             assert!(
-                verbs.contains(&format!("cat --item KEN-H {record}")),
+                verbs.contains(&format!("cat --item KEN-2134 {record}")),
                 "{verbs:?}"
             );
             assert!(
-                verbs.contains(&"capture --item KEN-H".to_owned()),
+                verbs.contains(&"capture --item KEN-2134".to_owned()),
                 "{verbs:?}"
             );
         }
@@ -10137,17 +10143,17 @@ fn a_hosted_pi_lane_reads_through_its_read_path_and_matches_overrides_against_it
     let up = "../".repeat(Path::new(&worktree).join(".pi").components().count() - 1);
     let source = format!("{up}home/lane/.pi/agent/packages/@vanillagreen/pi-hooks");
     world.plant_detached("exec bash -c", json!({
-        format!("create --item KEN-H --repo o/r --harness pi --account {account}"):
+        format!("create --item KEN-2134 --repo o/r --harness pi --account {account}"):
             {"stdout": format!("ssh-target=lane.example\tpath={worktree}\tremote-prefix=exec bash -c\tpi-root={read_root}\tpi-home={home}\n")},
-        format!("cat --item KEN-H {read_root}/."):
+        format!("cat --item KEN-2134 {read_root}/."):
             {"exit": 1, "stderr": "cat: Is a directory\n"},
-        format!("cat --item KEN-H {read_root}/settings.json"):
+        format!("cat --item KEN-2134 {read_root}/settings.json"):
             {"stdout": json!({"compaction": {"enabled": false}, "packages": ["./packages/@vanillagreen/pi-hooks"]}).to_string()},
-        format!("cat --item KEN-H {carrier}/package.json"):
+        format!("cat --item KEN-2134 {carrier}/package.json"):
             {"stdout": json!({"version": "1.4.0", "pi": {"extensions": ["./extensions/hooks.ts", "./extensions/lane-mail-wake.ts"]}}).to_string()},
-        format!("cat --item KEN-H {carrier}/extensions/vocab.ts"):
+        format!("cat --item KEN-2134 {carrier}/extensions/vocab.ts"):
             {"stdout": "export const fields = { context_window: 0 };\n"},
-        format!("cat --item KEN-H {worktree}/.pi/settings.json"):
+        format!("cat --item KEN-2134 {worktree}/.pi/settings.json"):
             {"stdout": json!({"packages": [{"source": source, "autoload": false, "extensions": ["-extensions/lane-mail-wake.ts"]}]}).to_string()},
     }));
     std::fs::write(
@@ -10171,7 +10177,7 @@ fn a_hosted_pi_lane_reads_through_its_read_path_and_matches_overrides_against_it
     assert_eq!(server.panes().len(), panes_before, "no window");
     let verbs = world.verbs();
     assert!(
-        verbs.contains(&format!("cat --item KEN-H {carrier}/package.json")),
+        verbs.contains(&format!("cat --item KEN-2134 {carrier}/package.json")),
         "the carrier read through the read path: {verbs:?}"
     );
     assert!(
@@ -10191,7 +10197,7 @@ fn a_hosted_launch_preserves_a_failed_boundary_probe_before_account_files() {
         request["harness"] = json!(harness);
         request["model"] = json!(model);
         world.plant_detached("exec true", json!({
-            format!("create --item KEN-H --repo o/r --harness {harness} --account {account}"):
+            format!("create --item KEN-2134 --repo o/r --harness {harness} --account {account}"):
                 {"stdout": format!("ssh-target=lane.example\tpath={}\tremote-prefix=exec true\n", world.host())},
         }));
         let report = effect_report(
@@ -10229,7 +10235,7 @@ fn a_hosted_create_that_kept_the_tree_unrebased_opens_and_tells_the_lane() {
         commit_files(&world.host_path, &[("shared.txt", "item\n")]);
         commit_files(&world.source(), &[("shared.txt", "moved base\n")]);
         let brief = dir.path().join("brief.md");
-        std::fs::write(&brief, "/orch start KEN-H\n").unwrap();
+        std::fs::write(&brief, "/orch start KEN-2134\n").unwrap();
         let mut request = world.request();
         request["brief_file"] = json!(brief.display().to_string());
         let report = effect_report(&world.runner.op_fleet(&request));
@@ -10253,7 +10259,7 @@ fn a_hosted_create_that_kept_the_tree_unrebased_opens_and_tells_the_lane() {
             ssh.contains("not rebased onto the base branch. The restack is yours to run."),
             "{case}: the lane is told its tree is kept unrebased: {ssh}"
         );
-        effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+        effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
     }
     let cases = [(
         "on the wait",
@@ -10270,16 +10276,17 @@ fn a_hosted_create_that_kept_the_tree_unrebased_opens_and_tells_the_lane() {
         let mut answers: Value =
             serde_json::from_str(&std::fs::read_to_string(&answers_path).unwrap()).unwrap();
         let account = world.runner.state_dir().display().to_string();
-        answers[format!("create --item KEN-H --repo o/r --harness claude --account {account}")] = json!({
+        answers
+            [format!("create --item KEN-2134 --repo o/r --harness claude --account {account}")] = json!({
             "exit": exit,
             "stdout": format!("ssh-target=lane.example\tpath={}\tremote-prefix=exec bash -c{fields}\n", world.host())
         });
         if let Some(stdout) = waited {
-            answers["wait --item KEN-H"] = json!({"stdout": stdout});
+            answers["wait --item KEN-2134"] = json!({"stdout": stdout});
         }
         std::fs::write(&answers_path, answers.to_string()).unwrap();
         let brief = dir.path().join("brief.md");
-        std::fs::write(&brief, "/orch start KEN-H\n").unwrap();
+        std::fs::write(&brief, "/orch start KEN-2134\n").unwrap();
         let mut request = world.request();
         request["brief_file"] = json!(brief.display().to_string());
         let report = effect_report(&world.runner.op_fleet(&request));
@@ -10297,7 +10304,7 @@ fn a_hosted_create_that_kept_the_tree_unrebased_opens_and_tells_the_lane() {
             world
                 .calls()
                 .iter()
-                .any(|call| call.ends_with(" wait --item KEN-H")),
+                .any(|call| call.ends_with(" wait --item KEN-2134")),
             waited.is_some(),
             "{case}: a wait is asked only after a preparing create"
         );
@@ -10306,7 +10313,7 @@ fn a_hosted_create_that_kept_the_tree_unrebased_opens_and_tells_the_lane() {
             ssh.contains("not rebased onto the base branch. The restack is yours to run."),
             "{case}: the lane is told its tree is kept unrebased: {ssh}"
         );
-        effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+        effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
     }
 }
 
@@ -10383,7 +10390,8 @@ fn a_hosted_launch_keeps_the_stderr_of_the_create_that_answered() {
         let mut answers: Value =
             serde_json::from_str(&std::fs::read_to_string(&answers_path).unwrap()).unwrap();
         let account = world.runner.state_dir().display().to_string();
-        answers[format!("create --item KEN-H --repo o/r --harness claude --account {account}")]["stderr"] =
+        answers
+            [format!("create --item KEN-2134 --repo o/r --harness claude --account {account}")]["stderr"] =
             json!(stderr);
         std::fs::write(&answers_path, answers.to_string()).unwrap();
         let out = world.runner.run(&[
@@ -10429,7 +10437,7 @@ fn a_hosted_launch_keeps_the_stderr_of_the_create_that_answered() {
             assert_eq!(kept["create_stderr"], lines, "{case}: {replay}");
             assert_eq!(kept["create_stderr_elided"], elided, "{case}: {replay}");
         }
-        let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+        let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
         let ended = launch(&world);
         if outcome == "unconfirmed" {
             assert_eq!(
@@ -10509,13 +10517,13 @@ fn a_hosted_create_whose_answer_is_lost_holds_its_launch_until_a_close_confirms_
     );
     assert_eq!(server.panes().len(), panes_before, "no window opened");
 
-    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert_eq!(lane()["status"], "done");
     let after = calls();
     let close = after
         .iter()
-        .position(|l| l == "close --item KEN-H --preserve-branch");
+        .position(|l| l == "close --item KEN-2134 --preserve-branch");
     let absent = closed["intent"]["observation"]["host_close"]
         .as_str()
         .is_some_and(|line| line.starts_with("closed=absent "));
@@ -10546,7 +10554,7 @@ fn a_hosted_create_whose_answer_is_lost_holds_its_launch_until_a_close_confirms_
     let again = effect_report(&world.runner.op_fleet(&request));
     assert_eq!(again["intent"]["outcome"], "confirmed", "{again}");
     assert_eq!(creates(), 3, "{:?}", calls());
-    effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+    effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
 }
 
 #[test]
@@ -10570,7 +10578,7 @@ fn a_hosted_lane_whose_runtime_is_unbuilt_is_refused_before_any_window() {
         world
             .calls()
             .iter()
-            .any(|c| c.ends_with("put --item KEN-H /srv/clone/.git/lane-mail/ken-h")),
+            .any(|c| c.ends_with("put --item KEN-2134 /srv/clone/.git/lane-mail/ken-2134")),
         "the marker the host lacked was put before the record was read: {:?}",
         world.calls()
     );
@@ -10600,7 +10608,7 @@ fn a_hosted_launch_states_its_refresh_and_read_only_records_before_any_window() 
             "read-only record unput",
             true,
             false,
-            json!({format!("put --item KEN-H {read_only}"): {"exit": 1, "stderr": "put-failed\n"}}),
+            json!({format!("put --item KEN-2134 {read_only}"): {"exit": 1, "stderr": "put-failed\n"}}),
             Err("marker-failed path=/srv/clone/.git/worktrees/lane/lane-read-only "),
         ),
     ];
@@ -10664,7 +10672,7 @@ const DETACHED_CAPABILITIES: &str = "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfile
 /// A Claude screen at its composer, which the one screen judge reads idle.
 const CLAUDE_AT_COMPOSER: &str = "❯ do the thing\n● Done.\n\n❯\u{a0}\n  ? for shortcuts\n";
 /// The viewer command the planted provider's `viewer-prefix` answers.
-const VIEWER_LINE: &str = "fleet-broker attach KEN-H --viewer";
+const VIEWER_LINE: &str = "fleet-broker attach KEN-2134 --viewer";
 const VIEWER_PROMPT: &str = "viewer-ready$";
 
 /// The panes of the server that `before` did not list.
@@ -10726,14 +10734,15 @@ impl HostedLaunch {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let account = self.runner.state_dir().display().to_string();
         answers["capabilities"] = json!({"stdout": DETACHED_CAPABILITIES});
-        answers[format!("create --item KEN-H --repo o/r --harness claude --account {account}")] = json!({
+        answers
+            [format!("create --item KEN-2134 --repo o/r --harness claude --account {account}")] = json!({
             "stdout": format!("ssh-target=lane.example\tpath={}\tremote-prefix={prefix}\n", self.host())
         });
-        answers["status --item KEN-H --harness claude"] = json!({"stdout": "running\n"});
-        answers["capture --item KEN-H"] = json!({"stdout": CLAUDE_AT_COMPOSER});
-        answers["stop --item KEN-H --harness claude"] =
-            json!({"stdout": "stopped item=KEN-H processes=1\n"});
-        answers["viewer-prefix --item KEN-H"] = json!({"stdout": format!("{VIEWER_LINE}\n")});
+        answers["status --item KEN-2134 --harness claude"] = json!({"stdout": "running\n"});
+        answers["capture --item KEN-2134"] = json!({"stdout": CLAUDE_AT_COMPOSER});
+        answers["stop --item KEN-2134 --harness claude"] =
+            json!({"stdout": "stopped item=KEN-2134 processes=1\n"});
+        answers["viewer-prefix --item KEN-2134"] = json!({"stdout": format!("{VIEWER_LINE}\n")});
         for (key, answer) in more.as_object().unwrap() {
             answers[key] = answer.clone();
         }
@@ -10799,7 +10808,7 @@ fn a_pane_verb_launch_runs_the_prefix_detached_and_opens_its_viewer_window_untyp
         world.host(),
         "the worktree the host named"
     );
-    assert_eq!(lane["window"], "fleet:KEN-H", "the lane's name");
+    assert_eq!(lane["window"], "fleet:KEN-2134", "the lane's name");
     let opened = new_panes(&server, &panes_before);
     assert_eq!(opened.len(), 1, "one window opened: {opened:?}");
     let pane = &opened[0];
@@ -10837,20 +10846,20 @@ fn a_pane_verb_launch_runs_the_prefix_detached_and_opens_its_viewer_window_untyp
     assert_eq!(
         verbs[verbs.len() - 8..],
         [
-            "cat --item KEN-H /srv/clone/.git/lane-launch/ken-h.json".to_owned(),
-            format!("put --item KEN-H {HOST_GIT_DIR}/lane-refresh"),
-            format!("put --item KEN-H {HOST_GIT_DIR}/lane-read-only"),
-            format!("cat --item KEN-H {host}/tmp/lane-mail/KEN-H/session-rows.jsonl"),
-            "touch --item KEN-H".to_owned(),
-            "status --item KEN-H --harness claude".to_owned(),
-            "capture --item KEN-H".to_owned(),
-            "viewer-prefix --item KEN-H".to_owned(),
+            "cat --item KEN-2134 /srv/clone/.git/lane-launch/ken-2134.json".to_owned(),
+            format!("put --item KEN-2134 {HOST_GIT_DIR}/lane-refresh"),
+            format!("put --item KEN-2134 {HOST_GIT_DIR}/lane-read-only"),
+            format!("cat --item KEN-2134 {host}/tmp/lane-mail/KEN-2134/session-rows.jsonl"),
+            "touch --item KEN-2134".to_owned(),
+            "status --item KEN-2134 --harness claude".to_owned(),
+            "capture --item KEN-2134".to_owned(),
+            "viewer-prefix --item KEN-2134".to_owned(),
         ],
         "the launch record verified and the lane's records stated, the harness read through the provider, then its viewer asked: {verbs:?}"
     );
     assert_eq!(
         verbs[1],
-        format!("create --item KEN-H --repo o/r --harness claude --account {account}")
+        format!("create --item KEN-2134 --repo o/r --harness claude --account {account}")
     );
     assert!(!verbs.iter().any(|v| v.starts_with("stop ")), "{verbs:?}");
     let ssh = std::fs::read_to_string(world.tools.join("ssh.log")).unwrap();
@@ -10888,29 +10897,29 @@ fn a_pane_verb_viewer_prefix_answers_as_the_release_did() {
         ("no viewer verb", json!({"exit": 2}), None, None),
         (
             "refused",
-            json!({"exit": 1, "stderr": "lane-host-fixture: viewer-window-pending item=KEN-H\nlane-host-fixture: viewer-refused item=KEN-H fix=retry-viewer\n"}),
+            json!({"exit": 1, "stderr": "lane-host-fixture: viewer-window-pending item=KEN-2134\nlane-host-fixture: viewer-refused item=KEN-2134 fix=retry-viewer\n"}),
             None,
             Some(
-                "host-viewer-failed item=KEN-H exit=1 lane-host-fixture: viewer-refused item=KEN-H fix=retry-viewer",
+                "host-viewer-failed item=KEN-2134 exit=1 lane-host-fixture: viewer-refused item=KEN-2134 fix=retry-viewer",
             ),
         ),
         (
             "empty",
             json!({"stdout": "\n"}),
             None,
-            Some("host-viewer-invalid item=KEN-H"),
+            Some("host-viewer-invalid item=KEN-2134"),
         ),
         (
             "two lines",
-            json!({"stdout": "fleet-broker attach\nKEN-H\n"}),
+            json!({"stdout": "fleet-broker attach\nKEN-2134\n"}),
             None,
-            Some("host-viewer-invalid item=KEN-H"),
+            Some("host-viewer-invalid item=KEN-2134"),
         ),
         (
             "window hook failed",
             json!({"stdout": format!("{VIEWER_LINE}\n")}),
             Some(hook_fails),
-            Some("viewer-window-failed item=KEN-H cause=tmux-refused"),
+            Some("viewer-window-failed item=KEN-2134 cause=tmux-refused"),
         ),
     ];
     for (case, viewer, config, cause) in cases {
@@ -10925,7 +10934,10 @@ fn a_pane_verb_viewer_prefix_answers_as_the_release_did() {
         };
         let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
         let world = HostedLaunch::new(&server, dir.path(), record);
-        world.plant_detached("exec true", json!({"viewer-prefix --item KEN-H": viewer}));
+        world.plant_detached(
+            "exec true",
+            json!({"viewer-prefix --item KEN-2134": viewer}),
+        );
         let panes_before = server.panes();
         let report = effect_report(&world.runner.op_fleet(&world.request()));
         let verbs = world.verbs();
@@ -10954,7 +10966,7 @@ fn a_pane_verb_viewer_prefix_answers_as_the_release_did() {
                 );
                 assert_eq!(
                     verbs.last().map(String::as_str),
-                    Some("stop --item KEN-H --harness claude"),
+                    Some("stop --item KEN-2134 --harness claude"),
                     "{case}: {verbs:?}"
                 );
                 assert!(opened.is_empty(), "{case}: no window left: {opened:?}");
@@ -10980,19 +10992,19 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
         (
             "harness exited",
             "exec true",
-            json!({"status --item KEN-H --harness claude": {"stdout": "exited\n"}}),
+            json!({"status --item KEN-2134 --harness claude": {"stdout": "exited\n"}}),
             "host-harness-exited",
         ),
         (
             "capture failed",
             "exec true",
-            json!({"capture --item KEN-H": {"exit": 1}}),
-            "host-capture-failed item=KEN-H",
+            json!({"capture --item KEN-2134": {"exit": 1}}),
+            "host-capture-failed item=KEN-2134",
         ),
         (
             "never up",
             "exec true",
-            json!({"capture --item KEN-H": {"stdout": "starting\n"}}),
+            json!({"capture --item KEN-2134": {"stdout": "starting\n"}}),
             "host-harness-unconfirmed",
         ),
     ];
@@ -11014,7 +11026,7 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
         let verbs = world.verbs();
         assert_eq!(
             verbs.last().map(String::as_str),
-            Some("stop --item KEN-H --harness claude"),
+            Some("stop --item KEN-2134 --harness claude"),
             "{case}: {verbs:?}"
         );
         assert_eq!(report["lane"]["status"], "stopped", "{case}");
@@ -11040,8 +11052,8 @@ fn a_pane_verb_launch_whose_stop_is_unanswered_holds_its_slot() {
     world.plant_detached(
         "exec true",
         json!({
-            "capture --item KEN-H": {"exit": 1},
-            "stop --item KEN-H --harness claude": {"exit": 255},
+            "capture --item KEN-2134": {"exit": 1},
+            "stop --item KEN-2134 --harness claude": {"exit": 255},
         }),
     );
     let report = effect_report(&world.runner.op_fleet(&world.request()));
@@ -11113,7 +11125,7 @@ fn a_pane_verb_lane_launched_is_read_and_closed_through_its_provider() {
         state.join("linear.json"),
         json!({
             "issues bulk-get": {"body": {"issues": {"nodes": [
-                {"identifier": "KEN-H", "state": {"type": "completed"}, "description": "", "children": {"nodes": []}}
+                {"identifier": "KEN-2134", "state": {"type": "completed"}, "description": "", "children": {"nodes": []}}
             ]}}},
             "graphql BoxItem": {"body": {"issue": {"description": "", "state": {"name": "Done", "type": "completed"}}}},
         })
@@ -11132,9 +11144,9 @@ fn a_pane_verb_lane_launched_is_read_and_closed_through_its_provider() {
     // second capture is `lane status`'s. The lane's mailbox on its host is
     // empty: each of its files is absent there, the host answering.
     let mut answers = json!({
-        "status --item KEN-H --harness claude#4": {"stdout": "exited\n"},
-        "capture --item KEN-H#2": {"stdout": "❯ do the thing\n✻ Working… (esc to interrupt)\n"},
-        "close --item KEN-H": {"stdout": "kept=none\n"},
+        "status --item KEN-2134 --harness claude#4": {"stdout": "exited\n"},
+        "capture --item KEN-2134#2": {"stdout": "❯ do the thing\n✻ Working… (esc to interrupt)\n"},
+        "close --item KEN-2134": {"stdout": "kept=none\n"},
         "list": {"stdout": ""},
     });
     for file in [
@@ -11144,7 +11156,7 @@ fn a_pane_verb_lane_launched_is_read_and_closed_through_its_provider() {
         "to-lane.cursor.lock",
     ] {
         answers[format!(
-            "cat --item KEN-H {}/tmp/lane-mail/KEN-H/{file}",
+            "cat --item KEN-2134 {}/tmp/lane-mail/KEN-2134/{file}",
             world.host()
         )] = json!({"exit": 2});
     }
@@ -11170,21 +11182,21 @@ fn a_pane_verb_lane_launched_is_read_and_closed_through_its_provider() {
     await_named(&server, &viewer, "claude");
 
     let read_from = world.verbs().len();
-    let status = reply(&world.runner.run(&["lane", "status", "--item", "KEN-H"]));
+    let status = reply(&world.runner.run(&["lane", "status", "--item", "KEN-2134"]));
     assert_eq!(status["result"]["state"], "working", "{status}");
     let read = world.verbs()[read_from..].to_vec();
     assert_eq!(
         read[..3],
         [
             "capabilities".to_owned(),
-            "status --item KEN-H --harness claude".to_owned(),
-            "capture --item KEN-H".to_owned(),
+            "status --item KEN-2134 --harness claude".to_owned(),
+            "capture --item KEN-2134".to_owned(),
         ],
         "the watch's read through the provider: {read:?}"
     );
     assert!(
         read.contains(&format!(
-            "cat --item KEN-H {}/tmp/items/KEN-H/workflow-state-KEN-H.json",
+            "cat --item KEN-2134 {}/tmp/items/KEN-2134/workflow-state-KEN-2134.json",
             world.host()
         )),
         "the lane's files read under the worktree the host named: {read:?}"
@@ -11193,20 +11205,22 @@ fn a_pane_verb_lane_launched_is_read_and_closed_through_its_provider() {
     let closed = reply(
         &world
             .runner
-            .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+            .op_fleet(&json!({"op": "close-lane", "item": "KEN-2134"})),
     );
     assert_eq!(closed["result"]["word"], "closed", "{closed}");
     assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done");
     let verbs = world.verbs();
     let stop = verbs
         .iter()
-        .position(|v| v == "stop --item KEN-H --harness claude")
+        .position(|v| v == "stop --item KEN-2134 --harness claude")
         .unwrap_or_else(|| panic!("the provider's stop: {verbs:?}"));
     assert!(
         verbs[stop + 1..]
             .iter()
-            .any(|v| v == "status --item KEN-H --harness claude")
-            && verbs[stop + 1..].iter().any(|v| v == "close --item KEN-H"),
+            .any(|v| v == "status --item KEN-2134 --harness claude")
+            && verbs[stop + 1..]
+                .iter()
+                .any(|v| v == "close --item KEN-2134"),
         "read exited, then the sandbox closed: {verbs:?}"
     );
     let close = world.runner.fleet()["intents"]
@@ -11241,8 +11255,8 @@ fn an_exited_pane_verb_lane_holding_its_viewer_closes_on_its_exit() {
     world.plant_detached(
         "exec true",
         json!({
-            "status --item KEN-H --harness claude#2": {"stdout": "exited\n"},
-            "close --item KEN-H": {"stdout": "kept=none\n"},
+            "status --item KEN-2134 --harness claude#2": {"stdout": "exited\n"},
+            "close --item KEN-2134": {"stdout": "kept=none\n"},
             "list": {"stdout": ""},
         }),
     );
@@ -11252,7 +11266,7 @@ fn an_exited_pane_verb_lane_holding_its_viewer_closes_on_its_exit() {
     let closed = reply(
         &world
             .runner
-            .op_fleet(&json!({"op": "close-owned-resources", "item": "KEN-H"})),
+            .op_fleet(&json!({"op": "close-owned-resources", "item": "KEN-2134"})),
     );
     assert_eq!(closed["ok"], true, "{closed}");
     let close = world.runner.fleet()["intents"]
@@ -11358,7 +11372,7 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             "to-lane.cursor.lock",
         ] {
             answers[format!(
-                "cat --item KEN-H {}/tmp/lane-mail/KEN-H/{file}",
+                "cat --item KEN-2134 {}/tmp/lane-mail/KEN-2134/{file}",
                 world.host()
             )] = json!({"exit": 2});
         }
@@ -11371,15 +11385,15 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             std::fs::write(mail.join("ask.txt"), "which base").unwrap();
             let out = program(lane_mail())
                 .current_dir(&mail)
-                .args(["ask", "--item", "KEN-H", "--file"])
+                .args(["ask", "--item", "KEN-2134", "--file"])
                 .arg(mail.join("ask.txt"))
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{}", stderr(&out));
             for file in ["to-overseer.jsonl", "to-overseer.jsonl.numbering"] {
-                let written = mail.join("tmp/lane-mail/KEN-H").join(file);
+                let written = mail.join("tmp/lane-mail/KEN-2134").join(file);
                 answers[format!(
-                    "cat --item KEN-H {}/tmp/lane-mail/KEN-H/{file}",
+                    "cat --item KEN-2134 {}/tmp/lane-mail/KEN-2134/{file}",
                     world.host()
                 )] = match std::fs::read_to_string(written) {
                     Ok(text) => json!({"stdout": text}),
@@ -11402,7 +11416,7 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
         // The harness reads running at the close's first read, then exited at
         // every read after the provider's stop where the row's provider
         // answers it.
-        let status = "status --item KEN-H --harness claude";
+        let status = "status --item KEN-2134 --harness claude";
         let from = world.verbs().len();
         let read = world.verbs().iter().filter(|v| *v == status).count();
         let mut answers = answers;
@@ -11413,12 +11427,12 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             }
         }
         if row.working {
-            answers["capture --item KEN-H"] =
+            answers["capture --item KEN-2134"] =
                 json!({"stdout": "❯ do the thing\n✻ Working… (esc to interrupt)\n"});
         }
         world.plant_detached("exec true", answers);
 
-        let mut request = json!({"op": "close-owned-resources", "item": "KEN-H"});
+        let mut request = json!({"op": "close-owned-resources", "item": "KEN-2134"});
         if let Some(interrupt) = row.interrupt {
             request["no_landing"] =
                 json!({"reason": "model-switch", "source": "overseer", "interrupt": interrupt});
@@ -11438,10 +11452,10 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
         );
         let stop = verbs
             .iter()
-            .position(|v| v == "stop --item KEN-H --harness claude");
+            .position(|v| v == "stop --item KEN-2134 --harness claude");
         assert_eq!(stop.is_some(), row.stops, "{}: {verbs:?}", row.name);
         assert!(
-            !verbs.iter().any(|v| v == "close --item KEN-H"),
+            !verbs.iter().any(|v| v == "close --item KEN-2134"),
             "{}: the sandbox is the lane's still: {verbs:?}",
             row.name
         );
@@ -11507,7 +11521,7 @@ fn a_hosted_relaunch_asks_the_provider_to_reuse_its_worktree() {
         "item\n",
         "the first launch's work stands in the reused tree"
     );
-    effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+    effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
 }
 
 /// A relaunch of a lane whose last pause is its park brings its stopped
@@ -11522,14 +11536,14 @@ fn a_parked_hosted_relaunch_starts_its_sandbox_before_its_create() {
     for (case, start, outcome) in [
         (
             "started",
-            json!({"stdout": "sandbox-started item=KEN-H\n"}),
+            json!({"stdout": "sandbox-started item=KEN-2134\n"}),
             "confirmed",
         ),
         ("refused", json!({"exit": 1}), "failed"),
         ("unparsed", json!({"stdout": "started\n"}), "failed"),
         (
             "item unknown",
-            json!({"exit": 1, "stderr": "lane-host-daytona: item-unknown item=KEN-H fix=\"lane-host-daytona list\"\n"}),
+            json!({"exit": 1, "stderr": "lane-host-daytona: item-unknown item=KEN-2134 fix=\"lane-host-daytona list\"\n"}),
             "confirmed",
         ),
     ] {
@@ -11538,7 +11552,7 @@ fn a_parked_hosted_relaunch_starts_its_sandbox_before_its_create() {
         let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
         let world = HostedLaunch::new(&server, dir.path(), record);
         let mut fleet = world.runner.fleet();
-        let mut prior = lane("KEN-H", "parked", &world.runner, Value::Null);
+        let mut prior = lane("KEN-2134", "parked", &world.runner, Value::Null);
         prior["host"] = json!(world.provider());
         prior["kind"] = json!("ssh");
         prior["launched_at"] = json!("2026-01-29T15:20:00Z");
@@ -11557,9 +11571,10 @@ fn a_parked_hosted_relaunch_starts_its_sandbox_before_its_create() {
             .unwrap()
             .to_owned();
         answers["capabilities"]["stdout"] = json!(line.replace("park=none", "park=verb"));
-        answers["start --item KEN-H"] = start;
+        answers["start --item KEN-2134"] = start;
         let created = json!({"stdout": format!("ssh-target=lane.example\tpath={host}\tremote-prefix=exec bash -c\n")});
-        let create = format!("create --item KEN-H --repo o/r --harness claude --account {account}");
+        let create =
+            format!("create --item KEN-2134 --repo o/r --harness claude --account {account}");
         answers[format!("{create} --relaunch")] = created.clone();
         if case == "item unknown" {
             answers[create.as_str()] = created;
@@ -11575,12 +11590,12 @@ fn a_parked_hosted_relaunch_starts_its_sandbox_before_its_create() {
         let at = |verb: &str| {
             calls
                 .iter()
-                .position(|c| c.contains(&format!(" {verb} --item KEN-H")))
+                .position(|c| c.contains(&format!(" {verb} --item KEN-2134")))
         };
         assert!(at("start").is_some(), "{case}: {calls:?}");
         let fresh = calls
             .iter()
-            .any(|c| c.contains(" create --item KEN-H") && !c.ends_with(" --relaunch"));
+            .any(|c| c.contains(" create --item KEN-2134") && !c.ends_with(" --relaunch"));
         assert_eq!(fresh, case == "item unknown", "{case}: {calls:?}");
         let observation = &report["intent"]["observation"];
         match outcome {
@@ -11621,7 +11636,7 @@ fn a_parked_hosted_relaunch_starts_its_sandbox_before_its_create() {
                 }
             }
         }
-        effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+        effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
     }
 }
 
@@ -11645,7 +11660,7 @@ fn a_relaunch_after_a_no_landing_close_starts_the_standing_sandbox_before_its_cr
     let rows = [
         Row {
             name: "standing",
-            list: json!({"stdout": "o/r/KEN-H\tstarted\t3m\tlane-o-r-ken-h\n"}),
+            list: json!({"stdout": "o/r/KEN-2134\tstarted\t3m\tlane-o-r-ken-2134\n"}),
             outcome: "confirmed",
             starts: true,
             creates: true,
@@ -11684,7 +11699,7 @@ fn a_relaunch_after_a_no_landing_close_starts_the_standing_sandbox_before_its_cr
             "to-lane.cursor.lock",
         ] {
             answers[format!(
-                "cat --item KEN-H {}/tmp/lane-mail/KEN-H/{file}",
+                "cat --item KEN-2134 {}/tmp/lane-mail/KEN-2134/{file}",
                 world.host()
             )] = json!({"exit": 2});
         }
@@ -11698,7 +11713,7 @@ fn a_relaunch_after_a_no_landing_close_starts_the_standing_sandbox_before_its_cr
 
         // The recovery close: the harness reads exited after the provider's
         // stop, and the sandbox is kept.
-        let status = "status --item KEN-H --harness claude";
+        let status = "status --item KEN-2134 --harness claude";
         let reads = |world: &HostedLaunch| world.verbs().iter().filter(|v| *v == status).count();
         let read = reads(&world);
         answers[format!("{status}#{}", read + 1)] = json!({"stdout": "running\n"});
@@ -11708,7 +11723,7 @@ fn a_relaunch_after_a_no_landing_close_starts_the_standing_sandbox_before_its_cr
         world.plant_detached("exec true", answers.clone());
         let closed = effect_report(&world.runner.op_fleet(&json!({
             "op": "close-owned-resources",
-            "item": "KEN-H",
+            "item": "KEN-2134",
             "no_landing": {"reason": "handoff", "source": "overseer", "interrupt": true},
         })));
         assert_eq!(
@@ -11734,20 +11749,20 @@ fn a_relaunch_after_a_no_landing_close_starts_the_standing_sandbox_before_its_cr
             "stdout": format!("ssh-target=lane.example\tpath={}\tremote-prefix=exec true\n", world.host())
         });
         answers[format!(
-            "create --item KEN-H --repo o/r --harness claude --account {account} --relaunch"
+            "create --item KEN-2134 --repo o/r --harness claude --account {account} --relaunch"
         )] = json!({
-            "after": "start --item KEN-H",
+            "after": "start --item KEN-2134",
             "unmet": {"exit": 75},
             "stdout": created["stdout"],
         });
         if !row.starts {
             answers[format!(
-                "create --item KEN-H --repo o/r --harness claude --account {account} --relaunch"
+                "create --item KEN-2134 --repo o/r --harness claude --account {account} --relaunch"
             )] = created;
         }
         answers["list"] = row.list;
-        answers["start --item KEN-H"] = json!({"stdout": "sandbox-started item=KEN-H\n"});
-        answers["cat --item KEN-H /srv/clone/.git/lane-mail/ken-h"] =
+        answers["start --item KEN-2134"] = json!({"stdout": "sandbox-started item=KEN-2134\n"});
+        answers["cat --item KEN-2134 /srv/clone/.git/lane-mail/ken-2134"] =
             json!({"stdout": format!("{}\n", world.host())});
         world.plant_detached("exec true", answers);
         let report = effect_report(&world.runner.op_fleet(&world.request()));
@@ -11798,9 +11813,9 @@ fn a_relaunch_after_a_no_landing_close_starts_the_standing_sandbox_before_its_cr
 /// nothing.
 #[test]
 fn a_failed_host_create_records_the_provider_s_refusal_line() {
-    let notices = "lane-host-fixture: gh-token-rotated lane=lane-ken-h source=app\n\
+    let notices = "lane-host-fixture: gh-token-rotated lane=lane-ken-2134 source=app\n\
                    lane-host-fixture: credit-low balance=3\n";
-    let refusal = "lane-host-fixture: create-preparation-failed item=KEN-H fix=retry-create";
+    let refusal = "lane-host-fixture: create-preparation-failed item=KEN-2134 fix=retry-create";
     for (case, stderr, line) in [
         ("refusal last", format!("{notices}{refusal}\n"), refusal),
         (
@@ -11811,7 +11826,7 @@ fn a_failed_host_create_records_the_provider_s_refusal_line() {
         (
             "no fix= line",
             notices.to_owned(),
-            "lane-host-fixture: gh-token-rotated lane=lane-ken-h source=app",
+            "lane-host-fixture: gh-token-rotated lane=lane-ken-2134 source=app",
         ),
         ("stderr empty", String::new(), "stderr=empty"),
     ] {
@@ -11823,7 +11838,8 @@ fn a_failed_host_create_records_the_provider_s_refusal_line() {
         let path = world.scripts.join("lane-host.json");
         let mut answers: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        answers[format!("create --item KEN-H --repo o/r --harness claude --account {account}")] =
+        answers
+            [format!("create --item KEN-2134 --repo o/r --harness claude --account {account}")] =
             json!({"exit": 1, "stderr": stderr});
         std::fs::write(&path, serde_json::to_string(&answers).unwrap()).unwrap();
         let report = effect_report(&world.runner.op_fleet(&world.request()));
@@ -11883,7 +11899,7 @@ fn a_shipped_ssh_relaunch_records_the_failed_step_s_refusal_over_its_sync_output
                 .is_some_and(|recorded| recorded.starts_with(&cause)),
             "{case}: {report}"
         );
-        effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+        effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
     }
 }
 
@@ -11904,7 +11920,7 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
         let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
         let world = HostedLaunch::new(&server, dir.path(), record);
         let mut fleet = world.runner.fleet();
-        let mut prior = lane("KEN-H", "parked", &world.runner, Value::Null);
+        let mut prior = lane("KEN-2134", "parked", &world.runner, Value::Null);
         prior["host"] = json!(world.provider());
         prior["kind"] = json!("ssh");
         prior["checkout"] = json!(world.runner.state_dir().display().to_string());
@@ -11925,17 +11941,17 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
         )
         .unwrap();
         // The provider is asked directly here, so its parent is the asker.
-        answers["start --item KEN-H"] = if case == "cut inside its start" {
-            answers[format!("cat --item KEN-H {account}/tmp/lane-status-KEN-H.md")] =
+        answers["start --item KEN-2134"] = if case == "cut inside its start" {
+            answers[format!("cat --item KEN-2134 {account}/tmp/lane-status-KEN-2134.md")] =
                 json!({"stdout": "Step: start\n"});
             json!({"kill_ancestor": 1})
         } else {
-            json!({"stdout": "sandbox-started item=KEN-H\n"})
+            json!({"stdout": "sandbox-started item=KEN-2134\n"})
         };
         answers[format!(
-            "create --item KEN-H --repo o/r --harness claude --account {account} --relaunch"
-        )] = json!({"exit": 1, "stderr": "lane-host-ssh: create-failed item=KEN-H\n"});
-        answers["close --item KEN-H"] = json!({"stdout": "kept=none\n"});
+            "create --item KEN-2134 --repo o/r --harness claude --account {account} --relaunch"
+        )] = json!({"exit": 1, "stderr": "lane-host-ssh: create-failed item=KEN-2134\n"});
+        answers["close --item KEN-2134"] = json!({"stdout": "kept=none\n"});
         answers["list"] = json!({"stdout": ""});
         std::fs::write(
             world.scripts.join("lane-host.json"),
@@ -11975,7 +11991,7 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
         assert_eq!(lane_now()["status"], "stopped", "{case}");
         assert_eq!(lane_now()["sandbox"], "standing", "{case}: {}", lane_now());
         assert_eq!(charges(), json!({ canon.clone(): 1 }), "{case}");
-        let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+        let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{case}: {closed}");
         assert!(
             world.calls().iter().any(|c| c.ends_with(" list")),
@@ -12002,8 +12018,8 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
 /// is never asked.
 #[test]
 fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_ran() {
-    const STOPPED: &str = "o/r/KEN-H\tstopped\t-\tlane.example\n";
-    const RUNNING: &str = "o/r/KEN-H\trunning\t-\tlane.example\n";
+    const STOPPED: &str = "o/r/KEN-2134\tstopped\t-\tlane.example\n";
+    const RUNNING: &str = "o/r/KEN-2134\trunning\t-\tlane.example\n";
     const OTHER: &str = "provider-b";
     /// How the close ends: no box read and the provider's close; the box
     /// read and the provider's close over a sandbox listed gone; or the box
@@ -12019,11 +12035,11 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
         Nothing,
         Confirmed,
     }
-    let refused = json!({"exit": 1, "stderr": "lane-host-ssh: create-failed item=KEN-H\n"});
+    let refused = json!({"exit": 1, "stderr": "lane-host-ssh: create-failed item=KEN-2134\n"});
     let owned = json!({"exit": 75});
-    let busy = json!({"exit": 75, "stderr": "lane-host-ssh: ownership-busy item=KEN-H\n"});
+    let busy = json!({"exit": 75, "stderr": "lane-host-ssh: ownership-busy item=KEN-2134\n"});
     let mismatch =
-        json!({"exit": 2, "stderr": "lane-host-ssh: repo-mismatch item=KEN-H repo=o/r\n"});
+        json!({"exit": 2, "stderr": "lane-host-ssh: repo-mismatch item=KEN-2134 repo=o/r\n"});
     // Each launch: the host it names, whether it drops its account, and its
     // create's answer (an accepted create's preparation fails at `wait`).
     let accepted = || Value::Null;
@@ -12124,13 +12140,13 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
             // stopped, as a keep leaves it.
             let line = format!("ssh-target=lane.example\tpath={host}\tremote-prefix=exec bash -c");
             let first_create =
-                format!("create --item KEN-H --repo o/r --harness claude --account {account}");
+                format!("create --item KEN-2134 --repo o/r --harness claude --account {account}");
             answer(&|answers| {
                 answers[first_create.as_str()] =
                     json!({"exit": 75, "stdout": format!("{line}\tstate=preparing\n")});
                 answers[format!("{first_create} --relaunch")] =
                     json!({"stdout": format!("{line}\n")});
-                answers["wait --item KEN-H"] = json!({"exit": 1});
+                answers["wait --item KEN-2134"] = json!({"exit": 1});
             });
             let first = effect_report(&world.runner.op_fleet(&world.request()));
             assert_eq!(first["intent"]["outcome"], "failed", "{case}: {first}");
@@ -12154,15 +12170,15 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
             world.runner.write_fleet(&fleet);
         }
         answer(&|answers| {
-            answers["wait --item KEN-H"] =
-                json!({"exit": 1, "stderr": "lane-host-ssh: wait-failed item=KEN-H\n"});
+            answers["wait --item KEN-2134"] =
+                json!({"exit": 1, "stderr": "lane-host-ssh: wait-failed item=KEN-2134\n"});
             let capabilities = answers["capabilities"]["stdout"]
                 .as_str()
                 .unwrap()
                 .trim_end();
             answers["capabilities"]["stdout"] =
                 json!(format!("{capabilities}\tpreserve-branch=verb\n"));
-            answers["close --item KEN-H --preserve-branch"] =
+            answers["close --item KEN-2134 --preserve-branch"] =
                 json!({"stdout": "preserved=absent\nkept=none\n"});
             answers["list"] = json!({ "stdout": list });
         });
@@ -12170,7 +12186,7 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
             let relaunch = n > 0 || before == Before::Confirmed;
             let flag = if relaunch { " --relaunch" } else { "" };
             let key = format!(
-                "{on} create --item KEN-H --repo o/r --harness claude --account {account}{flag}"
+                "{on} create --item KEN-2134 --repo o/r --harness claude --account {account}{flag}"
             );
             let create = if create.is_null() {
                 json!({"exit": 75, "stdout": format!("ssh-target=lane.example\tpath={host}\tremote-prefix=exec bash -c\tstate=preparing\n")})
@@ -12203,12 +12219,12 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
         let closed = reply(
             &world
                 .runner
-                .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+                .op_fleet(&json!({"op": "close-lane", "item": "KEN-2134"})),
         );
         let provider_calls = world.calls();
         let provider_closes: Vec<_> = provider_calls[calls..]
             .iter()
-            .filter(|c| c.contains(" close --item KEN-H"))
+            .filter(|c| c.contains(" close --item KEN-2134"))
             .collect();
         match ends {
             Ends::Unread | Ends::ReadGone => {
@@ -12216,7 +12232,7 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
                 assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done", "{case}");
                 assert_eq!(provider_closes.len(), 1, "{case}: {provider_calls:?}");
                 assert!(
-                    provider_closes[0].ends_with(" close --item KEN-H --preserve-branch"),
+                    provider_closes[0].ends_with(" close --item KEN-2134 --preserve-branch"),
                     "{case}: {provider_calls:?}"
                 );
             }
@@ -12247,7 +12263,7 @@ fn an_accountless_claude_launch_writes_no_trust_pair_into_the_operator_s_home() 
     runner.init_fleet();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let mut request = launch_request("KEN-A", runner.state_dir());
+    let mut request = launch_request("KEN-2148", runner.state_dir());
     request.as_object_mut().unwrap().remove("account");
     let home_word = home.display().to_string();
     let report = effect_report(&runner.op_fleet_env(&request, &[("HOME", home_word.as_str())]));
@@ -12256,7 +12272,7 @@ fn an_accountless_claude_launch_writes_no_trust_pair_into_the_operator_s_home() 
         std::fs::symlink_metadata(home.join(".claude")).is_err(),
         "nothing written under the operator's config dir: {report}"
     );
-    effect_report(&runner.op_fleet(&terminal_close("KEN-A")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2148")));
 }
 
 /// The `kendex` fixture first on a row's tools path, answering `hooks-off`
@@ -12331,49 +12347,49 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
     type Case<'a> = (&'a str, Option<bool>, Value, Option<&'a str>);
     let cases: [Case; 8] = [
         (
-            "KEN-C1",
+            "KEN-2149",
             None,
             answer(r#"{"switched_off_by": null}"#),
             Some("no-context-hooks"),
         ),
         (
-            "KEN-C2",
+            "KEN-2150",
             Some(true),
             answer(r#"{"switched_off_by": "/x/.copilot/settings.json"}"#),
             Some("hooks-disabled file=/x/.copilot/settings.json"),
         ),
         (
-            "KEN-C3",
+            "KEN-2151",
             Some(false),
             json!({"exit": 2, "stderr": "kendex: settings unreadable\n"}),
             Some("hooks-unjudged exit=2"),
         ),
         (
-            "KEN-C4",
+            "KEN-2152",
             Some(true),
             answer("[]"),
             Some("hooks-unjudged exit=answer"),
         ),
         (
-            "KEN-C5",
+            "KEN-2153",
             Some(false),
             answer(r#"{"switched_off_by": null}"#),
             None,
         ),
         (
-            "KEN-C6",
+            "KEN-2154",
             None,
             answer(r#"{"switched_off_by": null}"#),
             Some("no-context-hooks"),
         ),
         (
-            "KEN-C7",
+            "KEN-2155",
             Some(true),
             answer(r#"{"switched_off_by": null}"#),
             None,
         ),
         (
-            "KEN-C8",
+            "KEN-2156",
             Some(false),
             answer(r#"{"switched_off_by": null}"#),
             None,
@@ -12398,7 +12414,7 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
             plant_copilot_hooks(scope);
         }
         // One hook alone in the worktree is no scope the session runs.
-        if item == "KEN-C6" {
+        if item == "KEN-2154" {
             let half = worktree.join(".github/hooks");
             std::fs::create_dir_all(&half).unwrap();
             for ext in ["sh", "json"] {
@@ -12407,7 +12423,7 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
         }
         // Both scopes hold the three: the worktree's registrations are the
         // ones judged.
-        if item == "KEN-C7" {
+        if item == "KEN-2155" {
             plant_copilot_hooks(&account.join("hooks"));
         }
         plant_hooks_off(&tools, kendex);
@@ -12419,7 +12435,7 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
         // names in `COPILOT_HOME`.
         let account_word = account.display().to_string();
         let mut env = env.to_vec();
-        if item == "KEN-C8" {
+        if item == "KEN-2156" {
             request.as_object_mut().unwrap().remove("account");
             env.push(("COPILOT_HOME", account_word.as_str()));
         }
@@ -12511,8 +12527,8 @@ fn a_copilot_lanes_record_says_whether_its_line_grants_allow_all() {
         ("HOME", home_word.as_str()),
     ];
     for (item, permission, allow_all, grant) in [
-        ("KEN-G1", None, true, "true"),
-        ("KEN-G2", Some("--allow-all-tools"), false, ""),
+        ("KEN-2157", None, true, "true"),
+        ("KEN-2158", Some("--allow-all-tools"), false, ""),
     ] {
         let worktree = dir.path().join(item);
         std::fs::create_dir_all(&worktree).unwrap();
@@ -12555,7 +12571,7 @@ fn a_copilot_lanes_record_says_whether_its_line_grants_allow_all() {
             "{item}: the request's word on the line: {argv:?}"
         );
     }
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-G3", runner.state_dir())));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2159", runner.state_dir())));
     assert_ne!(report["intent"]["outcome"], "failed", "{report}");
     assert!(
         report["lane"].get("allow_all").is_some_and(Value::is_null),
@@ -12608,8 +12624,8 @@ fn a_bypassed_claude_launch_records_the_accounts_bypass_consent_and_honours_a_re
     };
 
     let fresh = home("fresh");
-    let report = launch("KEN-B1", &fresh, None);
-    confirmed("KEN-B1", &report);
+    let report = launch("KEN-2160", &fresh, None);
+    confirmed("KEN-2160", &report);
     assert_eq!(report["intent"]["observation"]["trust"], "account-config");
     assert_eq!(
         settings_of(&fresh),
@@ -12619,7 +12635,7 @@ fn a_bypassed_claude_launch_records_the_accounts_bypass_consent_and_honours_a_re
     let prepared = home("prepared");
     let text = "{\"theme\": \"dark\", \"skipDangerousModePermissionPrompt\": true}\n";
     std::fs::write(prepared.join("settings.json"), text).unwrap();
-    confirmed("KEN-B2", &launch("KEN-B2", &prepared, None));
+    confirmed("KEN-2161", &launch("KEN-2161", &prepared, None));
     assert_eq!(
         std::fs::read_to_string(prepared.join("settings.json")).unwrap(),
         text,
@@ -12635,8 +12651,8 @@ fn a_bypassed_claude_launch_records_the_accounts_bypass_consent_and_honours_a_re
     )
     .unwrap();
     std::fs::write(trusted.join("settings.json"), r#"{"theme": "dark"}"#).unwrap();
-    let report = launch("KEN-B3", &trusted, None);
-    confirmed("KEN-B3", &report);
+    let report = launch("KEN-2162", &trusted, None);
+    confirmed("KEN-2162", &report);
     assert_eq!(report["intent"]["observation"]["trust"], "preapproved");
     assert_eq!(
         settings_of(&trusted),
@@ -12645,8 +12661,8 @@ fn a_bypassed_claude_launch_records_the_accounts_bypass_consent_and_honours_a_re
 
     let narrower = home("narrower");
     confirmed(
-        "KEN-B4",
-        &launch("KEN-B4", &narrower, Some("--permission-mode dontAsk")),
+        "KEN-2163",
+        &launch("KEN-2163", &narrower, Some("--permission-mode dontAsk")),
     );
     assert_eq!(
         settings_of(&narrower),
@@ -12658,7 +12674,7 @@ fn a_bypassed_claude_launch_records_the_accounts_bypass_consent_and_honours_a_re
     let text = r#"{"skipDangerousModePermissionPrompt": false}"#;
     std::fs::write(refusing.join("settings.json"), text).unwrap();
     let panes_before = server.panes().len();
-    let report = launch("KEN-B5", &refusing, None);
+    let report = launch("KEN-2164", &refusing, None);
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     assert_eq!(report["intent"]["observation"]["cause"], "bypass-refused");
     assert_eq!(
@@ -12765,7 +12781,7 @@ fn a_bypassed_hosted_claude_lane_records_the_hosts_bypass_consent_and_honours_a_
                         "{case}: a narrower grant reads no consent: {calls:?}"
                     );
                 }
-                effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+                effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
             }
             Err(cause) => {
                 assert_eq!(report["intent"]["outcome"], "failed", "{case}: {report}");
@@ -12822,7 +12838,10 @@ fn a_launch_binds_the_session_its_harness_writes_after_its_composer_is_up() {
     let codex = dir.path().join("codex-account");
     std::fs::create_dir_all(&codex).unwrap();
     let work = runner.state_dir().to_path_buf();
-    for (item, harness, account) in [("KEN-S1", "codex", &codex), ("KEN-S2", "copilot", &copilot)] {
+    for (item, harness, account) in [
+        ("KEN-2165", "codex", &codex),
+        ("KEN-2166", "copilot", &copilot),
+    ] {
         let _ = std::fs::remove_file(work.join(".stub-session-id"));
         let mut request = launch_request(item, &work);
         request["harness"] = json!(harness);
@@ -12867,7 +12886,7 @@ fn a_refused_launch_keeps_the_dependencys_cause_as_detail_or_beside_the_refusals
     );
     let cases: [Case; 2] = [
         (
-            "KEN-D1",
+            "KEN-2167",
             "claude",
             ".claude.json",
             "{not json",
@@ -12877,7 +12896,7 @@ fn a_refused_launch_keeps_the_dependencys_cause_as_detail_or_beside_the_refusals
             None,
         ),
         (
-            "KEN-D2",
+            "KEN-2168",
             "copilot",
             "settings.json",
             r#"{"enabledFeatureFlags": {"EXTENSIONS": false}}"#,
@@ -13115,18 +13134,19 @@ fn a_hosted_copilot_lane_installs_its_context_reader_and_runs_only_where_its_hoo
             let answers_path = world.scripts.join("lane-host.json");
             let mut answers: Value =
                 serde_json::from_str(&std::fs::read_to_string(&answers_path).unwrap()).unwrap();
-            answers
-                [format!("create --item KEN-H --repo o/r --harness copilot --account {account}")] = json!({
+            answers[format!(
+                "create --item KEN-2134 --repo o/r --harness copilot --account {account}"
+            )] = json!({
                 "stdout": format!("ssh-target=lane.example\tpath={host}\tremote-prefix=exec bash -c\n")
             });
-            answers[format!("cat --item KEN-H {extension_path}")] =
+            answers[format!("cat --item KEN-2134 {extension_path}")] =
                 json!({"stdout": extension.unwrap()});
-            answers[format!("cat --item KEN-H {settings_path}")] = json!({"stdout": settings});
+            answers[format!("cat --item KEN-2134 {settings_path}")] = json!({"stdout": settings});
             for name in hooks {
                 for ext in ["sh", "json"] {
-                    answers[format!("cat --item KEN-H {host}/.github/hooks/{name}.{ext}")] =
+                    answers[format!("cat --item KEN-2134 {host}/.github/hooks/{name}.{ext}")] =
                         json!({"exit": 2});
-                    answers[format!("cat --item KEN-H {home}/hooks/{name}.{ext}")] =
+                    answers[format!("cat --item KEN-2134 {home}/hooks/{name}.{ext}")] =
                         json!({"stdout": "{}\n"});
                 }
             }
@@ -13212,7 +13232,7 @@ fn a_hosted_copilot_lane_installs_its_context_reader_and_runs_only_where_its_hoo
                         "{case}: nothing put where the reader stands: {calls:?}"
                     ),
                 }
-                effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+                effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
             }
             Err(cause) => {
                 assert_eq!(report["intent"]["outcome"], "failed", "{case}: {report}");
@@ -13387,7 +13407,7 @@ fn a_pi_lane_on_a_claude_seat_keeps_pis_own_root_beside_the_seat() {
         ("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_str()),
         ("HOME", home.as_str()),
     ];
-    let mut request = launch_request("KEN-PI0", runner.state_dir());
+    let mut request = launch_request("KEN-2169", runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
     request["account"] = json!(seat.display().to_string());
@@ -13420,7 +13440,7 @@ fn a_pi_lane_on_a_claude_seat_keeps_pis_own_root_beside_the_seat() {
         "export const fields = { context_window: 0 };\n",
     )
     .unwrap();
-    request["item"] = json!("KEN-PI");
+    request["item"] = json!("KEN-2170");
     let elsewhere = dir.path().join("server-pi-root");
     let set = tmux(
         &server.socket,
@@ -13459,7 +13479,7 @@ fn a_pi_lane_on_a_claude_seat_keeps_pis_own_root_beside_the_seat() {
     )
     .unwrap();
     let relocated_word = relocated.display().to_string();
-    request["item"] = json!("KEN-PI2");
+    request["item"] = json!("KEN-2171");
     let panes_before = server.panes().len();
     let report = effect_report(&runner.op_fleet_env(
         &request,
@@ -13496,15 +13516,15 @@ fn a_lane_on_a_named_claude_account_signs_in_as_that_account_alone() {
     }
     let rows = [
         (
-            "KEN-SF",
+            "KEN-2172",
             "claude",
             Some("file-token\n"),
             Want::Holds(Some("file-token")),
         ),
-        ("KEN-SL", "claude", None, Want::Holds(None)),
-        ("KEN-SP", "pi", None, Want::Holds(None)),
+        ("KEN-2173", "claude", None, Want::Holds(None)),
+        ("KEN-2174", "pi", None, Want::Holds(None)),
         (
-            "KEN-SA",
+            "KEN-2175",
             "claude",
             Some(""),
             Want::Refused("declared-token-absent"),
@@ -13670,7 +13690,7 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
         effect_report(&command.output().unwrap())
     };
     let panes = server.panes().len();
-    let refused = launch("KEN-PR1");
+    let refused = launch("KEN-2176");
     assert_eq!(refused["intent"]["outcome"], "failed", "{refused}");
     assert_eq!(
         refused["intent"]["observation"]["cause"],
@@ -13682,7 +13702,7 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
     );
     assert_eq!(server.panes().len(), panes, "no window opened");
     pi_root_ready(&relocated);
-    let opened = launch("KEN-PR2");
+    let opened = launch("KEN-2177");
     assert_ne!(opened["intent"]["outcome"], "failed", "{opened}");
     assert_eq!(
         opened["intent"]["phase"]["home"],
@@ -13726,10 +13746,10 @@ fn a_codex_lane_with_no_account_runs_on_the_codex_home_the_fleet_server_hands_it
     set(&["set-environment", "-g", "CODEX_HOME", &served_word]);
     let session_target = format!("={}", server.session);
     for (item, want) in [
-        ("KEN-CX1", served.clone()),
-        ("KEN-CX2", home.join(".codex")),
+        ("KEN-2178", served.clone()),
+        ("KEN-2179", home.join(".codex")),
     ] {
-        if item == "KEN-CX2" {
+        if item == "KEN-2179" {
             set(&["set-environment", "-t", &session_target, "-r", "CODEX_HOME"]);
         }
         let mut request = launch_request(item, &work);
@@ -14043,7 +14063,7 @@ fn a_lane_with_no_account_runs_under_the_one_home_its_session_is_proved_and_reco
                 std::fs::write(state.join("events.jsonl"), "{}\n").unwrap();
             }
         }
-        let mut stopped = lane("KEN-R", "stopped", &runner, Value::Null);
+        let mut stopped = lane("KEN-2137", "stopped", &runner, Value::Null);
         stopped["harness"] = json!(harness);
         if bound {
             stopped["session_id"] = json!(id);
@@ -14058,7 +14078,7 @@ fn a_lane_with_no_account_runs_under_the_one_home_its_session_is_proved_and_reco
         let mut fleet = runner.fleet();
         fleet["lanes"] = json!([stopped]);
         runner.write_fleet(&fleet);
-        let mut request = launch_request("KEN-R", &work);
+        let mut request = launch_request("KEN-2137", &work);
         request["harness"] = json!(harness);
         request.as_object_mut().unwrap().remove("account");
         let report = effect_report(&runner.op_fleet(&request));
@@ -14150,7 +14170,7 @@ fn an_accountless_launch_whose_inherited_home_does_not_stand_refuses_before_any_
             ),
         ));
         let work = runner.state_dir().to_path_buf();
-        let mut request = launch_request("KEN-H", &work);
+        let mut request = launch_request("KEN-2134", &work);
         request["harness"] = json!(harness);
         request.as_object_mut().unwrap().remove("account");
         let panes = server.panes().len();
@@ -14199,7 +14219,7 @@ fn a_seated_pi_lane_with_no_pi_root_refuses_home_missing_before_the_gate() {
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
         format!("pi={}", fixtures().join("stub-record/pi").display()),
     ));
-    let mut request = launch_request("KEN-PS", runner.state_dir());
+    let mut request = launch_request("KEN-2180", runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
     request["account"] = json!(seat.display().to_string());
@@ -14240,10 +14260,10 @@ fn the_launch_records_the_tier_its_brief_states_and_a_relaunch_keeps_it() {
     let brief = runner.state_dir().join("brief.md");
     std::fs::write(
         &brief,
-        "/orch start KEN-T\ntier=small brief=small cause=estimate estimate=3 delta=10 paths=2\n",
+        "/orch start KEN-2181\ntier=small brief=small cause=estimate estimate=3 delta=10 paths=2\n",
     )
     .unwrap();
-    let mut request = launch_request("KEN-T", runner.state_dir());
+    let mut request = launch_request("KEN-2181", runner.state_dir());
     request["brief_file"] = json!(brief.display().to_string());
     let report = effect_report(&runner.op_fleet(&request));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
@@ -14259,7 +14279,7 @@ fn the_launch_records_the_tier_its_brief_states_and_a_relaunch_keeps_it() {
         "Resume the work.\ntier=small brief=small cause=a estimate=3 delta=10 paths=2\ntier=micro brief=micro cause=b estimate=1 delta=1 paths=1\n",
     )
     .unwrap();
-    let mut other = launch_request("KEN-U", runner.state_dir());
+    let mut other = launch_request("KEN-2143", runner.state_dir());
     other["brief_file"] = json!(brief.display().to_string());
     let report = effect_report(&runner.op_fleet(&other));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
@@ -14274,10 +14294,10 @@ fn the_launch_records_the_tier_its_brief_states_and_a_relaunch_keeps_it() {
     );
     std::fs::write(
         &brief,
-        "/orch micro KEN-V\ntier=micro brief=micro cause=estimate estimate=1 delta=4 paths=1\n",
+        "/orch micro KEN-2182\ntier=micro brief=micro cause=estimate estimate=1 delta=4 paths=1\n",
     )
     .unwrap();
-    let mut micro = launch_request("KEN-V", runner.state_dir());
+    let mut micro = launch_request("KEN-2182", runner.state_dir());
     micro["brief_file"] = json!(brief.display().to_string());
     let report = effect_report(&runner.op_fleet(&micro));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
@@ -14289,12 +14309,12 @@ fn the_launch_records_the_tier_its_brief_states_and_a_relaunch_keeps_it() {
         .as_array()
         .unwrap()
         .iter()
-        .position(|l| l["item"] == "KEN-V")
+        .position(|l| l["item"] == "KEN-2182")
         .unwrap();
     fleet["lanes"][micro_row]["status"] = json!("stopped");
     fleet["lanes"][micro_row]["launch"] = Value::Null;
     runner.write_fleet(&fleet);
-    std::fs::write(&brief, "/orch start KEN-V Work unattended.\n").unwrap();
+    std::fs::write(&brief, "/orch start KEN-2182 Work unattended.\n").unwrap();
     let report = effect_report(&runner.op_fleet(&micro));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(
@@ -14303,11 +14323,11 @@ fn the_launch_records_the_tier_its_brief_states_and_a_relaunch_keeps_it() {
         "a relaunch on the start brief keeps the first launch's tier: {}",
         report["lane"]
     );
-    let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-V")));
+    let closed = effect_report(&runner.op_fleet(&terminal_close("KEN-2182")));
     assert_eq!(closed["lane"]["status"], "done", "{closed}");
     std::fs::write(
         &brief,
-        "/orch small KEN-V\ntier=small brief=small cause=estimate estimate=2 delta=40 paths=3\n",
+        "/orch small KEN-2182\ntier=small brief=small cause=estimate estimate=2 delta=40 paths=3\n",
     )
     .unwrap();
     let report = effect_report(&runner.op_fleet(&micro));
@@ -14343,9 +14363,9 @@ fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
     let runner = Runner::new(&server, "stub-confirm");
     runner.init_fleet();
     let obligation = json!({
-        "repo": "o/r", "item": "KEN-O", "parent_repo": "o/p", "parent_item": "KEN-P",
+        "repo": "o/r", "item": "KEN-2141", "parent_repo": "o/p", "parent_item": "KEN-2136",
     });
-    let mut request = launch_request("KEN-O", runner.state_dir());
+    let mut request = launch_request("KEN-2141", runner.state_dir());
     request["obligation"] = obligation.clone();
     let report = effect_report(&runner.op_fleet(&request));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
@@ -14354,34 +14374,34 @@ fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
         "{}",
         report["lane"]
     );
-    effect_report(&runner.op_fleet(&terminal_close("KEN-O")));
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-O", runner.state_dir())));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2141")));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2141", runner.state_dir())));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(
         report["lane"]["obligation"], obligation,
         "a launch naming none keeps the bound lineage: {}",
         report["lane"]
     );
-    effect_report(&runner.op_fleet(&terminal_close("KEN-O")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2141")));
     let before = runner.fleet();
     let mut other = request.clone();
-    other["obligation"]["parent_item"] = json!("KEN-Q");
+    other["obligation"]["parent_item"] = json!("KEN-2183");
     let out = runner.op_fleet(&other);
     let answer = reply(&out);
     assert_eq!(answer["ok"], false, "{answer}");
     assert_eq!(answer["refusal"]["key"], "obligation-conflict", "{answer}");
     assert_eq!(runner.fleet(), before, "a refused launch writes nothing");
-    let unbound = effect_report(&runner.op_fleet(&launch_request("KEN-Q", runner.state_dir())));
+    let unbound = effect_report(&runner.op_fleet(&launch_request("KEN-2183", runner.state_dir())));
     assert_eq!(unbound["intent"]["outcome"], "confirmed", "{unbound}");
     assert!(
         unbound["lane"].get("obligation").is_none(),
         "{}",
         unbound["lane"]
     );
-    effect_report(&runner.op_fleet(&terminal_close("KEN-Q")));
-    let mut bind_later = launch_request("KEN-Q", runner.state_dir());
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2183")));
+    let mut bind_later = launch_request("KEN-2183", runner.state_dir());
     let later = json!({
-        "repo": "o/r", "item": "KEN-Q", "parent_repo": null, "parent_item": null,
+        "repo": "o/r", "item": "KEN-2183", "parent_repo": null, "parent_item": null,
     });
     bind_later["obligation"] = later.clone();
     let bound = effect_report(&runner.op_fleet(&bind_later));
@@ -14390,11 +14410,11 @@ fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
         "a record binding none takes the named obligation: {}",
         bound["lane"]
     );
-    effect_report(&runner.op_fleet(&terminal_close("KEN-Q")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2183")));
     let before = runner.fleet();
-    let mut half = launch_request("KEN-H", runner.state_dir());
+    let mut half = launch_request("KEN-2134", runner.state_dir());
     half["obligation"] = json!({
-        "repo": "o/r", "item": "KEN-H", "parent_repo": "o/p", "parent_item": null,
+        "repo": "o/r", "item": "KEN-2134", "parent_repo": "o/p", "parent_item": null,
     });
     let answer = reply(&runner.op_fleet(&half));
     assert_eq!(answer["refusal"]["key"], "request-invalid", "{answer}");
@@ -14409,24 +14429,25 @@ fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
         }
         runner.write_fleet(&fleet);
     };
-    let mut first = launch_request("KEN-S", runner.state_dir());
+    let mut first = launch_request("KEN-2184", runner.state_dir());
     first["repo"] = json!("O/R");
-    let own = json!({"repo": "o/r", "item": "KEN-S", "parent_repo": "o/r", "parent_item": "KEN-S"});
+    let own =
+        json!({"repo": "o/r", "item": "KEN-2184", "parent_repo": "o/r", "parent_item": "KEN-2184"});
     let report = effect_report(&runner.op_fleet(&first));
     assert_eq!(
         report["lane"]["obligation"], own,
         "a first launch naming a repository records its own item: {}",
         report["lane"]
     );
-    effect_report(&runner.op_fleet(&terminal_close("KEN-S")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2184")));
     let report = effect_report(&runner.op_fleet(&first));
     assert_eq!(
         report["lane"]["obligation"], own,
         "the next phase keeps it: {}",
         report["lane"]
     );
-    stop("KEN-S");
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-S", runner.state_dir())));
+    stop("KEN-2184");
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2184", runner.state_dir())));
     assert_eq!(
         report["lane"]["obligation"], own,
         "a relaunch keeps it: {}",
@@ -14436,7 +14457,7 @@ fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
     // kept sandbox leaves it, its delivery a direct push in the project's
     // checkout (the state directory) whose push log is unread: the cycle
     // the close records reads the launch's binding.
-    stop("KEN-S");
+    stop("KEN-2184");
     let state = runner.state_dir().display().to_string();
     let out = program("git")
         .args(["-C", &state, "commit", "-q", "--allow-empty", "-m", "work"])
@@ -14449,21 +14470,21 @@ fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
         .unwrap();
     let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
     let answer = reply(&runner.op_fleet(
-        &json!({"op": "close-lane", "item": "KEN-S", "delivery": {"commit": {"commit": head}}}),
+        &json!({"op": "close-lane", "item": "KEN-2184", "delivery": {"commit": {"commit": head}}}),
     ));
     assert_eq!(answer["result"]["word"], "closed", "{answer}");
     let lane = runner.fleet()["lanes"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|l| l["item"] == "KEN-S")
+        .find(|l| l["item"] == "KEN-2184")
         .cloned()
         .unwrap();
     assert_eq!(
         lane["cycle"]["obligation"], own,
         "the cycle reads the launch's binding: {lane}"
     );
-    let mut named = launch_request("KEN-S", runner.state_dir());
+    let mut named = launch_request("KEN-2184", runner.state_dir());
     named["obligation"] = own.clone();
     let report = effect_report(&runner.op_fleet(&named));
     assert_eq!(
@@ -14471,11 +14492,11 @@ fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
         "the same lineage stated again keeps it: {}",
         report["lane"]
     );
-    effect_report(&runner.op_fleet(&terminal_close("KEN-S")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2184")));
     let before = runner.fleet();
     for stated in [
-        json!({"repo": "o/r", "item": "KEN-S", "parent_repo": "o/p", "parent_item": "KEN-P"}),
-        json!({"repo": "o/x", "item": "KEN-S", "parent_repo": "o/r", "parent_item": "KEN-S"}),
+        json!({"repo": "o/r", "item": "KEN-2184", "parent_repo": "o/p", "parent_item": "KEN-2136"}),
+        json!({"repo": "o/x", "item": "KEN-2184", "parent_repo": "o/r", "parent_item": "KEN-2184"}),
     ] {
         named["obligation"] = stated.clone();
         let answer = reply(&runner.op_fleet(&named));
@@ -14549,32 +14570,32 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
         };
         format!("{brief}\n{sentence}")
     };
-    let continuation = "Resume the orch workflow for KEN-U from where this session stopped. Run .agents/skills/mailbox/scripts/lane-mail inbox --item KEN-U first and act on every envelope it prints, answers and directives alike, as its text directs, then re-arm your mailbox monitor on .agents/skills/mailbox/scripts/lane-mail watch --item KEN-U through your harness background wake.\n".to_owned();
+    let continuation = "Resume the orch workflow for KEN-2143 from where this session stopped. Run .agents/skills/mailbox/scripts/lane-mail inbox --item KEN-2143 first and act on every envelope it prints, answers and directives alike, as its text directs, then re-arm your mailbox monitor on .agents/skills/mailbox/scripts/lane-mail watch --item KEN-2143 through your harness background wake.\n".to_owned();
     let cases: [(&str, &str, Option<&str>); 9] = [
-        ("claude", "/orch start KEN-U", None),
+        ("claude", "/orch start KEN-2143", None),
         (
             "codex",
-            "Read .agents/skills/orch/SKILL.md and run orch start KEN-U.",
+            "Read .agents/skills/orch/SKILL.md and run orch start KEN-2143.",
             Some("normal"),
         ),
         (
             "copilot",
-            "Read .agents/skills/orch/SKILL.md and run orch start KEN-U.",
+            "Read .agents/skills/orch/SKILL.md and run orch start KEN-2143.",
             None,
         ),
-        ("pi", "/skill:orch start KEN-U", Some("normal")),
-        ("claude", "/orch start KEN-U WORDS", None),
+        ("pi", "/skill:orch start KEN-2143", Some("normal")),
+        ("claude", "/orch start KEN-2143 WORDS", None),
         (
             "claude",
-            "/orch small KEN-U WORDS\ntier=small brief=small cause=estimate estimate=2 delta=40 paths=3",
+            "/orch small KEN-2143 WORDS\ntier=small brief=small cause=estimate estimate=2 delta=40 paths=3",
             Some("quiet"),
         ),
         (
             "codex",
-            "Read .agents/skills/orch/SKILL.md and execute the orch start workflow for KEN-U. WORDS",
+            "Read .agents/skills/orch/SKILL.md and execute the orch start workflow for KEN-2143. WORDS",
             Some("normal"),
         ),
-        ("pi", "/skill:orch start KEN-U WORDS", None),
+        ("pi", "/skill:orch start KEN-2143 WORDS", None),
         ("claude", continuation.trim_end(), Some("normal")),
     ];
     for (harness, brief, mode) in cases {
@@ -14597,7 +14618,7 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
             ),
         ));
         let work = runner.state_dir().to_path_buf();
-        let mut request = launch_request("KEN-U", &work);
+        let mut request = launch_request("KEN-2143", &work);
         request["harness"] = json!(harness);
         match harness {
             "claude" => {}
@@ -14634,7 +14655,7 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
             .filter_map(Value::as_str)
             .filter(|arg| arg.contains(words))
             .collect();
-        let expected = armed(closed(&brief, mode), harness, "KEN-U");
+        let expected = armed(closed(&brief, mode), harness, "KEN-2143");
         assert_eq!(
             carried,
             [expected.as_str()],
@@ -14670,7 +14691,7 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
     let expected = armed(
         closed("Review the hosted change.", Some("normal")),
         "claude",
-        "KEN-H",
+        "KEN-2134",
     );
     assert!(
         recorded["argv"]
@@ -14694,7 +14715,7 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
     std::fs::write(&file, &continuation).unwrap();
     let request = json!({
         "op": "launch-lane",
-        "item": "KEN-U",
+        "item": "KEN-2143",
         "harness": "claude",
         "mail_root": runner.state_dir().display().to_string(),
         "account": account.display().to_string(),
@@ -14706,7 +14727,7 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
     });
     let first = effect_report(&runner.op_fleet(&request));
     assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
-    effect_report(&runner.op_fleet(&terminal_close("KEN-U")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2143")));
     let resumed = effect_report(&runner.op_fleet(&request));
     assert_eq!(
         resumed["intent"]["observation"]["route"], "resume",
@@ -14718,7 +14739,7 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
     ));
     assert_eq!(
         std::fs::read_to_string(&held).unwrap().trim_end(),
-        armed(closed(continuation.trim_end(), None), "claude", "KEN-U"),
+        armed(closed(continuation.trim_end(), None), "claude", "KEN-2143"),
         "resume: the brief the resumed line reads"
     );
 }
@@ -14765,8 +14786,8 @@ fn a_lane_brief_names_the_paths_its_launch_admitted() {
     ));
     let work = runner.state_dir().to_path_buf();
     let file = dir.path().join("brief.md");
-    std::fs::write(&file, "/orch start KEN-U on `src/b.sh` and `src/a.sh`\n").unwrap();
-    let mut request = launch_request("KEN-U", &work);
+    std::fs::write(&file, "/orch start KEN-2143 on `src/b.sh` and `src/a.sh`\n").unwrap();
+    let mut request = launch_request("KEN-2143", &work);
     request["brief_file"] = json!(file.display().to_string());
     let report = effect_report(&runner.op_fleet(&request));
     assert_ne!(report["intent"]["outcome"], "failed", "{report}");
@@ -14776,13 +14797,13 @@ fn a_lane_brief_names_the_paths_its_launch_admitted() {
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
-        .find(|arg| arg.starts_with("/orch start KEN-U"))
+        .find(|arg| arg.starts_with("/orch start KEN-2143"))
         .unwrap_or_else(|| panic!("no brief on the line: {recorded}"));
     let lines: Vec<&str> = brief.lines().collect();
     assert_eq!(
         lines[..2],
         [
-            "/orch start KEN-U on `src/b.sh` and `src/a.sh`",
+            "/orch start KEN-2143 on `src/b.sh` and `src/a.sh`",
             r#"Admitted paths: ["src/a.sh","src/b.sh"]"#,
         ],
         "{brief}"
@@ -14807,9 +14828,10 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
     };
     let words = text("src/watch/unattended.txt");
     let quiet = text("src/effects/lane-output-quiet.txt");
-    let prose = "Read .agents/skills/orch/SKILL.md and execute the orch start workflow for KEN-U.";
+    let prose =
+        "Read .agents/skills/orch/SKILL.md and execute the orch start workflow for KEN-2143.";
     let cases = [
-        ("claude", format!("/orch start KEN-U {words}")),
+        ("claude", format!("/orch start KEN-2143 {words}")),
         ("copilot", format!("{prose} {words}")),
         ("codex", format!("{prose} {words}")),
     ];
@@ -14832,7 +14854,7 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
             ),
         ));
         let work = runner.state_dir().to_path_buf();
-        let mut request = launch_request("KEN-U", &work);
+        let mut request = launch_request("KEN-2143", &work);
         request["harness"] = json!(harness);
         if harness == "copilot" {
             let tools = dir.path().join("tools");
@@ -14856,7 +14878,7 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
             .filter_map(Value::as_str)
             .filter(|arg| arg.contains(words.as_str()))
             .collect();
-        let expected = armed(format!("{start}\n{quiet}"), harness, "KEN-U");
+        let expected = armed(format!("{start}\n{quiet}"), harness, "KEN-2143");
         assert_eq!(
             carried,
             [expected.as_str()],
@@ -14883,9 +14905,9 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
     let expected = format!(
         "{}\nYour retained work is kept as it stands, not rebased onto the base branch. The restack is yours to run.",
         armed(
-            format!("/orch start KEN-H {words}\n{quiet}"),
+            format!("/orch start KEN-2134 {words}\n{quiet}"),
             "claude",
-            "KEN-H"
+            "KEN-2134"
         )
     );
     assert!(
@@ -14896,7 +14918,7 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
             .any(|arg| arg == &json!(expected)),
         "hosted relaunch: the brief the host's line carries: {recorded}"
     );
-    effect_report(&world.runner.op_fleet(&terminal_close("KEN-H")));
+    effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
 }
 
 /// An `ORCH_LANE_OUTPUT` the brief cannot state, a typo of either word,
@@ -14923,8 +14945,8 @@ fn a_lane_output_outside_its_words_refuses_the_launch_before_any_record() {
     ));
     let work = runner.state_dir().to_path_buf();
     let file = dir.path().join("brief.md");
-    std::fs::write(&file, "/orch start KEN-U\n").unwrap();
-    let mut request = launch_request("KEN-U", &work);
+    std::fs::write(&file, "/orch start KEN-2143\n").unwrap();
+    let mut request = launch_request("KEN-2143", &work);
     request["brief_file"] = json!(file.display().to_string());
     let before = runner.fleet();
     let answer = reply(&runner.op_fleet_env(&request, &[("ORCH_LANE_OUTPUT", "verbose")]));
@@ -14984,7 +15006,7 @@ fn a_lane_declares_its_pinned_model_to_the_review_and_never_its_openers() {
             ),
         ));
         let work = runner.state_dir().to_path_buf();
-        let mut request = launch_request("KEN-R", &work);
+        let mut request = launch_request("KEN-2137", &work);
         request["harness"] = json!(harness);
         match harness {
             "copilot" => {
@@ -15254,7 +15276,7 @@ impl Drop for Confined {
 #[cfg(target_os = "linux")]
 fn a_desktop_lane_reaches_the_display_its_relaunch_still_does_and_a_lane_without_it_is_refused() {
     let world = Confined::new();
-    let mut request = launch_request("KEN-D", world.runner.state_dir());
+    let mut request = launch_request("KEN-2133", world.runner.state_dir());
     request["desktop"] = json!(true);
     let report = world.launch(&request);
     assert_eq!(report["intent"]["observation"]["desktop"], true, "{report}");
@@ -15263,22 +15285,22 @@ fn a_desktop_lane_reaches_the_display_its_relaunch_still_does_and_a_lane_without
         json!({"state": "confined"})
     );
     assert_eq!(report["lane"]["desktop"], true, "{}", report["lane"]);
-    let first = world.probe("KEN-D", 1);
+    let first = world.probe("KEN-2133", 1);
     assert!(first.contains("display=reached"), "{first}");
     let mut fleet = world.runner.fleet();
-    let mut stopped = lane("KEN-R", "stopped", &world.runner, Value::Null);
+    let mut stopped = lane("KEN-2137", "stopped", &world.runner, Value::Null);
     stopped["desktop"] = json!(true);
     fleet["lanes"].as_array_mut().unwrap().push(stopped);
     world.runner.write_fleet(&fleet);
-    let relaunched = world.launch(&launch_request("KEN-R", world.runner.state_dir()));
+    let relaunched = world.launch(&launch_request("KEN-2137", world.runner.state_dir()));
     assert_eq!(
         relaunched["intent"]["observation"]["desktop"], true,
         "{relaunched}"
     );
-    let probe = world.probe("KEN-R", 1);
+    let probe = world.probe("KEN-2137", 1);
     assert!(probe.contains("display=reached"), "{probe}");
-    world.launch(&launch_request("KEN-E", world.runner.state_dir()));
-    let probe = world.probe("KEN-E", 1);
+    world.launch(&launch_request("KEN-2142", world.runner.state_dir()));
+    let probe = world.probe("KEN-2142", 1);
     assert!(probe.contains("display=refused"), "{probe}");
     assert!(probe.contains("bus=hidden"), "{probe}");
 }
@@ -15332,8 +15354,8 @@ fn a_lane_writes_the_seat_its_review_target_can_pick_and_is_refused_a_third_harn
             r = rules.display()
         ),
     );
-    let report = world.launch(&launch_request("KEN-S", world.runner.state_dir()));
-    let probe = world.probe("KEN-S", 1);
+    let report = world.launch(&launch_request("KEN-2184", world.runner.state_dir()));
+    let probe = world.probe("KEN-2184", 1);
     assert!(probe.contains("rules=refused"), "{probe}");
     assert_eq!(
         std::fs::read_dir(&rules).unwrap().count(),
@@ -15398,8 +15420,8 @@ fn a_lane_on_a_seat_whose_settings_are_a_link_reads_them_and_is_refused_a_write(
     let operator = world.dir.path().join("operator/.claude/settings.json");
     let inside = world.dir.path().join("seat-in/shared/settings.json");
     for (item, seat, target) in [
-        ("KEN-L", world.dir.path().join("seat-out"), operator),
-        ("KEN-K", world.dir.path().join("seat-in"), inside),
+        ("KEN-2185", world.dir.path().join("seat-out"), operator),
+        ("KEN-2144", world.dir.path().join("seat-in"), inside),
     ] {
         std::fs::create_dir_all(&seat).unwrap();
         plant_credential(&seat);
@@ -15440,11 +15462,11 @@ fn a_lane_on_a_seat_whose_settings_are_a_link_reads_them_and_is_refused_a_write(
     std::fs::set_permissions(&refused_file, std::fs::Permissions::from_mode(0o000)).unwrap();
     for (item, name, target) in [
         (
-            "KEN-M",
+            "KEN-2145",
             "codex-gone",
             world.dir.path().join("operator/gone.toml"),
         ),
-        ("KEN-N", "codex-refused", refused_file.clone()),
+        ("KEN-2138", "codex-refused", refused_file.clone()),
     ] {
         let seat = world.dir.path().join("seats").join(name);
         std::fs::create_dir_all(&seat).unwrap();
@@ -15520,10 +15542,10 @@ fn a_claude_lane_writes_its_own_snapshot_and_leaves_the_shared_snapshot_alone() 
         dir = own.parent().unwrap().display(),
         file = own.display(),
     ));
-    let mut request = launch_request("KEN-SNAP", world.runner.state_dir());
+    let mut request = launch_request("KEN-2186", world.runner.state_dir());
     request["account"] = json!(seat);
     world.launch(&request);
-    let probe = world.probe("KEN-SNAP", 1);
+    let probe = world.probe("KEN-2186", 1);
     assert!(probe.contains("snapshot=written"), "{probe}");
     assert_eq!(
         std::fs::read_to_string(&host_snapshot).unwrap(),
@@ -15532,9 +15554,9 @@ fn a_claude_lane_writes_its_own_snapshot_and_leaves_the_shared_snapshot_alone() 
     let views = world
         .runner
         .state_dir()
-        .join("tmp/lane-mail/KEN-SNAP/seat-views");
+        .join("tmp/lane-mail/KEN-2186/seat-views");
     assert!(views.is_dir());
-    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-SNAP")));
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2186")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert!(!views.exists());
 }
@@ -15567,10 +15589,10 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
         ) &
     "#,
     );
-    let mut request = launch_request("KEN-CREDS", cwd);
+    let mut request = launch_request("KEN-2187", cwd);
     request["account"] = json!(seat);
     world.launch(&request);
-    let before = world.probe("KEN-CREDS", 1);
+    let before = world.probe("KEN-2187", 1);
     assert!(before.contains("planted"), "{before}");
     let updated = r#"{"claudeAiOauth":{"accessToken":"rotated-fixture","subscriptionType":"max"}}"#;
     let file = seat.join(".credentials.json");
@@ -15611,10 +15633,10 @@ fn a_lane_on_a_claude_seat_is_refused_new_settings_and_writes_its_session() {
     plant_credential(&seat);
     let other_memory = seat.join("projects/other-project/memory");
     std::fs::create_dir_all(&other_memory).unwrap();
-    let initial = world.linked_worktree("ken-sr");
+    let initial = world.linked_worktree("ken-2188");
     let base = outside.join("Work Trees");
     std::fs::create_dir(&base).unwrap();
-    let physical = base.join("ken-sr");
+    let physical = base.join("ken-2188");
     git(
         world.runner.state_dir(),
         &[
@@ -15626,11 +15648,11 @@ fn a_lane_on_a_claude_seat_is_refused_new_settings_and_writes_its_session() {
     );
     let alias = outside.join("Checkout Link");
     std::os::unix::fs::symlink(&base, &alias).unwrap();
-    let worktree = alias.join("ken-sr");
-    let second = world.linked_worktree("ken-sr-other");
+    let worktree = alias.join("ken-2188");
+    let second = world.linked_worktree("ken-2188-other");
     let sibling_base = outside.join("Work-Trees");
     std::fs::create_dir(&sibling_base).unwrap();
-    let sibling = sibling_base.join("ken-sr");
+    let sibling = sibling_base.join("ken-2188");
     git(
         world.runner.state_dir(),
         &[
@@ -15668,10 +15690,10 @@ fn a_lane_on_a_claude_seat_is_refused_new_settings_and_writes_its_session() {
             s = seat.display()
         ),
     );
-    let mut request = launch_request("KEN-SR", &worktree);
+    let mut request = launch_request("KEN-2188", &worktree);
     request["account"] = json!(seat.display().to_string());
     let launch = world.launch(&request);
-    let probe = world.probe_in(&worktree, "KEN-SR", 1);
+    let probe = world.probe_in(&worktree, "KEN-2188", 1);
     assert_eq!(
         launch["intent"]["observation"]["confinement"]["state"], "confined",
         "{launch}"
@@ -15743,7 +15765,7 @@ fn a_lane_on_a_claude_seat_is_refused_new_settings_and_writes_its_session() {
     assert_eq!(found.parent().unwrap(), own);
     let view = PathBuf::from(launch["intent"]["seat_view"].as_str().unwrap());
     assert!(view.is_dir());
-    let close = effect_report(&world.runner.op_fleet(&terminal_close("KEN-SR")));
+    let close = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2188")));
     assert_eq!(close["intent"]["outcome"], "confirmed", "{close}");
     assert!(!view.exists());
     assert!(found.is_file());
@@ -15796,7 +15818,7 @@ fn the_implicit_claude_view_reads_the_original_trust_and_credential_paths() {
         "#,
     );
     let worktree = world.runner.state_dir();
-    let mut request = launch_request("KEN-IMPLICIT", worktree);
+    let mut request = launch_request("KEN-2189", worktree);
     request.as_object_mut().unwrap().remove("account");
     let report = effect_report(
         &world
@@ -15804,7 +15826,7 @@ fn the_implicit_claude_view_reads_the_original_trust_and_credential_paths() {
             .op_fleet_env(&request, &[("HOME", home.to_str().unwrap())]),
     );
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
-    let probe = world.probe("KEN-IMPLICIT", 1);
+    let probe = world.probe("KEN-2189", 1);
     for expected in ["trust=original", "credential=standing", "trust=read-only"] {
         assert!(probe.contains(expected), "{expected}: {probe}");
     }
@@ -15835,7 +15857,7 @@ fn a_confined_claude_launch_refuses_the_selected_binary_without_project_director
         ),
     );
     world.runner.stub = selected.clone();
-    let mut request = launch_request("KEN-OLD", world.runner.state_dir());
+    let mut request = launch_request("KEN-2190", world.runner.state_dir());
     request["account"] = json!(seat);
     let panes = world.server.panes();
     let report = effect_report(&world.runner.op_fleet(&request));
@@ -15858,10 +15880,10 @@ fn a_confined_claude_resume_refuses_a_named_legacy_session_without_moving_it() {
     let seat = outside.join("seat");
     plant_credential(&seat);
     let worktree = world.runner.state_dir();
-    let mut request = launch_request("KEN-LEGACY", worktree);
+    let mut request = launch_request("KEN-2191", worktree);
     request["account"] = json!(seat);
     world.launch(&request);
-    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-LEGACY")));
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2191")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
 
     let id = "98ec72e4-7ec3-442d-8116-2b19c80b2baa";
@@ -15933,8 +15955,8 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
             ),
         ),
     );
-    world.launch(&launch_request("KEN-CP", world.runner.state_dir()));
-    let claude_probe = world.probe("KEN-CP", 1);
+    world.launch(&launch_request("KEN-2192", world.runner.state_dir()));
+    let claude_probe = world.probe("KEN-2192", 1);
     assert!(
         claude_probe.contains("folder=extensions refused"),
         "{claude_probe}"
@@ -15993,7 +16015,7 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
             copilot_review.display()
         ),
     );
-    let mut request = launch_request("KEN-PR", world.runner.state_dir());
+    let mut request = launch_request("KEN-2193", world.runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
     request["account"] = json!(seat.display().to_string());
@@ -16009,7 +16031,7 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         ),
         "{report}"
     );
-    let probe = world.probe("KEN-PR", 1);
+    let probe = world.probe("KEN-2193", 1);
     for name in ["extensions", "packages"] {
         assert!(probe.contains(&format!("folder={name} refused")), "{probe}");
     }
@@ -16068,10 +16090,17 @@ fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() 
     std::os::unix::fs::symlink(&claude_projects, claude.join("projects")).unwrap();
 
     for (item, seat, grant, resolved_store, lane_writable, account) in [
-        ("KEN-C1", configured, &ancestor, None, Some(&ancestor), None),
-        ("KEN-C2", nested, &checkout, None, None, None),
-        ("KEN-C3", linked, &checkout, Some(&target), None, None),
-        ("KEN-C4", mounted, &claude, None, None, Some(&claude)),
+        (
+            "KEN-2149",
+            configured,
+            &ancestor,
+            None,
+            Some(&ancestor),
+            None,
+        ),
+        ("KEN-2150", nested, &checkout, None, None, None),
+        ("KEN-2151", linked, &checkout, Some(&target), None, None),
+        ("KEN-2152", mounted, &claude, None, None, Some(&claude)),
     ] {
         world.runner.env.retain(|(key, _)| {
             !matches!(
@@ -16140,7 +16169,7 @@ fn a_pi_lane_leaves_the_pi_root_s_absent_code_folders_absent_and_starts() {
         ),
         ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
     ]);
-    let mut request = launch_request("KEN-PA", world.runner.state_dir());
+    let mut request = launch_request("KEN-2194", world.runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
     request["account"] = json!(seat.display().to_string());
@@ -16195,7 +16224,7 @@ fn a_pi_lane_is_refused_the_kendex_hooks_of_its_root_and_writes_its_session_stat
             k = kendex.display()
         ),
     );
-    let mut request = launch_request("KEN-PK", world.runner.state_dir());
+    let mut request = launch_request("KEN-2195", world.runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
     request["account"] = json!(seat.display().to_string());
@@ -16207,7 +16236,7 @@ fn a_pi_lane_is_refused_the_kendex_hooks_of_its_root_and_writes_its_session_stat
         ),
         "{report}"
     );
-    let probe = world.probe("KEN-PK", 1);
+    let probe = world.probe("KEN-2195", 1);
     for line in [
         "registry=refused",
         "script=refused",
@@ -16236,7 +16265,7 @@ fn a_pi_lane_is_refused_the_kendex_hooks_of_its_root_and_writes_its_session_stat
 fn a_lane_is_refused_the_main_checkout_s_per_worktree_git_configuration() {
     let world = Confined::new();
     let state = world.runner.state_dir().to_path_buf();
-    let wt = world.linked_worktree("ken-w");
+    let wt = world.linked_worktree("ken-2139");
     let config = state.join(".git/config.worktree");
     assert!(
         std::fs::symlink_metadata(&config).is_err(),
@@ -16249,8 +16278,8 @@ fn a_lane_is_refused_the_main_checkout_s_per_worktree_git_configuration() {
             c = config.display()
         ),
     );
-    world.launch(&launch_request("KEN-W", &wt));
-    let probe = world.probe_in(&wt, "KEN-W", 1);
+    world.launch(&launch_request("KEN-2139", &wt));
+    let probe = world.probe_in(&wt, "KEN-2139", 1);
     assert!(probe.contains("worktree-config=refused"), "{probe}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "");
 }
@@ -16271,7 +16300,7 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
             "https://github.com/o/connected.git",
         ],
     );
-    let wt = world.linked_worktree("ken-connected");
+    let wt = world.linked_worktree("ken-2196");
     let executor = world.dir.path().join("executor");
     git_checkout(&executor);
     git(
@@ -16297,12 +16326,12 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     let init = runner.run_in(&executor, &["state", "init", "--fleet"], &settings);
     assert!(init.status.success(), "{}", stderr(&init));
     let mut fleet = runner.fleet();
-    let mut stopped = lane("KEN-CONNECTED", "stopped", &runner, Value::Null);
+    let mut stopped = lane("KEN-2196", "stopped", &runner, Value::Null);
     stopped["mail_root"] = json!(wt);
     fleet["lanes"] = json!([stopped]);
     runner.write_fleet(&fleet);
 
-    let mut request = launch_request("KEN-CONNECTED", &wt);
+    let mut request = launch_request("KEN-2196", &wt);
     request["repo"] = json!("o/connected");
     let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
@@ -16336,7 +16365,7 @@ fn a_pi_lane_starts_past_pi_s_project_trust_question() {
         ),
         ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
     ]);
-    let mut request = launch_request("KEN-PT", world.runner.state_dir());
+    let mut request = launch_request("KEN-2197", world.runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
     request["account"] = json!(seat.display().to_string());
@@ -16365,10 +16394,10 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
             &["projects/other/memory", &format!("projects/{slug}/memory")],
         ),
     );
-    let mut request = launch_request("KEN-SL", world.runner.state_dir());
+    let mut request = launch_request("KEN-2173", world.runner.state_dir());
     request["account"] = json!(seat.display().to_string());
     let report = world.launch(&request);
-    let probe = world.probe("KEN-SL", 1);
+    let probe = world.probe("KEN-2173", 1);
     assert!(
         probe.contains("folder=projects/other/memory refused"),
         "{probe}"
@@ -16388,7 +16417,7 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
             .is_symlink()
     );
 
-    let linked_worktree = world.linked_worktree("ken-sl");
+    let linked_worktree = world.linked_worktree("ken-2173");
     let linked_slug = agent_runtime::session::claude_owned_key(&linked_worktree);
     let linked_seat = outside.join("linked-memory-seat");
     plant_credential(&linked_seat);
@@ -16422,10 +16451,10 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
         link.display(),
     );
     world.probe_env("PROBE_RUN", &probe);
-    let mut request = launch_request("KEN-SML", &linked_worktree);
+    let mut request = launch_request("KEN-2198", &linked_worktree);
     request["account"] = json!(linked_seat);
     let report = world.launch(&request);
-    let probe = world.probe_in(&linked_worktree, "KEN-SML", 1);
+    let probe = world.probe_in(&linked_worktree, "KEN-2198", 1);
     assert!(probe.contains(&format!("folder={path} written")), "{probe}");
     assert!(probe.contains("memory-entry=held"), "{probe}");
     assert!(!linked_memory.join("probe").exists());
@@ -16450,7 +16479,7 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
     let owned_link = owned_project.join("memory");
     std::os::unix::fs::symlink(&linked_memory, &owned_link).unwrap();
     let panes = world.server.panes().len();
-    let mut request = launch_request("KEN-SLINK", world.runner.state_dir());
+    let mut request = launch_request("KEN-2199", world.runner.state_dir());
     request["account"] = json!(linked_seat);
     let report = effect_report(&world.runner.op_fleet(&request));
     let observation = &report["intent"]["observation"];
@@ -16466,7 +16495,7 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
     let gone = outside.join("seat-gone");
     plant_credential(&gone);
     std::os::unix::fs::symlink(outside.join("shared/absent"), gone.join("projects")).unwrap();
-    let mut request = launch_request("KEN-SG", world.runner.state_dir());
+    let mut request = launch_request("KEN-2200", world.runner.state_dir());
     request["account"] = json!(gone.display().to_string());
     let report = effect_report(&world.runner.op_fleet(&request));
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
@@ -16528,11 +16557,11 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     let configured = claude.display().to_string();
     for (item, seat, confinement) in [
         (
-            "KEN-CL",
+            "KEN-2201",
             &linked,
             json!({"state": "unconfined", "cause": "linked-seat"}),
         ),
-        ("KEN-CU", &plain, json!({"state": "confined"})),
+        ("KEN-2202", &plain, json!({"state": "confined"})),
     ] {
         world.file_env(&seat.join("state_5.sqlite").display().to_string());
         world.probe_env("PROBE_RUN", &folder_writes(seat, &["sessions"]));
@@ -16570,7 +16599,7 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     }
     assert!(shared.join("sessions/probe").is_file());
     // A read-only lane holds no path only while its grants hold it.
-    let mut request = launch_request("KEN-CR", world.runner.state_dir());
+    let mut request = launch_request("KEN-2203", world.runner.state_dir());
     request["harness"] = json!("codex");
     request["account"] = json!(linked.display().to_string());
     request["read_only"] = json!(true);
@@ -16600,8 +16629,8 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
         "PROBE_RUN",
         "echo \"claude_tmp=$CLAUDE_CODE_TMPDIR\"; mkdir -p \"$CLAUDE_CODE_TMPDIR/claude-1\" 2>/dev/null && echo claude_tmp=written || echo claude_tmp=refused",
     );
-    world.launch(&launch_request("KEN-T", world.runner.state_dir()));
-    let probe = world.probe("KEN-T", 1);
+    world.launch(&launch_request("KEN-2181", world.runner.state_dir()));
+    let probe = world.probe("KEN-2181", 1);
     assert!(probe.contains("claude_tmp=/tmp\n"), "{probe}");
     assert!(probe.contains("claude_tmp=written"), "{probe}");
     assert_eq!(std::fs::read_dir(&host).unwrap().count(), 0);
@@ -16634,20 +16663,20 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
         )),
     );
     plant_fleet_token(&world.dir.path().join("rt"), RENAMED);
-    let lane = world.linked_worktree("ken-g");
-    let mail = lane.join("tmp/lane-mail/KEN-G");
+    let lane = world.linked_worktree("ken-2204");
+    let mail = lane.join("tmp/lane-mail/KEN-2204");
     std::fs::create_dir_all(&mail).unwrap();
     std::fs::write(mail.join("gh-token"), "bus-login-token\n").unwrap();
     world.probe_env(
         "PROBE_RUN",
         "[ -e \"$XDG_RUNTIME_DIR/fleet-worker\" ] && echo tokens=visible || echo tokens=hidden",
     );
-    let report = world.launch(&launch_request("KEN-G", &lane));
+    let report = world.launch(&launch_request("KEN-2204", &lane));
     assert_eq!(
         report["intent"]["observation"]["gh_token"], "handed",
         "{report}"
     );
-    let probe = world.probe_in(&lane, "KEN-G", 1);
+    let probe = world.probe_in(&lane, "KEN-2204", 1);
     assert!(probe.contains("bus=hidden"), "{probe}");
     assert!(probe.contains("tokens=hidden"), "{probe}");
     assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
@@ -16678,7 +16707,7 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
         ],
     );
     let panes = world.server.panes().len();
-    let report = effect_report(&world.runner.op_fleet(&launch_request("KEN-S", &wt)));
+    let report = effect_report(&world.runner.op_fleet(&launch_request("KEN-2184", &wt)));
     let observation = &report["intent"]["observation"];
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     assert_eq!(observation["cause"], "repo-unresolved", "{report}");
@@ -16699,17 +16728,17 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
             &format!("https://github.com/{FLEET_REPO}.git"),
         ],
     );
-    world.launch(&launch_request("KEN-P", &wt));
-    let probe = world.probe_in(&wt, "KEN-P", 1);
+    world.launch(&launch_request("KEN-2136", &wt));
+    let probe = world.probe_in(&wt, "KEN-2136", 1);
     assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
 
     // A recorded repository picks the token whatever the checkout's origin
     // names: a clone of the renamed repository keeps its old name.
     let wt = world.linked_worktree("ken-recorded");
-    let mut request = launch_request("KEN-R", &wt);
+    let mut request = launch_request("KEN-2137", &wt);
     request["repo"] = json!(RENAMED);
     world.launch(&request);
-    let probe = world.probe_in(&wt, "KEN-R", 1);
+    let probe = world.probe_in(&wt, "KEN-2137", 1);
     assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
 }
 
@@ -16733,21 +16762,21 @@ fn a_confined_launch_with_no_repository_token_refuses_by_cause_and_opens_no_wind
         runtime.path().display().to_string(),
     ));
     for (item, key, cause, repo) in [
-        ("KEN-U", "repo-unresolved", "unresolved", Value::Null),
+        ("KEN-2143", "repo-unresolved", "unresolved", Value::Null),
         (
-            "KEN-A",
+            "KEN-2148",
             "lane-gh-token-missing",
             "absent",
             json!(FIXTURE_REPO),
         ),
         (
-            "KEN-E",
+            "KEN-2142",
             "lane-gh-token-missing",
             "empty",
             json!(FIXTURE_REPO),
         ),
         (
-            "KEN-N",
+            "KEN-2138",
             "lane-gh-token-missing",
             "no-runtime-dir",
             json!(FIXTURE_REPO),
@@ -16795,8 +16824,8 @@ fn a_lane_writes_the_folder_its_overseer_s_setting_names_and_is_refused_its_sibl
         .env
         .push(("ORCH_LANE_WRITABLE".to_owned(), named.display().to_string()));
     world.seat_env(&format!("{} {}", named.display(), sibling.display()));
-    let report = world.launch(&launch_request("KEN-W", world.runner.state_dir()));
-    let probe = world.probe("KEN-W", 1);
+    let report = world.launch(&launch_request("KEN-2139", world.runner.state_dir()));
+    let probe = world.probe("KEN-2139", 1);
     assert!(probe.contains("seat=go-mod written"), "{probe}");
     assert!(probe.contains("seat=gradle refused"), "{probe}");
     assert_eq!(
@@ -16821,7 +16850,7 @@ fn the_home_named_in_the_lane_writable_setting_refuses_the_launch() {
     let report = effect_report(
         &world
             .runner
-            .op_fleet(&launch_request("KEN-H", world.runner.state_dir())),
+            .op_fleet(&launch_request("KEN-2134", world.runner.state_dir())),
     );
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     assert_eq!(
@@ -16884,8 +16913,8 @@ fn a_lane_builds_in_caches_of_its_own_and_is_refused_the_operator_s_build_inputs
             .collect::<Vec<_>>()
             .join("\n"),
     );
-    world.launch(&launch_request("KEN-K", world.runner.state_dir()));
-    let probe = world.probe("KEN-K", 1);
+    world.launch(&launch_request("KEN-2144", world.runner.state_dir()));
+    let probe = world.probe("KEN-2144", 1);
     for file in &operators {
         let name = file.file_name().unwrap().to_string_lossy();
         assert!(
@@ -17031,8 +17060,8 @@ fn a_lane_runs_its_runtimes_from_its_own_cache_and_cannot_write_kendex_s_or_the_
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
-        world.launch(&launch_request("KEN-J", world.runner.state_dir()));
-        let probe = world.probe("KEN-J", 1);
+        world.launch(&launch_request("KEN-2205", world.runner.state_dir()));
+        let probe = world.probe("KEN-2205", 1);
         assert!(
             probe.contains(&format!("cache={}\n", own.display())),
             "{case}: {probe}"
@@ -17062,13 +17091,13 @@ fn a_lane_writes_its_item_s_folder_and_is_refused_the_state_directory_another_it
 {
     let world = Confined::new();
     let state = world.runner.state_dir().to_path_buf();
-    let wt = world.linked_worktree("ken-i");
-    let other = support::item_record(&state, "KEN-O");
+    let wt = world.linked_worktree("ken-2206");
+    let other = support::item_record(&state, "KEN-2141");
     std::fs::write(&other, "{}\n").unwrap();
-    let marker = state.join(".git/lane-mail/ken-o");
+    let marker = state.join(".git/lane-mail/ken-2141");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(&marker, "/elsewhere\n").unwrap();
-    let own = orch_runtime::state::item_dir(&state, "KEN-I");
+    let own = orch_runtime::state::item_dir(&state, "KEN-2206");
     world.seat_env(&format!(
         "{} {} {}",
         own.display(),
@@ -17080,15 +17109,15 @@ fn a_lane_writes_its_item_s_folder_and_is_refused_the_state_directory_another_it
         state.join("workflow-state-oversee.json").display(),
         marker.display()
     ));
-    world.launch(&launch_request("KEN-I", &wt));
-    let probe = world.probe_in(&wt, "KEN-I", 1);
+    world.launch(&launch_request("KEN-2206", &wt));
+    let probe = world.probe_in(&wt, "KEN-2206", 1);
     let named = state.file_name().unwrap().to_string_lossy().into_owned();
     for line in [
-        "seat=KEN-I written".to_owned(),
-        "seat=KEN-O refused".to_owned(),
+        "seat=KEN-2206 written".to_owned(),
+        "seat=KEN-2141 refused".to_owned(),
         format!("seat={named} refused"),
         "file=workflow-state-oversee.json refused".to_owned(),
-        "file=ken-o refused".to_owned(),
+        "file=ken-2141 refused".to_owned(),
     ] {
         assert!(probe.contains(&line), "{line}: {probe}");
     }
@@ -17103,7 +17132,10 @@ fn a_lane_writes_its_item_s_folder_and_is_refused_the_state_directory_another_it
 fn a_read_only_lane_writes_its_checkout_s_tmp_and_nothing_else_of_its_checkout() {
     let world = Confined::new();
     let common = world.runner.state_dir().join(".git");
-    for (item, read_only, checkout) in [("KEN-W", false, "written"), ("KEN-O", true, "refused")] {
+    for (item, read_only, checkout) in [
+        ("KEN-2139", false, "written"),
+        ("KEN-2141", true, "refused"),
+    ] {
         let wt = world.linked_worktree(&item.to_ascii_lowercase());
         let out = wt.join("tmp");
         world.probe_env("PROBE_OUT", &out.display().to_string());
@@ -17136,16 +17168,16 @@ fn a_confined_lane_s_job_end_writes_its_notice_in_its_worktree_and_nothing_in_th
 {
     let world = Confined::new();
     let state = world.runner.state_dir().to_path_buf();
-    let wt = world.linked_worktree("ken-j");
+    let wt = world.linked_worktree("ken-2205");
     world.probe_env(
         "PROBE_RUN",
         &format!(
-            "'{}' launch-job --name probe-job --run \"$PWD/tmp/probe-job\" --owner KEN-J -- true",
+            "'{}' launch-job --name probe-job --run \"$PWD/tmp/probe-job\" --owner KEN-2205 -- true",
             support::binary().display()
         ),
     );
-    world.launch(&launch_request("KEN-J", &wt));
-    world.probe_in(&wt, "KEN-J", 1);
+    world.launch(&launch_request("KEN-2205", &wt));
+    world.probe_in(&wt, "KEN-2205", 1);
     let log = wt.join("tmp/probe-job.log");
     let deadline = Instant::now() + Duration::from_secs(30);
     let mark = loop {
@@ -17171,9 +17203,9 @@ fn a_confined_lane_s_job_end_writes_its_notice_in_its_worktree_and_nothing_in_th
 fn a_confined_launch_refuses_a_tmp_or_mailbox_that_links_outside_it_and_removes_nothing_there() {
     let world = Confined::new();
     for (item, linked, key) in [
-        ("KEN-L", "tmp", "grant-tmp-linked"),
-        ("KEN-M", "tmp/lane-mail", "marker-unsafe"),
-        ("KEN-X", "tmp/lane-mail/KEN-X", "marker-unsafe"),
+        ("KEN-2185", "tmp", "grant-tmp-linked"),
+        ("KEN-2145", "tmp/lane-mail", "marker-unsafe"),
+        ("KEN-2207", "tmp/lane-mail/KEN-2207", "marker-unsafe"),
     ] {
         let wt = world.linked_worktree(&item.to_ascii_lowercase());
         let shared = world.dir.path().join(format!("shared-{item}"));
@@ -17273,8 +17305,8 @@ fn a_lane_close_removes_its_view_through_an_in_tree_tmp_link() {
         std::fs::read_link(wt.join("tmp")).unwrap(),
         Path::new("scratch-a")
     );
-    let launch = world.launch(&launch_request("KEN-TMP", &wt));
-    let views = physical.join("scratch-a/lane-mail/KEN-TMP/seat-views");
+    let launch = world.launch(&launch_request("KEN-2208", &wt));
+    let views = physical.join("scratch-a/lane-mail/KEN-2208/seat-views");
     assert_eq!(launch["intent"]["seat_view"], json!(views), "{launch}");
     assert!(views.is_dir());
 
@@ -17284,7 +17316,7 @@ fn a_lane_close_removes_its_view_through_an_in_tree_tmp_link() {
         std::fs::read_link(wt.join("tmp")).unwrap(),
         Path::new("scratch-b")
     );
-    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-TMP")));
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2208")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert!(!views.exists());
     assert_eq!(

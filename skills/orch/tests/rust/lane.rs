@@ -770,14 +770,14 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
     fleet.init_fleet();
     let mut harness = Owned::sleep();
     fleet.write_lanes(vec![record(
-        "KEN-A",
+        "KEN-2101",
         "running",
         Some(&harness),
         fleet.state_dir(),
     )]);
-    let before = fleet.lane("KEN-A");
+    let before = fleet.lane("KEN-2101");
 
-    let out = fleet.op(&launch("KEN-B", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2102", fleet.state_dir()));
     assert!(!out.status.success());
     let answer = reply(&out);
     assert_eq!(answer["ok"], false);
@@ -802,7 +802,7 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
     assert!(live(harness.pid()), "a refused launch signals nothing");
 
     end(&mut harness);
-    let out = fleet.op(&launch("KEN-B", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2102", fleet.state_dir()));
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{}", stderr(&out));
     let admission = &answer["result"]["persisted"]["report"]["admission"];
@@ -816,7 +816,7 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
         "failed"
     );
     assert_eq!(
-        fleet.lane("KEN-A"),
+        fleet.lane("KEN-2101"),
         before,
         "the ended lane keeps every field"
     );
@@ -827,9 +827,9 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
     let lanes = doc["lanes"].as_array_mut().unwrap();
     lanes[1]["status"] = json!("preparing");
     doc["intents"] = json!([{
-        "id": "launch-session:KEN-B:1-1",
+        "id": "launch-session:KEN-2102:1-1",
         "op": "launch-session",
-        "target": "KEN-B",
+        "target": "KEN-2102",
         "created_at": "2026-01-29T15:00:00Z",
         "owner": {"pid": 1, "start": "ticks:0"},
         "outcome": "not-started",
@@ -840,7 +840,7 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
         serde_json::to_string_pretty(&doc).unwrap(),
     )
     .unwrap();
-    let out = fleet.op(&launch("KEN-C", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2103", fleet.state_dir()));
     let answer = reply(&out);
     assert_eq!(answer["refusal"]["key"], "cap-reached");
     assert_eq!(answer["refusal"]["fields"][0], json!(["occupancy", "1"]));
@@ -852,17 +852,17 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
     fleet.init_fleet();
     let mut stopped = Owned::sleep();
     fleet.write_lanes(vec![record(
-        "KEN-D",
+        "KEN-2104",
         "stopped",
         Some(&stopped),
         fleet.state_dir(),
     )]);
-    let answer = reply(&fleet.op(&launch("KEN-E", fleet.state_dir())));
+    let answer = reply(&fleet.op(&launch("KEN-2105", fleet.state_dir())));
     assert_eq!(answer["refusal"]["key"], "cap-reached", "{answer}");
-    let answer = reply(&fleet.op(&launch("KEN-D", fleet.state_dir())));
+    let answer = reply(&fleet.op(&launch("KEN-2104", fleet.state_dir())));
     assert_eq!(answer["refusal"]["key"], "harness-live", "{answer}");
     end(&mut stopped);
-    let answer = reply(&fleet.op(&launch("KEN-D", fleet.state_dir())));
+    let answer = reply(&fleet.op(&launch("KEN-2104", fleet.state_dir())));
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(
         answer["result"]["persisted"]["report"]["admission"]["occupancy"],
@@ -893,7 +893,7 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
         plant_credential(&old);
         plant_credential(&new);
 
-        let mut original = launch_request("KEN-W", work);
+        let mut original = launch_request("KEN-2106", work);
         original["account"] = json!(old);
         let started = effect_report(&runner.op_fleet(&original));
         assert_eq!(started["intent"]["outcome"], "confirmed", "{started}");
@@ -902,7 +902,7 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
         if prior_hold {
             let reserved = reply(&runner.op_fleet(&json!({
                 "op": "reserve-lane",
-                "item": "KEN-W",
+                "item": "KEN-2106",
                 "reason": resume["reason"],
                 "until": resume["until"],
             })));
@@ -913,8 +913,8 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
         let b = Owned::sleep();
         let mut fleet = runner.fleet();
         fleet["lanes"].as_array_mut().unwrap().extend([
-            record("KEN-A", "running", Some(&a), work),
-            record("KEN-B", "running", Some(&b), work),
+            record("KEN-2101", "running", Some(&a), work),
+            record("KEN-2102", "running", Some(&b), work),
         ]);
         std::fs::write(
             work.join("workflow-state-oversee.json"),
@@ -925,7 +925,7 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
         let op = |request: &Value| runner.op_fleet_env(request, &[("ORCH_OVERSEER_LANES", cap)]);
         let closed = effect_report(&op(&json!({
             "op": "close-owned-resources",
-            "item": "KEN-W",
+            "item": "KEN-2106",
             "no_landing": {"reason": "usage-limit", "source": "wall-route"},
         })));
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
@@ -934,9 +934,9 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
             assert_eq!(closed["lane"]["reservation"], resume, "{closed}");
         }
 
-        let mut replacement = launch_request("KEN-W", work);
+        let mut replacement = launch_request("KEN-2106", work);
         replacement["account"] = json!(new);
-        for unrelated in [launch_request("KEN-FRESH", work), replacement.clone()] {
+        for unrelated in [launch_request("KEN-2107", work), replacement.clone()] {
             let denied = reply(&op(&unrelated));
             assert_eq!(denied["refusal"]["key"], "cap-reached", "{denied}");
             assert_eq!(refusal_fields(&denied)["occupancy"], "3", "{denied}");
@@ -978,19 +978,19 @@ fn an_ordinary_resume_can_exchange_its_hold_after_wall_recovery_ends() {
         runner.init_fleet();
         let work = runner.state_dir();
         let op = |request: &Value| runner.op_fleet_env(request, &[("ORCH_OVERSEER_LANES", "1")]);
-        let launch = launch_request("KEN-W", work);
+        let launch = launch_request("KEN-2106", work);
         let launched = effect_report(&op(&launch));
         assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
         let until = clock::iso_utc(epoch_now() + 600);
         let reserve = json!({
-            "op": "reserve-lane", "item": "KEN-W", "reason": "resume", "until": until,
+            "op": "reserve-lane", "item": "KEN-2106", "reason": "resume", "until": until,
         });
         if !new_hold {
             assert_eq!(reply(&op(&reserve))["ok"], true);
         }
         let closed = effect_report(&op(&json!({
             "op": "close-owned-resources",
-            "item": "KEN-W",
+            "item": "KEN-2106",
             "no_landing": {"reason": "usage-limit", "source": "wall-route"},
         })));
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
@@ -999,7 +999,7 @@ fn an_ordinary_resume_can_exchange_its_hold_after_wall_recovery_ends() {
             op(&reserve)
         } else {
             op(&json!({
-                "op": "release-lane", "item": "KEN-W",
+                "op": "release-lane", "item": "KEN-2106",
                 "session_since": closed["lane"]["session_since"],
                 "reason": "wall-relaunch",
             }))
@@ -1010,7 +1010,7 @@ fn an_ordinary_resume_can_exchange_its_hold_after_wall_recovery_ends() {
             json!({"reason": "resume", "until": until})
         );
         assert_eq!(
-            reply(&op(&launch_request("KEN-FRESH", work)))["refusal"]["key"],
+            reply(&op(&launch_request("KEN-2107", work)))["refusal"]["key"],
             "cap-reached"
         );
 
@@ -1037,20 +1037,20 @@ fn a_relaunch_held_for_the_cap_is_a_wait_from_its_first_refusal_to_its_admission
     let mut harness = Owned::sleep();
     let park =
         json!({"from": "2026-01-29T15:10:00Z", "to": "2026-01-29T15:20:00Z", "cause": "parked"});
-    let mut held = record("KEN-B", "stopped", None, fleet.state_dir());
+    let mut held = record("KEN-2102", "stopped", None, fleet.state_dir());
     held["pauses"] = json!([park]);
     fleet.write_lanes(vec![
-        record("KEN-A", "running", Some(&harness), fleet.state_dir()),
+        record("KEN-2101", "running", Some(&harness), fleet.state_dir()),
         held,
-        record("KEN-D", "stopped", None, fleet.state_dir()),
+        record("KEN-2104", "stopped", None, fleet.state_dir()),
     ]);
-    let before = fleet.lane("KEN-B");
+    let before = fleet.lane("KEN-2102");
 
     let from = epoch_now();
-    let first = fleet.op(&launch("KEN-B", fleet.state_dir()));
+    let first = fleet.op(&launch("KEN-2102", fleet.state_dir()));
     let to = epoch_now();
     assert_eq!(reply(&first)["refusal"]["key"], "cap-reached");
-    let mut stamped = fleet.lane("KEN-B");
+    let mut stamped = fleet.lane("KEN-2102");
     let at = stamped
         .as_object_mut()
         .unwrap()
@@ -1068,13 +1068,13 @@ fn a_relaunch_held_for_the_cap_is_a_wait_from_its_first_refusal_to_its_admission
         serde_json::to_string_pretty(&doc).unwrap(),
     )
     .unwrap();
-    let second = fleet.op(&launch("KEN-B", fleet.state_dir()));
+    let second = fleet.op(&launch("KEN-2102", fleet.state_dir()));
     assert_eq!(
-        fleet.lane("KEN-B")["capacity_wait"],
+        fleet.lane("KEN-2102")["capacity_wait"],
         json!({"at": "2026-01-29T15:30:00Z"}),
         "a later refusal leaves the first stamp"
     );
-    let fresh = fleet.op(&launch("KEN-C", fleet.state_dir()));
+    let fresh = fleet.op(&launch("KEN-2103", fleet.state_dir()));
     assert!(
         stderr(&fresh).starts_with(
             "orch-runtime: cap-reached occupancy=1 cap=1 lanes=1 setting=ORCH_OVERSEER_LANES"
@@ -1091,9 +1091,9 @@ fn a_relaunch_held_for_the_cap_is_a_wait_from_its_first_refusal_to_its_admission
     }
 
     end(&mut harness);
-    let out = fleet.op(&launch("KEN-B", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2102", fleet.state_dir()));
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
-    let relaunched = fleet.lane("KEN-B");
+    let relaunched = fleet.lane("KEN-2102");
     assert_eq!(relaunched.get("capacity_wait"), None, "{relaunched}");
     assert_eq!(
         relaunched["pauses"],
@@ -1103,9 +1103,9 @@ fn a_relaunch_held_for_the_cap_is_a_wait_from_its_first_refusal_to_its_admission
         ])
     );
 
-    let out = fleet.op(&launch("KEN-D", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2104", fleet.state_dir()));
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
-    let never = fleet.lane("KEN-D");
+    let never = fleet.lane("KEN-2104");
     assert_eq!(
         (never.get("pauses"), never.get("capacity_wait")),
         (None, None),
@@ -1324,7 +1324,7 @@ fn a_permission_word_the_launch_line_cannot_carry_is_refused_before_any_record()
     fleet.init_fleet();
     let before = fleet.fleet();
     for word in ["--permission-mode unknown", "--permission-mode"] {
-        let mut request = launch("KEN-A", fleet.state_dir());
+        let mut request = launch("KEN-2101", fleet.state_dir());
         request["permission"] = json!(word);
         let answer = reply(&fleet.op(&request));
         assert_eq!(
@@ -1356,9 +1356,9 @@ fn a_permission_word_the_launch_line_cannot_carry_is_refused_before_any_record()
         fleet.env.push((key.into(), value.into()));
         let before = fleet.fleet();
         let request = match request {
-            "close" => json!({"op": "close-lane", "item": "KEN-A"}),
+            "close" => json!({"op": "close-lane", "item": "KEN-2101"}),
             kind => {
-                let mut request = launch("KEN-A", fleet.state_dir());
+                let mut request = launch("KEN-2101", fleet.state_dir());
                 if kind == "cloud" {
                     request["host"] = json!("claude-cloud");
                     request["account"] = json!(fleet.state_dir().display().to_string());
@@ -1415,18 +1415,18 @@ fn a_launch_naming_a_repository_github_never_issues_is_refused_before_any_record
     fleet.init_fleet();
     let before = fleet.fleet();
     for repo in ["o/..", "own_er/r", "o/r/x", "o"] {
-        let mut request = launch("KEN-A", fleet.state_dir());
+        let mut request = launch("KEN-2101", fleet.state_dir());
         request["repo"] = json!(repo);
         let answer = reply(&fleet.op(&request));
         assert_eq!(answer["refusal"]["key"], "repo-invalid", "{repo}: {answer}");
         assert_eq!(refusal_fields(&answer)["repo"], repo, "{repo}");
         assert_eq!(fleet.fleet(), before, "{repo}: a refusal writes nothing");
     }
-    let mut request = launch("KEN-A", fleet.state_dir());
+    let mut request = launch("KEN-2101", fleet.state_dir());
     request["repo"] = json!("O/r.x_y-z");
     let answer = reply(&fleet.op(&request));
     assert_ne!(answer["refusal"]["key"], "repo-invalid", "{answer}");
-    assert_eq!(fleet.lane("KEN-A")["repo"], "O/r.x_y-z", "{answer}");
+    assert_eq!(fleet.lane("KEN-2101")["repo"], "O/r.x_y-z", "{answer}");
 }
 
 /// orch starts, records and watches lanes and controllers on the four
@@ -1444,7 +1444,7 @@ fn every_verb_taking_a_harness_refuses_one_outside_the_four_by_its_name_and_writ
     doc["controller"] = json!({"server": "11", "pane": "%1", "server_start": null});
     std::fs::write(fleet.fleet_path(), doc.to_string()).unwrap();
     let before = fleet.fleet();
-    let mut launch_lane = launch("KEN-A", fleet.state_dir());
+    let mut launch_lane = launch("KEN-2101", fleet.state_dir());
     launch_lane["harness"] = json!("opencode");
     let opencode = json!({"harness": "opencode"});
     let requests = [
@@ -1571,11 +1571,11 @@ fn a_launch_on_an_account_naming_no_model_is_refused_before_any_record() {
     ];
     for relaunch in [false, true] {
         if relaunch {
-            fleet.write_lanes(vec![record("KEN-M", "stopped", None, fleet.state_dir())]);
+            fleet.write_lanes(vec![record("KEN-2108", "stopped", None, fleet.state_dir())]);
         }
         let before = fleet.fleet();
         for (harness, model, spellings) in rows {
-            let mut request = launch("KEN-M", fleet.state_dir());
+            let mut request = launch("KEN-2108", fleet.state_dir());
             request["harness"] = json!(harness);
             request["account"] = json!(account);
             request["effort"] = json!("high");
@@ -1603,7 +1603,7 @@ fn a_launch_on_an_account_naming_no_model_is_refused_before_any_record() {
             assert_eq!(fleet.fleet(), before, "{harness}: a refusal writes nothing");
         }
     }
-    let mut unnamed = launch("KEN-N", fleet.state_dir());
+    let mut unnamed = launch("KEN-2109", fleet.state_dir());
     unnamed["harness"] = json!("codex");
     unnamed.as_object_mut().unwrap().remove("model");
     let answer = reply(&fleet.op(&unnamed));
@@ -1629,7 +1629,7 @@ fn a_launch_on_an_account_naming_no_effort_is_refused_before_any_record() {
         ("copilot", "claude-opus-5.5", "--reasoning-effort"),
         ("pi", "github-copilot/claude-opus-5.5", "--thinking"),
     ] {
-        let mut request = launch("KEN-E", fleet.state_dir());
+        let mut request = launch("KEN-2105", fleet.state_dir());
         request["harness"] = json!(harness);
         request["account"] = json!(account);
         request["model"] = json!(model);
@@ -1649,7 +1649,7 @@ fn a_launch_on_an_account_naming_no_effort_is_refused_before_any_record() {
         );
         assert_eq!(fleet.fleet(), before, "{harness}: a refusal writes nothing");
     }
-    let mut leveled = launch("KEN-E", fleet.state_dir());
+    let mut leveled = launch("KEN-2105", fleet.state_dir());
     leveled["harness"] = json!("pi");
     leveled["account"] = json!(account);
     leveled["model"] = json!("github-copilot/claude-opus-5.5:high");
@@ -1714,19 +1714,19 @@ fn a_launch_naming_no_class_or_reason_is_refused_before_any_intent() {
     ];
     for stated in rows {
         refused(
-            &stating(launch_request("KEN-C", &work), stated),
+            &stating(launch_request("KEN-2103", &work), stated),
             &format!("{stated:?}"),
         );
     }
     let mut fleet = runner.fleet();
-    fleet["lanes"] = json!([record("KEN-R", "stopped", None, &work)]);
+    fleet["lanes"] = json!([record("KEN-2110", "stopped", None, &work)]);
     runner.write_fleet(&fleet);
     refused(
-        &stating(launch_request("KEN-R", &work), (None, None)),
+        &stating(launch_request("KEN-2110", &work), (None, None)),
         "a relaunch over a record naming none",
     );
     let admitted = effect_report(&runner.op_fleet(&stating(
-        launch_request("KEN-C", &work),
+        launch_request("KEN-2103", &work),
         (Some("Light"), Some("a one-file rename")),
     )));
     assert_eq!(admitted["intent"]["outcome"], "confirmed", "{admitted}");
@@ -1754,29 +1754,29 @@ fn a_relaunch_keeps_its_class_and_reason_and_a_named_pair_replaces_them() {
     let pair = |lane: &Value| (lane["class"].clone(), lane["class_reason"].clone());
     let light = (json!("light"), json!("a one-file rename"));
     let first = effect_report(&runner.op_fleet(&stating(
-        launch_request("KEN-K", &work),
+        launch_request("KEN-2111", &work),
         (Some("light"), Some("a one-file rename")),
     )));
     assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
     assert_eq!(pair(&first["lane"]), light);
-    effect_report(&runner.op_fleet(&terminal_close("KEN-K")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2111")));
     let kept =
-        effect_report(&runner.op_fleet(&stating(launch_request("KEN-K", &work), (None, None))));
+        effect_report(&runner.op_fleet(&stating(launch_request("KEN-2111", &work), (None, None))));
     assert_eq!(kept["intent"]["outcome"], "confirmed", "{kept}");
     assert_eq!(
         pair(&kept["lane"]),
         light,
         "the relaunch runs at the record's"
     );
-    effect_report(&runner.op_fleet(&terminal_close("KEN-K")));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2111")));
     let before = runner.fleet();
     let answer = reply(&runner.op_fleet(&stating(
-        launch_request("KEN-K", &work),
+        launch_request("KEN-2111", &work),
         (Some(CLASS), None),
     )));
     assert_eq!(answer["refusal"]["key"], "launch-class-missing", "{answer}");
     assert_eq!(runner.fleet(), before, "a refusal writes nothing");
-    let replaced = effect_report(&runner.op_fleet(&launch_request("KEN-K", &work)));
+    let replaced = effect_report(&runner.op_fleet(&launch_request("KEN-2111", &work)));
     assert_eq!(replaced["intent"]["outcome"], "confirmed", "{replaced}");
     assert_eq!(pair(&replaced["lane"]), (json!(CLASS), json!(CLASS_REASON)));
 }
@@ -1833,31 +1833,32 @@ fn a_launch_whose_model_shows_no_class_is_refused_class_unverified() {
     };
     for harness in ["claude", "codex", "copilot", "pi"] {
         refused(
-            &accountless("KEN-V", harness, None),
+            &accountless("KEN-2112", harness, None),
             "class-unverified",
             CLASS,
         );
         refused(
-            &accountless("KEN-V", harness, Some("")),
+            &accountless("KEN-2112", harness, Some("")),
             "class-unverified",
             CLASS,
         );
     }
-    let mut on_account = launch_request("KEN-V", &work);
+    let mut on_account = launch_request("KEN-2112", &work);
     on_account.as_object_mut().unwrap().remove("model");
     refused(&on_account, "launch-model-missing", CLASS);
     let mut fleet = runner.fleet();
-    let mut record = record("KEN-R", "stopped", None, &work);
+    let mut record = record("KEN-2110", "stopped", None, &work);
     record["class"] = json!("light");
     record["class_reason"] = json!("a one-file rename");
     fleet["lanes"] = json!([record]);
     runner.write_fleet(&fleet);
     refused(
-        &stating(accountless("KEN-R", "claude", None), (None, None)),
+        &stating(accountless("KEN-2110", "claude", None), (None, None)),
         "class-unverified",
         "light",
     );
-    let admitted = effect_report(&runner.op_fleet(&accountless("KEN-V", "claude", Some("opus"))));
+    let admitted =
+        effect_report(&runner.op_fleet(&accountless("KEN-2112", "claude", Some("opus"))));
     assert_eq!(admitted["intent"]["outcome"], "confirmed", "{admitted}");
 }
 
@@ -1890,12 +1891,12 @@ fn a_no_landing_close_below_standard_records_its_miss_unless_the_cause_is_outsid
     runner.init_fleet();
     let work = runner.state_dir().to_path_buf();
     let rows: [(&str, &str, &str, bool, bool); 6] = [
-        ("KEN-M1", "light", "wrong-approach", false, true),
-        ("KEN-M2", "fast", "keep-sandbox", false, true),
-        ("KEN-M3", "light", "model-switch", false, false),
-        ("KEN-M4", "light", "usage-limit", false, false),
-        ("KEN-M5", "light", "wrong-approach", true, false),
-        ("KEN-M6", "standard", "wrong-approach", false, false),
+        ("KEN-2113", "light", "wrong-approach", false, true),
+        ("KEN-2114", "fast", "keep-sandbox", false, true),
+        ("KEN-2115", "light", "model-switch", false, false),
+        ("KEN-2116", "light", "usage-limit", false, false),
+        ("KEN-2117", "light", "wrong-approach", true, false),
+        ("KEN-2118", "standard", "wrong-approach", false, false),
     ];
     for (item, class, reason, park, missed) in rows {
         let launched = effect_report(&runner.op_fleet(&stating(
@@ -1943,12 +1944,13 @@ fn a_launch_below_standard_after_its_miss_is_refused_until_one_at_standard_confi
     runner.init_fleet();
     let work = runner.state_dir().to_path_buf();
     let light = (Some("light"), Some("a one-file rename"));
-    let launched = effect_report(&runner.op_fleet(&stating(launch_request("KEN-X", &work), light)));
+    let launched =
+        effect_report(&runner.op_fleet(&stating(launch_request("KEN-2119", &work), light)));
     assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
-    effect_report(&runner.op_fleet(&retire("KEN-X", "wrong-approach", false)));
+    effect_report(&runner.op_fleet(&retire("KEN-2119", "wrong-approach", false)));
     for stated in [(None, None), (Some("fast"), Some("a typo"))] {
         let before = runner.fleet();
-        let answer = reply(&runner.op_fleet(&stating(launch_request("KEN-X", &work), stated)));
+        let answer = reply(&runner.op_fleet(&stating(launch_request("KEN-2119", &work), stated)));
         assert_eq!(
             answer["refusal"]["key"], "launch-class-missed",
             "{stated:?}: {answer}"
@@ -1960,7 +1962,7 @@ fn a_launch_below_standard_after_its_miss_is_refused_until_one_at_standard_confi
                 fields["class"].as_str(),
                 fields["cause"].as_str()
             ),
-            ("KEN-X", "light", "wrong-approach"),
+            ("KEN-2119", "light", "wrong-approach"),
             "{stated:?}"
         );
         assert_eq!(
@@ -1969,12 +1971,12 @@ fn a_launch_below_standard_after_its_miss_is_refused_until_one_at_standard_confi
             "{stated:?}: a refusal writes nothing"
         );
     }
-    let standard = effect_report(&runner.op_fleet(&launch_request("KEN-X", &work)));
+    let standard = effect_report(&runner.op_fleet(&launch_request("KEN-2119", &work)));
     assert_eq!(standard["intent"]["outcome"], "confirmed", "{standard}");
     assert_eq!(standard["lane"]["class"], json!(CLASS));
     assert_eq!(standard["lane"].get("class_missed"), None, "{standard}");
-    effect_report(&runner.op_fleet(&terminal_close("KEN-X")));
-    let again = effect_report(&runner.op_fleet(&stating(launch_request("KEN-X", &work), light)));
+    effect_report(&runner.op_fleet(&terminal_close("KEN-2119")));
+    let again = effect_report(&runner.op_fleet(&stating(launch_request("KEN-2119", &work), light)));
     assert_eq!(again["intent"]["outcome"], "confirmed", "{again}");
 }
 
@@ -1990,15 +1992,15 @@ fn a_no_landing_disposition_retires_the_attempt_and_keeps_the_work() {
     let fleet = Fleet::new(1);
     fleet.init_fleet();
     let mut harness = Owned::sleep();
-    let mut lane = record("KEN-A", "running", Some(&harness), fleet.state_dir());
+    let mut lane = record("KEN-2101", "running", Some(&harness), fleet.state_dir());
     lane["parked"] = json!({"head": "abc", "repo": "o/r", "at": "2026-10-24T20:00:00Z"});
     fleet.write_lanes(vec![lane]);
     end(&mut harness);
     let (command, run_dir) = validation_run(fleet.state_dir());
-    let before = fleet.lane("KEN-A");
+    let before = fleet.lane("KEN-2101");
     let disposition = json!({
         "op": "close-owned-resources",
-        "item": "KEN-A",
+        "item": "KEN-2101",
         "no_landing": {"reason": "diagnosis-complete", "source": "overseer"},
     });
     let answer = reply(&fleet.op(&disposition));
@@ -2013,7 +2015,7 @@ fn a_no_landing_disposition_retires_the_attempt_and_keeps_the_work() {
     let mut kept = before.clone();
     kept["status"] = json!("stopped");
     assert_eq!(
-        fleet.lane("KEN-A"),
+        fleet.lane("KEN-2101"),
         kept,
         "everything but the status stands"
     );
@@ -2023,7 +2025,7 @@ fn a_no_landing_disposition_retires_the_attempt_and_keeps_the_work() {
     assert_eq!(row["reason"], "diagnosis-complete");
     // The retired attempt holds no slot: the next lane is admitted at a cap
     // of one.
-    let answer = reply(&fleet.op(&launch("KEN-B", fleet.state_dir())));
+    let answer = reply(&fleet.op(&launch("KEN-2102", fleet.state_dir())));
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(
         answer["result"]["persisted"]["report"]["admission"]["occupancy"],
@@ -2119,7 +2121,7 @@ fn a_launch_whose_line_and_cleanup_both_fail_keeps_its_intent_and_pane() {
     ];
     runner.init_fleet();
     let panes_before = server.panes().len();
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-L", runner.state_dir())));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-2120", runner.state_dir())));
     assert_eq!(report["intent"]["outcome"], "unconfirmed", "{report}");
     let observation = &report["intent"]["observation"];
     assert_eq!(observation["phase"], "opening");
@@ -2440,13 +2442,13 @@ fn two_contenders_at_cap_minus_one_admit_exactly_one_under_the_launch_lock() {
     let mut contenders = vec![
         spawn_op(
             &fleet,
-            &launch("KEN-A", fleet.state_dir()),
+            &launch("KEN-2101", fleet.state_dir()),
             &shim_env,
             Some(&holddir),
         ),
         spawn_op(
             &fleet,
-            &launch("KEN-B", fleet.state_dir()),
+            &launch("KEN-2102", fleet.state_dir()),
             &shim_env,
             Some(&holddir),
         ),
@@ -2523,16 +2525,16 @@ fn a_cloud_session_is_bounded_by_the_cloud_cap_and_charges_no_lane_slot() {
         request["effort"] = json!("high");
         request
     };
-    fleet.write_lanes(vec![session("KEN-C1")]);
+    fleet.write_lanes(vec![session("KEN-2121")]);
     let before = fleet.fleet();
-    let refused = reply(&fleet.op(&cloud("KEN-C2")));
+    let refused = reply(&fleet.op(&cloud("KEN-2122")));
     assert_eq!(refused["ok"], false, "{refused}");
     assert_eq!(refused["refusal"]["key"], "cap-reached", "{refused}");
     let fields = refusal_fields(&refused);
     assert_eq!(fields["setting"], "ORCH_OVERSEER_CLOUD_LANES", "{refused}");
     assert_eq!(fields["cap"], "1", "{refused}");
     assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
-    let admitted = reply(&fleet.op(&launch("KEN-L1", fleet.state_dir())));
+    let admitted = reply(&fleet.op(&launch("KEN-2123", fleet.state_dir())));
     assert_eq!(admitted["ok"], true, "{admitted}");
     assert_eq!(
         admitted["result"]["persisted"]["report"]["admission"]["occupancy"], 0,
@@ -2540,12 +2542,12 @@ fn a_cloud_session_is_bounded_by_the_cloud_cap_and_charges_no_lane_slot() {
     );
     let harness = Owned::sleep();
     fleet.write_lanes(vec![record(
-        "KEN-L2",
+        "KEN-2124",
         "running",
         Some(&harness),
         fleet.state_dir(),
     )]);
-    let admitted = reply(&fleet.op(&cloud("KEN-C3")));
+    let admitted = reply(&fleet.op(&cloud("KEN-2125")));
     assert_eq!(admitted["ok"], true, "{admitted}");
     let admission = &admitted["result"]["persisted"]["report"]["admission"];
     assert_eq!(
@@ -2553,41 +2555,41 @@ fn a_cloud_session_is_bounded_by_the_cloud_cap_and_charges_no_lane_slot() {
         (Some(1), Some(0)),
         "the lane charges no cloud slot: {admitted}"
     );
-    assert_eq!(fleet.lane("KEN-C3")["kind"], "claude-cloud");
-    fleet.write_lanes(vec![session("KEN-C1")]);
-    let mut over = cloud("KEN-C4");
+    assert_eq!(fleet.lane("KEN-2125")["kind"], "claude-cloud");
+    fleet.write_lanes(vec![session("KEN-2121")]);
+    let mut over = cloud("KEN-2126");
     over["over_cap"] = json!("cloud-cap");
     let admitted = reply(&fleet.op(&over));
     assert_eq!(admitted["ok"], true, "{admitted}");
-    assert_eq!(fleet.lane("KEN-C4")["over_cap"], "cloud-cap");
+    assert_eq!(fleet.lane("KEN-2126")["over_cap"], "cloud-cap");
     fleet.env.clear();
-    let ten: Vec<Value> = (1..=10).map(|n| session(&format!("KEN-D{n}"))).collect();
+    let ten: Vec<Value> = (1..=10).map(|n| session(&format!("KEN-2104{n}"))).collect();
     fleet.write_lanes(ten[..9].to_vec());
-    let admitted = reply(&fleet.op(&cloud("KEN-C5")));
+    let admitted = reply(&fleet.op(&cloud("KEN-2127")));
     assert_eq!(
         admitted["ok"], true,
         "the ninth session leaves room: {admitted}"
     );
     fleet.write_lanes(ten);
-    let refused = reply(&fleet.op(&cloud("KEN-C6")));
+    let refused = reply(&fleet.op(&cloud("KEN-2128")));
     assert_eq!(refused["refusal"]["key"], "cap-reached", "{refused}");
     assert_eq!(refusal_fields(&refused)["cap"], "10", "{refused}");
     fleet
         .env
         .push(("ORCH_OVERSEER_CLOUD_LANES".into(), "1".into()));
-    let mut reserved = session("KEN-C1");
+    let mut reserved = session("KEN-2121");
     reserved["status"] = json!("stopped");
     reserved["reservation"] =
         json!({"reason": "resume", "until": clock::iso_utc(epoch_now() + 3600)});
     fleet.write_lanes(vec![reserved.clone()]);
-    let refused = reply(&fleet.op(&cloud("KEN-C7")));
+    let refused = reply(&fleet.op(&cloud("KEN-2129")));
     assert_eq!(
         refused["refusal"]["key"], "cap-reached",
         "a standing reservation charges the cloud cap: {refused}"
     );
     reserved["reservation"]["until"] = json!(clock::iso_utc(epoch_now() - 1));
     fleet.write_lanes(vec![reserved]);
-    let admitted = reply(&fleet.op(&cloud("KEN-C8")));
+    let admitted = reply(&fleet.op(&cloud("KEN-2130")));
     assert_eq!(
         admitted["ok"], true,
         "a lapsed reservation holds nothing: {admitted}"

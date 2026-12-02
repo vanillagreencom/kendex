@@ -38,22 +38,19 @@ pub(super) enum ReadingItem<'a> {
     GitHub(&'a str, u64),
 }
 
-pub(super) fn reading_item(
-    lane: &Lane,
-) -> std::result::Result<(ReadingItem<'_>, u64), &'static str> {
-    let (item, number) = lane
-        .item
+pub(crate) enum ReadingKey<'a> {
+    Linear(&'a str),
+    GitHub(u64),
+}
+
+pub(crate) fn reading_key(key: &str) -> std::result::Result<(ReadingKey<'_>, u64), &'static str> {
+    let (item, number) = key
         .strip_prefix("verify-")
         .and_then(|key| key.rsplit_once("-box-"))
         .ok_or("reading lane key has no box")?;
     let number = number.parse().map_err(|_| "invalid reading lane box")?;
     let item = if let Some(github) = item.strip_prefix("gh-") {
-        let repo = lane
-            .repo
-            .as_deref()
-            .ok_or("reading lane has no GitHub repository")?;
-        ReadingItem::GitHub(
-            repo,
+        ReadingKey::GitHub(
             github
                 .rsplit_once('-')
                 .ok_or("reading lane key has no GitHub issue")?
@@ -62,7 +59,24 @@ pub(super) fn reading_item(
                 .map_err(|_| "invalid reading lane GitHub issue")?,
         )
     } else {
-        ReadingItem::Linear(item)
+        ReadingKey::Linear(item)
+    };
+    Ok((item, number))
+}
+
+pub(super) fn reading_item(
+    lane: &Lane,
+) -> std::result::Result<(ReadingItem<'_>, u64), &'static str> {
+    let (key, number) = reading_key(&lane.item)?;
+    let item = match key {
+        ReadingKey::Linear(item) => ReadingItem::Linear(item),
+        ReadingKey::GitHub(issue) => {
+            let repo = lane
+                .repo
+                .as_deref()
+                .ok_or("reading lane has no GitHub repository")?;
+            ReadingItem::GitHub(repo, issue)
+        }
     };
     Ok((item, number))
 }
