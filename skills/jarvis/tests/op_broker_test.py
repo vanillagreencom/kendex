@@ -991,19 +991,21 @@ print(json.dumps({'artifacts': []}))
         gate = self.root / "release-build"
         os.mkfifo(gate, 0o600)
         self.env["FIXTURE_BUILD_GATE"] = str(gate)
-        self.executable("cargo", r"""import os,shutil,signal
+        cargo = self.executable("cargo", r"""import os,shutil,signal
 from pathlib import Path
 assert not any(field.startswith('OP_') for field in os.environ)
 target = Path(os.environ['CARGO_TARGET_DIR'])
 name = target.parent.name
 fixtures = Path(os.environ['FIXTURE_BUILD_GATE']).parent
+with target.with_suffix('.attempts').open('a') as started:
+    started.write('started\n')
+if os.environ.get('FIXTURE_FAIL_BUILD'):
+    raise SystemExit(42)
 if (fixtures / 'publish-exact').exists():
     output = target / 'release' / name
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(fixtures / name, output)
     raise SystemExit(0)
-with target.with_suffix('.attempts').open('a') as started:
-    started.write('started\n')
 signal.alarm(45)
 with open(os.environ['FIXTURE_BUILD_GATE'], 'rb', buffering=0) as release:
     release.read(1)
@@ -1117,14 +1119,19 @@ else:
     os.execv({str(prebuilt)!r}, sys.argv)
 """).rename(cache / "bin" / (name + "-" + "b" * 64))
 
-            for cached, (_, prebuilt), operation in zip(compatible, installed,
-                    ("orch-runtime-state-path", "agent-runtime-controller-status")):
-                with self.subTest(incompatible=operation):
-                    cached.unlink()
-                    bad = incompatible(prebuilt)
-                    refused(operation)
-                    bad.unlink()
-                    cached.symlink_to(prebuilt)
+            # Prevent exact compilation from independently qualifying the caller in these refusal rows.
+            disabled = cargo.rename(self.bin / "cargo-disabled")
+            try:
+                for cached, (_, prebuilt), operation in zip(compatible, installed,
+                        ("orch-runtime-state-path", "agent-runtime-controller-status")):
+                    with self.subTest(incompatible=operation):
+                        cached.unlink()
+                        bad = incompatible(prebuilt)
+                        refused(operation)
+                        bad.unlink()
+                        cached.symlink_to(prebuilt)
+            finally:
+                disabled.rename(cargo)
             wait_for(builds_released, "fetch-only attempts did not release their claims")
             for _, build in current:
                 self.assertEqual(build.with_suffix(".failed").read_text().splitlines(), ["build-failed"])
@@ -1150,6 +1157,64 @@ else:
             served()
             self.assertTrue(all(os.access(cold / "bin" / binary.name, os.X_OK) for binary, _ in current))
             wait_for(lambda: builds_released(cold), "exact-key builds did not release their claims")
+            publish = self.root / "publish-exact"
+            publish.unlink()
+
+            def runtime(argv, env):
+                return subprocess.run(argv, cwd=self.home, env=env, capture_output=True, text=True, timeout=15)
+
+            def setup_env(directory):
+                env = {key: value for key, value in self.env.items() if not key.startswith("OP_")}
+                return dict(env, AGENT_RUNTIME_CACHE=str(directory))
+
+            agent = selected["AGENT_RUNTIME"]
+            controller = [agent, "controller", "status", "--record", self.fleet]
+            for cause in ("build-failed", "build-capped"):
+                with self.subTest(cold_retry=cause):
+                    retry_cache = self.root / cause
+                    env = setup_env(retry_cache)
+                    _, original_build = current[1]
+                    build = retry_cache / original_build.relative_to(cache)
+                    failed = build.with_suffix(".failed")
+                    if cause == "build-failed":
+                        result = runtime(controller, dict(env, FIXTURE_FAIL_BUILD="1"))
+                        self.assertEqual(result.returncode, 69, result.stderr)
+                    else:
+                        result = runtime([agent.with_name("setup"), "--detach", "--cap", "2"], env)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    wait_for(lambda: failed.exists() and builds_released(retry_cache), "claim did not record its failure")
+                    self.assertEqual(failed.read_text().strip(), cause)
+                    self.assertEqual(build.with_suffix(".attempts").read_text().splitlines(), ["started"])
+                    publish.touch()
+                    try:
+                        recovered = runtime(controller, env)
+                        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                        self.assertIs(json.loads(recovered.stdout)["result"]["live"], True)
+                        wait_for(lambda: builds_released(retry_cache), "retry did not release its claim")
+                        self.assertFalse(failed.exists())
+                        self.assertEqual(build.with_suffix(".attempts").read_text().splitlines(), ["started", "started"])
+                    finally:
+                        wait_for(lambda: builds_released(retry_cache), "retry did not release its claim")
+                        publish.unlink()
+
+            with self.subTest(setup_remedy="orch"):
+                remedy_cache = self.root / "setup-remedy"
+                env = setup_env(remedy_cache)
+                orch = selected["ORCH_RUNTIME"]
+                fleet_path = [orch, "state", "path", "--fleet"]
+                result = runtime(fleet_path, dict(env, FIXTURE_FAIL_BUILD="1"))
+                self.assertEqual(result.returncode, 69, result.stderr)
+                diagnostic = result.stderr.splitlines()[0]
+                self.assertTrue(diagnostic.startswith("orch-runtime: setup-required key="), diagnostic)
+                _, _, remedy = diagnostic.partition(" run=")
+                self.assertEqual(Path(remedy), orch.with_name("setup"))
+                publish.touch()
+                try:
+                    repaired = runtime([remedy], env)
+                    self.assertEqual(repaired.returncode, 0, repaired.stderr)
+                    self.assertTrue(os.access(remedy_cache / "bin" / current[0][0].name, os.X_OK))
+                finally:
+                    publish.unlink()
         finally:
             os.write(release, b"XX")
             wait_for(builds_released, "detached builds did not release their claims")

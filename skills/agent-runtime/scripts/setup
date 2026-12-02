@@ -13,7 +13,7 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage: setup [--runtime DIR] [--name NAME] [--offline]
-       setup --detach [--fetch] [--hold PATH] [--cap SECONDS] [--runtime DIR] [--name NAME] [--offline]
+       setup --detach [--fetch [--retry-build]] [--hold PATH] [--cap SECONDS] [--runtime DIR] [--name NAME] [--offline]
   --runtime DIR    the crate to build: its Cargo.toml, Cargo.lock and src/
                    (default: the runtime beside this script)
   --name NAME      the binary the crate builds, and the cache entry's name
@@ -22,6 +22,7 @@ Usage: setup [--runtime DIR] [--name NAME] [--offline]
                    dependency must already sit in the cargo cache
   --detach         start the build in the background and answer at once
   --fetch          with --detach: try the verified published build before Cargo
+  --retry-build    with --fetch: retry Cargo after an earlier local failure
   --hold PATH      with --detach: what the caller cannot serve without the
                    binary, such as a mailbox directory; the answer holds the
                    caller while PATH exists
@@ -65,7 +66,9 @@ setup without --detach is the remedy, and its success clears the record.
 --fetch can still download an exact published binary under the same claim
 after a local failure. A successful download clears the failure. Fetch-only
 attempts preserve the build log and never retry Cargo. An unavailable
-artifact leaves the recorded failure intact. With no Cargo, --fetch answers
+artifact leaves the recorded failure intact. An exact-key reader passes
+--retry-build, so a later read can retry Cargo under the same capped claim
+after a terminal failure. With no Cargo, --fetch answers
 runtime-building while it checks for an artifact. A miss leaves no new
 .failed record, so a later call can try the download again.
 Every answer exits 0, except with --hold PATH while PATH exists: a running
@@ -107,6 +110,7 @@ name=agent-runtime
 runtime_arg="$here/../runtime"
 detach=0
 fetch=0
+retry_build=0
 hold=""
 cap=""
 
@@ -307,6 +311,7 @@ while [ "$#" -gt 0 ]; do
     --offline) offline=1 ;;
     --detach) detach=1 ;;
     --fetch) fetch=1 ;;
+    --retry-build) retry_build=1 ;;
     --hold) [ "$#" -ge 2 ] && [ -n "$2" ] || refuse usage "argument=$1 wanted=PATH"; hold="$2"; shift ;;
     --cap)
       [ "$#" -ge 2 ] || refuse usage "argument=$1 wanted=SECONDS"
@@ -321,6 +326,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$detach" -eq 1 ] || { [ -z "$hold" ] && [ -z "$cap" ]; } || refuse usage "argument=--hold|--cap wanted=--detach"
 [ "$fetch" -eq 0 ] || [ "$detach" -eq 1 ] || refuse usage "argument=--fetch wanted=--detach"
+[ "$retry_build" -eq 0 ] || [ "$fetch" -eq 1 ] || refuse usage "argument=--retry-build wanted=--fetch"
 [ "$fetch" -eq 0 ] || [ "$offline" -eq 0 ] || refuse usage "argument=--fetch conflicts=--offline"
 cap="${cap:-$BUILD_CAP}"
 cargo_args=(build --release --locked)
@@ -376,8 +382,10 @@ if [ "$detach" -eq 1 ]; then
         rm -f -- "$lock"
         unbuilt "$(cat -- "$failed")"
       fi
-      fetch_only=1
-      worker_log=/dev/null
+      if [ "$retry_build" -eq 0 ] || ! command -v cargo >/dev/null 2>&1; then
+        fetch_only=1
+        worker_log=/dev/null
+      fi
     fi
     if [ "$fetch" -eq 0 ] && ! command -v cargo >/dev/null 2>&1; then
       rm -f -- "$lock"

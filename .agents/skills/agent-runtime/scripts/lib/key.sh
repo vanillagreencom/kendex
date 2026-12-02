@@ -259,11 +259,12 @@ agent_runtime_prepare_read() { # BINARY BUILDER RUNTIME_DIR NAME
 
 # Without a compatible reader, the wrapper waits on the same detached claim.
 # A caller's timeout ends the wrapper while the capped worker retains its claim.
-agent_runtime_wait_read() { # BINARY BUILDER RUNTIME_DIR NAME
+agent_runtime_wait_read() { # BINARY BUILDER RUNTIME_DIR NAME [SETUP_PATH]
   local binary="$1" builder="$2" runtime="$3" name="$4"
+  local setup="${5:-$builder}"
   local key="${1##*-}" claim_start claim_cap claim_pid setup_log cause='artifact-unavailable'
   local build="${1%/bin/*}/build/$name/${1##*-}"
-  if setup_log="$("$builder" --runtime "$runtime" --name "$name" --detach --fetch 2>&1)"; then
+  if setup_log="$("$builder" --runtime "$runtime" --name "$name" --detach --fetch --retry-build 2>&1)"; then
     while [ ! -x "$binary" ] && [ -L "$build.lock" ]; do
       if agent_runtime_claim_lost "$build.lock"; then
         [ ! -L "$build.lock" ] || cause='build-lost'
@@ -279,7 +280,7 @@ agent_runtime_wait_read() { # BINARY BUILDER RUNTIME_DIR NAME
     if [ -f "$build.failed" ]; then cause="$(cat -- "$build.failed")" || cause='build-record-unreadable'; fi
     setup_log="$name-setup: runtime-unbuilt cause=$cause key=$key log=$build.log"
   fi
-  agent_runtime_setup_required "$binary" "$builder" "$key"
+  agent_runtime_setup_required "$binary" "$setup" "$key"
   [ -z "$setup_log" ] || printf '%s\n' "$setup_log" >&2
   return 69
 }
