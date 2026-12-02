@@ -970,11 +970,18 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             }
             // A parked lane whose provider holds no sandbox for it resumed
             // nothing: its disk, session and mailbox went with the sandbox.
-            if sandbox.absent {
+            if sandbox.start == Some(hosted::Started::Unknown) {
                 outcome.annotate("host_start", json!(hosted::ITEM_UNKNOWN));
                 route = Route::Fresh {
                     cause: Some("sandbox-absent"),
                 };
+            }
+            if outcome.failed()
+                && sandbox.park.is_some_and(|park| {
+                    sandbox_kept(relaunch, park, sandbox.start, sandbox.create_unclaimed)
+                })
+            {
+                outcome.annotate(crate::ops::lane::SANDBOX_KEPT, json!(true));
             }
             outcome
         }
@@ -1283,9 +1290,12 @@ struct HostSandbox {
     /// stands from then, whatever later step fails. A list row is no such
     /// answer.
     stands: bool,
-    /// The lane's start answered the item unknown: no kept disk was there
-    /// to resume, and the create made a fresh sandbox.
-    absent: bool,
+    /// The `park=` kind the provider's capabilities declared, once read.
+    park: Option<ParkKind>,
+    /// What the lane's start answered, where one was asked. `item-unknown`
+    /// means no kept disk was there to resume, and the create made a fresh
+    /// sandbox.
+    start: Option<hosted::Started>,
     /// The provider acknowledged a first launch's `create`, asked for this
     /// item and repository with no `--relaunch` and after no `start`: it
     /// answered or accepted a preparation. A relaunch's create reuses the
@@ -1295,6 +1305,34 @@ struct HostSandbox {
     /// a session may have run. A failure before it ran none
     /// ([`state::HARNESS_UNSTARTED`]).
     harness_asked: bool,
+    /// The create failed and named no other holder of the item
+    /// ([`hosted::CreateFailed::Unclaimed`]).
+    create_unclaimed: bool,
+}
+
+/// Whether a relaunch's own run read that it took up the sandbox the
+/// record's confirmed root stands in, and that its failure left it so: its
+/// failure then gives that root back
+/// ([`SANDBOX_KEPT`](crate::ops::lane::SANDBOX_KEPT)). A start answering
+/// `sandbox-started` took it up; so did a `create --relaunch` asked of a
+/// `park=none` provider, whose sandbox never stops. A start answering
+/// `item-unknown`, or a `park=verb` list naming no row, asks a create that
+/// makes another sandbox. Only a create that failed naming no other holder
+/// of the item left it so: a create that answered hands the sandbox to
+/// steps whose refusals, an admission's among them, may read another one,
+/// and one naming another holder disowns it.
+fn sandbox_kept(
+    relaunch: bool,
+    park: ParkKind,
+    start: Option<hosted::Started>,
+    create_unclaimed: bool,
+) -> bool {
+    create_unclaimed
+        && match start {
+            Some(hosted::Started::Up) => true,
+            Some(hosted::Started::Unknown) => false,
+            None => relaunch && park == ParkKind::None,
+        }
 }
 
 /// A hosted lane: the provider's `create` (and `wait`), the launch record
@@ -1390,17 +1428,17 @@ fn hosted_launch(
                     Err(cause) => return failed(operation, &format!("host-list-failed {cause}")),
                 },
             });
+    sandbox.park = Some(caps.park);
     if starts {
         operation.record_phase(Phase::Preparing {
             step: HOST_START.to_owned(),
             at: provider.to_owned(),
         })?;
-        match hosted::start(&scripts, provider, &r.item) {
+        let started = hosted::start(&scripts, provider, &r.item);
+        sandbox.start = started.as_ref().ok().copied();
+        match started {
             Ok(hosted::Started::Up) => sandbox.stands = true,
-            Ok(hosted::Started::Unknown) => {
-                sandbox.absent = true;
-                relaunch = false;
-            }
+            Ok(hosted::Started::Unknown) => relaunch = false,
             Err(hosted::Asked::Failed(cause)) => {
                 return failed(operation, &format!("host-start-failed {cause}"));
             }
@@ -1413,7 +1451,7 @@ fn hosted_launch(
         step: HOST_CREATE.to_owned(),
         at: provider.to_owned(),
     })?;
-    let mut created = hosted::create(
+    let answer = hosted::create(
         &scripts,
         provider,
         &r.item,
@@ -1425,6 +1463,8 @@ fn hosted_launch(
             admission: caps.admission,
         },
     );
+    sandbox.create_unclaimed = matches!(answer, Err(hosted::CreateFailed::Unclaimed(_)));
+    let mut created = answer.map_err(hosted::Asked::from);
     // Neither a start nor `--relaunch` was asked only on a first launch.
     sandbox.created = !starts && !relaunch && created.is_ok();
     sandbox.stands |= created.is_ok();
@@ -3627,6 +3667,54 @@ mod tests {
                 got.as_ref().map(|r| r.as_ref().ok()),
                 read.map(Some),
                 "{read_prefix:?}"
+            );
+        }
+    }
+
+    /// A relaunch's failure gives the record's confirmed root back only
+    /// where its own run took up the sandbox that root stands in and its
+    /// create then failed naming no other holder of the item. A fresh
+    /// sandbox, a create naming another holder, or any failure after the
+    /// create answered (`admission-missing`, a refused admit) keeps the root
+    /// pending.
+    #[test]
+    fn a_relaunch_keeps_its_sandbox_only_on_a_reading_that_took_it_up() {
+        use ParkKind::{None as Never, Verb};
+        use hosted::Started::{Unknown, Up};
+        for (case, relaunch, park, start, create_unclaimed, kept) in [
+            (
+                "sandbox-started, create failed",
+                true,
+                Verb,
+                Some(Up),
+                true,
+                true,
+            ),
+            ("park=none, create failed", true, Never, None, true, true),
+            (
+                "sandbox-started, create answered",
+                true,
+                Verb,
+                Some(Up),
+                false,
+                false,
+            ),
+            (
+                "park=none, create answered",
+                true,
+                Never,
+                None,
+                false,
+                false,
+            ),
+            ("item-unknown", true, Verb, Some(Unknown), true, false),
+            ("list no row", true, Verb, None, true, false),
+            ("first launch", false, Never, None, true, false),
+        ] {
+            assert_eq!(
+                sandbox_kept(relaunch, park, start, create_unclaimed),
+                kept,
+                "{case}"
             );
         }
     }

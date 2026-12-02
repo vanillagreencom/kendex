@@ -3681,7 +3681,7 @@ WORKTREE_SETUP_CMD = 'mkdir -p tmp; SECRET=; if test -f .env.local; then . ./.en
                     lost.unlink(missing_ok=True)
                     (self.bin / "ssh").write_text(transport_source)
             if channel_loss and expect_busy:
-                self.assertNotEqual(child.returncode, 0, error)
+                self.assertGreaterEqual(child.returncode, 128, error)
                 self.assertEqual(output, b"")
                 self.assertFalse(Path(self.row["clone"] + "-worktree").exists())
                 self.assertFalse((clone / ".git/lane-host-item").exists())
@@ -3780,7 +3780,8 @@ fi'''))
         try:
             output, error = child.communicate(timeout=deadline)
             self.assertTrue(entered.exists(), "transport never acknowledged remote EOF")
-            self.assertEqual(child.returncode, 1, error)
+            # Every step ran before the stall, so the call may have acted.
+            self.assertEqual(child.returncode, 255, error)
             self.assertTrue(recorded_cause(error).startswith(b"lane-host-ssh: ownership-lock-failed "), error)
             if verb != "close":
                 self.assertEqual(output, b"")

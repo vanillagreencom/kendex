@@ -1366,6 +1366,29 @@ pub(crate) struct CreateOptions {
     pub admission: bool,
 }
 
+/// Why a `create` gave no usable answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CreateFailed {
+    /// The create failed and named no other holder of the item: its call
+    /// never ran, the ssh provider's lock held the item's clone
+    /// (`host-create-busy`), or it exited a status below `128` other than
+    /// `0` and `75` (`host-create-failed`).
+    Unclaimed(String),
+    /// Every other failure: an item another session owns (`item-owned`), a
+    /// line the launch cannot use, or a call with no answer, which is one a
+    /// signal ended, one past its bound or one that exited `128` or more.
+    Other(Asked),
+}
+
+impl From<CreateFailed> for Asked {
+    fn from(failed: CreateFailed) -> Self {
+        match failed {
+            CreateFailed::Unclaimed(cause) => Asked::Failed(cause),
+            CreateFailed::Other(asked) => asked,
+        }
+    }
+}
+
 /// The provider's `create` line parsed, or the cause. A `75` is an item
 /// another session owns, named `item-owned`; a `75` whose line carries
 /// `state=preparing` is an accepted preparation; a create that never
@@ -1378,7 +1401,7 @@ pub(crate) fn create(
     harness: &str,
     account: &str,
     options: CreateOptions,
-) -> Result<Created, Asked> {
+) -> Result<Created, CreateFailed> {
     let mut args = vec![
         "create",
         "--item",
@@ -1396,7 +1419,15 @@ pub(crate) fn create(
     if options.admission {
         args.push("--admission");
     }
-    let out = call(scripts, host, "create", &args, PREPARE_BOUND, "host-create")?;
+    let out =
+        call(scripts, host, "create", &args, PREPARE_BOUND, "host-create").map_err(|asked| {
+            match asked {
+                // `call` fails only a call that never reached the provider: its
+                // pool stayed full, or its dispatch refused.
+                Asked::Failed(cause) => CreateFailed::Unclaimed(cause),
+                Asked::Unknown(_) => CreateFailed::Other(asked),
+            }
+        })?;
     let line = host::stdout_text(&out);
     let mut created = Created {
         target: String::new(),
@@ -1434,14 +1465,18 @@ pub(crate) fn create(
         // The ssh provider's lock: another lifecycle call holds the item's
         // clone, the item's own earlier create among them.
         75 if host::stderr_text(&out).contains("lane-host-ssh: ownership-busy") => {
-            return Err(Asked::Failed(format!(
+            return Err(CreateFailed::Unclaimed(format!(
                 "host-create-busy {}",
                 cause_of("create", &out)
             )));
         }
-        75 => return Err(Asked::Failed("item-owned exit=75".to_owned())),
+        75 => {
+            return Err(CreateFailed::Other(Asked::Failed(
+                "item-owned exit=75".to_owned(),
+            )));
+        }
         _ => {
-            return Err(Asked::Failed(format!(
+            return Err(CreateFailed::Unclaimed(format!(
                 "host-create-failed {}",
                 cause_of("create", &out)
             )));
@@ -1452,7 +1487,9 @@ pub(crate) fn create(
         || created.prefix.is_empty()
         || line.contains('\n')
     {
-        return Err(Asked::Failed("host-line-invalid".to_owned()));
+        return Err(CreateFailed::Other(Asked::Failed(
+            "host-line-invalid".to_owned(),
+        )));
     }
     Ok(created)
 }
@@ -3599,6 +3636,67 @@ mod tests {
             Err(Asked::Unknown(cause)) if cause.starts_with("host-create-unanswered capabilities exit=-1")
         ));
         assert!(ask("answers", Some("exit 0"), Duration::from_secs(10)).is_ok());
+    }
+
+    /// A failed create names no other holder of the item only where it
+    /// never reached the provider, met the ssh provider's lock, or exited a
+    /// refusal below `128` other than `75`. An exit `75` (the ssh provider's
+    /// answer to a clone another item's marker holds), the ssh provider's
+    /// lost lifecycle reply, which may follow its act, and an unusable
+    /// answer line are another failure, so a relaunch reads none of them as
+    /// leaving its sandbox as it stood.
+    #[test]
+    fn a_create_names_no_other_holder_only_on_a_refusal_other_than_an_owned_item() {
+        let dir = tempfile::tempdir().unwrap();
+        for (case, body, unclaimed) in [
+            (
+                "refusal",
+                Some("echo 'create-failed item=KEN-1 fix=retry' >&2; exit 1"),
+                true,
+            ),
+            (
+                "ssh lock",
+                Some("echo 'lane-host-ssh: ownership-busy target=t clone=c exit=75' >&2; exit 75"),
+                true,
+            ),
+            ("never started", None, true),
+            (
+                "another item's clone",
+                Some("echo 'lane-host-ssh: remote-failed target=t exit=75' >&2; exit 75"),
+                false,
+            ),
+            (
+                "lost lifecycle reply",
+                Some(
+                    "echo 'lane-host-ssh: ownership-channel-failed target=t clone=c fix=retry once SSH to the target holds the connection' >&2; exit 255",
+                ),
+                false,
+            ),
+            ("unusable line", Some("printf 'path=/w\\n'"), false),
+        ] {
+            let path = dir.path().join(case.replace(' ', "-"));
+            if let Some(body) = body {
+                crate::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
+            }
+            let failed = create(
+                dir.path(),
+                path.to_str().unwrap(),
+                "KEN-1",
+                "o/r",
+                "claude",
+                "/account",
+                CreateOptions {
+                    relaunch: true,
+                    admission: false,
+                },
+            )
+            .expect_err(case);
+            assert_eq!(
+                matches!(failed, CreateFailed::Unclaimed(_)),
+                unclaimed,
+                "{case}: {failed:?}"
+            );
+        }
     }
 
     /// A close verb that printed no reply: its usage refusal (2) or a

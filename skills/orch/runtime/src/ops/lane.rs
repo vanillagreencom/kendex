@@ -1742,6 +1742,7 @@ pub(super) fn launch_lane(
         None => String::new(),
     };
     let tier = Tier::of(&brief, cloud);
+    let kept = relaunch.and_then(|index| kept_root(&lanes[index], r));
     if let (Some(judged), Some(requested)) = (&judged, tier.tier) {
         admission::tier_judged(
             &r.item,
@@ -1888,12 +1889,39 @@ pub(super) fn launch_lane(
         ..LaneMembers::default()
     }
     .write(&mut intent.extra)?;
+    if let Some(root) = kept {
+        record::set(&mut intent.extra, KEPT_ROOT, root);
+    }
     push_intent(path, doc, &intent)?;
     Ok(Report::LaunchLane(Box::new(LaneLaunched {
         lane: lane_at(path, doc, index)?,
         effect: Effect::Persisted { intent },
         admission,
     })))
+}
+
+/// The launch intent's member naming the root a relaunch's failure gives
+/// back to the record ([`kept_root`]).
+const KEPT_ROOT: &str = "kept_mail_root";
+
+/// The failed launch outcome's member a hosted relaunch's own run writes
+/// where it took up the sandbox the record's confirmed root stands in and
+/// its create then failed naming no other holder of the item. Its absence
+/// keeps the pending placeholder: an outcome another process settled, a
+/// reconcile's or a close's, read no such answer.
+pub(crate) const SANDBOX_KEPT: &str = "sandbox_kept";
+
+/// The root a relaunch's preparation replaces with its checkout that its
+/// failure can give back: one the record's host confirmed, where the
+/// relaunch runs on that host again, whose `create --relaunch` reuses the
+/// worktree and the box under it. Without it a failed relaunch leaves the
+/// placeholder, which no later read confirms, and its close refuses
+/// `root-pending` for good.
+fn kept_root(lane: &Lane, r: &LaunchLane) -> Option<String> {
+    (lane.mail_root_confirmed && lane.mail_host().is_some() && lane.mail_host() == r.host())
+        .then(|| lane.mail_root.clone())
+        .flatten()
+        .filter(|root| !root.is_empty())
 }
 
 pub(crate) const WALL_RESERVATION: &str = "wall-relaunch";
@@ -2846,14 +2874,26 @@ pub(super) fn record_launch_outcome(
             // whose create the provider acknowledged, failed before it
             // asked for its harness's start, left no session to write a box
             // there: the record keeps no root and its close reads none
-            // ([`Lane::launch_unstarted`]). Every other failure keeps the
-            // placeholder the close reads pending.
+            // ([`Lane::launch_unstarted`]). A relaunch gives back the root
+            // its host confirmed ([`kept_root`]) only where the run that
+            // settles its failure took up the sandbox that root stands in
+            // and its create then failed naming no other holder of the item
+            // ([`SANDBOX_KEPT`]). Every other failure keeps the placeholder
+            // the close reads pending.
             let unstarted = r
                 .observation
                 .as_ref()
                 .and_then(|o| o.get(state::HARNESS_UNSTARTED))
                 .and_then(Value::as_bool)
                 == Some(true);
+            let sandbox_kept = r
+                .observation
+                .as_ref()
+                .and_then(|o| o.get(SANDBOX_KEPT))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let kept =
+                record::field::<String>(path, &intent.extra, KEPT_ROOT)?.filter(|_| sandbox_kept);
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
@@ -2862,6 +2902,9 @@ pub(super) fn record_launch_outcome(
             if unstarted {
                 record::set(lane, "mail_root", Value::Null);
                 record::set(lane, state::UNSTARTED, true);
+            } else if let Some(root) = kept {
+                record::set(lane, "mail_root", root);
+                record::set(lane, "mail_root_confirmed", true);
             }
             if post_park_sandbox
                 || r.observation
@@ -4976,6 +5019,65 @@ mod tests {
             after,
             "a parked lane is left as it is"
         );
+    }
+
+    /// A hosted relaunch whose own run took up the sandbox and whose create
+    /// then failed naming no other holder gives the record back the root
+    /// its host confirmed, so its close reads that box. A failure with no
+    /// such reading (a reconcile's or a close's settle, a fresh sandbox, a
+    /// create answering `item-owned`, a failure after the create answered),
+    /// a relaunch on another host, or one over a root no host confirmed
+    /// leaves the pending placeholder.
+    #[test]
+    fn a_failed_hosted_relaunch_gives_back_only_the_root_its_host_confirmed() {
+        use crate::state::CloseMail;
+        use crate::watch::hosted;
+
+        const PROVIDER: &str = "/opt/provider";
+        const HOST_ROOT: &str = "/srv/sandbox/KEN-H";
+        const CHECKOUT: &str = "/w/KEN-H";
+        for (case, confirmed, host, sandbox_kept, gives_back) in [
+            ("same host, sandbox kept", true, PROVIDER, true, true),
+            ("same host, no reading", true, PROVIDER, false, false),
+            ("another host", true, "/opt/other", true, false),
+            ("unconfirmed root", false, PROVIDER, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            let mut prior = record("KEN-H", "stopped", None);
+            prior["host"] = json!(PROVIDER);
+            prior["kind"] = json!("ssh");
+            prior["checkout"] = json!(CHECKOUT);
+            prior["mail_root"] = json!(HOST_ROOT);
+            prior["mail_root_confirmed"] = json!(confirmed);
+            fleet_with(&path, &[prior]);
+            let relaunch = Request::LaunchLane(Box::new(LaunchLane {
+                host: Some(host.into()),
+                ..launch_fields("KEN-H")
+            }));
+            let id = intend(&path, &relaunch);
+            let Request::RecordOutcome(mut failed) = outcome(&id, Outcome::Failed) else {
+                unreachable!("outcome builds a record-outcome request")
+            };
+            let mut observation =
+                json!({"cause": "host-create-failed exit=1 create-failed item=KEN-H"});
+            if sandbox_kept {
+                observation[SANDBOX_KEPT] = json!(true);
+            }
+            failed.observation = Some(observation);
+            run(&path, &Request::RecordOutcome(failed)).unwrap();
+            let view = lane(&path, "KEN-H");
+            assert_eq!(view.status, LaneStatus::Stopped, "{case}");
+            if gives_back {
+                assert_eq!(hosted::mail_root(&view), Ok(HOST_ROOT), "{case}");
+                assert!(view.mail_root_confirmed, "{case}");
+                assert!(!view.pending_host_ownership(), "{case}");
+                assert_eq!(view.close_mail(), CloseMail::Read, "{case}");
+            } else {
+                assert_eq!(view.mail_root.as_deref(), Some(CHECKOUT), "{case}");
+                assert_eq!(hosted::mail_root(&view), Err("root-pending"), "{case}");
+            }
+        }
     }
 
     /// A relaunch over a record whose word came from another harness's
