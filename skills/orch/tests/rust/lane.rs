@@ -8177,8 +8177,15 @@ impl Fleet {
             .parent()
             .unwrap()
             .join("linear/scripts/linear.sh");
+        // The real Linear comment command asks orch for attribution.
+        let runtime_cache = fleet.state_dir().join("runtime-cache");
+        place_built_runtime(&runtime_cache);
         fleet.env.extend([
             ("PATH".to_owned(), tool_path(&[bin.as_path()])),
+            (
+                "AGENT_RUNTIME_CACHE".to_owned(),
+                runtime_cache.display().to_string(),
+            ),
             // Linear looks for quota holds in both its cache and temp
             // directory. Keep both in this fixture's world.
             (
@@ -8241,6 +8248,73 @@ impl Fleet {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|p| p["query"].as_str().is_some_and(|q| q.contains(operation)))
             .collect()
+    }
+}
+
+/// An exited hosted lane can close against an explicit merged delivery even
+/// after its sandbox is gone. The proof survives on GitHub. A missing proof
+/// leaves that box open and is reported on the confirmed close.
+#[test]
+fn an_explicit_merged_delivery_records_proved_boxes_when_a_hosted_lane_exits() {
+    let body = "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n";
+    let post_merge = "- [ ] Post-merge: Check deployment; Where: GitHub; Why after merge: The deployment follows merge; Deadline: +24h";
+    for sandbox_gone in [true, false] {
+        let missing = if sandbox_gone { "- [ ] third\n" } else { "" };
+        let description = format!("{}{missing}{post_merge}\n", done_when(false));
+        let mut fleet = Fleet::boxes_world("Verifying", &description, body);
+        let skills = fleet.state_dir().join(".agents/skills");
+        let catalog = orch_package().parent().unwrap().to_path_buf();
+        std::os::unix::fs::symlink(catalog.join("github"), skills.join("github")).unwrap();
+        let gh = fleet.state_dir().join("bin/gh.json");
+        let mut replies: Value = serde_json::from_slice(&std::fs::read(&gh).unwrap()).unwrap();
+        replies["graphql number=7 cursor="] = merged_timeline();
+        std::fs::write(&gh, replies.to_string()).unwrap();
+        fleet
+            .env
+            .push(("GH_TOKEN".to_owned(), "fixture-token".to_owned()));
+        fleet.answer("HARNESS_STATE", "exited");
+        if sandbox_gone {
+            fleet.answer("CLOSE_LINE", "closed=absent item=KEN-1");
+            fleet.answer("LIST", "");
+        } else {
+            fleet.answer("LIST", "o/r/KEN-1\thosted\t-\tlane.example");
+            plant(&fleet.state_dir().join("provider-disk"), "w/ken-1/.git");
+        }
+        let mut lane = fleet.lane("KEN-1");
+        lane.as_object_mut().unwrap().remove("cycle");
+        fleet.write_lanes(vec![lane]);
+
+        let answer = fleet.close(json!({
+            "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}}
+        }));
+        assert_eq!(answer["result"]["word"], "closed", "{answer}");
+        let notes = answer["result"]["notes"].as_array().unwrap();
+        assert!(
+            notes.contains(&json!("boxes-ticked by=close cause=lane-ended boxes=1,2")),
+            "{answer}"
+        );
+        let issue = fleet.issue();
+        let description = issue["description"].as_str().unwrap();
+        assert!(description.contains("- [x] first\n  Evidence: tests/a.rs first_row"));
+        assert!(description.contains("- [x] second\n  Evidence: tests/a.rs second_row"));
+        assert!(description.contains("- [ ] Post-merge: Check deployment"));
+        assert_eq!(issue["state"]["name"], "Verifying");
+        assert_eq!(fleet.sent("issueUpdate").len(), 1);
+        if sandbox_gone {
+            assert_eq!(
+                answer["result"]["observation"]["host_close"],
+                "closed=absent item=KEN-1"
+            );
+            assert!(
+                notes.contains(&json!("boxes-unticked cause=evidence-partial boxes=3")),
+                "{answer}"
+            );
+            assert!(description.contains("- [ ] third\n"));
+            let comments = fleet.sent("commentCreate");
+            assert_eq!(comments.len(), 1, "{comments:?}");
+            let body = comments[0]["variables"]["input"]["body"].as_str().unwrap();
+            assert!(body.contains("Boxes without evidence: 3"), "{body}");
+        }
     }
 }
 

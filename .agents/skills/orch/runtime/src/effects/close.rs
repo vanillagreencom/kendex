@@ -586,8 +586,8 @@ enum Ground {
 }
 
 /// What the close records of the lane's landing: the merge cycle, the
-/// disposal of what it could not record, the notes, and the one comment a
-/// disposal of open boxes posts once the record reads done.
+/// disposal of what it could not record, the notes, and the one comment
+/// about open boxes it posts once the record reads done.
 #[derive(Default)]
 struct Landing {
     cycle: Option<state::CycleRow>,
@@ -911,8 +911,9 @@ impl Close<'_> {
     /// because the close is the last reader of their inputs: the record's
     /// confirm deletes the pull request it parked and the item's files leave
     /// with it, and a done record answers a later close at once. So a cycle
-    /// the recorder refuses, or boxes left open, refuse the close with
-    /// nothing moved, unless the request's disposal gives that part up.
+    /// the recorder refuses, or a completion that failed, holds the close
+    /// unless the request's disposal gives that part up. Missing evidence
+    /// from a named delivery is reported with the close.
     fn landing(&self, ground: &Ground, boxes: Option<(boxes::Cause, bool)>) -> Result<Landing> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
@@ -947,12 +948,33 @@ impl Close<'_> {
             }
         }
         let mut refresh_primary = false;
+        let boxes = boxes.or_else(|| match (&self.r.delivery, ground) {
+            (Some(ops::Delivery::Pr { .. }), Ground::Terminal(terminal))
+                if terminal.verdict == state::TerminalVerdict::Completed =>
+            {
+                Some((boxes::Cause::LaneEnded, true))
+            }
+            (Some(ops::Delivery::Pr { .. }), Ground::Exited | Ground::Ended(_)) => {
+                Some((boxes::Cause::LaneEnded, false))
+            }
+            _ => None,
+        });
         if let Some((cause, done)) = boxes
             && let Some((key, completion)) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();
             match completion {
                 boxes::Completion::Settled(note) => landing.notes.extend(note),
+                boxes::Completion::ReportedGap {
+                    ticked,
+                    note,
+                    comment,
+                } => {
+                    landing.notes.extend(ticked);
+                    landing.notes.push(note);
+                    landing.comment = key.map(str::to_owned).zip(Some(comment));
+                    open = disposal.is_some_and(|d| d.of.boxes());
+                }
                 boxes::Completion::Supersession(retry) => {
                     return Err(refused(
                         "supersession-unsettled",
@@ -1060,7 +1082,11 @@ impl Close<'_> {
             }
             Err(error) => return Err(error),
         };
-        let merged = boxes::Merged { repo: &repo, pr };
+        let merged = boxes::Merged {
+            repo: &repo,
+            pr,
+            explicit: self.r.delivery.is_some(),
+        };
         Ok(Some((
             Some(item),
             boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done),

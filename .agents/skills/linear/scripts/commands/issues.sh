@@ -416,6 +416,11 @@ Complete Options:
                          and the text of each retired box.
                          Writes each Evidence: line with the tick and state.
                          Also repairs evidence on selected already-ticked boxes.
+  --record-evidence-only  Record explicitly numbered met boxes and their
+                         evidence, leaving the issue state and other boxes
+                         as they are. Requires an evidence-file line for
+                         each selection. Use without summary, retirement,
+                         or --post-merge-at options.
   Complete resolves the team's Done role to a completed state and its
   Verifying role to a started state. Supersession requires the target team's
   Canceled role to resolve to a canceled state.
@@ -3700,7 +3705,7 @@ complete_issue() {
         return $?
     fi
 
-    local usage="issues.sh complete <issue-id> [--summary <text> | --summary-file <path>] [--done-when-met <all|N[,N...]>] [--done-when-waived <N[,N...]>] [--done-when-superseded <N[,N...]>] [--done-when-failed <N[,N...]>] [--evidence-file <path>] [--post-merge-at <UTC>] [--synced-description]"
+    local usage="issues.sh complete <issue-id> [--summary <text> | --summary-file <path>] [--done-when-met <all|N[,N...]>] [--done-when-waived <N[,N...]>] [--done-when-superseded <N[,N...]>] [--done-when-failed <N[,N...]>] [--evidence-file <path>] [--post-merge-at <UTC>] [--record-evidence-only] [--synced-description]"
     local synced_description="false"
     local summary=""
     local summary_file=""
@@ -3709,7 +3714,7 @@ complete_issue() {
     local done_when_superseded=""
     local done_when_failed=""
     local post_merge_at=""
-    local evidence_file=""
+    local evidence_file="" record_evidence_only=false
     local output_format=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -3726,6 +3731,10 @@ complete_issue() {
             ;;
         --synced-description)
             synced_description="true"
+            shift
+            ;;
+        --record-evidence-only)
+            record_evidence_only=true
             shift
             ;;
         --evidence-file)
@@ -3866,6 +3875,12 @@ complete_issue() {
     if [ -n "$post_merge_at" ]; then
         require_post_merge_stamp "$post_merge_at" || return 1
     fi
+    if [[ "$record_evidence_only" == true ]] &&
+        [[ -z "$done_when_met" || "$done_when_met" == all || -z "$evidence_file" ||
+           -n "$summary$post_merge_at" || "$retire_json" != '{}' ]]; then
+        jq -cn '{error: "done-when-evidence-only-options"}' >&2
+        return 1
+    fi
     linear_guard_issue_team complete "$issue_id" || return 1
 
     local evidence_json='{}'
@@ -3904,6 +3919,31 @@ complete_issue() {
         jq -c --arg id "$issue_id" \
             '{error: ("Done-when box not found in " + $id + ": " + (.missing | map(tostring) | join(",")) + ". Issue state unchanged."), missing}' <<<"$tick" >&2
         return 1
+    fi
+    if [ "$record_evidence_only" = true ]; then
+        if ! jq -e --argjson met "$met_json" --argjson evidence "$evidence_json" '
+            (.errors | length) == 0 and all($met[]; tostring as $number | $evidence | has($number))
+        ' <<<"$tick" >/dev/null; then
+            jq -cn '{error: "done-when-evidence-only-invalid"}' >&2
+            return 1
+        fi
+        if jq -e '.changed' <<<"$tick" >/dev/null; then
+            ticked_description=$(jq -r '.description + "."' <<<"$tick") || return 1
+            local proof_result proof_args=(--description "${ticked_description%.}")
+            [ "$synced_description" != true ] || proof_args+=(--synced-description)
+            proof_result=$(LINEAR_REQUIRE_REACH='' write_issue_update true "" "$issue_id" "${proof_args[@]}") || return 1
+            jq -e '.success == true' <<<"$proof_result" >/dev/null || return 1
+        fi
+        if [ "$output_format" = ids ]; then
+            jq -r '.issue.identifier' <<<"$issue_result"
+        else
+            done_when_checked=$(jq '.ticked' <<<"$tick") || return 1
+            jq -c --argjson checked "$done_when_checked" '
+                .issue | {success: true, identifier, action: "recorded-evidence",
+                          state: .state.name, done_when_checked: $checked}
+            ' <<<"$issue_result"
+        fi
+        return
     fi
     # An item filed before the write check can hold an open box no completion
     # reader numbers; it holds both Done and Verifying until it is moved.

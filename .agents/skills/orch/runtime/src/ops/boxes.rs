@@ -2,12 +2,10 @@
 //! where its lane can no longer: the merged pull request's `## Done-when
 //! evidence` section, the `N: text` lines the lane wrote before merge,
 //! ticks the item's open branch boxes through the linear package's
-//! `issues complete`, whose own rule sets the item's state. The command
-//! refuses any open branch box it is not given, so a box the section gives
-//! no evidence for ticks nothing: one comment on the item names the boxes
-//! with evidence and the boxes without. On a Done item, which no duty reads
-//! again, one comment names any other completion left unsettled. A post-merge
-//! box the verification duty reads met completes through the same command.
+//! `issues complete`. For a named delivery with incomplete evidence, that
+//! command records the proved boxes while preserving the item's state. The
+//! confirmed close reports the remaining boxes. A post-merge box the
+//! verification duty reads met completes through the same command.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,6 +47,8 @@ impl Cause {
 pub struct Merged<'a> {
     pub repo: &'a str,
     pub pr: u64,
+    /// A delivery named on this close can record partial evidence.
+    pub explicit: bool,
 }
 
 /// The item read the completion judges: its description and state.
@@ -120,16 +120,16 @@ fn box_list(boxes: &[u64]) -> String {
         .join(",")
 }
 
-/// What a completion left: settled, with the close's note where one is
-/// owed (`None` for an item already Verifying or Done with no open branch
-/// box, the lane's own completion standing), or boxes left open, with the
-/// one comment the item takes once the lane ends over them. The comment is
-/// never posted here: a close refused over open boxes is asked again, and
-/// a tracker write no repeat may make twice is made by the close that ends
-/// the lane.
+/// The completion's note, if owed, and any gaps the close reports. The
+/// confirmed close posts the comment once it has ended the lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
     Settled(Option<String>),
+    ReportedGap {
+        ticked: Option<String>,
+        note: String,
+        comment: String,
+    },
     Supersession(SupersessionRetry),
     Unsettled {
         note: String,
@@ -143,6 +143,10 @@ impl Completion {
         matches!(
             self,
             Self::Settled(Some(_))
+                | Self::ReportedGap {
+                    ticked: Some(_),
+                    ..
+                }
                 | Self::Supersession(_)
                 | Self::Unsettled {
                     may_have_written: true,
@@ -168,7 +172,16 @@ pub fn complete(
         None => Completion::Settled(None),
         Some(Outcome::Ticked(note)) => Completion::Settled(Some(note)),
         Some(Outcome::Supersession(retry)) => Completion::Supersession(retry),
-        Some(Outcome::Unevidenced { note, comment }) => Completion::Unsettled {
+        Some(Outcome::Unevidenced {
+            ticked,
+            note,
+            comment,
+        }) if merged.explicit => Completion::ReportedGap {
+            ticked,
+            note,
+            comment,
+        },
+        Some(Outcome::Unevidenced { note, comment, .. }) => Completion::Unsettled {
             note,
             comment: Some(comment),
             may_have_written: false,
@@ -272,9 +285,9 @@ enum Outcome {
     /// The boxes ticked.
     Ticked(String),
     Supersession(SupersessionRetry),
-    /// Open boxes the merged pull request gives no evidence for, ticked
-    /// none, with the comment that names them.
+    /// The boxes ticked, if any, and the gaps named in the close comment.
     Unevidenced {
+        ticked: Option<String>,
         note: String,
         comment: String,
     },
@@ -354,25 +367,33 @@ fn settle(
         Evidence::Lines(lines) => ("evidence-partial", lines),
     };
     let (with, without): (Vec<u64>, Vec<u64>) = open.iter().partition(|b| lines.contains_key(b));
-    if !without.is_empty() {
+    let gap = |ticked| {
+        let action = if !merged.explicit {
+            "`issues complete` ticks every open branch-provable box or none."
+        } else {
+            "The close records the proofs it finds and leaves the other boxes open."
+        };
         let comment = format!(
             "## Done-when boxes left open at close\n\n\
-             The merged pull request {}#{} gives no `{HEADING}` line for box {}, so the close ticked \
-             no box: `issues complete` ticks every open branch-provable box or none.\n\n\
+             The merged pull request {}#{} gives no usable `{HEADING}` line for the listed boxes. {action}\n\n\
              - Boxes with evidence: {}\n\
              - Boxes without evidence: {}\n\n\
              ticked-by=close cause={}\n",
             merged.repo,
             merged.pr,
-            box_list(&without),
             box_list(&with),
             box_list(&without),
             cause.word()
         );
-        return Some(Outcome::Unevidenced {
+        Some(Outcome::Unevidenced {
+            ticked,
             note: format!("boxes-unticked cause={word} boxes={}", box_list(&without)),
             comment,
-        });
+        })
+    };
+    let partial = !without.is_empty();
+    if partial && (!merged.explicit || with.is_empty()) {
+        return gap(None);
     }
     let run = match RunDir::create(&settings.state_dir) {
         Ok(run) => run,
@@ -394,13 +415,12 @@ fn settle(
             )
         })
         .collect();
-    let mut args = vec![
-        "issues".to_owned(),
-        "complete".to_owned(),
-        item.to_owned(),
-        "--post-merge-at".to_owned(),
-        merged_at.clone(),
-    ];
+    let mut args = vec!["issues".to_owned(), "complete".to_owned(), item.to_owned()];
+    if partial {
+        args.push("--record-evidence-only".to_owned());
+    } else {
+        args.extend(["--post-merge-at".to_owned(), merged_at.clone()]);
+    }
     if !with.is_empty() {
         let file = run.dir.join("evidence");
         if let Err(e) = run.write(&file, &proof) {
@@ -417,11 +437,18 @@ fn settle(
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match run_linear(settings, "complete", &args) {
-        Ok(out) if out.status.success() => Some(Outcome::Ticked(format!(
-            "boxes-ticked by=close cause={} boxes={}",
-            cause.word(),
-            box_list(&with)
-        ))),
+        Ok(out) if out.status.success() => {
+            let ticked = format!(
+                "boxes-ticked by=close cause={} boxes={}",
+                cause.word(),
+                box_list(&with)
+            );
+            if partial {
+                gap(Some(ticked))
+            } else {
+                Some(Outcome::Ticked(ticked))
+            }
+        }
         Ok(out) => {
             let stderr = host::stderr_text(&out);
             match SupersessionRetry::of(&stderr, out.status.code()) {

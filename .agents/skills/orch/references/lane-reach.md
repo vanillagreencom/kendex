@@ -153,10 +153,11 @@ The close reads those grounds this way:
 - A confined lane's stamps it `closed_out_at`, and the stamp counts where it is at or after the lane's current session began; the record then stays with the open item, and its post-merge boxes stay open for the verification pass.
 - A recorded merge alone is no proof: a lane relaunched on a merged item works on with its `cycle` and an earlier stamp kept.
 
-Before it acts on the merged ground, or on an item its tracker completed, the close completes a Linear item's branch-provable Done-when boxes from the merged pull request's evidence:
+Before it acts on a named pull request delivery, the merged ground, or an item its tracker completed, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes.
 
+- A named pull request delivery records each proved box whether its sandbox still stands or has gone. When evidence is incomplete, the close keeps the issue state and reports each box still missing proof in its result and in a comment on the item after confirmation.
 - Where neither the `delivery` nor the record names the merged pull request's repository, name the `repo` in the `delivery`.
-- For any other box or cycle refusal, fix the cause, or give that part up with the request's `landing` disposal.
+- For a box or cycle refusal, fix the cause, or give that part up with the request's `landing` disposal.
 
 ### Hosted harness
 
