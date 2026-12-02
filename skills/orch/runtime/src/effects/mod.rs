@@ -72,6 +72,7 @@ pub(crate) use grants::{linked_seats, writable_beside_checkout};
 pub use lane_operation::follow_base;
 pub(crate) use launch::start_brief;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::harness::Harness;
@@ -106,6 +107,8 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
 struct Run<'a> {
     engine: agent_runtime::effects::Run<'a>,
     settings: &'a Settings,
+    /// The same close can read mail first in preflight and then in its effect.
+    mail_start_attempted: Cell<bool>,
 }
 
 impl<'a> Run<'a> {
@@ -119,6 +122,7 @@ impl<'a> Run<'a> {
         Ok(Run {
             engine: engine_run(path, settings, fleet_reach(settings)?, env, locking, clock),
             settings,
+            mail_start_attempted: Cell::default(),
         })
     }
 
@@ -350,11 +354,20 @@ pub fn run(
     locking: Locking,
     clock: &dyn Clock,
 ) -> Result<Option<Effected>> {
+    run_configured(request, report, || {
+        Run::new(path, settings, env, locking, clock)
+    })
+}
+
+fn run_configured<'a>(
+    request: &Request,
+    report: &Report,
+    run: impl FnOnce() -> Result<Run<'a>>,
+) -> Result<Option<Effected>> {
     let Some(effect) = live_effect(report) else {
         return Ok(None);
     };
-    let run = Run::new(path, settings, env, locking, clock)?;
-    run_effect(&run, request, effect).map(Some)
+    run_effect(&run()?, request, effect).map(Some)
 }
 
 /// The CLI waits for a newly admitted provider launch's reply while the
@@ -592,6 +605,7 @@ pub fn run_job(
     let run = Run {
         engine: engine_run(path, settings, reach, env, locking, clock),
         settings,
+        mail_start_attempted: Cell::default(),
     };
     with_controller(&run, |ctl| {
         agent_runtime::controller::run::run_job(ctl, intent_id)
