@@ -4009,40 +4009,55 @@ fi'''))
                              b'"worktree-record"\n')
         self.assertFalse(worktree.exists())
 
-    def test_close_preserves_the_exact_tip_or_reports_the_checkout_absent(self):
-        for merged_status in (0, 1, 2, None):
-            with self.subTest(merged_status=merged_status):
-                case = type(self)()
-                self.addCleanup(case.doCleanups)
-                case.setUp()
-                case.copy_tree(PACKAGE.parent / "github/scripts/lib",
-                               case.source / ".agents/skills/github/scripts/lib", dirs_exist_ok=True)
-                case.real_worktree_source(".env.local .agents")
-                if merged_status == 2:
-                    # The merged check and the push both read HEAD. Fail the
-                    # check's read and leave the actual preservation push native.
-                    tools = case.root / "merge-check-tools"
-                    tools.mkdir()
-                    case.executable(tools / "git", '''#!/bin/bash
+    def preservation_host(self, *, unreadable_merge=False, legacy=False):
+        # Keep runtime discovery on the suite environment. Only the fixture's
+        # subprocesses use the temporary HOME and XDG paths.
+        for name in ("CONFIG", "DATA", "STATE", "CACHE"):
+            self.env[f"XDG_{name}_HOME"] = str(self.root / f"xdg-{name.lower()}")
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for key in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "ORCH_ARCHIVE_ROOT"):
+            self.env.pop(key, None)
+        self.copy_tree(PACKAGE.parent / "github/scripts/lib",
+                       self.source / ".agents/skills/github/scripts/lib", dirs_exist_ok=True)
+        self.real_worktree_source(".env.local .agents")
+        if unreadable_merge or legacy:
+            tools = self.root / "merge-check-tools"
+            tools.mkdir()
+            self.executable(tools / "git", '''#!/bin/bash
 if [[ "$*" == "-C $MERGE_CHECKOUT rev-parse --verify HEAD" ]]; then exit 1; fi
 exec "$REAL_GIT" "$@"
 ''')
-                    worktree = case.source / ".agents/skills/worktree/scripts/worktree"
-                    worktree.rename(worktree.with_name("worktree-real"))
-                    case.executable(worktree, f'''#!/bin/bash
-if [[ "$1" == merged ]]; then
+            worktree = self.source / ".agents/skills/worktree/scripts/worktree"
+            worktree.rename(worktree.with_name("worktree-real"))
+            self.executable(worktree, f'''#!/bin/bash
+if [[ "$1" == preserve-branch && {str(legacy).lower()} == true ]]; then
+  printf 'worktree-command-unknown: preserve-branch\\n  Usage: %s create|merged|push|remove\\nRun: %s --help\\n' "$0" "$0" >&2
+  exit 1
+fi
+if [[ "$1" == merged && {str(unreadable_merge).lower()} == true ]]; then
   export MERGE_CHECKOUT="$3" PATH={shlex.quote(str(tools))}:"$PATH"
+fi
+if [[ "$1" == push-read-trusted ]]; then
+  printf 'preservation-trusted-read %s\\n' "$3" >> "$SSH_TEST_LOG"
+  [[ "${{SSH_TEST_PRESERVE_READ_REFUSED:-}}" != 1 ]] || exit 1
 fi
 exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
 ''')
-                    case.git(case.source, "add", "--", ".agents/skills/worktree/scripts")
-                    case.git(case.source, "commit", "-qm", "plant an unreadable merge-check HEAD")
-                case.env.pop("ORCH_ARCHIVE_ROOT")
-                made = case.create()
-                self.assertEqual(made.returncode, 0, made.stderr)
-                path = Path(case.fields(made.stdout)["path"])
+            self.git(self.source, "add", "--", ".agents/skills/worktree/scripts")
+            self.git(self.source, "commit", "-qm", "plant the specified host proof responses")
+        made = self.create()
+        self.assertEqual(made.returncode, 0, made.stderr)
+        path = Path(self.fields(made.stdout)["path"])
+        return path, self.commit_in_tree(path, "preserved", "the lane's exact tip\n")
+
+    def test_close_preserves_the_exact_tip_or_reports_the_checkout_absent(self):
+        for merged_status, legacy in ((0, False), (1, False), (2, False), (None, False), (2, True)):
+            with self.subTest(merged_status=merged_status, legacy=legacy):
+                case = type(self)()
+                self.addCleanup(case.doCleanups)
+                case.setUp()
+                path, head = case.preservation_host(unreadable_merge=merged_status == 2, legacy=legacy)
                 clone = Path(case.row["clone"])
-                head = case.commit_in_tree(path, "preserved", "the lane's exact tip\n")
                 if merged_status == 0:
                     case.git(case.source, "fetch", str(path), "HEAD")
                     case.git(case.source, "merge", "--ff-only", "FETCH_HEAD")
@@ -4063,6 +4078,50 @@ exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
                                  b"" if merged_status == 0 else b"test-1")
                 remote = case.git(case.source, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1")
                 self.assertEqual(remote.strip(), head.encode() if merged_status in (1, 2) else b"")
+                if legacy:
+                    self.assertIn("preservation-trusted-read refs/heads/test-1", (case.root / "calls").read_text())
+
+    def assert_preservation_refused(self, path, head, cause, **env):
+        closed = self.call("close", "--item", "TEST-1", "--preserve-branch", **env)
+        self.assertEqual(closed.returncode, 3, closed.stderr)
+        self.assertEqual(closed.stdout, b"")
+        self.assertIn(cause, recorded_cause(closed.stderr))
+        self.assertEqual(self.git(path, "rev-parse", "--verify", "HEAD").strip(), head.encode())
+        clone = Path(self.row["clone"])
+        self.assertEqual((clone / ".git/lane-host-item").read_text(), "TEST-1\n")
+        self.assertEqual(self.git(clone, "rev-parse", "--verify", "refs/heads/test-1").strip(), head.encode())
+
+    def test_legacy_close_keeps_the_lane_when_the_trusted_origin_read_fails(self):
+        path, head = self.preservation_host(legacy=True)
+        self.assert_preservation_refused(path, head, b"cause=remote-unreadable", SSH_TEST_PRESERVE_READ_REFUSED="1")
+        self.assertEqual(self.git(self.source, "rev-parse", "--verify", "refs/heads/test-1").strip(), head.encode())
+
+    def test_close_preservation_keeps_the_lane_and_names_the_refusal(self):
+        path, head = self.preservation_host()
+        clone = Path(self.row["clone"])
+        alternate = self.root / "alternate.git"
+        self.git(self.root, "init", "-q", "--bare", str(alternate))
+        self.git(alternate, "config", "gc.auto", "0")
+        self.git(alternate, "config", "maintenance.auto", "false")
+        self.git(clone, "config", "extensions.worktreeConfig", "true")
+        for config, value, cause in (
+            ("remote.origin.pushurl", str(alternate), b"worktree-push-target-mismatch:"),
+            ("remote.origin.receivepack", "kendex-fixture-receive-pack", b"worktree-push-preserve-transport-untrusted:"),
+        ):
+            with self.subTest(config=config):
+                self.git(path, "config", "--worktree", config, value)
+                self.assert_preservation_refused(path, head, cause)
+                self.git(path, "config", "--worktree", "--unset", config)
+                for origin in (alternate, self.source):
+                    self.assertEqual(self.git(origin, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1"), b"")
+
+        self.git(path, "checkout", "--detach", head)
+        self.assert_preservation_refused(path, head, b"orch-runtime: preserve-branch-mismatch")
+        self.git(path, "checkout", "test-1")
+        diverged = self.commit_in_tree(self.source, "other", "a different branch tip\n")
+        self.git(self.source, "update-ref", "refs/heads/test-1", diverged)
+        self.assert_preservation_refused(path, head, b"worktree-push-ref-rejected:")
+        self.assertEqual(self.git(self.source, "rev-parse", "--verify", "refs/heads/test-1").strip(), diverged.encode())
 
     def archive_root_contract(self, expected, **env):
         self.assertEqual(self.create().returncode, 0)

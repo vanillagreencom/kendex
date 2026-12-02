@@ -1038,10 +1038,12 @@ Usage: worktree preserve-branch --checkout /path --item ID [--report-disposition
 Run from the repository that owns the linked checkout. Hold the lane's
 ownership lock from this command through teardown.
 
-The merged --checkout check returns 0 when the tip reaches the origin
-default branch, 1 when it did not establish ancestry, and 2 when it could
-not prepare or read the check. Exits 1 and 2 require a confirmed branch
-push to origin through orch. Any other exit refuses preservation.
+The merged --checkout check returns:
+  0  The tip reaches the origin default branch.
+  1  The fetch failed or the ancestry check did not prove the tip reached it.
+  2  Checkout validation, default branch resolution, or the HEAD read failed.
+Exits 1 and 2 require a confirmed branch push to origin through orch.
+Any other exit refuses preservation.
 
 Success prints exactly preserved=SHA, or preserved=absent if the checkout
 is gone. A refusal exits nonzero and prints a keyed cause on stderr.

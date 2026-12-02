@@ -1626,17 +1626,48 @@ push_urls() ( # WT REMOTE
   done <<<"$urls"
 )
 
-physical_push_urls() { # URLS
-  local url
-  while IFS= read -r url; do
-    if [[ "$url" == /* ]]; then
-      url="$(canonical_existing_dir "$url")" || return 1
+local_push_git_dir() { # CHECKOUT URL
+  local path="$2" diagnostic="" suffix candidate resolved
+  if [[ "$path" == file://* ]]; then
+    # Git's URL parser decodes file URLs, including an optional authority.
+    # --diag-url returns before transport: git/git connect.c and builtin/fetch-pack.c.
+    diagnostic="$(GIT_ALLOW_PROTOCOL=file git -C "$1" fetch-pack --diag-url "$path" && printf .)" || return 1
+    [[ "$diagnostic" == *$'\n'Diag:\ protocol=file$'\n'*$'\n'Diag:\ path=*$'\n'. ]] || return 1
+    path="${diagnostic#*$'\n'Diag: path=}"
+    path="${path%$'\n'.}"
+    [[ "$path" == /* && "$path" != *$'\n'* ]] || return 1
+  fi
+  while [[ "$path" != / && "$path" == */ ]]; do path="${path%/}"; done
+  # receive-pack's enter_repo in git/git setup.c tries these suffixes in
+  # order. A regular file at the first match must resolve as a Git file.
+  for suffix in /.git '' .git/.git .git; do
+    candidate="$path$suffix"
+    if resolved="$(git -C "$1" rev-parse --resolve-git-dir "$candidate" 2>/dev/null)"; then
+      canonical_existing_dir "$resolved"
+      return
     fi
-    printf '%s\n' "$url"
-  done <<<"$1"
+    [[ ! -f "$candidate" ]] || return 1
+  done
+  return 1
 }
 
-checkpoint_transport_config() { # CHECKOUT
+push_destination_identities() { # CHECKOUT URLS REF
+  local url directory
+  while IFS= read -r url; do
+    case "$url" in
+      /*|file://*)
+        directory="$(local_push_git_dir "$1" "$url")" || return 1
+        # Use Git's actual endpoint read before sending. No matching ref is
+        # an ordinary answer. The file-only protocol forbids network probes.
+        GIT_ALLOW_PROTOCOL=file push_endpoint_oid "$1" "$url" "$3" >/dev/null 2>&1 || return 1
+        printf 'git-dir:%s\n' "$directory"
+        ;;
+      *) printf 'url:%s\n' "$url" ;;
+    esac
+  done <<<"$2"
+}
+
+push_transport_config() { # CHECKOUT
   local status=0
   # These settings select the network route or its peer independently of
   # the effective URL. Hash Git's NUL-delimited values without printing them.
@@ -1646,7 +1677,7 @@ checkpoint_transport_config() { # CHECKOUT
   [[ "$status" == 0 || "$status" == 1 ]]
 }
 
-checkpoint_transport_matches() { # WT REF
+trusted_push_transport_matches() { # WT REF MODE
   local status=0 trusted="" effective=""
   # Unlike an origin URL, the remote's helper and receive-pack overrides
   # have no counterpart in push-read-trusted's direct endpoint transport.
@@ -1654,42 +1685,41 @@ checkpoint_transport_matches() { # WT REF
   git -C "$1" config --includes --get-regexp '^remote\.origin\.(vcs|receivepack)$' >/dev/null ||
     status=$?
   if [[ "$status" == 0 ]]; then
-    worktree_message push-checkpoint-transport-untrusted "$2" "Origin configures a custom transport helper or receive-pack command." >&2
+    worktree_message "push-$3-transport-untrusted" "$2" "Origin configures a custom transport helper or receive-pack command." >&2
     return 1
   fi
   if [[ "$status" != 1 ]] ||
-     ! trusted="$(checkpoint_transport_config "$PROJECT_ROOT" | git hash-object --stdin)" ||
-     ! effective="$(checkpoint_transport_config "$1" | git hash-object --stdin)"; then
-    worktree_message push-checkpoint-transport-unread "$2" "Could not read both checkouts' Git transport settings." >&2
+     ! trusted="$(push_transport_config "$PROJECT_ROOT" | git hash-object --stdin)" ||
+     ! effective="$(push_transport_config "$1" | git hash-object --stdin)"; then
+    worktree_message "push-$3-transport-unread" "$2" "Could not read both checkouts' Git transport settings." >&2
     return 1
   fi
   if [[ "$trusted" != "$effective" ]]; then
-    worktree_message push-checkpoint-transport-untrusted "$2" "The item checkout's Git transport settings differ from the common checkout's trusted settings." >&2
+    worktree_message "push-$3-transport-untrusted" "$2" "The item checkout's Git transport settings differ from the common checkout's trusted settings." >&2
     return 1
   fi
 }
 
-checkpoint_push_urls() { # WT REF
-  local wt="" trusted="" effective="" trusted_physical="" effective_physical=""
+trusted_push_urls() { # WT REF MODE
+  local wt="" trusted="" effective="" trusted_identities="" effective_identities=""
   if ! wt="$(canonical_existing_dir "$1")" ||
      ! trusted="$(push_urls "$PROJECT_ROOT" origin)" ||
      ! effective="$(push_urls "$wt" origin)"; then
-    worktree_message push-checkpoint-destination-unread "$2" "Could not resolve origin's push destinations in both checkouts." >&2
+    worktree_message "push-$3-destination-unread" "$2" "Could not resolve origin's push destinations in both checkouts." >&2
     return 1
   fi
-  # A missing local origin must fail before the attempt enters sending,
-  # even when both URLs name the same path. Keep the trusted spelling for
-  # push-read-trusted after comparing the physical destinations.
-  if ! trusted_physical="$(physical_push_urls "$trusted")" ||
-     ! effective_physical="$(physical_push_urls "$effective")"; then
-    worktree_message push-checkpoint-destination-unread "$2" "Could not resolve a local origin push path." >&2
+  trusted_push_transport_matches "$wt" "$2" "$3" || return 1
+  # Verify local destinations even when both URLs have the same spelling.
+  # Retain the owning checkout's spelling for push-read-trusted.
+  if ! trusted_identities="$(push_destination_identities "$PROJECT_ROOT" "$trusted" "$2")" ||
+     ! effective_identities="$(push_destination_identities "$wt" "$effective" "$2")"; then
+    worktree_message "push-$3-destination-unread" "$2" "Could not read the local origin push repository." >&2
     return 1
   fi
-  if [[ "$trusted_physical" != "$effective_physical" ]]; then
+  if [[ "$trusted_identities" != "$effective_identities" ]]; then
     worktree_message push-target-mismatch "$2" "The item checkout's origin push destinations differ from the common checkout's trusted origin." >&2
     return 1
   fi
-  checkpoint_transport_matches "$wt" "$2" || return 1
   printf '%s\n' "$trusted"
 }
 
@@ -5462,7 +5492,7 @@ case "${1:-}" in
       cd -- "$PROJECT_ROOT"
       PRESERVE_DISPOSITION=merged
       PRESERVE_MERGED_RC=0
-      PRESERVE_TIP="$("$SCRIPT_DIR/worktree" merged --checkout "$3")" || PRESERVE_MERGED_RC=$?
+      PRESERVE_TIP="$("$SCRIPT_DIR/worktree" merged --checkout "$3" 2>/dev/null)" || PRESERVE_MERGED_RC=$?
       case "$PRESERVE_MERGED_RC" in
         0) ;;
         1|2)
@@ -5477,8 +5507,15 @@ case "${1:-}" in
             exit 1
           fi
           if ! PRESERVE_REPLY="$(ORCH_STATE_DIR="$3/tmp" "$PRESERVE_RUNTIME" op --item "$5" --request-json "$PRESERVE_REQUEST")"; then
-            [[ -z "$PRESERVE_REPLY" ]] || printf '%s\n' "$PRESERVE_REPLY" >&2
-            worktree_message preserve-push-failed "$5" "Error: repair the branch push and retry preservation." >&2
+            if PRESERVE_REPORT="$(jq -er '.result.push.stderr | strings | select(length > 0)' <<<"$PRESERVE_REPLY" 2>/dev/null)"; then
+              printf '%s\n' "$PRESERVE_REPORT" >&2
+              if grep -qE '^worktree-push-[a-z0-9-]+: ' <<<"$PRESERVE_REPORT"; then exit 1; fi
+            fi
+            # A structured refusal already has a keyed orch-runtime line on stderr.
+            if ! jq -e '.ok == false and (.refusal.key | type == "string")' <<<"$PRESERVE_REPLY" >/dev/null 2>&1; then
+              PRESERVE_CAUSE="$(jq -er '.result.attempt.cause | strings' <<<"$PRESERVE_REPLY" 2>/dev/null)" || PRESERVE_CAUSE=push-unconfirmed
+              worktree_message preserve-push-failed "item=$5 cause=$PRESERVE_CAUSE" "Error: repair the branch push and retry preservation." >&2
+            fi
             exit 1
           fi
           PRESERVE_TIP="$(jq -er 'select(.ok == true) | .result.head | strings' <<<"$PRESERVE_REPLY")" || PRESERVE_TIP=""
@@ -5970,13 +6007,15 @@ case "${1:-}" in
       # empty lease. A different destination must never be overwritten.
       PUSH_LEASE=("--force-with-lease=$PUSH_CHECKPOINT_REF:")
     fi
+    SEND_REF="refs/heads/$PUSH_TARGET"
+    SEND_REPOSITORIES=""
+    if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+      SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" checkpoint)" || exit 1
+    elif [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
+      SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" preserve)" || exit 1
+    fi
     if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
       SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
-      SEND_REF="refs/heads/$PUSH_TARGET"
-      SEND_REPOSITORIES=""
-      if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
-        SEND_REPOSITORIES="$(checkpoint_push_urls "$WT_PATH" "$SEND_REF")" || exit 1
-      fi
       if [[ -z "$CURRENT_BRANCH" ]] || ! record_push_attempt "$PUSH_ATTEMPT_FILE" "$WT_PATH" "$REMOTE" "$SEND_REF" \
           "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE" "$SEND_REPOSITORIES"; then
         worktree_message push-attempt-unrecorded "$PUSH_TARGET" "Could not record the push attempt before transport." >&2

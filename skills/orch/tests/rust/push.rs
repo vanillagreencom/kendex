@@ -524,16 +524,33 @@ mod push {
 
     #[test]
     fn review_checkpoint_recovers_from_an_unavailable_local_origin() {
-        for relative in [false, true] {
+        for spelling in [
+            "absolute",
+            "relative",
+            "file",
+            "empty-mount",
+            "implicit-git",
+        ] {
             let repo = checkpoint_repo_with_sibling_worktree();
-            let origin = repo.root.join("origin.git");
-            let parked = repo.root.join("origin-offline.git");
-            let url = if relative {
-                "../origin.git"
+            let original = repo.root.join("origin.git");
+            let origin = if spelling == "file" {
+                let path = repo.root.join("origin space.git");
+                fs::rename(&original, &path).unwrap();
+                path
             } else {
-                origin.to_str().unwrap()
+                original
             };
-            git(&repo.main, &["remote", "set-url", "origin", url]);
+            let parked = repo.root.join("origin-offline.git");
+            let url = match spelling {
+                "relative" => "../origin.git".to_owned(),
+                "file" => format!(
+                    "file://localhost{}",
+                    origin.to_str().unwrap().replace(' ', "%20")
+                ),
+                "implicit-git" => repo.root.join("origin").to_str().unwrap().to_owned(),
+                _ => origin.to_str().unwrap().to_owned(),
+            };
+            git(&repo.main, &["remote", "set-url", "origin", &url]);
             let push_urls = ["remote", "get-url", "--push", "--all", "origin"];
             assert_eq!(git(&repo.main, &push_urls), url);
             assert_eq!(git(&repo.wt, &push_urls), url);
@@ -547,6 +564,9 @@ mod push {
             });
 
             fs::rename(&origin, &parked).unwrap();
+            if spelling == "empty-mount" {
+                fs::create_dir(&origin).unwrap();
+            }
             let failed = repo.op(request.clone());
             assert_eq!(exit(&failed), Some(1), "{url}: {}", stderr(&failed));
             let failed = result(&failed);
@@ -554,19 +574,21 @@ mod push {
                 failed["attempt"]["outcome"], "not-landed",
                 "{url}: {failed}"
             );
+            let diagnostic =
+                format!("worktree-push-checkpoint-destination-unread: refs/heads/{branch}");
             assert!(
                 failed["push"]["stderr"]
                     .as_str()
                     .unwrap()
                     .lines()
-                    .any(|line| line
-                        == format!(
-                            "worktree-push-checkpoint-destination-unread: refs/heads/{branch}"
-                        )),
+                    .any(|line| line == diagnostic),
                 "{url}: {failed}"
             );
             assert!(repo.read()["push_attempt"].get("send").is_none(), "{url}");
 
+            if spelling == "empty-mount" {
+                fs::remove_dir(&origin).unwrap();
+            }
             fs::rename(&parked, &origin).unwrap();
             assert_eq!(repo.remote(&branch), "", "{url}");
             let published = result(&repo.op(request));
