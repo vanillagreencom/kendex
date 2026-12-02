@@ -42,6 +42,220 @@ fn turn_end(
     world.turn(&world.checkout, harness, &[], &payload.to_string(), env)
 }
 
+fn copilot_turn(
+    world: &TurnWorld,
+    env: &[(String, String)],
+    attached: Option<(&Path, &str)>,
+) -> TurnOut {
+    // Keep the fixture harness at the parent of both the real hook and
+    // its attached waiter. The ps acknowledgment witnesses the exec.
+    let shell = world.root.join("copilot");
+    fs::copy("/bin/sh", &shell).unwrap();
+    let (script, log) = attached.unwrap_or((Path::new(""), ""));
+    let mut command = program(shell);
+    command
+        .args([
+            "-c",
+            r#"script=$1; log=$2; shift 2
+if [ -n "$script" ]; then
+    if [ -n "$log" ]; then
+        want="sh $script $log 2320"
+        sh "$script" "$log" 2320 >/dev/null 2>&1 &
+    else
+        want="bash $script"
+        bash "$script" >/dev/null 2>&1 &
+    fi
+    waiter=$!
+    trap 'kill "$waiter" 2>/dev/null; wait "$waiter" 2>/dev/null' EXIT
+    tries=100
+    while [ "$(ps -ww -o args= -p "$waiter")" != "$want" ]; do
+        [ "$tries" -gt 0 ] || exit 90
+        tries=$((tries - 1))
+        sleep 0.01
+    done
+fi
+"$@"
+exit $?"#,
+            "copilot",
+        ])
+        .arg(script)
+        .arg(log)
+        .arg(binary())
+        .arg("--no-private-env")
+        .env("XDG_RUNTIME_DIR", isolated_runtime());
+    let payload = json!({ "sessionId": SESSION });
+    world.turn_with(
+        command,
+        &world.checkout,
+        "copilot",
+        &[],
+        &payload.to_string(),
+        env,
+    )
+}
+
+const WATCH_GUIDE: &str = include_str!("../../references/watch-delivery.md");
+
+fn install_watch_guide(cwd: &Path) {
+    let guide = cwd.join(".agents/skills/orch/references/watch-delivery.md");
+    fs::create_dir_all(guide.parent().unwrap()).unwrap();
+    fs::write(guide, WATCH_GUIDE).unwrap();
+}
+
+#[test]
+fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
+    let documented = WATCH_GUIDE
+        .split_once("\n## Single passes\n")
+        .unwrap()
+        .1
+        .split_once("\n```sh\n")
+        .unwrap()
+        .1
+        .split_once("\n```\n")
+        .unwrap()
+        .0;
+    let world = TurnWorld::new();
+    let (env, account) = copilot_on(&world, PANE);
+    world.plant_fleet(world.controller(PANE, "copilot", &account, SESSION));
+    let watch = Owned::sleep();
+    let cwd = live_claim(&world, &watch);
+    install_watch_guide(&cwd);
+    let claimed_log = world.fleet_path().with_file_name("oversee-watch.log");
+    let other_log = world.root.join("other.log");
+    for log in [&claimed_log, &other_log] {
+        fs::write(log, "").unwrap();
+    }
+    let documented_newline = format!("{documented}\n");
+    let cases = [
+        ("absent", None, &claimed_log, Some("no-waiter-argv")),
+        (
+            "continuous",
+            Some("while :; do sleep 1; done\n"),
+            &claimed_log,
+            Some("recipe-mismatch"),
+        ),
+        (
+            "other-log",
+            Some(documented),
+            &other_log,
+            Some("log-identity"),
+        ),
+        (
+            "claimed-log",
+            Some(documented_newline.as_str()),
+            &claimed_log,
+            None,
+        ),
+        ("no-final-newline", Some(documented), &claimed_log, None),
+        (
+            "foreign-session",
+            Some(documented),
+            &claimed_log,
+            Some("no-waiter-argv"),
+        ),
+    ];
+    for (case, body, log, miss) in cases {
+        let dir = cwd.join("tmp").join(format!("waiter.{case}"));
+        let script = dir.join("follow.sh");
+        let linked = dir.join("watch.log");
+        let log_arg = linked.to_str().unwrap();
+        if let Some(body) = body {
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(log, &linked).unwrap();
+            fs::write(&script, body).unwrap();
+        }
+        let mut foreign = (case == "foreign-session").then(|| {
+            Owned(
+                program("sh")
+                    .arg(&script)
+                    .args([log_arg, "2320"])
+                    .spawn()
+                    .unwrap(),
+            )
+        });
+        let attached = (body.is_some() && foreign.is_none()).then_some((script.as_path(), log_arg));
+        let out = copilot_turn(&world, &env, attached);
+        assert_eq!(out.code, 0, "{case}: {}", out.stderr);
+        let keys = out.keyed();
+        let wake: Vec<_> = keys
+            .into_iter()
+            .filter(|key| key.starts_with("wake"))
+            .collect();
+        if let Some(miss) = miss {
+            assert_eq!(
+                wake,
+                ["wake=unarmed", &format!("wake-single-pass={miss}")],
+                "{case}: {}",
+                out.stderr
+            );
+        } else {
+            assert!(wake.is_empty(), "{case}: {}", out.stderr);
+        }
+        if let Some(foreign) = foreign.as_mut() {
+            assert!(foreign.0.try_wait().unwrap().is_none());
+        }
+    }
+    let out = turn_end(&world, "copilot", &env, false);
+    let wake: Vec<_> = out
+        .keyed()
+        .into_iter()
+        .filter(|key| key.starts_with("wake"))
+        .collect();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(wake.len(), 1, "{}", out.stderr);
+    assert!(wake[0].starts_with("wake-process="), "{}", out.stderr);
+    assert!(out.stderr.contains("hook-session-unseen"), "{}", out.stderr);
+}
+
+#[test]
+fn copilot_can_use_its_configured_attached_waiter_with_a_live_claim() {
+    let world = TurnWorld::new();
+    let (mut env, account) = copilot_on(&world, PANE);
+    let mut controller = world.controller(PANE, "copilot", &account, SESSION);
+    controller["seat"] = json!("jarvis");
+    world.plant_fleet(controller);
+    let watch = Owned::sleep();
+    let cwd = live_claim(&world, &watch);
+    install_watch_guide(&cwd);
+
+    let vm_wake = Path::new("skills/fleet-ops/scripts/vm-wake");
+    let script = world.checkout.join(vm_wake);
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(script, "while :; do sleep 1; done\n").unwrap();
+    env.extend([
+        (
+            "ORCH_WAKE_PROCESS".to_owned(),
+            "^bash skills/fleet-ops/scripts/vm-wake$".to_owned(),
+        ),
+        (
+            "ORCH_WAKE_START".to_owned(),
+            "bash skills/fleet-ops/scripts/vm-wake".to_owned(),
+        ),
+    ]);
+    let armed = copilot_turn(&world, &env, Some((vm_wake, "")));
+    assert_eq!(armed.code, 0, "{}", armed.stderr);
+    assert!(
+        !armed.keyed().iter().any(|key| key.starts_with("wake")),
+        "{}",
+        armed.stderr
+    );
+
+    let _foreign = Owned(
+        program("bash")
+            .current_dir(&world.checkout)
+            .arg(vm_wake)
+            .spawn()
+            .unwrap(),
+    );
+    let unarmed = copilot_turn(&world, &env, None);
+    assert_eq!(unarmed.code, 0, "{}", unarmed.stderr);
+    assert!(
+        unarmed.keyed().contains(&"wake=unarmed"),
+        "{}",
+        unarmed.stderr
+    );
+}
+
 /// The home's own wake setting: Jarvis's watch loop for the world's
 /// checkout and the command that starts it.
 fn wake_setting(world: &TurnWorld) -> Vec<(String, String)> {

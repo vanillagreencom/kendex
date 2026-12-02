@@ -2586,8 +2586,20 @@ impl TurnWorld {
         payload: &str,
         env: &[(String, String)],
     ) -> TurnOut {
+        self.turn_with(isolated(), dir, harness, args, payload, env)
+    }
+
+    /// Run the turn-end arguments through a test-owned harness process.
+    pub fn turn_with(
+        &self,
+        mut command: Command,
+        dir: &Path,
+        harness: &str,
+        args: &[&str],
+        payload: &str,
+        env: &[(String, String)],
+    ) -> TurnOut {
         use std::io::Write;
-        let mut command = isolated();
         command
             .arg("turn-end")
             .arg("--hook-dir")

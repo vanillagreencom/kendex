@@ -914,13 +914,7 @@ pub fn command_lines() -> std::result::Result<Vec<(u32, Vec<String>)>, Unreadabl
 pub fn command_line_readings() -> std::result::Result<Vec<(u32, CommandLine)>, Unreadable> {
     #[cfg(target_os = "linux")]
     {
-        Ok(table()?
-            .into_iter()
-            .map(|row| {
-                let path = format!("/proc/{}/cmdline", row.pid);
-                (row.pid, read_proc_command_line(Path::new(&path)))
-            })
-            .collect())
+        Ok(proc_command_lines(table()?.into_iter().map(|row| row.pid)).collect())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -937,6 +931,73 @@ pub fn command_line_readings() -> std::result::Result<Vec<(u32, CommandLine)>, U
         }
         Ok(ps_command_lines(&String::from_utf8_lossy(&output.stdout)))
     }
+}
+
+/// The command lines of the hook's session descendants. A Copilot attached
+/// shell call belongs to the CLI that runs both the command and this hook.
+/// Failure to find that CLI leaves the scope unknown, even with a readable
+/// process table.
+pub fn hook_command_lines(
+    harness: crate::harness::Harness,
+) -> std::result::Result<Vec<(u32, CommandLine)>, Unreadable> {
+    let rows = table()?;
+    let by_pid: HashMap<_, _> = rows.iter().map(|row| (row.pid, row)).collect();
+    let own = std::process::id();
+    let root = nearest_session(&by_pid, own)
+        .filter(|row| harness.owns_process(&row.name))
+        .ok_or(Unreadable {
+            cause: "hook-session-unseen",
+        })?;
+    let pids = rows.iter().filter_map(|row| {
+        (row.pid != own
+            && !is_harness(&row.name)
+            && nearest_session(&by_pid, row.pid).is_some_and(|found| found.pid == root.pid))
+        .then_some(row.pid)
+    });
+    #[cfg(target_os = "linux")]
+    let lines = proc_command_lines(pids);
+    #[cfg(not(target_os = "linux"))]
+    let lines = {
+        let mut snapshot: HashMap<_, _> = command_line_readings()?.into_iter().collect();
+        pids.map(move |pid| {
+            let line = snapshot.remove(&pid).unwrap_or_else(|| {
+                CommandLine::Unreadable(std::io::Error::from(std::io::ErrorKind::NotFound))
+            });
+            (pid, line)
+        })
+    };
+    // The process table and argv reads can straddle a child's exit.
+    // Only a PID confirmed gone may drop out of the evidence.
+    Ok(lines
+        .filter(|(pid, line)| {
+            matches!(line, CommandLine::Arguments(_)) || !matches!(identity(*pid), Reading::Gone)
+        })
+        .collect())
+}
+
+fn nearest_session<'a>(by_pid: &HashMap<u32, &'a Row>, mut pid: u32) -> Option<&'a Row> {
+    for _ in 0..by_pid.len() {
+        let parent = by_pid.get(&by_pid.get(&pid)?.ppid)?;
+        if is_harness(&parent.name) {
+            return Some(parent);
+        }
+        pid = parent.pid;
+    }
+    None
+}
+
+fn is_harness(name: &str) -> bool {
+    crate::harness::Harness::ALL
+        .iter()
+        .any(|harness| harness.owns_process(name))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_command_lines(pids: impl Iterator<Item = u32>) -> impl Iterator<Item = (u32, CommandLine)> {
+    pids.map(|pid| {
+        let path = format!("/proc/{pid}/cmdline");
+        (pid, read_proc_command_line(Path::new(&path)))
+    })
 }
 
 #[cfg(target_os = "linux")]
