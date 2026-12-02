@@ -1112,7 +1112,7 @@ The merge route stays the lane's (§ Lanes merge their own pull requests).
 
 ### `main-push-budget`
 
-`EVENT main-push-budget [OWNER/REPO] workflow=skill-tests.yml run=[RUN] warnings=[JSON]`: a completed Skill Tests run carries budget warnings. The line prints once per run. Link an open maintenance item that covers the named suites or jobs. Otherwise file one through § File one item alone, naming the run link and each distinct warning.
+`EVENT main-push-budget [OWNER/REPO] workflow=skill-tests.yml run=[RUN] warnings=[JSON]`: a completed Skill Tests run carries advisory runtime warnings. The line prints once per run. Investigate the cause in the named suite or job logs. Record the run link, each distinct warning and the cause or remaining question on an open maintenance item. If none covers the warnings, file one through § File one item alone.
 
 ### `main-workflow-absent`
 

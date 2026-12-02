@@ -842,7 +842,7 @@ for row in \
   got="$(budget_of "$B/run-all.sh" "$seconds" "$cap" "$review" "$percent")"
   want=""
   if [ "$expected" = warning ]; then
-    want="::warning::run-all-budget run=202 attempt=2 os=macOS shard=orch-state suite=slow seconds=$seconds bound=$cap review=$review margin-percent=$percent"
+    want="::warning::run-all-budget run=202 attempt=2 os=macOS shard=orch-state suite=slow seconds=$seconds bound=$cap review=$review margin-percent=$percent action=investigate-cause"
   fi
   assert_eq "$got" "$want" "$name annotation the orch watch consumes"
 done
@@ -860,7 +860,7 @@ for row in 'review-only|301|900|300|125' 'margin|721|900|1000|125' 'annotation|7
     annotation) mutate_file "$B/control" "printf '::warning::run-all-budget" "printf '::notice::run-all-budget" ;;
   esac
   got="$(budget_of "$B/control" "$seconds" "$cap" "$review" "$percent")"
-  want="::warning::run-all-budget run=202 attempt=2 os=macOS shard=orch-state suite=slow seconds=$seconds bound=$cap review=$review margin-percent=$percent"
+  want="::warning::run-all-budget run=202 attempt=2 os=macOS shard=orch-state suite=slow seconds=$seconds bound=$cap review=$review margin-percent=$percent action=investigate-cause"
   [ "$rule" != review-only ] || want=""
   CONTROL_RC=0
   ( assert_eq "$got" "$want" "$rule budget oracle"; [ "$FAIL" -eq 0 ] ) >"$B/control.out" || CONTROL_RC=$?
@@ -899,7 +899,7 @@ for epoch in 1310 1321 1333; do
   assert_eq "rc=$RC starts=$(started_of) jobs=$(awk '/^::warning::run-all-budget .*suite=job / {n++} END {print n+0}' <<<"$OUT")" \
     'rc=0 starts=green jobs=0' "battery completion $epoch reports no partial job time"
 done
-JOB_WARNING='::warning::run-all-budget run=202 attempt=2 os=Linux shard=linear suite=job seconds=721 bound=900 review=300 margin-percent=125'
+JOB_WARNING='::warning::run-all-budget run=202 attempt=2 os=Linux shard=linear suite=job seconds=721 bound=900 review=300 margin-percent=125 action=investigate-cause'
 for row in 'review-boundary|1300|300|0|' 'review-only|1333|300|0|' 'margin-boundary|1720|300|0|' "final-warning|1721|300|0|$JOB_WARNING" 'local-policy-absent|unread||0|' 'clock-unread|unread|300|1|'; do
   IFS='|' read -r name epoch review want_rc want <<<"$row"
   run_battery "$B" 1 JOB_TEST_EPOCH="$epoch" REPORT_SUITE_TRACE="$TRACE" \
