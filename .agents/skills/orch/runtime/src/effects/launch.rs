@@ -978,7 +978,7 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             }
             if outcome.failed()
                 && sandbox.park.is_some_and(|park| {
-                    sandbox_kept(relaunch, park, sandbox.start, sandbox.admit_refused)
+                    sandbox_kept(relaunch, park, sandbox.start, sandbox.create_unclaimed)
                 })
             {
                 outcome.annotate(crate::ops::lane::SANDBOX_KEPT, json!(true));
@@ -1305,26 +1305,29 @@ struct HostSandbox {
     /// a session may have run. A failure before it ran none
     /// ([`state::HARNESS_UNSTARTED`]).
     harness_asked: bool,
-    /// The provider refused the create's proof at `admit`: the sandbox it
-    /// read may not be the one the create answered for.
-    admit_refused: bool,
+    /// The create failed and named no other holder of the item
+    /// ([`hosted::CreateFailed::Unclaimed`]).
+    create_unclaimed: bool,
 }
 
 /// Whether a relaunch's own run read that it took up the sandbox the
-/// record's confirmed root stands in, so its failure gives that root back
+/// record's confirmed root stands in, and that its failure left it so: its
+/// failure then gives that root back
 /// ([`SANDBOX_KEPT`](crate::ops::lane::SANDBOX_KEPT)). A start answering
 /// `sandbox-started` took it up; so did a `create --relaunch` asked of a
 /// `park=none` provider, whose sandbox never stops. A start answering
 /// `item-unknown`, or a `park=verb` list naming no row, asks a create that
-/// makes another sandbox, and an admit that refused the create's proof read
-/// a sandbox that may not be the one taken up.
+/// makes another sandbox. Only a create that failed naming no other holder
+/// of the item left it so: a create that answered hands the sandbox to
+/// steps whose refusals, an admission's among them, may read another one,
+/// and one naming another holder disowns it.
 fn sandbox_kept(
     relaunch: bool,
     park: ParkKind,
     start: Option<hosted::Started>,
-    admit_refused: bool,
+    create_unclaimed: bool,
 ) -> bool {
-    !admit_refused
+    create_unclaimed
         && match start {
             Some(hosted::Started::Up) => true,
             Some(hosted::Started::Unknown) => false,
@@ -1448,7 +1451,7 @@ fn hosted_launch(
         step: HOST_CREATE.to_owned(),
         at: provider.to_owned(),
     })?;
-    let mut created = hosted::create(
+    let answer = hosted::create(
         &scripts,
         provider,
         &r.item,
@@ -1460,6 +1463,8 @@ fn hosted_launch(
             admission: caps.admission,
         },
     );
+    sandbox.create_unclaimed = matches!(answer, Err(hosted::CreateFailed::Unclaimed(_)));
+    let mut created = answer.map_err(hosted::Asked::from);
     // Neither a start nor `--relaunch` was asked only on a first launch.
     sandbox.created = !starts && !relaunch && created.is_ok();
     sandbox.stands |= created.is_ok();
@@ -1600,7 +1605,6 @@ fn hosted_launch(
     // every hosted launch starts the harness fresh and the context
     // continues through the handoff record.
     sandbox.harness_asked = true;
-    let admit_refused = &mut sandbox.admit_refused;
     let mut outcome = match client {
         Client::Window => {
             let target = Target::new(&run.settings.engine.harness_binaries, harness)?;
@@ -1620,7 +1624,6 @@ fn hosted_launch(
                 |_| match &created.proof {
                     Some(proof) => {
                         hosted::admit(&scripts, provider, &r.item, proof).map_err(|cause| {
-                            *admit_refused = true;
                             agent_runtime::Error::refused(
                                 "host-admit-failed",
                                 &[("item", &r.item), ("cause", &cause)],
@@ -1643,7 +1646,6 @@ fn hosted_launch(
             &created,
             &command,
             session_rows_at_launch,
-            admit_refused,
         )?,
     };
     if created.unrebased {
@@ -1966,7 +1968,6 @@ fn detached_launch(
     created: &hosted::Created,
     command: &LaunchCommand,
     session_rows_at_launch: Option<usize>,
-    admit_refused: &mut bool,
 ) -> Result<EffectOutcome> {
     operation.record_phase(Phase::Preparing {
         step: HOST_EXEC.to_owned(),
@@ -1975,7 +1976,6 @@ fn detached_launch(
     if let Some(proof) = &created.proof
         && let Err(cause) = hosted::admit(scripts, provider, item, proof)
     {
-        *admit_refused = true;
         return Ok(operation.settle(
             Word::Failed,
             json!({"cause": "host-admit-failed", "detail": cause}),
@@ -3672,23 +3672,47 @@ mod tests {
     }
 
     /// A relaunch's failure gives the record's confirmed root back only
-    /// where its own run read that it took up the sandbox that root stands
-    /// in; a fresh sandbox or a refused proof keeps the root pending.
+    /// where its own run took up the sandbox that root stands in and its
+    /// create then failed naming no other holder of the item. A fresh
+    /// sandbox, a create naming another holder, or any failure after the
+    /// create answered (`admission-missing`, a refused admit) keeps the root
+    /// pending.
     #[test]
     fn a_relaunch_keeps_its_sandbox_only_on_a_reading_that_took_it_up() {
         use ParkKind::{None as Never, Verb};
         use hosted::Started::{Unknown, Up};
-        for (case, relaunch, park, start, admit_refused, kept) in [
-            ("sandbox-started", true, Verb, Some(Up), false, true),
-            ("park=none", true, Never, None, false, true),
-            ("item-unknown", true, Verb, Some(Unknown), false, false),
-            ("list no row", true, Verb, None, false, false),
-            ("admit refused", true, Verb, Some(Up), true, false),
-            ("admit refused, park=none", true, Never, None, true, false),
-            ("first launch", false, Never, None, false, false),
+        for (case, relaunch, park, start, create_unclaimed, kept) in [
+            (
+                "sandbox-started, create failed",
+                true,
+                Verb,
+                Some(Up),
+                true,
+                true,
+            ),
+            ("park=none, create failed", true, Never, None, true, true),
+            (
+                "sandbox-started, create answered",
+                true,
+                Verb,
+                Some(Up),
+                false,
+                false,
+            ),
+            (
+                "park=none, create answered",
+                true,
+                Never,
+                None,
+                false,
+                false,
+            ),
+            ("item-unknown", true, Verb, Some(Unknown), true, false),
+            ("list no row", true, Verb, None, true, false),
+            ("first launch", false, Never, None, true, false),
         ] {
             assert_eq!(
-                sandbox_kept(relaunch, park, start, admit_refused),
+                sandbox_kept(relaunch, park, start, create_unclaimed),
                 kept,
                 "{case}"
             );

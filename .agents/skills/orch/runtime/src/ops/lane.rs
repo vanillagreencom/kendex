@@ -1905,9 +1905,10 @@ pub(super) fn launch_lane(
 const KEPT_ROOT: &str = "kept_mail_root";
 
 /// The failed launch outcome's member a hosted relaunch's own run writes
-/// where it read that it took up the sandbox the record's confirmed root
-/// stands in. Its absence keeps the pending placeholder: an outcome another
-/// process settled, a reconcile's or a close's, read no such answer.
+/// where it took up the sandbox the record's confirmed root stands in and
+/// its create then failed naming no other holder of the item. Its absence
+/// keeps the pending placeholder: an outcome another process settled, a
+/// reconcile's or a close's, read no such answer.
 pub(crate) const SANDBOX_KEPT: &str = "sandbox_kept";
 
 /// The root a relaunch's preparation replaces with its checkout that its
@@ -2875,9 +2876,10 @@ pub(super) fn record_launch_outcome(
             // there: the record keeps no root and its close reads none
             // ([`Lane::launch_unstarted`]). A relaunch gives back the root
             // its host confirmed ([`kept_root`]) only where the run that
-            // settles its failure read that it took up the sandbox that
-            // root stands in ([`SANDBOX_KEPT`]). Every other failure keeps
-            // the placeholder the close reads pending.
+            // settles its failure took up the sandbox that root stands in
+            // and its create then failed naming no other holder of the item
+            // ([`SANDBOX_KEPT`]). Every other failure keeps the placeholder
+            // the close reads pending.
             let unstarted = r
                 .observation
                 .as_ref()
@@ -5019,13 +5021,13 @@ mod tests {
         );
     }
 
-    /// A hosted relaunch whose own run failed after reading that it took up
-    /// the sandbox gives the record back the root its host confirmed, so
-    /// its close reads that box. A failure with no such reading (a
-    /// reconcile's or a close's settle, a fresh sandbox after
-    /// `item-unknown` or a list naming no row, an admit that refused the
-    /// create's proof), a relaunch on another host, or one over a root no
-    /// host confirmed leaves the pending placeholder.
+    /// A hosted relaunch whose own run took up the sandbox and whose create
+    /// then failed naming no other holder gives the record back the root
+    /// its host confirmed, so its close reads that box. A failure with no
+    /// such reading (a reconcile's or a close's settle, a fresh sandbox, a
+    /// create answering `item-owned`, a failure after the create answered),
+    /// a relaunch on another host, or one over a root no host confirmed
+    /// leaves the pending placeholder.
     #[test]
     fn a_failed_hosted_relaunch_gives_back_only_the_root_its_host_confirmed() {
         use crate::state::CloseMail;
