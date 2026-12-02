@@ -262,7 +262,7 @@ agent_runtime_prepare_read() { # BINARY BUILDER RUNTIME_DIR NAME
 agent_runtime_wait_read() { # BINARY BUILDER RUNTIME_DIR NAME [SETUP_PATH]
   local binary="$1" builder="$2" runtime="$3" name="$4"
   local setup="${5:-$builder}"
-  local key="${1##*-}" claim_start claim_cap claim_pid setup_log cause='artifact-unavailable'
+  local key="${1##*-}" claim_start claim_cap claim_pid setup_log detail cause='artifact-unavailable'
   local build="${1%/bin/*}/build/$name/${1##*-}"
   if setup_log="$("$builder" --runtime "$runtime" --name "$name" --detach --fetch --retry-build 2>&1)"; then
     while [ ! -x "$binary" ] && [ -L "$build.lock" ]; do
@@ -280,8 +280,14 @@ agent_runtime_wait_read() { # BINARY BUILDER RUNTIME_DIR NAME [SETUP_PATH]
     if [ -f "$build.failed" ]; then cause="$(cat -- "$build.failed")" || cause='build-record-unreadable'; fi
     setup_log="$name-setup: runtime-unbuilt cause=$cause key=$key log=$build.log"
   fi
+  # Jarvis's session reader uses the first diagnostic. Its shell reader uses
+  # the last keyed line. Keep the setup command authoritative for both.
   agent_runtime_setup_required "$binary" "$setup" "$key"
-  [ -z "$setup_log" ] || printf '%s\n' "$setup_log" >&2
+  if [ -n "$setup_log" ]; then
+    while IFS= read -r detail; do
+      printf 'setup detail: %s\n' "$detail" >&2
+    done <<<"$setup_log"
+  fi
   return 69
 }
 
