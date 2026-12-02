@@ -769,6 +769,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             &host,
             &reads,
             ctx.locking,
+            &mut fail,
         ) {
             Ok(lines) if !lines.is_empty() => {
                 lines.into_iter().for_each(&mut body);

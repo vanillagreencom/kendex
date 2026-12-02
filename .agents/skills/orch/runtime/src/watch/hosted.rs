@@ -2783,33 +2783,48 @@ pub fn counters(scripts: &Path, lane: &Lane, out: &mut Produced) -> (Counters, R
         Answer::Live(text) => validation_runs_of(&text),
         Answer::Gone | Answer::Unreadable { .. } => None,
     };
+    match item_document(scripts, lane) {
+        Answer::Live(doc) => (
+            counters_of(&doc, runs).unwrap_or_else(Counters::unread),
+            Reading::Live(doc),
+        ),
+        Answer::Gone => (Counters::unread(), Reading::Gone),
+        Answer::Unreadable { cause } => unread(out, cause),
+    }
+}
+
+/// Read only the workflow record. Queue admission needs its publication and
+/// stage evidence without reading the validation run index.
+pub(crate) fn item_document(scripts: &Path, lane: &Lane) -> Answer<Document> {
+    let root = match mail_root(lane) {
+        Ok(root) => root,
+        Err(cause) => {
+            return Answer::Unreadable {
+                cause: cause.to_owned(),
+            };
+        }
+    };
     let state = match fetch(
         scripts,
-        host,
+        host_of(lane),
         &lane.item,
         &state::item_path(&Path::new(root).join("tmp"), &lane.item)
             .display()
             .to_string(),
     ) {
         Answer::Live(text) => text,
-        Answer::Unreadable { cause } => return unread(out, cause),
+        Answer::Unreadable { cause } => return Answer::Unreadable { cause },
         Answer::Gone => match configured_state(scripts, lane, root) {
             Ok(Answer::Live(text)) => text,
-            Ok(Answer::Gone) => return (Counters::unread(), Reading::Gone),
-            Ok(Answer::Unreadable { cause }) | Err(cause) => return unread(out, cause),
+            Ok(Answer::Gone) => return Answer::Gone,
+            Ok(Answer::Unreadable { cause }) | Err(cause) => return Answer::Unreadable { cause },
         },
     };
     match doc_of(&state) {
-        Some(doc) => (
-            counters_of(&doc, runs).unwrap_or_else(Counters::unread),
-            Reading::Live(doc),
-        ),
-        None => (
-            Counters::unread(),
-            Reading::Unreadable {
-                cause: STATE_UNREAD,
-            },
-        ),
+        Some(doc) => Answer::Live(doc),
+        None => Answer::Unreadable {
+            cause: STATE_UNREAD.to_owned(),
+        },
     }
 }
 

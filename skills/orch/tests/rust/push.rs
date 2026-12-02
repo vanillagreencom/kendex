@@ -306,7 +306,7 @@ impl Repo {
             "kill" | "kill-preparing" => kill.to_owned(),
             "land-and-kill" => format!("'{real}' \"$@\" || exit $?; {kill}"),
             "land-and-fail" => format!("'{real}' \"$@\" || exit $?; exit 128"),
-            "read-fail" => "exit 128".to_owned(),
+            "read-fail" | "hold-status-fail" => "exit 128".to_owned(),
             _ => unreachable!(),
         };
         let unread = if matches!(behaviour, "land-and-fail" | "read-fail") {
@@ -314,10 +314,10 @@ impl Repo {
         } else {
             ""
         };
-        let operation = if behaviour == "kill-preparing" {
-            "fetch"
-        } else {
-            "push"
+        let operation = match behaviour {
+            "kill-preparing" => "fetch",
+            "hold-status-fail" => "--no-optional-locks",
+            _ => "push",
         };
         write_executable(
             &bin.join("git"),
@@ -1106,6 +1106,28 @@ mod push {
                 assert!(attempt.get("hold_base").is_none(), "{name}");
             }
         }
+        let request = json!({
+            "op": "record-push", "mode": "branch", "worktree": repo.wt,
+            "args": ["--no-rebase"],
+        });
+        let path = repo.planted_git("hold-status-fail");
+        let out = repo.op_env("KEN-1", &request, &[("PATH", &path)]);
+        assert_eq!(exit(&out), Some(0), "{}", stderr(&out));
+        let reply = result(&out);
+        assert_eq!(reply["attempt"]["outcome"], "confirmed");
+        assert!(
+            reply["hold_evidence_unread"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!(
+                    "hold-evidence-unread head={} cause=publication-status:",
+                    repo.head()
+                ))
+        );
+        assert_eq!(
+            repo.read()["push_attempt"]["hold_evidence_unread"],
+            reply["hold_evidence_unread"],
+        );
     }
 
     #[test]
@@ -2638,6 +2660,7 @@ mod push {
     #[test]
     fn a_numeric_transport_failure_with_no_remote_read_stays_attempted() {
         let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
         repo.record(json!({}));
         let path = repo.planted_git("land-and-fail");
         let request = json!({"op": "record-push", "mode": "branch", "worktree": repo.wt});
@@ -2656,6 +2679,9 @@ mod push {
             assert_eq!(result(&out)["attempt"]["outcome"], "confirmed");
         };
         confirm();
+        let attempt = repo.read()["push_attempt"].clone();
+        assert_eq!(attempt["clean_worktree"], true);
+        assert_eq!(attempt["hold_base"], repo.remote("main"));
         git(&origin, &["update-ref", "refs/heads/competing", &sent]);
         let other = repo.remote("main");
         git(&origin, &["update-ref", "refs/heads/ken-1", &other]);

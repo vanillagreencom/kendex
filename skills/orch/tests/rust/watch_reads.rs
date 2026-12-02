@@ -4334,6 +4334,7 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
         String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
     };
     git(&["init", "-q", "--initial-branch=main"]);
+    std::fs::write(worktree.join(".git/info/exclude"), "/tmp/\n").unwrap();
     git(&["commit", "--allow-empty", "-qm", "base"]);
     let base = git(&["rev-parse", "HEAD"]);
     git(&["switch", "-c", "ken-h"]);
@@ -4346,17 +4347,26 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
     let remote = root.join("origin.git");
     git(&["init", "--bare", remote.to_str().unwrap()]);
     git(&["remote", "add", "origin", remote.to_str().unwrap()]);
-    world.gh(
-        &format!("repos/owner/repo/compare/{base}...{head}"),
-        json!({"body": {"files": [{"filename": "src/b.sh"}, {"filename": "tools/keep.sh"}]}}),
-    );
+    let comparison = format!("repos/owner/repo/compare/{base}...{head}");
+    let changed =
+        json!({"body": {"files": [{"filename": "src/b.sh"}, {"filename": "tools/keep.sh"}]}});
+    world.gh(&comparison, changed.clone());
 
     let process = Owned::sleep();
-    let initial = ["src/", "tools/keep.sh", "tools/unused.sh"];
+    let initial = [
+        "src/",
+        "src/b.sh",
+        "tools/carried.sh",
+        "tools/keep.sh",
+        "tools/unused.sh",
+    ];
     let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), &initial);
     holder["surface"] = json!("tmux");
     holder["tier"] = json!("standard");
     holder["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": head});
+    holder["carried"] = json!([{
+        "item": "KEN-J", "at": SINCE, "paths": ["src/b.sh", "tools/carried.sh"],
+    }]);
     world.write_fleet(&json!({
         "issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [holder],
     }));
@@ -4369,7 +4379,7 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
             "end": SINCE_EPOCH + 2, "outcome": "pass",
         }],
         "push_attempt": {
-            "state": "confirmed", "mode": "branch", "head": head, "hold_base": base,
+            "id": "push-first", "state": "confirmed", "mode": "branch", "head": head, "hold_base": base,
             "at": SINCE_EPOCH + 3, "clean_worktree": true,
             "send": {"ref": "refs/heads/ken-h", "head": head},
         },
@@ -4419,6 +4429,25 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
         overlap,
     );
     world.write_fleet(&original_fleet);
+    let admit = |request: Value| {
+        let file = root.join("paths-request.json");
+        std::fs::write(&file, serde_json::to_vec(&request).unwrap()).unwrap();
+        let out = isolated()
+            .arg("--state-dir")
+            .arg(&root)
+            .args(["admit", "--fleet", "--request"])
+            .arg(&file)
+            .env("ORCH_OVERSEER_LANES", "4")
+            .env("OVERSEE_WATCH_TRACKER", root.join("linear"))
+            .env("LINEAR_TEAM", "kendex")
+            .env("LANE_MAIL_CLI", lane_mail())
+            .env("PATH", tool_path(&[&root]))
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{request}: {}", stderr(&out));
+    };
+    admit(json!({"item": "KEN-H", "paths": ["tools/readmitted.sh"]}));
     let pass = pass_as(
         Duty::Heartbeat,
         &mut body,
@@ -4429,16 +4458,96 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
     .unwrap();
     assert_eq!(rendered_queue(&pass), ["launch-queue KEN-Q verdict=ready"]);
     let lane = &world.fleet()["lanes"][0];
-    assert_eq!(lane["touched"], json!(["src/b.sh", "tools/keep.sh"]));
+    let retained = json!([
+        "src/b.sh",
+        "tools/carried.sh",
+        "tools/keep.sh",
+        "tools/readmitted.sh"
+    ]);
+    assert_eq!(lane["touched"], retained);
     assert_eq!(lane["touched_excluded"], json!([]));
     assert!(rendered(&pass).iter().any(|line| {
         line.strip_prefix(&format!(
             "launch-hold-narrowed item=KEN-H head={head} admitted="
         ))
         .and_then(|set| serde_json::from_str::<Value>(set).ok())
-            == Some(json!({"include": ["src/b.sh", "tools/keep.sh"], "exclude": []}))
+            == Some(json!({"include": retained, "exclude": []}))
     }));
     assert_eq!(real_launch_refusal(&world, "KEN-Q", "1").0, "cap-reached");
+
+    admit(json!({"item": "KEN-H", "unjoin": "KEN-J"}));
+    let after_unjoin = world.fleet();
+    let lane = &after_unjoin["lanes"][0];
+    assert_eq!(
+        lane["touched"],
+        json!(["src/b.sh", "tools/keep.sh", "tools/readmitted.sh"])
+    );
+    assert!(lane.get("carried").is_none());
+
+    git(&["push", "origin", "HEAD:refs/heads/ken-h"]);
+    workflow = old_workflow;
+    workflow["push_attempt"]["id"] = json!("push-again");
+    workflow["push_attempt"]["at"] = json!(
+        lane["paths_admitted_at"]["tools/readmitted.sh"]
+            .as_u64()
+            .unwrap()
+            + 1
+    );
+    write_workflow(&workflow);
+    world.gh(
+        &comparison,
+        json!({"exit": 1, "stderr": "fixture compare unavailable"}),
+    );
+    let unread = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1960);
+    assert!(unread.failed.unwrap_or_default().contains(&format!(
+        "launch-hold-narrow-unread item=KEN-H head={head} read=comparison"
+    )));
+    assert_eq!(world.fleet()["lanes"][0]["touched"], lane["touched"]);
+
+    world.gh(&comparison, changed);
+    let republished = pass_as(
+        Duty::Heartbeat,
+        &mut body,
+        &mut baseline,
+        &clock,
+        SINCE_EPOCH + 2200,
+    )
+    .unwrap();
+    assert_eq!(
+        world.fleet()["lanes"][0]["touched"],
+        json!(["src/b.sh", "tools/keep.sh"]),
+        "{:?}",
+        republished.failed,
+    );
+
+    let mut pull = merged_pull(7, "ken-h");
+    let pr_base = pull["base"]["sha"].as_str().unwrap().to_owned();
+    pull["state"] = json!("open");
+    pull["merged_at"] = Value::Null;
+    pull["head"]["sha"] = json!(head);
+    world.gh(
+        "repos/owner/repo/pulls?state=open&per_page=100&page=1",
+        json!({"body": [pull.clone()]}),
+    );
+    world.gh("repos/owner/repo/pulls/7", json!({"body": pull}));
+    world.gh(
+        &format!("repos/owner/repo/compare/{pr_base}...{head}"),
+        json!({"body": {"files": [{"filename": "src/b.sh"}]}}),
+    );
+    let retargeted = pass_as(
+        Duty::Heartbeat,
+        &mut body,
+        &mut baseline,
+        &clock,
+        SINCE_EPOCH + 2440,
+    )
+    .unwrap();
+    assert_eq!(
+        world.fleet()["lanes"][0]["touched"],
+        json!(["src/b.sh"]),
+        "{:?}",
+        retargeted.failed,
+    );
 }
 
 #[test]
