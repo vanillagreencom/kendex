@@ -97,6 +97,19 @@ The ask set is [communication-modes.md § Ask set](communication-modes.md#ask-se
 
 ## Shared procedures
 
+### Reconcile answered owner asks
+
+Run this on each [`heartbeat`](#heartbeat) and on each [`owner-ask-resolved`](#owner-ask-resolved) line. The watch may announce an answer once. On a heartbeat, recover answered asks that are still open.
+
+1. Read `lane-mail pending --item overseer --to owner`. For an event, select its named ask alone. On a heartbeat, select all pending owner asks. Send [independent approval tasks](copilot-head-notices.md#independent-approval-tasks) through their live GitHub reconciliation.
+2. Read `lane-mail events --item overseer --box to-lane` without a cursor for the other selected asks. Match a `kind=answer`, `mail_class=resolution` row to the ask by `re`. Exclude late replies.
+   - For an open ask, take the latest `by=text` reply in file order unless step 3 finds a reply already bound to the decision. Leave an unsettled reply open under [communication-modes.md § Answers](communication-modes.md#answers).
+   - If an event's ask is absent from pending, read the original `kind=ask`, `to=owner` row with `lane-mail events --item overseer --box to-overseer`. Require the event's exact answer `id` and `by`, `answer_source=resolve`, and a `kind=resolution`, `mail_class=close` row with the same `re` and `by`, `answer_id` equal to the event's answer ID, and no `replaced_by`. Ignore an event without that binding. The bound close has already settled the mailbox. An independent approval task still takes its live GitHub route.
+   - On an unread mailbox result, report the failure and put off the affected decisions.
+3. Read `.agents/skills/orch/scripts/orch-runtime state log audit --fleet` before taking a ruling. If it refuses, leave the affected decisions pending. A `ruling` whose text starts `owner-ask [ASK_ID] answer=[ANSWER_ID] ` records a settled outcome. Reuse that ruling and its answer ID. For an already-closed ask, the ruling must match the exact bound answer ID. Otherwise apply the answering gate, including [§ Outside contributions](#outside-contributions) for a contribution. Once the outcome stands, record the ruling under [communication-modes.md § Recording](communication-modes.md#recording) with the same prefix and selected answer ID. On an unconfirmed append, read the log before closing or acting again.
+4. Once the ruling stands, confirm its final notice before closing a still-open ask. Read the outbound events for an owner notice with this ask's `ref`, the recorded ruling's outcome and no `progress: true`. If none stands, send it under [communication-modes.md § Closing](communication-modes.md#closing) and require the sent receipt for this ask. On a repeat refusal, confirm that the named notice meets the same tests. If the named notice belongs to another ask or is a progress update, send distinct final text that identifies this question. On an unread or unconfirmed result, report the cause and leave a still-open ask pending.
+5. Once the notice is confirmed, close a still-open ask with `lane-mail resolve --item overseer --id [ASK_ID] --answer-id [ANSWER_ID]`. If close refuses, reuse the ruling and notice on the next reconciliation. An event whose exact bound close was verified in step 2 takes no close here.
+
 ### Lane proposals
 
 A lane posts each proposal as a tracker comment and reports it with a `Proposal comment:` notice.
@@ -794,11 +807,7 @@ The watch prints each message line at least once. A stop between the print and i
 
 `EVENT owner-ask-resolved [ASK_ID] by=[text|default] id=[ANSWER_ID]`, then the answer: an answer to an owner ask. The owner can answer more than once, each answer with its own id. `by=default` is the recommendation standing for an unanswered deadline.
 
-Read the open ask by `[ASK_ID]` in `lane-mail pending --item overseer --to owner`. A failed read holds this event. A task marked by [copilot-head-notices.md § Independent approval tasks](copilot-head-notices.md#independent-approval-tasks) takes that reconciliation route for this ask ID and skips the close below.
-
-1. Record the ruling per [communication-modes.md § Recording](communication-modes.md#recording).
-2. Once you hold the ruling, close the ask with `lane-mail resolve --item overseer --id [ASK_ID]`.
-3. Send a notice with `--ref [ASK_ID]` naming what stood.
+Run [§ Reconcile answered owner asks](#reconcile-answered-owner-asks). For `by=default`, use the existing deadline route and notify the owner after recording what stood. The watch owns the deadline close.
 
 [communication-modes.md § Owner asks](communication-modes.md#owner-asks) says what a reply after the close reaches on each channel.
 
@@ -890,7 +899,7 @@ A refused `write`:
 
 `EVENT heartbeat loops=[N] interval=[N]s since=[UTC|none]`, then its body. The `account` and `lane-ended` lines just above it are this pass's: handle them first. Take the body's lines in order.
 
-Before judging launch holds, reconcile open [independent approval tasks](copilot-head-notices.md#independent-approval-tasks). Run this once per heartbeat even when pr-watch reports no attention for the PR, or the PR is absent from the open list.
+Before judging launch holds, run [§ Reconcile answered owner asks](#reconcile-answered-owner-asks). Reconcile open independent approval tasks even when pr-watch reports no attention for the PR, or the PR is absent from the open list.
 
 1. The open pull request lines carry no arm or queue state.
    - Each line gives `idle=` in seconds since GitHub's `updated_at`, and `lane=` and `item=` from the last matching fleet record. `lane=none` means no match. `unread` and `ambiguous` require a fresh reading before judging ownership or age.
@@ -1018,7 +1027,7 @@ A fix, take-over or closure follows only the owner's answer to its one ask, neve
    .agents/skills/mailbox/scripts/lane-mail ask --item overseer --to owner --options take-over,close --recommend [OPTION] --effect none --wait 10080 --file [PATH]
    ```
 
-   For a pull request reported on a new head, repeat step 1 and ask once for that head. First close its earlier ask for `[REPO]#[N]` where `lane-mail pending --item overseer --to owner` lists it, and send the reason as a notice:
+   For a pull request reported on a new head, repeat step 1 and ask once for that head. First settle its earlier ask for `[REPO]#[N]` where `lane-mail pending --item overseer --to owner` lists it. Route an answered ask through [§ Reconcile answered owner asks](#reconcile-answered-owner-asks) so the moved-head outcome is recorded before close. For an unanswered ask, close it and send the reason:
 
    ```bash
    .agents/skills/mailbox/scripts/lane-mail resolve --item overseer --id [OLD_ASK_ID]
@@ -1026,21 +1035,21 @@ A fix, take-over or closure follows only the owner's answer to its one ask, neve
    ```
 
 3. **Act on the answer.**
+   - For a text reply, first look in the fleet-log audit for a `ruling` starting `outside-contribution [ASK_ID] answer=[ANSWER_ID] action=[OPTION] `. For a still-open ask, reuse that binding before considering a newer answer. Carry the bound answer ID through each outcome below.
+   - For an event with a verified mailbox close, compare its exact answer ID with the earlier action binding before using the binding. If they differ, preserve the earlier binding and evidence. Return an outcome for the exact closed answer that identifies the conflict and says what the earlier evidence confirms or leaves unread. Take no contribution action or re-ask on that reply.
    - Before acting on an answer or a deadline close, read the item's state: `gh pr view [N] --repo [REPO] --json state,headRefOid` for a pull request, `gh issue view [N] --repo [REPO] --json state` for an issue. The watch drops a closed or merged item with no event, so only this read sees it.
-   - Such an item acts on nothing and is not asked again.
-     - For the same `[REPO]#[N]`, close each ask `lane-mail pending --item overseer --to owner` still lists with `lane-mail resolve --item overseer --id [ASK_ID]`.
-     - Send the closing reason with `lane-mail notice --item overseer --to owner --ref [ASK_ID] --file [PATH]`, and record the outcome in the fleet log.
-   - On an open item, act only on the owner's answer, the `owner-ask-resolved` event with `by=text`, and only on the head its ask named.
-     - A pull request whose live `headRefOid` differs acts on nothing; its new head goes back to step 1 when the watch reports it.
-     - A deadline's `owner-ask-resolved` with `by=default` acts on nothing. Send the ask again as step 2 only where the item is still open and the ask named the current head.
-     - `merge-as-is`: merge by the normal route, [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 1's arm, only where the `[PREPARED_HEAD]` it reads is the head the ask named. Any other head arms nothing and goes back to step 1.
-     - `request-changes`: post the changes on the pull request, about the change alone. The watch reports the contributor's next push again on its new head.
-     - `take-over`: file a follow-up item and launch it through [oversee.md § 3](../workflows/oversee.md#3-launch). Its lane adds what is missing, bookkeeping included, and merges by the normal route.
+   - A closed or merged contribution takes no new action or ask. Return its live state to [§ Reconcile answered owner asks](#reconcile-answered-owner-asks), which records the outcome and completes the selected ask. For the same `[REPO]#[N]`, close any other unanswered pending ask and send its closing reason. Leave other answered asks to the shared procedure.
+   - A pull request whose live `headRefOid` differs returns that outcome to the shared procedure without an action. Its new head goes back to step 1 when the watch reports it.
+   - For a deadline's `owner-ask-resolved` with `by=default`, send the ask again as step 2 on the open item at its original head. Use `--delivery-id outside-contribution-deadline:[ASK_ID]` so a retry reuses the same ask. Return that outcome to the shared procedure.
+   - For a text reply from [§ Reconcile answered owner asks](#reconcile-answered-owner-asks), append the binding once if none stands. Name the reviewed contribution and head and, for a comment, the GitHub account that will send it. Confirm the binding before any action. Read each effect at its existing source, including after a refused final ruling write. Reuse a confirmed effect. Act only when the source confirms the effect is absent, and hold unread results. Return the bound answer ID and confirmed outcome to the shared procedure for its final ruling and close.
+     - `merge-as-is`: read the exact head's [merge-attempt record](merge-attempt.md#record-the-merge-decision), [queue wait](merge-contracts.md#queue-wait) outcome and live GitHub state. Resume a live arm or queue entry through the queue wait. Route an observed ejection or disarm through that wait's verdict and [Re-queue rule](merge-contracts.md#re-queue-rule) before any further arm. Hold on an unread outcome. A missing live arm and queue entry alone grant no re-arm. Where the merge route calls for an arm, use [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 1 only where `[PREPARED_HEAD]` is the head the ask named. Any other head arms nothing and goes back to step 1.
+     - `request-changes`: read the pull request's paginated issue comments for a comment by the bound GitHub account with an HTML comment containing `outside-contribution [ASK_ID] answer=[ANSWER_ID]`. Reuse it if found. Otherwise post the changes with that marker from the same account. The watch reports the contributor's next push again on its new head.
+     - `take-over`: read the destination tracker for the follow-up naming this contribution and reviewed head, including closed items. Include that binding in a new follow-up's body. File only when a complete read finds no matching follow-up. Reuse the matched item and read its fleet lane record and tracker state before launching it through [oversee.md § 3](../workflows/oversee.md#3-launch). If launch refuses, the next pass resumes from that item. Its lane adds what is missing, bookkeeping included, and merges by the normal route.
        - For an issue, the follow-up item is the take-over.
        - For a pull request, the item names the pull request and the head the ask named.
        - The lane's branch starts from the contributor's commits up to that head: `git fetch origin pull/[N]/head`, then a merge of that head. A head the fetch does not bring back is a new ask.
        - Close the contributor's pull request with a thank-you and a link to the one that merged.
-     - `close`: close it with the owner's reason as the closing comment.
+     - `close`: look for the closing comment with the same author and marker as `request-changes`. Reuse that comment if it landed, and finish closing the open item. Otherwise close it with the owner's reason and that marker in the closing comment.
 
    Thank the contributor of a merged contribution in a comment, and close the issue it fixes. Record the outcome in the fleet log.
 
