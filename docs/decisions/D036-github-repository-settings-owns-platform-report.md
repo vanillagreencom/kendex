@@ -6,7 +6,7 @@
 
 **Status**: Active
 
-**Research**: [KEN-2358](https://linear.app/vanillagreen/issue/KEN-2358); the owner's approval of the KEN-2332 plan, sign-off 1790816341, which assigns repository configuration to github-repository-settings; Jarvis's answer of 2026-11-21 under the owner's delegation, ask 1795249212-985091-10358: "one new short decision record. It records the move the owner approved with the KEN-2332 plan (sign-off 1790816341) and reverses no standing choice." Jarvis approved ending support for the four old setting keys after consumer migration in note 1795994704 of 2026-11-29. [KEN-5693](https://linear.app/vanillagreen/issue/KEN-5693)
+**Research**: [KEN-2358](https://linear.app/vanillagreen/issue/KEN-2358) records the move. The owner assigned repository configuration to github-repository-settings in the KEN-2332 plan (sign-off 1790816341). On 2026-11-21 Jarvis answered ask 1795249212-985091-10358 under the owner's delegation. The answer called for one short record of the approved move and confirmed it reversed no standing choice. Jarvis approved ending support for the four old keys after consumer migration in note 1795994704 of 2026-11-29. [KEN-5693](https://linear.app/vanillagreen/issue/KEN-5693) records that approval.
 
 **Supersedes**: [D018](D018-platform-review-requirements.md) in part, the organization-standard report's owner; [D031](D031-organization-tooling-owns-review-secrets.md) in part, the organization-standard report's owner
 

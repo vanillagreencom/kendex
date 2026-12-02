@@ -8,7 +8,7 @@
 
 **Research**: [KEN-1937](https://linear.app/vanillagreen/issue/KEN-1937/prove-copilot-package-compatibility-and-enable-early-review-work)
 
-**Decision**: On Copilot an unbound model class resolves to no model, as `inherit` does, so the session's model runs the agent. A consumer `[model-bindings.copilot]` binding writes its native model selector for that class without a compatibility warning. An explicit per-agent model id passes through as written. No `reasoningEffort` is written. Every rendered Copilot agent carries `include-custom-instructions: true`, in `crates/core/src/render/agent/copilot.rs`. The class table itself is [D021](D021-runtime-model-classes.md).
+**Decision**: A Copilot model class without a binding resolves like `inherit`: the agent runs on the session model. A consumer `[model-bindings.copilot]` binding writes the class's native selector without a compatibility warning. Pass an explicit per-agent model ID through as written. Omit `reasoningEffort`. Every rendered Copilot agent carries `include-custom-instructions: true` through [copilot.rs](../../crates/core/src/render/agent/copilot.rs). [D021](D021-runtime-model-classes.md) owns the class table.
 
 **Why**: Copilot ranks an agent file's `model` above the launch's `--model`, so an automatic class pin would silently override the operator's choice. A consumer that binds a class explicitly chooses that its agents outrank the launch model. A Copilot subagent reads no `AGENTS.md` unless its file says so, and every kendex agent works under the repository's rules.
 

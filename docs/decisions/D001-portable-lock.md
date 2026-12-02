@@ -8,7 +8,7 @@
 
 **Research**: [KEN-1584](https://linear.app/vanillagreen/issue/KEN-1584/kendex-lockjson-becomes-a-committed-portable-file)
 
-**Decision**: `.kendex-lock.json` is committed with the renders it records and reads as its own in every clone. Nothing in it names the checkout that wrote it: every position is relative to the root, a path source is recorded as its declaration, and the root itself is not written. What only one machine knows, the delivery an install used, when it was made and the root it was written under, is the machine half at `.cache/kendex/lock-local.json`, ignored by git. A field goes in the committed half when its value is the same in every clone at the same commit.
+**Decision**: Commit `.kendex-lock.json` with the renders it records so every clone recognizes them as managed. Record each position relative to the root and record a path source as declared. Leave the checkout root itself out. Keep the install's delivery, time and checkout root in the machine-local `.cache/kendex/lock-local.json`, which Git ignores. A field belongs in the committed record when its value is the same in every clone at the same commit.
 
 **Why**: A lock written per machine left every fresh clone, second machine and linked worktree with renders and no record, so every package read as files kendex never wrote and a stale install ran for days under a clean drift notice.
 

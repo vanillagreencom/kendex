@@ -8,7 +8,7 @@
 
 **Research**: [KEN-1976](https://linear.app/vanillagreen/issue/KEN-1976/copilot-supported-hook-refusals-lose-the-guard-diagnostic-in-model)
 
-**Decision**: The Copilot registration of every catalog hook with a script runs the script and captures its output; where the script exits 2 with stderr and prints only whitespace on stdout, the command writes that stderr as the `permissionDecisionReason` of a deny object on stdout. The status stays the script's. Any other stdout passes through unchanged, so a hook that writes its own Copilot answer is never wrapped twice. A `[[custom-hooks]]` command is registered as written. The wrapper is `copilot_answer` in `crates/core/src/engine/targets.rs`, POSIX `sh` plus `awk`, applied at every event.
+**Decision**: The Copilot registration for every scripted catalog hook runs the script and captures its output. If the script exits 2 with stderr and stdout has only whitespace or is empty, the command puts that stderr in `permissionDecisionReason` in a deny object on stdout. Keep the script's exit status. Other stdout passes through unchanged, including a hook's own Copilot answer. Register a `[[custom-hooks]]` command as written. `copilot_answer` in [targets.rs](../../crates/core/src/engine/targets.rs) wraps every event using POSIX `sh` and `awk`.
 
 **Why**: Copilot hands the model only `hook exited with code 2` and sends stderr to its debug log, but shows the model the reason of a deny object on stdout. One owner in the registration covers every catalog hook, a hook added later included, and a hook refusing because `jq` is missing still gets its reason through.
 
