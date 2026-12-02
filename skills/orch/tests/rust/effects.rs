@@ -17117,39 +17117,64 @@ fn a_confined_lane_s_job_end_writes_its_notice_in_its_worktree_and_nothing_in_th
     assert!(!state.join("validate").exists(), "{mark}");
 }
 
-/// A worktree whose `tmp` links outside it shares the link's target with
-/// whatever else stands there: a confined launch is refused by name before
-/// any window, naming the link and where it leads.
+/// A worktree whose `tmp`, `lane-mail` or mailbox links outside it shares
+/// the link's target with whatever else stands there: a confined launch is
+/// refused by name before any window, naming the link (and, for `tmp`,
+/// where it leads), and the token-copy removal never reaches through the
+/// link, so a `gh-token` at the destination survives.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_confined_launch_refuses_a_worktree_tmp_that_links_outside_it() {
+fn a_confined_launch_refuses_a_tmp_or_mailbox_that_links_outside_it_and_removes_nothing_there() {
     let world = Confined::new();
-    let wt = world.linked_worktree("ken-l");
-    let shared = world.dir.path().join("shared-tmp");
-    std::fs::create_dir_all(&shared).unwrap();
-    std::os::unix::fs::symlink(&shared, wt.join("tmp")).unwrap();
-    let report = effect_report(&world.runner.op_fleet(&launch_request("KEN-L", &wt)));
-    let observation = &report["intent"]["observation"];
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(observation["cause"], "grant-tmp-linked", "{report}");
-    assert_eq!(
-        observation["path"],
-        std::fs::canonicalize(&wt)
+    for (item, linked, key) in [
+        ("KEN-L", "tmp", "grant-tmp-linked"),
+        ("KEN-M", "tmp/lane-mail", "marker-unsafe"),
+        ("KEN-X", "tmp/lane-mail/KEN-X", "marker-unsafe"),
+    ] {
+        let wt = world.linked_worktree(&item.to_ascii_lowercase());
+        let shared = world.dir.path().join(format!("shared-{item}"));
+        // The destination as the mailbox path reads it through the link.
+        let below = Path::new("tmp/lane-mail")
+            .join(item)
+            .strip_prefix(linked)
             .unwrap()
-            .join("tmp")
-            .display()
-            .to_string(),
-        "{report}"
-    );
-    assert_eq!(
-        observation["target"],
-        std::fs::canonicalize(&shared)
-            .unwrap()
-            .display()
-            .to_string(),
-        "{report}"
-    );
-    assert_eq!(world.server.panes().len(), 1, "no window opened");
+            .to_path_buf();
+        std::fs::create_dir_all(shared.join(&below)).unwrap();
+        let sentinel = shared.join(&below).join("gh-token");
+        std::fs::write(&sentinel, "another-holder\n").unwrap();
+        let link = wt.join(linked);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&shared, &link).unwrap();
+        let report = effect_report(&world.runner.op_fleet(&launch_request(item, &wt)));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(report["intent"]["outcome"], "failed", "{item}: {report}");
+        assert_eq!(observation["cause"], key, "{item}: {report}");
+        assert_eq!(
+            observation["path"],
+            std::fs::canonicalize(&wt)
+                .unwrap()
+                .join(linked)
+                .display()
+                .to_string(),
+            "{item}: {report}"
+        );
+        if key == "grant-tmp-linked" {
+            assert_eq!(
+                observation["target"],
+                std::fs::canonicalize(&shared)
+                    .unwrap()
+                    .display()
+                    .to_string(),
+                "{report}"
+            );
+        }
+        assert_eq!(world.server.panes().len(), 1, "{item}: no window opened");
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "another-holder\n",
+            "{item}: the destination's file survives"
+        );
+    }
 }
 
 /// The worktree's own tmp target holds the backing until its lane closes.

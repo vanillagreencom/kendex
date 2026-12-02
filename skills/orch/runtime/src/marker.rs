@@ -226,6 +226,18 @@ fn contained(path: &Path, kind: Kind) -> Result<()> {
     }
 }
 
+/// Refuse `marker-unsafe` where the lane's mailbox under `root`, or the
+/// `lane-mail` folder above it, is a link or not a directory: the lane
+/// writes both, and a link there leads a host write or removal outside
+/// them. `tmp` itself may be a link, since a worktree setup links it.
+pub fn mailbox_contained(root: &Path, item: &str) -> Result<()> {
+    let item = item_name(item)?;
+    for dir in [root.join("tmp").join("lane-mail"), mailbox_path(root, item)] {
+        contained(&dir, Kind::Dir)?;
+    }
+    Ok(())
+}
+
 /// The resumed session whose context reading the mailbox keeps: the
 /// harness word and the session id as the mailbox records them.
 #[derive(Debug)]
@@ -281,14 +293,10 @@ pub fn write<'a>(
     let launch = launch_path(&common, item);
     let refresh_record = refresh_path(&git_dir);
     let mailbox = mailbox_path(&root, item);
-    for dir in [
-        common.join(MARKER_DIR),
-        common.join("lane-launch"),
-        root.join("tmp").join("lane-mail"),
-        mailbox.clone(),
-    ] {
+    for dir in [common.join(MARKER_DIR), common.join("lane-launch")] {
         contained(&dir, Kind::Dir)?;
     }
+    mailbox_contained(&root, item)?;
     for file in [&marker, &refresh_record, &launch] {
         contained(file, Kind::File)?;
     }

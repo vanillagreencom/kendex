@@ -575,9 +575,6 @@ pub(super) fn of(
     lane: &Lane,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
-    // Before any refusal below can leave a copy of the operator's login
-    // standing where every lane can read it.
-    remove_token(&folder(mail_root, item).join(GH_TOKEN_FILE))?;
     // The display and the read-only checkout are the record's: a relaunch
     // or a recovery keeps what the first launch was granted.
     let desktop = lane
@@ -608,6 +605,13 @@ pub(super) fn of(
             ],
         ));
     }
+    // The removal follows links above the token, so it waits for the tmp
+    // check above and the mailbox's own check to hold it to the lane's
+    // mailbox; it comes before the repository and token lookups, so no
+    // later refusal leaves a copy of the operator's login standing there.
+    crate::marker::mailbox_contained(&root, item)?;
+    let private = folder(&root, item);
+    remove_token(&private.join(GH_TOKEN_FILE))?;
     let mut writable = vec![if lane.read_only {
         own_tmp
     } else {
@@ -686,7 +690,6 @@ pub(super) fn of(
             seats.push((dir, kind));
         }
     }
-    let private = folder(&root, item);
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
     let seat_views = answer == Answer::Confined && harness != Harness::Pi;
