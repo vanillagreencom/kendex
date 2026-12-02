@@ -121,6 +121,23 @@ UpdateIssue)
     jq -cjn --argjson issue "$(issue)" '{data: {issueUpdate: {success: true, issue: $issue}}}'
   fi
   ;;
+BoxDescriptionHistory)
+  cursor=$(jq -r '.variables.after // ""' <<<"$payload")
+  history=$(jq -ce --arg cursor "$cursor" '
+      if has("history_pages") then .history_pages[$cursor]
+      else {nodes: [], pageInfo: {hasNextPage: false, endCursor: null}} end
+      | objects' "$LINEAR_API_WORLD") || {
+    printf 'upstream unavailable___HTTP_CODE___503'
+    exit 0
+  }
+  if held "$(jq -r '.variables.id' <<<"$payload")"; then
+    jq -cjn --argjson issue "$(issue)" --argjson history "$history" '
+      {data: {issue: ($issue | {createdAt, description} + {history: $history})}}
+    '
+  else
+    not_found issue
+  fi
+  ;;
 IssueRefs)
   jq -cjn --argjson issue "$(issue)" --argjson refs "$(jq -c '.variables.filter.id.in' <<<"$payload")" \
     '{data: {issues: {pageInfo: {hasNextPage: false, endCursor: null},

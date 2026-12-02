@@ -395,6 +395,14 @@ pub struct LandingDisposal {
     pub of: Disposed,
 }
 
+/// Missing proof the close has already read when it asks to end the lane.
+/// Its comment has not been attempted at the confirmation transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseBoxGap {
+    pub note: String,
+    pub comment_at_confirmation: String,
+}
+
 /// What a landing's disposal gives up: the merge cycle's record, the merged
 /// item's box completion, or both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1287,6 +1295,8 @@ pub struct LaneMembers {
     /// The landing a close gave up, written as its fleet-log row when it
     /// confirms.
     pub disposed: Option<LandingDisposal>,
+    /// Missing checklist proof retained on a close and its confirmed row.
+    pub box_gap: Option<CloseBoxGap>,
     /// The lane status an outcome read when the lane had moved under its
     /// intent.
     pub observed_status: Option<LaneStatus>,
@@ -1304,6 +1314,7 @@ impl LaneMembers {
             close: field(path, row, "close")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
+            box_gap: field(path, row, "box_gap")?,
             observed_status: field(path, row, "observed_status")?,
         })
     }
@@ -1319,6 +1330,7 @@ impl LaneMembers {
         put(row, "close", self.close.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
+        put(row, "box_gap", self.box_gap.as_ref())?;
         put(row, "observed_status", self.observed_status.as_ref())
     }
 }

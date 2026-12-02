@@ -8163,6 +8163,7 @@ impl Fleet {
         )
         .unwrap();
         let pull = json!({"number": 7, "state": "closed", "title": "work", "body": body,
+            "created_at": "2026-01-29T15:10:00Z",
             "merged_at": "2026-01-29T16:30:00Z", "merge_commit_sha": MERGE_SHA,
             "author_association": "NONE", "user": null,
             "base": {"ref": "main", "sha": "1111111111111111111111111111111111111111"},
@@ -8323,6 +8324,99 @@ fn an_explicit_merged_delivery_records_proved_boxes_when_a_hosted_lane_exits() {
             );
         }
     }
+}
+
+/// Old position 1 now names an inserted criterion. Either an edit on the
+/// next history page or an unread next page keeps that proof off the issue.
+#[test]
+fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsafe() {
+    let description = "## Done when\n\n- [ ] inserted\n- [ ] first\n- [ ] second\n";
+    let body = "## Done-when evidence\n1: original first proof\n";
+    for (second, cause) in [
+        (
+            json!({"nodes": [{"createdAt": "2026-01-29T15:10:00.000Z",
+                "updatedAt": "2026-01-29T15:10:00.001Z", "updatedDescription": true}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}}),
+            "description-edited",
+        ),
+        (Value::Null, "history-unread"),
+    ] {
+        let fleet = Fleet::boxes_world("In Progress", description, body);
+        let mut issue = fleet.issue();
+        issue["history_pages"] = json!({
+            "": {"nodes": [{"createdAt": "2026-01-29T15:01:00.000Z",
+                "updatedAt": "2026-01-29T15:01:00.000Z", "updatedDescription": null}],
+                "pageInfo": {"hasNextPage": true, "endCursor": "next"}},
+            "next": second,
+        });
+        std::fs::write(
+            fleet.state_dir().join("bin/linear-api.json"),
+            issue.to_string(),
+        )
+        .unwrap();
+        let answer = fleet.close(json!({
+            "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}}
+        }));
+        assert_eq!(answer["result"]["word"], "closed", "{answer}");
+        let notes = answer["result"]["notes"].as_array().unwrap();
+        assert!(
+            notes.contains(&json!(format!(
+                "boxes-unticked cause=evidence-{cause} boxes=1,2,3 manual-match=1"
+            ))),
+            "{answer}"
+        );
+        assert!(notes.contains(&json!("boxes-comment=posted")), "{answer}");
+        assert_eq!(fleet.issue()["description"], description);
+        assert_eq!(fleet.issue()["state"]["name"], "In Progress");
+        assert!(fleet.sent("issueUpdate").is_empty());
+        assert_eq!(
+            fleet.sent("BoxDescriptionHistory").last().unwrap()["variables"]["after"],
+            "next"
+        );
+    }
+}
+
+/// A provider holds a named-delivery close unconfirmed until the operator
+/// records its outcome. This route keeps the proof gap with the confirmed
+/// intent and fleet log, with the comment explicitly unattempted.
+#[test]
+fn operator_confirmation_retains_the_named_delivery_evidence_gap() {
+    let mut fleet = Fleet::boxes_world("Verifying", &done_when(false), "## Summary\nWork landed");
+    fleet.answer("CLOSE_STATUS", "1");
+    let request = json!({
+        "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}}
+    });
+    let held = fleet.close(request.clone());
+    assert_eq!(held["result"]["word"], "unconfirmed", "{held}");
+    let intent = &held["result"]["effect"]["report"]["intent"];
+    let gap = json!({
+        "note": "boxes-unticked cause=evidence-absent boxes=1,2",
+        "comment_at_confirmation": "not-attempted",
+    });
+    let confirmed = reply(&fleet.op(&json!({
+        "op": "record-outcome", "intent_id": intent["id"], "outcome": "confirmed",
+    })));
+    assert_eq!(
+        confirmed["result"]["report"]["recorded_now"], true,
+        "{confirmed}"
+    );
+    assert_eq!(fleet.lane("KEN-1")["status"], "done");
+    assert_eq!(
+        confirmed["result"]["report"]["intent"]["box_gap"], gap,
+        "{confirmed}"
+    );
+    assert_eq!(intent["box_gap"], gap, "{held}");
+    let saved = fleet.fleet();
+    let row = saved["fleet_log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "close")
+        .unwrap();
+    assert_eq!(row["box_gap"], gap, "{row}");
+    assert_eq!(fleet.close(request)["result"]["word"], "closed");
+    assert!(fleet.sent("commentCreate").is_empty());
+    assert!(fleet.sent("issueUpdate").is_empty());
 }
 
 /// A merged item its lane left with branch-provable boxes open, its

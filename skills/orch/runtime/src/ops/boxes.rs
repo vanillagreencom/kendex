@@ -12,10 +12,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host;
+use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::settings::Settings;
-use crate::verify::wire::{Nullable, Pull};
+use crate::verify::wire::{Nullable, PageInfo, Pull};
 use crate::watch::tracker::{Quota, WORKFLOW_ROLES, WorkflowRoles};
 
 /// The heading the lane writes its evidence under, in the pull request
@@ -72,6 +73,88 @@ struct GotState {
     name: String,
     #[serde(rename = "type")]
     kind: String,
+}
+
+#[derive(Deserialize)]
+struct DescriptionHistory {
+    issue: HistoryIssue,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryIssue {
+    created_at: String,
+    description: String,
+    history: History,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct History {
+    nodes: Vec<HistoryEdit>,
+    page_info: PageInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryEdit {
+    created_at: String,
+    updated_at: String,
+    #[serde(default)]
+    updated_description: Nullable<bool>,
+}
+
+/// Numbered proof is safe to apply only when the complete tracker history
+/// covers the PR's opening and still names the description we numbered.
+fn numbering(
+    settings: &Settings,
+    item: &str,
+    pull: &Pull,
+    merged_at: &str,
+    description: &str,
+) -> Result<(), &'static str> {
+    let Nullable::Present(opened) = &pull.created_at else {
+        return Err("boundary-unread");
+    };
+    let opened: Timestamp = opened.parse().map_err(|_| "boundary-unread")?;
+    let merged: Timestamp = merged_at.parse().map_err(|_| "boundary-unread")?;
+    if opened > merged {
+        return Err("boundary-unread");
+    }
+    let out = run_linear(
+        settings,
+        "description-history",
+        &["issues", "description-history", item],
+    )
+    .map_err(|_| "history-unread")?;
+    if !out.status.success() {
+        return Err("history-unread");
+    }
+    let read: DescriptionHistory =
+        serde_json::from_slice(&out.stdout).map_err(|_| "history-unread")?;
+    let issue = read.issue;
+    let created: Timestamp = issue.created_at.parse().map_err(|_| "boundary-unread")?;
+    if created > opened {
+        return Err("boundary-unread");
+    }
+    if issue.history.page_info.has_next_page {
+        return Err("history-unread");
+    }
+    if issue.description != description {
+        return Err("description-edited");
+    }
+    for edit in issue.history.nodes {
+        let at: Timestamp = edit.created_at.parse().map_err(|_| "history-unread")?;
+        let updated: Timestamp = edit.updated_at.parse().map_err(|_| "history-unread")?;
+        match edit.updated_description {
+            Nullable::Absent => return Err("history-unread"),
+            Nullable::Present(true) if at >= opened || updated >= opened => {
+                return Err("description-edited");
+            }
+            Nullable::Null | Nullable::Present(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// The evidence section's lines by box number, as `--evidence-file`
@@ -395,6 +478,30 @@ fn settle(
     let partial = !without.is_empty();
     if partial && (!merged.explicit || with.is_empty()) {
         return gap(None);
+    }
+    if merged.explicit
+        && !with.is_empty()
+        && let Err(reason) = numbering(settings, item, &pull, merged_at, &description)
+    {
+        return Some(Outcome::Unevidenced {
+            ticked: None,
+            note: format!(
+                "boxes-unticked cause=evidence-{reason} boxes={} manual-match={}",
+                box_list(&open),
+                box_list(&with)
+            ),
+            comment: format!(
+                "## Done-when evidence needs manual matching\n\n\
+                 The close could not verify checklist numbering against {}#{} (`{reason}`).\n\n\
+                 - Numbered proofs to match manually: {}\n\
+                 - Boxes still missing proof: {}\n\
+                 A box without evidence may already be checked.\n",
+                merged.repo,
+                merged.pr,
+                box_list(&with),
+                box_list(&open)
+            ),
+        });
     }
     let run = match RunDir::create(&settings.state_dir) {
         Ok(run) => run,

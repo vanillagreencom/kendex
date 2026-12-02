@@ -97,6 +97,8 @@ A full close that answered `unconfirmed` leaves its intent open, and a keep refu
 - Ask that close again.
 - Record its outcome with `{"op": "record-outcome", "intent_id": "[INTENT]", "outcome": "[OUTCOME]"}`, `[INTENT]` from the refusal's `intent`.
 
+A manual confirmation retains the checklist gap in `result.report.intent.box_gap` and the fleet log's `close` row. The gap's `comment_at_confirmation` is `not-attempted`. Use the retained gap to follow up on the Linear item. An automatic close reports its one comment attempt in `result.notes` after confirmation.
+
 ### The answer
 
 `result.word` says how far the close got:
@@ -155,7 +157,8 @@ The close reads those grounds this way:
 
 Before it acts on a named pull request delivery, the merged ground, or an item its tracker completed, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes.
 
-- A named pull request delivery records each proved box whether its sandbox still stands or has gone. When evidence is incomplete, the close keeps the issue state and reports each box still missing proof in its result and in a comment on the item after confirmation. A box still missing proof may already be checked.
+- A named pull request delivery uses numbered proof only when the complete Linear description history shows no edit at or after the PR opened. An edited or unread history or an unread opening time leaves numbered proofs for manual matching. The close confirms and names the affected boxes in its result and its gap report.
+- When evidence is incomplete, the close keeps the issue state and reports each box still missing proof. An automatic confirmation also attempts one comment on the issue. A box still missing proof may already be checked.
 - Where neither the `delivery` nor the record names the merged pull request's repository, name the `repo` in the `delivery`.
 - For a box or cycle refusal, fix the cause, or give that part up with the request's `landing` disposal.
 

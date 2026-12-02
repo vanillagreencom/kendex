@@ -266,6 +266,7 @@ pub(super) fn close(item: &str) -> Request {
         identity: None,
         cycle: None,
         disposed: None,
+        box_gap: None,
     })
 }
 

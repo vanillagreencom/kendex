@@ -439,6 +439,9 @@ pub struct CloseOwnedResources {
     /// confirms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposed: Option<state::LandingDisposal>,
+    /// The checklist gap to report even if a person confirms the close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_gap: Option<state::CloseBoxGap>,
 }
 
 impl CloseOwnedResources {
@@ -2267,6 +2270,7 @@ pub(super) fn close_owned_resources(
         close: Some(ground),
         cycle: r.cycle.clone(),
         disposed: r.disposed.clone(),
+        box_gap: r.box_gap.clone(),
         ..LaneMembers::default()
     }
     .write(&mut intent.extra)?;
@@ -2278,7 +2282,7 @@ pub(super) fn close_owned_resources(
 }
 
 /// A repeated close's landing on the open close it reconciles: a merge
-/// cycle or a disposal the open intent records none of, which the repeat's
+/// cycle, checklist gap or disposal the open intent records none of, which the repeat's
 /// request carries (a delivery the first ask named none of), is written on
 /// it, so the close's outcome records it. One the intent records stands.
 fn landing_on_repeat(
@@ -2290,7 +2294,8 @@ fn landing_on_repeat(
     let mut members = LaneMembers::of(path, intent)?;
     let cycle = members.cycle.is_none() && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
-    if !(cycle || disposed) {
+    let box_gap = members.box_gap.is_none() && r.box_gap.is_some();
+    if !(cycle || disposed || box_gap) {
         return Ok(());
     }
     if cycle {
@@ -2298,6 +2303,9 @@ fn landing_on_repeat(
     }
     if disposed {
         members.disposed = r.disposed.clone();
+    }
+    if box_gap {
+        members.box_gap = r.box_gap.clone();
     }
     members.write(&mut intent.extra)?;
     let rows = record::array_mut(path, doc, "intents")?;
@@ -3216,6 +3224,9 @@ pub(super) fn record_close_outcome(
                         record::set(lane, "kept_mail", mail);
                     }
                     row["text"] = json!(format!("lane closed; intent {}", intent.id));
+                    if let Some(gap) = &members.box_gap {
+                        row["box_gap"] = serde_json::to_value(gap)?;
+                    }
                     match &members.close {
                         Some(CloseGround::Terminal { verdict, source }) => {
                             row["verdict"] = serde_json::to_value(verdict)?;
@@ -4722,6 +4733,7 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
+            box_gap: None,
         });
         let err = run(&path, &keep).unwrap_err();
         assert_eq!(err.key(), "close-kind-differs");
@@ -4768,6 +4780,7 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
+            box_gap: None,
         });
         let err = apply_on(&path, &no_landing, &env(), LOCK, &unreadable).unwrap_err();
         assert_eq!(err.key(), "harness-unreadable");
@@ -4787,6 +4800,7 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
+            box_gap: None,
         });
         let err = apply_on(&path, &both, &env(), LOCK, &kernel(4)).unwrap_err();
         assert_eq!(err.key(), "close-ground-ambiguous");
@@ -4806,6 +4820,7 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
+            box_gap: None,
         });
         let Report::CloseOwnedResources(c) = apply_on(&path, &terminal, &env(), LOCK, &kernel(4))
             .unwrap()
@@ -4878,6 +4893,7 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
+            box_gap: None,
         });
         let id = intend(&path, &terminal);
         run(&path, &outcome(&id, Outcome::Confirmed)).unwrap();
@@ -4918,6 +4934,7 @@ mod tests {
                 identity: None,
                 cycle: None,
                 disposed: None,
+                box_gap: None,
             })
         };
         let closed = |path: &Path, request: &Request| {

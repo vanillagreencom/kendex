@@ -594,6 +594,7 @@ struct Landing {
     disposed: Option<state::LandingDisposal>,
     notes: Vec<String>,
     comment: Option<(String, String)>,
+    box_gap: Option<String>,
 }
 
 /// The close repairs branch evidence for a completed item or a lane ended
@@ -963,6 +964,7 @@ impl Close<'_> {
                     comment,
                 } => {
                     landing.notes.extend(ticked);
+                    landing.box_gap = Some(note.clone());
                     landing.notes.push(note);
                     landing.comment = key.map(str::to_owned).zip(Some(comment));
                     open = disposal.is_some_and(|d| d.of.boxes());
@@ -976,6 +978,9 @@ impl Close<'_> {
                 boxes::Completion::Unsettled { note, comment, .. }
                     if disposal.is_some_and(|d| d.of.boxes()) =>
                 {
+                    if comment.is_some() {
+                        landing.box_gap = Some(note.clone());
+                    }
                     landing.notes.push(note);
                     landing.comment = key.map(str::to_owned).zip(comment);
                     open = true;
@@ -1492,6 +1497,7 @@ impl Close<'_> {
             disposed,
             notes,
             comment,
+            box_gap,
         } = landing;
         let request = Request::CloseOwnedResources(CloseOwnedResources {
             item: self.item().to_owned(),
@@ -1501,6 +1507,10 @@ impl Close<'_> {
             identity: Some(self.r.identity.clone()),
             cycle,
             disposed,
+            box_gap: box_gap.map(|note| state::CloseBoxGap {
+                note,
+                comment_at_confirmation: "not-attempted".to_owned(),
+            }),
         });
         let applied =
             super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;
@@ -1515,10 +1525,12 @@ impl Close<'_> {
         )?;
         let mut closed = self.word(Word::Unconfirmed, Some(self.lane.status));
         closed.notes = notes;
+        let mut confirmed_now = false;
         if let Some(Effected::Recorded(recorded)) = &effected
             && let Report::RecordOutcome(outcome) = &recorded.report
         {
             let intent = &outcome.intent;
+            confirmed_now = outcome.recorded_now && outcome.reconciled.is_none();
             closed.observation = intent.observation.clone();
             closed.status = outcome.lane.as_ref().map(|l| l.status);
             closed.word = match (intent.open(), intent.outcome) {
@@ -1539,7 +1551,8 @@ impl Close<'_> {
         {
             closed.notes.push(format!("base-follow {refused}"));
         }
-        if let Some((item, text)) = comment.filter(|_| closed.word == Word::Closed) {
+        if let Some((item, text)) = comment.filter(|_| confirmed_now && closed.word == Word::Closed)
+        {
             let posted = boxes::post(self.settings, &item, &text);
             closed.notes.push(format!("boxes-comment={posted}"));
         }

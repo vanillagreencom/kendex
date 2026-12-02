@@ -18,6 +18,7 @@ Actions:
   list           List issues with filters
   get            Get an issue with its children to three levels and pending_count
   bulk-get       Get several issues with full relations, by identifier or UUID
+  description-history  Read an issue's description and its complete edit history
   bulk-update    Update multiple issues with the same changes
   create         Create a new issue
   update         Update an existing issue
@@ -4267,6 +4268,21 @@ validate_completion() {
     echo "$results" | jq --argjson all_ok "$all_ok" '{results: ., all_ok: $all_ok}'
 }
 
+description_history() {
+    local query='query BoxDescriptionHistory($id: String!, $after: String) {
+      issue(id: $id) {
+        createdAt description
+        history(first: 50, after: $after, orderBy: createdAt, includeArchived: true) {
+          nodes { createdAt updatedAt updatedDescription }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }'
+    local variables
+    variables=$(jq -cn --arg id "$1" '{id: $id}') || return 1
+    graphql_pages "$query" "$variables" issue.history
+}
+
 # `<action> --help` prints usage and exits 0. A MISSING identifier is a caller
 # bug, not a help request: printing usage and exiting 0 for it reported success
 # for a write that never ran, so an unset shell variable in a caller's
@@ -4298,6 +4314,10 @@ main() {
     get)
         require_issue_ref get "${1:-}"
         get_issue_bundle "$@"
+        ;;
+    description-history)
+        require_issue_ref description-history "${1:-}"
+        description_history "$@"
         ;;
     bulk-get)
         bulk_get_issues "$@"
