@@ -22,12 +22,15 @@ import uuid
 OBJECTS_JQ = r'''
 def mailbox_directive_receipt:
   .kind == "directive" and ((.id | type) == "string") and (.id | test("^[A-Za-z0-9._-]+$"));
-def objects($box):
+def numbered_objects($box):
   [range(0; $box.raw | length) as $i
     | ($box.raw[$i] | (fromjson? // empty) | objects)
-    | {line: $box.numbers[$i], envelope: .}] as $rows
-  | ([$rows[].envelope] | owner_private_by_re) as $by_re
-  | [$rows[] | .line as $line | .envelope | owner_tracker_fold($by_re) | {line: $line, envelope: .}];
+    | {line: $box.numbers[$i], envelope: .}];
+def fold_objects($rows; $after):
+  ([$rows[].envelope] | owner_private_by_re) as $by_re
+  | [$rows[] | select(.line > $after)
+    | .line as $line | .envelope | owner_tracker_fold($by_re) | {line: $line, envelope: .}];
+def objects($box): fold_objects(numbered_objects($box); 0);
 def damaged_lines($box):
   [range(0; $box.raw | length) as $i | select($box.raw[$i] | mailbox_line_invalid) | $box.numbers[$i]];
 '''
@@ -35,6 +38,7 @@ READ_JQ = OBJECTS_JQ + r'''
 def replied($replies): (.id | type) == "string" and $replies[.id] == true;
 def damaged($box; $after): first(damaged_lines($box)[] | select(. > $after)) // null;
 . as $in
+| (if $in.after == "" then 0 else ($in.after | tonumber) end) as $after
 # A read that would hand a damaged line over, or carry a position past it,
 # stops in front of it: mailbox_line_invalid judges the line, as the writer
 # that marks a killed writer's fragment and every lane-mail reader do. Damage
@@ -43,11 +47,14 @@ def damaged($box; $after): first(damaged_lines($box)[] | select(. > $after)) // 
 # lower --after steps over it.
 | (if $in.verb == "inbox" then {box: "to-lane", line: damaged($in.lane; $in.seen)}
    elif $in.verb == "drain" then
+     # A saved count can span damaged rows restored after compact --set-aside,
+     # even with the same first ID and logical count.
      {box: "to-overseer",
-      line: damaged($in.over; [if $in.after == "" then 0 else ($in.after | tonumber) end, $in.over_seen] | max)}
+      line: damaged($in.over; [if $in.check_unseen then 0 else $after end, $in.over_seen] | max)}
    else {line: null} end) as $damaged
 | if $damaged.line != null then {damaged: $damaged} else
-objects(.lane) as $lane | objects(.over) as $over
+objects(.lane) as $lane | numbered_objects(.over) as $over_rows
+| fold_objects($over_rows; $after) as $over
 | [$lane[].envelope | select(.kind == "answer") | .re // empty] as $answered
 | [$lane[].envelope | select(owner_response) | .re // empty] as $owner_responses
 | [$lane[].envelope | select(overseer_mail_class == "close") | .re] as $closed
@@ -55,10 +62,11 @@ objects(.lane) as $lane | objects(.over) as $over
 # answer, is its read of that line, past the cursor too. A lane's box records
 # no such reply. inbox and pending take only a final reply: a `--progress`
 # notice marks no line read, so a request past the cursor stays listed.
-| (if $in.item == "overseer" then [$over[].envelope] else [] end) as $outbound
+# Replies are public and the fold leaves their kind and references intact.
+# Include replies before the output offset when filtering directive receipts.
+| (if $in.item == "overseer" then [$over_rows[].envelope] else [] end) as $outbound
 | ($outbound | mailbox_answers) as $replies
 | ([$outbound[] | select(.progress != true)] | mailbox_answers) as $finished
-| (if $in.after == "" then 0 else ($in.after | tonumber) end) as $after
 | (if $in.seen > $in.lane.count and $in.lane.count > 0 then $in.lane.count else $in.seen end) as $seen
 | (if $in.verb == "inbox" then
     ([$lane[] | select(.line > $in.seen and .envelope.halt == true) | .line - 1] | first) as $halt
@@ -75,7 +83,7 @@ objects(.lane) as $lane | objects(.over) as $over
        clamped: (if $in.ack != null and $in.ack > $in.lane.count then $ack else null end)}
   else
     {output: ((if $in.verb == "drain" then ["count=\($in.over.count) first=\($in.over.first)"] else [] end)
-      + [$over[] | select($in.after == "" or .line > $after) | .envelope | . as $envelope
+      + [$over[] | .envelope | . as $envelope
         | select($in.verb == "drain" or .kind == "ask")
         | select(.kind != "ask" or
           ((if .to == "owner" then $closed else $closed + $answered end) | index($envelope.id) | not))
@@ -404,7 +412,8 @@ def read_seen(box):
     return int(value) if value.isascii() and value.isdecimal() else 0
 
 
-def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, deliver, unanswered="0", snapshot=None):
+def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, deliver, unanswered="0",
+              check_unseen="0", snapshot=None):
     """Read both inherited locked mailboxes and classify them with one jq."""
     cursor = box / "to-lane.cursor"
     files = None
@@ -442,7 +451,7 @@ def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, del
     data = {"lane": lane, "over": over, "item": item, "verb": verb, "after": after,
             "receipts": receipts == "1", "to": to, "due": due == "1", "peek": peek == "1",
             "ack": int(ack) if ack else None, "seen": seen, "over_seen": over_seen, "receipt": receipt,
-            "directives": directives, "unanswered": unanswered == "1"}
+            "directives": directives, "unanswered": unanswered == "1", "check_unseen": check_unseen == "1"}
     result = subprocess.run(["jq", "-c", jq_defs + READ_JQ], input=json.dumps(data).encode(),
                             capture_output=True, check=True,
                             env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})

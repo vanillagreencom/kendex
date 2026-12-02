@@ -856,10 +856,21 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
                     root_events.append((root, block) if peer_ref is None else (root, block, peer_ref))
             if len(boxes) > 1 or home_read:
-                receipts = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", "0", "--receipts"], root, operation="mailbox-receipts").split("\n")
+                after = (next_root.get("to-overseer", {}).get("count", 0) if len(boxes) > 1
+                         else prior.get("receipts_after", 0))
+                receipts = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", str(after),
+                                    "--check-unseen", "--receipts"], root, operation="mailbox-receipts").split("\n")
                 _, cursor_read, lane_count, listed = mailbox_receipts(receipts)
                 if cursor_read is None:
                     raise Failure("mailbox-read", "protocol", "receipts-missed", "receipts-missed")
+                if len(boxes) == 1:
+                    # An unlisted home has no outbound events position.
+                    header = mailbox_header(receipts[0])
+                    if header is None:
+                        raise Failure("mailbox-read", "protocol", "drain-header-unread", "drain-header-unread")
+                    next_root["receipts_after"] = header[0]
+                else:
+                    next_root.pop("receipts_after", None)
                 unread = [row for row in listed if row[2] is not None and row[0] > cursor_read]
                 if home_read:
                     lines = {row[1]: row[0] for row in listed}
