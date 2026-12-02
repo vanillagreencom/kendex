@@ -38,7 +38,7 @@ A successful page contains `v`, `homeId`, `revision`, `observedAt`, `activeCount
 
 On a request without a cursor, the main reads each destination in full unless its last collection is less than `COLLECTION_SECONDS`, 60 seconds, old. If a destination fails or reaches its deadline, the rows and counts cover the destinations that answered. `list` and `render` report each unread destination, step and cause in an `owner-asks-failure` record on stderr. Continuation pages reuse the saved rows, revision, counts and source diagnostics. When every destination fails or a single row exceeds the page limit, the command returns a cause without counts.
 
-If the local destination fails, the main tries to read its own mailbox separately. An open home copy suppresses its original. When the main cannot read its own mailbox, its last confirmed open copies still suppress their originals and remote actions wait until the home can confirm its copy state.
+When a read spans multiple destinations and the local destination fails, the main tries to read its own mailbox separately. An open home copy suppresses its original. When the main cannot read its own mailbox, its last confirmed open copies still suppress their originals and remote actions wait until the home can confirm its copy state.
 
 A change outside the owner's console can appear on the next complete read.
 
@@ -81,7 +81,7 @@ The presentation receipt carries a thread that the relay confirms or reports `de
 
 ## Receipts and Later
 
-An action receipt contains `v`, `requestId`, `kind` (`accepted` or `refused`), `state` and a plain `cause`. A new action reads its ask's own mailbox twice, and the two reads must match. It reads a registered root alone. For an unregistered root, it reads every registered root to find that mailbox. The read replaces the mailbox's entry in the saved collection that supplied the route, and the action checks membership and revision against the result. Where no registered root resolves to that mailbox, as after a registered move, or no saved collection holds the row, it needs a complete read of every source twice. A stale revision refuses with the current request state. Reusing an identity with another payload refuses. An identical retry returns the saved receipt before testing its old revision.
+An action receipt contains `v`, `requestId`, `kind` (`accepted` or `refused`), `state` and a plain `cause`. A new action reads its ask's own mailbox twice, and the two reads must match. It reads a registered root alone. For an unregistered root, it reads every registered root to find that mailbox. The action checks membership and revision with the reread mailbox. If the route comes from an older complete collection, the check also uses the readable mailboxes from the newer partial observation. Where no registered root resolves to that mailbox, as after a registered move, or no saved collection holds the row, it needs a complete read of every source twice. A stale revision refuses with the current request state. Reusing an identity with another payload refuses. An identical retry returns the saved receipt before testing its old revision.
 
 Later changes only main-owned visibility until the main clock reaches `until`. The row then returns with its original request time and link.
 

@@ -1,7 +1,8 @@
 """The main home's owner-ask pages and action deltas, never a source replica."""
 
 import base64
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 import datetime
 import hashlib
 from itertools import zip_longest
@@ -84,6 +85,7 @@ DONE_CLAIM = "Done claim; delegate verification is still required."
 DELIVERY_UNCONFIRMED = "Delivery is not confirmed; retry with the same request identity and text."
 PRESENTATION_HELD = "Mailbox retention is unproved. Use the manual owner-ask route."
 LOCK_REFUSAL = '{"mailbox-refusal":"lock-failed"}'
+DIAGNOSTIC_LOCK = threading.Lock()
 # The caller's mailbox code over each root's data. Each registered root
 # answers one record and each distinct mailbox one read, so the caller can
 # prove the read complete. jq carries every path and payload as a JSON
@@ -400,7 +402,8 @@ def diagnostic_record(error, operation, **context):
 
 
 def print_diagnostic(record):
-    print("jarvis-session: owner-asks-failure=" + encoded(record), file=sys.stderr)
+    with DIAGNOSTIC_LOCK:
+        print("jarvis-session: owner-asks-failure=" + encoded(record), file=sys.stderr)
 
 
 def diagnostic(error, operation, **context):
@@ -611,11 +614,11 @@ class Sources:
 
     def destination(self, target, *, include_closes=False, skip_roots=()):
         """Every overseer mailbox the destination's registered roots hold, read."""
-        return [self.shaped(target, record, record["own"])
+        return [self.shaped(target, record, record["own"], read_threads=not include_closes)
                 for record in self.mailboxes(target, self.read_roots(target), include_closes=include_closes,
                                              skip_roots=skip_roots)]
 
-    def shaped(self, target, record, own):
+    def shaped(self, target, record, own, *, read_threads=True):
         try:
             mailbox = {"destination": target.key, "root": record["root"],
                        "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
@@ -624,7 +627,7 @@ class Sources:
             raise source_failure("mailbox/lane-mail", target.key, error) from error
         if "closes" in record:
             mailbox["closes"] = record["closes"]
-        if own:
+        if own and read_threads:
             mailbox["relay_threads"] = self.home_threads(mailbox["outward"])
         return mailbox
 
@@ -890,34 +893,35 @@ class Sources:
         settled = {row["ref"] for row in outgoing if row.get("owner_followup") == "resolution"}
         pending = {key: presentation for key, presentation in originals.items()
                    if key in queued or (key not in settled and PRESENTATION_ID.fullmatch(key))}
-        delivered, undelivered, outcomes, bindings = [], [], [], []
-
-        def ready(notices, unread):
-            undelivered.extend(unread)
-            sent, failed = self.deliver_verified(local, home, replies, notices)
-            delivered.extend(sent)
-            undelivered.extend(failed)
-            followups, linked, failed = self.presented_outcomes(local, home, notices, outgoing)
-            outcomes.extend(followups)
-            bindings.extend(linked)
-            undelivered.extend(failed)
-
         # Only the readers have the earlier cutoff. A verified mailbox can
         # receive its answer while unrelated readers still have work.
         origins = Sources(self.session, self.settings)
         origins.origin_deadline = self.session.deadline - DELIVERY_WRITE_MARGIN
-        origins.presented_routes(pending, ready)
-        sent_ids = set(delivered)
+        verified, refused, remaining, undelivered = {}, set(), replies, []
+        writers, jobs = {}, []
+        with ExitStack() as stack:
+            for routes, unread in origins.presented_routes(pending):
+                verified.update(routes)
+                refused.update(item["id"] for item in unread)
+                undelivered.extend(unread)
+                ready, remaining = ready_replies(remaining, pending, verified, refused)
+                for destination, batch in ready.items():
+                    if destination not in writers:
+                        writers[destination] = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                    jobs.append(writers[destination].submit(self.deliver_verified, local, home, batch))
+        sent_ids = set()
+        for job in jobs:
+            sent, failed = job.result()
+            sent_ids.update(sent)
+            undelivered.extend(failed)
         delivered = [reply["id"] for _, reply in replies if reply["id"] in sent_ids]
-        return {"v": 1, "kind": "deliveries", "delivered": delivered, "undelivered": undelivered,
+        outcomes, bindings, failures = self.presented_outcomes(local, home, verified, outgoing)
+        return {"v": 1, "kind": "deliveries", "delivered": delivered, "undelivered": undelivered + failures,
                 "followups": outcomes, "bindings": bindings}
 
-    def deliver_verified(self, local, home, replies, notices):
+    def deliver_verified(self, local, home, replies):
         delivered, undelivered = [], []
-        for notice, reply in replies:
-            if notice not in notices:
-                continue
-            presentation, ask, close = notices[notice]
+        for notice, reply, (presentation, ask, close) in replies:
             if ask is None:
                 route = presentation["route"]
                 diagnostic(watch.Failure("owner-asks-deliver", "closed", "original-ask-missing",
@@ -941,7 +945,7 @@ class Sources:
                     undelivered.append({"id": reply["id"], "cause": str(error)})
         return delivered, undelivered
 
-    def presented_routes(self, notices, ready):
+    def presented_routes(self, notices):
         groups, saved, missing = {}, {}, {}
         for notice, presentation in notices.items():
             route = presentation["route"]
@@ -950,52 +954,67 @@ class Sources:
         # Roots on one destination share its worker. A slow SSH or registry
         # read cannot spend another destination's chance to read its origins.
         with ThreadPoolExecutor(max_workers=len(groups) + 1) as pool:
-            reads = [pool.submit(self.read_presentation_groups, destination, roots)
-                     for destination, roots in groups.items()]
-            lookup = None
-            for read in as_completed(reads):
-                observed, unread = {}, []
-                for destination, root, group, stable, legacy in read.result():
-                    mailbox, _ = stable
-                    if mailbox is not None:
-                        saved[destination, mailbox["root"]] = mailbox
-                    for notice, presentation in group:
-                        has_origin = bool(presentation["route"].get("origin"))
-                        evidence, failure = stable if has_origin else legacy
-                        if failure is not None:
-                            diagnostic(failure, "owner-asks-origin", presentation=notice, destination=destination + ":" + root)
-                            unread.append({"id": notice, "cause": str(failure)})
-                            continue
-                        ask = presentation_ask(evidence, presentation) if evidence else None
-                        if ask is None and has_origin:
-                            missing[notice] = ((destination, root), evidence)
+            reads = {pool.submit(self.read_presentation_groups, destination, roots)
+                     for destination, roots in groups.items()}
+            lookup_saved = {}
+            lookup = candidates = lookup_error = None
+            while reads:
+                done, reads = wait(reads, return_when=FIRST_COMPLETED)
+                for read in done:
+                    observed, unread = {}, []
+                    if read is lookup:
+                        try:
+                            records = lookup.result()["mailboxes"]
+                        except Unavailable as error:
+                            diagnostic(error, "owner-asks-origin")
+                            lookup_error = str(error)
                         else:
-                            observed[notice] = (evidence, ask)
-                if missing and lookup is None:
-                    skip_roots = {}
-                    for destination, root in saved:
-                        skip_roots.setdefault(destination, []).append(root)
-                    lookup = pool.submit(self.collect, include_closes=True, skip_roots_by_destination=skip_roots)
-                if observed or unread:
-                    resolved, unavailable = self.resolved_presentations(notices, observed)
-                    ready(resolved, unread + unavailable)
-            if lookup is None:
-                return
-            try:
-                fallback = lookup.result()["mailboxes"]
-            except Unavailable as error:
-                diagnostic(error, "owner-asks-origin")
-                ready({}, [{"id": notice, "cause": str(error)} for notice in missing])
-                return
-        for record in fallback:
-            destination = record["destination"]
-            saved[destination, record["root"]] = presentation_mailbox(destination, record, record["outward"])
-        observed = {}
-        for notice, (place, evidence) in missing.items():
-            matches = [(candidate, presentation_ask(candidate, notices[notice])) for candidate in saved.values()]
-            matches = [(candidate, ask) for candidate, ask in matches if ask is not None]
-            observed[notice] = matches[0] if len(matches) == 1 else (None, None) if matches else (evidence or saved.get(place), None)
-        ready(*self.resolved_presentations(notices, observed))
+                            candidates = lookup_saved | {
+                                (record["destination"], record["root"]): presentation_mailbox(record["destination"], record, record["outward"])
+                                for record in records
+                            }
+                    else:
+                        observed, unread = self.presentation_readings(read.result(), saved, missing)
+                    if missing and lookup is None:
+                        # Only these already proved roots are omitted from
+                        # the strict search. Later direct reads do not change it.
+                        lookup_saved = saved.copy()
+                        skip_roots = {}
+                        for destination, root in lookup_saved:
+                            skip_roots.setdefault(destination, []).append(root)
+                        lookup = pool.submit(self.collect, include_closes=True, skip_roots_by_destination=skip_roots)
+                        reads.add(lookup)
+                    if candidates is not None:
+                        for notice, (place, evidence) in missing.items():
+                            observed[notice] = moved_presentation(notices[notice], place, evidence, candidates)
+                        missing.clear()
+                    elif lookup_error is not None:
+                        unread.extend({"id": notice, "cause": lookup_error} for notice in missing)
+                        missing.clear()
+                    if observed or unread:
+                        resolved, unavailable = self.resolved_presentations(notices, observed)
+                        yield resolved, unread + unavailable
+
+    @staticmethod
+    def presentation_readings(groups, saved, missing):
+        observed, unread = {}, []
+        for destination, root, group, stable, legacy in groups:
+            mailbox, _ = stable
+            if mailbox is not None:
+                saved[destination, mailbox["root"]] = mailbox
+            for notice, presentation in group:
+                has_origin = bool(presentation["route"].get("origin"))
+                evidence, failure = stable if has_origin else legacy
+                if failure is not None:
+                    diagnostic(failure, "owner-asks-origin", presentation=notice, destination=destination + ":" + root)
+                    unread.append({"id": notice, "cause": str(failure)})
+                    continue
+                ask = presentation_ask(evidence, presentation) if evidence else None
+                if ask is None and has_origin:
+                    missing[notice] = ((destination, root), evidence)
+                else:
+                    observed[notice] = (evidence, ask)
+        return observed, unread
 
     @staticmethod
     def resolved_presentations(notices, observed):
@@ -1139,6 +1158,47 @@ def presentation_ask(mailbox, presentation):
         return ask
     presenter = (ask.get("presentation") or {}).get("presenter")
     return ask if (ask.get("origin"), presenter) == (origin, presentation["presenter"]) else None
+
+
+def moved_presentation(presentation, place, evidence, candidates):
+    matches = [(candidate, presentation_ask(candidate, presentation)) for candidate in candidates.values()]
+    matches = [(candidate, ask) for candidate, ask in matches if ask is not None]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        return None, None
+    return evidence or candidates.get(place), None
+
+
+def ready_replies(replies, pending, verified, refused):
+    """Take verified replies in queue order without passing an earlier reply for the same mailbox."""
+    ready, waiting = {}, []
+    blocked, unread_legacy = set(), set()
+    for notice, reply in replies:
+        if notice in refused:
+            continue
+        saved = pending[notice]["route"]
+        keys = {(saved["destination"], saved["root"])}
+        if saved.get("origin"):
+            keys.add(("origin", saved["origin"]))
+        reading = verified.get(notice)
+        if reading is not None:
+            presentation, ask, _ = reading
+            route = presentation["route"]
+            destination = route["destination"]
+            keys.add((destination, route["root"]))
+            if ask and ask.get("origin"):
+                keys.add(("origin", ask["origin"]))
+            if keys.isdisjoint(blocked) and destination not in unread_legacy:
+                ready.setdefault(destination, []).append((notice, reply, reading))
+                continue
+        elif not saved.get("origin"):
+            # A legacy saved path may resolve to a linked checkout's common
+            # root on this destination. Keep its place until that read ends.
+            unread_legacy.add(saved["destination"])
+        blocked.update(keys)
+        waiting.append((notice, reply))
+    return ready, waiting
 
 
 def presentation_outcomes(ask, close, presentation):

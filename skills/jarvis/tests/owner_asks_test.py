@@ -1810,6 +1810,11 @@ sys.exit(result.returncode)
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], origin).check_returncode()
         return origin, ask, presenter
 
+    def queue_notice_reply(self, notice, sequence):
+        parent = self.root / f"delivery-parent-{sequence}"
+        parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": "Which option?", "envelope": notice}))
+        return self.queue_presented_reply(parent, f"C123:1.{sequence:06d}")
+
     def test_presented_delivery_continues_after_an_origin_read_times_out(self):
         remote, _, failed_notice = self.owner_presentation(stable=True, destination="ssh:fixture")
         healthy, ask, good_notice = self.owner_presentation(stable=True, name="other", presenter="jarvis-" + "b" * 64,
@@ -1825,11 +1830,7 @@ sys.exit(result.returncode)
                  '  "kendex project list --json") exec cat "$HEALTHY_REGISTRY" ;;\n'
                  '  "bash -s") sleep 2.5 ;;\n'
                  'esac\nexec bash -c "$2"\n')
-        replies = []
-        for index, notice in enumerate((failed_notice, good_notice), start=2):
-            parent = self.root / f"parent-{index}"
-            parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": "Which option?", "envelope": notice}))
-            replies.append(self.queue_presented_reply(parent, f"C123:1.00000{index}"))
+        replies = [self.queue_notice_reply(notice, index) for index, notice in enumerate((failed_notice, good_notice), start=2)]
 
         with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "6"}):
             result, deliveries = self.run_cli("deliver")
@@ -1842,6 +1843,106 @@ sys.exit(result.returncode)
         answer, = [entry for entry in self.box(healthy, "to-lane") if entry["kind"] == "answer"]
         self.assertEqual((answer["re"], answer["delivery_id"]), (ask, "C123:1.000003"))
         self.assertFalse(any(entry["kind"] == "answer" for entry in self.box(remote, "to-lane")))
+
+    def test_moved_reply_precedes_a_later_reply_to_the_same_mailbox(self):
+        old, first, moved_notice = self.owner_presentation(stable=True, destination="ssh:healthy")
+        slow, _, slow_notice = self.owner_presentation(stable=True, name="slow", presenter="jarvis-" + "b" * 64,
+                                                       destination="ssh:slow")
+        moved = self.root / "moved"
+        old.rename(moved)
+        second = self.mail(moved, "ask", "Another question", "--to", "owner", "--options", "a,b", "--reserved")
+        direct_notice = "jarvis-" + "c" * 64
+        self.command([LANE_MAIL, "present", "--item", "overseer", "--id", second, "--presenter", direct_notice], moved).check_returncode()
+        direct = next(row for row in self.box(moved, "to-overseer") if row["id"] == second)
+        route = {"destination": "ssh:healthy", "root": str(moved), "ask": second, "origin": direct["origin"]}
+        self.mail(self.home, "present", json.dumps({"route": route, "question": direct}), "--id", direct_notice, "--presenter", direct_notice)
+        self.register(self.registry, self.home)
+        healthy_registry, slow_registry = self.root / "healthy-registry", self.root / "slow-registry"
+        self.register(healthy_registry, moved)
+        self.register(slow_registry, slow)
+        self.env.update(HEALTHY_REGISTRY=str(healthy_registry), SLOW_REGISTRY=str(slow_registry),
+                        SLOW_READ=str(self.root / "slow-read"), JARVIS_OWNER_ASK_BUDGET="9")
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="slow healthy"\n')
+        self.ssh('#!' + BASH + '''
+case "$1:$2" in
+    "slow:kendex project list --json")
+        if mkdir "$SLOW_READ" 2>/dev/null; then exec sleep 30; fi
+        exec cat "$SLOW_REGISTRY"
+        ;;
+    "healthy:kendex project list --json")
+        until [ -d "$SLOW_READ" ]; do sleep 0.05; done
+        exec cat "$HEALTHY_REGISTRY"
+        ;;
+    "healthy:bash -s") sleep 2.5 ;;
+esac
+exec "$BASH" -c "$2"
+''')
+        replies = [self.queue_notice_reply(notice, index) for index, notice in enumerate((moved_notice, direct_notice, slow_notice), start=2)]
+        result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
+                         (1, replies[:2], [slow_notice]), result.stderr)
+        self.assertEqual([(row["re"], row["delivery_id"]) for row in self.box(moved, "to-lane") if row["kind"] == "answer"],
+                         [(first, "C123:1.000002"), (second, "C123:1.000003")])
+
+    def test_stalled_write_leaves_another_destination_to_send_and_acknowledge(self):
+        local, ask, local_notice = self.owner_presentation(stable=True)
+        remote, _, remote_notice = self.owner_presentation(stable=True, name="remote", presenter="jarvis-" + "b" * 64,
+                                                           destination="ssh:fixture")
+        self.register(self.registry, self.home, local)
+        registry = self.root / "remote-registry"
+        self.register(registry, remote)
+        self.env.update(REMOTE_REGISTRY=str(registry), WRITE_STARTED=str(self.root / "write-started"), JARVIS_OWNER_ASK_BUDGET="5")
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.executable("kendex", '#!/bin/sh\nuntil [ -f "$WRITE_STARTED" ]; do sleep 0.05; done\ncat "$REGISTRY"\n')
+        self.ssh('#!' + BASH + '''
+case "$2" in
+    "kendex project list --json") exec cat "$REMOTE_REGISTRY" ;;
+    "bash -s") touch "$WRITE_STARTED"; exec sleep 30 ;;
+esac
+exec "$BASH" -c "$2"
+''')
+        good = self.queue_notice_reply(local_notice, 2)
+        stuck = self.queue_notice_reply(remote_notice, 3)
+        result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
+                         (1, [good], [stuck]), result.stderr)
+        answer, = [row for row in self.box(local, "to-lane") if row["kind"] == "answer"]
+        self.assertEqual((answer["re"], answer["delivery_id"]), (ask, "C123:1.000002"))
+        self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"], [good])
+
+    def test_verified_reply_is_acknowledged_before_the_slack_witness_read(self):
+        local, _, local_notice = self.owner_presentation(stable=True)
+        remote, _, remote_notice = self.owner_presentation(stable=True, name="remote", presenter="jarvis-" + "b" * 64,
+                                                           destination="ssh:fixture")
+        self.register(self.registry, self.home, local)
+        registry = self.root / "remote-registry"
+        self.register(registry, remote)
+        self.env["REMOTE_REGISTRY"] = str(registry)
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.ssh('#!' + BASH + '\nif [ "$2" = "kendex project list --json" ]; then exec cat "$REMOTE_REGISTRY"; fi\nexec "$BASH" -c "$2"\n')
+        self.command([LANE_MAIL, "present", "--item", "overseer", "--id", remote_notice, "--presenter", remote_notice,
+                      "--thread-url", "https://workspace.slack.com/archives/C123/p1000001", "--thread-ts", "1.000001"], self.home).check_returncode()
+        reply = self.queue_notice_reply(local_notice, 2)
+        advisory_started = threading.Event()
+        actual_registry = owner_asks.watch.destination_projects
+        witnesses = []
+
+        def registered(target, timeout):
+            if target.key == "local":
+                advisory_started.wait(2)
+            return actual_registry(target, timeout)
+
+        def slack_witness(sources, package, script, args):
+            self.assertEqual((package, script), ("slack", "slack"))
+            witnesses.append([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"])
+            advisory_started.set()
+            sources.session.deadline = 0
+            timeout = subprocess.TimeoutExpired("slack listen", 0)
+            raise owner_asks.source_failure("slack/slack", "local", timeout)
+
+        with patch.object(owner_asks.watch, "destination_projects", registered), patch.object(owner_asks.Sources, "caller", slack_witness):
+            code, deliveries, diagnostics = self.observe_delivery()
+        self.assertEqual((code, deliveries["delivered"], witnesses), (0, [reply], [[reply]]), diagnostics)
 
     def test_presented_delivery_reads_only_the_sources_with_pending_work(self):
         origin, ask, presenter = self.owner_presentation(stable=True)
