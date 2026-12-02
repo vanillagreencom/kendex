@@ -1235,7 +1235,8 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         archived.write_text("## Progress log\n\n")
         self.record_archive(archived, "Handled " + voice, "no reply")
         for args in (("add", "--", archived, index),
-                     ("-c", "user.name=Watch Test", "-c", "user.email=watch@example.test",
+                     ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                      "-c", "user.name=Watch Test", "-c", "user.email=watch@example.test",
                       "commit", "-m", "Archive fixture")):
             result = self.command(["git", *args])
             self.assertEqual(result.returncode, 0, result.stderr)
