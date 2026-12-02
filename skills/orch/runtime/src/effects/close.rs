@@ -31,7 +31,7 @@ use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
 use crate::watch::hosted::{
     self, Answer as HostAnswer, Asked, Capabilities, HostOwnership, HostStopped, PaneKind,
-    SandboxProof, Status, StopKind, WorktreeHead,
+    ParkKind, SandboxProof, Status, StopKind, WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
 use crate::watch::tracker::{self, CloseRead, TerminalState, VerdictUnread};
@@ -96,7 +96,7 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
 }
 
 pub(super) enum FailedLaunchClose {
-    Ordinary,
+    Ordinary(Option<String>),
     Absent,
     Unstarted(SandboxProof),
 }
@@ -117,7 +117,7 @@ pub(super) fn failed_launch_close(
     journal_root: Option<&str>,
 ) -> std::result::Result<FailedLaunchClose, Unread> {
     if !lane.pending_host_ownership() || !caps.admission {
-        return Ok(FailedLaunchClose::Ordinary);
+        return Ok(FailedLaunchClose::Ordinary(None));
     }
     if !caps.preserve_branch {
         return Err(root_pending("host-preserve-branch-unsupported"));
@@ -130,8 +130,11 @@ pub(super) fn failed_launch_close(
     match hosted::ownership(scripts, host, &lane.item, repo) {
         Ok(HostOwnership::Unstarted(proof)) => Ok(FailedLaunchClose::Unstarted(proof)),
         Ok(HostOwnership::Absent) => Ok(FailedLaunchClose::Absent),
-        Ok(HostOwnership::Started) if journal_root.is_some() => Ok(FailedLaunchClose::Ordinary),
+        Ok(HostOwnership::Started) if journal_root.is_some() => {
+            Ok(FailedLaunchClose::Ordinary(journal_root.map(str::to_owned)))
+        }
         Ok(HostOwnership::Started) => Err(root_pending("confirmed-launch-root-unproved")),
+        Ok(HostOwnership::Legacy) => Err(root_pending("host-start-history-unproved")),
         Ok(HostOwnership::Refused) => Err(root_pending("host-ownership-unproved")),
         Ok(HostOwnership::Foreign(cause)) | Err(cause) => Err(root_pending(&cause)),
     }
@@ -305,7 +308,7 @@ fn terminal(state: TerminalState) -> Option<Terminal> {
 }
 
 /// The item's one lane record, with the tmux socket the controller record
-/// names, the lane's open intents and whether its mail root has a valid shape.
+/// names, open intents, settled launch and close evidence, and whether its mail root has a valid shape.
 #[allow(
     clippy::disallowed_methods,
     reason = "the close verb's one read of the fleet record before it acts, a snapshot it judges; the close transition re-reads under the lock"
@@ -314,7 +317,12 @@ fn read_lane(path: &Path, item: &str) -> Result<(Lane, Option<PathBuf>, Vec<Inte
     let snapshot = state::load(path)?.ok_or_else(|| refused("lane-missing", &[("item", item)]))?;
     let fleet = FleetState::view_matching(path, &snapshot.doc, |intent| {
         intent.target == item
-            && (intent.open() || intent.op == agent_runtime::intent::EffectOp::LaunchSession)
+            && (intent.open()
+                || matches!(
+                    intent.op,
+                    agent_runtime::intent::EffectOp::LaunchSession
+                        | agent_runtime::intent::EffectOp::CloseResources
+                ))
     })?;
     let records: Vec<_> = fleet
         .lanes
@@ -378,7 +386,7 @@ pub fn close_lane(
         effect: None,
     };
     let done_sandbox = matches!(r.mode, CloseMode::Close | CloseMode::IfTerminal)
-        .then(|| ops::lane::DoneSandbox::read(&lane))
+        .then(|| state::DoneSandbox::read(&lane))
         .flatten();
     if lane.status == LaneStatus::Done
         && r.mode != CloseMode::TerminalState
@@ -406,7 +414,6 @@ pub fn close_lane(
             closed.state = Some(state.word());
             return Ok(closed);
         }
-        CloseMode::IfTerminal if done_sandbox.is_some() => CloseKind::Full,
         CloseMode::IfTerminal => {
             let state = verdict(&read, &lane, &who, true)?;
             if state == TerminalState::Open {
@@ -450,6 +457,37 @@ pub fn close_lane(
             ],
         ));
     }
+    let mut cleanup_retry = false;
+    if let Some(target) = done_sandbox.as_ref() {
+        for intent in intents
+            .iter()
+            .filter(|i| i.op == agent_runtime::intent::EffectOp::CloseResources)
+        {
+            let members = state::LaneMembers::of(path, intent)?;
+            if members
+                .close
+                .as_ref()
+                .and_then(state::CloseGround::done_sandbox)
+                != Some(target)
+            {
+                continue;
+            }
+            cleanup_retry |= intent.open();
+            if intent.outcome == agent_runtime::protocol::Outcome::Confirmed
+                && intent
+                    .observation
+                    .as_ref()
+                    .and_then(|o| o.get("host_close"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|receipt| {
+                        receipt.starts_with("kept=")
+                            || receipt == format!("closed=absent item={}", lane.item)
+                    })
+            {
+                return Ok(answer(Word::Closed, Some(LaneStatus::Done)));
+            }
+        }
+    }
     // Before any provider read or stop: the close transition refuses the
     // same, but only after the running lane's provider stop.
     crate::ops::lane::refuse_other_close(path, &intents, &r.item, asked)?;
@@ -465,6 +503,13 @@ pub fn close_lane(
             )
         })?
     };
+    let mut retry_mail_guard = false;
+    for intent in intents
+        .iter()
+        .filter(|i| i.open() && i.op == agent_runtime::intent::EffectOp::CloseResources)
+    {
+        retry_mail_guard |= state::LaneMembers::of(path, intent)?.mail_guard == Some(true);
+    }
     let journal_root = (caps.admission && lane.pending_host_ownership())
         .then(|| hosted::confirmed_session_root(&lane, &intents))
         .flatten();
@@ -484,25 +529,23 @@ pub fn close_lane(
         lane: &lane,
         socket,
         journal_root,
-        mail_start_attempted: Cell::default(),
+        mail_guard: Cell::new(retry_mail_guard),
     };
     if let Some(target) = done_sandbox {
-        let retry = intents
-            .iter()
-            .any(|intent| intent.open() && intent.extra.contains_key(ops::lane::DONE_SANDBOX));
-        if !retry
-            && !hosted::done_sandbox_listed(&scripts, &lane).map_err(|cause| {
-                refused(
-                    "host-list-unread",
-                    &[("item", &r.item), ("host", &host), ("cause", &cause)],
-                )
-            })?
-        {
-            return Ok(answer(Word::Closed, Some(LaneStatus::Done)));
+        if !cleanup_retry {
+            let listed = hosted::listing(&scripts, &host)
+                .and_then(|listing| hosted::lane_sandbox(&listing, &lane).map(|row| row.is_some()))
+                .map_err(|cause| {
+                    refused(
+                        "host-list-unread",
+                        &[("item", &r.item), ("host", &host), ("cause", &cause)],
+                    )
+                })?;
+            if !listed {
+                return Ok(answer(Word::Closed, Some(LaneStatus::Done)));
+            }
         }
-        let mut request = r.identity.clone();
-        request.done_sandbox = Some(target);
-        return close.persist_with_identity(Ground::Exited, Landing::default(), request);
+        return close.persist(Ground::DoneCleanup(target), Landing::default());
     }
     match caps.stop {
         Some(StopKind::None) => close.cloud(),
@@ -540,7 +583,7 @@ struct Close<'a> {
     /// looked for first.
     socket: Option<PathBuf>,
     journal_root: Option<&'a str>,
-    mail_start_attempted: Cell<bool>,
+    mail_guard: Cell<bool>,
 }
 
 /// What the wall's account reading said: the `account=` word of a
@@ -617,6 +660,7 @@ pub(super) const EXIT_POLL: std::time::Duration = std::time::Duration::from_mill
 enum Ground {
     Terminal(Terminal),
     Exited,
+    DoneCleanup(state::DoneSandbox),
     Ended(&'static str),
     Keep(Option<OwedPark>),
 }
@@ -661,7 +705,11 @@ fn boxes_cause(
         }) => true,
         Ground::Ended("merged") => false,
         Ground::Exited | Ground::Ended(_) if named_pr => false,
-        Ground::Terminal(_) | Ground::Exited | Ground::Ended(_) | Ground::Keep(_) => return None,
+        Ground::Terminal(_)
+        | Ground::Exited
+        | Ground::Ended(_)
+        | Ground::Keep(_)
+        | Ground::DoneCleanup(_) => return None,
     };
     let cause = if host_absent {
         boxes::Cause::SandboxGone
@@ -789,9 +837,9 @@ impl Close<'_> {
             CloseMail::Unread => false,
         };
         let mut host_absent = false;
-        if !matches!(ground, Ground::Terminal(_)) {
+        if !matches!(ground, Ground::Terminal(_)) && !self.mail_guard.get() {
             let mail = if self.keep() {
-                FailedLaunchClose::Ordinary
+                FailedLaunchClose::Ordinary(None)
             } else {
                 failed_launch_close(
                     self.scripts,
@@ -802,9 +850,10 @@ impl Close<'_> {
                 )
                 .map_err(|unread| self.unread(unread))?
             };
-            if matches!(mail, FailedLaunchClose::Ordinary) && asks_read {
-                let journal_root = if self.keep() { None } else { self.journal_root };
-                host_absent = self.refuse_ask_unless_gone(&mut notes, journal_root)?;
+            if let FailedLaunchClose::Ordinary(root) = mail
+                && asks_read
+            {
+                host_absent = self.refuse_ask_unless_gone(&mut notes, root.as_deref())?;
             }
         }
         if self.keep() {
@@ -941,14 +990,15 @@ impl Close<'_> {
             ground
         };
         let acts = !matches!(judged, LaneState::Exited) && self.hosted();
-        let host_absent = acts && self.refuse_ask_unless_gone(&mut notes, None)?;
+        let host_absent =
+            acts && !self.mail_guard.get() && self.refuse_ask_unless_gone(&mut notes, None)?;
         let landing = self.landing(&ground, host_absent, true)?;
         // A sandbox gone asks no provider stop. An ended item's asks the
         // provider nothing more; an open item's keeps its ground, the
         // provider's close answering its sandbox absent and the item's files
         // staying.
         let ground = if !host_absent {
-            if acts {
+            if acts && !self.mail_guard.get() {
                 self.host_stop(&mut notes)?;
             }
             ground
@@ -1361,9 +1411,7 @@ impl Close<'_> {
         let read = if self.keep() {
             read()
         } else {
-            let readable_root = journal_root.is_some() || hosted::mail_root(self.lane).is_ok();
-            let start = (self.hosted() && readable_root).then_some(&self.mail_start_attempted);
-            hosted::read_close_mail(self.scripts, self.host, self.item(), start, read)
+            hosted::read_close_mail(self.scripts, self.lane, read)
         };
         match read {
             Ok(ask) => {
@@ -1375,7 +1423,14 @@ impl Close<'_> {
                 notes.push(format!("host-absent mail-status={status}"));
                 Ok(true)
             }
-            Err(unread @ (Unread::Busy { .. } | Unread::Failed { .. })) => Err(self.unread(unread)),
+            Err(Unread::Stopped { .. })
+                if self.caps.park == ParkKind::Verb
+                    && (journal_root.is_some() || hosted::mail_root(self.lane).is_ok()) =>
+            {
+                self.mail_guard.set(true);
+                Ok(false)
+            }
+            Err(unread) => Err(self.unread(unread)),
         }
     }
 
@@ -1395,10 +1450,12 @@ impl Close<'_> {
             Unread::Busy { step } => {
                 refused(hosted::BUSY, &[("item", self.item()), ("step", step)])
             }
-            Unread::Gone { cause } | Unread::Failed { cause } => refused(
-                "mail-read-failed",
-                &[("item", self.item()), ("cause", &cause)],
-            ),
+            Unread::Gone { cause } | Unread::Stopped { cause, .. } | Unread::Failed { cause } => {
+                refused(
+                    "mail-read-failed",
+                    &[("item", self.item()), ("cause", &cause)],
+                )
+            }
         }
     }
 
@@ -1556,18 +1613,15 @@ impl Close<'_> {
     /// outcome it recorded; the landing's comment is posted once the record
     /// reads done.
     fn persist(&self, ground: Ground, landing: Landing) -> Result<Closed> {
-        self.persist_with_identity(ground, landing, self.r.identity.clone())
-    }
-
-    fn persist_with_identity(
-        &self,
-        ground: Ground,
-        landing: Landing,
-        identity: CloseIdentity,
-    ) -> Result<Closed> {
+        let mut identity = self.r.identity.clone();
+        identity.mail_guard = self.mail_guard.get();
         let (terminal, no_landing, ended) = match ground {
             Ground::Terminal(t) => (Some(t), None, None),
             Ground::Exited => (None, None, None),
+            Ground::DoneCleanup(target) => {
+                identity.done_sandbox = Some(target);
+                (None, None, None)
+            }
             Ground::Ended(source) => (
                 None,
                 None,
@@ -1613,11 +1667,7 @@ impl Close<'_> {
         let applied =
             super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;
         let effected = super::run_configured(&request, &applied.report, || {
-            let run =
-                super::Run::new(self.path, self.settings, self.env, self.locking, self.clock)?;
-            run.mail_start_attempted
-                .set(self.mail_start_attempted.get());
-            Ok(run)
+            super::Run::new(self.path, self.settings, self.env, self.locking, self.clock)
         })?;
         let mut closed = self.word(Word::Unconfirmed, Some(self.lane.status));
         closed.notes = notes;
@@ -1637,6 +1687,19 @@ impl Close<'_> {
                 },
                 (false, _) => Word::Failed,
             };
+        }
+        if closed.word == Word::Failed
+            && let Some(observation) = closed.observation.as_ref()
+            && let Some(key) = observation["mail_guard_refusal"].as_str()
+        {
+            let (key, name, field) = match key {
+                "ask-unanswered" => ("ask-unanswered", "ask", "ask"),
+                hosted::BUSY => (hosted::BUSY, "step", "mail_step"),
+                _ => ("mail-read-failed", "cause", "mail_detail"),
+            };
+            if let Some(value) = observation[field].as_str() {
+                return Err(refused(key, &[("item", self.item()), (name, value)]));
+            }
         }
         if let Some(refused) = closed
             .observation
