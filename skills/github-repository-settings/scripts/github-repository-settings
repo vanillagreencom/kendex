@@ -117,8 +117,7 @@ Usage: github-repository-settings <adopt|render|retire|setup-install|setup-retir
 Options: --repo PATH, --dry-run, --discover, --json, --help
 region-bounds forwards --input PATH to the shared library without repository settings.
 The bot-instructions library owns render, preview and check semantics.
-Exit codes: 0 clean, or review mode unset with no installed bot-instructions;
-1 findings; 2 could not complete.
+Exit codes: 0 clean, 1 findings, 2 could not complete.
 When review mode is unset and an installed bot-instructions package stands
 beside this one, render, setup-install and check run its full output.
 Otherwise check exits 0 with empty stdout, and its first stderr line is
