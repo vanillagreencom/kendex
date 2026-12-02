@@ -140,30 +140,6 @@ pub(super) fn failed_launch_close(
     }
 }
 
-/// Require the provider to preserve under its disk lock. Its sandbox list
-/// is the only legacy proof of absence. Cached Git refs prove no current
-/// publication, and a failed read proves no absence.
-pub(super) fn preserve_host_branch(
-    scripts: &Path,
-    host: &str,
-    lane: &Lane,
-) -> std::result::Result<bool, String> {
-    if hosted::capabilities(scripts, host)?.preserve_branch {
-        return Ok(true);
-    }
-    match hosted::lists_item(scripts, host, &lane.item) {
-        Ok(None) => Ok(false),
-        Ok(Some(state)) => Err(format!(
-            "host-preserve-branch-unsupported item={} sandbox={state}",
-            lane.item
-        )),
-        Err(cause) => Err(format!(
-            "host-preserve-branch-unread item={} cause={cause}",
-            lane.item
-        )),
-    }
-}
-
 /// What a close reads in its provider's stop answer: the count of processes
 /// signalled; a stop skipped with its cause; or the refusal's key and
 /// fields, which a close before its transition refuses with and a close's
@@ -479,12 +455,11 @@ pub fn close_lane(
                     .as_ref()
                     .and_then(|o| o.get("host_close"))
                     .and_then(Value::as_str)
-                    .is_some_and(|receipt| {
-                        receipt.starts_with("kept=")
-                            || receipt == format!("closed=absent item={}", lane.item)
-                    })
+                    .is_some_and(|receipt| hosted::close_receipt(&lane.item, receipt))
             {
-                return Ok(answer(Word::Closed, Some(LaneStatus::Done)));
+                let mut closed = answer(Word::Closed, Some(LaneStatus::Done));
+                closed.observation = intent.observation.clone();
+                return Ok(closed);
             }
         }
     }
@@ -532,20 +507,23 @@ pub fn close_lane(
         mail_guard: Cell::new(retry_mail_guard),
     };
     if let Some(target) = done_sandbox {
-        if !cleanup_retry {
+        let listed = if cleanup_retry {
+            None
+        } else {
             let listed = hosted::listing(&scripts, &host)
-                .and_then(|listing| hosted::lane_sandbox(&listing, &lane).map(|row| row.is_some()))
+                .and_then(|listing| hosted::lane_sandbox(&listing, &lane))
                 .map_err(|cause| {
                     refused(
                         "host-list-unread",
                         &[("item", &r.item), ("host", &host), ("cause", &cause)],
                     )
                 })?;
-            if !listed {
+            if listed.is_none() {
                 return Ok(answer(Word::Closed, Some(LaneStatus::Done)));
             }
-        }
-        return close.persist(Ground::DoneCleanup(target), Landing::default());
+            listed
+        };
+        return close.persist(Ground::DoneCleanup(target, listed), Landing::default());
     }
     match caps.stop {
         Some(StopKind::None) => close.cloud(),
@@ -660,7 +638,7 @@ pub(super) const EXIT_POLL: std::time::Duration = std::time::Duration::from_mill
 enum Ground {
     Terminal(Terminal),
     Exited,
-    DoneCleanup(state::DoneSandbox),
+    DoneCleanup(state::DoneSandbox, Option<hosted::ListedSandbox>),
     Ended(&'static str),
     Keep(Option<OwedPark>),
 }
@@ -709,7 +687,7 @@ fn boxes_cause(
         | Ground::Exited
         | Ground::Ended(_)
         | Ground::Keep(_)
-        | Ground::DoneCleanup(_) => return None,
+        | Ground::DoneCleanup(..) => return None,
     };
     let cause = if host_absent {
         boxes::Cause::SandboxGone
@@ -1411,7 +1389,13 @@ impl Close<'_> {
         let read = if self.keep() {
             read()
         } else {
-            hosted::read_close_mail(self.scripts, self.lane, read)
+            hosted::read_close_mail(
+                || {
+                    hosted::listing(self.scripts, self.host)
+                        .and_then(|listing| hosted::lane_sandbox(&listing, self.lane))
+                },
+                read,
+            )
         };
         match read {
             Ok(ask) => {
@@ -1615,11 +1599,14 @@ impl Close<'_> {
     fn persist(&self, ground: Ground, landing: Landing) -> Result<Closed> {
         let mut identity = self.r.identity.clone();
         identity.mail_guard = self.mail_guard.get();
+        let mut close_reads = lane_operation::CloseReads::default();
         let (terminal, no_landing, ended) = match ground {
             Ground::Terminal(t) => (Some(t), None, None),
             Ground::Exited => (None, None, None),
-            Ground::DoneCleanup(target) => {
+            Ground::DoneCleanup(target, listed) => {
                 identity.done_sandbox = Some(target);
+                close_reads.caps = Some(Ok(self.caps));
+                close_reads.sandbox = listed.map(|row| Ok(Some(row)));
                 (None, None, None)
             }
             Ground::Ended(source) => (
@@ -1667,7 +1654,10 @@ impl Close<'_> {
         let applied =
             super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;
         let effected = super::run_configured(&request, &applied.report, || {
-            super::Run::new(self.path, self.settings, self.env, self.locking, self.clock)
+            let mut run =
+                super::Run::new(self.path, self.settings, self.env, self.locking, self.clock)?;
+            run.close_reads = close_reads;
+            Ok(run)
         })?;
         let mut closed = self.word(Word::Unconfirmed, Some(self.lane.status));
         closed.notes = notes;

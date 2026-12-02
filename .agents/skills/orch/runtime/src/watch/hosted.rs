@@ -1084,6 +1084,11 @@ fn close_args<'a>(
     args
 }
 
+/// Whether the provider's normalized close receipt confirms teardown.
+pub(crate) fn close_receipt(item: &str, line: &str) -> bool {
+    line.starts_with("kept=") || line.strip_prefix("closed=absent item=") == Some(item)
+}
+
 fn close_answer(
     item: &str,
     preserve_branch: bool,
@@ -1111,7 +1116,7 @@ fn close_answer(
             }
             let line = text
                 .lines()
-                .find(|l| l.starts_with("kept=") || *l == absent)
+                .find(|line| close_receipt(item, line))
                 .map_or_else(|| "kept=none".to_owned(), str::to_owned);
             Ok(HostClosed::Closed { line })
         }
@@ -1238,12 +1243,15 @@ pub fn lists_item(
     listing(scripts, host).map(|rows| listed_in(&rows, item))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ListedSandbox {
+    pub(crate) state: String,
+    pub(crate) name: String,
+}
+
 /// A done lane can pay for a disk even after its fleet charge was removed.
 /// Match the key and its recorded repository before asking for teardown.
-pub(crate) fn lane_sandbox<'a>(
-    listing: &'a str,
-    lane: &Lane,
-) -> Result<Option<(&'a str, &'a str)>, String> {
+pub(crate) fn lane_sandbox(listing: &str, lane: &Lane) -> Result<Option<ListedSandbox>, String> {
     let mut matches = listed_rows(listing, &lane.item);
     let Some((name, state, sandbox)) = matches.next() else {
         return Ok(None);
@@ -1261,7 +1269,10 @@ pub(crate) fn lane_sandbox<'a>(
     {
         return Err("sandbox-list-ownership-unproved".to_owned());
     }
-    Ok(Some((state, sandbox)))
+    Ok(Some(ListedSandbox {
+        state: state.to_owned(),
+        name: sandbox.to_owned(),
+    }))
 }
 
 /// The provider's plain `list` reply, read once so a caller judging several
@@ -1364,27 +1375,21 @@ impl Unread {
 /// Read the mailbox and, on failure, its sandbox's presence. Only the
 /// persisted close operation can recover a stopped sandbox.
 pub(crate) fn read_close_mail<T>(
-    scripts: &Path,
-    lane: &Lane,
+    listed: impl FnOnce() -> Result<Option<ListedSandbox>, String>,
     read: impl FnOnce() -> Result<T, Unread>,
 ) -> Result<T, Unread> {
     let unread = match read() {
         Err(Unread::Failed { cause }) => cause,
         answer => return answer,
     };
-    let listing = listing(scripts, host_of(lane));
-    let listed = listing
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|rows| lane_sandbox(rows, lane));
-    let listed = match listed {
-        Ok(Some(("stopped", sandbox))) => {
+    let listed = match listed() {
+        Ok(Some(ListedSandbox { state, name })) if state == "stopped" => {
             return Err(Unread::Stopped {
                 cause: format!("listed=stopped {unread}"),
-                sandbox: sandbox.to_owned(),
+                sandbox: name,
             });
         }
-        other => other.map(|row| row.map(|(state, _)| state.to_owned())),
+        other => other.map(|row| row.map(|sandbox| sandbox.state)),
     };
     Err(Unread::Failed { cause: unread }.listed(|| listed))
 }
