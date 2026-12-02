@@ -13,7 +13,7 @@
 #
 # Rows, one job each: a GitHub issue at the small tier (launch-time
 # orch-runtime tier --body, the internal panel route, gh issue close), a
-# tracker-less local key at the small tier (new-local-key, no tracker read,
+# trackerless numeric key at the small tier (no tracker read,
 # a lane that exits when done), a GitHub issue at the micro tier (no dev
 # round, no review), the local handoff row (the lane records a handoff with
 # its validation run going and ends; the run ends while the lane is away,
@@ -223,9 +223,7 @@ run_job() { # NAME KEY_KIND TIER SCENARIO
     tracker=local
     after="exit"
     number=""
-    key="$(cd "$main" && "$orch/orch-runtime" state new-local-key)"
-    key="$(jq -r '.result.key' <<<"$key")"
-    assert_eq "$([[ "$key" =~ ^local-[0-9]+-[0-9]+-[0-9a-f]+$ ]] && echo shaped || echo "$key")" shaped "$name: a local key is minted"
+    key=ken-1
     one_job_stage_gh 1 /dev/null
     tier_line="$(cd "$main" && "$orch/orch-runtime" tier --production "$delta" --repo "$main")" || tier_line="exit=$?"
     assert_eq "$tier_line" "tier=$tier brief=$tier cause=estimate-within-$tier production=$delta estimate=$delta delta=- paths=0" \
