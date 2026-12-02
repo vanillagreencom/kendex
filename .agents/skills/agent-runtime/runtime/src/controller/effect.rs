@@ -2459,24 +2459,23 @@ fn publish(
         "predecessor_window": window_word,
         "note": "successor-confirmed",
     });
-    if successor.harness == Harness::Claude
-        && let Some(id) = &session_id
-    {
-        let permission = match crate::settings::roots(&successor.cwd) {
-            Ok(roots) => {
-                let dir = roots.common.join(crate::rows::OVERSEER_DIR);
-                let rows = crate::rows::session_file(&dir, pane.server.pid, &pane.id);
-                crate::rows::claude_permission(&rows, identity.identity(), Some(id))
-            }
-            Err(error) => Reading::Unreadable { cause: error.key() },
-        };
+    if successor.harness == Harness::Claude {
+        let permission = session_id
+            .as_deref()
+            .ok_or("permission-session-unbound")
+            .and_then(|id| {
+                let roots = crate::settings::roots(&successor.cwd).map_err(|error| error.key())?;
+                crate::rows::claude_permission(
+                    &roots.common,
+                    pane.server.pid,
+                    &pane.id,
+                    identity.identity(),
+                    Some(id),
+                )
+            });
         match permission {
-            Reading::Live(Some(mode)) => observation["claude_permission"] = json!(mode),
-            Reading::Live(None) | Reading::Gone => {}
-            Reading::Unreadable { cause } => {
-                observation["permission_unread"] = json!(cause);
-                observation["claude_permission"] = json!(crate::rows::ClaudePermission::Default);
-            }
+            Ok(mode) => observation["claude_permission"] = json!(mode),
+            Err(cause) => observation[super::PERMISSION_UNREAD] = json!(cause),
         }
     }
     let record = operation.record_path().to_path_buf();

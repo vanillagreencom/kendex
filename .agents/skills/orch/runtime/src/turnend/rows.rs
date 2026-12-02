@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_runtime::rows::{self, Fields, LaneRow, SessionRow, TurnEvent, Unwritten};
+use agent_runtime::rows::{
+    self, Fields, LaneRow, PermissionEvent, SessionRow, TurnEvent, Unwritten,
+};
 use serde_json::Value;
 
 use super::answer::{Harness, Said};
@@ -35,30 +37,28 @@ pub(super) fn permission_observation(
     if lane.item.is_some() || payload.caller == Caller::Subagent || payload.session.is_empty() {
         return;
     }
-    let mode = match arm {
-        Arm::Row { event } if event == "SessionEnd" => Value::Null,
-        Arm::Row { event } if event == "SessionStart" => match payload.field("permission_mode") {
-            Some(mode) => mode.clone(),
-            // A fresh process with no report can still use its launch
-            // words. A resume or clear ends that earlier observation.
-            None if text(payload, "source") == Some("startup") => return,
-            None => Value::Null,
-        },
+    let mode = || {
+        payload
+            .field("permission_mode")
+            .filter(|mode| !mode.is_null())
+    };
+    let event = match arm {
+        Arm::Row { event } if event == "SessionEnd" => PermissionEvent::End,
+        Arm::Row { event } if event == "SessionStart" => mode()
+            .map_or(PermissionEvent::Start, |mode| {
+                PermissionEvent::Report(mode.clone())
+            }),
         Arm::Halt | Arm::Prompt | Arm::Stop => {
-            let Some(mode) = payload.field("permission_mode") else {
+            let Some(mode) = mode() else {
                 return;
             };
-            mode.clone()
+            PermissionEvent::Report(mode.clone())
         }
         _ => return,
     };
     let Some(key) = turn.role.key.as_ref() else {
         return;
     };
-    let dir = overseer_box(lane);
-    if !std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-        return;
-    }
     let Ok(at) = at.duration_since(UNIX_EPOCH) else {
         return;
     };
@@ -70,13 +70,12 @@ pub(super) fn permission_observation(
         start: key.start,
         socket: key.socket.clone(),
     };
-    let file = rows::session_file(&dir, key.server, &key.pane);
     if let Err(error) = rows::record_claude_permission(
         &server,
         &key.pane,
-        &file,
+        common_root(lane),
         &payload.session,
-        mode,
+        event,
         at,
         rows::WAIT,
     ) {
@@ -287,13 +286,15 @@ fn turn_event<'a>(turn: &Turn, payload: &'a Payload, held: bool) -> Option<TurnE
 /// `tmp/lane-mail/overseer` at its main checkout, the directory above a
 /// common git directory named `.git`, else at the root itself.
 fn overseer_box(lane: &Lane) -> PathBuf {
-    let main = lane
-        .common
+    common_root(lane).join(rows::OVERSEER_DIR)
+}
+
+fn common_root(lane: &Lane) -> &Path {
+    lane.common
         .as_deref()
         .filter(|common| common.file_name().is_some_and(|name| name == ".git"))
         .and_then(Path::parent)
-        .unwrap_or(&lane.root);
-    main.join("tmp").join("lane-mail").join("overseer")
+        .unwrap_or(&lane.root)
 }
 
 /// The account a session of `harness` runs on, read from this process's

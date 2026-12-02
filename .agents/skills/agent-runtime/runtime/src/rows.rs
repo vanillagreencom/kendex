@@ -30,9 +30,8 @@ use serde_json::{Map, Value};
 
 use crate::clock::SystemClock;
 use crate::error::Error;
-use crate::harness::Harness;
+use crate::harness::{ClaudePermission, Harness};
 use crate::host::{self, Server};
-use crate::launch::Permission;
 use crate::observe::WallKind;
 use crate::process;
 use crate::reading::Reading;
@@ -480,84 +479,8 @@ pub fn session_file(dir: &Path, server: u32, pane: &str) -> PathBuf {
     dir.join(format!("session-{server}-{pane}.jsonl"))
 }
 
-fn permission_file(rows: &Path) -> PathBuf {
-    rows.with_extension("permission.json")
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum ClaudePermission {
-    AcceptEdits,
-    Auto,
-    Bypass,
-    Default,
-    DontAsk,
-    Plan,
-}
-
-impl ClaudePermission {
-    fn parse(mode: &str) -> Option<Self> {
-        match mode {
-            "acceptEdits" => Some(Self::AcceptEdits),
-            "auto" => Some(Self::Auto),
-            "bypassPermissions" => Some(Self::Bypass),
-            "default" | "manual" => Some(Self::Default),
-            "dontAsk" => Some(Self::DontAsk),
-            "plan" => Some(Self::Plan),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn posture(self, words: Vec<String>) -> (Permission, Vec<String>) {
-        let mode_flag = Harness::Claude
-            .permission_spellings()
-            .into_iter()
-            .find_map(|(word, _)| word.split_once('=').map(|(flag, _)| flag))
-            .expect("Claude's permission mode is in its spelling table");
-        let mode = match self {
-            Self::AcceptEdits => Some("acceptEdits"),
-            Self::Auto => Some("auto"),
-            Self::Bypass => None,
-            Self::Default => Some("default"),
-            Self::DontAsk => Some("dontAsk"),
-            Self::Plan => Some("plan"),
-        };
-        // The actual native startup mode overrides an account's default.
-        // https://code.claude.com/docs/en/cli-reference
-        let mut kept = mode
-            .map(|mode| format!("{mode_flag}={mode}"))
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut words = words.into_iter();
-        while let Some(word) = words.next() {
-            if word == "--" {
-                kept.push(word);
-                kept.extend(words);
-                break;
-            }
-            if word == mode_flag {
-                words.next();
-                continue;
-            }
-            if !word
-                .strip_prefix(mode_flag)
-                .is_some_and(|suffix| suffix.starts_with('='))
-                && Harness::Claude
-                    .permission_word_in(std::slice::from_ref(&word))
-                    .is_none()
-            {
-                kept.push(word);
-            }
-        }
-        (
-            if mode.is_some() {
-                Permission::Native
-            } else {
-                Permission::Bypass
-            },
-            kept,
-        )
-    }
+fn permission_file(root: &Path, server: u32, pane: &str) -> PathBuf {
+    session_file(&root.join("tmp/agent-runtime/permissions"), server, pane).with_extension("json")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -571,44 +494,70 @@ struct PermissionSnapshot {
 /// Read only this process's latest hook observation. A launch also knows
 /// the conversation it bound and must agree with the hook on its id.
 pub(crate) fn claude_permission(
-    rows: &Path,
+    root: &Path,
+    server: u32,
+    pane: &str,
     identity: &process::Identity,
     session_id: Option<&str>,
-) -> Reading<Option<ClaudePermission>> {
-    let unreadable = Reading::Unreadable {
-        cause: "permission-row-unparsed",
+) -> Result<ClaudePermission, &'static str> {
+    let row = match read_file(&permission_file(root, server, pane), |text| {
+        Reading::Live(serde_json::from_str::<PermissionSnapshot>(text))
+    }) {
+        Reading::Live(parsed) => parsed.map_err(|_| "permission-row-unparsed")?,
+        Reading::Gone => return Err("permission-observation-absent"),
+        Reading::Unreadable { cause } => return Err(cause),
     };
-    read_file(&permission_file(rows), |text| {
-        let Ok(row) = serde_json::from_str::<PermissionSnapshot>(text) else {
-            return unreadable;
-        };
-        if row.identity != *identity || session_id.is_some_and(|id| id != row.session_id) {
-            return Reading::Gone;
+    if row.identity != *identity {
+        return Err("permission-process-mismatch");
+    }
+    if row.session_id.is_empty() {
+        return Err("permission-row-unparsed");
+    }
+    if session_id.is_some_and(|id| id != row.session_id) {
+        return Err("permission-session-mismatch");
+    }
+    if row.mode.is_null() {
+        return Err("permission-observation-reset");
+    }
+    row.mode
+        .as_str()
+        .and_then(ClaudePermission::parse)
+        .ok_or("permission-mode-unparsed")
+}
+
+/// A permission report or a lifecycle event affecting the session it names.
+pub enum PermissionEvent {
+    Report(Value),
+    Start,
+    End,
+}
+
+impl PermissionEvent {
+    fn update(self, prior: Option<&PermissionSnapshot>, session_id: &str) -> Option<Value> {
+        match self {
+            Self::Report(mode) => Some(mode),
+            Self::Start => prior
+                .filter(|row| row.session_id != session_id)
+                .map(|_| Value::Null),
+            Self::End => prior
+                .filter(|row| row.session_id == session_id)
+                .map(|_| Value::Null),
         }
-        if row.session_id.is_empty() {
-            return unreadable;
-        }
-        if row.mode.is_null() {
-            return Reading::Live(None);
-        }
-        row.mode
-            .as_str()
-            .and_then(ClaudePermission::parse)
-            .map_or(unreadable, |mode| Reading::Live(Some(mode)))
-    })
+    }
 }
 
 /// Record what a Claude hook reported after proving which pane's terminal
 /// its top-level ancestor holds. The latest observation is separate from
 /// the lifecycle rows so a PreToolUse or a held Stop cannot advance the
-/// watch's evidence of completed turns. A start or end clears the prior
-/// mode for that process and conversation even if it reports no mode.
+/// watch's evidence of completed turns. A mode-less start only clears a
+/// report when the same process opens another conversation, and an end
+/// only clears the conversation that actually ended.
 pub fn record_claude_permission(
     server: &Server,
     pane: &str,
-    rows: &Path,
+    root: &Path,
     session_id: &str,
-    mode: Value,
+    event: PermissionEvent,
     observed_at: u64,
     wait: Wait,
 ) -> crate::error::Result<()> {
@@ -637,25 +586,31 @@ pub fn record_claude_permission(
         Reading::Gone => return Ok(()),
         Reading::Unreadable { cause } => return Err(unread(cause)),
     };
-    let path = permission_file(rows);
-    let row = serde_json::json!(PermissionSnapshot {
-        identity,
-        session_id: session_id.to_owned(),
-        observed_at,
-        mode,
-    });
+    let path = permission_file(root, server.pid, pane);
     record::lock(&path)?.with_wait(&wait.start(), || {
-        match record::read_value(&path) {
-            Ok(Some(prior))
-                if prior["observed_at"]
-                    .as_u64()
-                    .is_some_and(|at| at >= observed_at) =>
-            {
-                return Ok(());
-            }
-            Ok(_) | Err(Error::Json { .. }) => {}
+        let prior = match record::read_value(&path) {
+            Ok(Some(value)) => serde_json::from_value::<PermissionSnapshot>(value).ok(),
+            Ok(None) | Err(Error::Json { .. }) => None,
             Err(error) => return Err(error),
+        };
+        if prior
+            .as_ref()
+            .is_some_and(|prior| prior.observed_at >= observed_at)
+        {
+            return Ok(());
         }
+        let Some(mode) = event.update(
+            prior.as_ref().filter(|prior| prior.identity == identity),
+            session_id,
+        ) else {
+            return Ok(());
+        };
+        let row = serde_json::json!(PermissionSnapshot {
+            identity,
+            session_id: session_id.to_owned(),
+            observed_at,
+            mode,
+        });
         record::replace_atomically(&path, &row)
     })
 }

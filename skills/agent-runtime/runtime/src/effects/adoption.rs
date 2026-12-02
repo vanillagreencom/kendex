@@ -9,12 +9,19 @@ use serde_json::{Value, json};
 use super::Recorded;
 use crate::accounts::wall::canon;
 use crate::controller::{
-    AdoptController, AdoptionRead, ControllerAdopted, MEMBER, Overseer, record_home_mode,
+    AdoptController, AdoptionRead, ControllerAdopted, MEMBER, Overseer, PERMISSION_UNREAD,
+    record_home_mode, record_permission_unread,
 };
 use crate::error::{Error, Result};
 use crate::journal::{self, intents};
 use crate::record::{self, Document, Locking};
 use crate::settings::Judged;
+
+pub(super) enum PermissionUpdate {
+    Keep,
+    Known,
+    Unread(&'static str),
+}
 
 /// Apply an adoption: the one transition of the read-then-record
 /// `adopt-controller`, on the identity the effects read in the pane. The
@@ -27,6 +34,7 @@ pub(super) fn apply_adoption(
     path: &Path,
     r: &AdoptController,
     read: &Recorded<AdoptionRead>,
+    permission: PermissionUpdate,
     account_state: &Judged<PathBuf>,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
@@ -36,6 +44,19 @@ pub(super) fn apply_adoption(
     })?;
     let mut doc = read_doc.clone();
     let adopted = adopt_controller(path, &mut doc, r, read.evidence())?;
+    let controller = record::object_mut(path, &mut doc, MEMBER)?;
+    match permission {
+        PermissionUpdate::Keep if controller.contains_key(PERMISSION_UNREAD) => {
+            record::set(controller, "permission", Value::Null);
+        }
+        PermissionUpdate::Keep => {}
+        PermissionUpdate::Known => {
+            record::delete(controller, PERMISSION_UNREAD);
+        }
+        PermissionUpdate::Unread(cause) => {
+            record_permission_unread(controller, cause);
+        }
+    }
     let adopted_record: Option<Overseer> = record::field(path, &doc, MEMBER)?;
     if let Some(account) = adopted_record
         .as_ref()
@@ -246,7 +267,7 @@ mod tests {
         });
         let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
         assert!(
-            apply_adoption(&path, &request, &read, &seats, LOCK)
+            apply_adoption(&path, &request, &read, PermissionUpdate::Keep, &seats, LOCK)
                 .unwrap()
                 .healed
         );
@@ -301,7 +322,15 @@ mod tests {
         );
         fs::write(&path, &healed_from).unwrap();
         let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
-        let a = apply_adoption(&path, &request, &read(true), &seats, LOCK).unwrap();
+        let a = apply_adoption(
+            &path,
+            &request,
+            &read(true),
+            PermissionUpdate::Keep,
+            &seats,
+            LOCK,
+        )
+        .unwrap();
         assert!(a.healed);
         assert_eq!(a.generation, 3);
         // The adopted controller's seat is on the account its record names,
@@ -340,14 +369,30 @@ mod tests {
             model: None,
             ..request.clone()
         };
-        apply_adoption(&path, &bare, &read(true), &seats, LOCK).unwrap();
+        apply_adoption(
+            &path,
+            &bare,
+            &read(true),
+            PermissionUpdate::Keep,
+            &seats,
+            LOCK,
+        )
+        .unwrap();
         let after = object(&path)[MEMBER].clone();
         assert_eq!(after["model"], json!("claude-opus-5-5"), "kept");
         assert_eq!(after["session_id"], Value::Null, "cleared");
         // Replace: another session's record goes, the new one is written
         // at the next generation with the request's identity.
         fs::write(&path, super::super::testing::FLEET).unwrap();
-        let a = apply_adoption(&path, &request, &read(false), &seats, LOCK).unwrap();
+        let a = apply_adoption(
+            &path,
+            &request,
+            &read(false),
+            PermissionUpdate::Keep,
+            &seats,
+            LOCK,
+        )
+        .unwrap();
         assert!(!a.healed);
         assert_eq!(a.generation, 4);
         let after = object(&path)[MEMBER].clone();
@@ -381,7 +426,15 @@ mod tests {
             "outcome": "not-started"
         }]);
         fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
-        let err = apply_adoption(&path, &request, &read(false), &seats, LOCK).unwrap_err();
+        let err = apply_adoption(
+            &path,
+            &request,
+            &read(false),
+            PermissionUpdate::Keep,
+            &seats,
+            LOCK,
+        )
+        .unwrap_err();
         assert_eq!(err.key(), "intent-open");
     }
 }

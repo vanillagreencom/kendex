@@ -473,38 +473,38 @@ fn a_hand_started_claude_session_registers_its_running_bypass_and_can_choose_cop
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
         (saved[agent_runtime::controller::MEMBER].clone(), reply)
     };
-    let observation = rows_file.with_extension("permission.json");
-    let report_bypass = |saved: &Value| {
+    let observations = cwd.join("tmp/agent-runtime/permissions");
+    std::fs::create_dir_all(&observations).unwrap();
+    let observation = observations
+        .join(rows_file.file_stem().unwrap())
+        .with_extension("json");
+    let report_bypass = |saved: &Value, start: &Value| {
         let report = json!({
-            "identity": {"pid": saved["harness_pid"], "start": saved["harness_start"]},
+            "identity": {"pid": saved["harness_pid"], "start": start},
             "session_id": id,
             "observed_at": 1,
             "mode": "bypassPermissions",
         });
         std::fs::write(&observation, report.to_string()).unwrap();
     };
-    let (previous, _) = register();
-    report_bypass(&previous);
-    tmux(&["respawn-pane", "-k", "-t", &pane, claude.to_str().unwrap()]);
-    tmux(&["wait-for", "claude-ready"]);
-    let (resumed, _) = register();
-    assert_ne!(
-        (&previous["harness_pid"], &previous["harness_start"]),
-        (&resumed["harness_pid"], &resumed["harness_start"])
-    );
-    assert_eq!(resumed["permission"], json!("native"));
-
-    report_bypass(&resumed);
-    assert_eq!(register().0["permission"], json!("bypass"));
-    let picked = world
-        .runtime()
-        .args(["controller", "successor", "--record"])
-        .arg(&record)
-        .arg("--cwd")
-        .arg(&cwd)
-        .args(["--predecessor", &pane])
-        .output()
-        .unwrap();
+    let successor = || {
+        world
+            .runtime()
+            .args(["controller", "successor", "--record"])
+            .arg(&record)
+            .arg("--cwd")
+            .arg(&cwd)
+            .args(["--predecessor", &pane])
+            .output()
+            .unwrap()
+    };
+    let (missing, _) = register();
+    let refused = successor();
+    report_bypass(&missing, &missing["harness_start"]);
+    let (observed, _) = register();
+    assert_eq!(observed["permission"], json!("bypass"));
+    assert!(observed.get("permission_unread").is_none());
+    let picked = successor();
     assert!(picked.status.success(), "{picked:?}");
     let reply: Value = serde_json::from_slice(&picked.stdout).unwrap();
     assert_eq!(
@@ -514,9 +514,31 @@ fn a_hand_started_claude_session_registers_its_running_bypass_and_can_choose_cop
     );
     assert_eq!(reply["result"]["successor"]["permission"], json!("bypass"));
 
+    assert_eq!(missing["permission"], Value::Null);
+    assert_eq!(
+        missing["permission_unread"],
+        "permission-observation-absent"
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    let refusal: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(refusal["refusal"]["key"], "permission-unread");
+    assert!(
+        refusal["refusal"]["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["cause", "permission-observation-absent"]))
+    );
+
+    report_bypass(&observed, &json!("ticks:0"));
+    let (stale, _) = register();
+    assert_eq!(stale["harness_pid"], observed["harness_pid"]);
+    assert_eq!(stale["permission"], Value::Null);
+    assert_eq!(stale["permission_unread"], "permission-process-mismatch");
+
     std::fs::write(&observation, "{").unwrap();
     let (unread, reply) = register();
-    assert_eq!(unread["permission"], "native");
+    assert_eq!(unread["permission"], Value::Null);
+    assert_eq!(unread["permission_unread"], "permission-row-unparsed");
     assert_eq!(
         reply["result"]["notices"],
         json!([format!(

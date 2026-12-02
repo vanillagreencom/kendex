@@ -20,6 +20,7 @@ use crate::reading::Reading;
 use crate::session;
 use serde_json::{Value, json};
 
+use super::adoption::PermissionUpdate;
 use super::obligations::{Discharge, PaneEnd, PaneRef, ProcessEnd, Standing};
 use super::prepare::Kept;
 use super::{
@@ -1776,6 +1777,12 @@ enum Unnamed {
     Kept,
 }
 
+struct Registration<'a> {
+    identity: &'a Identity,
+    home: Option<Kept>,
+    permission: PermissionUpdate,
+}
+
 /// [`adopt_controller`] on `confirmed`, the server a caller already read at
 /// the request's socket through the program of the pid its record names, so
 /// the adoption reaches the server that read did; `None` reads the server at
@@ -1786,7 +1793,7 @@ fn adopt_on(
     r: &AdoptController,
     confirmed: Option<host::Server>,
     unnamed: Unnamed,
-    registered: Option<(&Identity, Option<Kept>)>,
+    registered: Option<Registration<'_>>,
     settings: &EngineSettings,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
@@ -1823,12 +1830,12 @@ fn adopt_on(
             });
         }
     };
-    let registered = match registered {
-        Some((expected, _)) if *expected != identity => {
+    let (registered, permission) = match registered {
+        Some(registered) if *registered.identity != identity => {
             return Err(Error::refused("pane-harness-changed", &[("pane", &r.pane)]));
         }
-        Some((_, home)) => home,
-        None => None,
+        Some(registered) => (registered.home, registered.permission),
+        None => (None, PermissionUpdate::Keep),
     };
     let same = overseer
         .as_ref()
@@ -1867,14 +1874,18 @@ fn adopt_on(
             },
         }
     }
-    let posture = adopted_posture(
-        stated_posture(harness, r),
-        unnamed,
-        || launched_posture(harness, identity.pid),
-        same,
-        overseer.as_ref(),
-        &identity,
-    );
+    let posture = if matches!(permission, PermissionUpdate::Unread(_)) {
+        None
+    } else {
+        adopted_posture(
+            stated_posture(harness, r),
+            unnamed,
+            || launched_posture(harness, identity.pid),
+            same,
+            overseer.as_ref(),
+            &identity,
+        )
+    };
     let adopted;
     let r = match posture {
         Some((permission, words)) => {
@@ -1906,8 +1917,14 @@ fn adopt_on(
             same,
         },
     };
-    let mut adopted =
-        super::adoption::apply_adoption(path, r, &read, &settings.account_state, locking)?;
+    let mut adopted = super::adoption::apply_adoption(
+        path,
+        r,
+        &read,
+        permission,
+        &settings.account_state,
+        locking,
+    )?;
     if let Some(cause) = home_unread {
         adopted
             .notices
@@ -2487,20 +2504,16 @@ pub fn register_controller(
         ),
         Harness::Codex | Harness::Copilot | Harness::Pi => None,
     };
-    let posture = if harness == Harness::Claude {
-        match crate::rows::claude_permission(&rows, &identity, None) {
-            Reading::Live(Some(mode)) => Some(mode.posture(Vec::new())),
-            // The current process changed conversations. Its launch words
-            // and the old controller binding cannot grant the new one.
-            Reading::Live(None) => Some(crate::rows::ClaudePermission::Default.posture(Vec::new())),
-            Reading::Gone => None,
-            Reading::Unreadable { cause } => {
+    let (posture, permission_update) = if harness == Harness::Claude {
+        match crate::rows::claude_permission(root, server_pid, &pane, &identity, None) {
+            Ok(mode) => (Some(mode.posture(Vec::new())), PermissionUpdate::Known),
+            Err(cause) => {
                 notices.push(format!("permission-unread session={pane} cause={cause}"));
-                Some(crate::rows::ClaudePermission::Default.posture(Vec::new()))
+                (None, PermissionUpdate::Unread(cause))
             }
         }
     } else {
-        None
+        (None, PermissionUpdate::Known)
     };
     let home = match harness {
         Harness::Codex => home_var.or_else(|| account.clone()),
@@ -2511,9 +2524,12 @@ pub fn register_controller(
             .or_else(|| session::default_home(harness).map(|home| home.display().to_string())),
     };
     let effort = spelled.and_then(|s| s.effort);
-    let (permission, extra_args) = posture
+    let (permission, mut extra_args) = posture
         .map(|(permission, words)| (Some(permission), Some(words)))
         .unwrap_or_default();
+    if matches!(permission_update, PermissionUpdate::Unread(_)) {
+        extra_args = Some(Vec::new());
+    }
     let request = AdoptController {
         pane: pane.clone(),
         socket: Some(socket),
@@ -2533,7 +2549,11 @@ pub fn register_controller(
         &request,
         Some(server),
         Unnamed::Launched,
-        Some((&identity, registered)),
+        Some(Registration {
+            identity: &identity,
+            home: registered,
+            permission: permission_update,
+        }),
         settings,
         locking,
     )?;

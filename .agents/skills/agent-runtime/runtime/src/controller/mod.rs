@@ -296,6 +296,14 @@ pub struct ControllerAdopted {
     pub notices: Vec<String>,
 }
 
+pub(crate) const PERMISSION_UNREAD: &str = "permission_unread";
+
+/// The live permission is unknown even if the opening command requested one.
+pub(crate) fn record_permission_unread(record: &mut crate::record::Document, cause: &str) {
+    crate::record::set(record, "permission", serde_json::Value::Null);
+    crate::record::set(record, PERMISSION_UNREAD, cause);
+}
+
 /// Write a Claude home's mode beside it: `true` its implicit default, `false`
 /// a named config dir, absent unknown. The path alone cannot tell the
 /// implicit default from `$HOME/.claude` named, and each reads another

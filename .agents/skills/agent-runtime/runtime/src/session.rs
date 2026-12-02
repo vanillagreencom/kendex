@@ -44,7 +44,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::harness::Harness;
+use crate::harness::{ClaudePermission, Harness};
 use crate::reading::{Reading, Unreadable};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,16 +416,7 @@ fn claude_permission_only(file: &Path) -> Result<bool> {
         };
         if row.kind != "permission-mode"
             || row.session_id != id
-            || !matches!(
-                row.permission_mode,
-                "acceptEdits"
-                    | "auto"
-                    | "bypassPermissions"
-                    | "default"
-                    | "dontAsk"
-                    | "manual"
-                    | "plan"
-            )
+            || ClaudePermission::parse(row.permission_mode).is_none()
         {
             return Ok(false);
         }

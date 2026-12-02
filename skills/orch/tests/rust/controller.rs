@@ -382,39 +382,41 @@ fn a_repeated_request_reads_the_job_as_owner_live_and_a_lost_brief_keeps_the_run
     );
 }
 
-#[test]
-fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
-    let mut runner = suite_runner(&server, "stub-confirm");
-    runner.init_fleet();
-    let work = runner.state_dir();
+fn observed_claude(work: &Path, original: &Path, mode: Option<&str>) -> std::path::PathBuf {
     let hooks = work.join(".claude/hooks");
-    let box_dir = work.join(agent_runtime::rows::OVERSEER_DIR);
     std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::create_dir_all(&box_dir).unwrap();
     let stub = work.join("claude");
     write_executable(
         &stub,
         format!(
             r#"#!/bin/bash
 if [ "${{1:-}}" = --version ]; then exec '{}' --version; fi
-session=
+session=by-hand
+start=startup
 for word in "$@"; do
     if [ "$session" = next ]; then session="$word"; break; fi
-    if [ "$word" = --session-id ]; then session=next; fi
+    case "$word" in
+        --session-id) session=next;;
+        --resume) session=next; start=resume;;
+    esac
 done
 event() {{
     printf '{{"hook_event_name":"%s","session_id":"%s","cwd":"%s"%s}}' "$1" "$session" "$PWD" "$2" |
         CLAUDE_PROJECT_DIR="$PWD" ORCH_STATE_DIR="$PWD" '{}' --no-private-env turn-end --hook-dir '{}' "${{@:3}}" 2>>"$PWD/hook.err"
 }}
-event SessionStart '' row SessionStart
-event Stop ',"permission_mode":"plan"' stop
+event SessionStart ",\"source\":\"$start\"" row SessionStart
+mode='{}'
+if [ -n "$mode" ]; then
+    event Stop ",\"agent_type\":\"controller\",\"permission_mode\":\"$mode\"" stop
+fi
 # Keep the fixture's normal brief and answer. Its next input can simulate
 # /resume in Claude's same process before the person runs register again.
 read() {{
     builtin read "$@" || return
-    if [ "$line" = resume ]; then
+    if [ "$line" = compact ]; then
+        event SessionStart ',"source":"compact"' row SessionStart
+        touch "$PWD/compacted"
+    elif [ "$line" = resume ]; then
         event SessionEnd ',"reason":"resume"' row SessionEnd
         session=resumed-session
         event SessionStart ',"source":"resume"' row SessionStart
@@ -423,20 +425,38 @@ read() {{
 }}
 source '{}' "$@"
 "#,
-            runner.stub.display(),
+            original.display(),
             binary().display(),
             hooks.display(),
-            runner.stub.display(),
+            mode.unwrap_or_default(),
+            original.display(),
         ),
     );
-    runner.stub = stub;
+    stub
+}
+
+#[test]
+fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let box_dir = runner.state_dir().join(agent_runtime::rows::OVERSEER_DIR);
+    std::fs::create_dir_all(&box_dir).unwrap();
+    runner.stub = observed_claude(runner.state_dir(), &runner.stub, Some("plan"));
     let predecessor = Owned::sleep();
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
     let mut fleet = runner.fleet();
     let mut request = transfer_request(&server, runner.state_dir());
     let mut launch = request["successor"].clone();
     launch["permission"] = json!("bypass");
-    launch["extra_args"] = json!(["--permission-mode", "bypassPermissions", "--chrome"]);
+    launch["extra_args"] = json!([
+        "--permission-mode",
+        "bypassPermissions",
+        "--chrome",
+        "--agent",
+        "controller"
+    ]);
     fleet["controller"]["pending"] = launch.clone();
     runner.write_fleet(&fleet);
     request["expected"]["pending"] = launch.clone();
@@ -469,7 +489,12 @@ source '{}' "$@"
     );
     assert_eq!(
         overseer["extra_args"],
-        json!(["--permission-mode=plan", "--chrome"])
+        json!([
+            "--permission-mode=plan",
+            "--chrome",
+            "--agent",
+            "controller"
+        ])
     );
     // The pre-publication Stop reports a mode but cannot complete a turn
     // on behalf of the controller the fleet still keys to its predecessor.
@@ -484,6 +509,19 @@ source '{}' "$@"
     assert_eq!(intent["phase"]["pid"], server.pane_pid(&pane));
     assert_eq!(intent["cause"], "live");
 
+    server.send_line(&pane, "compact");
+    wait_until(
+        "same-conversation compaction reached the hook",
+        SETTLE,
+        || runner.state_dir().join("compacted").exists(),
+    );
+    let out = register(&runner, &pane, &[], &[]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert_eq!(
+        runner.fleet()["controller"]["extra_args"],
+        json!(["--permission-mode=plan"])
+    );
+
     server.send_line(&pane, "resume");
     wait_until(
         "the same process emitted its resumed SessionStart",
@@ -494,15 +532,18 @@ source '{}' "$@"
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
     let resumed = runner.fleet()["controller"].clone();
     assert_eq!(resumed["harness_pid"], overseer["harness_pid"]);
-    let observation: Value = serde_json::from_slice(
-        &std::fs::read(rows_file(&runner, &server, &pane).with_extension("permission.json"))
-            .unwrap(),
-    )
-    .unwrap();
+    let rows = rows_file(&runner, &server, &pane);
+    let observation_file = runner
+        .state_dir()
+        .join("tmp/agent-runtime/permissions")
+        .join(rows.file_stem().unwrap())
+        .with_extension("json");
+    let observation: Value =
+        serde_json::from_slice(&std::fs::read(observation_file).unwrap()).unwrap();
     assert_eq!(observation["session_id"], "resumed-session");
     assert_eq!(observation["mode"], Value::Null);
-    assert_eq!(resumed["permission"], "native");
-    assert_eq!(resumed["extra_args"], json!(["--permission-mode=default"]));
+    assert_eq!(resumed["permission"], Value::Null);
+    assert_eq!(resumed["permission_unread"], "permission-observation-reset");
 }
 
 /// The job types the brief into the runner's pane while the predecessor
@@ -2995,9 +3036,10 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
     assert_eq!(
         answer["result"]["notices"],
-        json!([format!(
-            "identity-fallback session={pane} cause=no-start-row"
-        )])
+        json!([
+            format!("identity-fallback session={pane} cause=no-start-row"),
+            format!("permission-unread session={pane} cause=permission-observation-absent")
+        ])
     );
     assert_eq!(answer["result"]["adopted"]["report"]["generation"], 1);
     let record = runner.fleet()["controller"].clone();
@@ -3007,7 +3049,8 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     // The account the harness process runs under, not the caller's own.
     assert_eq!(record["account"], pane_home.as_str());
     assert_eq!(record["home"], pane_home.as_str());
-    assert_eq!(record["permission"], "native");
+    assert_eq!(record["permission"], Value::Null);
+    assert_eq!(record["permission_unread"], "permission-observation-absent");
     assert_eq!(record["extra_args"], json!([]));
     assert_eq!(
         record["cwd"],
@@ -3053,7 +3096,12 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     let out = register(&runner, &pane, &[("CLAUDE_CONFIG_DIR", &caller_home)], &[]);
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
-    assert_eq!(answer["result"]["notices"], json!([]));
+    assert_eq!(
+        answer["result"]["notices"],
+        json!([format!(
+            "permission-unread session={pane} cause=permission-observation-absent"
+        )])
+    );
     assert_eq!(answer["result"]["adopted"]["report"]["healed"], true);
     let record = runner.fleet()["controller"].clone();
     assert_eq!(record["generation"], 1);
@@ -3093,7 +3141,10 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(
         answer["result"]["notices"],
-        json!(["turn-end-hook=unread harness=claude cause=exit-1"])
+        json!([
+            format!("permission-unread session={pane} cause=permission-observation-absent"),
+            "turn-end-hook=unread harness=claude cause=exit-1"
+        ])
     );
 
     let before = std::fs::read_to_string(&fleet_file).unwrap();
@@ -3124,6 +3175,46 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
 /// register reads, and registers from that row with no `identity-fallback`.
 #[test]
 fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_it() {
+    for mailbox in [false, true] {
+        register_named_claude(mailbox);
+    }
+}
+
+#[test]
+fn a_fresh_claude_resume_without_a_mode_hook_records_permission_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "resume");
+    let runner = register_runner(&server);
+    let work = runner.state_dir();
+    std::fs::create_dir_all(work.join(agent_runtime::rows::OVERSEER_DIR)).unwrap();
+    let claude = observed_claude(work, &stub("stub-confirm"), None);
+    let account = work.join("account");
+    plant_claude_session(&account, work, "by-hand");
+    let pane = server.open_window(
+        "resumed",
+        work,
+        &format!(
+            "exec env CLAUDE_CONFIG_DIR={} {} --resume by-hand --permission-mode bypassPermissions",
+            account.display(),
+            claude.display()
+        ),
+    );
+    server.await_composer(&pane);
+    let rows = std::fs::read_to_string(rows_file(&runner, &server, &pane)).unwrap();
+    assert!(rows.contains("\"event\":\"SessionStart\""), "{rows}");
+    assert!(rows.contains("\"session_id\":\"by-hand\""), "{rows}");
+
+    let out = register(&runner, &pane, &[], &[]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    let record = runner.fleet()["controller"].clone();
+    assert_eq!(record["permission"], Value::Null, "{record}");
+    assert_eq!(
+        record["permission_unread"], "permission-observation-absent",
+        "{record}"
+    );
+}
+
+fn register_named_claude(mailbox: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "managed");
     let runner = register_runner(&server);
@@ -3143,23 +3234,28 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
             r#"#!/bin/bash
 set -eu
 payload=$(cat)
-printf '%s' "$payload" | bash '{}'
-printf '{{"hook_event_name":"PreToolUse","session_id":"start-row-1","permission_mode":"bypassPermissions","cwd":"%s","tool_name":"Bash"}}' "$PWD" |
+printf '%s' "$payload" | jq 'del(.permission_mode)' | bash '{}'
+printf '{{"hook_event_name":"PreToolUse","session_id":"start-row-1","agent_type":"controller","permission_mode":"bypassPermissions","cwd":"%s","tool_name":"Bash"}}' "$PWD" |
+    bash '{}/lane-mail-check.sh' halt
+printf '{{"hook_event_name":"PreToolUse","session_id":"start-row-1","agent_type":"worker","agent_id":"worker-1","permission_mode":"plan","cwd":"%s","tool_name":"Bash"}}' "$PWD" |
     bash '{}/lane-mail-check.sh' halt
 "#,
             start.display(),
+            hook_dir.display(),
             hook_dir.display()
         ),
     );
     let cache = checkout.join("runtime-cache");
     place_built_runtime(&cache);
-    std::fs::create_dir_all(checkout.join("tmp/lane-mail/overseer")).unwrap();
+    if mailbox {
+        std::fs::create_dir_all(checkout.join("tmp/lane-mail/overseer")).unwrap();
+    }
     let home = checkout.join("pane-home");
     let pane = server.open_window(
         "jarvis",
         checkout,
         &format!(
-            "exec env CLAUDE_CONFIG_DIR={} CLAUDE_PROJECT_DIR={} AGENT_RUNTIME_CACHE={} ORCH_STATE_DIR={} STUB_SESSION_START={} {}",
+            "exec env CLAUDE_CONFIG_DIR={} CLAUDE_PROJECT_DIR={} AGENT_RUNTIME_CACHE={} ORCH_STATE_DIR={} STUB_SESSION_START={} {} --agent controller",
             home.display(),
             checkout.display(),
             cache.display(),
@@ -3172,27 +3268,35 @@ printf '{{"hook_event_name":"PreToolUse","session_id":"start-row-1","permission_
     let hook_said = std::fs::read_to_string(checkout.join("session-start-row.out")).unwrap();
     assert_eq!(hook_said, "", "the hook says nothing");
     let rows = rows_file(&runner, &server, &pane);
-    let text = std::fs::read_to_string(&rows)
-        .unwrap_or_else(|e| panic!("the start row at {}: {e}", rows.display()));
-    let row: Value = serde_json::from_str(text.trim_end()).unwrap();
-    assert_eq!(
-        [
-            &row["event"],
-            &row["harness"],
-            &row["session_id"],
-            &row["model"]
-        ],
-        ["SessionStart", "claude", "start-row-1", "claude-fable-5-1"],
-        "{row}"
-    );
+    if mailbox {
+        let text = std::fs::read_to_string(&rows)
+            .unwrap_or_else(|e| panic!("the start row at {}: {e}", rows.display()));
+        let row: Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(
+            [
+                &row["event"],
+                &row["harness"],
+                &row["session_id"],
+                &row["model"]
+            ],
+            ["SessionStart", "claude", "start-row-1", "claude-fable-5-1"],
+            "{row}"
+        );
+    } else {
+        assert!(!rows.parent().unwrap().exists());
+    }
 
     let out = register(&runner, &pane, &[], &[]);
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
-    assert_eq!(answer["result"]["notices"], json!([]), "{answer}");
+    if mailbox {
+        assert_eq!(answer["result"]["notices"], json!([]), "{answer}");
+    }
     let record = runner.fleet()["controller"].clone();
     assert_eq!(record["session_rows"], rows.display().to_string());
-    assert_eq!(record["model"], "claude-fable-5-1", "{record}");
+    if mailbox {
+        assert_eq!(record["model"], "claude-fable-5-1", "{record}");
+    }
     assert_eq!(record["permission"], "bypass", "{record}");
 }
 
@@ -3217,13 +3321,14 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
     let work = std::fs::canonicalize(&work).unwrap();
     let account = runner.state_dir().join("hand-account");
     plant_credential(&account);
+    let starter = observed_claude(&work, &stub("stub-confirm"), Some("dontAsk"));
     let pane = server.open_window(
         "hand",
         &work,
         &format!(
             "exec env CLAUDE_CONFIG_DIR={} {} --model opus --effort high --permission-mode dontAsk",
             account.display(),
-            stub("stub-confirm").display()
+            starter.display()
         ),
     );
     server.await_composer(&pane);
@@ -3235,10 +3340,7 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
     assert_eq!(record["model"], "opus");
     assert_eq!(record["effort"], "high");
     assert_eq!(record["permission"], "native");
-    assert_eq!(
-        record["extra_args"],
-        json!(["--permission-mode", "dontAsk"])
-    );
+    assert_eq!(record["extra_args"], json!(["--permission-mode=dontAsk"]));
     // The handoff snapshot the live transfer is admitted on, written by the
     // real verb where the successor's brief names it.
     let body = runner.state_dir().join("handoff-body.md");
@@ -3282,13 +3384,13 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
         "{launched}"
     );
     let argv = argv_of(&launched);
-    for words in [
-        ["--model", "opus"],
-        ["--effort", "high"],
-        ["--permission-mode", "dontAsk"],
-    ] {
+    for words in [["--model", "opus"], ["--effort", "high"]] {
         assert!(argv.windows(2).any(|w| w == words), "{words:?} in {argv:?}");
     }
+    assert!(
+        argv.iter().any(|word| word == "--permission-mode=dontAsk"),
+        "{argv:?}"
+    );
     assert!(
         !argv.iter().any(|a| a == "--dangerously-skip-permissions"),
         "no bypass word under the native posture: {argv:?}"
@@ -8163,7 +8265,11 @@ fn a_first_launch_confirmed_in_its_call_records_the_launchers_identity() {
         overseer["handoff"], "tmp/handoffs/OVERSEER-HANDOFF.md",
         "{overseer}"
     );
-    assert_eq!(overseer["permission"], "bypass", "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
+    assert_eq!(
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
+    );
     let intent = &fleet["intents"][0];
     assert_eq!(intent["outcome"], "confirmed", "{intent}");
     let brief = Path::new(intent["phase"]["brief"].as_str().unwrap());
@@ -8348,15 +8454,9 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
     github_skill_under(&work);
     std::fs::create_dir(&account).unwrap();
     let scripts = launcher_checkout(&runner, &bin, &mut env, &account, "claude");
+    let claude = observed_claude(&work, &stub("stub-confirm"), Some("bypassPermissions"));
     let launch = workflow_launch(
-        &runner,
-        &scripts,
-        &bin,
-        &env,
-        &work,
-        "claude",
-        "fable",
-        &stub("stub-confirm"),
+        &runner, &scripts, &bin, &env, &work, "claude", "fable", &claude,
     );
     let launched = launch.run();
     let started = launched.started();
@@ -8442,15 +8542,9 @@ fn a_model_switch_whose_transfer_job_never_claims_is_handed_over_unconfirmed() {
     github_skill_under(&work);
     std::fs::create_dir(&account).unwrap();
     let scripts = launcher_checkout(&runner, &bin, &mut env, &account, "claude");
+    let claude = observed_claude(&work, &stub("stub-confirm"), Some("bypassPermissions"));
     let launch = workflow_launch(
-        &runner,
-        &scripts,
-        &bin,
-        &env,
-        &work,
-        "claude",
-        "fable",
-        &stub("stub-confirm"),
+        &runner, &scripts, &bin, &env, &work, "claude", "fable", &claude,
     );
     let launched = launch.run();
     let started = launched.started();
@@ -9918,6 +10012,7 @@ fn resume_started_controller(mode: ResumeHome) {
     set_home(&mut runner, &login_home);
     let cwd = runner.state_dir().to_path_buf();
     let cwd = cwd.as_path();
+    runner.stub = observed_claude(cwd, &runner.stub, Some("bypassPermissions"));
     let state = cwd.join(agent_runtime::record::FLEET_FILE_NAME);
     let brief = cwd.join("brief.md");
     std::fs::write(&brief, "START HERE\n").unwrap();
@@ -10003,7 +10098,7 @@ fn resume_started_controller(mode: ResumeHome) {
             cwd,
             &format!(
                 "exec env {config_dir}{} --resume {id}",
-                stub("stub-resume").display()
+                runner.stub.display()
             ),
         );
         server.await_composer(&pane);
@@ -12240,7 +12335,11 @@ fn a_first_launch_opens_on_the_walks_choice_past_a_walled_entry_and_a_walk_choos
         "{overseer}"
     );
     assert_eq!(overseer["model"], "fable", "{overseer}");
-    assert_eq!(overseer["permission"], "bypass", "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
+    assert_eq!(
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
+    );
     assert_eq!(overseer["pane"], runner_pane(&server), "{overseer}");
     // The publication seats the controller on its account, its harness the
     // one it published, read as every fleet's pick reads seats.
@@ -12364,7 +12463,11 @@ fn a_named_predecessor_is_succeeded_on_the_walks_choice_with_its_posture_once_th
         planted(&runner, "bclaude"),
         "{overseer}"
     );
-    assert_eq!(overseer["permission"], "native", "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
+    assert_eq!(
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
+    );
     assert_eq!(overseer["extra_args"], json!(words), "{overseer}");
     let argv = argv_of(&launch_record(&work));
     assert!(
@@ -12422,15 +12525,9 @@ fn a_succession_publishes_the_successor_it_launched_and_a_model_switch_recovers_
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
+    let claude = observed_claude(&work, &stub("stub-confirm"), Some("bypassPermissions"));
     let launch = workflow_launch(
-        &runner,
-        &scripts,
-        &bin,
-        &env,
-        &work,
-        "claude",
-        "fable",
-        &stub("stub-confirm"),
+        &runner, &scripts, &bin, &env, &work, "claude", "fable", &claude,
     )
     .predecessor(&pane);
     let out = launch.run();
@@ -13861,9 +13958,10 @@ fn a_dead_controller_recovered_by_the_watch_opens_its_successor_on_the_takeover_
     let overseer = runner.fleet()["controller"].clone();
     assert_eq!(overseer["generation"], 4, "{overseer}");
     assert_eq!(overseer["home"], work.display().to_string(), "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
     assert_eq!(
-        overseer["permission"], "bypass",
-        "the settings' posture, where the dead record named none: {overseer}"
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
     );
 }
 
@@ -15120,7 +15218,11 @@ fn a_first_launch_under_the_native_posture_opens_with_no_bypass_word_in_its_argv
         stderr(opened.op())
     );
     let overseer = runner.fleet()["controller"].clone();
-    assert_eq!(overseer["permission"], "native", "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
+    assert_eq!(
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
+    );
     let argv = argv_of(&launch_record(&work));
     assert!(
         argv.windows(2)

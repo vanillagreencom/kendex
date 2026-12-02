@@ -394,7 +394,7 @@ fn judge(
     if let Err(e) = stdin.read_to_end(&mut bytes) {
         return Err(turn.refuse(Said::PayloadUnreadable, &e.to_string()));
     }
-    let payload = Payload::decode(&bytes, arm == Arm::Usage)
+    let mut payload = Payload::decode(&bytes, arm == Arm::Usage)
         .map_err(|invalid| turn.refuse(Said::PayloadInvalid, &invalid.0))?;
     if payload.model_switch && arm == Arm::Stop {
         arm = Arm::ModelSwitch;
@@ -404,6 +404,9 @@ fn judge(
     // mailbox for a Copilot payload.
     if payload.copilot_call && turn.harness != Harness::Copilot {
         return Err(turn.pass());
+    }
+    if turn.harness == Harness::Claude {
+        payload.caller = payload.claude_caller();
     }
     turn.caller = caller(turn, &arm, vars, &payload);
     let continued = arm == Arm::Stop && payload.active;

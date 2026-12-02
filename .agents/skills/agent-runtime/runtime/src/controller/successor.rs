@@ -242,6 +242,7 @@ struct Recorded {
 fn recorded(path: &Path, pane: &str) -> Result<Recorded> {
     let record = controller_record(path)?
         .ok_or_else(|| refused("record-missing", &[("path", &path.display().to_string())]))?;
+    super::views::require_permission(&record.raw)?;
     let caller = Caller::of(&record);
     let harness = caller
         .harness
@@ -606,6 +607,7 @@ pub fn recovery(launch: &LaunchSettings, path: &Path, predecessor: &str) -> Resu
         .flatten()
         .and_then(|overseer| Record::read(Some(&overseer)))
         .ok_or_else(missing)?;
+    super::views::require_permission(&record.raw)?;
     let mut successor = record
         .own_successor()
         .ok_or_else(|| refused("harness-unnamed", &[("pane", predecessor)]))?;
@@ -636,6 +638,7 @@ pub fn resumed(launch: &LaunchSettings, path: &Path) -> Result<Value> {
     let doc = record::read_document(path)?.ok_or_else(missing)?;
     let overseer = record::field::<Overseer>(path, &doc, MEMBER)?.ok_or_else(missing)?;
     let record = Record::read(Some(&overseer)).ok_or_else(missing)?;
+    super::views::require_permission(&record.raw)?;
     let mut successor = record
         .own_successor()
         .ok_or_else(|| refused("harness-unnamed", &[("pane", &record.pane)]))?;

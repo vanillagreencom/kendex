@@ -12,6 +12,7 @@ use super::transition::OverseerExpected;
 use super::{Overseer, Pending};
 use crate::accounts::walk;
 use crate::accounts::{PickAnswer, PickRequest};
+use crate::error::{Error, Result};
 use crate::harness::Harness;
 use crate::launch::Permission;
 use crate::process::Identity;
@@ -421,6 +422,23 @@ pub fn text(value: Option<&Value>) -> Option<String> {
 /// A member's permission posture; `None` where it names none a launch reads.
 pub fn permission(value: Option<&Value>) -> Option<Permission> {
     value.and_then(|p| serde_json::from_value(p.clone()).ok())
+}
+
+/// An old record can omit permission. An explicit unread observation is a
+/// different case and must not take the old record's launch default.
+pub(super) fn require_permission(record: &serde_json::Map<String, Value>) -> Result<()> {
+    if let Some(unread) = record.get(super::PERMISSION_UNREAD) {
+        let cause = unread
+            .as_str()
+            .filter(|cause| !cause.is_empty())
+            .unwrap_or("permission-cause-invalid");
+        let pane = record.get("pane").and_then(Value::as_str).unwrap_or("");
+        return Err(Error::refused(
+            "permission-unread",
+            &[("pane", pane), ("cause", cause)],
+        ));
+    }
+    Ok(())
 }
 
 impl Record {

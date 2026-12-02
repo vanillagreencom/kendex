@@ -412,42 +412,23 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
 
 /// Whether `words` carry exactly one permission posture of `source` and it
 /// is a full bypass: the one posture another harness's launch can take as
-/// its own. A second posture word, or a permission flag with a value the
-/// table does not name, is a posture nobody translates. The spelling match
-/// is `Harness::permission_word_in`'s, asked one word at a time (a window
-/// of two for the `FLAG VALUE` form, which its answer spells with a space).
-fn transferable(source: Harness, words: &[String]) -> bool {
-    let (mut postures, mut bypass) = (0, 0);
-    let mut i = 0;
-    while i < words.len() {
-        let one = source.permission_word_in(&words[i..=i]);
-        let two = one.is_none().then(|| {
-            source
-                .permission_word_in(&words[i..(i + 2).min(words.len())])
-                .filter(|(spelling, _)| spelling.contains(' '))
-        });
-        match one.or(two.flatten()) {
-            Some((spelling, meaning)) => {
-                postures += 1;
-                if meaning == PermissionMeaning::FullBypass {
-                    bypass += 1;
-                }
-                i += spelling.split(' ').count();
+/// its own. Two permission arguments or an unrecognized value have no
+/// cross-harness translation.
+fn transferable(source: Harness, mut words: &[String]) -> bool {
+    let mut bypass = false;
+    while words.first().is_some_and(|word| word != "--") {
+        match source.permission_argument(words) {
+            Some(argument)
+                if !bypass && argument.meaning == Some(PermissionMeaning::FullBypass) =>
+            {
+                bypass = true;
+                words = &words[argument.len..];
             }
-            None => {
-                let word = words[i].as_str();
-                if source.permission_spellings().iter().any(|(spelling, _)| {
-                    spelling.split_once('=').is_some_and(|(flag, _)| {
-                        word == flag || word.starts_with(&format!("{flag}="))
-                    })
-                }) {
-                    postures += 1;
-                }
-                i += 1;
-            }
+            Some(_) => return false,
+            None => words = &words[1..],
         }
     }
-    postures == 1 && bypass == 1
+    bypass
 }
 
 /// Why an entry was passed over without a pick.
