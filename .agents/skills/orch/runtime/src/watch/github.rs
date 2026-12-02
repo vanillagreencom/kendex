@@ -3603,6 +3603,7 @@ mod tests {
             title: title.into(),
             body: Nullable::Present(body.into()),
             draft: Optional::Absent,
+            created_at: Nullable::Absent,
             merged_at: Nullable::Present("2026-10-01T00:00:00Z".into()),
             merge_commit_sha: Nullable::Null,
             changed_files: Optional::Absent,

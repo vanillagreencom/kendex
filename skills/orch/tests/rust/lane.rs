@@ -8163,22 +8163,37 @@ impl Fleet {
         )
         .unwrap();
         let pull = json!({"number": 7, "state": "closed", "title": "work", "body": body,
+            "created_at": "2026-01-29T15:10:00Z",
             "merged_at": "2026-01-29T16:30:00Z", "merge_commit_sha": MERGE_SHA,
             "author_association": "NONE", "user": null,
             "base": {"ref": "main", "sha": "1111111111111111111111111111111111111111"},
             "head": {"sha": "2222222222222222222222222222222222222222", "ref": "ken-1",
                 "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}}});
+        std::os::unix::fs::symlink(
+            orch_package().parent().unwrap().join("github"),
+            fleet.state_dir().join(".agents/skills/github"),
+        )
+        .unwrap();
         std::fs::write(
             bin.join("gh.json"),
-            json!({"repos/o/r/pulls/7": {"body": pull}}).to_string(),
+            json!({"repos/o/r/pulls/7": {"body": pull}, "graphql number=7 cursor=": merged_timeline()})
+                .to_string(),
         )
         .unwrap();
         let linear = orch_package()
             .parent()
             .unwrap()
             .join("linear/scripts/linear.sh");
+        // The real Linear comment command asks orch for attribution.
+        let runtime_cache = fleet.state_dir().join("runtime-cache");
+        place_built_runtime(&runtime_cache);
         fleet.env.extend([
             ("PATH".to_owned(), tool_path(&[bin.as_path()])),
+            ("GH_TOKEN".to_owned(), "fixture-token".to_owned()),
+            (
+                "AGENT_RUNTIME_CACHE".to_owned(),
+                runtime_cache.display().to_string(),
+            ),
             // Linear looks for quota holds in both its cache and temp
             // directory. Keep both in this fixture's world.
             (
@@ -8244,19 +8259,362 @@ impl Fleet {
     }
 }
 
+/// An exited hosted lane can close against an explicit merged delivery even
+/// after its sandbox is gone. The proof survives on GitHub. A missing proof
+/// leaves that box open and is reported on the confirmed close.
+#[test]
+fn an_explicit_merged_delivery_records_proved_boxes_when_a_hosted_lane_exits() {
+    let body = "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n";
+    let post_merge = "- [ ] Post-merge: Check deployment; Where: GitHub; Why after merge: The deployment follows merge; Deadline: +24h";
+    for sandbox_gone in [true, false] {
+        let missing = if sandbox_gone { "- [ ] third\n" } else { "" };
+        let description = format!("{}{missing}{post_merge}\n", done_when(false));
+        let state = if sandbox_gone {
+            "In Progress"
+        } else {
+            "Verifying"
+        };
+        let mut fleet = Fleet::boxes_world(state, &description, body);
+        fleet.answer("HARNESS_STATE", "exited");
+        if sandbox_gone {
+            fleet.answer("CLOSE_LINE", "closed=absent item=KEN-1");
+            fleet.answer("LIST", "");
+        } else {
+            fleet.answer("LIST", "o/r/KEN-1\thosted\t-\tlane.example");
+            plant(&fleet.state_dir().join("provider-disk"), "w/ken-1/.git");
+        }
+        let mut lane = fleet.lane("KEN-1");
+        lane.as_object_mut().unwrap().remove("cycle");
+        fleet.write_lanes(vec![lane]);
+
+        let answer = fleet.close(json!({
+            "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}}
+        }));
+        assert_eq!(answer["result"]["word"], "closed", "{answer}");
+        let notes = answer["result"]["notes"].as_array().unwrap();
+        assert!(
+            notes.contains(&json!("boxes-ticked by=close cause=lane-ended boxes=1,2")),
+            "{answer}"
+        );
+        let issue = fleet.issue();
+        let description = issue["description"].as_str().unwrap();
+        assert!(description.contains("- [x] first\n  Evidence: tests/a.rs first_row"));
+        assert!(description.contains("- [x] second\n  Evidence: tests/a.rs second_row"));
+        assert!(description.contains("- [ ] Post-merge: Check deployment"));
+        assert_eq!(issue["state"]["name"], state);
+        assert_eq!(fleet.sent("issueUpdate").len(), 1);
+        if sandbox_gone {
+            assert_eq!(
+                answer["result"]["observation"]["host_close"],
+                "closed=absent item=KEN-1"
+            );
+            assert!(
+                notes.contains(&json!("boxes-unticked cause=evidence-partial boxes=3")),
+                "{answer}"
+            );
+            assert!(notes.contains(&json!("boxes-comment=posted")), "{answer}");
+            assert!(description.contains("- [ ] third\n"));
+            let comments = fleet.sent("commentCreate");
+            assert_eq!(comments.len(), 1, "{comments:?}");
+            let body = comments[0]["variables"]["input"]["body"].as_str().unwrap();
+            assert!(
+                body.lines()
+                    .any(|line| line == "- Boxes without evidence: 3"),
+                "{body}"
+            );
+        }
+    }
+}
+
+/// Old position 1 now names an inserted criterion. Either an edit on the
+/// next history page or an unread next page keeps that proof off the issue.
+#[test]
+fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsafe() {
+    let inserted = "## Done when\n\n- [ ] inserted\n- [ ] first\n- [ ] second\n";
+    let mixed = "## Done-when evidence\n1: original first proof\n4: removed fourth proof\n";
+    let edit = json!({"nodes": [{"createdAt": "2026-01-29T15:10:00.000Z",
+        "updatedAt": "2026-01-29T15:10:00.001Z", "updatedDescription": true}],
+        "pageInfo": {"hasNextPage": false, "endCursor": null}});
+    for (description, body, second, cause, boxes, manual) in [
+        (
+            inserted,
+            mixed,
+            edit.clone(),
+            "description-edited",
+            "1,2,3",
+            "1,4",
+        ),
+        (
+            inserted,
+            mixed,
+            Value::Null,
+            "history-unread",
+            "1,2,3",
+            "1,4",
+        ),
+        (
+            "## Done when\n\n- [ ] first\n",
+            "## Done-when evidence\n2: removed second proof\n",
+            edit,
+            "description-edited",
+            "1",
+            "2",
+        ),
+    ] {
+        let fleet = Fleet::boxes_world("In Progress", description, body);
+        let mut issue = fleet.issue();
+        issue["history_pages"] = json!({
+            "": {"nodes": [{"createdAt": "2026-01-29T15:01:00.000Z",
+                "updatedAt": "2026-01-29T15:01:00.000Z", "updatedDescription": null}],
+                "pageInfo": {"hasNextPage": true, "endCursor": "next"}},
+            "next": second,
+        });
+        std::fs::write(
+            fleet.state_dir().join("bin/linear-api.json"),
+            issue.to_string(),
+        )
+        .unwrap();
+        let answer = fleet.close(json!({
+            "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}}
+        }));
+        assert_eq!(answer["result"]["word"], "closed", "{answer}");
+        let notes = answer["result"]["notes"].as_array().unwrap();
+        assert!(
+            notes.contains(&json!(format!(
+                "boxes-unticked cause=evidence-{cause} boxes={boxes} manual-match={manual}"
+            ))),
+            "{answer}"
+        );
+        assert!(notes.contains(&json!("boxes-comment=posted")), "{answer}");
+        let comments = fleet.sent("commentCreate");
+        assert_eq!(comments.len(), 1);
+        assert!(
+            comments[0]["variables"]["input"]["body"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| line == format!("- Numbered proofs to match manually: {manual}"))
+        );
+        assert_eq!(fleet.issue()["description"], description);
+        assert_eq!(fleet.issue()["state"]["name"], "In Progress");
+        assert!(fleet.sent("issueUpdate").is_empty());
+        assert_eq!(
+            fleet.sent("BoxDescriptionHistory").last().unwrap()["variables"]["after"],
+            "next"
+        );
+    }
+}
+
+/// An edit after the history answer must fail the description check
+/// in the real completion command, for either named write mode.
+#[test]
+fn named_numbered_writes_recheck_the_description_used_by_completion() {
+    let description = done_when(false);
+    let replaced = "## Done when\n\n- [ ] replacement\n- [ ] second\n";
+    for (proof, manual) in [
+        ("1: first proof\n", "1"),
+        ("1: first proof\n2: second proof\n", "1,2"),
+    ] {
+        let body = format!("## Done-when evidence\n{proof}");
+        let fleet = Fleet::boxes_world("In Progress", &description, &body);
+        let mut issue = fleet.issue();
+        issue["description_after_history"] = json!(replaced);
+        std::fs::write(
+            fleet.state_dir().join("bin/linear-api.json"),
+            issue.to_string(),
+        )
+        .unwrap();
+        let answer = fleet.close(json!({
+            "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}}
+        }));
+        assert_eq!(answer["result"]["word"], "closed", "{answer}");
+        let notes = answer["result"]["notes"].as_array().unwrap();
+        assert!(
+            notes.contains(&json!(format!(
+                "boxes-unticked cause=evidence-description-edited boxes=1,2 manual-match={manual}"
+            ))),
+            "{answer}"
+        );
+        assert!(notes.contains(&json!("boxes-comment=posted")), "{answer}");
+        assert_eq!(fleet.issue()["description"], replaced);
+        assert_eq!(fleet.issue()["state"]["name"], "In Progress");
+        assert!(fleet.sent("issueUpdate").is_empty());
+        assert_eq!(fleet.sent("BoxDescriptionHistory").len(), 1);
+    }
+}
+
+/// Linear can return a rejected mutation receipt with a successful HTTP
+/// status and command exit. The close still confirms and reports the failure.
+#[test]
+fn a_rejected_tracker_comment_does_not_report_posted_on_a_confirmed_close() {
+    let fleet = Fleet::boxes_world("Verifying", &done_when(false), "## Summary\nLanded");
+    let mut issue = fleet.issue();
+    issue["comment_success"] = json!(false);
+    std::fs::write(
+        fleet.state_dir().join("bin/linear-api.json"),
+        issue.to_string(),
+    )
+    .unwrap();
+    let answer = fleet.close(json!({
+        "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}}
+    }));
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    let notes = answer["result"]["notes"].as_array().unwrap();
+    assert!(notes.contains(&json!("boxes-comment=failed")), "{answer}");
+    assert!(
+        notes.contains(&json!("boxes-unticked cause=evidence-absent boxes=1,2")),
+        "{answer}"
+    );
+    assert_eq!(fleet.sent("commentCreate").len(), 1);
+}
+
+/// A provider holds a named-delivery close unconfirmed until the operator
+/// records its outcome. This route keeps the proof gap with the confirmed
+/// intent and fleet log, with the comment explicitly unattempted.
+#[test]
+fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
+    for (delivery_on_repeat, restore_history, restore_update) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let recover = restore_history || restore_update;
+        let body = if recover {
+            "## Done-when evidence\n1: first proof\n2: second proof\n"
+        } else {
+            "## Summary\nWork landed"
+        };
+        let state = if restore_update { "Done" } else { "Verifying" };
+        let mut fleet = Fleet::boxes_world(state, &done_when(false), body);
+        let issue_file = fleet.state_dir().join("bin/linear-api.json");
+        let initial_issue = fleet.issue();
+        if restore_history {
+            let mut issue = initial_issue.clone();
+            issue["history_pages"] = json!({"": null});
+            std::fs::write(&issue_file, issue.to_string()).unwrap();
+        }
+        if restore_update {
+            let mut issue = initial_issue.clone();
+            issue["codes"] = json!({"UpdateIssue": 502});
+            std::fs::write(&issue_file, issue.to_string()).unwrap();
+        }
+        fleet.can_preserve_branch();
+        fleet.answer("HARNESS_STATE", "exited");
+        fleet.answer("CLOSE_STATUS", "1");
+        let mut lane = fleet.lane("KEN-1");
+        lane.as_object_mut().unwrap().remove("cycle");
+        fleet.write_lanes(vec![lane]);
+        let bare = json!({"op": "close-lane", "item": "KEN-1"});
+        let mut request = bare.clone();
+        request["delivery"] = json!({"pr": {"pr": 7}});
+        let mut initial = if delivery_on_repeat {
+            bare.clone()
+        } else {
+            request.clone()
+        };
+        if restore_update {
+            initial["landing"] = json!({"disposed": {
+                "by": "overseer", "id": "d-1", "reason": "tracker update unconfirmed", "of": "boxes",
+            }});
+        }
+        let first = fleet.close(initial);
+        assert_eq!(first["result"]["word"], "unconfirmed", "{first}");
+        assert_eq!(
+            first["result"]["observation"]["host_close"], "failed",
+            "{first}"
+        );
+        let first_intent = &first["result"]["effect"]["report"]["intent"];
+        let held = if delivery_on_repeat {
+            assert!(first_intent["box_gap"].is_null(), "{first}");
+            let repeat = fleet.close(request.clone());
+            assert_eq!(repeat["result"]["word"], "unconfirmed", "{repeat}");
+            assert_eq!(
+                repeat["result"]["observation"]["host_close"], "failed",
+                "{repeat}"
+            );
+            repeat
+        } else {
+            first.clone()
+        };
+        let intent = &held["result"]["effect"]["report"]["intent"];
+        assert_eq!(intent["id"], first_intent["id"], "{held}");
+        let note = if restore_update {
+            assert_eq!(intent["disposed"]["of"], "boxes", "{held}");
+            "boxes-unknown cause=unconfirmed"
+        } else if restore_history {
+            "boxes-unticked cause=evidence-history-unread boxes=1,2 manual-match=1,2"
+        } else {
+            "boxes-unticked cause=evidence-absent boxes=1,2"
+        };
+        let gap = json!({
+            "note": note,
+            "comment_at_confirmation": "not-attempted",
+        });
+        assert_eq!(intent["box_gap"], gap, "{held}");
+        if restore_history {
+            let unchecked = fleet.close(bare);
+            assert_eq!(unchecked["result"]["word"], "unconfirmed", "{unchecked}");
+            let unchecked_intent = &unchecked["result"]["effect"]["report"]["intent"];
+            assert_eq!(unchecked_intent["id"], intent["id"], "{unchecked}");
+            assert_eq!(unchecked_intent["box_gap"], gap, "{unchecked}");
+            assert!(fleet.sent("issueUpdate").is_empty());
+        }
+        let confirmed_gap = if recover {
+            std::fs::write(&issue_file, initial_issue.to_string()).unwrap();
+            let rechecked = fleet.close(request.clone());
+            assert_eq!(rechecked["result"]["word"], "unconfirmed", "{rechecked}");
+            let renewed = &rechecked["result"]["effect"]["report"]["intent"];
+            assert_eq!(renewed["id"], intent["id"], "{rechecked}");
+            assert_eq!(
+                fleet.sent("issueUpdate").len(),
+                usize::from(restore_update) + 1
+            );
+            let description = fleet.issue()["description"].as_str().unwrap().to_owned();
+            assert!(description.contains("- [x] first"), "{description}");
+            assert!(description.contains("- [x] second"), "{description}");
+            assert!(renewed["box_gap"].is_null(), "{rechecked}");
+            Value::Null
+        } else {
+            gap
+        };
+        let confirmed = reply(&fleet.op(&json!({
+            "op": "record-outcome", "intent_id": intent["id"], "outcome": "confirmed",
+        })));
+        assert_eq!(
+            confirmed["result"]["report"]["recorded_now"], true,
+            "{confirmed}"
+        );
+        assert_eq!(fleet.lane("KEN-1")["status"], "done");
+        assert_eq!(
+            confirmed["result"]["report"]["intent"]["box_gap"], confirmed_gap,
+            "{confirmed}"
+        );
+        let saved = fleet.fleet();
+        let row = saved["fleet_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "close")
+            .unwrap();
+        assert_eq!(row["box_gap"], confirmed_gap, "{row}");
+        assert_eq!(fleet.close(request)["result"]["word"], "closed");
+        assert!(fleet.sent("commentCreate").is_empty());
+    }
+}
+
 /// A merged item its lane left with branch-provable boxes open, its
 /// sandbox gone or its lane ended over a Done item, has the boxes the
 /// merged pull request's `## Done-when evidence` section proves ticked by
 /// the close, through the linear package's own `issues complete`, each
 /// Evidence line citing the merge and the close's cause, and the state the
-/// command sets. A box the section gives no evidence for ticks nothing and
-/// refuses the close `boxes-unsettled` with nothing moved and nothing
-/// posted; a close whose disposal gives the boxes up then ends the lane,
-/// posts the one comment that names the boxes with and without evidence,
-/// and writes its `landing-disposed` row. An item the lane completed is
-/// left alone.
+/// command sets. Missing proof on the recorded cycle refuses the close
+/// before any write. The retry either records its explicit delivery with
+/// no available proof or uses a disposal. Both report the evidence gap.
+/// Only the disposal writes a `landing-disposed` row.
 #[test]
 fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not() {
+    const NO_EVIDENCE: &str = "## Summary\n- work\n";
     let proved = "## Summary\n- work\n\n## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n\n## Test Plan\n- rows\n";
     let one = "## Done-when evidence\n1: tests/a.rs first_row\n";
     struct Case {
@@ -8277,7 +8635,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             state: "Verifying",
             ticked: false,
             body: proved,
-            note: Some("boxes-ticked by=close cause=sandbox-gone boxes=1,2"),
+            note: Some("boxes-ticked by=close cause=lane-ended boxes=1,2"),
             after: "Done",
             comment: None,
             absent: false,
@@ -8316,7 +8674,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             name: "no evidence section",
             state: "Verifying",
             ticked: false,
-            body: "## Summary\n- work\n",
+            body: NO_EVIDENCE,
             note: Some("boxes-unticked cause=evidence-absent boxes=1,2"),
             after: "Verifying",
             comment: Some(("with evidence: none", "without evidence: 1,2")),
@@ -8345,6 +8703,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         let before = fleet.issue()["description"].clone();
         let mut request = json!({"op": "close-lane", "item": "KEN-1"});
         let open = case.comment.is_some();
+        let explicit_empty = case.body == NO_EVIDENCE;
         if open {
             let answer = fleet.close(request.clone());
             assert_eq!(
@@ -8370,8 +8729,12 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
                     .any(|l| l.starts_with("stop ")),
                 "{name}: a refused close stops nothing"
             );
-            request["landing"] = json!({"disposed": {"by": "overseer", "id": "1769700000-9-31",
-                "reason": "the lane wrote no evidence", "of": "boxes"}});
+            if explicit_empty {
+                request["delivery"] = json!({"pr": {"pr": 7}});
+            } else {
+                request["landing"] = json!({"disposed": {"by": "overseer", "id": "1769700000-9-31",
+                    "reason": "the lane wrote no evidence", "of": "boxes"}});
+            }
         }
         let answer = fleet.close(request);
         let result = &answer["result"];
@@ -8395,7 +8758,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             .filter(|r| r["kind"] == "landing-disposed")
             .cloned()
             .collect();
-        if open {
+        if open && !explicit_empty {
             assert_eq!(disposed.len(), 1, "{name}: {disposed:?}");
             assert_eq!(disposed[0]["of"], "boxes", "{name}");
             assert_eq!(disposed[0]["by"], "overseer", "{name}");
@@ -8413,7 +8776,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         let description = issue["description"].as_str().unwrap();
         let updates = fleet.sent("issueUpdate");
         if updates_expected {
-            let cause = if case.absent || case.state != "Done" {
+            let cause = if case.absent {
                 "sandbox-gone"
             } else {
                 "lane-ended"
@@ -8435,7 +8798,11 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
                 assert_eq!(comments.len(), 1, "{name}: one comment: {comments:?}");
                 let body = comments[0]["variables"]["input"]["body"].as_str().unwrap();
                 assert!(
-                    body.contains(with) && body.contains(without),
+                    body.lines()
+                        .any(|line| line.strip_prefix("- Boxes ") == Some(with))
+                        && body
+                            .lines()
+                            .any(|line| line.strip_prefix("- Boxes ") == Some(without)),
                     "{name}: {body}"
                 );
             }
@@ -8471,7 +8838,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         .collect();
     assert_eq!(
         notes,
-        ["boxes-ticked by=close cause=sandbox-gone boxes=1,2"],
+        ["boxes-ticked by=close cause=lane-ended boxes=1,2"],
         "{answer}"
     );
     assert_eq!(

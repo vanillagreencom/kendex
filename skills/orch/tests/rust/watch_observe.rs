@@ -6203,6 +6203,38 @@ impl HostedWorld {
         std::fs::write(self.bin.join("gh.json"), answers.to_string()).unwrap();
     }
 
+    /// The real close's default tracker path, with the Linear CLI's
+    /// Verifying read and the comment reply for a row that needs one.
+    fn plant_linear(&self, items: &[&str], description: &str, comment: Option<Value>) -> PathBuf {
+        let dir = self
+            .scripts
+            .parent()
+            .unwrap()
+            .join("project/.agents/skills/linear/scripts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(
+            fixtures().join("linear-fixture/linear.sh"),
+            dir.join("linear.sh"),
+        )
+        .unwrap();
+        let state = json!({"type": "started", "name": "Verifying"});
+        let nodes: Vec<_> = items
+            .iter()
+            .map(|item| json!({"identifier": item, "description": description, "state": state}))
+            .collect();
+        std::fs::write(
+            dir.join("linear.json"),
+            json!({
+                "issues bulk-get": {"body": {"issues": {"nodes": nodes}}},
+                "graphql BoxItem": {"body": {"issue": {"description": description, "state": state}}},
+                "comments create": comment
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
     fn log(&self, name: &str) -> Vec<String> {
         std::fs::read_to_string(self.scripts.join(name))
             .unwrap_or_default()
@@ -7180,6 +7212,7 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
     world.plant_gh(Value::Object(
         [7, 9, 10].into_iter().map(timeline).collect(),
     ));
+    world.plant_linear(&items, "", None);
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
     for (item, key) in [
@@ -7264,6 +7297,66 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
     assert_eq!(third.failed, None);
     assert_eq!(items.map(|item| closes(&fleet, item)), [1, 0, 1, 1, 1]);
     assert!(std::fs::metadata(marker("KEN-1")).is_err());
+}
+
+/// A finished hosted lane closes with its named merge. An unanswered
+/// tracker comment leaves the evidence gap visible in the watch output.
+#[test]
+fn a_finished_hosted_close_reports_evidence_when_its_tracker_comment_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let item = "KEN-1";
+    let (world, host) = HostedWorld::ssh(dir.path(), &server, &fleet, &[item]);
+    drop(host.lead(item, "claude"));
+    host.leave(item);
+    let mut lane = hosted_pane_lane(&server, item, "gh-1", dir.path()).0;
+    lane["mail_root"] = json!(host.lane_root(item).display().to_string());
+    lane["repo"] = json!("o/r");
+    lane["tracker"] = json!("linear");
+    fleet.set_lanes(vec![lane]);
+    let state = fleet.read();
+    world.plant_gh(json!({
+        "graphql number=7 cursor=": pull_seven_timeline(),
+        "repos/o/r/pulls/7": {"body": {
+            "number": 7, "state": "closed", "title": "work", "body": "## Summary\nWork landed",
+            "merged_at": "2026-01-29T16:30:00Z", "merge_commit_sha": "1111111111111111111111111111111111111111",
+            "head": {"sha": "2222222222222222222222222222222222222222", "ref": "ken-1", "repo": null},
+            "base": {"sha": "1111111111111111111111111111111111111111", "ref": "main"},
+            "author_association": "NONE", "user": null
+        }}
+    }));
+    let description = "## Done when\n\n- [ ] branch proof\n";
+    let tracker_dir = world.plant_linear(
+        &[item],
+        description,
+        Some(json!({"exit": 1, "stderr": "linear-http: write=unconfirmed"})),
+    );
+    lane_driver!(server, fleet, readers, driver);
+    driver.scripts = world.scripts.clone();
+    driver.baseline.apply(Change::Set {
+        kind: "merged".into(),
+        identity: item.into(),
+        value: "o/r#7".into(),
+    });
+    assert!(event_lines(&driver.pass(&state)).is_empty());
+    let closed = driver.pass(&state);
+    assert_eq!(
+        lines(&closed),
+        [
+            "EVENT lane-exited gh-1",
+            "EVENT lane-closed KEN-1",
+            "kept=none",
+            "boxes-unticked cause=evidence-absent boxes=1",
+            "boxes-comment=unknown",
+        ],
+        "{:?}; tracker calls: {}",
+        closed.failed,
+        std::fs::read_to_string(tracker_dir.join("linear.log")).unwrap_or_default()
+    );
+    assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Done);
+    let comments = std::fs::read_to_string(tracker_dir.join("linear-comments.jsonl")).unwrap();
+    assert_eq!(comments.lines().count(), 1);
 }
 
 /// A merged hosted lane read at work is closed once its work left its host:
@@ -7732,6 +7825,7 @@ fn a_finished_hosted_close_uses_the_latest_eligible_merge() {
         "graphql number=7 cursor=": pull_seven_timeline(),
         "graphql number=8 cursor=": earlier,
     }));
+    world.plant_linear(&["KEN-1"], "", None);
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
     let latest = clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
@@ -8373,6 +8467,7 @@ fn a_finished_hosted_close_the_tracker_hold_deferred_is_retried_while_its_line_s
     fleet.set_lanes(vec![one]);
     let state = fleet.read();
     world.plant_gh(json!({"graphql number=7 cursor=": pull_seven_timeline()}));
+    world.plant_linear(&["KEN-1"], "", None);
     lane_driver!(server, fleet, readers, driver);
     driver.now = clock::epoch_secs("2026-09-20T11:30:00Z").unwrap();
     driver.scripts = world.scripts.clone();

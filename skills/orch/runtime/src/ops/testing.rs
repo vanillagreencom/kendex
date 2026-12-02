@@ -258,7 +258,7 @@ pub(super) fn launch_full(item: &str) -> Request {
 
 /// A bare close: no ground stated, so the lane must read exited.
 pub(super) fn close(item: &str) -> Request {
-    Request::CloseOwnedResources(CloseOwnedResources {
+    Request::CloseOwnedResources(Box::new(CloseOwnedResources {
         item: item.into(),
         terminal: None,
         no_landing: None,
@@ -266,7 +266,10 @@ pub(super) fn close(item: &str) -> Request {
         identity: None,
         cycle: None,
         disposed: None,
-    })
+        box_gap: None,
+        box_gap_delivery: None,
+        box_check_delivery: None,
+    }))
 }
 
 pub(super) fn identity(pane: &str, pid: u64) -> LaunchIdentity {

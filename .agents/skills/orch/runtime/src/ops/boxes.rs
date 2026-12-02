@@ -2,22 +2,21 @@
 //! where its lane can no longer: the merged pull request's `## Done-when
 //! evidence` section, the `N: text` lines the lane wrote before merge,
 //! ticks the item's open branch boxes through the linear package's
-//! `issues complete`, whose own rule sets the item's state. The command
-//! refuses any open branch box it is not given, so a box the section gives
-//! no evidence for ticks nothing: one comment on the item names the boxes
-//! with evidence and the boxes without. On a Done item, which no duty reads
-//! again, one comment names any other completion left unsettled. A post-merge
-//! box the verification duty reads met completes through the same command.
+//! `issues complete`. For a named delivery with incomplete evidence, that
+//! command records the proved boxes while preserving the item's state. The
+//! confirmed close reports the remaining boxes. A post-merge box the
+//! verification duty reads met completes through the same command.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host;
+use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::settings::Settings;
-use crate::verify::wire::{Nullable, Pull};
+use crate::verify::wire::{Nullable, PageInfo, Pull};
 use crate::watch::tracker::{Quota, WORKFLOW_ROLES, WorkflowRoles};
 
 /// The heading the lane writes its evidence under, in the pull request
@@ -30,9 +29,9 @@ const BOUND: Duration = Duration::from_secs(120);
 /// Why the close completes the boxes rather than the lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// The lane's worktree or sandbox is gone.
+    /// The close observed that the lane's sandbox was absent.
     SandboxGone,
-    /// The lane ended with its item Done and its sandbox standing.
+    /// The lane ended. The close did not establish sandbox absence.
     LaneEnded,
 }
 
@@ -49,6 +48,8 @@ impl Cause {
 pub struct Merged<'a> {
     pub repo: &'a str,
     pub pr: u64,
+    /// A delivery named on this close can record partial evidence.
+    pub explicit: bool,
 }
 
 /// The item read the completion judges: its description and state.
@@ -72,6 +73,88 @@ struct GotState {
     name: String,
     #[serde(rename = "type")]
     kind: String,
+}
+
+#[derive(Deserialize)]
+struct DescriptionHistory {
+    issue: HistoryIssue,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryIssue {
+    created_at: String,
+    description: String,
+    history: History,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct History {
+    nodes: Vec<HistoryEdit>,
+    page_info: PageInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryEdit {
+    created_at: String,
+    updated_at: String,
+    #[serde(default)]
+    updated_description: Nullable<bool>,
+}
+
+/// Numbered proof is safe to apply only when the complete tracker history
+/// covers the PR's opening and still names the description we numbered.
+fn numbering(
+    settings: &Settings,
+    item: &str,
+    pull: &Pull,
+    merged_at: &str,
+    description: &str,
+) -> Result<(), &'static str> {
+    let Nullable::Present(opened) = &pull.created_at else {
+        return Err("boundary-unread");
+    };
+    let opened: Timestamp = opened.parse().map_err(|_| "boundary-unread")?;
+    let merged: Timestamp = merged_at.parse().map_err(|_| "boundary-unread")?;
+    if opened > merged {
+        return Err("boundary-unread");
+    }
+    let out = run_linear(
+        settings,
+        "description-history",
+        &["issues", "description-history", item],
+    )
+    .map_err(|_| "history-unread")?;
+    if !out.status.success() {
+        return Err("history-unread");
+    }
+    let read: DescriptionHistory =
+        serde_json::from_slice(&out.stdout).map_err(|_| "history-unread")?;
+    let issue = read.issue;
+    let created: Timestamp = issue.created_at.parse().map_err(|_| "boundary-unread")?;
+    if created > opened {
+        return Err("boundary-unread");
+    }
+    if issue.history.page_info.has_next_page {
+        return Err("history-unread");
+    }
+    if issue.description != description {
+        return Err("description-edited");
+    }
+    for edit in issue.history.nodes {
+        let at: Timestamp = edit.created_at.parse().map_err(|_| "history-unread")?;
+        let updated: Timestamp = edit.updated_at.parse().map_err(|_| "history-unread")?;
+        match edit.updated_description {
+            Nullable::Absent => return Err("history-unread"),
+            Nullable::Present(true) if at >= opened || updated >= opened => {
+                return Err("description-edited");
+            }
+            Nullable::Null | Nullable::Present(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// The evidence section's lines by box number, as `--evidence-file`
@@ -120,16 +203,16 @@ fn box_list(boxes: &[u64]) -> String {
         .join(",")
 }
 
-/// What a completion left: settled, with the close's note where one is
-/// owed (`None` for an item already Verifying or Done with no open branch
-/// box, the lane's own completion standing), or boxes left open, with the
-/// one comment the item takes once the lane ends over them. The comment is
-/// never posted here: a close refused over open boxes is asked again, and
-/// a tracker write no repeat may make twice is made by the close that ends
-/// the lane.
+/// The completion's note, if owed, and any gaps the close reports. The
+/// confirmed close posts the comment once it has ended the lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
     Settled(Option<String>),
+    ReportedGap {
+        ticked: Option<String>,
+        note: String,
+        comment: String,
+    },
     Supersession(SupersessionRetry),
     Unsettled {
         note: String,
@@ -143,6 +226,10 @@ impl Completion {
         matches!(
             self,
             Self::Settled(Some(_))
+                | Self::ReportedGap {
+                    ticked: Some(_),
+                    ..
+                }
                 | Self::Supersession(_)
                 | Self::Unsettled {
                     may_have_written: true,
@@ -168,7 +255,16 @@ pub fn complete(
         None => Completion::Settled(None),
         Some(Outcome::Ticked(note)) => Completion::Settled(Some(note)),
         Some(Outcome::Supersession(retry)) => Completion::Supersession(retry),
-        Some(Outcome::Unevidenced { note, comment }) => Completion::Unsettled {
+        Some(Outcome::Unevidenced {
+            ticked,
+            note,
+            comment,
+        }) if merged.explicit => Completion::ReportedGap {
+            ticked,
+            note,
+            comment,
+        },
+        Some(Outcome::Unevidenced { note, comment, .. }) => Completion::Unsettled {
             note,
             comment: Some(comment),
             may_have_written: false,
@@ -272,9 +368,9 @@ enum Outcome {
     /// The boxes ticked.
     Ticked(String),
     Supersession(SupersessionRetry),
-    /// Open boxes the merged pull request gives no evidence for, ticked
-    /// none, with the comment that names them.
+    /// The boxes ticked, if any, and the gaps named in the close comment.
     Unevidenced {
+        ticked: Option<String>,
         note: String,
         comment: String,
     },
@@ -283,6 +379,28 @@ enum Outcome {
         note: String,
         may_have_written: bool,
     },
+}
+
+fn manual_matching(
+    merged: &Merged<'_>,
+    open: &[u64],
+    published: &BTreeMap<u64, String>,
+    reason: &str,
+) -> Outcome {
+    let numbers = box_list(&published.keys().copied().collect::<Vec<_>>());
+    let open = box_list(open);
+    Outcome::Unevidenced {
+        ticked: None,
+        note: format!("boxes-unticked cause=evidence-{reason} boxes={open} manual-match={numbers}"),
+        comment: format!(
+            "## Done-when evidence needs manual matching\n\n\
+             The close could not verify checklist numbering against {}#{} (`{reason}`).\n\n\
+             - Numbered proofs to match manually: {numbers}\n\
+             - Boxes missing proof at the checklist read: {open}\n\n\
+             A box without evidence may already be checked.\n",
+            merged.repo, merged.pr
+        ),
+    }
 }
 
 fn settle(
@@ -353,26 +471,41 @@ fn settle(
         Evidence::Invalid => ("evidence-invalid", BTreeMap::new()),
         Evidence::Lines(lines) => ("evidence-partial", lines),
     };
+    if merged.explicit
+        && !lines.is_empty()
+        && let Err(reason) = numbering(settings, item, &pull, merged_at, &description)
+    {
+        return Some(manual_matching(merged, &open, &lines, reason));
+    }
     let (with, without): (Vec<u64>, Vec<u64>) = open.iter().partition(|b| lines.contains_key(b));
-    if !without.is_empty() {
+    let gap = |ticked| {
+        let action = if !merged.explicit {
+            "`issues complete` ticks every open branch-provable box or none."
+        } else {
+            "The close records the proofs it finds."
+        };
         let comment = format!(
-            "## Done-when boxes left open at close\n\n\
-             The merged pull request {}#{} gives no `{HEADING}` line for box {}, so the close ticked \
-             no box: `issues complete` ticks every open branch-provable box or none.\n\n\
+            "## Done-when evidence missing at close\n\n\
+             The merged pull request {}#{} gives no usable `{HEADING}` line for the listed boxes. {action}\n\n\
              - Boxes with evidence: {}\n\
              - Boxes without evidence: {}\n\n\
+             A box without evidence may already be checked.\n\n\
              ticked-by=close cause={}\n",
             merged.repo,
             merged.pr,
-            box_list(&without),
             box_list(&with),
             box_list(&without),
             cause.word()
         );
-        return Some(Outcome::Unevidenced {
+        Some(Outcome::Unevidenced {
+            ticked,
             note: format!("boxes-unticked cause={word} boxes={}", box_list(&without)),
             comment,
-        });
+        })
+    };
+    let partial = !without.is_empty();
+    if partial && (!merged.explicit || with.is_empty()) {
+        return gap(None);
     }
     let run = match RunDir::create(&settings.state_dir) {
         Ok(run) => run,
@@ -394,13 +527,12 @@ fn settle(
             )
         })
         .collect();
-    let mut args = vec![
-        "issues".to_owned(),
-        "complete".to_owned(),
-        item.to_owned(),
-        "--post-merge-at".to_owned(),
-        merged_at.clone(),
-    ];
+    let mut args = vec!["issues".to_owned(), "complete".to_owned(), item.to_owned()];
+    if partial {
+        args.push("--record-evidence-only".to_owned());
+    } else {
+        args.extend(["--post-merge-at".to_owned(), merged_at.clone()]);
+    }
     if !with.is_empty() {
         let file = run.dir.join("evidence");
         if let Err(e) = run.write(&file, &proof) {
@@ -414,16 +546,40 @@ fn settle(
             "--evidence-file".to_owned(),
             file.display().to_string(),
         ]);
+        if merged.explicit {
+            let snapshot = run.dir.join("description");
+            if let Err(e) = run.write(&snapshot, &description) {
+                return unsettled(&format!(
+                    "boxes-unticked cause=description-snapshot-unwritten error={e}"
+                ));
+            }
+            args.extend([
+                "--expected-description-file".to_owned(),
+                snapshot.display().to_string(),
+            ]);
+        }
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match run_linear(settings, "complete", &args) {
-        Ok(out) if out.status.success() => Some(Outcome::Ticked(format!(
-            "boxes-ticked by=close cause={} boxes={}",
-            cause.word(),
-            box_list(&with)
-        ))),
+        Ok(out) if out.status.success() => {
+            let ticked = format!(
+                "boxes-ticked by=close cause={} boxes={}",
+                cause.word(),
+                box_list(&with)
+            );
+            if partial {
+                gap(Some(ticked))
+            } else {
+                Some(Outcome::Ticked(ticked))
+            }
+        }
         Ok(out) => {
             let stderr = host::stderr_text(&out);
+            if merged.explicit
+                && diagnostic(&stderr, |key| key == "done-when-description-changed").is_some()
+            {
+                return Some(manual_matching(merged, &open, &lines, "description-edited"));
+            }
             match SupersessionRetry::of(&stderr, out.status.code()) {
                 Some(retry) => Some(Outcome::Supersession(retry)),
                 None => Some(Outcome::Unsettled {
@@ -544,6 +700,11 @@ fn completion_note(stderr: &str, code: Option<i32>) -> String {
     )
 }
 
+#[derive(Deserialize)]
+struct CommentReceipt {
+    success: bool,
+}
+
 /// The one comment on the item: `posted`, `failed`, or `unknown` where the
 /// call started and gave no answer or the package reads the write as one
 /// Linear may have applied.
@@ -558,7 +719,13 @@ fn post_comment(settings: &Settings, run: &RunDir, item: &str, text: &str) -> &'
         "comment",
         &["comments", "create", item, "--body-file", &file],
     ) {
-        Ok(out) if out.status.success() => "posted",
+        Ok(out) if out.status.success() => {
+            match serde_json::from_slice::<CommentReceipt>(&out.stdout) {
+                Ok(CommentReceipt { success: true }) => "posted",
+                Ok(CommentReceipt { success: false }) => "failed",
+                Err(_) => "unknown",
+            }
+        }
         Ok(out)
             if host::stderr_text(&out)
                 .lines()

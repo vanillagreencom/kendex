@@ -293,6 +293,7 @@ The members' rules, in the table's order:
 `fleet_log` kinds are `proposal`, `ruling`, `close`, `peer`, `use1`, `cycle`, `token`, `landing-disposed`, `model-switched`, `model-unavailable`, `model-recovery-limit` and `model-recovery-reset`.
 
 - The confirmed close writes `close`, `cycle` and `landing-disposed`. `orch-runtime cycle rollup` writes `cycle`. The model checks write the `model-` kinds.
+- A close with a checklist gap keeps `box_gap` on its intent and confirmed `close` row. Its `note` identifies missing evidence or manual matching. `comment_at_confirmation` is `not-attempted` when the journal confirms the close. The automatic close reports its later comment outcome in its reply.
 - Every other row goes through `state log append`, never a pointer `append`.
 - `state log append` stamps an absent `at`.
 - A given `at` is `YYYY-MM-DDThh:mm:ssZ` and no later than the clock.

@@ -432,7 +432,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    **Linear only from here**, under [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution): the rest of this step runs for a Linear item alone.
 
    - The lane owns completion after the merge.
-   - Where the lane's sandbox is gone, or its item reads Done with the lane ended, the runtime's close completes the item from the PR body's `## Done-when evidence` section.
+   - The runtime's [Lane close](../references/lane-reach.md#lane-close) can recover the lane's recorded proofs from the merged pull request, including a delivery with partial evidence.
    - The overseer owns the remaining post-merge checks on the same item.
 
    Before completion:

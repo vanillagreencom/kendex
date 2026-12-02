@@ -287,7 +287,7 @@ Each cause, its meaning and its action:
 `EVENT merged [PR] [ITEM] [OWNER/REPO]`: a pull request of the lane's item merged, with `[ITEM]` lowercased. The line prints once per merge. A GitHub merge alone does not complete the lane.
 
 - A running item: the lane finishes [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) itself.
-  - Where its worktree or sandbox is gone, the runtime close completes the item's branch boxes from the pull request body's `## Done-when evidence` section ([lane-reach.md § Lane close](lane-reach.md#lane-close)).
+  - The runtime close can record proofs the lane left in the pull request body's `## Done-when evidence` section ([lane-reach.md § Lane close](lane-reach.md#lane-close)).
   - When a merged lane's work has left its host, the watch closes it at its `lane-exited` or `idle-after-return` line, with the merge as the close's `delivery`.
   - A hosted lane with a state record still on its host prints `close-out-owed item=[ITEM] path=[PATH]` under that line. Send the lane a directive to finish [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6 before [presenting results](../workflows/merge-pr.md#6-present-results). Use [Resume Close-out](../workflows/merge-pr.md#resume-close-out) when the handoff is available. If the session exited, send the directive first, then use [Recovery relaunch](lane-directive.md#recovery-relaunch) so the lane reads it from its inbox.
     After the recovered lane confirms close-out, run [`close-lane`](lane-reach.md#lane-close) with the original merged pull request as `delivery`.
@@ -361,6 +361,8 @@ Report a capacity refusal and retry the relaunch when capacity is available.
 ### `lane-closed`
 
 `EVENT lane-closed [ITEM]`: the watch ran the runtime close under [lane-reach.md § Lane close](lane-reach.md#lane-close), for a hosted lane, or for a parked or stopped record the tracker reads ended. Record a hosted close's line under it in the fleet log; [lane-host.md](../schemas/lane-host.md) `close` holds its forms.
+
+A merged delivery with missing evidence adds a `boxes-unticked` detail line with the affected box numbers and a `boxes-comment=` detail line with the tracker comment's result. The detail lines follow the provider's line, including when the tracker comment failed or its result is unknown.
 
 ### `lane-close-refused`
 

@@ -1210,6 +1210,10 @@ pub struct Pull {
     /// Optional (pulls/pulls, `draft`: boolean, not in the required list).
     #[serde(default)]
     pub draft: Optional<bool>,
+    /// The PR's opening time. The close can still report a gap when this
+    /// timestamp is missing from a reply.
+    #[serde(default)]
+    pub created_at: Nullable<String>,
     /// Required, nullable (pulls/pulls, `merged_at`: date-time, null while
     /// unmerged).
     pub merged_at: Nullable<String>,
@@ -1923,7 +1927,7 @@ mod tests {
         catalogue::<Pull>(
             json!({
                 "number": 7, "state": "open", "title": "feat", "body": null, "draft": false,
-                "merged_at": null, "merge_commit_sha": null, "changed_files": 1, "author_association": "NONE",
+                "created_at": "2026-10-01T00:00:00Z", "merged_at": null, "merge_commit_sha": null, "changed_files": 1, "author_association": "NONE",
                 "head": {"sha": "abc", "ref": "feat", "repo": null}, "base": {"ref": "main", "sha": "def"},
                 "user": null
             }),
@@ -1933,6 +1937,7 @@ mod tests {
                 ("title", Required),
                 ("body", Nullable),
                 ("draft", Optional),
+                ("created_at", OptionalNullable),
                 ("merged_at", Nullable),
                 ("merge_commit_sha", Nullable),
                 ("changed_files", Optional),

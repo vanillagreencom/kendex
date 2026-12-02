@@ -1648,8 +1648,12 @@ pub enum Closed {
     /// The lane closed, its harness ended with its sandbox kept, or its
     /// sandbox parked; `line` is the provider's `kept=` or `closed=absent`
     /// line, else `kept=` the item's own archive, `kept=none` with neither,
-    /// and `kept=sandbox` for a sandbox kept.
-    Closed { line: String },
+    /// and `kept=sandbox` for a sandbox kept. `box_notes` reports missing
+    /// evidence and the tracker comment's result.
+    Closed {
+        line: String,
+        box_notes: Vec<String>,
+    },
     /// The provider refused its close; `path` the checkout its
     /// `close-refused path=` line names, `unknown` without one.
     Refused { path: String },
@@ -1796,6 +1800,7 @@ fn closed_of(reply: &Value) -> Closed {
         // The harness ended with its sandbox kept.
         "stopped" => Closed::Closed {
             line: "kept=sandbox".to_owned(),
+            box_notes: Vec::new(),
         },
         "closed" | "parked" => {
             let archive = seen("archive");
@@ -1807,7 +1812,19 @@ fn closed_of(reply: &Value) -> Closed {
             } else {
                 "kept=none".to_owned()
             };
-            Closed::Closed { line }
+            let box_notes = result
+                .and_then(|r| r.get("notes"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|note| {
+                    note.starts_with("boxes-unticked cause=evidence-")
+                        || note.starts_with("boxes-comment=")
+                })
+                .map(str::to_owned)
+                .collect();
+            Closed::Closed { line, box_notes }
         }
         "unconfirmed" if host_close == "refused" => Closed::Refused {
             path: Some(seen("path"))
@@ -2126,15 +2143,17 @@ fn close_once(pass: &Pass, lane: &Lane, reason: &str, out: &mut Produced) -> Opt
     Some(closed)
 }
 
-/// The lines a close prints: `lane-closed` with the
-/// archive line, or `lane-close-refused` with the refused path.
+/// A confirmed close prints its archive line and evidence gaps under
+/// `lane-closed`. A provider refusal prints its path.
 fn say_closed(item: &str, closed: &Closed, out: &mut Produced) {
     match closed {
-        Closed::Closed { line } => {
+        Closed::Closed { line, box_notes } => {
             out.events.push(Event::LaneClosed {
                 item: item.to_owned(),
             });
             out.events.push(Event::Tail(line.clone()));
+            out.events
+                .extend(box_notes.iter().cloned().map(Event::Tail));
         }
         Closed::Refused { path } => {
             out.events.push(Event::LaneCloseRefused {

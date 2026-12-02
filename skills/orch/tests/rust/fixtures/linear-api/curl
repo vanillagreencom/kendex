@@ -80,6 +80,8 @@ case "$operation" in
 CreateComment)
   if ! held "$(jq -r '.variables.input.issueId' <<<"$payload")"; then
     not_found commentCreate
+  elif jq -e '.comment_success == false' "$LINEAR_API_WORLD" >/dev/null; then
+    printf '{"data":{"commentCreate":{"success":false,"comment":null}}}'
   else
     jq -cj --argjson issue "$(issue)" '{data: {commentCreate: {success: true, comment: {
       id: "comment-1", body: .variables.input.body, createdAt: "2026-01-29T16:00:00Z",
@@ -119,6 +121,30 @@ UpdateIssue)
       | .state = ($state // .state)' "$LINEAR_API_WORLD")"
     printf '%s\n' "$world" >"$LINEAR_API_WORLD"
     jq -cjn --argjson issue "$(issue)" '{data: {issueUpdate: {success: true, issue: $issue}}}'
+  fi
+  ;;
+BoxDescriptionHistory)
+  cursor=$(jq -r '.variables.after // ""' <<<"$payload")
+  history=$(jq -ce --arg cursor "$cursor" '
+      if has("history_pages") then .history_pages[$cursor]
+      else {nodes: [], pageInfo: {hasNextPage: false, endCursor: null}} end
+      | objects' "$LINEAR_API_WORLD") || {
+    printf 'upstream unavailable___HTTP_CODE___503'
+    exit 0
+  }
+  if held "$(jq -r '.variables.id' <<<"$payload")"; then
+    response=$(jq -cjn --argjson issue "$(issue)" --argjson history "$history" '
+      {data: {issue: ($issue | {createdAt, description} + {history: $history})}}
+    ')
+    # A tracker edit can land after this snapshot and before completion.
+    if jq -e '.description_after_history | strings' "$LINEAR_API_WORLD" >/dev/null &&
+       jq -e '.pageInfo.hasNextPage == false' <<<"$history" >/dev/null; then
+      world=$(jq -c '.description = .description_after_history | del(.description_after_history)' "$LINEAR_API_WORLD")
+      printf '%s\n' "$world" >"$LINEAR_API_WORLD"
+    fi
+    printf '%s' "$response"
+  else
+    not_found issue
   fi
   ;;
 IssueRefs)

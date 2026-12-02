@@ -54,7 +54,7 @@ Get the issue → dev implements → publication, review and fixes in the order 
   - It grants no prepare, commit, push or merge, and no shared validation slot.
   - Green lanes with the user's merge consent arm auto-merge and own its wait per [merge-pr](workflows/merge-pr.md).
   - A dev test-only validation-ceiling report ends validation.
-  - Lanes tick branch boxes with proving artifacts. Where a lane cannot, the runtime's close ticks them from the PR body's `## Done-when evidence` section.
+  - Lanes tick branch boxes with proving artifacts. When a lane cannot, [Lane close](references/lane-reach.md#lane-close) describes proof recovery and when the overseer must match proofs manually.
   - The overseer ticks a post-merge box only after reading its proving artifacts at their revision and conditions: test output, a screenshot, a measured figure or a deployed screen. A lane summary is no proof.
   - A container closes as [skill-rules](references/skill-rules.md#containers) § Containers states.
   - An outcome to read lives in its own child.

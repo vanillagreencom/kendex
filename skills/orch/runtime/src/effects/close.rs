@@ -67,8 +67,8 @@ pub enum Word {
 /// for `terminal-state`, the notes a step left (`stop-skipped`,
 /// `item-files-kept cause=`, `host-absent mail-status=`, `host-kept kind=
 /// session=`, `merged-unjudged`, the box completion's `boxes-ticked`,
-/// `boxes-unread cause=direct-delivery`, and under a disposal
-/// `cycle-unrecorded cause=`, the open boxes' note and `boxes-comment=`,
+/// `boxes-unread cause=direct-delivery`, missing evidence and
+/// `boxes-comment=`, or a disposed cycle's `cycle-unrecorded cause=`,
 /// and `base-follow refused cause=` where the base checkout could not
 /// follow a recorded landing), and the close transition's effect as
 /// recorded.
@@ -586,34 +586,53 @@ enum Ground {
 }
 
 /// What the close records of the lane's landing: the merge cycle, the
-/// disposal of what it could not record, the notes, and the one comment a
-/// disposal of open boxes posts once the record reads done.
+/// disposal of what it could not record, the notes, and the one comment
+/// about open boxes it posts once the record reads done.
 #[derive(Default)]
 struct Landing {
     cycle: Option<state::CycleRow>,
     disposed: Option<state::LandingDisposal>,
     notes: Vec<String>,
     comment: Option<(String, String)>,
+    box_gap: Option<String>,
+    box_gap_delivery: Option<state::BoxDelivery>,
+    box_check_delivery: Option<state::BoxDelivery>,
 }
 
-/// Why the close completes a merged item's boxes on `ground`, and whether
-/// its tracker read the item Done, or `None` where it completes none: its
-/// worktree or sandbox gone (`gone`, or the merged ground, which the close
-/// takes once the lane's work is over, [`Close::merged_and_done`]), or its
-/// item Done with the lane ended.
-fn boxes_cause(ground: &Ground, gone: bool) -> Option<(boxes::Cause, bool)> {
-    match ground {
-        Ground::Ended("merged") => Some((boxes::Cause::SandboxGone, false)),
-        Ground::Terminal(Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) if gone => Some((boxes::Cause::SandboxGone, true)),
-        Ground::Terminal(Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) => Some((boxes::Cause::LaneEnded, true)),
-        Ground::Terminal(_) | Ground::Exited | Ground::Ended(_) | Ground::Keep(_) => None,
+struct BoxCompletion<'a> {
+    item: Option<&'a str>,
+    delivery: Option<state::BoxDelivery>,
+    result: boxes::Completion,
+}
+
+/// The close repairs branch evidence for a completed item or a lane ended
+/// on its merge. A named PR also supplies the source for other ended lanes.
+/// Only the running route can fall back to a recorded cycle.
+/// Only an observed absent sandbox establishes the sandbox-gone cause.
+fn boxes_cause(
+    ground: &Ground,
+    named_pr: bool,
+    legacy_running: bool,
+    host_absent: bool,
+) -> Option<(boxes::Cause, bool)> {
+    if !(named_pr || legacy_running) {
+        return None;
     }
+    let done = match ground {
+        Ground::Terminal(Terminal {
+            verdict: state::TerminalVerdict::Completed,
+            ..
+        }) => true,
+        Ground::Ended("merged") => false,
+        Ground::Exited | Ground::Ended(_) if named_pr => false,
+        Ground::Terminal(_) | Ground::Exited | Ground::Ended(_) | Ground::Keep(_) => return None,
+    };
+    let cause = if host_absent {
+        boxes::Cause::SandboxGone
+    } else {
+        boxes::Cause::LaneEnded
+    };
+    Some((cause, done))
 }
 
 impl Close<'_> {
@@ -693,7 +712,7 @@ impl Close<'_> {
         let mut notes = Vec::new();
         let ground = self.by_verdict(Ground::Ended("stop-none"), &mut notes)?;
         let session = self.lane.session_id.clone().unwrap_or_default();
-        let mut closed = self.close_on(ground)?;
+        let mut closed = self.close_on(ground, false)?;
         if closed.word == Word::Closed {
             notes.push(format!(
                 "host-kept kind={} session={session}",
@@ -733,6 +752,7 @@ impl Close<'_> {
             CloseMail::Read | CloseMail::AsksOnly => true,
             CloseMail::Unread => false,
         };
+        let mut host_absent = false;
         if !matches!(ground, Ground::Terminal(_)) {
             let mail = if self.keep() {
                 FailedLaunchClose::Ordinary
@@ -741,13 +761,13 @@ impl Close<'_> {
                     .map_err(|unread| self.unread(unread))?
             };
             if matches!(mail, FailedLaunchClose::Ordinary) && asks_read {
-                self.refuse_ask_unless_gone(&mut notes)?;
+                host_absent = self.refuse_ask_unless_gone(&mut notes)?;
             }
         }
         if self.keep() {
             return Ok(self.word(Word::Stopped, Some(LaneStatus::Stopped)));
         }
-        let mut closed = self.close_on(ground)?;
+        let mut closed = self.close_on(ground, host_absent)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
     }
@@ -765,7 +785,7 @@ impl Close<'_> {
         }
         let mut notes = Vec::new();
         let ground = self.by_verdict(Ground::Exited, &mut notes)?;
-        let mut closed = self.close_on(ground)?;
+        let mut closed = self.close_on(ground, false)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
     }
@@ -789,7 +809,7 @@ impl Close<'_> {
         } else {
             self.by_verdict(Ground::Exited, &mut notes)?
         };
-        let mut closed = self.close_on(ground)?;
+        let mut closed = self.close_on(ground, false)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
     }
@@ -825,7 +845,7 @@ impl Close<'_> {
             if !matches!(judged, LaneState::Exited) {
                 self.host_stop(&mut notes)?;
             }
-            let closed = self.close_on(Ground::Keep(Some(park.owed_mark())))?;
+            let closed = self.close_on(Ground::Keep(Some(park.owed_mark())), false)?;
             if closed.word != Word::Stopped {
                 return Ok(closed);
             }
@@ -879,7 +899,7 @@ impl Close<'_> {
         };
         let acts = !matches!(judged, LaneState::Exited) && self.hosted();
         let host_absent = acts && self.refuse_ask_unless_gone(&mut notes)?;
-        let landing = self.landing(&ground, boxes_cause(&ground, host_absent))?;
+        let landing = self.landing(&ground, host_absent, true)?;
         // A sandbox gone asks no provider stop. An ended item's asks the
         // provider nothing more; an open item's keeps its ground, the
         // provider's close answering its sandbox absent and the item's files
@@ -900,8 +920,8 @@ impl Close<'_> {
     }
 
     /// The close on `ground` with the landing its delivery names recorded.
-    fn close_on(&self, ground: Ground) -> Result<Closed> {
-        let landing = self.landing(&ground, None)?;
+    fn close_on(&self, ground: Ground, host_absent: bool) -> Result<Closed> {
+        let landing = self.landing(&ground, host_absent, false)?;
         self.persist(ground, landing)
     }
 
@@ -911,9 +931,10 @@ impl Close<'_> {
     /// because the close is the last reader of their inputs: the record's
     /// confirm deletes the pull request it parked and the item's files leave
     /// with it, and a done record answers a later close at once. So a cycle
-    /// the recorder refuses, or boxes left open, refuse the close with
-    /// nothing moved, unless the request's disposal gives that part up.
-    fn landing(&self, ground: &Ground, boxes: Option<(boxes::Cause, bool)>) -> Result<Landing> {
+    /// the recorder refuses, or a completion that failed, holds the close
+    /// unless the request's disposal gives that part up. Missing evidence
+    /// from a named delivery is reported with the close.
+    fn landing(&self, ground: &Ground, host_absent: bool, legacy_running: bool) -> Result<Landing> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
         let (mut record, mut open) = (false, false);
@@ -947,12 +968,32 @@ impl Close<'_> {
             }
         }
         let mut refresh_primary = false;
-        if let Some((cause, done)) = boxes
-            && let Some((key, completion)) = self.boxes(cause, done, &mut landing.notes)?
+        let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
+        if let Some((cause, done)) = boxes_cause(ground, named_pr, legacy_running, host_absent)
+            && let Some(BoxCompletion {
+                item: key,
+                delivery,
+                result: completion,
+            }) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();
-            match completion {
-                boxes::Completion::Settled(note) => landing.notes.extend(note),
+            let checked = match completion {
+                boxes::Completion::Settled(note) => {
+                    landing.notes.extend(note);
+                    true
+                }
+                boxes::Completion::ReportedGap {
+                    ticked,
+                    note,
+                    comment,
+                } => {
+                    landing.notes.extend(ticked);
+                    landing.box_gap = Some(note.clone());
+                    landing.notes.push(note);
+                    landing.comment = key.map(str::to_owned).zip(Some(comment));
+                    open = disposal.is_some_and(|d| d.of.boxes());
+                    true
+                }
                 boxes::Completion::Supersession(retry) => {
                     return Err(refused(
                         "supersession-unsettled",
@@ -962,9 +1003,13 @@ impl Close<'_> {
                 boxes::Completion::Unsettled { note, comment, .. }
                     if disposal.is_some_and(|d| d.of.boxes()) =>
                 {
+                    if comment.is_some() {
+                        landing.box_gap = Some(note.clone());
+                    }
                     landing.notes.push(note);
                     landing.comment = key.map(str::to_owned).zip(comment);
                     open = true;
+                    false
                 }
                 boxes::Completion::Unsettled { note, .. } => {
                     let mut words = note.split_whitespace();
@@ -977,6 +1022,12 @@ impl Close<'_> {
                         &[("item", self.item()), ("state", state), ("cause", cause)],
                     ));
                 }
+            };
+            if landing.box_gap.is_some() {
+                landing.box_gap_delivery = delivery.clone();
+            }
+            if checked {
+                landing.box_check_delivery = delivery;
             }
         }
         if !matches!(ground, Ground::Keep(_))
@@ -1010,7 +1061,7 @@ impl Close<'_> {
         cause: boxes::Cause,
         done: bool,
         notes: &mut Vec<String>,
-    ) -> Result<Option<(Option<&str>, boxes::Completion)>> {
+    ) -> Result<Option<BoxCompletion<'_>>> {
         if self.who.tracker != "linear" {
             return Ok(None);
         }
@@ -1034,14 +1085,15 @@ impl Close<'_> {
             }
         };
         let Some(repo) = repo.or_else(|| self.who.repo.clone()) else {
-            return Ok(Some((
-                None,
-                boxes::Completion::Unsettled {
+            return Ok(Some(BoxCompletion {
+                item: None,
+                delivery: None,
+                result: boxes::Completion::Unsettled {
                     note: "boxes-unticked cause=repo-missing".to_owned(),
                     comment: None,
                     may_have_written: false,
                 },
-            )));
+            }));
         };
         let item = match self.read.primary_key() {
             Ok(item) => item,
@@ -1049,22 +1101,29 @@ impl Close<'_> {
                 return Ok(None);
             }
             Err(_) if linear_cli_absent(&self.settings.reads.tracker_cli) => {
-                return Ok(Some((
-                    None,
-                    boxes::Completion::Unsettled {
+                return Ok(Some(BoxCompletion {
+                    item: None,
+                    delivery: None,
+                    result: boxes::Completion::Unsettled {
                         note: "boxes-unticked cause=item-unread".to_owned(),
                         comment: None,
                         may_have_written: false,
                     },
-                )));
+                }));
             }
             Err(error) => return Err(error),
         };
-        let merged = boxes::Merged { repo: &repo, pr };
-        Ok(Some((
-            Some(item),
-            boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done),
-        )))
+        let merged = boxes::Merged {
+            repo: &repo,
+            pr,
+            explicit: self.r.delivery.is_some(),
+        };
+        let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
+        Ok(Some(BoxCompletion {
+            item: Some(item),
+            delivery: merged.explicit.then_some(state::BoxDelivery { repo, pr }),
+            result,
+        }))
     }
 
     /// The ground a lane whose work may be over closes on: its item ended
@@ -1474,8 +1533,11 @@ impl Close<'_> {
             disposed,
             notes,
             comment,
+            box_gap,
+            box_gap_delivery,
+            box_check_delivery,
         } = landing;
-        let request = Request::CloseOwnedResources(CloseOwnedResources {
+        let request = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
             item: self.item().to_owned(),
             terminal,
             no_landing,
@@ -1483,7 +1545,13 @@ impl Close<'_> {
             identity: Some(self.r.identity.clone()),
             cycle,
             disposed,
-        });
+            box_gap: box_gap.map(|note| state::CloseBoxGap {
+                note,
+                comment_at_confirmation: "not-attempted".to_owned(),
+            }),
+            box_gap_delivery,
+            box_check_delivery,
+        }));
         let applied =
             super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;
         let effected = super::run(
@@ -1497,10 +1565,12 @@ impl Close<'_> {
         )?;
         let mut closed = self.word(Word::Unconfirmed, Some(self.lane.status));
         closed.notes = notes;
+        let mut confirmed_now = false;
         if let Some(Effected::Recorded(recorded)) = &effected
             && let Report::RecordOutcome(outcome) = &recorded.report
         {
             let intent = &outcome.intent;
+            confirmed_now = outcome.recorded_now && outcome.reconciled.is_none();
             closed.observation = intent.observation.clone();
             closed.status = outcome.lane.as_ref().map(|l| l.status);
             closed.word = match (intent.open(), intent.outcome) {
@@ -1521,7 +1591,8 @@ impl Close<'_> {
         {
             closed.notes.push(format!("base-follow {refused}"));
         }
-        if let Some((item, text)) = comment.filter(|_| closed.word == Word::Closed) {
+        if let Some((item, text)) = comment.filter(|_| confirmed_now && closed.word == Word::Closed)
+        {
             let posted = boxes::post(self.settings, &item, &text);
             closed.notes.push(format!("boxes-comment={posted}"));
         }

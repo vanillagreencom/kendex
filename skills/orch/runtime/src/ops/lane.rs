@@ -439,9 +439,27 @@ pub struct CloseOwnedResources {
     /// confirms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposed: Option<state::LandingDisposal>,
+    /// The checklist gap to report even if a person confirms the close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_gap: Option<state::CloseBoxGap>,
+    /// The named pull request that produced the gap, including a disposed
+    /// attempt whose tracker update could not be confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_gap_delivery: Option<state::BoxDelivery>,
+    /// A completed proof check for a named pull request. With no gap, it
+    /// records that the check found no boxes left to report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_check_delivery: Option<state::BoxDelivery>,
 }
 
 impl CloseOwnedResources {
+    fn recorded_box_delivery(&self) -> Option<state::BoxDelivery> {
+        self.box_gap_delivery
+            .as_ref()
+            .or(self.box_check_delivery.as_ref())
+            .cloned()
+    }
+
     /// The kind the request asks: a no-landing disposition keeps the
     /// sandbox, for its park where it carries one; any other ground ends it.
     fn kind(&self) -> CloseKind {
@@ -2266,6 +2284,8 @@ pub(super) fn close_owned_resources(
         close: Some(ground),
         cycle: r.cycle.clone(),
         disposed: r.disposed.clone(),
+        box_gap: r.box_gap.clone(),
+        box_check_delivery: r.recorded_box_delivery(),
         ..LaneMembers::default()
     }
     .write(&mut intent.extra)?;
@@ -2276,10 +2296,8 @@ pub(super) fn close_owned_resources(
     })
 }
 
-/// A repeated close's landing on the open close it reconciles: a merge
-/// cycle or a disposal the open intent records none of, which the repeat's
-/// request carries (a delivery the first ask named none of), is written on
-/// it, so the close's outcome records it. One the intent records stands.
+/// Attach a missing landing record to the open close. A fresh checklist
+/// check of the same named delivery can also replace or clear its gap.
 fn landing_on_repeat(
     path: &Path,
     doc: &mut Document,
@@ -2289,7 +2307,15 @@ fn landing_on_repeat(
     let mut members = LaneMembers::of(path, intent)?;
     let cycle = members.cycle.is_none() && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
-    if !(cycle || disposed) {
+    let same_check = r.box_check_delivery.as_ref().is_some_and(|incoming| {
+        members
+            .box_check_delivery
+            .as_ref()
+            .is_some_and(|held| held.same_pull(incoming))
+    });
+    let box_gap = (members.box_gap.is_none() && r.box_gap.is_some())
+        || (same_check && members.box_gap != r.box_gap);
+    if !(cycle || disposed || box_gap) {
         return Ok(());
     }
     if cycle {
@@ -2297,6 +2323,10 @@ fn landing_on_repeat(
     }
     if disposed {
         members.disposed = r.disposed.clone();
+    }
+    if box_gap {
+        members.box_gap = r.box_gap.clone();
+        members.box_check_delivery = r.recorded_box_delivery();
     }
     members.write(&mut intent.extra)?;
     let rows = record::array_mut(path, doc, "intents")?;
@@ -3215,6 +3245,9 @@ pub(super) fn record_close_outcome(
                         record::set(lane, "kept_mail", mail);
                     }
                     row["text"] = json!(format!("lane closed; intent {}", intent.id));
+                    if let Some(gap) = &members.box_gap {
+                        row["box_gap"] = serde_json::to_value(gap)?;
+                    }
                     match &members.close {
                         Some(CloseGround::Terminal { verdict, source }) => {
                             row["verdict"] = serde_json::to_value(verdict)?;
@@ -4708,7 +4741,7 @@ mod tests {
         assert_eq!(body.intents.len(), 2);
         assert_eq!(body.lanes[1].status, LaneStatus::Running);
         let before = fs::read_to_string(&path).unwrap();
-        let keep = Request::CloseOwnedResources(CloseOwnedResources {
+        let keep = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
             item: "KEN-4468".into(),
             terminal: None,
             no_landing: Some(NoLanding {
@@ -4721,10 +4754,68 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
-        });
+            box_gap: None,
+            box_gap_delivery: None,
+            box_check_delivery: None,
+        }));
         let err = run(&path, &keep).unwrap_err();
         assert_eq!(err.key(), "close-kind-differs");
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn only_a_check_of_the_same_delivery_replaces_a_held_box_gap() {
+        let original = json!({"repo": "owner/repo", "pr": 7});
+        let old = json!({"note": "boxes-unknown cause=unconfirmed", "comment_at_confirmation": "not-attempted"});
+        let new = json!({"note": "boxes-unticked cause=evidence-partial boxes=2", "comment_at_confirmation": "not-attempted"});
+        for (name, repo, pr, checked, expected) in [
+            ("different pull", "owner/repo", 8, true, &old),
+            ("different repository", "owner/other", 7, true, &old),
+            (
+                "origin without a current check",
+                "owner/repo",
+                7,
+                false,
+                &old,
+            ),
+            (
+                "same delivery with fewer missing boxes",
+                "Owner/Repo",
+                7,
+                true,
+                &new,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            fleet_with(&path, &[record("KEN-W", "running", None)]);
+            let first: Request = serde_json::from_value(json!({
+                "op": "close-owned-resources", "item": "KEN-W",
+                "box_gap": old, "box_gap_delivery": original,
+            }))
+            .unwrap();
+            let id = intend(&path, &first);
+            let delivery = json!({"repo": repo, "pr": pr});
+            let again: Request = serde_json::from_value(json!({
+                "op": "close-owned-resources", "item": "KEN-W",
+                "box_gap": new, "box_gap_delivery": delivery,
+                "box_check_delivery": checked.then_some(delivery.clone()),
+            }))
+            .unwrap();
+            let Report::CloseOwnedResources(asked) = run(&path, &again).unwrap().report else {
+                panic!("{name}: expected a close report");
+            };
+            let Effect::Reconciled { intent } = asked.effect else {
+                panic!("{name}: expected the held close to be reconciled");
+            };
+            assert_eq!(intent.id, id, "{name}");
+            assert_eq!(&intent.extra["box_gap"], expected, "{name}");
+            assert_eq!(
+                &fleet(&path).intents[0].extra["box_gap"],
+                expected,
+                "{name}"
+            );
+        }
     }
 
     /// The live-harness guard: a lane whose recorded harness runs refuses a
@@ -4754,7 +4845,7 @@ mod tests {
         };
         let err = apply_on(&path, &close("KEN-W"), &env(), LOCK, &unreadable).unwrap_err();
         assert_eq!(err.key(), "harness-unreadable");
-        let no_landing = Request::CloseOwnedResources(CloseOwnedResources {
+        let no_landing = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
             item: "KEN-W".into(),
             terminal: None,
             no_landing: Some(NoLanding {
@@ -4767,10 +4858,13 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
-        });
+            box_gap: None,
+            box_gap_delivery: None,
+            box_check_delivery: None,
+        }));
         let err = apply_on(&path, &no_landing, &env(), LOCK, &unreadable).unwrap_err();
         assert_eq!(err.key(), "harness-unreadable");
-        let both = Request::CloseOwnedResources(CloseOwnedResources {
+        let both = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
             item: "KEN-W".into(),
             terminal: Some(Terminal {
                 verdict: TerminalVerdict::Completed,
@@ -4786,7 +4880,10 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
-        });
+            box_gap: None,
+            box_gap_delivery: None,
+            box_check_delivery: None,
+        }));
         let err = apply_on(&path, &both, &env(), LOCK, &kernel(4)).unwrap_err();
         assert_eq!(err.key(), "close-ground-ambiguous");
         assert_eq!(
@@ -4794,7 +4891,7 @@ mod tests {
             before,
             "refusals write nothing"
         );
-        let terminal = Request::CloseOwnedResources(CloseOwnedResources {
+        let terminal = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
             item: "KEN-W".into(),
             terminal: Some(Terminal {
                 verdict: TerminalVerdict::Canceled,
@@ -4805,7 +4902,10 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
-        });
+            box_gap: None,
+            box_gap_delivery: None,
+            box_check_delivery: None,
+        }));
         let Report::CloseOwnedResources(c) = apply_on(&path, &terminal, &env(), LOCK, &kernel(4))
             .unwrap()
             .report
@@ -4866,7 +4966,7 @@ mod tests {
             );
         fs::write(&path, &text).unwrap();
         let before = lane_doc(&path, "KEN-4437");
-        let terminal = Request::CloseOwnedResources(CloseOwnedResources {
+        let terminal = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
             item: "KEN-4437".into(),
             terminal: Some(Terminal {
                 verdict: TerminalVerdict::Completed,
@@ -4877,7 +4977,10 @@ mod tests {
             identity: None,
             cycle: None,
             disposed: None,
-        });
+            box_gap: None,
+            box_gap_delivery: None,
+            box_check_delivery: None,
+        }));
         let id = intend(&path, &terminal);
         run(&path, &outcome(&id, Outcome::Confirmed)).unwrap();
         let after = lane_doc(&path, "KEN-4437");
@@ -4904,7 +5007,7 @@ mod tests {
     #[test]
     fn a_restart_recovery_mark_stands_only_until_a_close_on_another_ground() {
         let closing = |no_landing: Option<&str>, terminal: Option<Terminal>| {
-            Request::CloseOwnedResources(CloseOwnedResources {
+            Request::CloseOwnedResources(Box::new(CloseOwnedResources {
                 item: "KEN-4468".into(),
                 terminal,
                 no_landing: no_landing.map(|reason| NoLanding {
@@ -4917,7 +5020,10 @@ mod tests {
                 identity: None,
                 cycle: None,
                 disposed: None,
-            })
+                box_gap: None,
+                box_gap_delivery: None,
+                box_check_delivery: None,
+            }))
         };
         let closed = |path: &Path, request: &Request| {
             let id = intend(path, request);
