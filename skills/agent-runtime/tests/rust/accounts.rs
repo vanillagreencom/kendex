@@ -1889,12 +1889,12 @@ fn the_billed_verb_names_the_account_a_pi_lane_spends_by_its_models_provider() {
 /// unmeasured` and its claims the fleet's; a key Pi refuses is
 /// `unmeasured` with Pi's status and reason as the `provider-key` refusal;
 /// the request's exclusion and a stated end refuse the root by their words
-/// whatever Pi read, while the owner's exclusion, which governs choices
-/// among accounts alone, leaves the named root to Pi's read; and with no
-/// key read the launch is refused unread, as before any admission.
+/// whatever Pi read, and so does the owner's exclusion unless a person
+/// named the root, which leaves it to Pi's read; and with no key read the
+/// launch is refused unread, as before any admission.
 #[test]
 fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key() {
-    use accounts::ProviderKey;
+    use accounts::{Naming, ProviderKey};
     let today = accounts::today(now());
     let world = World::new(&[
         ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi-owned-out"),
@@ -1912,6 +1912,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             Some(ProviderKey::Ready),
             false,
+            Naming::Judge,
             ("lane", 0, json!("unmeasured"), Value::Null, json!(2)),
         ),
         (
@@ -1919,6 +1920,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             Some(refused("not_ready", "credentials_not_configured")),
             false,
+            Naming::Judge,
             (
                 "unmeasured",
                 5,
@@ -1932,6 +1934,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             Some(refused("invalid", "credentials_invalid")),
             false,
+            Naming::Judge,
             (
                 "unmeasured",
                 5,
@@ -1941,10 +1944,19 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ),
         ),
         (
-            "owner's exclusion",
+            "owner's exclusion, no person naming the root",
             ".pi-owned-out",
             Some(ProviderKey::Ready),
             false,
+            Naming::Judge,
+            ("excluded", 3, Value::Null, Value::Null, json!(2)),
+        ),
+        (
+            "owner's exclusion, a person naming the root",
+            ".pi-owned-out",
+            Some(ProviderKey::Ready),
+            false,
+            Naming::Person,
             ("lane", 0, json!("unmeasured"), Value::Null, json!(2)),
         ),
         (
@@ -1952,6 +1964,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             Some(ProviderKey::Ready),
             true,
+            Naming::Person,
             ("excluded", 3, Value::Null, Value::Null, json!(2)),
         ),
         (
@@ -1959,6 +1972,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-ended",
             Some(ProviderKey::Ready),
             false,
+            Naming::Person,
             ("retired", 3, Value::Null, Value::Null, json!(2)),
         ),
         (
@@ -1966,10 +1980,11 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             None,
             false,
+            Naming::Judge,
             ("unmeasured", 5, Value::Null, Value::Null, Value::Null),
         ),
     ];
-    for (case, base, key, exclude, expected) in rows {
+    for (case, base, key, exclude, naming, expected) in rows {
         let dir = format!("/home/me/{base}");
         let req = PickRequest {
             model: Some("openai/gpt-5".to_owned()),
@@ -1986,7 +2001,8 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             charges: [(dir.clone(), 2)].into_iter().collect(),
             ..FleetFacts::default()
         };
-        let reply = accounts::pick(&[], &req, &facts, &settings, &no_tokens(), now()).reply();
+        let reply =
+            accounts::pick_by(&[], &req, naming, &facts, &settings, &no_tokens(), now()).reply();
         let record = &reply["record"];
         assert_eq!(
             (
@@ -2000,6 +2016,45 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             "{case}: {reply}"
         );
     }
+}
+
+/// A Pi task's pick with no `--account` judges the default Pi root, which
+/// no person named, so the owner's exclusion refuses it though Pi reads its
+/// key ready; the same root given as `--account` is a person's pick and is
+/// taken on Pi's read.
+#[test]
+fn the_default_pi_root_a_pick_takes_unnamed_keeps_the_owners_exclusion() {
+    let mut world = World::new(&[("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi-owned-out")]);
+    world.write_fleet(Vec::new(), None);
+    let root = world.path().join("home/.pi-owned-out");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.display().to_string();
+    write_executable(
+        &world.path().join("bin/pi"),
+        "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"ready\"}'\n",
+    );
+    let window = world.path().join("window-env.json");
+    let window_env = json!({"PATH": tool_path(&[&world.path().join("bin")])});
+    std::fs::write(&window, window_env.to_string()).unwrap();
+    world
+        .env
+        .push(("PI_CODING_AGENT_DIR".to_owned(), root.clone()));
+    let pick = |account: Option<&str>| {
+        let mut command = world.command();
+        command.args(["accounts", "pick", "--harness", "pi"]);
+        command.args(["--native-model", "openai/gpt-5", "--admit-unbilled"]);
+        command.arg(&window).arg("--record").arg(world.fleet_path());
+        if let Some(dir) = account {
+            command.args(["--account", dir]);
+        }
+        World::reply(command)
+    };
+    let unnamed = pick(None);
+    assert_eq!(unnamed["answer"], json!("excluded"), "{unnamed}");
+    assert_eq!(unnamed["exit"], json!(3), "{unnamed}");
+    let given = pick(Some(&root));
+    assert_eq!(given["answer"], json!("lane"), "{given}");
+    assert_eq!(given["record"]["config_dir"], json!(root), "{given}");
 }
 
 /// `lanes --help` § pick's tier 0: a grant, the allowance that expires and
@@ -4213,12 +4268,13 @@ fn a_pi_roots_copilot_login_is_measured_first_and_the_statement_stands_in_where_
     assert_eq!(chosen(&reply), Some(world.dir("mpi")), "{reply}");
 }
 
-/// The owner's exclusion keeps an account from every choice among
-/// accounts, a lane's and an overseer's, whatever its room; a pick that
-/// names it judges its room as any named pick does. A stated end that has
-/// come refuses the account by name too.
+/// The owner's exclusion keeps an account from every pick a caller makes
+/// on its own, a lane's and an overseer's choice and a named read with no
+/// person naming it, whatever its room; a pick a person makes by naming it
+/// (`--account`) judges its room as any named pick does. A stated end that
+/// has come refuses the account by name too.
 #[test]
-fn an_excluded_account_is_skipped_by_every_choice_and_judged_on_its_room_by_name() {
+fn an_excluded_account_is_refused_to_every_pick_but_one_a_person_makes_by_name() {
     let today = accounts::today(now());
     let mut world = World::new(&[
         ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "xclaude,wclaude"),
@@ -4298,6 +4354,17 @@ fn an_excluded_account_is_skipped_by_every_choice_and_judged_on_its_room_by_name
     let wall = world.pick(&named(&world.dir("wclaude"), claude(None)));
     assert_eq!(wall["answer"], json!("walled"), "{wall}");
     assert_eq!(wall["exit"], json!(3));
+    // The account with room read by name with no person naming it, as a
+    // wall resume or a relaunch reads a lane's recorded account.
+    let unasked = accounts::pick(
+        &rows(&[measured("xclaude", 0, 0)], &world.settings),
+        &named("/home/me/.xclaude", claude(None)),
+        &FleetFacts::default(),
+        &world.settings.accounts.get().unwrap(),
+        &no_tokens(),
+        now(),
+    );
+    assert!(matches!(unasked, PickAnswer::Excluded(_)), "{unasked:?}");
     let retired = world.pick(&named(&world.dir("rclaude"), claude(None)));
     assert_eq!(retired["answer"], json!("retired"), "{retired}");
     assert_eq!(retired["record"]["retired"], json!(true));

@@ -19,7 +19,7 @@ use std::time::Duration;
 use agent_runtime::accounts::listing::{Ctx, Provider};
 use agent_runtime::accounts::walk::{self, Ground, Hosted, Scope, WalkRequest, Walked};
 use agent_runtime::accounts::{
-    self, AccountRow, Env, FleetFacts, LOCAL, LocalUsage, PickAnswer, PickRequest,
+    self, AccountRow, Env, FleetFacts, LOCAL, LocalUsage, Naming, PickAnswer, PickRequest,
     ProviderDiagnostic, Roster, TAG, names, wall,
 };
 use agent_runtime::accounts::{batch, cache};
@@ -580,7 +580,13 @@ pub fn walk(
         local_usage: LocalUsage::All,
     };
     let mut pick = |request: &PickRequest, judge_host: Option<&str>| {
-        pick_read(&fleet, judge_host, request, &mut reads.borrow_mut())
+        pick_read(
+            &fleet,
+            judge_host,
+            request,
+            Naming::Judge,
+            &mut reads.borrow_mut(),
+        )
     };
     let req = WalkRequest {
         preference: req.preference.clone().or_else(|| match req.scope {
@@ -799,7 +805,8 @@ fn cloud_repo(
 /// repository rule where one applies, and the judgement over them. An
 /// unread required reading is unjudged with the cause. A local lane
 /// can be placed on its local usage and charges when provider occupancy
-/// goes unread.
+/// goes unread. The pick is the caller's own: an account the request
+/// names that the owner excludes is refused ([`Naming::Judge`]).
 pub fn pick_fleet(
     settings: &Settings,
     fleet_path: &Path,
@@ -817,11 +824,43 @@ pub fn pick_fleet(
         now,
         local_usage: LocalUsage::All,
     };
+    fleet_pick(&fleet, lane_host, req, Naming::Judge)
+}
+
+/// [`pick_fleet`] for a pick a person makes, `lane pick`: an account the
+/// request names is judged on its room though the owner excludes it
+/// ([`Naming::Person`]).
+pub fn pick_by_person(
+    settings: &Settings,
+    fleet_path: &Path,
+    host: &Host,
+    replaces: Option<&str>,
+    req: &PickRequest,
+    now: u64,
+) -> PickAnswer {
+    let fleet = Fleet {
+        settings,
+        path: fleet_path,
+        host,
+        replaces,
+        now,
+        local_usage: LocalUsage::All,
+    };
+    fleet_pick(&fleet, None, req, Naming::Person)
+}
+
+/// One pick for `fleet`, live occupancy read for the launch question.
+fn fleet_pick(
+    fleet: &Fleet,
+    lane_host: Option<&str>,
+    req: &PickRequest,
+    naming: Naming,
+) -> PickAnswer {
     let mut reads = Reads {
         live_occupancy: req.launch(),
         ..Reads::default()
     };
-    pick_read(&fleet, lane_host, req, &mut reads)
+    pick_read(fleet, lane_host, req, naming, &mut reads)
 }
 
 pub(crate) fn pick_account_for_marks(
@@ -839,7 +878,7 @@ pub(crate) fn pick_account_for_marks(
         now,
         local_usage: LocalUsage::Named,
     };
-    pick_read(&fleet, None, req, &mut Reads::default())
+    pick_read(&fleet, None, req, Naming::Judge, &mut Reads::default())
 }
 
 /// The fleet a pick is judged for: its settings, its record, the
@@ -853,11 +892,13 @@ struct Fleet<'a> {
     local_usage: LocalUsage,
 }
 
-/// [`pick_fleet`] over the providers `reads` holds, a walk's own.
+/// [`pick_fleet`] over the providers `reads` holds, a walk's own, for the
+/// caller `naming` says named the account.
 fn pick_read(
     fleet: &Fleet,
     lane_host: Option<&str>,
     req: &PickRequest,
+    naming: Naming,
     reads: &mut Reads,
 ) -> PickAnswer {
     let &Fleet {
@@ -941,9 +982,10 @@ fn pick_read(
             Err(cause) => return PickAnswer::Unjudged { cause },
         };
     }
-    accounts::pick(
+    accounts::pick_by(
         &rows,
         req,
+        naming,
         &facts,
         &accounts,
         &settings.controller.account_tokens,
