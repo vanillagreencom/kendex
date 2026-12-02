@@ -343,7 +343,7 @@ Several deliverables ride one session only in these ways:
 
 - An in-PR bundle root, whose live read reports `in_pr_bundle`, delegated with its children.
 - A leaf issue with an internal checklist.
-- A [joined launch](lane-directive.md#a-joined-launch). The holding lane receives a directive opening `joined item=[ITEM] holder=[HOLDER]`, followed by its widened `Admitted paths:` line where the holder's record renders one ([lane-directive.md § Brief file](lane-directive.md#brief-file) item 1), then the item's brief, and takes the item into its next dev round. A directive opening `unjoined item=[ITEM] holder=[HOLDER]` hands the item back: the holder drops it from its deliverables and takes the `Admitted paths:` line that follows.
+- A [joined launch](lane-directive.md#a-joined-launch). The holding lane receives a directive opening `joined item=[ITEM] holder=[HOLDER]`, followed by its widened `Admitted paths:` line where the holder's record renders one ([lane-directive.md § Brief file](lane-directive.md#brief-file) item 1), then the item's brief. Read the brief before adding the item to a dev round. A brief with a filed review floor takes [lane-launch.md § Lane directive](lane-launch.md#lane-directive)'s unstarted route. A directive opening `unjoined item=[ITEM] holder=[HOLDER]` hands the item back: the holder drops it from its deliverables and takes the `Admitted paths:` line that follows.
 
 Run one composite task per sub-issue.
 

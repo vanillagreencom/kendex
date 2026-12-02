@@ -87,7 +87,7 @@ While the lane status file's `Review:` line reads `pending` for that pull reques
   1. Where it holds, write one comment to a file saying why each decline holds.
   2. Approve the head at once with one `approve-head` request whose `comment_file` names that file, with no Copilot re-review. `approve-head` is the comment's one writer: once the review-reply check passes, it posts the comment as the app, then records and posts the approval.
   3. A comment that did not land approves nothing. Repeat the same request: it reads the comments back, and posts again only after a complete read finds none from the app with that text.
-- `copilot-fallback`: approve the head with `approve-head`, `hold_copilot` `true`, when the lane's own review of it passed with no open blocker. Otherwise direct the lane on what its review left open.
+- `copilot-fallback`: take [§ Fallback approval](#fallback-approval) step 1 when the lane's own review of the head passed with no open blocker. Otherwise direct the lane on what its review left open.
   - On the review call's own notice, judge the lane's review from the lane status file the notice names, in the lane's worktree.
   - The notice's `cause=off` does not say the repository's `PR_COPILOT_REQUESTS` reads `off` now.
   - On approving a head whose notice ends in `cause=refused exit=N`, also send the Jarvis session, while one runs, one notice naming the pull request, the head and that cause.
@@ -118,16 +118,18 @@ The proved-render branch starts no internal review, GitHub agent review or Copil
 
 ## Fallback approval
 
-For a proved quick change whose pull request the overseer app authors, skip `approve-head` and follow the Copilot approval route in [micro.md § 4](../workflows/micro.md#4-arm-and-wait).
+While an overseer-authored quick change still runs at micro, follow the Copilot approval route in [micro.md § 4](../workflows/micro.md#4-arm-and-wait). A tracker item that escaped micro returns here after its internal review.
 
 An `awaiting-stale` line means no approval reached the head within the quiet period. A `refresh-ready` line enters here after § Consumer refresh approval reads a completed classifier result that cannot prove render.
 
 - A pending review line takes § While the lane's review is pending first.
 - A head a `copilot-declined-unchanged` notice names takes that notice's rule instead.
 
-1. When the owning lane's own review of that head passed with no open blocker, approve the head with `approve-head`, `hold_copilot` `true`.
+1. When the owning lane's own review of that head passed with no open blocker, read the pull request's current head and author through `gh api repos/[OWNER/REPO]/pulls/[N]`. Require `.head.sha` to match the reviewed head and read `.user.login`. A failed read or moved head stays unapproved and takes its normal review route.
+   - Read the configured `ORCH_OVERSEER_REVIEW_LOGIN` from the trusted consumer checkout with `orch-env`. Compare the complete login from `.user.login`, including the app's `[bot]` suffix. If the author is that login, keep the PR open and take [§ Independent approval tasks](#independent-approval-tasks).
+   - When the configured app is independent of the author, approve the head with `approve-head`, `hold_copilot` `true`.
    - The base's rules count the app's approval like Copilot's, and no ruleset or setting changes.
-   - Send the Jarvis session, while one runs, one notice naming the pull request and the head.
+   - On an app approval, send the Jarvis session, while one runs, one notice naming the pull request and the head.
 2. Otherwise, use the [Copilot request owner](gates.md#copilot-requests), with `[PR_NUMBER]` set to `[N]` and `[REVIEW_BASE_CHECKOUT]` bound per that reference. Route its answer before any review wait:
    - `fallback`: a consumer workflow can still request Copilot on that head, so step 1's approval keeps `hold_copilot` `true`.
    - `fallback cause=quick`: follow § Notice rules with the current range's `copilot-fallback` notice.
@@ -139,6 +141,26 @@ An `awaiting-stale` line means no approval reached the head within the quiet per
      - When the head's workflow state tier is `micro`, the lane ran no internal review. Approve nothing, and direct the lane to take [micro.md § Escape](../workflows/micro.md#escape) through `/orch small [ISSUE_ID]`, with one internal review round before the fallback approval.
      - The overseer reviews nothing itself on this branch.
    - Any other answer: direct the lane on what its review left open.
+
+## Independent approval tasks
+
+Before asking, complete the reconciliation below for this PR even when it has no task yet. When the PR is open at the reviewed head, GitHub still requires approval and `github.sh check-review-replies [N]` passes, ask the repository owner for an independent eligible reviewer to approve that head in GitHub. Follow [communication-modes.md § Item asks](communication-modes.md#item-asks). Name the PR and full SHA, and pass `--source-ref "independent-approval [OWNER/REPO]#[N] head=[SHA]"` with the item task. Reuse an open task with the same reference. A moved head goes through its own review before a new task is sent.
+
+**Reconcile.** Read `lane-mail pending --item overseer --to owner`. Select task rows whose `source_ref` has the form above. For a PR or task event, select the named PR or ask ID. On a heartbeat, take every matching row. Read each selected PR once, directly by number:
+
+```bash
+gh pr view [N] --repo [OWNER/REPO] --json state,headRefOid,reviewDecision
+```
+
+| Live GitHub result | Task action |
+|---|---|
+| `CLOSED` or `MERGED` | Close the task and report the terminal state. |
+| `OPEN` on a different head | Close the superseded task and name the new head. |
+| `OPEN` on the task's head with `reviewDecision` `APPROVED` | Close the task as approved. |
+| `OPEN` on the task's head with any other decision | Keep the task open. |
+| Unreadable mailbox or PR result | Report the read failure and keep the affected tasks open. |
+
+Close by the resolve-and-notice route in [oversee-events.md § Outside contributions](oversee-events.md#outside-contributions), with the applicable result as the reason. If resolution fails, report it and finish that close before sending a task for the new head. An owner reply, elapsed deadline or missing attention line supplies no GitHub result. GitHub still enforces approval and thread resolution.
 
 ## Use 1 rows
 

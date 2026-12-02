@@ -359,6 +359,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Bind `[REVIEW_BASE_CHECKOUT]` to the consumer base by Gate-mode routing.
    - Run the merge's review call (§ 3). Under `approval`, it also settles the Copilot request of `[PREPARED_HEAD]`.
    - Every merge call re-enters this step, the direct attempt's and the `--auto` arm's alike, so this call runs before each of them.
+   - On a `[MICRO_ENTRY]` run, apply the [micro escape read](../references/gates.md#micro-escape-read) to every review reply for `[MICRO_HEAD]` before holding or routing its verdict. Use `[MICRO_HEAD]` as `[HEAD_SHA]` in the read.
    - Hold as § 3's Copilot hold does. `[HOLD_START]` is the time of the first call before this merge call.
    - This hold is the one before a merge call. It is never the triage's `orch-runtime copilot-wait`.
 

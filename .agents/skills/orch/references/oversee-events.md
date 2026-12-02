@@ -794,6 +794,8 @@ The watch prints each message line at least once. A stop between the print and i
 
 `EVENT owner-ask-resolved [ASK_ID] by=[text|default] id=[ANSWER_ID]`, then the answer: an answer to an owner ask. The owner can answer more than once, each answer with its own id. `by=default` is the recommendation standing for an unanswered deadline.
 
+Read the open ask by `[ASK_ID]` in `lane-mail pending --item overseer --to owner`. A failed read holds this event. A task marked by [copilot-head-notices.md § Independent approval tasks](copilot-head-notices.md#independent-approval-tasks) takes that reconciliation route for this ask ID and skips the close below.
+
 1. Record the ruling per [communication-modes.md § Recording](communication-modes.md#recording).
 2. Once you hold the ruling, close the ask with `lane-mail resolve --item overseer --id [ASK_ID]`.
 3. Send a notice with `--ref [ASK_ID]` naming what stood.
@@ -887,6 +889,8 @@ A refused `write`:
 ### `heartbeat`
 
 `EVENT heartbeat loops=[N] interval=[N]s since=[UTC|none]`, then its body. The `account` and `lane-ended` lines just above it are this pass's: handle them first. Take the body's lines in order.
+
+Before judging launch holds, reconcile open [independent approval tasks](copilot-head-notices.md#independent-approval-tasks). Run this once per heartbeat even when pr-watch reports no attention for the PR, or the PR is absent from the open list.
 
 1. The open pull request lines carry no arm or queue state.
    - Each line gives `idle=` in seconds since GitHub's `updated_at`, and `lane=` and `item=` from the last matching fleet record. `lane=none` means no match. `unread` and `ambiguous` require a fresh reading before judging ownership or age.
@@ -1044,6 +1048,8 @@ A fix, take-over or closure follows only the owner's answer to its one ask, neve
 
 `EVENT pr-watch rc=[N]`, then the reducer's attention lines and its stderr: the GitHub duty's reducer found a new attention key. `.agents/skills/github/scripts/pr-watch.sh --help` says what each kind means; below is what the overseer does. A detail ending in `(QUEUED: dequeue before pushing)` outranks its kind: the lane dequeues before it can push anything.
 
+Before routing the attention lines, reconcile any open [independent approval tasks](copilot-head-notices.md#independent-approval-tasks) for the PRs they name. Use the live read from that route even for a `head-moved` line about an earlier head.
+
 - A `refresh-ready` line takes [copilot-head-notices.md § Consumer refresh approval](copilot-head-notices.md#consumer-refresh-approval) at once.
   - It needs no owning lane and no quiet period.
   - That route owns the proof, review and same-head approval.
@@ -1074,7 +1080,7 @@ Per kind:
     - For a record no lane runs, relaunch the lane into that step through [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch).
   - A `land=lane` record under `ask`: no wake. The lane holds the pull request for § Held merges.
 - `awaiting-stale`: no approval reached the head within the quiet period. Copilot is down, out of credit, or gave no verdict. Apply [copilot-head-notices.md § Fallback approval](copilot-head-notices.md#fallback-approval).
-- `head-moved`: the reduction describes the earlier head. Do nothing; the next pass reads the new head.
+- `head-moved`: the reduction describes the earlier head. After task reconciliation, leave further routing to the next pass's read of the new head.
 - `error`: each line's detail carries its remedy. Follow it. A pull request nothing evaluated is never healthy.
 
 The merge route stays the lane's (§ Lanes merge their own pull requests).

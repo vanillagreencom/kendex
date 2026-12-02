@@ -33,6 +33,8 @@ If a quick change has a pull request, run [merge-pr-restack.md § Unarm at a sto
 
 The run carries neither its branch nor its pull request over. The overseer files the change as a tracker item through [oversee-events.md § File one item alone](oversee-events.md#file-one-item-alone). The input file's `description` holds the directive's text and the captured changes in fenced `diff` blocks.
 
+At [micro.md § Escape](../workflows/micro.md#escape) condition 10, add the exact line `**Review floor**: small` to the input's `## Owner directive (verbatim)` block below the owner's quotation, outside the quotation and the diff fences. The project-management skill preserves that block when it files the item. Read the filed description back and confirm the line before retiring the directive's checkout or launching its replacement. The filed item carries this floor through failed launches and later recovery.
+
 For a quick change, capture the whole scratch edit before filing or cleaning up, even before the first commit:
 
 1. Read `git -C [WT_PATH] status --porcelain`. For any new path Git lists as untracked, run `git -C [WT_PATH] add -N -- [NEW_PATH]...` so the unstaged diff includes it.
@@ -57,6 +59,5 @@ Then:
    1. At condition 4 only, first run `git -C [MAIN_REPO_ROOT] reset --hard`.
    2. Run `git -C [MAIN_REPO_ROOT] checkout [BASE_BRANCH]`.
    3. Run `git -C [MAIN_REPO_ROOT] branch -D [BRANCH]`.
-3. The filed item launches as a lane through [lane-launch.md § Lane directive](lane-launch.md#lane-directive), at the tier § Item Tier there assigns its body. It never launches through micro.md § Escape's tracker-item routes, and never on the control host.
+3. Launch the filed item through [lane-launch.md](lane-launch.md), which reads the filed floor when it selects the tier and the lane. [start-worktree.md § 1](../workflows/start-worktree.md#1-open-the-session) records that floor under the filed item's key on the first launch and on recovery.
 4. The directive's run records no `review_floor`.
-5. A `fallback cause=no-files` on the filed item's lane head is that lane's own condition 9. The lane records it and relaunches under the item's key.

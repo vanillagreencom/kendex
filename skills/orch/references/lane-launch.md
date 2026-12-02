@@ -44,7 +44,7 @@ A tracker item's run that ends at [micro.md](../workflows/micro.md) § Escape or
    - `[HEAD_REF]` is `origin/[BRANCH]` once a pushed branch is fetched, else the local `[BRANCH]` every worktree on this host shares.
    - A hosted lane's unpushed branch exists only on its host, so that lane runs the line with its worktree as `--repo`.
 
-A directed change's run comes back as the item [directed-change.md](directed-change.md) § Escape files, tiered from its body with no `--floor`. A directed run that stops before an escape also takes [directed-change.md § Escape](directed-change.md#escape).
+A directed change's run comes back as the item [directed-change.md § Escape](directed-change.md#escape) files. Where the live body's owner directive block carries the review floor named there, add `--floor small` to the tier call and keep the returned tier. A directed run that stops before an escape also takes that filing route.
 
 ## Shared files
 
@@ -213,9 +213,12 @@ Before each launch, read `.agents/skills/orch/scripts/orch-runtime host resolve`
 - On a hosted fleet every item's work launches as a hosted lane through this directive ([SKILL.md](../SKILL.md) § The Cycle, Item work stays in lanes).
 - A session with no tmux surface reports the queue once and names that surface as the route.
 
+**Filed review floor.** Launch an item with the filed floor from [directed-change.md § Escape](directed-change.md#escape) in its own local or hosted orch lane. Pass over Claude cloud. Wait if the shared-files read finds a holder of its paths or a tie to a lane carrying its blockers. Recheck those holds before every launch attempt.
+
 **The brief.**
 
 - For an implementation phase, the brief is the one § Item Tier assigned, or its `github [OWNER/REPO]#[N]` spelling. Add `Model class: top` with its reason, or `Model class: fast`, only as [Model class](skill-rules.md#model-class) permits.
+- For a filed review floor, put this instruction before the work in the brief. "If this brief arrives as a `joined` directive, leave the item out of your dev rounds and pull request. Confirm the item is unstarted for the overseer's [unjoin route](lane-directive.md#a-joined-launch)." If the locked launch returns `joined`, take that route and wait until the holder releases the paths and clears any blocker tie before trying again. If unjoin refuses, keep the item held and report the refusal.
 - For a `claude-cloud` launch, the brief is the item body and the complete tier line alone, under [skill-rules.md § Coordination](skill-rules.md#coordination) for the session channel; the launch appends the cloud session words.
 - `/orch` slash syntax does nothing in Codex.
   - A Codex CLI lane takes the prose form `Read .agents/skills/orch/SKILL.md and execute the orch start workflow for [ITEM]`.

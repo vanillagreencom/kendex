@@ -78,6 +78,8 @@ Set `[TIER]` to `standard` unless the caller supplied it.
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-route","tier":"[TIER]"}'
    ```
 
+   **Filed review floor.** For a tracker item, use the live description from step 4 or read it now if that step supplied none. Use `linear.sh issues get` for Linear or `gh issue view` for GitHub, under the tracker resolved in step 2. A failed read stops the run. If the owner directive block contains the filed floor defined in [directed-change.md § Escape](../references/directed-change.md#escape), write it with [micro.md § Escape](micro.md#escape)'s `record-route` command under this item key. Keep a wider floor already recorded on the item. A failed write stops the run before a dev or review round starts.
+
 7. **Gate on base freshness.** Every route into a worktree reaches this step, fresh or reused, except a handoff resume (step 3):
 
    ```bash
