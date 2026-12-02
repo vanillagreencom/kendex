@@ -1904,6 +1904,12 @@ pub(super) fn launch_lane(
 /// back to the record ([`kept_root`]).
 const KEPT_ROOT: &str = "kept_mail_root";
 
+/// The failed launch outcome's member a hosted relaunch's own run writes
+/// where it read that it took up the sandbox the record's confirmed root
+/// stands in. Its absence keeps the pending placeholder: an outcome another
+/// process settled, a reconcile's or a close's, read no such answer.
+pub(crate) const SANDBOX_KEPT: &str = "sandbox_kept";
+
 /// The root a relaunch's preparation replaces with its checkout that its
 /// failure can give back: one the record's host confirmed, where the
 /// relaunch runs on that host again, whose `create --relaunch` reuses the
@@ -2868,25 +2874,24 @@ pub(super) fn record_launch_outcome(
             // asked for its harness's start, left no session to write a box
             // there: the record keeps no root and its close reads none
             // ([`Lane::launch_unstarted`]). A relaunch gives back the root
-            // its host confirmed ([`kept_root`]) where its own run read
-            // every host answer and its start did not find the sandbox
-            // gone: a create after `item-unknown` made another sandbox, and
-            // a held step a close settles may have. Every other failure
-            // keeps the placeholder the close reads pending.
+            // its host confirmed ([`kept_root`]) only where the run that
+            // settles its failure read that it took up the sandbox that
+            // root stands in ([`SANDBOX_KEPT`]). Every other failure keeps
+            // the placeholder the close reads pending.
             let unstarted = r
                 .observation
                 .as_ref()
                 .and_then(|o| o.get(state::HARNESS_UNSTARTED))
                 .and_then(Value::as_bool)
                 == Some(true);
-            let sandbox_absent = r
+            let sandbox_kept = r
                 .observation
                 .as_ref()
-                .and_then(|o| o.get("host_start"))
-                .and_then(Value::as_str)
-                == Some(crate::watch::hosted::ITEM_UNKNOWN);
-            let kept = record::field::<String>(path, &intent.extra, KEPT_ROOT)?
-                .filter(|_| intent.outcome == Outcome::NotStarted && !sandbox_absent);
+                .and_then(|o| o.get(SANDBOX_KEPT))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let kept =
+                record::field::<String>(path, &intent.extra, KEPT_ROOT)?.filter(|_| sandbox_kept);
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
@@ -5014,10 +5019,13 @@ mod tests {
         );
     }
 
-    /// A hosted relaunch whose own run failed gives the record back the
-    /// root its host confirmed, so its close reads that box; a relaunch on
-    /// another host, or over a root no host confirmed, leaves the pending
-    /// placeholder.
+    /// A hosted relaunch whose own run failed after reading that it took up
+    /// the sandbox gives the record back the root its host confirmed, so
+    /// its close reads that box. A failure with no such reading (a
+    /// reconcile's or a close's settle, a fresh sandbox after
+    /// `item-unknown` or a list naming no row, an admit that refused the
+    /// create's proof), a relaunch on another host, or one over a root no
+    /// host confirmed leaves the pending placeholder.
     #[test]
     fn a_failed_hosted_relaunch_gives_back_only_the_root_its_host_confirmed() {
         use crate::state::CloseMail;
@@ -5026,10 +5034,11 @@ mod tests {
         const PROVIDER: &str = "/opt/provider";
         const HOST_ROOT: &str = "/srv/sandbox/KEN-H";
         const CHECKOUT: &str = "/w/KEN-H";
-        for (case, confirmed, host, gives_back) in [
-            ("confirmed root, same host", true, PROVIDER, true),
-            ("confirmed root, another host", true, "/opt/other", false),
-            ("unconfirmed root", false, PROVIDER, false),
+        for (case, confirmed, host, sandbox_kept, gives_back) in [
+            ("same host, sandbox kept", true, PROVIDER, true, true),
+            ("same host, no reading", true, PROVIDER, false, false),
+            ("another host", true, "/opt/other", true, false),
+            ("unconfirmed root", false, PROVIDER, true, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
@@ -5048,8 +5057,12 @@ mod tests {
             let Request::RecordOutcome(mut failed) = outcome(&id, Outcome::Failed) else {
                 unreachable!("outcome builds a record-outcome request")
             };
-            failed.observation =
-                Some(json!({"cause": "host-create-failed exit=1 create-failed item=KEN-H"}));
+            let mut observation =
+                json!({"cause": "host-create-failed exit=1 create-failed item=KEN-H"});
+            if sandbox_kept {
+                observation[SANDBOX_KEPT] = json!(true);
+            }
+            failed.observation = Some(observation);
             run(&path, &Request::RecordOutcome(failed)).unwrap();
             let view = lane(&path, "KEN-H");
             assert_eq!(view.status, LaneStatus::Stopped, "{case}");

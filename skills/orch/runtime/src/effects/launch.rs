@@ -970,11 +970,18 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             }
             // A parked lane whose provider holds no sandbox for it resumed
             // nothing: its disk, session and mailbox went with the sandbox.
-            if sandbox.absent {
+            if sandbox.start == Some(hosted::Started::Unknown) {
                 outcome.annotate("host_start", json!(hosted::ITEM_UNKNOWN));
                 route = Route::Fresh {
                     cause: Some("sandbox-absent"),
                 };
+            }
+            if outcome.failed()
+                && sandbox.park.is_some_and(|park| {
+                    sandbox_kept(relaunch, park, sandbox.start, sandbox.admit_refused)
+                })
+            {
+                outcome.annotate(crate::ops::lane::SANDBOX_KEPT, json!(true));
             }
             outcome
         }
@@ -1283,9 +1290,12 @@ struct HostSandbox {
     /// stands from then, whatever later step fails. A list row is no such
     /// answer.
     stands: bool,
-    /// The lane's start answered the item unknown: no kept disk was there
-    /// to resume, and the create made a fresh sandbox.
-    absent: bool,
+    /// The `park=` kind the provider's capabilities declared, once read.
+    park: Option<ParkKind>,
+    /// What the lane's start answered, where one was asked. `item-unknown`
+    /// means no kept disk was there to resume, and the create made a fresh
+    /// sandbox.
+    start: Option<hosted::Started>,
     /// The provider acknowledged a first launch's `create`, asked for this
     /// item and repository with no `--relaunch` and after no `start`: it
     /// answered or accepted a preparation. A relaunch's create reuses the
@@ -1295,6 +1305,31 @@ struct HostSandbox {
     /// a session may have run. A failure before it ran none
     /// ([`state::HARNESS_UNSTARTED`]).
     harness_asked: bool,
+    /// The provider refused the create's proof at `admit`: the sandbox it
+    /// read may not be the one the create answered for.
+    admit_refused: bool,
+}
+
+/// Whether a relaunch's own run read that it took up the sandbox the
+/// record's confirmed root stands in, so its failure gives that root back
+/// ([`SANDBOX_KEPT`](crate::ops::lane::SANDBOX_KEPT)). A start answering
+/// `sandbox-started` took it up; so did a `create --relaunch` asked of a
+/// `park=none` provider, whose sandbox never stops. A start answering
+/// `item-unknown`, or a `park=verb` list naming no row, asks a create that
+/// makes another sandbox, and an admit that refused the create's proof read
+/// a sandbox that may not be the one taken up.
+fn sandbox_kept(
+    relaunch: bool,
+    park: ParkKind,
+    start: Option<hosted::Started>,
+    admit_refused: bool,
+) -> bool {
+    !admit_refused
+        && match start {
+            Some(hosted::Started::Up) => true,
+            Some(hosted::Started::Unknown) => false,
+            None => relaunch && park == ParkKind::None,
+        }
 }
 
 /// A hosted lane: the provider's `create` (and `wait`), the launch record
@@ -1390,17 +1425,17 @@ fn hosted_launch(
                     Err(cause) => return failed(operation, &format!("host-list-failed {cause}")),
                 },
             });
+    sandbox.park = Some(caps.park);
     if starts {
         operation.record_phase(Phase::Preparing {
             step: HOST_START.to_owned(),
             at: provider.to_owned(),
         })?;
-        match hosted::start(&scripts, provider, &r.item) {
+        let started = hosted::start(&scripts, provider, &r.item);
+        sandbox.start = started.as_ref().ok().copied();
+        match started {
             Ok(hosted::Started::Up) => sandbox.stands = true,
-            Ok(hosted::Started::Unknown) => {
-                sandbox.absent = true;
-                relaunch = false;
-            }
+            Ok(hosted::Started::Unknown) => relaunch = false,
             Err(hosted::Asked::Failed(cause)) => {
                 return failed(operation, &format!("host-start-failed {cause}"));
             }
@@ -1565,6 +1600,7 @@ fn hosted_launch(
     // every hosted launch starts the harness fresh and the context
     // continues through the handoff record.
     sandbox.harness_asked = true;
+    let admit_refused = &mut sandbox.admit_refused;
     let mut outcome = match client {
         Client::Window => {
             let target = Target::new(&run.settings.engine.harness_binaries, harness)?;
@@ -1584,6 +1620,7 @@ fn hosted_launch(
                 |_| match &created.proof {
                     Some(proof) => {
                         hosted::admit(&scripts, provider, &r.item, proof).map_err(|cause| {
+                            *admit_refused = true;
                             agent_runtime::Error::refused(
                                 "host-admit-failed",
                                 &[("item", &r.item), ("cause", &cause)],
@@ -1606,6 +1643,7 @@ fn hosted_launch(
             &created,
             &command,
             session_rows_at_launch,
+            admit_refused,
         )?,
     };
     if created.unrebased {
@@ -1928,6 +1966,7 @@ fn detached_launch(
     created: &hosted::Created,
     command: &LaunchCommand,
     session_rows_at_launch: Option<usize>,
+    admit_refused: &mut bool,
 ) -> Result<EffectOutcome> {
     operation.record_phase(Phase::Preparing {
         step: HOST_EXEC.to_owned(),
@@ -1936,6 +1975,7 @@ fn detached_launch(
     if let Some(proof) = &created.proof
         && let Err(cause) = hosted::admit(scripts, provider, item, proof)
     {
+        *admit_refused = true;
         return Ok(operation.settle(
             Word::Failed,
             json!({"cause": "host-admit-failed", "detail": cause}),
@@ -3627,6 +3667,30 @@ mod tests {
                 got.as_ref().map(|r| r.as_ref().ok()),
                 read.map(Some),
                 "{read_prefix:?}"
+            );
+        }
+    }
+
+    /// A relaunch's failure gives the record's confirmed root back only
+    /// where its own run read that it took up the sandbox that root stands
+    /// in; a fresh sandbox or a refused proof keeps the root pending.
+    #[test]
+    fn a_relaunch_keeps_its_sandbox_only_on_a_reading_that_took_it_up() {
+        use ParkKind::{None as Never, Verb};
+        use hosted::Started::{Unknown, Up};
+        for (case, relaunch, park, start, admit_refused, kept) in [
+            ("sandbox-started", true, Verb, Some(Up), false, true),
+            ("park=none", true, Never, None, false, true),
+            ("item-unknown", true, Verb, Some(Unknown), false, false),
+            ("list no row", true, Verb, None, false, false),
+            ("admit refused", true, Verb, Some(Up), true, false),
+            ("admit refused, park=none", true, Never, None, true, false),
+            ("first launch", false, Never, None, false, false),
+        ] {
+            assert_eq!(
+                sandbox_kept(relaunch, park, start, admit_refused),
+                kept,
+                "{case}"
             );
         }
     }

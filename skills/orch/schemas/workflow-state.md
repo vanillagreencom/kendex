@@ -385,7 +385,9 @@ The members' rules, in the table's order:
 - A launch over an existing record clears `mail_root_confirmed` and sets `mail_root` to the request's checkout during preparation.
 - A confirmed launch with a provider-backed mailbox sets `mail_root_confirmed` to `true` when its outcome names a root. Without confirmation, a root matching `checkout` is pending.
 - A failed launch sets `mail_root` to `null` only where it writes `unstarted`.
-- A failed relaunch on the host that confirmed the record's root gives back that root and `mail_root_confirmed`, unless its start answered `item-unknown` or a close settled it after a held step.
+- A failed relaunch on the host that confirmed the record's root gives back that root and `mail_root_confirmed` only where its own run read that it took up the sandbox the root stands in.
+  - That reading is a `start` answering `sandbox-started`, or a `create --relaunch` asked of a `park=none` host, with no later `admit` refusing the create's proof.
+  - A failure a reconcile or a close settles carries no such reading, and neither does one whose create made a fresh sandbox after `item-unknown` or a `list` naming no row.
 - Every other failed launch keeps the pending root.
 - `checkout`: the checkout a hosted lane launched from.
 - `checkout_common`: the canonical common git folder admission read from the checkout at `mail_root`.
