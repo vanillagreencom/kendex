@@ -72,7 +72,6 @@ pub(crate) use grants::{linked_seats, writable_beside_checkout};
 pub use lane_operation::follow_base;
 pub(crate) use launch::start_brief;
 
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::harness::Harness;
@@ -107,8 +106,6 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
 struct Run<'a> {
     engine: agent_runtime::effects::Run<'a>,
     settings: &'a Settings,
-    /// The same close can read mail first in preflight and then in its effect.
-    mail_start_attempted: Cell<bool>,
 }
 
 impl<'a> Run<'a> {
@@ -122,7 +119,6 @@ impl<'a> Run<'a> {
         Ok(Run {
             engine: engine_run(path, settings, fleet_reach(settings)?, env, locking, clock),
             settings,
-            mail_start_attempted: Cell::default(),
         })
     }
 
@@ -478,7 +474,7 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
         // A repeated request found an open intent: reconcile it rather than
         // start a second effect.
         Effect::Reconciled { intent } => {
-            let Reconciled { applied, stale, .. } = reconcile_intent(run, &intent.id)?;
+            let Reconciled { applied, stale, .. } = reconcile_intent(run, &intent.id, None)?;
             // A close whose reconcile still reads a stop to run, the
             // recorded identity live and unchanged or a recorded pane
             // present, is a stop never completed. The request asked for that
@@ -488,7 +484,9 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
                 let outcome = match request {
                     // The stop this request reruns takes the reconcile's stale
                     // readings: one request counts each identity once.
-                    Request::CloseOwnedResources(_) => Some(close_effect(run, intent, &stale)?),
+                    Request::CloseOwnedResources(_) => {
+                        Some(stop::stop_effect(run, &intent.id, &stale)?)
+                    }
                     Request::LaunchLane(_) => None,
                     Request::RequestTransfer(_)
                     | Request::StartController(_)
@@ -546,7 +544,7 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
     };
     let outcome = match request {
         Request::LaunchLane(r) => launch::launch_effect(run, &intent, r),
-        Request::CloseOwnedResources(_) => close_effect(run, &intent, &[]),
+        Request::CloseOwnedResources(_) => stop::stop_effect(run, &intent.id, &[]),
         Request::RequestTransfer(_) | Request::StartController(_) | Request::StopController(_) => {
             unreachable!("a controller request's effect is the hand-over's")
         }
@@ -603,7 +601,6 @@ pub fn run_job(
     let run = Run {
         engine: engine_run(path, settings, reach, env, locking, clock),
         settings,
-        mail_start_attempted: Cell::default(),
     };
     with_controller(&run, |ctl| {
         agent_runtime::controller::run::run_job(ctl, intent_id)
@@ -682,14 +679,6 @@ fn stop_route_open(applied: &Applied) -> bool {
         || read("close_out").as_deref() == Some("owed")
 }
 
-fn close_effect(run: &Run<'_>, intent: &Intent, stale: &[Identity]) -> Result<EffectOutcome> {
-    if intent.extra.contains_key(ops::lane::DONE_SANDBOX) {
-        let current = read_intent(run.engine.path, &intent.id)?;
-        return lane_operation::done_sandbox_close(run, &current, true);
-    }
-    stop::stop_effect(run, &intent.id, stale)
-}
-
 /// A close asked for over an open launch intent. The launch
 /// is reconciled first: an outcome of its own leaves the lane as any close
 /// finds it. One still unconfirmed with its pane present is closed `failed`
@@ -711,7 +700,7 @@ fn supersede_launch(
     close: &ops::CloseOwnedResources,
     launch_id: &str,
 ) -> Result<Applied> {
-    let reconciled = reconcile_intent(run, launch_id)?;
+    let reconciled = reconcile_intent(run, launch_id, None)?;
     let Report::RecordOutcome(launch) = &reconciled.applied.report else {
         unreachable!("record-outcome returns its own report")
     };
@@ -1032,9 +1021,11 @@ pub fn reconcile(
     let run = Run::new(path, settings, env, locking, clock)?;
     let mut reconciled = Vec::new();
     let mut refused = Vec::new();
+    let mut listings = stop::HostListings::new();
     for intent in fleet(path)?.intents {
         let outcome = if intent.open() {
-            reconcile_intent(&run, &intent.id).map(|outcome| Some(outcome.applied))
+            reconcile_intent(&run, &intent.id, Some(&mut listings))
+                .map(|outcome| Some(outcome.applied))
         } else {
             lane_operation::finish_abandoned_hosted_job(&run, &intent).map(|_| None)
         };
@@ -1100,7 +1091,11 @@ struct Reconciled {
     deferred: bool,
 }
 
-fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
+fn reconcile_intent(
+    run: &Run,
+    intent_id: &str,
+    listings: Option<&mut stop::HostListings>,
+) -> Result<Reconciled> {
     let mut intent = read_intent(run.engine.path, intent_id)?;
     if intent.op.on_controller() {
         return with_controller(run, |ctl| {
@@ -1183,11 +1178,7 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
             launch::reconcile_launch(run, &intent)?
         }
         agent_runtime::intent::EffectOp::CloseResources => {
-            if intent.extra.contains_key(ops::lane::DONE_SANDBOX) {
-                lane_operation::done_sandbox_close(run, &intent, false)?
-            } else {
-                stop::reconcile_close(run, &intent)?
-            }
+            stop::reconcile_close(run, &intent, listings)?
         }
         agent_runtime::intent::EffectOp::RequestTransfer
         | agent_runtime::intent::EffectOp::StartController

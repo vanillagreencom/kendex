@@ -58,6 +58,10 @@ pub struct LaneObligationRecord {
     pub standing: Vec<LaneObligation>,
     #[serde(default)]
     pub discharged: Vec<LaneDischarged>,
+    /// The provider sandbox this close may have started to read its mailbox.
+    /// Keep the duty until its compute stops again or teardown confirms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_power: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub revision: u64,
 }
@@ -76,7 +80,9 @@ impl LaneObligationRecord {
     /// Whether the two records hold the same set: everything but the
     /// revision the store assigns.
     fn same_set(&self, other: &LaneObligationRecord) -> bool {
-        self.standing == other.standing && self.discharged == other.discharged
+        self.standing == other.standing
+            && self.discharged == other.discharged
+            && self.mail_power == other.mail_power
     }
 
     /// The reason the close kept the lane's worktree, where its worktree

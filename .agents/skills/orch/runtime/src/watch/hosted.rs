@@ -31,7 +31,6 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -504,6 +503,7 @@ pub(crate) fn admit(
 pub(crate) enum HostOwnership {
     Unstarted(SandboxProof),
     Started,
+    Legacy,
     Absent,
     Refused,
     Foreign(String),
@@ -574,7 +574,10 @@ fn parse_ownership(text: &str, item: &str, repo: &str) -> Option<HostOwnership> 
                     SandboxProof::parse(fields.get("proof")?)?;
                     return Some(HostOwnership::Started);
                 }
-                ("yes", "unknown") => return Some(HostOwnership::Refused),
+                ("yes", "unknown") => {
+                    SandboxProof::parse(fields.get("proof")?)?;
+                    return Some(HostOwnership::Legacy);
+                }
                 _ => return None,
             }
             SandboxProof::parse(fields.get("proof")?).map(HostOwnership::Unstarted)
@@ -1237,11 +1240,13 @@ pub fn lists_item(
 
 /// A done lane can pay for a disk even after its fleet charge was removed.
 /// Match the key and its recorded repository before asking for teardown.
-pub(crate) fn done_sandbox_listed(scripts: &Path, lane: &Lane) -> Result<bool, String> {
-    let listing = listing(scripts, host_of(lane))?;
-    let mut matches = listed_rows(&listing, &lane.item);
-    let Some((name, state)) = matches.next() else {
-        return Ok(false);
+pub(crate) fn lane_sandbox<'a>(
+    listing: &'a str,
+    lane: &Lane,
+) -> Result<Option<(&'a str, &'a str)>, String> {
+    let mut matches = listed_rows(listing, &lane.item);
+    let Some((name, state, sandbox)) = matches.next() else {
+        return Ok(None);
     };
     if state.is_empty()
         || matches.next().is_some()
@@ -1256,7 +1261,7 @@ pub(crate) fn done_sandbox_listed(scripts: &Path, lane: &Lane) -> Result<bool, S
     {
         return Err("sandbox-list-ownership-unproved".to_owned());
     }
-    Ok(true)
+    Ok(Some((state, sandbox)))
 }
 
 /// The provider's plain `list` reply, read once so a caller judging several
@@ -1275,19 +1280,23 @@ pub fn listing(scripts: &Path, host: &str) -> std::result::Result<String, String
 pub fn listed_in(listing: &str, item: &str) -> Option<String> {
     listed_rows(listing, item)
         .next()
-        .map(|(_, state)| state.to_owned())
+        .map(|(_, state, _)| state.to_owned())
 }
 
-fn listed_rows<'a>(listing: &'a str, item: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
+fn listed_rows<'a>(
+    listing: &'a str,
+    item: &str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
     let suffix = format!("/{}", item.to_ascii_lowercase());
     listing.lines().filter_map(move |row| {
         let mut fields = row.split('\t');
         let name = fields.next().unwrap_or("");
         let state = fields.next().unwrap_or("");
+        let sandbox = fields.nth(1).unwrap_or("");
         (state != "available"
             && !TORN_DOWN.contains(&state)
             && name.to_ascii_lowercase().ends_with(&suffix))
-        .then_some((name, state))
+        .then_some((name, state, sandbox))
     })
 }
 
@@ -1303,6 +1312,8 @@ pub(crate) enum Unread {
     /// The provider lists no sandbox for the item, or one torn down: the box
     /// went with it, and nothing is left to read.
     Gone { cause: String },
+    /// A close mailbox was unreadable and the provider lists its compute stopped.
+    Stopped { cause: String, sandbox: String },
     /// Any other failure, its sandbox standing or its list failed.
     Failed { cause: String },
 }
@@ -1350,41 +1361,32 @@ impl Unread {
     }
 }
 
-/// A full close can bring its stopped sandbox back only to read its mail.
-/// The ask guard and final mail drain share one allowance per close.
+/// Read the mailbox and, on failure, its sandbox's presence. Only the
+/// persisted close operation can recover a stopped sandbox.
 pub(crate) fn read_close_mail<T>(
     scripts: &Path,
-    host: &str,
-    item: &str,
-    start_attempted: Option<&Cell<bool>>,
-    mut read: impl FnMut() -> Result<T, Unread>,
+    lane: &Lane,
+    read: impl FnOnce() -> Result<T, Unread>,
 ) -> Result<T, Unread> {
     let unread = match read() {
-        Err(unread @ Unread::Failed { .. }) => unread,
+        Err(Unread::Failed { cause }) => cause,
         answer => return answer,
     };
-    let listed = lists_item(scripts, host, item);
-    if matches!(&listed, Ok(Some(state)) if state == "stopped")
-        && start_attempted.is_some_and(|attempted| !attempted.replace(true))
-    {
-        match start(scripts, host, item) {
-            Ok(Started::Up) => return read(),
-            Ok(Started::Unknown) => {
-                return Err(Unread::Failed {
-                    cause: format!("start {ITEM_UNKNOWN} item={item}"),
-                });
-            }
-            Err(Asked::Failed(cause)) if cause.starts_with(BUSY) => {
-                return Err(Unread::Busy { step: "start" });
-            }
-            Err(Asked::Failed(cause) | Asked::Unknown(cause)) => {
-                return Err(Unread::Failed {
-                    cause: format!("start: {cause}"),
-                });
-            }
+    let listing = listing(scripts, host_of(lane));
+    let listed = listing
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|rows| lane_sandbox(rows, lane));
+    let listed = match listed {
+        Ok(Some(("stopped", sandbox))) => {
+            return Err(Unread::Stopped {
+                cause: format!("listed=stopped {unread}"),
+                sandbox: sandbox.to_owned(),
+            });
         }
-    }
-    Err(unread.listed(|| listed))
+        other => other.map(|row| row.map(|(state, _)| state.to_owned())),
+    };
+    Err(Unread::Failed { cause: unread }.listed(|| listed))
 }
 
 /// Leads with the stable key a caller reads: `host-busy step=STEP`,
@@ -1394,7 +1396,9 @@ impl std::fmt::Display for Unread {
         match self {
             Unread::Busy { step } => write!(f, "{BUSY} step={step}"),
             Unread::Gone { cause } => write!(f, "{} {cause}", state::HOST_ABSENT),
-            Unread::Failed { cause } => write!(f, "mail-read-failed {cause}"),
+            Unread::Stopped { cause, .. } | Unread::Failed { cause } => {
+                write!(f, "mail-read-failed {cause}")
+            }
         }
     }
 }
@@ -3185,7 +3189,7 @@ fn refused_handoff(pass: &Pass, lane: &Lane, fields: String) -> Result<HandoffRe
         .listed(|| lists_item(pass.scripts, host_of(lane), &lane.item));
     match unread {
         Unread::Gone { .. } => Ok(HandoffReading::None),
-        Unread::Failed { cause } => Err(cause),
+        Unread::Stopped { cause, .. } | Unread::Failed { cause } => Err(cause),
         Unread::Busy { .. } => Err(format!("cause={unread}")),
     }
 }
@@ -3692,7 +3696,7 @@ mod tests {
             ),
             (
                 "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=yes started=unknown",
-                Some(HostOwnership::Refused),
+                Some(HostOwnership::Legacy),
             ),
             (
                 "ownership item=KEN-H repo=o/r proof=sandbox-a.bad handed=yes started=no",
