@@ -3950,26 +3950,46 @@ with open(sys.argv[1], "ab") as out:
 
     def test_forward_cadence_and_answer_event_restart(self):
         self.settings.update(JARVIS_MAIN_HOST="main.example:/srv/home")
+        now = 1800000000
+
+        def stamp(age):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
+
         class Submitted:
             def submit(self, work, *args):
                 return Future()
+
+        cases = (
+            ("stale read", [{"state": "read", "delivered_at": stamp(3600)}], 60),
+            ("empty", [], 60),
+            ("queued", [{"state": "queued", "queued_at": stamp(1)}], 60),
+            ("recent delivered", [{"state": "delivered", "delivered_at": stamp(1)}], 5),
+            ("recent read", [{"state": "read", "delivered_at": stamp(59)}], 5),
+            ("delivery one minute ago", [{"state": "delivered", "delivered_at": stamp(60)}], 60),
+            ("recent retry", [{"state": "read", "delivered_at": stamp(3600)},
+                              {"state": "delivered", "queued_at": stamp(3600), "delivered_at": stamp(1)}], 5),
+            ("absent delivery time", [{"state": "read"}], 60),
+            ("null delivery time", [{"state": "read", "delivered_at": None}], 60),
+            ("malformed delivery time", [{"state": "read", "delivered_at": "invalid"}], 60),
+            ("future delivery time", [{"state": "delivered", "delivered_at": stamp(-1)}], 60),
+        )
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
-            for states, interval in (([], 60), (["queued"], 60), (["delivered"], 5),
-                                     (["read", "queued"], 5)):
-                watch = self.watch()
-                status = json.dumps({"requests": [{"state": state} for state in states]})
-                with patch.object(self.module, "checked", side_effect=["", status]):
-                    result = watch.forward()
-                self.assertEqual(result, ("", interval, (None, None, None)))
-                watch.next_relay = 1000
-                # Completion can be delayed beyond submission; queued retries
-                # get their full minute rather than a stale submission deadline.
-                watch.next_forward = 60
-                watch.forward_pending = Future()
-                watch.forward_pending.set_result(result)
-                watch._poll(Submitted(), Future(), 100)
-                self.assertEqual(watch.next_forward, 100 + interval)
-                self.assertIsNone(watch.forward_pending)
+            for case, requests, interval in cases:
+                with self.subTest(case=case):
+                    watch = self.watch()
+                    status = json.dumps({"requests": requests, "reachable": True, "checked_at": stamp(0)})
+                    with patch.object(self.module, "checked", side_effect=["", status]), \
+                            patch.object(self.module.time, "time", return_value=now):
+                        result = watch.forward()
+                    self.assertEqual(result, ("", interval, (True, None, stamp(0))))
+                    watch.next_relay = 1000
+                    # A delayed completion gets a fresh scheduling deadline.
+                    watch.next_forward = 60
+                    watch.forward_pending = Future()
+                    watch.forward_pending.set_result(result)
+                    watch._poll(Submitted(), Future(), 100)
+                    self.assertEqual(watch.next_forward, 100 + interval)
+                    self.assertIsNone(watch.forward_pending)
             block = "EVENT forward-answer request=vgs-audit:r key=forward-k answer=answer-id\n"
             watch.accept_forward(block)
             self.watch().accept_forward(block)
