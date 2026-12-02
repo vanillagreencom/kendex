@@ -503,8 +503,9 @@ mod push {
         );
     }
 
-    #[test]
-    fn review_checkpoint_refuses_a_worktree_origin_override_before_sending() {
+    // A checkout-relative origin resolves to the same repository from these
+    // siblings, even though Git runs from a different directory in each.
+    fn checkpoint_repo_with_sibling_worktree() -> Repo {
         let mut repo = Repo::new("KEN-1", "");
         let sibling = repo.root.join("ken-1");
         git(
@@ -518,6 +519,91 @@ mod push {
         );
         repo.wt = sibling;
         repo.record(json!({}));
+        repo
+    }
+
+    #[test]
+    fn review_checkpoint_recovers_from_an_unavailable_local_origin() {
+        for spelling in [
+            "absolute",
+            "relative",
+            "file",
+            "empty-mount",
+            "implicit-git",
+        ] {
+            let repo = checkpoint_repo_with_sibling_worktree();
+            let original = repo.root.join("origin.git");
+            let origin = if spelling == "file" {
+                let path = repo.root.join("origin space.git");
+                fs::rename(&original, &path).unwrap();
+                path
+            } else {
+                original
+            };
+            let parked = repo.root.join("origin-offline.git");
+            let url = match spelling {
+                "relative" => "../origin.git".to_owned(),
+                "file" => format!(
+                    "file://localhost{}",
+                    origin.to_str().unwrap().replace(' ', "%20")
+                ),
+                "implicit-git" => repo.root.join("origin").to_str().unwrap().to_owned(),
+                _ => origin.to_str().unwrap().to_owned(),
+            };
+            git(&repo.main, &["remote", "set-url", "origin", &url]);
+            let push_urls = ["remote", "get-url", "--push", "--all", "origin"];
+            assert_eq!(git(&repo.main, &push_urls), url);
+            assert_eq!(git(&repo.wt, &push_urls), url);
+            let id = marked_round(&repo, &repo.head());
+            let head = commit(&repo.wt, "feature", "round fix\n", "apply the round's fix");
+            checkpoint_receipt(&repo, &id, &head);
+            let branch = format!("recovery/ken-1-review-{id}");
+            let request = json!({
+                "op": "record-push", "mode": "checkpoint", "worktree": repo.wt,
+                "round": {"id": id, "head": head},
+            });
+
+            fs::rename(&origin, &parked).unwrap();
+            if spelling == "empty-mount" {
+                fs::create_dir(&origin).unwrap();
+            }
+            let failed = repo.op(request.clone());
+            assert_eq!(exit(&failed), Some(1), "{url}: {}", stderr(&failed));
+            let failed = result(&failed);
+            assert_eq!(
+                failed["attempt"]["outcome"], "not-landed",
+                "{url}: {failed}"
+            );
+            let diagnostic =
+                format!("worktree-push-checkpoint-destination-unread: refs/heads/{branch}");
+            assert!(
+                failed["push"]["stderr"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == diagnostic),
+                "{url}: {failed}"
+            );
+            assert!(repo.read()["push_attempt"].get("send").is_none(), "{url}");
+
+            if spelling == "empty-mount" {
+                fs::remove_dir(&origin).unwrap();
+            }
+            fs::rename(&parked, &origin).unwrap();
+            assert_eq!(repo.remote(&branch), "", "{url}");
+            let published = result(&repo.op(request));
+            assert_eq!(
+                published["attempt"]["outcome"], "confirmed",
+                "{url}: {published}"
+            );
+            assert_ne!(published["attempt"]["id"], failed["attempt"]["id"], "{url}");
+            assert_eq!(repo.remote(&branch), head, "{url}");
+        }
+    }
+
+    #[test]
+    fn review_checkpoint_refuses_a_worktree_origin_override_before_sending() {
+        let repo = checkpoint_repo_with_sibling_worktree();
         let origin = repo.root.join("origin.git");
         let alternate = repo.root.join("alternate.git");
         git(
@@ -2768,6 +2854,88 @@ mod push {
         assert_eq!(fresh["attempt"]["outcome"], "confirmed");
         assert_ne!(fresh["attempt"]["id"], rejected["attempt"]["id"]);
         assert_eq!(repo.remote("ken-1"), repo.head());
+    }
+
+    #[test]
+    fn preserving_a_branch_accepts_equivalent_local_origin_spellings() {
+        for (origin_name, owner_is_url) in [
+            ("origin space+%.git", false),
+            ("origin space+%.git\n", true),
+        ] {
+            let repo = Repo::new("KEN-1", "");
+            repo.link_agents();
+            repo.record(json!({}));
+            let origin = repo.root.join(origin_name);
+            fs::rename(repo.root.join("origin.git"), &origin).unwrap();
+            let pathname = origin.to_str().unwrap();
+            let encoded = pathname
+                .replace('%', "%25")
+                .replace(' ', "%20")
+                .replace('\n', "%0A");
+            let file_url = format!("file://{encoded}");
+            let localhost_url = format!("file://localhost{encoded}");
+            let (owner_url, item_url) = if owner_is_url {
+                (file_url.as_str(), localhost_url.as_str())
+            } else {
+                (pathname, file_url.as_str())
+            };
+            git(&repo.main, &["config", "extensions.worktreeConfig", "true"]);
+            git(&repo.main, &["remote", "set-url", "origin", owner_url]);
+            git(
+                &repo.wt,
+                &["config", "--worktree", "remote.origin.pushurl", item_url],
+            );
+
+            let head = repo.head();
+            let published = repo.op(json!({
+                "op": "record-push", "mode": "branch", "worktree": repo.wt, "preserve": true,
+            }));
+            assert_eq!(
+                exit(&published),
+                Some(0),
+                "{owner_url} and {item_url}: {published:?}"
+            );
+            let receipt = result(&published);
+            assert_eq!(receipt["head"], head);
+            assert_eq!(receipt["attempt"]["repositories"], json!([owner_url]));
+            assert_eq!(git(&origin, &["rev-parse", "refs/heads/ken-1"]), head);
+
+            let checked = result(&repo.retry(&receipt["attempt"]["id"], &[]));
+            assert_eq!(checked["attempt"]["outcome"], "confirmed", "{checked}");
+            assert_eq!(checked["attempt"]["commit"], head);
+        }
+    }
+
+    #[test]
+    fn preserving_a_branch_keeps_git_home_relative_origin_resolution() {
+        let mut repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        repo.record(json!({}));
+        for (key, path) in [
+            ("HOME", repo.root.clone()),
+            ("XDG_CONFIG_HOME", repo.root.join("xdg-config")),
+            ("XDG_DATA_HOME", repo.root.join("xdg-data")),
+            ("XDG_STATE_HOME", repo.root.join("xdg-state")),
+            ("XDG_CACHE_HOME", repo.root.join("xdg-cache")),
+        ] {
+            repo.env
+                .push((key.into(), path.into_os_string().into_string().unwrap()));
+        }
+        let origin = repo.root.join("origin.git");
+        git(&repo.main, &["remote", "set-url", "origin", "~/origin.git"]);
+        let head = repo.head();
+        let published = repo.op(json!({
+            "op": "record-push", "mode": "branch", "worktree": repo.wt, "preserve": true,
+        }));
+        assert_eq!(exit(&published), Some(0), "{:?}", published);
+        let receipt = result(&published);
+        assert_eq!(receipt["head"], head);
+        assert_eq!(receipt["attempt"]["repositories"], json!([origin]));
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/ken-1"]), head);
+
+        let checked = result(&repo.retry(&receipt["attempt"]["id"], &[]));
+        assert_eq!(checked["attempt"]["outcome"], "confirmed", "{checked}");
+        assert_eq!(checked["attempt"]["commit"], head);
     }
 
     #[test]

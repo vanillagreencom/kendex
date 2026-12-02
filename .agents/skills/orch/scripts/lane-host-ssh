@@ -589,6 +589,99 @@ def worktree(row, *args, preliminary=False, accept=(), capture_error=False):
                   capture_error=capture_error)
 
 
+def legacy_preserve_branch(row, path, item):
+    """Bridge a host whose worktree render predates preserve-branch."""
+    return remote(row, r'''set -euo pipefail
+cd -- "$1"
+worktree=.agents/skills/worktree/scripts/worktree
+git_transport_config() {
+  local entry
+  git -C "$1" config --includes --null --list | while IFS= read -r -d '' entry; do
+    case "${entry%%$'\n'*}" in
+      # The worktree setup writes these locally. They cannot select a transport.
+      user.name|user.email|user.signingkey|gpg.format|commit.gpgsign|kendex-worktree.checkoutmode|kendex-restack.*) ;;
+      remote.origin.vcs|remote.origin.receivepack|core.sshcommand|core.gitproxy) return 1 ;;
+      *) printf '%s\0' "$entry" ;;
+    esac
+  done | git hash-object --stdin
+}
+legacy_origin_is_trusted() {
+  local common_urls item_urls url common_config item_config
+  [[ -z "${GIT_DIR:-}${GIT_COMMON_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}${GIT_CONFIG:-}${GIT_CONFIG_PARAMETERS:-}" ]] || return 1
+  [[ "${GIT_CONFIG_COUNT:-0}" == 0 ]] || return 1
+  [[ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}${GIT_PROXY_COMMAND:-}" ]] || return 1
+  common_urls=$(git -C "$1" remote get-url --push --all origin && printf .) || return 1
+  item_urls=$(git -C "$2" remote get-url --push --all origin && printf .) || return 1
+  [[ "$common_urls" == "$item_urls" ]] || return 1
+  url="${common_urls%$'\n'.}"
+  [[ -n "$url" && "$url" != *$'\n'* ]] || return 1
+  # A legacy receipt cannot bind a relative path to the owning checkout.
+  case "$url" in
+    /*|file:///*|file://localhost/*|ssh://*|https://*|http://*|git://*) ;;
+    *::*|*://*) return 1 ;;
+    *) [[ "$url" =~ ^([a-zA-Z0-9._-]+@)?[a-zA-Z0-9._-]+:.+$ ]] || return 1 ;;
+  esac
+  common_config=$(git_transport_config "$1") && item_config=$(git_transport_config "$2") &&
+    [[ "$common_config" == "$item_config" ]]
+}
+if [[ ! -e "$2" && ! -L "$2" ]]; then
+  printf 'preserved=absent\n'
+  printf 'worktree-preserve-disposition: absent\n' >&2
+  exit 0
+fi
+if tip=$("$worktree" merged --checkout "$2" 2>/dev/null); then
+  disposition=merged
+else
+  status=$?
+  if [[ "$status" != 1 && "$status" != 2 ]]; then
+    printf 'worktree-preserve-merge-check-failed: item=%s exit=%s\n' "$3" "$status" >&2
+    exit 1
+  fi
+  if ! legacy_origin_is_trusted "$1" "$2" 2>/dev/null; then
+    printf 'worktree-preserve-host-upgrade: item=%s cause=origin-unproved fix=refresh the hosted worktree render and retry close\n' "$3" >&2
+    exit 1
+  fi
+  disposition=pushed
+  export ORCH_STATE_DIR="$2/tmp"
+  request=$(jq -cn --arg worktree "$2" '{op:"record-push",mode:"branch",preserve:true,worktree:$worktree}')
+  if ! answer=$("$1$4" op --item "$3" --request-json "$request"); then
+    if report=$(jq -er '.result.push.stderr | strings | select(length > 0)' <<<"$answer" 2>/dev/null); then
+      printf '%s\n' "$report" >&2
+    elif cause=$(jq -er '.result.attempt.cause | strings' <<<"$answer" 2>/dev/null); then
+      printf 'worktree-preserve-push-failed: item=%s cause=%s\n' "$3" "$cause" >&2
+    fi
+    exit 1
+  fi
+  tip=$(jq -er '.result.head | strings' <<<"$answer")
+  attempt=$(jq -er '.result.attempt.id | strings' <<<"$answer")
+  # Retry reads the recorded branch at the owning origin, without resending.
+  request=$(jq -cn --arg worktree "$2" --arg attempt "$attempt" \
+    '{op:"record-push",mode:"retry",worktree:$worktree,attempt_id:$attempt}')
+  if ! answer=$("$1$4" op --item "$3" --request-json "$request") ||
+     ! jq -e --arg tip "$tip" '.result.attempt | .outcome == "confirmed" and .commit == $tip' <<<"$answer" >/dev/null; then
+    cause=$(jq -er '.result.attempt.cause // .refusal.key | strings' <<<"$answer" 2>/dev/null) || cause=unconfirmed
+    printf 'worktree-preserve-origin-unconfirmed: item=%s cause=%s\n' "$3" "$cause" >&2
+    exit 1
+  fi
+fi
+printf 'preserved=%s\n' "$tip"
+printf 'worktree-preserve-disposition: %s\n' "$disposition" >&2''',
+                  row["clone"], path, item, ORCH_RUNTIME, accept=None, capture_error=True)
+
+
+def preserve_branch(row, path, item):
+    probe = worktree(row, "preserve-branch", "--help", accept=None, capture_error=True)
+    if probe.returncode == 0 and probe.stdout.startswith(b"worktree-help: preserve-branch\n"):
+        return worktree(row, "preserve-branch", "--checkout", path, "--item", item,
+                        "--report-disposition", accept=None, capture_error=True)
+    # Only the old parser's refusal selects compatibility. A failed new proof
+    # or an unavailable transport must keep the checkout under the lock.
+    if (probe.returncode == 1 and not probe.stdout and
+            probe.stderr.splitlines().count(b"worktree-command-unknown: preserve-branch") == 1):
+        return legacy_preserve_branch(row, path, item)
+    return probe
+
+
 # The worktree command's exit for a reuse that handed the tree back, set up, on
 # a head that does not contain the base.
 REUSE_UNREBASED = 76
@@ -1946,30 +2039,23 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"], path,
             raise SystemExit(3)
         # The archive asks the clone's orch runtime for the item's state.
         runtimes(row)
-        result = remote(row, 'if test -e "$1" || test -L "$1"; then printf present; else printf absent; fi', path)
-        keep_branch = args.preserve_branch
+        keep_branch = False
         if args.preserve_branch:
-            if result.stdout == b"present":
-                preserved = worktree(row, "merged", "--checkout", path, accept=(1, 2), capture_error=True)
-                if preserved.returncode == 0:
-                    keep_branch = False
-                else:
-                    preserved = remote(row, '''cd -- "$1"
-request=$(jq -cn --arg worktree "$2" '{op:"record-push",mode:"branch",preserve:true,worktree:$worktree}')
-if answer=$(ORCH_STATE_DIR="$2/tmp" "$1$4" op --item "$3" --request-json "$request"); then
-  printf '%s\\n' "$answer" | jq -er '.result.head | strings | select(test("^([0-9a-f]{40}|[0-9a-f]{64})$"))'
-else
-  printf '%s\\n' "$answer" >&2
-  exit 1
-fi''', row["clone"], path, args.item, ORCH_RUNTIME, accept=None, capture_error=True)
-                if preserved.returncode:
-                    step_failed("close-preserve-branch-failed", preserved.stderr,
-                                "repair the branch push on the host and retry close", item=args.item)
-                    notice("close-refused", path=path)
-                    raise SystemExit(3)
-                print("preserved=" + preserved.stdout.decode().strip())
+            preserved = preserve_branch(row, path, args.item)
+            dispositions = re.findall(rb"^worktree-preserve-disposition: ([^\n]*)$", preserved.stderr, re.M)
+            if preserved.stdout == b"preserved=absent\n":
+                valid_receipt = dispositions == [b"absent"]
             else:
-                print("preserved=absent")
+                valid_receipt = (re.fullmatch(rb"preserved=([0-9a-f]{40}|[0-9a-f]{64})\n", preserved.stdout)
+                                 and dispositions in ([b"merged"], [b"pushed"]))
+            if preserved.returncode or not valid_receipt:
+                report = preserved.stderr if preserved.returncode else b"worktree-preserve-receipt-invalid: missing or inconsistent receipt"
+                step_failed("close-preserve-branch-failed", report,
+                            "repair branch preservation on the host and retry close", item=args.item)
+                notice("close-refused", path=path)
+                raise SystemExit(3)
+            keep_branch = dispositions != [b"merged"]
+            print(preserved.stdout.decode(), end="")
         archive_tmp(row, args.item, path)
         keep = ["--keep-branch"] if keep_branch else []
         worktree(row, "remove", "--recover-mail", args.item, *keep, path)

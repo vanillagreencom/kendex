@@ -25,6 +25,8 @@ Commands:
   path --hosted    Print the one path a hosted lane's worktree takes
   exists ID        Check whether a worktree exists for an issue ID
   merged ID        Print the commit the issue tree's pull request merged as
+  preserve-branch --checkout /path --item ID
+                   Prove the checkout's tip is merged or publish it to origin
   release-branches ID
                    Delete the origin branches named for an ended item whose
                    work the default branch holds (release-branches --help)
@@ -1028,6 +1030,29 @@ worktree, only the main checkout and its default branch.
 EOF
 }
 
+print_preserve_branch_help() {
+  worktree_message help preserve-branch
+  cat <<'EOF'
+Usage: worktree preserve-branch --checkout /path --item ID [--report-disposition]
+
+Run from the repository that owns the linked checkout. Hold the lane's
+ownership lock from this command through teardown.
+
+The merged --checkout check returns:
+  0  The tip reaches the origin default branch.
+  1  The fetch failed or the ancestry check did not prove the tip reached it.
+  2  Checkout validation, default branch resolution, or the HEAD read failed.
+Exits 1 and 2 require a confirmed branch push to origin through orch.
+Any other exit refuses preservation.
+
+Success prints exactly preserved=SHA, or preserved=absent if the checkout
+is gone. A refusal exits nonzero and prints a keyed cause on stderr.
+With --report-disposition, success also prints one keyed stderr line,
+worktree-preserve-disposition: merged|pushed|absent. Providers can use
+this result to keep branches that the command did not prove merged.
+EOF
+}
+
 print_release_branches_help() {
   worktree_message help release-branches
   cat <<'EOF'
@@ -1209,6 +1234,8 @@ if [[ -n "$_want_help" ]]; then
     list)         print_list_help; exit 0 ;;
     path|exists|merged)
                   print_path_exists_help; exit 0 ;;
+    preserve-branch)
+                  print_preserve_branch_help; exit 0 ;;
     release-branches)
                   print_release_branches_help; exit 0 ;;
     push)         print_push_help; exit 0 ;;
