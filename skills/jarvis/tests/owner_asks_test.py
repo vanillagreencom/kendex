@@ -135,7 +135,10 @@ class OwnerAsksContract(unittest.TestCase):
     def page(self, view="active", cursor=None, owner=None):
         owner = owner or self.owner
         with owner.session.locked():
-            return owner.page(owner.read(), view, cursor)
+            page = owner.page(owner.read(), view, cursor)
+        for row in page["rows"]:
+            self.assertEqual(row.keys() - owner_asks.PAGE_ROW_FIELDS.keys(), set())
+        return page
 
     def act(self, action, row, request_id, owner=None, **fields):
         owner = owner or self.owner
