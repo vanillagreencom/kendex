@@ -1370,7 +1370,7 @@ exit 9
                 self.assertEqual([record for record in records if "registered" in record],
                                  [{"registered": root, "mailbox": root} for root in roots])
                 self.assertEqual([record for record in records if "registered" not in record],
-                                 [{"root": root, "pending": '{"id":"ask-%s"}\n' % Path(root).name, "answered": [],
+                                 [{"root": root, "pending": '{"id":"ask-%s"}\n' % Path(root).name,
                                    "outward": "count=0 first=\n"} for root in roots])
 
     def test_carried_presence_preserves_root_settings_and_permission(self):
@@ -1487,16 +1487,16 @@ sys.exit(result.returncode)
                     result, page = self.run_cli()
                     self.assertEqual(result.returncode, 0, result.stderr)
                     row, = [row for row in page["rows"] if row["what"] == "Asked at " + name]
+                reply = "What would the second option cost?"
                 if name != "local":
                     # The answer lands, its acknowledgement is lost, and the
                     # identical retry names the landed answer.
                     drop.touch()
-                    result, lost = self.act_cli("reply", row, "reply-" + name, text="Second option")
+                    result, lost = self.act_cli("reply", row, "reply-" + name, text=reply)
                     self.assertEqual((result.returncode, lost.get("kind")), (1, "unavailable"), result.stderr)
-                result, receipt = self.act_cli("reply", row, "reply-" + name, text="Second option")
+                result, receipt = self.act_cli("reply", row, "reply-" + name, text=reply)
                 self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, "accepted", "open"), result.stderr)
-                result, page = self.run_cli()
-                self.assertNotIn("Asked at " + name, [row["what"] for row in page["rows"]])
+                reply_row = row["id"]
                 done = self.mail(root, "ask", "Done at " + name, "--to", "owner", "--options", "a,b", "--reserved")
                 if name != "local":
                     self.direct_presentation(root, done)
@@ -1510,17 +1510,32 @@ sys.exit(result.returncode)
                 answers = [(envelope.get("sender"), envelope["re"], envelope["closes"], envelope["text"])
                            for envelope in self.box(root, "to-lane")
                            if envelope["kind"] == "answer" and envelope.get("sender") == "owner"]
-                self.assertEqual(answers, [("owner", asks[name], False, "Second option"),
+                self.assertEqual(answers, [("owner", asks[name], False, reply),
                                            ("owner", done, False, owner_asks.DONE_CLAIM + "\n\nMerged")])
-                result, page = self.run_cli()
-                self.assertNotIn("Done at " + name, [row["what"] for row in page["rows"]])
-                pending = self.command([LIB.parents[2] / "mailbox/scripts/lane-mail", "pending", "--item", "overseer",
-                                        "--to", "owner"], root)
+                mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
+                pending_command = [mail, "pending", "--item", "overseer", "--to", "owner"]
+                pending = self.command(pending_command, root)
                 pending.check_returncode()
                 expected = {asks[name], done}
                 if name != "local":
                     expected.add(delegated)
                 self.assertEqual({json.loads(line)["id"] for line in pending.stdout.splitlines()}, expected)
+                result, page = self.run_cli()
+                self.assertEqual((result.returncode, page.get("complete")), (0, True), result.stderr)
+                states = {listed["id"]: listed["state"] for listed in page["rows"]}
+                for action, row_id, ask_id, state in (("reply", reply_row, asks[name], "open"),
+                                                       ("done", row["id"], done, "checking")):
+                    with self.subTest(action=action, phase="pending"):
+                        self.assertEqual(states.get(row_id), state)
+                    with self.subTest(action=action, phase="resolved"):
+                        self.command([mail, "resolve", "--item", "overseer", "--id", ask_id], root).check_returncode()
+                        expected.remove(ask_id)
+                        pending = self.command(pending_command, root)
+                        pending.check_returncode()
+                        self.assertEqual({json.loads(line)["id"] for line in pending.stdout.splitlines()}, expected)
+                        result, page = self.run_cli()
+                        self.assertEqual((result.returncode, page.get("complete")), (0, True), result.stderr)
+                        self.assertNotIn(row_id, {listed["id"] for listed in page["rows"]})
         self.assertEqual({line.split("\t", 1)[0] for line in sudo_log.read_text().splitlines()}, {"overseer"})
         self.assertFalse(writes.exists())
         self.assertNotIn(b"main-linear-key", stream.read_bytes())
