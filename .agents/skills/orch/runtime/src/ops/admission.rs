@@ -2013,6 +2013,7 @@ pub(super) fn judge(
             read,
             cause,
         };
+    let mut live_narrowed_holders = BTreeSet::new();
     for (index, lane) in lanes.iter().enumerate().filter(|_| !touched.is_empty()) {
         if lane.item == a.item || !holds(lane, a.repo) {
             continue;
@@ -2021,7 +2022,12 @@ pub(super) fn judge(
         // item that cannot be read refuses only beside a lane holding paths.
         let live = match holding(lane, intents, env, host) {
             Holding::Yields => continue,
-            Holding::Live => Ok(()),
+            Holding::Live => {
+                if lane.extra.contains_key(NARROWED_PUBLICATION) {
+                    live_narrowed_holders.insert(index);
+                }
+                Ok(())
+            }
             Holding::Unknown(cause) => Err(cause),
         };
         let read;
@@ -2171,8 +2177,9 @@ pub(super) fn judge(
                 let closes = issue_number.map_or_else(|| a.item.to_owned(), |n| format!("#{n}"));
                 let named = lanes
                     .iter()
-                    .filter(|lane| lane.status != LaneStatus::Done && same_repo(lane, a.repo))
-                    .map(|lane| Ok((lane, holder_branch(path, &lane.item)?)))
+                    .enumerate()
+                    .filter(|(_, lane)| lane.status != LaneStatus::Done && same_repo(lane, a.repo))
+                    .map(|(index, lane)| Ok((index, lane, holder_branch(path, &lane.item)?)))
                     .collect::<Result<Vec<_>>>()?;
                 let mut owned_fixes = None;
                 for pull in pulls {
@@ -2183,24 +2190,28 @@ pub(super) fn judge(
                     {
                         continue;
                     }
-                    let owner = named.iter().find_map(|(lane, branch)| {
-                        names_pull(lane, branch.as_deref(), pull, repo).then_some(*lane)
+                    let owner = named.iter().find_map(|(index, lane, branch)| {
+                        names_pull(lane, branch.as_deref(), pull, repo).then_some((*index, *lane))
                     });
                     // A different PR base can bring a released path back
                     // into the diff. The PR holds the uncovered overlaps
                     // through this same overlap judge, without widening
                     // the lane's admission or taking a current lane's grant.
                     let covered = match owner {
-                        Some(lane)
+                        Some((index, lane))
                             if !lane.carries(a.item)
                                 && lane.extra.contains_key(NARROWED_PUBLICATION) =>
                         {
-                            Some(PathSet::from(lane))
+                            // An edit before relaunch changes the record's set
+                            // while the pull remains the holder of its files.
+                            live_narrowed_holders
+                                .contains(&index)
+                                .then(|| PathSet::from(lane))
                         }
                         None if check_unowned => None,
                         _ => continue,
                     };
-                    if covered.is_none()
+                    if owner.is_none()
                         && pull.dependabot
                         && !a.alert_verdicts.is_empty()
                         && owned_fixes
@@ -3605,8 +3616,14 @@ pub(super) fn admit_paths(
     } else {
         Vec::new()
     };
-    let before_relaunch = waiting
-        .is_some_and(|(_, lane)| matches!(holding(lane, &intents, env, host), Holding::Yields));
+    let before_relaunch = waiting.is_some_and(|(_, lane)| {
+        matches!(holding(lane, &intents, env, host), Holding::Yields)
+            // Holding read both recorded process identities. A local pane
+            // without one still needs the session-end judgement.
+            && (lane.host.is_some()
+                || lane.launch.as_ref().and_then(occupancy::identity_of).is_some()
+                || super::lane::ended(lane, host).is_ok())
+    });
     if let Some(removed) = removed {
         narrow(
             path,

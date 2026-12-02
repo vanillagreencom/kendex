@@ -971,6 +971,135 @@ fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
     );
 }
 
+#[test]
+fn pre_relaunch_additions_keep_a_stopped_owners_open_pr_hold() {
+    let mut fleet = Fleet::new();
+    fleet.init_fleet();
+    let file = "src/retargeted.sh";
+    fleet.gh_api(&gh_map(&[fake_pull(7, "ken-a", &[file])]));
+    // A publication narrowed KEN-A, then its PR was retargeted onto a
+    // base that brought this file back into the diff.
+    let mut owner = holder("KEN-A", "stopped", None, Some(&["src/keep.sh"]));
+    owner["paths_narrowed_publication"] =
+        json!({"attempt": "previous", "head": ZERO_SHA, "base": "previous-base"});
+    owner["pending_pr"] = json!({"pr": 7, "repo": "o/r", "head": ZERO_SHA});
+    owner["repo"] = json!("o/r");
+    let mut competing_process = Owned::sleep();
+    let mut competitor = holder("KEN-B", "running", Some(&competing_process), Some(&[file]));
+    competitor["repo"] = json!("o/r");
+    let asking_process = Owned::sleep();
+    let mut asking = holder(
+        "KEN-C",
+        "running",
+        Some(&asking_process),
+        Some(&["src/own.sh"]),
+    );
+    asking["repo"] = json!("o/r");
+
+    let ask = json!({"item": "KEN-C", "paths": [file]});
+    let pr_refusal = (
+        "launch-overlap".to_owned(),
+        pairs(&[("item", "KEN-C"), ("file", file), ("holder", "#7")]),
+    );
+    fleet.write_lanes(vec![owner.clone(), asking.clone()]);
+    assert_eq!(refusal(&fleet.admit(&ask)), pr_refusal);
+
+    fleet.write_lanes(vec![owner, competitor.clone(), asking.clone()]);
+    let addition = reply(&fleet.admit(&json!({"item": "KEN-A", "paths": [file]})));
+    assert_eq!(addition["result"]["recorded"], true, "{addition}");
+    let staged = fleet.lane("KEN-A");
+    assert_eq!(staged["status"], "stopped");
+    assert_eq!(staged["touched"], json!(["src/keep.sh", file]));
+
+    end(&mut competing_process);
+    competitor["status"] = json!("done");
+    fleet.write_lanes(vec![staged.clone(), competitor, asking.clone()]);
+    let before = fleet.fleet();
+    let out = fleet.admit(&ask);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(refusal(&out), pr_refusal);
+    assert_eq!(fleet.fleet(), before);
+
+    fleet.plant("KEN-R", json!({}));
+    let mut relaunching = holder("KEN-R", "stopped", None, Some(&[file]));
+    relaunching["repo"] = json!("o/r");
+    let owner_process = Owned::sleep();
+    let mut running = staged.clone();
+    running["status"] = json!("running");
+    running["launch"] = json!({"pane": "%7", "server": 41020, "pid": owner_process.pid(), "start": owner_process.start()});
+    fleet.write_lanes(vec![running, relaunching]);
+    let mut request = launch("KEN-R", fleet.state_dir().as_path());
+    request["repo"] = json!("o/r");
+    let out = fleet.op_with(&request, &[("ORCH_DELIVERY", "push-base")]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+
+    fleet.write_lanes(vec![staged, asking]);
+    fleet.gh_api(&gh_map(&[]));
+    let answer = reply(&fleet.admit(&ask));
+    assert_eq!(answer["result"]["recorded"], true, "{answer}");
+}
+
+#[test]
+fn a_stopped_record_with_an_unconfirmed_pane_or_live_wake_cannot_stage_paths() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let holder_process = Owned::sleep();
+    let held = holder(
+        "KEN-H",
+        "running",
+        Some(&holder_process),
+        Some(&["src/new.sh"]),
+    );
+    let wake_process = Owned::sleep();
+    for (source, launch, wake) in [
+        // A superseding close can leave a stopped lane with a pane from
+        // its unconfirmed launch and without a harness identity.
+        ("pane", json!({"pane": "%8", "server": 41020}), Value::Null),
+        (
+            "wake",
+            Value::Null,
+            json!({"pid": wake_process.pid(), "start": wake_process.start()}),
+        ),
+    ] {
+        let mut stopped = holder("KEN-R", "stopped", None, Some(&["src/old.sh"]));
+        stopped["tier"] = json!("standard");
+        stopped["surface"] = json!("tmux");
+        stopped["launch"] = launch;
+        stopped["wake"] = wake;
+        fleet.write_lanes(vec![stopped, held.clone()]);
+        let before = fleet.fleet();
+
+        let release = fleet.admit(&json!({"item": "KEN-R", "remove_paths": ["src/old.sh"]}));
+        let addition = fleet.admit(&json!({"item": "KEN-R", "paths": ["src/new.sh"]}));
+        assert!(
+            !release.status.success() && !addition.status.success(),
+            "{source}: release returned {}, addition returned {}",
+            reply(&release),
+            reply(&addition)
+        );
+        assert_eq!(
+            refusal(&release),
+            (
+                "admit-narrow".to_owned(),
+                pairs(&[("item", "KEN-R"), ("cause", "lane-not-running")])
+            )
+        );
+        assert_eq!(
+            refusal(&addition),
+            (
+                "launch-overlap".to_owned(),
+                pairs(&[
+                    ("item", "KEN-R"),
+                    ("file", "src/new.sh"),
+                    ("holder", "KEN-H")
+                ])
+            )
+        );
+        assert_eq!(fleet.fleet(), before, "{source}");
+    }
+}
+
 /// A stopped record no judgement wrote, whose item names no Location path,
 /// holds no set its relaunch could meet a holder with: the relaunch is
 /// refused `touched-unreadable read=location` beside a live holder, nothing
