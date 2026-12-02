@@ -78,7 +78,7 @@ With no such finding, verify:
 env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefName --jq .headRefName
 ```
 
-- `[ISSUE]` is the extracted issue in its tracker's key form ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)). `pr-issue` prints every key in upper case, so an extracted `ISSUE-[N]` is the GitHub item `issue-[N]`.
+- `[ISSUE]` is the key `pr-issue` prints in its tracker's key form ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)), such as `issue-[N]` for a GitHub issue.
 - `[STATE_KEY]` is that `[ISSUE]`. With no issue, it is `pr-[PR_NUMBER]`.
 - § 4 reuses this `[ISSUE]` and `[PR_BRANCH]`.
 

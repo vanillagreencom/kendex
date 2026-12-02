@@ -9,9 +9,11 @@
 # command each print the result their route sends to the closed route; the
 # closed route's command then pushes the lane's branch before it records the
 # stop, and records no stop while origin refuses the push.
+# It also checks the PR-number issue lookup commands in submit, CI fix and
+# review.
 # The queue wait's own `armed_blocked` verdict is queue_watch.rs's to prove;
 # this suite starts at the reread that verdict routes to.
-# Inputs: skills/github/scripts/, skills/worktree/scripts/.
+# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md
 # The documents' fences run github's pr-merge, and the closed route's push
 # runs the worktree package's push; the suite names neither file itself.
 set -euo pipefail
@@ -45,7 +47,7 @@ fence() {
   ' "$1"
 }
 
-# The fake gh: the pull request reads closed; any other call is unanswered.
+# The fake gh supplies the closed pull request and a branch for issue lookup.
 mkdir -p "$TMP_ROOT/bin"
 cat > "$TMP_ROOT/bin/gh" <<'SH'
 #!/usr/bin/env bash
@@ -54,6 +56,8 @@ case "$*" in
     jq -cn --arg head "$GH_HEAD" '{headRefOid:$head,baseRefName:"main",state:"CLOSED"}' ;;
   "pr view 42 --json state,mergedAt")
     printf '{"state":"CLOSED","mergedAt":null}\n' ;;
+  "pr view 42 --json headRefName --jq .headRefName")
+    printf 'topic/ISSUE-1\n' ;;
   *) printf 'gh: no fixture answers: %s\n' "$*" >&2; exit 4 ;;
 esac
 SH
@@ -173,6 +177,16 @@ assert_eq "$rc $(origin_tip "$WT") $(state_of "$WT" /push_attempt/head)" \
   "0 $HEAD_SHA \"$HEAD_SHA\"" 'the route pushes the lane head origin lacked and records it'
 assert_eq "$(state_of "$WT" /post_pr_stop | jq -r '.name, .gate' | paste -sd ' ' -)" \
   'pr-closed-unmerged merge' 'after the push the route records the closed stop'
+
+echo '=== PR-number workflows read lowercase GitHub issue keys ==='
+for workflow in submit-pr ci-fix review-pr; do
+  lookup="$(fence "$REPO_ROOT/skills/orch/workflows/$workflow.md" 'pr-issue [PR_NUMBER] --format=text')" \
+    || fixture_failed "$workflow-lookup-fence"
+  lookup="${lookup//\[PR_NUMBER\]/$PR}"
+  rc=0
+  OUT="$(GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$lookup")" || rc=$?
+  assert_eq "$rc $OUT" '0 issue-1' "$workflow lookup succeeds with the lowercase GitHub key"
+done
 
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"

@@ -21,7 +21,12 @@ Resolve the decision mode once for every post-PR choice in this workflow:
 
 **With a PR number**:
 
-- `.agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text` prints `ISSUE_ID`.
+- Use the tracker key from this command as `ISSUE_ID`.
+
+  ```bash
+  .agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text
+  ```
+
 - `.agents/skills/worktree/scripts/worktree exists` and `worktree path` give `[DIR]`.
 - Where no worktree exists and you are inside the pull request's checkout, `auto-recommended` creates one and logs the choice. `ask` asks first.
 

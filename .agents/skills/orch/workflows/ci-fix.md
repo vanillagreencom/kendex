@@ -28,7 +28,7 @@ Output: [Lane Output](../references/skill-rules.md#lane-output).
 
 </output_format>
 
-**Standalone state.** `[STATE_KEY]` is the pull request's issue, or `pr-[PR_NUMBER]` where the pull request names none. Run each command as its own tool call:
+**Standalone state.** `[STATE_KEY]` is the tracker key printed by `pr-issue`, or `pr-[PR_NUMBER]` where the command returns an empty result. Run each command as its own tool call:
 
 ```bash
 .agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text
