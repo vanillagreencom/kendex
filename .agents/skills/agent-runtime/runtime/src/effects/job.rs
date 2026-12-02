@@ -593,15 +593,7 @@ impl Launcher<'_> {
             },
             None => None,
         };
-        let mut child = match host::start_detached(
-            "job",
-            "setsid",
-            Path::new("setsid"),
-            "launch",
-            argv,
-            host::Place::default(),
-            stderr,
-        ) {
+        let mut child = match host::start_recorded_session(argv, stderr) {
             Ok(child) => child,
             Err(e) => {
                 let status = "setsid-unrun";
