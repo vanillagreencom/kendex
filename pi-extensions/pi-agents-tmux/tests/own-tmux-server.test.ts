@@ -7,9 +7,12 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { rmSync } from "node:fs";
-import { setCurrentTmuxPaneTitle } from "../extensions/subagent/pane.js";
-import { cleanupTempRuntimes, importRuntimeCopy } from "./browser-fixture.js";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { ensurePersistentPane, PI_SUBAGENT_DEPTH_ENV, PI_SUBAGENT_ENTRY_ENV, setCurrentTmuxPaneTitle } from "../extensions/subagent/pane.js";
+import { paneSessionPath } from "../extensions/subagent/paths.js";
+import { cleanupTempRuntimes, importRuntimeCopy, tempRuntime } from "./browser-fixture.js";
+import { testAgent } from "./single-agent-fixture.js";
 import { after } from "node:test";
 
 after(cleanupTempRuntimes);
@@ -42,6 +45,45 @@ function startScratchServer(): TmuxWorld {
 	const [TMUX, TMUX_PANE] = spawnSync("tmux", ["-L", name, "display-message", "-p", "#{socket_path},#{pid},#{session_id}\t#{pane_id}"], { encoding: "utf8" }).stdout.trim().split("\t");
 	return worldFromEnv(TMUX!.replace(",$", ","), TMUX_PANE!);
 }
+
+test("a new agent pane gets the lane's ORCH_STATE_DIR without changing the tmux session", async () => {
+	const root = tempRuntime();
+	const entry = join(root, "pi");
+	const agent = { ...testAgent(), pane: true };
+	const stateDir = join(root, "lane's workflow state;");
+	writeFileSync(entry, `#!/bin/sh
+set -eu
+printf '%s' "\${ORCH_STATE_DIR-}" > pane-state-dir
+tmux wait-for -S lane-env-ready
+exec sleep 60
+`, { mode: 0o700 });
+	// Give the launcher an immediate bridge discovery result without querying an installed bridge.
+	const bridge = join(root, "pi-bridge");
+	writeFileSync(bridge, '#!/bin/sh\ncat "${0%/*}/bridge.json"\n', { mode: 0o700 });
+	writeFileSync(join(root, "bridge.json"), JSON.stringify([{ sessionFile: paneSessionPath(root, agent.name), socketPath: join(root, "bridge.sock") }]));
+	const world = startScratchServer();
+	const env = {
+		TMUX: world.TMUX, TMUX_PANE: world.TMUX_PANE, ORCH_STATE_DIR: stateDir,
+		[PI_SUBAGENT_ENTRY_ENV]: entry, [PI_SUBAGENT_DEPTH_ENV]: "0", PI_BRIDGE_BIN: bridge,
+	};
+	const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+	try {
+		tmuxAt(world.socket, ["set-environment", "-t", "launching", "ORCH_STATE_DIR", "session-state"]);
+		Object.assign(process.env, env);
+		await ensurePersistentPane(root, "parent", root, agent, undefined, undefined);
+		const ready = spawnSync("tmux", ["-S", world.socket, "wait-for", "lane-env-ready"], { encoding: "utf8", timeout: 3000 });
+		assert.equal(ready.status, 0, ready.stderr || String(ready.error));
+		assert.equal(readFileSync(join(root, "pane-state-dir"), "utf8"), stateDir);
+		assert.equal(tmuxAt(world.socket, ["show-environment", "-t", "launching", "ORCH_STATE_DIR"]), "ORCH_STATE_DIR=session-state");
+	} finally {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		spawnSync("tmux", ["-S", world.socket, "kill-server"], { stdio: "ignore" });
+		rmSync(world.socket, { force: true });
+	}
+});
 
 function childSees(): string {
 	return spawnSync("sh", ["-c", 'printf "%s|%s" "$TMUX" "$TMUX_PANE"'], { encoding: "utf8" }).stdout;
