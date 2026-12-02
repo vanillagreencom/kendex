@@ -2344,6 +2344,114 @@ pub struct TurnOut {
     pub stderr: String,
 }
 
+pub enum HookWaiter<'a> {
+    Follow {
+        script: &'a Path,
+        log: &'a Path,
+        cursor: u64,
+    },
+    Bash(&'a Path),
+    #[cfg(target_os = "linux")]
+    EmptyArgv(&'a Path),
+}
+
+/// Run the hook and its waiter beneath a test-owned harness. If `ready`
+/// is set, the harness acknowledges the exec and waits for a line on stdin
+/// before running the hook. The same stream then carries its payload.
+pub fn hook_in_harness(
+    root: &Path,
+    harness: &str,
+    command: Command,
+    waiter: Option<HookWaiter<'_>>,
+    ready: Option<&Path>,
+) -> Command {
+    let shell = root.join(harness);
+    if !shell.exists() {
+        std::fs::copy("/bin/bash", &shell).unwrap();
+    }
+    let (mode, path, log, cursor) = match waiter {
+        Some(HookWaiter::Follow {
+            script,
+            log,
+            cursor,
+        }) => ("follow", script, log, cursor),
+        Some(HookWaiter::Bash(script)) => ("bash", script, Path::new(""), 0),
+        #[cfg(target_os = "linux")]
+        Some(HookWaiter::EmptyArgv(pipe)) => ("empty-argv", pipe, Path::new(""), 0),
+        None => ("none", Path::new(""), Path::new(""), 0),
+    };
+    let mut parent = program(shell);
+    parent
+        .args([
+            "-c",
+            r#"
+mode=$1; path=$2; log=$3; cursor=$4; ready=$5; shift 5
+if [ "$mode" != none ]; then
+    set -m
+    column=args
+    case $mode in
+        follow) want="sh $path $log $cursor"; sh "$path" "$log" "$cursor" >/dev/null 2>&1 & ;;
+        bash) want="bash $path"; bash "$path" >/dev/null 2>&1 & ;;
+        empty-argv)
+            mkfifo "$path" || exit 90
+            exec 9<> "$path"
+            column=comm
+            want=cat
+            ( exec 9>&-; exec -a '' /bin/cat ) <&9 >/dev/null 2>&1 &
+            ;;
+    esac
+    waiter=$!
+    trap 'kill -- -"$waiter" 2>/dev/null; wait "$waiter" 2>/dev/null' EXIT
+    tries=400
+    while :; do
+        actual=$(ps -ww -o "$column=" -p "$waiter")
+        [ "$actual" != "$want" ] || break
+        [ "$tries" -gt 0 ] || exit 90
+        tries=$((tries - 1))
+        sleep 0.01
+    done
+fi
+if [ -n "$ready" ]; then
+    printf 'ready\n' > "$ready" || exit 90
+    IFS= read -r go || exit 90
+fi
+"$@"
+exit $?"#,
+            "hook-harness",
+        ])
+        .arg(mode)
+        .arg(path)
+        .arg(log)
+        .arg(cursor.to_string())
+        .arg(ready.unwrap_or(Path::new("")))
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (name, value) in command.get_envs() {
+        if let Some(value) = value {
+            parent.env(name, value);
+        } else {
+            parent.env_remove(name);
+        }
+    }
+    if let Some(dir) = command.get_current_dir() {
+        parent.current_dir(dir);
+    }
+    parent
+}
+
+/// A bounded acknowledgment from a fixture that has reached its wait.
+pub fn await_ready(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "unready fixture: {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl TurnOut {
     /// The keyed lines on stderr: each `lane-mail-check: key=value` line,
     /// the explanation under it left out.
@@ -2599,12 +2707,23 @@ impl TurnWorld {
         payload: &str,
         env: &[(String, String)],
     ) -> TurnOut {
-        use std::io::Write;
         command
             .arg("turn-end")
             .arg("--hook-dir")
             .arg(self.hooks(harness))
-            .args(args)
+            .args(args);
+        self.run_hook(command, dir, payload, env)
+    }
+
+    pub fn run_hook(
+        &self,
+        mut command: Command,
+        dir: &Path,
+        payload: &str,
+        env: &[(String, String)],
+    ) -> TurnOut {
+        use std::io::Write;
+        command
             .current_dir(dir)
             .env("PWD", dir)
             .env("HOME", &self.home)

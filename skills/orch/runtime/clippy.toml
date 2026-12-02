@@ -41,6 +41,7 @@ disallowed-methods = [
     { path = "agent_runtime::process::still_runs", reason = "a process is read only through the operation handle, the occupancy host or the watch claim's one read of the runner it refuses or takes over by" },
     { path = "agent_runtime::process::foreground_group", reason = "a pane's foreground group is read only through the one judge inside the operation handle" },
     { path = "agent_runtime::process::table", reason = "the process table is read only inside the operation handle" },
+    { path = "agent_runtime::process::hook_command_lines", reason = "the hook's own candidate processes are read at the turn-end wake observation" },
     { path = "agent_runtime::process::stop_tree", reason = "a process is signalled only through the operation handle's token, `signalled` written first" },
     { path = "agent_runtime::process::stop_identities", reason = "a process is signalled only through the operation handle's token, `signalled` written first" },
     { path = "agent_runtime::group::stop_worker", reason = "a worker's group is stopped and its record removed only by agent-runtime's `process stop --worker`; no effect reaches it" },

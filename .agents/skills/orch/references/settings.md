@@ -294,7 +294,7 @@ See [turnend/marks.rs](../runtime/src/turnend/marks.rs) for the reserve and [age
 | `AGENT_RUNTIME_CONTROLLER_PREFERENCE` | The `harness:model:effort` entries a succession walks for the successor. |
 | `AGENT_RUNTIME_CONTROLLER_RESET_WAIT_SECS` | Maximum distance in seconds from the observed binding reset for admitting a Claude overseer's headroom wait when the walk has no successor. Defaults to 600 seconds. The short window limits the time the fleet holds new work while the overseer can still answer lane questions. The same bound caps rechecks after the original reset. [Headroom reset](../workflows/oversee.md#headroom-reset) describes when a measured account reading clears the wait. `0` disables the wait. |
 | `AGENT_RUNTIME_ACCOUNT_TOKEN_FILES` | `<account dir>=<token file>` pairs, both absolute: the file each Claude account signs in with. |
-| `ORCH_WAKE_PROCESS`, `ORCH_WAKE_START` | A regular expression over the wake process's command line and the command that starts it. See [Watch delivery § Single passes](watch-delivery.md#single-passes) for Copilot's attached waiter and how a home declares a standing wake service. |
+| `ORCH_WAKE_PROCESS`, `ORCH_WAKE_START` | A regular expression over the wake process's command line and the start instruction the check prints for a confirmed absence. See [Watch delivery § Single passes](watch-delivery.md#single-passes) for Copilot's attached waiter and standing wake service. |
 
 The keys' rules, in the table's order:
 

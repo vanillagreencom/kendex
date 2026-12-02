@@ -226,7 +226,7 @@ struct Turn {
     notice: Option<Box<controller::Notice>>,
     /// The wake check's notice, said on stderr where it was found and
     /// carried into a later refusal's text.
-    wake: Option<String>,
+    wake: Option<wake::Notice>,
     /// The settings load's notices, said once each after the answer's own
     /// lines, so a harness reads the keyed line first.
     skipped: Vec<String>,
@@ -309,7 +309,7 @@ impl Turn {
         // The wake's notice already stands on stderr; a harness that reads
         // the refusal from stdout is handed it there too.
         let shaped = match &self.wake {
-            Some(wake) => format!("{text}\n{wake}"),
+            Some(wake) => format!("{text}\n{}", wake.text),
             None => text.clone(),
         };
         let (stdout, code) = answer::refusal(self.harness, self.arm.as_ref(), &shaped);
@@ -336,6 +336,17 @@ impl Turn {
     }
 
     fn pass(&mut self) -> Answer {
+        if self.harness == Harness::Copilot
+            && self.arm == Some(Arm::Stop)
+            && self.wake.as_ref().is_some_and(|notice| notice.unjudged)
+        {
+            // Copilot surfaces stderr for a Stop warning at status 2. The
+            // generated wrapper treats empty stdout at status 2 as a legacy
+            // denial, so return a neutral hook object.
+            let mut warning = self.said("{}\n");
+            warning.code = 2;
+            return warning;
+        }
         self.said("")
     }
 

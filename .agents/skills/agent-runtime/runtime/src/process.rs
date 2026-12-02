@@ -935,7 +935,10 @@ pub fn command_line_readings() -> std::result::Result<Vec<(u32, CommandLine)>, U
                 cause: status_cause(output.status),
             });
         }
-        Ok(ps_command_lines(&String::from_utf8_lossy(&output.stdout)))
+        Ok(ps_command_lines(
+            &String::from_utf8_lossy(&output.stdout),
+            cfg!(target_os = "macos"),
+        ))
     }
 }
 
@@ -1047,15 +1050,23 @@ fn read_proc_command_line(path: &Path) -> CommandLine {
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
-fn ps_command_lines(text: &str) -> Vec<(u32, CommandLine)> {
+fn ps_command_lines(text: &str, apple: bool) -> Vec<(u32, CommandLine)> {
     text.lines()
         .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let pid = words.next()?.parse().ok()?;
-            Some((
-                pid,
-                CommandLine::from_words(words.map(str::to_owned).collect()),
-            ))
+            let row = line.trim();
+            let (pid, args) = row.split_once(char::is_whitespace).unwrap_or((row, ""));
+            let pid = pid.parse().ok()?;
+            let args = args.trim_start();
+            // Apple's ps print.c getproclline returns only (p_comm) when
+            // the KERN_PROCARGS2 read fails or yields no usable arguments.
+            let reading = if apple && args.starts_with('(') && args.ends_with(')') {
+                CommandLine::Unreadable(std::io::Error::other(
+                    "ps returned a command name without argv",
+                ))
+            } else {
+                CommandLine::from_words(args.split_whitespace().map(str::to_owned).collect())
+            };
+            Some((pid, reading))
         })
         .collect()
 }
@@ -2083,12 +2094,23 @@ mod tests {
 
     #[test]
     fn ps_command_readings_keep_pid_only_rows() {
-        let mut rows = ps_command_lines("  41 orch-runtime watch run\n  42\n").into_iter();
+        let mut rows = ps_command_lines(
+            "  41 orch-runtime watch run\n  42\n  43 (sh)\n  44 sh /path/(reader)\n",
+            true,
+        )
+        .into_iter();
         assert!(matches!(
             rows.next(),
             Some((41, CommandLine::Arguments(words))) if words == ["orch-runtime", "watch", "run"]
         ));
         assert!(matches!(rows.next(), Some((42, CommandLine::Empty))));
+        assert!(matches!(
+            rows.next(),
+            Some((43, CommandLine::Unreadable(_)))
+        ));
+        assert!(
+            matches!(rows.next(), Some((44, CommandLine::Arguments(words))) if words == ["sh", "/path/(reader)"])
+        );
         assert!(rows.next().is_none());
     }
 

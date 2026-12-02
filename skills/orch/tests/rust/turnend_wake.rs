@@ -45,44 +45,9 @@ fn turn_end(
 fn copilot_turn(
     world: &TurnWorld,
     env: &[(String, String)],
-    attached: Option<(&Path, &str)>,
+    waiter: Option<HookWaiter<'_>>,
 ) -> TurnOut {
-    // Keep the fixture harness at the parent of both the real hook and
-    // its attached waiter. The ps acknowledgment witnesses the exec.
-    let shell = world.root.join("copilot");
-    fs::copy("/bin/bash", &shell).unwrap();
-    let (script, log) = attached.unwrap_or((Path::new(""), ""));
-    let mut command = program(shell);
-    command
-        .args([
-            "-c",
-            r#"script=$1; log=$2; shift 2
-if [ -n "$script" ]; then
-    if [ -n "$log" ]; then
-        want="sh $script $log 2320"
-        sh "$script" "$log" 2320 >/dev/null 2>&1 &
-    else
-        want="bash $script"
-        bash "$script" >/dev/null 2>&1 &
-    fi
-    waiter=$!
-    trap 'kill "$waiter" 2>/dev/null; wait "$waiter" 2>/dev/null' EXIT
-    tries=100
-    while [ "$(ps -ww -o args= -p "$waiter")" != "$want" ]; do
-        [ "$tries" -gt 0 ] || exit 90
-        tries=$((tries - 1))
-        sleep 0.01
-    done
-fi
-"$@"
-exit $?"#,
-            "copilot",
-        ])
-        .arg(script)
-        .arg(log)
-        .arg(binary())
-        .arg("--no-private-env")
-        .env("XDG_RUNTIME_DIR", isolated_runtime());
+    let command = hook_in_harness(&world.root, "copilot", isolated(), waiter, None);
     let payload = json!({ "sessionId": SESSION });
     world.turn_with(
         command,
@@ -92,6 +57,50 @@ exit $?"#,
         &payload.to_string(),
         env,
     )
+}
+
+/// Exercise the command GitHub loads from the registered agentStop entry.
+/// The fixture launcher forwards directly to this build of the real runtime.
+fn registered_stop(
+    world: &TurnWorld,
+    env: &[(String, String)],
+    harness: &str,
+    waiter: Option<HookWaiter<'_>>,
+) -> TurnOut {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let hooks = world.checkout.join(".github/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let config = fs::read_to_string(source.join(".github/hooks/lane-mail-check.json")).unwrap();
+    fs::write(hooks.join("lane-mail-check.json"), &config).unwrap();
+    fs::copy(
+        source.join(".github/hooks/lane-mail-check.sh"),
+        hooks.join("lane-mail-check.sh"),
+    )
+    .unwrap();
+    let skills = world.checkout.join(".agents/skills");
+    let launcher = skills.join("orch/scripts/orch-runtime");
+    let reader = skills.join("mailbox/scripts/lane-mail");
+    fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    fs::create_dir_all(reader.parent().unwrap()).unwrap();
+    if !reader.exists() {
+        std::os::unix::fs::symlink(lane_mail().canonicalize().unwrap(), reader).unwrap();
+    }
+    let binary = agent_runtime::launch::shell_quote(binary().to_str().unwrap());
+    write_executable(
+        &launcher,
+        format!(
+            "#!/bin/bash\n# orch-runtime: hook-entry-no-build\nexec {binary} --no-private-env \"$@\"\n"
+        ),
+    );
+    let config: Value = serde_json::from_str(&config).unwrap();
+    let mut registered = program("/bin/bash");
+    registered.args([
+        "-c",
+        config["hooks"]["agentStop"][0]["bash"].as_str().unwrap(),
+    ]);
+    let command = hook_in_harness(&world.root, harness, registered, waiter, None);
+    let payload = json!({ "sessionId": SESSION });
+    world.run_hook(command, &world.checkout, &payload.to_string(), env)
 }
 
 const WATCH_GUIDE: &str = include_str!("../../references/watch-delivery.md");
@@ -173,7 +182,11 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
                     .unwrap(),
             )
         });
-        let attached = (body.is_some() && foreign.is_none()).then_some((script.as_path(), log_arg));
+        let attached = (body.is_some() && foreign.is_none()).then_some(HookWaiter::Follow {
+            script: &script,
+            log: &linked,
+            cursor: 2320,
+        });
         let out = copilot_turn(&world, &env, attached);
         assert_eq!(out.code, 0, "{case}: {}", out.stderr);
         let keys = out.keyed();
@@ -195,23 +208,51 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
             assert!(foreign.0.try_wait().unwrap().is_none());
         }
     }
-    let out = turn_end(&world, "copilot", &env, false);
+    let out = registered_stop(&world, &env, "claude", None);
     let wake: Vec<_> = out
         .keyed()
         .into_iter()
         .filter(|key| key.starts_with("wake"))
         .collect();
-    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.code, 2, "{}", out.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.stdout).unwrap(),
+        json!({})
+    );
     assert_eq!(wake.len(), 1, "{}", out.stderr);
     assert!(wake[0].starts_with("wake-process="), "{}", out.stderr);
     assert!(out.stderr.contains("hook-session-unseen"), "{}", out.stderr);
+
+    #[cfg(target_os = "linux")]
+    {
+        let fifo = world.root.join("empty-argv-stdin");
+        let out = registered_stop(&world, &env, "copilot", Some(HookWaiter::EmptyArgv(&fifo)));
+        assert_eq!(out.code, 2, "{}", out.stderr);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out.stdout).unwrap(),
+            json!({})
+        );
+        let wake: Vec<_> = out
+            .keyed()
+            .into_iter()
+            .filter(|key| key.starts_with("wake"))
+            .collect();
+        assert_eq!(
+            wake,
+            [format!("wake-process={}", cwd.display())],
+            "{}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("has no readable arguments"),
+            "{}",
+            out.stderr
+        );
+    }
 }
 
 #[test]
 fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
-    use std::io::Read;
-    use std::process::Stdio;
-
     let world = TurnWorld::new();
     let (mut env, account) = copilot_on(&world, PANE);
     let mut controller = world.controller(PANE, "copilot", &account, SESSION);
@@ -238,7 +279,7 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
             armed.stderr
         );
     };
-    assert_armed(copilot_turn(&world, &env, Some((vm_wake, ""))));
+    assert_armed(copilot_turn(&world, &env, Some(HookWaiter::Bash(vm_wake))));
     let absent = copilot_turn(&world, &env, None);
     assert_eq!(absent.code, 0, "{}", absent.stderr);
     assert!(
@@ -248,8 +289,8 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
     );
     assert!(absent.stderr.contains(start), "{}", absent.stderr);
 
-    let unseen = turn_end(&world, "copilot", &env, false);
-    assert_eq!(unseen.code, 0, "{}", unseen.stderr);
+    let unseen = registered_stop(&world, &env, "claude", None);
+    assert_eq!(unseen.code, 2, "{}", unseen.stderr);
     let wake: Vec<_> = unseen
         .keyed()
         .into_iter()
@@ -267,29 +308,29 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
         unseen.stderr
     );
 
-    let mut standalone = Owned(
-        program("bash")
-            .current_dir(&world.checkout)
-            .arg(vm_wake)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+    let service = world.root.join("standing-wake");
+    let ready = world.root.join("standing-ready");
+    fs::write(&service, "printf ready > \"$1\"\nread -r line\n").unwrap();
+    let server = Server::start(&world.root, "standing");
+    let quote = |path: &Path| agent_runtime::launch::shell_quote(path.to_str().unwrap());
+    server.open_window(
+        "watch",
+        &world.checkout,
+        &format!("exec sh {} {}", quote(&service), quote(&ready)),
     );
-    let mut ready = [0; 5];
-    standalone
-        .0
-        .stdout
-        .as_mut()
+    await_ready(&ready);
+    let mut service_env = env.clone();
+    service_env
+        .iter_mut()
+        .find(|(key, _)| key == "ORCH_WAKE_PROCESS")
         .unwrap()
-        .read_exact(&mut ready)
-        .unwrap();
-    assert_eq!(&ready, b"ready");
-    assert_armed(copilot_turn(&world, &env, None));
+        .1 = format!("sh {} ", regex::escape(service.to_str().unwrap()));
+    assert_armed(copilot_turn(&world, &service_env, None));
+
     let watch = Owned::sleep();
     let cwd = live_claim(&world, &watch);
     install_watch_guide(&cwd);
-    assert_armed(copilot_turn(&world, &env, Some((vm_wake, ""))));
-    let unarmed = copilot_turn(&world, &env, None);
+    let unarmed = copilot_turn(&world, &env, Some(HookWaiter::Bash(vm_wake)));
     assert_eq!(unarmed.code, 0, "{}", unarmed.stderr);
     assert!(
         unarmed.keyed().contains(&"wake=unarmed"),
@@ -689,7 +730,7 @@ fn each_wake_gap_is_reported_under_its_key() {
         json!({ "session_id": SESSION }).to_string(),
     )
     .unwrap();
-    let out = turn_end(&world, "copilot", &env, false);
+    let out = registered_stop(&world, &env, "copilot", None);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let answer: Value = serde_json::from_str(&out.stdout).unwrap();
     let reason = answer["reason"].as_str().unwrap();

@@ -2,10 +2,9 @@
 //! and the start command it is told where nothing can. A live watch claim
 //! is followed by the controller's waiter, `follow.sh` on the watch's log
 //! in a `tmp/waiter.*` directory of the claim's working directory. Copilot
-//! needs a single pass that exits on new output, or the session's own
-//! attached waiter named by its home settings. With no live claim,
-//! `ORCH_WAKE_PROCESS` and `ORCH_WAKE_START` can name the home's standing
-//! wake service. The check reads the claim, the settings and the process
+//! needs a single pass that exits on new output. With no live claim,
+//! `ORCH_WAKE_PROCESS` and `ORCH_WAKE_START` can name the home's attached
+//! waiter or standing service. The check reads the claim, the settings and the process
 //! table and starts nothing. What it cannot judge is reported separately
 //! and the turn goes on to its other checks.
 
@@ -45,6 +44,11 @@ struct Home {
 /// A gap in the check: its key, the input it names and the cause.
 type Gap = (&'static str, String, String);
 
+pub(super) struct Notice {
+    pub(super) text: String,
+    pub(super) unjudged: bool,
+}
+
 /// The bound controller's wake at its turn end: held under `wake=unarmed`
 /// with the start command where nothing can wake it, and under
 /// `wake=unwatched` where the claim's waiter runs on a harness its output
@@ -64,15 +68,12 @@ pub(super) fn check(
     let wake = match wake(lane, vars, fleet, harness) {
         Ok(Some(wake)) => wake,
         Ok(None) => return Ok(()),
-        Err((gap, value, cause)) => {
-            report(turn, &Said::WakeUnjudged { gap, value }, &cause);
-            return Ok(());
-        }
+        Err(gap) => return report_gap(turn, gap),
     };
     if let Wake::Watch { follow, cwd } = &wake
         && harness == Some(Harness::Copilot)
     {
-        return check_copilot_watch(turn, payload, follow, cwd, home_wake(lane, vars));
+        return check_copilot_watch(turn, payload, follow, cwd);
     }
     let (pattern, start, woken) = match &wake {
         Wake::Watch { follow, .. } => (
@@ -86,8 +87,7 @@ pub(super) fn check(
         return held(turn, payload, Said::WakeUnarmed, start);
     };
     let running = if matches!(&wake, Wake::Home(_)) && harness == Some(Harness::Copilot) {
-        process::hook_command_lines(Harness::Copilot, HookWaiters::AttachedOrService)
-            .map_err(|e| e.cause.to_owned())
+        copilot_processes(HookWaiters::AttachedOrService)
             .and_then(|lines| claim::running_in(pattern, lines))
     } else {
         claim::running(pattern)
@@ -96,14 +96,7 @@ pub(super) fn check(
         Ok(Some(_)) if !woken => held(turn, payload, Said::WakeUnwatched, start),
         Ok(Some(_)) => Ok(()),
         Ok(None) => held(turn, payload, Said::WakeUnarmed, start),
-        Err(cause) => {
-            let gap = Said::WakeUnjudged {
-                gap: "wake-process",
-                value: pattern.as_str().to_owned(),
-            };
-            report(turn, &gap, &cause);
-            Ok(())
-        }
+        Err(cause) => report_gap(turn, ("wake-process", pattern.as_str().to_owned(), cause)),
     }
 }
 
@@ -112,29 +105,17 @@ fn check_copilot_watch(
     payload: &Payload,
     follow: &claim::Follow,
     cwd: &Path,
-    home: Result<Option<Home>, Gap>,
 ) -> Flow {
     let error = |cause| ("wake-process", cwd.display().to_string(), cause);
-    let lines = match process::hook_command_lines(Harness::Copilot, HookWaiters::Attached) {
+    let lines = match copilot_processes(HookWaiters::Attached) {
         Ok(lines) => lines,
-        Err(e) => return report_gap(turn, error(e.cause.to_owned())),
+        Err(cause) => return report_gap(turn, error(cause)),
     };
-    if let Ok(Some(home)) = &home
-        && lines.iter().any(|(_, line)| match line {
-            CommandLine::Arguments(words) => home.pattern.is_match(&words.join(" ")),
-            CommandLine::Empty | CommandLine::Unreadable(_) => false,
-        })
-    {
-        return Ok(());
-    }
     let running =
         single_pass_body(cwd).and_then(|body| follow.single_pass_in(&body, lines).map_err(error));
     match running {
         Ok(claim::SinglePass::Running(_)) => Ok(()),
         Ok(claim::SinglePass::Unarmed(miss)) => {
-            if let Err(gap) = home {
-                return report_gap(turn, gap);
-            }
             let start = format!(
                 "lane-mail-check: wake-single-pass={}\n{SINGLE_PASS_HELP}\n{}",
                 miss.key(),
@@ -144,6 +125,14 @@ fn check_copilot_watch(
         }
         Err(gap) => report_gap(turn, gap),
     }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the turn end reads its own session for the wake judgment and acts on no process"
+)]
+fn copilot_processes(waiters: HookWaiters) -> Result<Vec<(u32, CommandLine)>, String> {
+    process::hook_command_lines(Harness::Copilot, waiters).map_err(|error| error.cause.to_owned())
 }
 
 fn report_gap(turn: &mut Turn, (gap, value, cause): Gap) -> Flow {
@@ -174,7 +163,10 @@ fn held(turn: &mut Turn, payload: &Payload, said: Said, start: &str) -> Flow {
 /// Said on stderr, and kept for a later refusal's text.
 fn report(turn: &mut Turn, said: &Said, cause: &str) {
     turn.note(said, cause);
-    turn.wake = Some(said.text(cause));
+    turn.wake = Some(Notice {
+        text: said.text(cause),
+        unjudged: matches!(said, Said::WakeUnjudged { .. }),
+    });
 }
 
 /// What wakes the controller of the fleet record at `fleet`: the live
@@ -198,7 +190,7 @@ fn wake(
                     let cwd = PathBuf::from(held.cwd);
                     let follow = if harness == Some(Harness::Copilot) {
                         // The strict pass matcher checks the linked log itself.
-                        claim::unlinked_waiter(&cwd, &paths.log)
+                        claim::pass_waiter(&cwd, &held.origin, &paths.log)
                     } else {
                         claim::waiter(&cwd, &held.origin, &paths.log)
                     };
@@ -226,7 +218,7 @@ fn home_wake(lane: &Lane, vars: &Vars) -> Result<Option<Home>, Gap> {
     let Some(process) = values.get(PROCESS_KEY) else {
         return Ok(None);
     };
-    // No command means no remedy that could clear a refusal.
+    // The instruction tells the operator how to clear the refusal.
     let Some(start) = values.get(START_KEY) else {
         let cause = format!("{PROCESS_KEY} is set but no start command is set");
         return Err(setting(START_KEY, cause));

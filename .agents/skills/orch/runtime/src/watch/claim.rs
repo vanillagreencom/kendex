@@ -622,15 +622,15 @@ impl Follow {
         &self,
         body: &str,
     ) -> std::result::Result<SinglePass, String> {
-        let Some(pattern) = &self.pattern else {
-            return Ok(SinglePass::Unarmed(SinglePassMiss::NoWaiterPattern));
-        };
-        let start =
-            running_matching(|line| single_pass_start(pattern, &self.log, body, line).ok())?;
-        Ok(start.map_or(
-            SinglePass::Unarmed(SinglePassMiss::NoWaiterArgv),
-            SinglePass::Running,
-        ))
+        // The detached duty has no hook session tree. Its host-wide
+        // inventory contributes readable argv, and the strict matcher
+        // still reports an unreadable file for a matching candidate.
+        let own = std::process::id();
+        let lines = process::command_lines().map_err(|error| error.cause.to_owned())?;
+        let candidates = lines.into_iter().filter_map(|(pid, words)| {
+            (pid != own).then_some((pid, CommandLine::Arguments(words)))
+        });
+        self.single_pass_in(body, candidates)
     }
 
     pub(crate) fn single_pass_in(
@@ -806,7 +806,7 @@ fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
 /// own `log`, linked there first.
 pub(crate) fn waiter(cwd: &Path, origin: &str, log: &Path) -> Follow {
     if origin != "succession" {
-        return unlinked_waiter(cwd, log);
+        return pass_waiter(cwd, origin, log);
     }
     let alternatives: Vec<String> = std::fs::read_dir(cwd.join("tmp"))
         .into_iter()
@@ -832,16 +832,20 @@ pub(crate) fn waiter(cwd: &Path, origin: &str, log: &Path) -> Follow {
     }
 }
 
-/// The waiter before resolving its log link. Copilot's turn end resolves
-/// each running candidate's link and can report a failed read there.
-pub(crate) fn unlinked_waiter(cwd: &Path, log: &Path) -> Follow {
+/// The waiter pattern before resolving its log link. The strict Copilot
+/// matcher resolves each candidate's link and can report a failed read.
+pub(crate) fn pass_waiter(cwd: &Path, origin: &str, log: &Path) -> Follow {
     let pattern = format!(
         "follow[.]sh {}/tmp/waiter[.][^/]*/watch[.]log",
         regex::escape(&cwd.display().to_string())
     );
     Follow {
         pattern: Regex::new(&pattern).ok(),
-        start: FOLLOW.to_owned(),
+        start: if origin == "succession" {
+            linked_start(log)
+        } else {
+            FOLLOW.to_owned()
+        },
         log: log.to_path_buf(),
     }
 }
