@@ -41,7 +41,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::obligations::{Discharge, JobEnd, JobHandle, SidecarRead};
-use super::{Bootstrap, Operation, POLL, Reading, Run, Word, fleet_view_matching, read_intent};
+use super::{
+    Bootstrap, NoticeAudience, Operation, POLL, Reach, Reading, Run, Word, fleet_view_matching,
+    read_intent,
+};
 use crate::controller::WatchJob;
 use crate::error::{Error, Result};
 use crate::intent::Intent;
@@ -2090,7 +2093,7 @@ pub(super) fn owed_notice(
     if let Some(cause) = word("cause").filter(|c| *c != key) {
         text.push_str(&format!(" cause={cause}"));
     }
-    // No `to`: an intent's notice goes to the owner.
+    // The run's reach supplies the notice audience.
     Some(Notice {
         key,
         text,
@@ -2107,7 +2110,7 @@ pub(super) fn deliver_owed(run: &Run, intent: &Intent, while_owner: Option<Owner
     let Some(owed) = intent.notice.as_ref().filter(|n| n.owed()) else {
         return Ok(());
     };
-    let mark = send_owner_notice(run, &intent.id, &owed.text);
+    let mark = send_notice(run, &intent.id, &owed.text);
     mark_notice(run, intent, owed, mark, while_owner)
 }
 
@@ -2191,7 +2194,7 @@ fn send_notices(run: &Run, due: fn(&Notice) -> bool, last: bool) -> Result<Vec<N
         let Some(notice) = intent.notice.as_ref().filter(|n| due(n)) else {
             continue;
         };
-        let mut mark = send_owner_notice(run, &intent.id, &notice.text);
+        let mut mark = send_notice(run, &intent.id, &notice.text);
         if last && mark.starts_with(crate::intent::NOTICE_UNANSWERED) {
             mark = format!("unsent:{mark}");
         }
@@ -2206,12 +2209,8 @@ fn send_notices(run: &Run, due: fn(&Notice) -> bool, last: bool) -> Result<Vec<N
     Ok(unmarked)
 }
 
-/// Send `text` to the owner through the mailbox's owner notice. A notice
-/// the mailbox took, or refused as a repeat of one that landed, is `sent`;
-/// a refusal that wrote nothing is `unsent:<cause>`, any other
-/// `unanswered:<cause>`, since the notice may have gone. Each is recorded,
-/// never a reason to hold the outcome.
-fn send_owner_notice(run: &Run, intent_id: &str, text: &str) -> String {
+/// A lost send reply leaves the outcome settled. Only its notice can be retried.
+fn send_notice(run: &Run, intent_id: &str, text: &str) -> String {
     let path = run
         .state_dir
         .join("intents")
@@ -2224,7 +2223,7 @@ fn send_owner_notice(run: &Run, intent_id: &str, text: &str) -> String {
     if let Err(e) = std::fs::write(&path, format!("{text}\n")) {
         return format!("unsent:notice-write:{e}");
     }
-    let mark = owner_notice(&run.reach.mail_program, &run.reach.mail_root, &path);
+    let mark = dispatch_notice(&run.reach, intent_id, &path);
     let _ = std::fs::remove_file(&path);
     mark
 }
@@ -2235,20 +2234,20 @@ const NOTICE_BOUND: Duration = Duration::from_secs(60);
 /// The keyed line's prefix on the mailbox program's stderr.
 const NOTICE_KEYED: &str = "lane-mail: ";
 
-/// `notice --item overseer --to owner --file F --root ROOT` of the mailbox
-/// program at `program`, run at the main checkout `root`: the mark the send
-/// earns. The program prints each keyed refusal of a notice before its
-/// append, so an exit with a keyed line wrote nothing (`unsent:`); a repeat
-/// of a notice that landed (`duplicate id=` inside the minute,
-/// `owner-notice-repeated=` inside the day) is `sent`; a run that gave no
-/// answer, a signal, or an exit with no keyed line may follow the append.
-fn owner_notice(program: &Path, root: &Path, file: &Path) -> String {
-    const VERB: &str = "notice";
+/// A keyed refusal precedes the append. A refusal that names a repeat proves
+/// the original landed. A missing answer can follow an append.
+fn dispatch_notice(reach: &Reach, intent_id: &str, file: &Path) -> String {
+    let root = &reach.mail_root;
     let root_text = root.display().to_string();
     let file = file.display().to_string();
-    let argv = [
-        VERB, "--item", "overseer", "--to", "owner", "--file", &file, "--root", &root_text,
-    ];
+    let overseer_args = ["--data", "agent-runtime", "--delivery-id", intent_id];
+    let (verb, audience_args): (&str, &[&str]) = match reach.notice_to {
+        NoticeAudience::Owner => ("notice", &["--to", "owner"]),
+        NoticeAudience::Overseer => ("send", &overseer_args),
+    };
+    let mut argv = vec![verb, "--item", "overseer"];
+    argv.extend_from_slice(audience_args);
+    argv.extend(["--file", &file, "--root", &root_text]);
     let place = host::Place {
         cwd: Some(root),
         env: &[],
@@ -2256,21 +2255,24 @@ fn owner_notice(program: &Path, root: &Path, file: &Path) -> String {
     let output = match host::run_tagged_in(
         "mail",
         "lane-mail",
-        program,
-        VERB,
+        &reach.mail_program,
+        verb,
         &argv,
         place,
         NOTICE_BOUND,
     ) {
         Ok(output) => output,
-        Err(e @ crate::Error::NotStarted { .. }) => return format!("unsent:{VERB}: {e}"),
-        Err(e) => return format!("{}{VERB}: {e}", crate::intent::NOTICE_UNANSWERED),
+        Err(e @ crate::Error::NotStarted { .. }) => return format!("unsent:{verb}: {e}"),
+        Err(e) => return format!("{}{verb}: {e}", crate::intent::NOTICE_UNANSWERED),
     };
     let stderr = host::stderr_text(&output);
     let keyed = stderr.lines().find_map(|l| l.strip_prefix(NOTICE_KEYED));
     if output.status.success()
-        || keyed.is_some_and(|k| {
-            k.starts_with("duplicate id=") || k.starts_with("owner-notice-repeated=")
+        || keyed.is_some_and(|k| match reach.notice_to {
+            NoticeAudience::Owner => {
+                k.starts_with("duplicate id=") || k.starts_with("owner-notice-repeated=")
+            }
+            NoticeAudience::Overseer => k.starts_with("delivery-repeated="),
         })
     {
         return "sent".to_owned();
@@ -2283,7 +2285,7 @@ fn owner_notice(program: &Path, root: &Path, file: &Path) -> String {
     };
     let status = status.map_or_else(|| "signal".to_owned(), |code| code.to_string());
     let detail = keyed.map_or_else(|| stderr.trim().to_owned(), str::to_owned);
-    format!("{mark}{VERB}: status={status} {detail}")
+    format!("{mark}{verb}: status={status} {detail}")
 }
 
 #[cfg(test)]

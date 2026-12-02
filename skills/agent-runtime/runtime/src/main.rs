@@ -616,12 +616,15 @@ impl AdoptArgs {
 /// runs in, which a detached job inherits from whatever started it.
 #[derive(clap::Args)]
 struct ReachArgs {
-    /// The mailbox program an owner notice runs.
+    /// The mailbox program a notice runs.
     #[arg(long)]
     mail_program: Option<PathBuf>,
-    /// The mailbox root an owner notice is delivered under.
+    /// The mailbox root a notice is delivered under.
     #[arg(long)]
     mail_root: Option<PathBuf>,
+    /// The audience for notices the controller owes.
+    #[arg(long, value_enum, default_value = "owner")]
+    notice_to: agent_runtime::effects::NoticeAudience,
     /// The tmux server a window opens on and a pane is read on; the record's
     /// recorded server where left out.
     #[arg(long)]
@@ -646,6 +649,7 @@ impl ReachArgs {
         Ok(agent_runtime::effects::Reach {
             mail_program,
             mail_root,
+            notice_to: self.notice_to,
             socket: Some(socket),
         })
     }

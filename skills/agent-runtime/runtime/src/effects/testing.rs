@@ -60,6 +60,7 @@ pub(super) fn run<'a>(
         reach: super::Reach {
             mail_program,
             mail_root: dir.to_path_buf(),
+            notice_to: super::NoticeAudience::Owner,
             socket: None,
         },
         env,

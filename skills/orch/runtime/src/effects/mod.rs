@@ -177,6 +177,7 @@ pub fn fleet_mailbox(settings: &Settings) -> agent_runtime::effects::Reach {
         None => agent_runtime::effects::Reach {
             mail_program: settings.lane_mail_cli.clone(),
             mail_root: settings.roots.common.clone(),
+            notice_to: agent_runtime::effects::NoticeAudience::Owner,
             socket: None,
         },
     }

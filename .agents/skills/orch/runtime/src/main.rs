@@ -1073,6 +1073,7 @@ impl WatchReach {
         Ok(agent_runtime::effects::Reach {
             mail_program,
             mail_root,
+            notice_to: agent_runtime::effects::NoticeAudience::Owner,
             socket: self.socket.clone(),
         })
     }
@@ -2028,6 +2029,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             let reach = agent_runtime::effects::Reach {
                 mail_program: mail_program.ok_or_else(|| missing("mail_program"))?,
                 mail_root: mail_root.ok_or_else(|| missing("mail_root"))?,
+                notice_to: agent_runtime::effects::NoticeAudience::Owner,
                 socket,
             };
             let settings = resolve_settings(&flags)?;

@@ -133,20 +133,27 @@ pub struct Run<'a> {
     pub job_words: fn(&Run, &str) -> Vec<String>,
 }
 
-/// The mailbox a run's owner notices go to and the tmux server it asks,
+/// The mailbox a run's notices go to and the tmux server it asks,
 /// each the opener's, named by its request or its record. No run finds them
 /// from the directory its process stands in or from an ambient socket: a
 /// detached job inherits that directory and environment from whatever
 /// started it, which may stand in another checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reach {
-    /// The mailbox program the owner notice runs.
+    /// The mailbox program the notice runs.
     pub mail_program: PathBuf,
     /// The mailbox root the notice is delivered under.
     pub mail_root: PathBuf,
+    pub notice_to: NoticeAudience,
     /// The server a window opens on and a pane is read on where the record
     /// names none; a run given none refuses before it asks any server.
     pub socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum NoticeAudience {
+    Owner,
+    Overseer,
 }
 
 impl Reach {

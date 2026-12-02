@@ -1494,6 +1494,7 @@ mod tests {
             agent_runtime::effects::Reach {
                 mail_program: self.named.join(crate::settings::LANE_MAIL_CLI_DEFAULT),
                 mail_root: self.named.clone(),
+                notice_to: agent_runtime::effects::NoticeAudience::Owner,
                 socket: None,
             }
         }

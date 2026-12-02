@@ -70,15 +70,15 @@ fn de_pid<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D:
 
 /// The one failure announcement an intent makes: the keyed line the fleet
 /// log holds under `item: overseer`, a `<opener>: <note> op=<op>
-/// intent=<id> outcome=<outcome>` row, and how the owner notice went. The outcome's own
+/// intent=<id> outcome=<outcome>` row, and how the notice went. The outcome's own
 /// write records the notice `owed`, with its row; the send follows, and a
 /// later write marks it `sent`, `unsent:<cause>` where the mailbox CLI
 /// refused, or `unanswered:<cause>` where it gave no answer. A notice still
 /// `owed` on a closed intent is a continuation every reconcile and request
 /// runs once, under the owner; an `unanswered` one is sent once more by the
-/// watch's heartbeat. `to` names the item whose lane the notice goes to;
-/// absent, it goes to the owner through the overseer's box, the shape every
-/// intent notice has.
+/// watch's heartbeat. `to` names the recipient item of a lane notice.
+/// Controller intent notices leave it absent because the run's reach names
+/// their audience.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     pub key: String,

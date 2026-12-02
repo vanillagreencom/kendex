@@ -6079,6 +6079,7 @@ fn report_lists_a_lane_held_over_its_landing_or_close_with_its_cause() {
     settings.reach = Some(agent_runtime::effects::Reach {
         mail_program: world.real_report_mail(),
         mail_root: world.path().to_owned(),
+        notice_to: agent_runtime::effects::NoticeAudience::Owner,
         socket: Some(world.path().join("no-server")),
     });
     let mut duty = tracker::body(tracker::Context {

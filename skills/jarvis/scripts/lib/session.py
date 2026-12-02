@@ -311,9 +311,8 @@ class Session:
                 raise Refusal("record-unreadable")
 
     def reach(self, socket):
-        # The owner notice a failed attempt owes lands in this home's
-        # overseer mailbox; the windows open on the home's private server.
-        return ["--record", self.fleet(), "--mail-program", LANE_MAIL, "--mail-root", self.home, "--socket", socket]
+        return ["--record", self.fleet(), "--mail-program", LANE_MAIL, "--notice-to", "overseer",
+                "--mail-root", self.home, "--socket", socket]
 
     def read(self):
         try:
