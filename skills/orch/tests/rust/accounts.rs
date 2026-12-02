@@ -1022,6 +1022,7 @@ fn each_pick_reads_the_stated_ends_as_they_stand_at_that_pick() {
         None,
         None,
         &claude(None),
+        accounts::Naming::Judge,
         now(),
     ) {
         accounts::PickAnswer::Lane(judged) => Ok(Some(judged.row.alias)),
@@ -1674,8 +1675,8 @@ fn a_measured_binding_rate_is_the_per_lane_share_of_the_lanes_live_at_the_sample
 /// arm): the pool a Pi launch spends is never listed, so the judge reads it
 /// beside the listing. The stated override makes the chooser answer that
 /// root with its monthly use and headroom through `stated`, and the named
-/// form judges it; a named excluded root is refused by its word,
-/// `excluded`, exit 3; the provider's `harness=pi` row with a reading
+/// form judges it; a named root the owner excluded is judged on its room
+/// too, though the chooser never takes it; the provider's `harness=pi` row with a reading
 /// replaces the statement, one without a reading leaves it standing; a
 /// failed provider read is unjudged; and nothing stated and nothing read
 /// is `unmeasured`, exit 5, a read to repair.
@@ -1731,13 +1732,16 @@ fn a_pi_copilot_pool_is_judged_from_the_providers_row_or_the_owners_statement() 
     });
     assert_eq!(named_root["answer"], json!("lane"), "{named_root}");
     assert_eq!(named_root["record"]["measured_through"], json!("stated"));
-    let left_out = world.pick(&PickRequest {
+    let named_excluded = world.pick(&PickRequest {
         lane: Some(excluded.clone()),
         ..copilot.clone()
     });
-    assert_eq!(left_out["answer"], json!("excluded"), "{left_out}");
-    assert_eq!(left_out["exit"], json!(3));
-    assert_eq!(left_out["record"]["verdict"], json!("excluded"));
+    assert_eq!(named_excluded["answer"], json!("lane"), "{named_excluded}");
+    assert_eq!(named_excluded["record"]["config_dir"], json!(excluded));
+    assert_eq!(
+        named_excluded["record"]["measured_through"],
+        json!("stated")
+    );
     assert!(
         world
             .host_log()
@@ -2613,10 +2617,12 @@ struct Arm<'a> {
 /// on the cloud credit, the fleet's overseer seat beside the provider's,
 /// `--exclude-lane` on each pool, the alias overlay on this machine's
 /// grant). A site the runtime answers differently is a literal with its
-/// reason named in its arm (a retired or excluded root or grant refused by
-/// its word at exit 3 where the shell verb found no reading or an unstated
-/// pool at exit 5, judged the pool at exit 0, admitted the grant at exit 0
-/// or answered the unset repository at exit 7; a provider row with
+/// reason named in its arm (a retired root or grant refused by its word at
+/// exit 3 where the shell verb found no reading or an unstated pool at exit
+/// 5, judged the pool at exit 0, admitted the grant at exit 0 or answered
+/// the unset repository at exit 7; an excluded root, grant or local kind
+/// judged on its room by name where the shell verb found no reading, no
+/// record or an unstated pool; a provider row with
 /// `status=no_usage_data` and no figure leaving this machine's reading in
 /// both forms). Each question's answers are literals, the runtime's own and
 /// the shell verb's exit as recorded, never an oracle run here.
@@ -3405,7 +3411,7 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
             ],
         },
         Arm {
-            name: "the alias overlay before the exclusion of a stated root, refused by its word where the retained named pick judged the pool",
+            name: "the alias overlay before the exclusion of a stated root, left out of the chooser and judged on the pool by name, as the retained named pick judged it",
             usage: fresh.clone(),
             provider: None,
             env: vec![
@@ -3417,15 +3423,15 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ask(pi_chooser(), "none", 3, Some(3), none(0, 0)),
                 ask(
                     named_launch(pi_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "lane",
+                    0,
                     Some(0),
-                    vec![("verdict", json!("excluded")), ("alias", json!("work"))],
+                    copilot_word("room", "work"),
                 ),
             ],
         },
         Arm {
-            name: "the exclusion of a stated root by its directory name, refused by its word where the retained named pick judged the pool",
+            name: "the exclusion of a stated root by its directory name, left out of the chooser and judged on the pool by name, as the retained named pick judged it",
             usage: fresh.clone(),
             provider: None,
             env: vec![
@@ -3436,10 +3442,10 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ask(pi_chooser(), "none", 3, Some(3), none(0, 0)),
                 ask(
                     named_launch(pi_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "lane",
+                    0,
                     Some(0),
-                    vec![("verdict", json!("excluded")), ("alias", json!("pi1"))],
+                    copilot_word("room", "pi1"),
                 ),
             ],
         },
@@ -3649,7 +3655,7 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
             ],
         },
         Arm {
-            name: "the API grant whose root AGENT_RUNTIME_ACCOUNT_EXCLUDE names is left out of every lane pick by name and refused by its word, where the retained named pick judged no row, and a grant nobody measured to the overseer walk, which judges a Pi entry on this machine's listing alone",
+            name: "the API grant whose root AGENT_RUNTIME_ACCOUNT_EXCLUDE names is left out of the chooser and judged on its grant by name, where the retained named pick judged no row, and a grant nobody measured to the overseer walk, which judges a Pi entry on this machine's listing alone",
             usage: fresh.clone(),
             provider: Some(grant_row(150)),
             env: vec![("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi1")],
@@ -3664,19 +3670,20 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ),
                 ask(
                     named_launch(api_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "lane",
+                    0,
                     Some(5),
                     vec![
-                        ("verdict", json!("excluded")),
+                        ("verdict", json!("room")),
                         ("alias", json!("pi1")),
                         ("pool", json!("api-credit")),
+                        ("headroom_pct", json!(75)),
                     ],
                 ),
             ],
         },
         Arm {
-            name: "the excluded API grant through the alias overlay, refused by its word where the retained named pick judged no row",
+            name: "the excluded API grant through the alias overlay, judged on its grant by name where the retained named pick judged no row",
             usage: fresh.clone(),
             provider: Some(grant_row(150)),
             env: vec![
@@ -3687,10 +3694,14 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ask(api_chooser(), "none", 3, Some(3), none(0, 0)),
                 ask(
                     named_launch(api_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "lane",
+                    0,
                     Some(5),
-                    vec![("verdict", json!("excluded")), ("alias", json!("work"))],
+                    vec![
+                        ("verdict", json!("room")),
+                        ("alias", json!("work")),
+                        ("pool", json!("api-credit")),
+                    ],
                 ),
             ],
         },
@@ -3724,7 +3735,7 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
             ],
         },
         Arm {
-            name: "a local kind AGENT_RUNTIME_ACCOUNT_EXCLUDE names is refused by its word in the named form, where the retained pick found no record, and no candidate to the chooser, the provider holding a row for it",
+            name: "a local kind AGENT_RUNTIME_ACCOUNT_EXCLUDE names is judged on the provider's row in the named form, where the retained pick found no record, and no candidate to the chooser",
             usage: fresh.clone(),
             provider: Some(claude_row("\tsession-5h-pct=10\tweekly-pct=10")),
             env: vec![("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "aclaude")],
@@ -3732,10 +3743,14 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ask(claude_chooser(), "none", 3, Some(3), none(0, 0)),
                 ask(
                     claude_named(),
-                    "excluded",
-                    3,
+                    "lane",
+                    0,
                     Some(4),
-                    vec![("verdict", json!("excluded")), ("excluded", json!(true))],
+                    vec![
+                        ("measured_through", json!("host")),
+                        ("verdict", json!("room")),
+                        ("excluded", json!(true)),
+                    ],
                 ),
             ],
         },
@@ -3807,30 +3822,24 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
             ],
         },
         Arm {
-            name: "a provider-only Copilot root AGENT_RUNTIME_ACCOUNT_EXCLUDE names is left out of every lane pick by name and refused by its word, where the retained pick found the pool unstated",
+            name: "a provider-only Copilot root AGENT_RUNTIME_ACCOUNT_EXCLUDE names is left out of the chooser and judged on the provider's row by name, where the retained pick found the pool unstated",
             usage: fresh.clone(),
             provider: Some(pi_row("\tmonthly-pct=60")),
             env: vec![("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi1")],
             asks: vec![
                 ask(pi_chooser(), "none", 3, Some(5), none(0, 0)),
-                ask(
-                    pi_named(),
-                    "excluded",
-                    3,
-                    Some(5),
-                    copilot_word("excluded", "pi1"),
-                ),
+                ask(pi_named(), "lane", 0, Some(5), copilot_word("room", "pi1")),
                 ask(
                     named_launch(pi_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "lane",
+                    0,
                     Some(5),
-                    copilot_word("excluded", "pi1"),
+                    copilot_word("room", "pi1"),
                 ),
             ],
         },
         Arm {
-            name: "the excluded provider-only Copilot root through the alias overlay, refused by its word where the retained pick found the pool unstated",
+            name: "the excluded provider-only Copilot root through the alias overlay, judged on the provider's row by name where the retained pick found the pool unstated",
             usage: fresh.clone(),
             provider: Some(pi_row("\tmonthly-pct=60")),
             env: vec![
@@ -3839,24 +3848,18 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
             ],
             asks: vec![
                 ask(pi_chooser(), "none", 3, Some(5), none(0, 0)),
-                ask(
-                    pi_named(),
-                    "excluded",
-                    3,
-                    Some(5),
-                    copilot_word("excluded", "work"),
-                ),
+                ask(pi_named(), "lane", 0, Some(5), copilot_word("room", "work")),
                 ask(
                     named_launch(pi_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "lane",
+                    0,
                     Some(5),
-                    copilot_word("excluded", "work"),
+                    copilot_word("room", "work"),
                 ),
             ],
         },
         Arm {
-            name: "an excluded provider-only Copilot root whose row read nothing, refused by its word where the retained pick found the pool unstated",
+            name: "an excluded provider-only Copilot root whose row read nothing is unmeasured by name, as the retained pick found the pool unstated",
             usage: fresh.clone(),
             provider: Some(pi_row("\tstatus=no_usage_data")),
             env: vec![("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi1")],
@@ -3864,17 +3867,17 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ask(pi_chooser(), "none", 3, Some(5), none(0, 0)),
                 ask(
                     pi_named(),
-                    "excluded",
-                    3,
+                    "unmeasured",
+                    5,
                     Some(5),
-                    copilot_word("excluded", "pi1"),
+                    copilot_word("unmeasured", "pi1"),
                 ),
                 ask(
                     named_launch(pi_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "unmeasured",
+                    5,
                     Some(5),
-                    copilot_word("excluded", "pi1"),
+                    copilot_word("unmeasured", "pi1"),
                 ),
             ],
         },
@@ -3896,7 +3899,7 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
             ],
         },
         Arm {
-            name: "an excluded Copilot root nobody measured, this machine's read, is a pool nobody measured to the chooser and refused by its word in the named form, where the retained pick found no reading",
+            name: "an excluded Copilot root nobody measured, this machine's read, is a pool nobody measured to the chooser and unmeasured in the named form, as the retained pick found no reading",
             usage: fresh.clone(),
             provider: None,
             env: vec![("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi1")],
@@ -3910,10 +3913,10 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ),
                 ask(
                     named_launch(pi_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "unmeasured",
+                    5,
                     Some(5),
-                    copilot_word("excluded", "pi1"),
+                    copilot_word("unmeasured", "pi1"),
                 ),
             ],
         },
@@ -3940,7 +3943,7 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
             ],
         },
         Arm {
-            name: "an excluded API grant root, this machine's read, is a grant nobody measured to the chooser and refused by its word in the named form, where the retained pick found no grant row",
+            name: "an excluded API grant root, this machine's read, is a grant nobody measured to the chooser and to the named form, as the retained pick found no grant row",
             usage: fresh.clone(),
             provider: None,
             env: vec![("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi1")],
@@ -3954,11 +3957,11 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ),
                 ask(
                     named_launch(api_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "unmeasured",
+                    5,
                     Some(5),
                     vec![
-                        ("verdict", json!("excluded")),
+                        ("verdict", json!("unmeasured")),
                         ("alias", json!("pi1")),
                         ("pool", json!("api-credit")),
                     ],
@@ -3988,7 +3991,7 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
             ],
         },
         Arm {
-            name: "an excluded stated Copilot root the provider reads, refused by its word where the retained named pick judged the statement",
+            name: "an excluded stated Copilot root the provider reads, left out of the chooser and judged on the provider's row by name, where the retained named pick judged the statement",
             usage: fresh.clone(),
             provider: Some(pi_row("\tmonthly-pct=60")),
             env: vec![
@@ -3999,11 +4002,11 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
                 ask(pi_chooser(), "none", 3, Some(3), none(0, 0)),
                 ask(
                     named_launch(pi_model, &pi_dir),
-                    "excluded",
-                    3,
+                    "lane",
+                    0,
                     Some(0),
                     vec![
-                        ("verdict", json!("excluded")),
+                        ("verdict", json!("room")),
                         ("measured_through", json!("host")),
                         ("alias", json!("pi1")),
                     ],

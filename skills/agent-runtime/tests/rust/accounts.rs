@@ -32,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use account_planters::*;
 use agent_runtime::accounts::{
-    self, AccountRow, EndSource, FleetFacts, PickAnswer, PickRequest, Roster, Word,
+    self, AccountRow, EndSource, FleetFacts, Naming, PickAnswer, PickRequest, Roster, Word,
 };
 use agent_runtime::controller::views::{AccountState, Caller, MarkKind};
 use agent_runtime::harness::Harness;
@@ -603,6 +603,7 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
             accounts::pick(
                 rows,
                 &request(lane),
+                Naming::Judge,
                 &FleetFacts::default(),
                 &settings,
                 &tokens,
@@ -704,6 +705,7 @@ fn a_declared_claude_token_keeps_its_reading_in_an_ssh_fleet() {
         accounts::pick(
             rows,
             &request,
+            Naming::Judge,
             &FleetFacts::default(),
             &settings,
             &tokens,
@@ -1025,6 +1027,7 @@ fn a_token_setting_naming_one_home_twice_judges_no_session_opening_here() {
         accounts::pick(
             &rows,
             &req,
+            Naming::Judge,
             &FleetFacts::default(),
             &settings,
             &tokens,
@@ -1064,6 +1067,7 @@ fn a_reserve_account_is_never_picked_and_keeps_its_figures_in_the_roster() {
     let answer = accounts::pick(
         &rows,
         &req,
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -1077,6 +1081,7 @@ fn a_reserve_account_is_never_picked_and_keeps_its_figures_in_the_roster() {
     let alone = accounts::pick(
         &rows[..1],
         &req,
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -1238,6 +1243,7 @@ fn a_lane_on_a_model_is_judged_on_that_models_window_not_the_fullest() {
         accounts::pick(
             &rows,
             &claude(model),
+            Naming::Judge,
             &facts,
             &world.settings.accounts.get().unwrap(),
             &no_tokens(),
@@ -1378,6 +1384,7 @@ fn judged(world: &World, listing: &[Value], req: &PickRequest, facts: &FleetFact
     accounts::pick(
         &rows(listing, &world.settings),
         req,
+        Naming::Judge,
         facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -1739,7 +1746,15 @@ fn an_overseers_choice_takes_an_account_another_controller_sits_on_where_it_has_
         let headroom = judged.projection.as_ref().unwrap().headroom;
         let expected = 95.0 - f64::from(1 + others) * controller;
         assert!((headroom - expected).abs() < 1e-9, "{others}: {headroom}");
-        let answer = accounts::pick(&rows, &req, &facts, &settings, &no_tokens(), now());
+        let answer = accounts::pick(
+            &rows,
+            &req,
+            Naming::Judge,
+            &facts,
+            &settings,
+            &no_tokens(),
+            now(),
+        );
         match verdict {
             "room" => assert_eq!(picked(&answer), Some(dir.clone()), "{answer:?}"),
             _ => assert_eq!(
@@ -1888,9 +1903,10 @@ fn the_billed_verb_names_the_account_a_pi_lane_spends_by_its_models_provider() {
 /// read of its key: a key read ready is the lane, its record `scope:
 /// unmeasured` and its claims the fleet's; a key Pi refuses is
 /// `unmeasured` with Pi's status and reason as the `provider-key` refusal;
-/// the owner's exclusion, the request's and a stated end refuse the root
-/// by their words whatever Pi read; and with no key read the launch is
-/// refused unread, as before any admission.
+/// the request's exclusion and a stated end refuse the root by their words
+/// whatever Pi read, and so does the owner's exclusion unless a person
+/// named the root, which leaves it to Pi's read; and with no key read the
+/// launch is refused unread, as before any admission.
 #[test]
 fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key() {
     use accounts::ProviderKey;
@@ -1911,6 +1927,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             Some(ProviderKey::Ready),
             false,
+            Naming::Judge,
             ("lane", 0, json!("unmeasured"), Value::Null, json!(2)),
         ),
         (
@@ -1918,6 +1935,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             Some(refused("not_ready", "credentials_not_configured")),
             false,
+            Naming::Judge,
             (
                 "unmeasured",
                 5,
@@ -1931,6 +1949,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             Some(refused("invalid", "credentials_invalid")),
             false,
+            Naming::Judge,
             (
                 "unmeasured",
                 5,
@@ -1940,17 +1959,27 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ),
         ),
         (
-            "owner's exclusion",
+            "owner's exclusion, no person naming the root",
             ".pi-owned-out",
             Some(ProviderKey::Ready),
             false,
+            Naming::Judge,
             ("excluded", 3, Value::Null, Value::Null, json!(2)),
+        ),
+        (
+            "owner's exclusion, a person naming the root",
+            ".pi-owned-out",
+            Some(ProviderKey::Ready),
+            false,
+            Naming::Person,
+            ("lane", 0, json!("unmeasured"), Value::Null, json!(2)),
         ),
         (
             "request's exclusion",
             ".pi-keyed",
             Some(ProviderKey::Ready),
             true,
+            Naming::Person,
             ("excluded", 3, Value::Null, Value::Null, json!(2)),
         ),
         (
@@ -1958,6 +1987,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-ended",
             Some(ProviderKey::Ready),
             false,
+            Naming::Person,
             ("retired", 3, Value::Null, Value::Null, json!(2)),
         ),
         (
@@ -1965,10 +1995,11 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-keyed",
             None,
             false,
+            Naming::Judge,
             ("unmeasured", 5, Value::Null, Value::Null, Value::Null),
         ),
     ];
-    for (case, base, key, exclude, expected) in rows {
+    for (case, base, key, exclude, naming, expected) in rows {
         let dir = format!("/home/me/{base}");
         let req = PickRequest {
             model: Some("openai/gpt-5".to_owned()),
@@ -1985,7 +2016,8 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             charges: [(dir.clone(), 2)].into_iter().collect(),
             ..FleetFacts::default()
         };
-        let reply = accounts::pick(&[], &req, &facts, &settings, &no_tokens(), now()).reply();
+        let reply =
+            accounts::pick(&[], &req, naming, &facts, &settings, &no_tokens(), now()).reply();
         let record = &reply["record"];
         assert_eq!(
             (
@@ -1999,6 +2031,45 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             "{case}: {reply}"
         );
     }
+}
+
+/// A Pi task's pick with no `--account` judges the default Pi root, which
+/// no person named, so the owner's exclusion refuses it though Pi reads its
+/// key ready; the same root given as `--account` is a person's pick and is
+/// taken on Pi's read.
+#[test]
+fn the_default_pi_root_a_pick_takes_unnamed_keeps_the_owners_exclusion() {
+    let mut world = World::new(&[("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi-owned-out")]);
+    world.write_fleet(Vec::new(), None);
+    let root = world.path().join("home/.pi-owned-out");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.display().to_string();
+    write_executable(
+        &world.path().join("bin/pi"),
+        "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"ready\"}'\n",
+    );
+    let window = world.path().join("window-env.json");
+    let window_env = json!({"PATH": tool_path(&[&world.path().join("bin")])});
+    std::fs::write(&window, window_env.to_string()).unwrap();
+    world
+        .env
+        .push(("PI_CODING_AGENT_DIR".to_owned(), root.clone()));
+    let pick = |account: Option<&str>| {
+        let mut command = world.command();
+        command.args(["accounts", "pick", "--harness", "pi"]);
+        command.args(["--native-model", "openai/gpt-5", "--admit-unbilled"]);
+        command.arg(&window).arg("--record").arg(world.fleet_path());
+        if let Some(dir) = account {
+            command.args(["--account", dir]);
+        }
+        World::reply(command)
+    };
+    let unnamed = pick(None);
+    assert_eq!(unnamed["answer"], json!("excluded"), "{unnamed}");
+    assert_eq!(unnamed["exit"], json!(3), "{unnamed}");
+    let given = pick(Some(&root));
+    assert_eq!(given["answer"], json!("lane"), "{given}");
+    assert_eq!(given["record"]["config_dir"], json!(root), "{given}");
 }
 
 /// `lanes --help` § pick's tier 0: a grant, the allowance that expires and
@@ -2033,6 +2104,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let chosen = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2061,6 +2133,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let next = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2074,6 +2147,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let walled = accounts::pick(
         &rows[1..2],
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2124,6 +2198,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let chosen = accounts::pick(
         &rows,
         &pi,
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2138,6 +2213,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let unmeasured = accounts::pick(
         &rows,
         &pi,
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2169,6 +2245,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
     let loose = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2182,6 +2259,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
     let tight = accounts::pick(
         &rows,
         &trigger,
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2197,6 +2275,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
             lane: Some("/home/me/.aclaude".to_owned()),
             ..trigger
         },
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2217,6 +2296,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
     let open = accounts::pick(
         &rows,
         &sonnet,
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2233,6 +2313,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
             binding_floor: true,
             ..sonnet
         },
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2267,6 +2348,7 @@ fn the_candidate_lane_is_charged_and_the_reset_bonus_orders_rooms_without_buying
     let chosen = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2298,6 +2380,7 @@ fn the_candidate_lane_is_charged_and_the_reset_bonus_orders_rooms_without_buying
     let late_judged = accounts::pick(
         &rows,
         &named("/home/me/.late", claude(None)),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2316,6 +2399,7 @@ fn the_candidate_lane_is_charged_and_the_reset_bonus_orders_rooms_without_buying
     let bounded = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2347,6 +2431,7 @@ fn a_lane_and_a_controller_are_each_charged_one_hour_whatever_the_reset() {
     let lane = accounts::pick(
         &rows,
         &claude(Some("opus")),
+        Naming::Judge,
         &facts,
         &settings,
         &no_tokens(),
@@ -2362,7 +2447,15 @@ fn a_lane_and_a_controller_are_each_charged_one_hour_whatever_the_reset() {
         min_headroom_pct: Some(5),
         ..claude(Some("opus"))
     };
-    let chosen = accounts::pick(&rows, &controller, &facts, &settings, &no_tokens(), now());
+    let chosen = accounts::pick(
+        &rows,
+        &controller,
+        Naming::Judge,
+        &facts,
+        &settings,
+        &no_tokens(),
+        now(),
+    );
     let PickAnswer::Lane(judged) = &chosen else {
         panic!("a controller on the account has room: {chosen:?}");
     };
@@ -2517,6 +2610,7 @@ fn a_plan_end_that_names_no_calendar_day_leaves_the_row_unpicked_with_its_figure
     let answer = accounts::pick(
         &rows,
         &req,
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2530,6 +2624,7 @@ fn a_plan_end_that_names_no_calendar_day_leaves_the_row_unpicked_with_its_figure
     let alone = accounts::pick(
         &rows[..1],
         &req,
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2546,6 +2641,7 @@ fn a_plan_end_that_names_no_calendar_day_leaves_the_row_unpicked_with_its_figure
             lane: Some("/home/me/.v".to_owned()),
             ..req.clone()
         },
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -4212,11 +4308,16 @@ fn a_pi_roots_copilot_login_is_measured_first_and_the_statement_stands_in_where_
     assert_eq!(chosen(&reply), Some(world.dir("mpi")), "{reply}");
 }
 
+/// The owner's exclusion keeps an account from every pick a caller makes
+/// on its own, a lane's and an overseer's choice and a named read with no
+/// person naming it, whatever its room; a pick a person makes by naming it
+/// (`--account`) judges its room as any named pick does. A stated end that
+/// has come refuses the account by name too.
 #[test]
-fn an_excluded_account_is_measured_and_refused_for_lanes_and_a_retired_one_refused_by_name() {
+fn an_excluded_account_is_refused_to_every_pick_but_one_a_person_makes_by_name() {
     let today = accounts::today(now());
     let mut world = World::new(&[
-        ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "xclaude"),
+        ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "xclaude,wclaude"),
         ("AGENT_RUNTIME_ACCOUNT_RETIRE", &format!("rclaude={today}")),
     ]);
     world.write_fleet(Vec::new(), None);
@@ -4224,6 +4325,7 @@ fn an_excluded_account_is_measured_and_refused_for_lanes_and_a_retired_one_refus
         measured("xclaude", 0, 0),
         measured("rclaude", 10, 5),
         measured("aclaude", 60, 5),
+        measured("wclaude", 98, 5),
     ]);
     let roster = world.roster();
     let lines = roster["lines"].as_array().unwrap();
@@ -4258,22 +4360,52 @@ fn an_excluded_account_is_measured_and_refused_for_lanes_and_a_retired_one_refus
         Some(world.dir("aclaude").as_str()),
         "neither the excluded nor the retired account, whatever their room: {chosen_row}"
     );
-    let excluded = world.pick(&named(&world.dir("xclaude"), claude(None)));
-    assert_eq!(excluded["answer"], json!("excluded"), "{excluded}");
-    assert_eq!(excluded["exit"], json!(3));
-    assert_eq!(excluded["record"]["excluded"], json!(true));
-    assert_eq!(excluded["record"]["word"], json!("reserve"));
-    // An overseer on the excluded home reads its figures: its own pick, the
-    // one its marks ask, judges the account and refuses nothing by the
-    // owner's lane exclusion.
-    let own = world.pick(&PickRequest {
-        lane: Some(world.dir("xclaude")),
+    let overseer = PickRequest {
         for_overseer: true,
         ..claude(None)
+    };
+    let successor = world.pick(&overseer);
+    assert_eq!(
+        chosen(&successor).as_deref(),
+        Some(world.dir("aclaude").as_str()),
+        "{successor}"
+    );
+    // With the one account it could take left out by the request, the
+    // overseer's choice names each owner-excluded account it skipped.
+    let none = world.pick(&PickRequest {
+        exclude: vec![world.dir("aclaude")],
+        ..overseer
     });
-    assert_eq!(own["answer"], json!("lane"), "{own}");
-    assert_eq!(own["record"]["headroom_pct"], json!(100), "{own}");
-    assert_eq!(own["record"]["excluded"], json!(true), "{own}");
+    assert_eq!(none["answer"], json!("none"), "{none}");
+    for alias in ["xclaude", "wclaude"] {
+        assert!(
+            none["record"]["exclusions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"config_dir": world.dir(alias), "reason": "excluded"})),
+            "{alias}: {none}"
+        );
+    }
+    let room = world.pick(&named(&world.dir("xclaude"), claude(None)));
+    assert_eq!(room["answer"], json!("lane"), "{room}");
+    assert_eq!(room["exit"], json!(0));
+    assert_eq!(room["record"]["headroom_pct"], json!(100), "{room}");
+    assert_eq!(room["record"]["excluded"], json!(true), "{room}");
+    let wall = world.pick(&named(&world.dir("wclaude"), claude(None)));
+    assert_eq!(wall["answer"], json!("walled"), "{wall}");
+    assert_eq!(wall["exit"], json!(3));
+    // The account with room read by name with no person naming it, as a
+    // wall resume or a relaunch reads a lane's recorded account.
+    let unasked = accounts::pick(
+        &rows(&[measured("xclaude", 0, 0)], &world.settings),
+        &named("/home/me/.xclaude", claude(None)),
+        Naming::Judge,
+        &FleetFacts::default(),
+        &world.settings.accounts.get().unwrap(),
+        &no_tokens(),
+        now(),
+    );
+    assert!(matches!(unasked, PickAnswer::Excluded(_)), "{unasked:?}");
     let retired = world.pick(&named(&world.dir("rclaude"), claude(None)));
     assert_eq!(retired["answer"], json!("retired"), "{retired}");
     assert_eq!(retired["record"]["retired"], json!(true));
@@ -4283,8 +4415,7 @@ fn an_excluded_account_is_measured_and_refused_for_lanes_and_a_retired_one_refus
 /// A Codex home whose login is gone keeps its `config.toml` and no
 /// `auth.json`: the listing names it Codex with no credentials, beside the
 /// Claude and Copilot homes it names as before, and a Codex pick naming it
-/// answers that account's state, `excluded` for an excluded one, never
-/// `no-record`.
+/// answers that account's state, an excluded one's too, never `no-record`.
 #[test]
 fn a_signed_out_codex_home_lists_as_codex_and_a_codex_pick_finds_it() {
     let mut world = World::new(&[("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "xcodex")]);
@@ -4325,16 +4456,15 @@ fn a_signed_out_codex_home_lists_as_codex_and_a_codex_pick_finds_it() {
             "a signed-out Codex home lists as Codex: {lines:?}"
         );
     }
-    let codex = || PickRequest::new(Harness::Codex);
-    let excluded = world.pick(&named(&world.dir("xcodex"), codex()));
-    assert_eq!(excluded["answer"], json!("excluded"), "{excluded}");
-    let signed_out = world.pick(&named(&world.dir("scodex"), codex()));
-    assert_ne!(signed_out["answer"], json!("no-record"), "{signed_out}");
-    assert_eq!(
-        signed_out["record"]["status"],
-        json!("no_credentials"),
-        "{signed_out}"
-    );
+    for alias in ["xcodex", "scodex"] {
+        let signed_out = world.pick(&named(&world.dir(alias), PickRequest::new(Harness::Codex)));
+        assert_ne!(signed_out["answer"], json!("no-record"), "{signed_out}");
+        assert_eq!(
+            signed_out["record"]["status"],
+            json!("no_credentials"),
+            "{alias}: {signed_out}"
+        );
+    }
 }
 
 /// One Codex row's credit facts as the provider line states them.

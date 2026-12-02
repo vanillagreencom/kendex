@@ -255,7 +255,9 @@ The account judge, `orch-runtime lane pick`, reads these through [agent-runtime 
 The keys' rules, in the table's order:
 
 - `AGENT_RUNTIME_ACCOUNT_DIRS`: the judge reads an entry's harness from the credential it holds.
-- `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: the judge still measures an excluded account, and never picks it.
+- `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: the judge still measures an excluded account, and never places or resumes work on it on its own: not for an unnamed worker pick, a preference walk, a controller or hand-over choice, a wall resume or an exited lane's relaunch.
+- `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: a read that names an excluded account judges its room like any named pick, whoever runs it: `lane pick --lane`, `agent-runtime accounts pick --account` and a launch request with `judge_account: true`.
+- `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: the turn-end account mark is such a read, so it measures a session already running on an excluded account.
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge picks the account until that UTC day, and measures it after.
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: a provider row's `plan-ends` replaces the entry for that account.
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge reads this key at each pick. Usage-only reads can serve the provider's row from the usage cache (`AGENT_RUNTIME_USAGE_TTL`).

@@ -666,11 +666,11 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
             "the owner's word",
             account_row(10),
             "claude",
-            &[("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "aclaude")],
+            &[("AGENT_RUNTIME_ACCOUNT_RETIRE", "aclaude=2020-01-01")],
             ".aclaude",
             Beside::Nothing,
             0,
-            Some("account=excluded"),
+            Some("account=retired"),
         ),
         (
             "unlisted account",
@@ -942,7 +942,7 @@ enum Named {
     /// naming a native identity file.
     HomeHosted,
     /// `CLAUDE_CONFIG_DIR` names [`ACCOUNT`]'s directory, and the lane
-    /// root's private env file excludes that account.
+    /// root's private env file retires that account.
     PrivateEnv,
     /// `CLAUDE_CONFIG_DIR` names [`ACCOUNT`]'s directory, and the Stop
     /// names a transcript whose session runs the model held here.
@@ -1075,7 +1075,7 @@ fn a_lanes_account_mark_judges_the_account_and_model_its_session_names() {
                 add("CLAUDE_CONFIG_DIR", account);
                 fs::write(
                     lane.join(".env.local"),
-                    "AGENT_RUNTIME_ACCOUNT_EXCLUDE=aclaude\n",
+                    "AGENT_RUNTIME_ACCOUNT_RETIRE=aclaude=2020-01-01\n",
                 )
                 .unwrap();
             }

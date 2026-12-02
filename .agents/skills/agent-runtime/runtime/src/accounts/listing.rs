@@ -2042,7 +2042,7 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::{FleetFacts, PickAnswer, PickRequest, pick};
+    use crate::accounts::{FleetFacts, Naming, PickAnswer, PickRequest, pick};
     use crate::controller::views::{Caller, Seat};
     use crate::settings::Judged;
 
@@ -2204,6 +2204,7 @@ mod tests {
                     pick(
                         std::slice::from_ref(&row),
                         req,
+                        Naming::Judge,
                         &FleetFacts::default(),
                         &settings,
                         &tokens,
@@ -2555,7 +2556,8 @@ mod tests {
                         })
                     },
                     pick: &mut |req: &PickRequest, _| {
-                        accounts::here::pick(&env, &project, None, req, None, now).unwrap()
+                        accounts::here::pick(&env, &project, None, req, Naming::Judge, None, now)
+                            .unwrap()
                     },
                     controller_launch: None,
                 },
@@ -2658,6 +2660,7 @@ mod tests {
                         pick(
                             &roster.rows,
                             req,
+                            Naming::Judge,
                             &FleetFacts {
                                 relaunch: true,
                                 ..FleetFacts::default()

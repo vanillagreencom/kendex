@@ -25,10 +25,10 @@
 //! end the provider's stated day overrides, are reported lines, never a
 //! silent absence. An account `AGENT_RUNTIME_ACCOUNT_EXCLUDE`
 //! names is measured like any other and refused by that word for every
-//! pick, a lane's or an overseer's, from this machine's listing, a
-//! provider's rows or the owner's statement; a controller's question about
-//! its own account reads its figures. Both kinds of account kept from
-//! workers read `reserve` to a reader.
+//! choice, a lane's or an overseer's, from this machine's listing, a
+//! provider's rows or the owner's statement; what a read of a named
+//! account answers for it is [`Naming`]'s.
+//! Both kinds of account kept from workers read `reserve` to a reader.
 //!
 //! A listing that could not be read whole admits nothing: no pick, and a
 //! roster line saying `unread`. A provider's `plan-ends` that names no
@@ -228,8 +228,8 @@ pub struct AccountRow {
     pub limit_resets: Vec<LimitReset>,
     /// The machine's own stated end for this account.
     pub retire: Option<String>,
-    /// Whether `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names the account: the judge refuses it
-    /// by that word in every form.
+    /// Whether `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names the account: every
+    /// choice refuses it, and a named read as its [`Naming`] says.
     pub excluded: bool,
     /// Whether the owner configured the account (`AGENT_RUNTIME_ACCOUNT_DIRS`, a
     /// provider's row, a stated pool): the chooser picks among these alone,
@@ -1221,17 +1221,40 @@ pub enum ProviderKey {
     Refused { status: String, reason: String },
 }
 
+/// Who names the account a `--lane` pick judges, and so what
+/// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` answers for it. The exclusion keeps work
+/// from moving onto the owner's accounts unasked; the runtime's own read is
+/// not asked for, and an account named at an entry point is. Under either,
+/// the request's own exclusion ([`PickRequest::exclude`]) refuses the
+/// account, `excluded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Naming {
+    /// The runtime's own read of an account it places or resumes work on:
+    /// the owner's exclusion refuses the account, `excluded`, whatever its
+    /// room, except a controller's question about its own account
+    /// ([`own_question`]: `for_overseer` with `lane`), which reads that
+    /// account's figures.
+    Judge,
+    /// A read named at an entry point (`accounts pick --account` given,
+    /// orch's `lane pick --lane` and a launch's `judge_account`), whoever
+    /// runs it, the turn-end account mark among them: the owner's exclusion
+    /// does not refuse it, so it is judged on its room.
+    Person,
+}
+
 /// What a caller asks the judge: `agent-runtime accounts pick`'s own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickRequest {
     pub harness: Harness,
     /// The selector the harness runs (`--native-model`).
     pub model: Option<String>,
-    /// Config dirs the pick omits before judging (`--exclude-lane`).
+    /// Config dirs the pick omits before judging (`--exclude-account`;
+    /// orch's `lane pick --exclude-lane`).
     pub exclude: Vec<String>,
-    /// Judge seats as ordinary accounts (`--for-overseer`).
+    /// Judge seats as ordinary accounts (`--for-controller`).
     pub for_overseer: bool,
-    /// Judge one named account (`--lane DIR`) instead of choosing.
+    /// Judge one named account (`--account DIR`; orch's `lane pick --lane
+    /// DIR`) instead of choosing.
     pub lane: Option<String>,
     /// Judge the named account on the projection (`--projected`).
     pub projected: bool,
@@ -2023,9 +2046,11 @@ pub enum PickAnswer {
         ends: String,
         source: EndSource,
     },
-    /// Exit 3 of `--lane`: `AGENT_RUNTIME_ACCOUNT_EXCLUDE` or `--exclude-lane` names
-    /// the account. Its word refuses it, whatever its room, as a retired
-    /// one is refused; the record's `verdict` is `excluded`.
+    /// Exit 3 of `--lane`: the request's exclusion
+    /// ([`PickRequest::exclude`]) names the account, or
+    /// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` does and the read's [`Naming`] refuses
+    /// it. Its word refuses it, whatever its room, as a retired one is
+    /// refused; the record's `verdict` is `excluded`.
     Excluded(Judged),
     /// Exit 5 of `--lane`: nothing measured the named account, a grant pool
     /// no reading covers among them ([`unmeasured_row`]).
@@ -2469,11 +2494,18 @@ fn measures_declared_token(req: &PickRequest, billed: Harness) -> bool {
     billed == Harness::Claude && (req.opens_here || own_question(req))
 }
 
-/// Whether `req` leaves the account out by name: `--exclude-lane`'s
+/// Whether `req.exclude`'s directories name the account: refused by every
+/// pick, one named at an entry point included.
+fn exclude_lane(row: &AccountRow, req: &PickRequest) -> bool {
+    req.exclude.iter().any(|d| wall::canon(d) == row.canon)
+}
+
+/// Whether `req` leaves the account out by name: `req.exclude`'s
 /// directories, and the owner's exclusion, which keeps an account from
-/// every pick but a controller's question about its own account.
+/// every pick but a controller's question about its own account and a
+/// read named at an entry point, which reads only the first ([`named`]).
 fn left_out(row: &AccountRow, req: &PickRequest) -> bool {
-    req.exclude.iter().any(|d| wall::canon(d) == row.canon) || (row.excluded && !own_question(req))
+    exclude_lane(row, req) || (row.excluded && !own_question(req))
 }
 
 struct Resolved {
@@ -2539,10 +2571,11 @@ fn standing_for(row: &AccountRow, req: &PickRequest, today: &str) -> Standing {
     row.standing_for(today, own_question(req))
 }
 
-/// One named account judged for `req`: the judgement, its verdict
-/// `excluded` where the request leaves the account out by name, whatever
-/// was read of it. The one judgement a named pick answers and a supplied
-/// batch reports per row.
+/// One supplied account judged for `req`: the judgement, its verdict
+/// `excluded` where the request leaves the account out ([`left_out`]),
+/// whatever was read of it. The judgement a supplied batch reports per
+/// row: no person named its rows for a start, so the owner's exclusion
+/// refuses them as it refuses a choice.
 pub fn judge_one(
     row: &AccountRow,
     req: &PickRequest,
@@ -2559,15 +2592,16 @@ pub fn judge_one(
 
 /// The pick over `rows`: the candidates are the configured rows billed
 /// under the launch's harness and spending its pool, the directories
-/// `--exclude-lane` names and the accounts `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names left
+/// `req.exclude` names and the accounts `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names left
 /// out; each is judged on its projected wall; the room rows are ordered by
 /// tier (a grant first, plan windows, Codex credits last), the room's expiry
 /// (a grant's end or a stated plan end before the binding window's reset),
 /// the score, fewer claims, more projected headroom and the lower wall, a
 /// seat ranked as any account is; the first is the lane. With `lane` named,
-/// that one
-/// row is judged alone: one the exclusion covers is refused by its word,
-/// `excluded`, as a retired one is, whatever was read of it; a Pi root on
+/// that one row is judged alone: one `req.exclude` names is refused by
+/// its word, `excluded`, as a retired one is, whatever was read of it, and
+/// so is one `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names where `naming` refuses it
+/// ([`Naming`]); a Pi root on
 /// a grant pool that no row holds is judged on the row nothing measured
 /// ([`unmeasured_row`]), `unmeasured`, and so is one on a model whose
 /// provider nothing bills where the request carries Pi's read of its key
@@ -2577,6 +2611,7 @@ pub fn judge_one(
 pub fn pick(
     rows: &[AccountRow],
     req: &PickRequest,
+    naming: Naming,
     facts: &FleetFacts,
     settings: &AccountSettings,
     tokens: &settings::Judged<Vec<(String, PathBuf)>>,
@@ -2597,6 +2632,7 @@ pub fn pick(
                     named(
                         &unmeasured_row(lane, req.harness.pool(model), settings),
                         req,
+                        naming,
                         facts,
                         settings,
                         now,
@@ -2621,10 +2657,11 @@ pub fn pick(
             .iter()
             .find(|r| r.canon == canon && candidate(r, billed, req))
         {
-            Some(row) => named(row, req, facts, settings, now),
+            Some(row) => named(row, req, naming, facts, settings, now),
             None if grant_pool => named(
                 &unmeasured_row(lane, pool, settings),
                 req,
+                naming,
                 facts,
                 settings,
                 now,
@@ -2769,20 +2806,28 @@ fn fallback(
         .cloned()
 }
 
-/// A `--lane` pick's answer for `row`: `excluded` where the request leaves
-/// it out by name, else [`named_answer`] on its one judgement.
+/// A `--lane` pick's answer for `row`: `excluded` where the request
+/// leaves it out by name or `naming` refuses the owner's exclusion
+/// ([`Naming`]), else [`named_answer`] on its one judgement.
 fn named(
     row: &AccountRow,
     req: &PickRequest,
+    naming: Naming,
     facts: &FleetFacts,
     settings: &AccountSettings,
     now: u64,
 ) -> PickAnswer {
-    let judged = judge_one(row, req, facts, settings, now);
-    if judged.verdict == EXCLUDED {
+    let refused = match naming {
+        Naming::Judge => left_out(row, req),
+        Naming::Person => exclude_lane(row, req),
+    };
+    let today = today(now);
+    let mut judged = judge(row, req, facts, settings, &today, now);
+    if refused {
+        judged.verdict = EXCLUDED.to_owned();
         return PickAnswer::Excluded(judged);
     }
-    named_answer(judged, req, &today(now))
+    named_answer(judged, req, &today)
 }
 
 /// A named Pi root's answer on a model whose provider nothing bills, from
@@ -2791,8 +2836,8 @@ fn named(
 /// ready, its record's `scope` `unmeasured` as the walk's kept account
 /// carries it, and stays `unmeasured`, exit 5, where Pi does not, with
 /// Pi's status and reason as the record's `refusal` (`cause=provider-key`).
-/// Every other answer, the owner's exclusion and a stated end among them,
-/// refuses by its own word.
+/// Every other answer, an exclusion and a stated end among them, refuses
+/// by its own word.
 fn keyed(answer: PickAnswer, key: &ProviderKey) -> PickAnswer {
     let mut judged = match answer {
         PickAnswer::Unmeasured(judged) => judged,
@@ -3287,7 +3332,7 @@ mod tests {
                 model: model_reset.map(|_| "claude-sonnet-5-5".to_owned()),
                 ..PickRequest::new(Harness::Claude)
             };
-            let answer = pick(&rows, &req, &facts, &settings, &tokens, now);
+            let answer = pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, now);
             let PickAnswer::Lane(chosen) = answer else {
                 panic!("expected a pick, got {}", answer.reply());
             };
@@ -3433,7 +3478,15 @@ mod tests {
                     .collect(),
                 ..FleetFacts::default()
             };
-            let answer = pick(&rows, &req, &facts, &settings(), &tokens, now);
+            let answer = pick(
+                &rows,
+                &req,
+                Naming::Judge,
+                &facts,
+                &settings(),
+                &tokens,
+                now,
+            );
             let got = match &answer {
                 PickAnswer::Lane(judged) => Some(judged.row.config_dir.as_str()),
                 _ => None,

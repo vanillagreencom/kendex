@@ -1666,6 +1666,80 @@ fn a_passed_wall_is_resumed_once_when_its_account_reads_room_and_a_later_mail_wa
     assert_eq!(turns().len(), 2, "the resume typed once, the mail once");
 }
 
+/// A lane whose wall's reset passed on an account the owner excludes is
+/// not resumed there, though the account reads room: the wake's read of
+/// the lane's recorded account is the judge's own, and no person named the
+/// account, so the owner's exclusion refuses it. Nothing is typed and
+/// nothing marked.
+#[test]
+fn a_passed_wall_on_an_account_the_owner_excludes_is_not_resumed() {
+    if !isolated_row("a_passed_wall_on_an_account_the_owner_excludes_is_not_resumed") {
+        return;
+    }
+    let mut fleet = Fleet::new();
+    git_checkout(&fleet.cwd);
+    let clock = FakeClock::new();
+    let now = clock.wall_secs();
+    let accounts = fleet.root.join("accounts");
+    let account_state = fleet.root.join("account-state");
+    let account = accounts.join("home/.aclaude");
+    let env = plant_listing(&accounts, &account_state, &[account_row(20, now)], now).env;
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain([("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "aclaude")])
+        .collect();
+    fleet.settings = settings_with(&fleet.root, agent_runtime(), &env);
+    let banner = "  ⎿ \u{a0}You've hit your weekly limit · resets Oct 4, 2025, 6pm (UTC)";
+    account_wall::record_account_wall(
+        &account_state,
+        &AccountWallWrite {
+            config_dir: account.display().to_string(),
+            reset: Some(now + 60),
+            now,
+            first_seen: now,
+            banner: banner.to_owned(),
+            channel: WallChannel::Pane,
+        },
+    )
+    .unwrap();
+    let wall = fleet.root.join("wall.txt");
+    std::fs::write(
+        &wall,
+        format!("⏺ Working through the queue.\n{banner}\nRun /usage-credits to raise it\n"),
+    )
+    .unwrap();
+    let pane = fleet.open(
+        "KEN-1",
+        "claude",
+        "lead-1",
+        &[
+            ("CLAUDE_CONFIG_DIR", &account.display().to_string()),
+            ("STUB_TURNS_WALL", &wall.display().to_string()),
+        ],
+    );
+    fleet.server.await_composer(&pane.id);
+    let mut lane = fleet.lane("KEN-1", "claude", &pane);
+    lane["account"] = json!(account.display().to_string());
+    fleet.set_lanes(vec![lane]);
+    let mut baseline = Baseline::default();
+    baseline.apply(Change::Set {
+        kind: wake::RESUME_KIND.into(),
+        identity: "KEN-1".into(),
+        value: "usage-limit|1:ticks:1|1759600800".into(),
+    });
+    let mut body = fleet.body();
+    clock.release(Duration::from_secs(120));
+    let passed = run_once(&mut body, &baseline, &clock).unwrap();
+    assert_eq!(rendered(&passed), Vec::<String>::new());
+    assert_eq!(
+        file_turns(&project_dir(&account, &fleet.cwd).join("lead-1.jsonl")),
+        Vec::<String>::new(),
+        "nothing typed onto the excluded account"
+    );
+    assert_eq!(fleet.mark("KEN-1"), None);
+}
+
 /// A lane the wake may not type into is typed nothing and marked nothing:
 /// its recorded pane gone; its recorded server one the socket does not
 /// answer for; its harness mid-turn (the stub holding a line whose echo

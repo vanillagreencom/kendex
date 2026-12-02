@@ -15,7 +15,9 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::walk::{self, Ground, Hosted, Scope, WalkRequest, Walked};
-use super::{AccountRow, Env, FleetFacts, LOCAL, PickAnswer, PickRequest, ProviderKey, TAG};
+use super::{
+    AccountRow, Env, FleetFacts, LOCAL, Naming, PickAnswer, PickRequest, ProviderKey, TAG,
+};
 use crate::error::{Error, Result};
 use crate::group::{self, Seats};
 use crate::harness::Harness;
@@ -137,7 +139,13 @@ impl Beside {
 }
 
 /// The judge over this machine's listing for one request.
-fn judge(settings: &Env, ground: &Beside, req: &PickRequest, now: u64) -> PickAnswer {
+fn judge(
+    settings: &Env,
+    ground: &Beside,
+    req: &PickRequest,
+    naming: Naming,
+    now: u64,
+) -> PickAnswer {
     if let Some(answer) = super::unbilled(req) {
         return answer;
     }
@@ -153,6 +161,7 @@ fn judge(settings: &Env, ground: &Beside, req: &PickRequest, now: u64) -> PickAn
         Ok(roster) => super::pick(
             &roster.rows,
             req,
+            naming,
             &ground.facts(&roster.rows),
             &accounts,
             settings.account_tokens,
@@ -170,12 +179,14 @@ fn judge(settings: &Env, ground: &Beside, req: &PickRequest, now: u64) -> PickAn
 /// the launch's window starts from, a named Pi root on a model naming a
 /// provider nothing bills is judged on Pi's read of its key there, in that
 /// environment ([`PickRequest::provider_key`]); a check that gave no
-/// answer judges nothing.
+/// answer judges nothing. `naming` says who named the account
+/// ([`Naming`]).
 pub fn pick(
     settings: &Env,
     project: &Path,
     record: Option<&Path>,
     req: &PickRequest,
+    naming: Naming,
     admit_unbilled: Option<&Path>,
     now: u64,
 ) -> Result<PickAnswer> {
@@ -200,7 +211,7 @@ pub fn pick(
         return Ok(answer);
     }
     let ground = Beside::read(settings, project, record)?;
-    Ok(judge(settings, &ground, req, now))
+    Ok(judge(settings, &ground, req, naming, now))
 }
 
 /// `pi auth check --model MODEL --json` under the root `dir`, run in that
@@ -298,7 +309,9 @@ pub fn walk(
             launch: None,
         }),
     };
-    let mut pick = |request: &PickRequest, _: Option<&str>| judge(settings, &ground, request, now);
+    let mut pick = |request: &PickRequest, _: Option<&str>| {
+        judge(settings, &ground, request, Naming::Judge, now)
+    };
     walk::walk(
         settings,
         Ground {

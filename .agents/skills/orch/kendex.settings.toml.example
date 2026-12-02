@@ -401,10 +401,11 @@ ORCH_REPORT_ESCAPE_WEEK = ""
 # AGENT_RUNTIME_ACCOUNT_ALIASES = "eclaude=work,mclaude=overflow"
 
 # Accounts excluded, and accounts retired from a date, each named by its own
-# name or its alias, never by a path. The runtime's judge never picks an
-# excluded account, and picks a retired one until that UTC day and measures it
-# after, saying in the roster where its credential still answers. What the
-# judge reads and refuses for each: references/settings.md.
+# name or its alias, never by a path. The runtime never places or resumes
+# work on an excluded account on its own; a read that names the account judges
+# its room, whoever runs it. The judge picks a retired one until that UTC day
+# and measures it after, saying in the roster where its credential still
+# answers. What the judge reads and refuses for each: references/settings.md.
 # AGENT_RUNTIME_ACCOUNT_EXCLUDE = "sclaude"
 # AGENT_RUNTIME_ACCOUNT_RETIRE = "oldclaude=YYYY-MM-DD"
 

@@ -1020,6 +1020,14 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
             let named = Harness::named(&harness)?;
             let admit_default = admit_unbilled.is_some()
                 && named.names_unbilled_provider(native_model.as_deref().unwrap_or_default());
+            // An account given names it at this entry point; the default
+            // Pi root a request without one judges is the runtime's own
+            // read (`accounts::Naming`).
+            let naming = if account.is_some() {
+                accounts::Naming::Person
+            } else {
+                accounts::Naming::Judge
+            };
             let request = accounts::PickRequest {
                 harness: named,
                 model: native_model,
@@ -1081,6 +1089,7 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
                 &loaded.project,
                 record.as_deref(),
                 &request,
+                naming,
                 admit_unbilled.as_deref(),
                 now,
             )?;
@@ -2900,6 +2909,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                     &project,
                     Some(&record),
                     request,
+                    accounts::Naming::Judge,
                     None,
                     now,
                 ) {

@@ -4,7 +4,11 @@ Read the matching section when [lane-launch.md § Lane directive](lane-launch.md
 
 ## No lane has room
 
-The account judge is `.agents/skills/orch/scripts/orch-runtime lane pick --fleet --harness [HARNESS] --native-model [MODEL]`; `--lane [CONFIG_DIR]` judges one named account. A request with `judge_account: true` checks its named account through the same judge.
+The account judge is `.agents/skills/orch/scripts/orch-runtime lane pick --fleet --harness [HARNESS] --native-model [MODEL]`; `--lane [CONFIG_DIR]` judges one named account. A request with `judge_account: true` checks its named account through the same judge. Like `--lane`, it judges an account the owner excludes on its room ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`). The two can still answer differently:
+
+- The launch charges the candidate on the projection; `--lane` does only with `--projected`, as [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3 adds it.
+- The launch judges on the host the request names, and the pick on the fleet's.
+- The launch leaves out the charge of the lane it replaces; the pick does only with `--replaces [ITEM_KEY]`.
 
 Read `.result.answer`:
 
@@ -269,7 +273,9 @@ For a local lane whose session has ended, run the relaunch from the checkout wit
 - It runs steps 2 and 3 below from the record: the close, then the launch on the record's own account and the start brief.
   - Where no handoff record stands for the item, the start brief closes with one sentence: the last session ended without a handoff, so before the next step the worker reads its worktree's Git state and the branch's remote head, settles the last command it saw no result for, and restarts any wait it held.
   - A standing handoff record leaves the sentence out.
-- Before the close, it judges the record's account with the launch's own judge, with the lane's own charge left out, and admits the launch as the launch would be admitted.
+- Before the close, it judges the record's account with the launch's judge, with the lane's own charge left out, as the runtime's own read rather than a person's named one.
+  - An account the owner excludes ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`) refuses `account-unjudged` with `cause=account-excluded`.
+  - Any other account is admitted as the launch would admit it.
 - It reaches the controller record's `server_socket`, not the caller's `$TMUX`, and starts a gone server as § Tmux session states.
 - Exit 0 prints `resumed item=[ITEM_KEY] route=resume|fresh account=[DIR|-]`.
 - A failed close prints `close-failed` on stderr at exit 3, and an open one `close-unconfirmed` at exit 75. Nothing is launched after either.

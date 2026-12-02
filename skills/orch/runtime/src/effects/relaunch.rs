@@ -48,9 +48,10 @@ pub enum Close {
 /// reads ended as a close with no stated ground needs it: a live session
 /// refuses `lane-live`, since the `restart-recovery` close would retire a
 /// live idle lane. Then the record's own account judged by the launch's
-/// own judge, with the lane's own charge left out, so an account that
-/// cannot take the lane refuses with the launch's own key before the close
-/// retires anything; then the
+/// judge as the runtime's own read (`Naming::Judge`), with the lane's own
+/// charge left out, so an account that cannot take the lane refuses before
+/// the close retires anything: with the launch's keys, and for an account
+/// the owner excludes with `account-excluded`; then the
 /// record's own relaunch on that account and the start brief, which
 /// continues from the item's standing handoff, retiring the predecessor on
 /// the `restart-recovery` ground; on a lane such a close already left
@@ -94,6 +95,7 @@ pub fn composed(
                 harness,
                 model: lane.model.as_deref().filter(|m| !m.is_empty()),
                 host: lane.host.as_deref(),
+                naming: agent_runtime::accounts::Naming::Judge,
             },
             Some(item),
             host,

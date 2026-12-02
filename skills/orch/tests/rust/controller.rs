@@ -10791,23 +10791,27 @@ fn a_controller_with_room_gets_no_headroom_mark_whatever_its_stated_end() {
 
 /// An account kept from workers, by the owner's
 /// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` or by a provider's `reserved=1` on a row
-/// with no reading, is kept from every lane, never from the controller
-/// already on it: the real `marks` verb reads the kept home's figures for
-/// the controller seated on it, and the real `lane pick --lane` refuses the
-/// same home to a lane by its word, with the figures it measured.
+/// with no reading, is never kept from the controller already on it: the
+/// real `marks` verb reads the kept home's figures for the controller
+/// seated on it. The real `lane pick --lane` naming the same home refuses
+/// the provider's reservation by its word and judges the owner's
+/// exclusion, which governs choices among accounts alone, on its room,
+/// with the figures it measured either way.
 #[test]
-fn a_home_kept_from_workers_is_measured_for_its_overseers_marks_and_refused_to_a_lane_pick() {
-    // case, the provider's host, the owner's setting, the lane's answer
+fn a_home_kept_from_workers_is_measured_for_its_overseers_marks_and_a_named_lane_pick() {
+    // case, the provider's host, the owner's setting, the lane's answer and
+    // exit
     let cases = [
         (
             "excluded",
             None,
             Some(("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "eclaude")),
-            "excluded",
+            "lane",
+            0,
         ),
-        ("reserved", Some("vm"), None, "reserved"),
+        ("reserved", Some("vm"), None, "reserved", 3),
     ];
-    for (case, host, setting, answer) in cases {
+    for (case, host, setting, answer, exit) in cases {
         let mut world = MarksWorld::new();
         let home = world.dir("eclaude");
         let mut measured = measured_account("eclaude", 20);
@@ -10831,12 +10835,12 @@ fn a_home_kept_from_workers_is_measured_for_its_overseers_marks_and_refused_to_a
         );
         let pick = world.pick_lane(&home, &env)["result"].clone();
         assert_eq!(pick["answer"], json!(answer), "{case}: {pick}");
-        assert_eq!(pick["exit"], json!(3), "{case}: {pick}");
+        assert_eq!(pick["exit"], json!(exit), "{case}: {pick}");
         assert_eq!(pick["record"]["word"], json!("reserve"), "{case}: {pick}");
         assert_eq!(
             pick["record"]["headroom_pct"],
             json!(80),
-            "{case}: the refused home is measured: {pick}"
+            "{case}: the named home is measured: {pick}"
         );
     }
 }

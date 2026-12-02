@@ -3180,6 +3180,7 @@ fn lane_verb(op: LaneOp, flags: &Flags, locking: Locking) -> Result<serde_json::
                 None,
                 replaces.as_deref(),
                 &request,
+                agent_runtime::accounts::Naming::Person,
                 now,
             )
             .reply())

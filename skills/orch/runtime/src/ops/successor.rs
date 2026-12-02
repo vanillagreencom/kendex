@@ -20,8 +20,8 @@ use crate::marker::CONTEXT_RECORD;
 use crate::ops::accounts;
 use crate::watch::overseer::ResetReading;
 use crate::watch::{context, mail, overseer};
-use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::WalkRequest;
+use agent_runtime::accounts::{Naming, PickRequest};
 
 use crate::settings::Settings;
 
@@ -195,7 +195,16 @@ pub fn successor(
             .map_err(agent_runtime::Error::from)
     };
     let mut pick = |request: &PickRequest, judge_host: Option<&str>| {
-        accounts::pick_fleet(settings, path, &host, judge_host, None, request, now)
+        accounts::pick_fleet(
+            settings,
+            path,
+            &host,
+            judge_host,
+            None,
+            request,
+            Naming::Judge,
+            now,
+        )
     };
     let accounts = Judged {
         read: Ok(settings.accounts_now()?.accounts),

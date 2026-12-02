@@ -40,7 +40,7 @@ use crate::state::{
     self, CloseGround, CloseKind, FleetState, Lane, LaneMembers, LaneStatus, ModelClass,
     Reservation, Selection, TerminalVerdict,
 };
-use agent_runtime::accounts::{PickAnswer, PickRequest};
+use agent_runtime::accounts::{Naming, PickAnswer, PickRequest};
 use agent_runtime::intent::Intent;
 use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
 use agent_runtime::journal::{self, Env, RecordOutcome, intents};
@@ -1084,14 +1084,16 @@ fn no_live_harness(lane: &Lane, ids: &Identities) -> Result<()> {
 /// The account's room: a
 /// launch that asks (`judge_account`) and names an account `agent-runtime
 /// accounts` measures is judged on that account's projection through the accounts
-/// judge, under the host the request names, else the fleet's, with the charge of the lane this relaunch replaces, its own
+/// judge as a person's pick by name ([`Naming::Person`]), since the request
+/// names the account by hand;
+/// under the host the request names, else the fleet's, with the charge of the lane this relaunch replaces, its own
 /// record, left out, since the relaunch takes that record's slot (its
 /// reservation goes with the relaunch patch): a replacement adds no lane.
 /// A launch with no record, or over a `done` record, is judged fresh. A host built without the
 /// judge's settings judges no account. Room, or no row to
 /// judge, proceeds; walled, unmeasured and unjudged refuse with their
 /// cause, an unread window being no empty one; an account
-/// the word refuses, reserved, retired or excluded, refuses by its word
+/// the word refuses, reserved or retired, refuses by its word
 /// with no window's figure. The walled line's figures are the record's:
 /// the projected window where one was projected, else
 /// the reading's wall and binding bucket.
@@ -1115,6 +1117,7 @@ fn room(
             harness,
             model: r.model.as_deref(),
             host: r.host.as_deref(),
+            naming: Naming::Person,
         },
         replaces,
         host,
@@ -1123,18 +1126,21 @@ fn room(
 }
 
 /// The named account a launch of `item` spends, and what it is judged on:
-/// the harness and model it runs, and the host the launch names.
+/// the harness and model it runs, the host the launch names, and who named
+/// the account.
 pub(crate) struct NamedAccount<'a> {
     pub(crate) item: &'a str,
     pub(crate) account: &'a str,
     pub(crate) harness: Harness,
     pub(crate) model: Option<&'a str>,
     pub(crate) host: Option<&'a str>,
+    pub(crate) naming: Naming,
 }
 
-/// [`room`]'s judgement of a named account, the one a relaunch from a
-/// record also asks before it closes anything: `Ok` where the launch's own
-/// judge admits the account, else the launch's own refusal.
+/// A named account judged under the caller's `naming`, [`room`] passing
+/// [`Naming::Person`] and a relaunch from a record [`Naming::Judge`]
+/// ([`Naming`] says what each admits): `Ok` where that judgement admits the
+/// account, else its answer as the launch's refusal keys.
 pub(crate) fn named_account_room(
     settings: &crate::settings::Settings,
     path: &Path,
@@ -1149,6 +1155,7 @@ pub(crate) fn named_account_room(
         harness,
         model: named_model,
         host: lane_host,
+        naming,
     } = named;
     settings.accounts_now()?;
     let model = named_model.unwrap_or_default().to_owned();
@@ -1166,7 +1173,9 @@ pub(crate) fn named_account_room(
     // Judged where the lane will run: the host the request names, `local`
     // included, so a cloud session meets the cloud rule on any fleet.
     let lane_host = lane_host.filter(|h| !h.is_empty());
-    match accounts::pick_fleet(settings, path, host, lane_host, replaces, &request, now) {
+    match accounts::pick_fleet(
+        settings, path, host, lane_host, replaces, &request, naming, now,
+    ) {
         PickAnswer::Lane(_) | PickAnswer::NoRecord => Ok(()),
         PickAnswer::Walled(judged) => {
             let record = judged.record();
