@@ -14,6 +14,8 @@ use agent_runtime::clock;
 use agent_runtime::controller::heal::{self, Heal};
 use agent_runtime::controller::model::{self, Check, Place};
 use agent_runtime::host;
+use serde::Deserialize;
+use serde::de::value::{Error as DeserializeError, StrDeserializer};
 use serde_json::{Map, Value, json};
 
 use super::{findings, ledger, loaded, progress, reviewers};
@@ -80,6 +82,92 @@ pub fn get(doc: &Document, pointer: &str) -> Result<Value> {
     tokens(pointer)?;
     let whole = Value::Object(doc.clone());
     Ok(whole.pointer(pointer).cloned().unwrap_or(Value::Null))
+}
+
+/// The fleet collections projected by `state get` during takeover.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum FleetView {
+    /// Recorded running lanes in fleet order.
+    RunningLanes,
+    /// Own and joined items whose latest carrying lane is running, preparing or parked.
+    LaunchHolders,
+    /// The id and end of each standing instruction.
+    StandingEnds,
+}
+
+pub fn fleet_view(path: &Path, doc: &Document, view: FleetView) -> Result<Value> {
+    match view {
+        FleetView::RunningLanes => Ok(json!(
+            fleet_rows(path, doc, "lanes")?
+                .iter()
+                .filter(|row| row["status"].as_str() == Some(LaneStatus::Running.word()))
+                .collect::<Vec<_>>()
+        )),
+        FleetView::LaunchHolders => launch_holders(path, doc),
+        FleetView::StandingEnds => Ok(standing_ends(fleet_rows(path, doc, "standing")?)),
+    }
+}
+
+fn launch_holders(path: &Path, doc: &Document) -> Result<Value> {
+    // Decode only the membership fields. Released terminal statuses such
+    // as "closed" still supersede a previous row in this projection.
+    #[derive(Deserialize)]
+    struct Member<'a> {
+        item: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct Membership<'a> {
+        item: &'a str,
+        status: &'a str,
+        #[serde(borrow)]
+        carried: Option<Vec<Member<'a>>>,
+    }
+    impl Membership<'_> {
+        fn item_keys(&self) -> impl Iterator<Item = &str> {
+            state::lane_item_keys(self.item, self.carried.iter().flatten().map(|row| row.item))
+        }
+    }
+
+    let lanes: Vec<Membership<'_>> = fleet_rows(path, doc, "lanes")?
+        .iter()
+        .map(|row| record::decode_field(path, "lanes", row))
+        .collect::<std::result::Result<_, _>>()?;
+    let mut latest = state::latest_carrying_rows(lanes.iter().map(Membership::item_keys));
+    let mut held = Vec::new();
+    for (index, lane) in lanes.iter().enumerate() {
+        let status = StrDeserializer::<DeserializeError>::new(lane.status);
+        if LaneStatus::deserialize(status).is_ok_and(LaneStatus::holds_queued_launch) {
+            for item in lane.item_keys() {
+                if latest.get(item) == Some(&index) {
+                    held.push(item);
+                    latest.remove(item);
+                }
+            }
+        }
+    }
+    Ok(json!(held))
+}
+
+pub fn standing_rows(path: &Path, doc: &Document, id: &str) -> Result<Value> {
+    Ok(json!(
+        fleet_rows(path, doc, "standing")?
+            .iter()
+            .filter(|row| standing_id(row).as_deref().unwrap_or("null") == id)
+            .collect::<Vec<_>>()
+    ))
+}
+
+fn fleet_rows<'a>(path: &Path, doc: &'a Document, key: &str) -> Result<&'a [Value]> {
+    match doc.get(key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(rows)) => Ok(rows),
+        Some(value) => Err(shape(
+            path,
+            key,
+            ShapeReason::NotArray,
+            format!("found {}", json_type(value)),
+        )),
+    }
 }
 
 /// The slot `tokens` name, created `null` where absent; each intermediate
@@ -441,6 +529,7 @@ pub enum Write {
     StandingLift {
         file: PathBuf,
     },
+    StandingExpire,
     LogAppend {
         file: PathBuf,
     },
@@ -643,7 +732,10 @@ fn transition(
         )),
         Write::PostPrStopClear => Ok(post_pr_stop_clear(doc)),
         Write::StandingAdd { file } => standing_add(path, doc, env, one_value(file)?, file),
-        Write::StandingLift { file } => standing_lift(path, doc, env, one_value(file)?, file),
+        Write::StandingLift { file } => {
+            standing_lift(path, doc, store, env, one_value(file)?, file)
+        }
+        Write::StandingExpire => standing_expire(path, doc, store, env),
         Write::LogAppend { file } => log_append(path, doc, store, env, one_value(file)?, file),
         Write::FindingsRecord { file } => findings_record_batch(doc, one_value(file)?, file),
         Write::Many(writes) => {
@@ -1001,8 +1093,8 @@ pub(super) fn stamp(
 }
 
 /// The fleet log row: an object, stamped, its text under
-/// `ORCH_FLEET_LOG_ROW_BYTES` since a successor reads the last rows whole
-/// at takeover.
+/// `ORCH_FLEET_LOG_ROW_BYTES` since a successor reads the last rows'
+/// text at takeover.
 fn log_append(
     path: &Path,
     doc: &mut Document,
@@ -1067,6 +1159,7 @@ fn standing_add(
 fn standing_lift(
     path: &Path,
     doc: &mut Document,
+    store: &StoreSettings,
     env: &Env,
     standing: Value,
     file: &Path,
@@ -1074,12 +1167,7 @@ fn standing_lift(
     let Value::Array(rows) = standing else {
         return Err(refused("standing-array", &[("file", &text_of(file))]));
     };
-    let ids = |rows: &[Value]| -> Vec<String> {
-        rows.iter()
-            .filter_map(|row| row.get("id"))
-            .map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned))
-            .collect()
-    };
+    let ids = |rows: &[Value]| -> Vec<String> { rows.iter().filter_map(standing_id).collect() };
     let before = ids(record::array_mut(path, doc, "standing")?);
     let after = ids(&rows);
     let mut lifted: Vec<String> = Vec::new();
@@ -1088,15 +1176,87 @@ fn standing_lift(
             lifted.push(id);
         }
     }
-    let text = if lifted.is_empty() {
+    record::set(doc, "standing", Value::Array(rows.clone()));
+    let ruling = record_standing_lift(path, doc, store, env, &lifted)?;
+    Ok(json!({"standing": rows, "lifted": lifted, "ruling": ruling}))
+}
+
+fn standing_id(row: &Value) -> Option<String> {
+    row.get("id")
+        .map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned))
+}
+
+fn standing_ends(rows: &[Value]) -> Value {
+    json!(
+        rows.iter()
+            .map(|row| json!({"id": row["id"], "end": row["end"]}))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// The clock-based end a standing instruction names. Older rows store
+/// epoch seconds. Event names and unrecognizable dates require a ruling.
+pub(crate) fn standing_deadline(end: &Value) -> Option<u64> {
+    end.as_u64().or_else(|| {
+        let stamp = end.as_str()?;
+        clock::epoch_secs(stamp).filter(|at| clock::iso_utc(*at) == stamp)
+    })
+}
+
+fn standing_expire(
+    path: &Path,
+    doc: &mut Document,
+    store: &StoreSettings,
+    env: &Env,
+) -> Result<Value> {
+    let mut lifted = Vec::new();
+    if !fleet_rows(path, doc, "standing")?.is_empty() {
+        record::array_mut(path, doc, "standing")?.retain(|row| {
+            if standing_deadline(&row["end"]).is_some_and(|at| at <= env.now_secs) {
+                lifted.push(row["id"].clone());
+                return false;
+            }
+            true
+        });
+    }
+    if !lifted.is_empty() {
+        let ids: Vec<_> = lifted
+            .iter()
+            .map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned))
+            .collect();
+        record_standing_lift(path, doc, store, env, &ids)?;
+    }
+    Ok(json!({
+        "lifted": lifted,
+        "standing": standing_ends(fleet_rows(path, doc, "standing")?),
+    }))
+}
+
+const STANDING_LIFTED: &str = "standing_lifted";
+
+fn record_standing_lift(
+    path: &Path,
+    doc: &mut Document,
+    store: &StoreSettings,
+    env: &Env,
+    lifted: &[String],
+) -> Result<Value> {
+    let mut text = if lifted.is_empty() {
         "standing lifted: none".to_owned()
     } else {
         format!("standing lifted: {}", lifted.join(", "))
     };
-    let ruling = json!({"at": env.iso(), "kind": "ruling", "item": "overseer", "text": text});
-    record::set(doc, "standing", Value::Array(rows.clone()));
+    let cap = usize::try_from(store.fleet_log_row_bytes.get()?).unwrap_or(usize::MAX);
+    if text.len() > cap {
+        text = format!("standing lifted ({})", lifted.len());
+        text.truncate(text.floor_char_boundary(cap));
+    }
+    let ruling = json!({
+        "at": env.iso(), "kind": "ruling", "item": "overseer", "text": text,
+        STANDING_LIFTED: lifted,
+    });
     record::array_mut(path, doc, "fleet_log")?.push(ruling.clone());
-    Ok(json!({"standing": rows, "lifted": lifted, "ruling": ruling}))
+    Ok(ruling)
 }
 
 // ---------------------------------------------------------------------------
@@ -1134,8 +1294,8 @@ pub fn exists(path: &Path, issue_id: &str) -> Result<Value> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogReader {
     /// The last `ORCH_TAKEOVER_ROWS` rows but `cycle` and `token`, which
-    /// would crowd the rulings out of the window; nothing where no fleet
-    /// record stands yet.
+    /// would crowd the rulings out of the window. The standing lift ID
+    /// reports stay in Audit. Nothing where no fleet record stands yet.
     Takeover,
     /// Every proposal and ruling row.
     Audit,
@@ -1162,7 +1322,16 @@ pub fn log_rows(
                 .collect();
             let n = usize::try_from(store.takeover_rows.get()?).unwrap_or(usize::MAX);
             let skip = kept.len().saturating_sub(n);
-            kept.into_iter().skip(skip).cloned().collect()
+            kept.into_iter()
+                .skip(skip)
+                .map(|row| {
+                    let mut row = row.clone();
+                    if let Some(fields) = row.as_object_mut() {
+                        fields.shift_remove(STANDING_LIFTED);
+                    }
+                    row
+                })
+                .collect()
         }
         LogReader::Audit => rows
             .into_iter()

@@ -1634,7 +1634,7 @@ fn inventory_of(
     fleet: &FleetState,
     read_at: u64,
 ) -> TrackerInventory {
-    let last_lane = |item: &str| fleet.lanes.iter().rfind(|l| l.carries(item));
+    let latest = state::latest_carrying_rows(fleet.lanes.iter().map(Lane::item_keys));
     let by_id: BTreeMap<&str, &OpenItem> = items.iter().map(|i| (i.id.as_str(), i)).collect();
     let mut owed = Vec::new();
     let mut verifying = Vec::new();
@@ -1670,14 +1670,10 @@ fn inventory_of(
         if state.unstarted() && !startable(item, &by_id, parents) {
             continue;
         }
-        let record = last_lane(&item.id);
-        let in_flight = record.is_some_and(|r| {
-            matches!(
-                r.status,
-                LaneStatus::Running | LaneStatus::Preparing | LaneStatus::Parked
-            )
-        });
-        if in_flight {
+        let record = latest
+            .get(item.id.as_str())
+            .map(|&index| &fleet.lanes[index]);
+        if record.is_some_and(|lane| lane.status.holds_queued_launch()) {
             continue;
         }
         let delivery = record.and_then(|r| r.extra.get("cycle")).and_then(|cycle| {
@@ -1707,8 +1703,7 @@ fn inventory_of(
         .lanes
         .iter()
         .filter(|l| l.status != LaneStatus::Done)
-        .flat_map(|l| std::iter::once(&l.item).chain(l.carried.iter().map(|c| &c.item)))
-        .map(String::as_str)
+        .flat_map(Lane::item_keys)
         .chain(fleet.launch_queue.iter().map(String::as_str))
         .collect();
     // The rows sorted by id.

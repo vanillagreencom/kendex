@@ -131,6 +131,14 @@ pub fn controller_pending(doc: &Document) -> bool {
         || doc.get("pending").is_some_and(|pending| !pending.is_null())
 }
 
+pub(crate) fn takeover_read_proof(doc: &Document, intent: &Intent) -> bool {
+    let generation = doc
+        .get("controller")
+        .and_then(|row| row.get("generation"))
+        .and_then(Value::as_u64);
+    crate::state::published_start(intent, generation)
+}
+
 pub fn queue(doc: &Document) -> impl Iterator<Item = &str> {
     doc.get("launch_queue")
         .and_then(Value::as_array)
@@ -218,7 +226,13 @@ fn selection(
         };
         current_row.clear();
         serde_json::to_writer(&mut current_row, row)?;
-        if current_row.as_slice() != expected.as_ref() || expired(path, row, r.cutoff).is_none() {
+        if current_row.as_slice() != expected.as_ref() {
+            continue;
+        }
+        let Some(intent) = expired(path, row, r.cutoff) else {
+            continue;
+        };
+        if takeover_read_proof(doc, &intent) {
             continue;
         }
         let eligible = if lane_intent(row) {

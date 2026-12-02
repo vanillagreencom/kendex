@@ -14,11 +14,12 @@ Run this at succession, at takeover and after compaction.
 
 On the turn that delivers the takeover brief, run this step once from your own base checkout before acting on the mailbox, handoff or watch. A return from compaction alone resumes at the interrupted step.
 
-- Run `orch-runtime state inspect --fleet`. In `result.state.intents`, find the `start-controller` intent whose `phase` names your own tmux server, socket and pane. Its `target` names the predecessor generation, which is the recorded controller's `generation` while the start is open and one below it after confirmation. A first fleet start targets `overseer:0`. A succession uses `request-transfer`.
-- While that intent is open, a nonempty `result.state.controller.pending.resume` matching the intent's `phase.session_id` identifies a resume. Once the start is confirmed, that pending field is gone. In that case require the recorded `phase.session_id` to match the published controller's `session_id` and require the brief to arrive in that same native conversation with user turns from before this launch. A fresh start that assigns a native id can also carry `phase.session_id`. Go to the mailbox reads on a fresh start or a succession.
-- For a resume whose start intent is still open, reread the same intent at intervals within the existing controller verification bound (`AGENT_RUNTIME_TMUX_VERIFY_SECS`). The brief can arrive before publication. Require the start intent to be confirmed with `observation.retired` true, no `reconciled` marker and its runner published as this controller at the next generation. That confirmation records the predecessor's stop and leaves no separate runner. An open controller intent holds the sync.
-- Read `agent-runtime controller status --record [OVERSEE_STATE]` with your own `--server`, `--socket` and `--pane`. Use the `result.path` from the fleet inspection as `[OVERSEE_STATE]`. If `result.live` is true, require `result.binding` to be `bound` to your pane.
-- If either read fails, the resume or stop proof is missing, or the status reads another controller as live, report the hold and its cause under [Owner delivery](../references/communication-modes.md#owner-delivery) and skip the sync.
+- Run `orch-runtime state inspect --fleet --start-controller-pane [PANE] --server [PID] --socket [SOCKET]` with your own tmux identity. Read `result.start` and `result.controller`. An initial null start takes you to the mailbox reads.
+- For a closed matching start, require `start.publication_proved: true`. If that proof is missing, report the hold with the start's outcome and reconciliation marker. Apply this check on each reread.
+- While `start.open` is true, a nonempty `controller.pending_resume` matching `start.session_id` identifies a resume. For an open resume, repeat the filtered inspection within `AGENT_RUNTIME_TMUX_VERIFY_SECS` until the same start id confirms. A missing or different id leaves the proof unread. After confirmation, require `start.session_id` to match `controller.session_id` and the brief to arrive in that native conversation with user turns from before this launch. A fresh start can also carry a session id. Go to the mailbox reads on a fresh start or a succession.
+- Before syncing a resume, require `start.publication_proved: true` and `start.retired: true`.
+- Read `agent-runtime controller status --record [OVERSEE_STATE]` with your own `--server`, `--socket` and `--pane`. Use `result.path` from the inspection as `[OVERSEE_STATE]`. Require `result.open_intents` to be present as an empty array. If `result.live` is true, require `result.binding` to be `bound` to your pane.
+- If either read fails, any required proof is missing, a controller intent is open, or another controller reads live, report the hold and its cause under [Owner delivery](../references/communication-modes.md#owner-delivery) and skip the sync.
 - Otherwise run the bounded `sync-base [DIR]` command in [oversee.md § Controller start and adoption](oversee.md#controller-start-and-adoption) step 5 with `[DIR]` set to your own base checkout. Report a refusal or timeout and its cause under [Owner delivery](../references/communication-modes.md#owner-delivery), then continue the takeover.
 
 ### Mailbox and handoff reads
@@ -40,9 +41,8 @@ The overseer mailbox carries owner and delegate notes, and data notices a progra
    - The watch reads through the same cursor, so it does not report those notes again. The exception is a note the watch read earlier and has not acknowledged; a repeated note id is one already seen.
    - `lane-mail pending --item overseer` lists what is still owed (`lane-mail --help`).
 2. Read the standing instructions.
-   - `orch-runtime state get --fleet /standing` answers the fleet state's `standing[]` rows as `result.value`.
-   - Each row stays in force until the end its `end` names ([communication-modes.md § Recording](../references/communication-modes.md#recording)).
-   - Act under each until its end comes, then lift it as that section says.
+   - Run `orch-runtime state standing expire --fleet`. It lifts elapsed dated rows and returns the remaining ids and ends as `result.standing`. Reread those fields with `orch-runtime state get --fleet --view standing-ends` when needed.
+   - Read the remaining instructions by id with `orch-runtime state get --fleet --standing-id [ID]` and follow them until their ends. Lift an instruction whose end is proved under [communication-modes.md § Recording](../references/communication-modes.md#recording).
    - Then read the recent decisions: `orch-runtime state log takeover --fleet` answers the fleet log's bounded tail as `result.rows`.
 3. Read the opening hold-check paragraph of [communication-modes.md § Handoff](../references/communication-modes.md#handoff).
    - Then read the handoff the brief names (default `tmp/handoffs/OVERSEER-HANDOFF.md`), its State and Workarounds, before the first decision.
@@ -55,13 +55,13 @@ The overseer mailbox carries owner and delegate notes, and data notices a progra
 5. Read the open lane asks from the mailboxes, never from the handoff alone.
    - `.agents/skills/orch/scripts/orch-runtime handoff --fleet --asks` answers every ask a running lane's mailbox holds open, with its id and lane.
    - Answer each before reporting that no lane waits on the root.
-6. Read the lane records with `orch-runtime state get --fleet /lanes`, keeping those whose `status` is `running`.
+6. Read the running lane records with `orch-runtime state get --fleet --view running-lanes`.
    - Read the controller record with `orch-runtime state get --fleet /controller`, and the account listing with `.agents/skills/orch/scripts/orch-runtime lane roster`.
    - Read the whole `fleet_log` or `lanes[]` only for a named unresolved question.
    - Load only the reference section the current event needs.
 7. Fill the launch queue from the tracker, before [§ 2](#2-claim-and-follow-the-watch) reports the watch ready.
    - Read the current queue with `orch-runtime state get --fleet /launch_queue`.
-   - Run [oversee.md § 2](oversee.md#2-select-work) selection against the tracker live, through every page. It judges each item by its last lane record of any status, from the `/lanes` read step 6 made.
+   - Run [oversee.md § 2](oversee.md#2-select-work) selection against the tracker live, through every page. Read the items whose latest carrying lane is running, preparing or parked with `orch-runtime state get --fleet --view launch-holders`. The view includes joined items.
    - Read the handoff's queue list as an index only. Once the selection completes, an item the list names that the selection does not keep leaves the queue, and an item the selection keeps that the list lacks joins it.
    - Leave queue launch refusals out of the [handoff](../references/communication-modes.md#handoff), including any from the preceding session. Use the fresh heartbeat verdict for each queued item.
    - A selection that stops leaves the queue as it is.

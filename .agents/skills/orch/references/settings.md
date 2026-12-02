@@ -343,8 +343,8 @@ The keys' rules:
 | Key | What it changes |
 |---|---|
 | `ORCH_RECORD_RETENTION_DAYS` | Days past a record's own end, or a scratch entry's last write, before the retention duty removes it. |
-| `ORCH_FLEET_LOG_ROW_BYTES` | Bytes of text one fleet-log row may carry. |
-| `ORCH_TAKEOVER_ROWS` | Fleet-log rows a successor reads whole at takeover. |
+| `ORCH_FLEET_LOG_ROW_BYTES` | Maximum text bytes in rows written by `state log append` and standing instruction rulings. |
+| `ORCH_TAKEOVER_ROWS` | Maximum fleet-log rows in the [takeover read](../schemas/workflow-state.md#recording-policy). |
 | `ORCH_PROGRESS_REPORT_DIR` | The owner progress reports' folder. A relative path joins the main checkout. |
 
 The keys' rules:

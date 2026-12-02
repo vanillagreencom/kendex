@@ -825,6 +825,9 @@ fn plan(
                     field(intent, "target").is_none_or(|item| held.contains(item))
                 } else {
                     controller_busy
+                        || (field(intent, "op") == Some(EffectOp::StartController.word())
+                            && Intent::deserialize(intent)
+                                .is_ok_and(|intent| prune::takeover_read_proof(record, &intent)))
                 }
             {
                 continue;
@@ -1652,6 +1655,20 @@ mod tests {
             &old,
         );
         transfer["handed_from"] = owner.clone();
+        let old_start = intent(
+            "old-start",
+            EffectOp::StartController,
+            "overseer:2",
+            "confirmed",
+            &old,
+        );
+        let current_start = intent(
+            "current-start",
+            EffectOp::StartController,
+            "overseer:3",
+            "confirmed",
+            &old,
+        );
         let mut caller_bound = intent(
             "caller-bound",
             EffectOp::LaunchSession,
@@ -1732,6 +1749,7 @@ mod tests {
         unreadable["completed_at"] = json!("?");
         let kept = [
             latest,
+            current_start,
             caller_bound,
             retry,
             referenced,
@@ -1742,11 +1760,15 @@ mod tests {
             lane_obligations,
             unreadable,
         ];
-        let intent_rows: Vec<_> = [&closed, &transfer].into_iter().chain(&kept).collect();
+        let intent_rows: Vec<_> = [&closed, &transfer, &old_start]
+            .into_iter()
+            .chain(&kept)
+            .collect();
         std::fs::write(
             &fleet,
             serde_json::to_vec(&json!({
                 "issue_id": "oversee",
+                "controller": {"generation": 4},
                 "lanes": [&anchor, &ended, &parked],
                 "launch_queue": [],
                 "intents": intent_rows
@@ -1813,7 +1835,7 @@ mod tests {
             .unwrap();
         assert!(records.status.success());
         let records: Value = serde_json::from_slice(&records.stdout).unwrap();
-        assert_eq!(records["intents"], json!([closed, transfer]));
+        assert_eq!(records["intents"], json!([closed, transfer, old_start]));
         assert_eq!(records["lanes"], json!([ended]));
     }
 
@@ -1826,6 +1848,7 @@ mod tests {
             Notice,
             Observation,
             ControllerPending,
+            ControllerPublished,
         }
         for change in [
             Change::Queue,
@@ -1834,20 +1857,16 @@ mod tests {
             Change::Notice,
             Change::Observation,
             Change::ControllerPending,
+            Change::ControllerPublished,
         ] {
             let world = tempfile::tempdir().unwrap();
             let root = world.path().canonicalize().unwrap();
             let fleet = root.join(record::FLEET_FILE_NAME);
             let old = clock::iso_utc(NOW - 10 * SECS_PER_DAY);
-            let target = if matches!(change, Change::ControllerPending) {
-                "overseer:1"
-            } else {
-                "KEN-1"
-            };
-            let op = if matches!(change, Change::ControllerPending) {
-                EffectOp::StopController
-            } else {
-                EffectOp::CloseResources
+            let (op, target) = match change {
+                Change::ControllerPending => (EffectOp::StopController, "overseer:1"),
+                Change::ControllerPublished => (EffectOp::StartController, "overseer:1"),
+                _ => (EffectOp::CloseResources, "KEN-1"),
             };
             std::fs::write(
                 &fleet,
@@ -1898,6 +1917,7 @@ mod tests {
                             doc["intents"][0]["observation"] = json!({"note": "changed"});
                         }
                         Change::ControllerPending => doc["controller"]["pending"] = json!({}),
+                        Change::ControllerPublished => doc["controller"]["generation"] = json!(2),
                     }
                     record::store(&fleet, &snapshot.doc, &doc, Locking::FLOCK)?;
                     prune_records(&fleet, request)

@@ -286,8 +286,8 @@ A standing instruction:
    - Set `holds_launches` to `true` on an instruction that holds launches. The status report lists such a row under Blocked until its end.
    - Write a date `end` as `YYYY-MM-DDThh:mm:ssZ`. The report drops a hold whose `end` in that form has passed, and keeps one whose `end` is an event or `until lifted`.
 2. Append it with `.agents/skills/orch/scripts/orch-runtime state standing add --fleet [FILE]`. The text never crosses argv.
-3. A successor reads the array whole at takeover with `.agents/skills/orch/scripts/orch-runtime state get --fleet /standing`, beside the mailbox and the handoff ([oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff)).
-4. At its end, write the remaining rows to a file as one array. Replace the field with `.agents/skills/orch/scripts/orch-runtime state standing lift --fleet [FILE]`, which records the lift as one `ruling` row in the same write.
+3. A successor lifts elapsed dated instructions and reads the remaining ids and ends at [takeover](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff).
+4. To lift an instruction by ruling, read the current array with `.agents/skills/orch/scripts/orch-runtime state get --fleet /standing`. Write the remaining rows to a file as one array. Run `.agents/skills/orch/scripts/orch-runtime state standing lift --fleet [FILE]`, which replaces the array and records the lift as one `ruling` row in the same write.
 
 A ruling given in a channel the overseer did not record is the overseer's miss, and the hand-over says so.
 

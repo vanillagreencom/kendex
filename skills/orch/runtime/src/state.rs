@@ -13,12 +13,15 @@
 //! atomic replacement, the write check and the refusal of a stamped file.
 //! This module owns the read views and the kind a file's name selects.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::controller::Overseer;
-use agent_runtime::intent::{Intent, LaunchIdentity, Notice, Phase};
+use agent_runtime::controller::transition::target_generation;
+use agent_runtime::controller::views::number;
+use agent_runtime::intent::{EffectOp, Intent, LaunchIdentity, Notice, Phase};
+use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Document, FLEET_FILE_NAME, field};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -644,6 +647,30 @@ impl LaneStatus {
             LaneStatus::Stopped | LaneStatus::Parked | LaneStatus::Done => false,
         }
     }
+
+    /// Whether this recorded lane holds an item out of queued dispatch.
+    pub(crate) fn holds_queued_launch(self) -> bool {
+        self.in_flight() || self == LaneStatus::Parked
+    }
+}
+
+/// The latest carrying row index for each item. A newer terminal row
+/// supersedes an older active row.
+pub(crate) fn latest_carrying_rows<'a>(
+    rows: impl IntoIterator<Item = impl IntoIterator<Item = &'a str>>,
+) -> BTreeMap<&'a str, usize> {
+    let mut latest = BTreeMap::new();
+    for (index, items) in rows.into_iter().enumerate() {
+        latest.extend(items.into_iter().map(|item| (item, index)));
+    }
+    latest
+}
+
+pub(crate) fn lane_item_keys<'a>(
+    item: &'a str,
+    carried: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::once(item).chain(carried)
 }
 
 /// A deliberate, finite hold on a lane's slot in the fleet cap:
@@ -895,7 +922,11 @@ impl Lane {
 
     /// Whether the lane delivers `item`: its own, or one joined to it.
     pub fn carries(&self, item: &str) -> bool {
-        self.item == item || self.carried.iter().any(|c| c.item == item)
+        self.item_keys().any(|key| key == item)
+    }
+
+    pub(crate) fn item_keys(&self) -> impl Iterator<Item = &str> {
+        lane_item_keys(&self.item, self.carried.iter().map(|row| row.item.as_str()))
     }
 
     /// Whether the lane runs in a Claude cloud session, reached through a
@@ -1672,6 +1703,90 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
         state: Value::Object(snapshot.doc),
         open_intents,
     })
+}
+
+/// The generation a confirmed start published, while it is still the
+/// controller's generation. Takeover reads its resume proof even after
+/// the confirmation clears the pending launch.
+pub(crate) fn published_start(intent: &Intent, generation: Option<u64>) -> bool {
+    intent.op == EffectOp::StartController
+        && intent.outcome == Outcome::Confirmed
+        && intent.reconciled.is_none()
+        && target_generation(&intent.target)
+            .and_then(|previous| previous.checked_add(1))
+            .is_some_and(|published| Some(published) == generation)
+}
+
+/// The one start and the controller fields the takeover's base sync needs.
+pub fn inspect_start(
+    path: &Path,
+    doc: &Document,
+    server: u64,
+    socket: &str,
+    pane: &str,
+) -> Result<Value> {
+    let controller: Option<Overseer> = field(path, doc, "controller")?;
+    let generation = controller.as_ref().and_then(|row| row.generation);
+    let pending_resume = controller
+        .as_ref()
+        .and_then(|row| row.pending.as_ref())
+        .and_then(|pending| pending.resume.as_deref());
+    let published_here = controller.as_ref().is_some_and(|row| {
+        number(row.extra.get("server")) == Some(server)
+            && row.extra.get("server_socket").and_then(Value::as_str) == Some(socket)
+            && row.extra.get("pane").and_then(Value::as_str) == Some(pane)
+            && row.extra.get("off").is_none_or(Value::is_null)
+    });
+    let intents = agent_runtime::journal::intents_matching(path, doc, |intent| {
+        if intent.op != EffectOp::StartController {
+            return false;
+        }
+        let target = target_generation(&intent.target);
+        let current = target == Some(generation.unwrap_or(0));
+        // A terminal start can reach its pane before a failed publication
+        // or a competing controller moves the generation.
+        let previous = !intent.open()
+            && target.and_then(|target| target.checked_add(1)) == generation
+            && generation.is_some();
+        (current || previous)
+            && intent.phase.as_ref().and_then(|phase| match phase {
+                Phase::Opening { opening } => opening
+                    .pane
+                    .as_deref()
+                    .map(|pane| (opening.server, opening.socket.as_str(), pane)),
+                _ => phase
+                    .opened()
+                    .map(|opened| (opened.server, opened.socket.as_str(), opened.pane.as_str())),
+            }) == Some((server, socket, pane))
+    })?;
+    let start = intents.last().map(|intent| {
+        let session_id = match intent.phase.as_ref() {
+            Some(Phase::Opening { opening }) => opening.session_id.as_deref(),
+            phase => phase
+                .and_then(Phase::opened)
+                .and_then(|opened| opened.session_id.as_deref()),
+        };
+        serde_json::json!({
+            "id": intent.id,
+            "target": intent.target,
+            "open": intent.open(),
+            "outcome": intent.outcome,
+            "reconciled": intent.reconciled,
+            "publication_proved": published_here && published_start(intent, generation),
+            "session_id": session_id,
+            "retired": intent.observation.as_ref().and_then(|row| row["retired"].as_bool()),
+        })
+    });
+    Ok(serde_json::json!({
+        "path": path,
+        "controller": {
+            "generation": generation,
+            "pending_resume": pending_resume,
+            "session_id": controller.as_ref().and_then(|row| row.session_id.as_deref()),
+            "published_here": published_here,
+        },
+        "start": start,
+    }))
 }
 
 #[cfg(test)]
