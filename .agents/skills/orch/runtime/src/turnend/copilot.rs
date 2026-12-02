@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use agent_runtime::context;
 use serde_json::{Value, json};
@@ -51,7 +52,7 @@ pub(super) fn compaction_mark(
         "trigger": payload.trigger,
         "session_id": (!payload.session.is_empty()).then_some(&payload.session),
         "pane_key": key,
-        "at": record_stamp(),
+        "at": agent_runtime::clock::iso_utc(record_time().as_secs()),
     });
     let path = dir.join(COMPACTION_FLAG);
     let Err(cause) = write_flag(&path, &flag) else {
@@ -91,6 +92,7 @@ pub(super) fn usage_read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Pa
     )
     .map_err(|cause| turn.refuse(Said::PayloadInvalid, cause))?;
     let Kept::Mailbox { dir, key } = kept;
+    let written = record_time();
     let record = ContextRecord {
         harness: Some("copilot".to_owned()),
         tokens: Some(tokens),
@@ -101,9 +103,10 @@ pub(super) fn usage_read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Pa
         pane_key: key,
         transcript: (!payload.transcript.is_empty()).then(|| payload.transcript.clone()),
         gap: None,
-        at: Some(record_stamp()),
+        at: Some(agent_runtime::clock::iso_utc(written.as_secs())),
     };
-    let Err(cause) = record.write_to(&dir) else {
+    let Err(cause) = record.write_to_with_time(&dir, u64::try_from(written.as_millis()).ok())
+    else {
         return Ok(());
     };
     // The record standing there is an earlier reading, which can lie below
@@ -193,8 +196,10 @@ fn remove_stale(path: &Path) -> Result<(), String> {
 /// the report compare with the session's rows.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the context record's `at`, the wall time it was written, which its readers compare with wall-clock rows"
+    reason = "sample the Copilot record's write time once for its seconds and milliseconds stamps"
 )]
-fn record_stamp() -> String {
-    agent_runtime::clock::now()
+fn record_time() -> Duration {
+    super::wall_now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
 }

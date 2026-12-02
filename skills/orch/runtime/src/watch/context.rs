@@ -11,8 +11,9 @@
 //! The judgements, each over a record the session owns: `--context
 //! TOKENS:WINDOW` handed to the account judge, so the watch judges the
 //! context mark between turn ends as the hook judges it at one; `stale`,
-//! a record more than [`STALE_SECS`] old with a Stop row after it (the
-//! hook ran and the record did not follow); `unmeasured`, a record carrying
+//! a record more than [`STALE_SECS`] old with a later Stop. For Copilot,
+//! the watch also requires a lead prompt between the reading and that
+//! Stop; `unmeasured`, a record carrying
 //! a gap instead of a reading, said to the overseer once and to the owner
 //! on the next pass; and `wedged`, a reading that fills the window with no
 //! Stop row after it, which the observation duty reads as the session gone
@@ -24,16 +25,18 @@ use std::path::{Path, PathBuf};
 
 use agent_runtime::clock;
 use agent_runtime::context::CLAUDE_DECLARED_WINDOW_SOURCE;
+use agent_runtime::controller::views::{Caller, Record};
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
 use serde_json::{Map, Value};
 
 use super::hosted::{self, Answer, Files};
+use super::lanes::Readers;
+use super::overseer::session_home;
 use crate::marker::CONTEXT_RECORD;
 use crate::state::Lane;
 
-/// A record older than this with a later Stop row is stale
-/// (`OVERSEER_CONTEXT_STALE_SECS`).
+/// Minimum age for the stale judgement (`OVERSEER_CONTEXT_STALE_SECS`).
 pub const STALE_SECS: u64 = 3600;
 
 /// The baseline row kind one standing gap's turn is kept under, keyed by
@@ -71,6 +74,10 @@ impl ContextRecord {
     /// cannot judge.
     pub fn parse(text: &str) -> Result<ContextRecord, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        Self::from_value(&value)
+    }
+
+    fn from_value(value: &Value) -> Result<ContextRecord, String> {
         let Value::Object(fields) = &value else {
             return Err("not an object".to_owned());
         };
@@ -117,11 +124,25 @@ impl ContextRecord {
     /// so no reader meets half a record, with the whole percent of the
     /// window used beside the reading.
     pub fn write_at(&self, path: &Path) -> Result<(), String> {
+        self.write_record(path, None)
+    }
+
+    /// Preserve the precise wall time sampled by the Copilot usage hook
+    /// alongside its ISO seconds stamp.
+    pub(crate) fn write_to_with_time(
+        &self,
+        mailbox: &Path,
+        at_ms: Option<u64>,
+    ) -> Result<(), String> {
+        self.write_record(&mailbox.join(CONTEXT_RECORD), at_ms)
+    }
+
+    fn write_record(&self, path: &Path, at_ms: Option<u64>) -> Result<(), String> {
         let used_pct = match (self.tokens, self.window) {
             (Some(tokens), Some(window)) if window > 0 => Some(tokens.saturating_mul(100) / window),
             _ => None,
         };
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "harness": self.harness,
             "model": self.model,
             "tokens": self.tokens,
@@ -134,6 +155,9 @@ impl ContextRecord {
             "gap": self.gap,
             "at": self.at,
         });
+        if let Some(at_ms) = at_ms {
+            value["at_ms"] = Value::from(at_ms);
+        }
         Self::replace(path, &value).map_err(|e| e.to_string())
     }
 
@@ -236,32 +260,47 @@ fn last_event_in(text: &str, event: &str) -> Option<Value> {
 /// session rows, where the fleet record names one). `harness` is the
 /// fleet record's for the pane, where recorded.
 pub fn own(record: &Path, rows: Option<&Path>, pane_key: &str, harness: Option<Harness>) -> Owned {
+    own_with_time(record, rows, pane_key, harness).0
+}
+
+/// Read the optional precise stamp from the same file snapshot that
+/// supplied the owned reading.
+pub(super) fn own_with_time(
+    record: &Path,
+    rows: Option<&Path>,
+    pane_key: &str,
+    harness: Option<Harness>,
+) -> (Owned, Option<u64>) {
+    let unread = |path: &Path, cause| {
+        (
+            Owned::Unreadable {
+                path: path.to_path_buf(),
+                cause,
+            },
+            None,
+        )
+    };
     let text = match std::fs::read_to_string(record) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Owned::Absent,
-        Err(e) => {
-            return Owned::Unreadable {
-                path: record.to_path_buf(),
-                cause: e.to_string(),
-            };
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Owned::Absent, None),
+        Err(e) => return unread(record, e.to_string()),
     };
-    let parsed = match ContextRecord::parse(&text) {
+    let (parsed, at_ms) = match serde_json::from_str::<Value>(&text)
+        .map_err(|e| e.to_string())
+        .and_then(|value| {
+            let parsed = ContextRecord::from_value(&value)?;
+            Ok((parsed, value.get("at_ms").and_then(Value::as_u64)))
+        }) {
         Ok(parsed) => parsed,
-        Err(cause) => {
-            return Owned::Unreadable {
-                path: record.to_path_buf(),
-                cause,
-            };
-        }
+        Err(cause) => return unread(record, cause),
     };
     if parsed.pane_key.as_deref() != Some(pane_key) {
-        return Owned::Other;
+        return (Owned::Other, None);
     }
     if let Some(h) = harness
         && parsed.harness.as_deref() != Some(h.name())
     {
-        return Owned::Other;
+        return (Owned::Other, None);
     }
     let started = match rows.map(|r| last_event(r, "SessionStart")) {
         None | Some(Reading::Gone) => String::new(),
@@ -271,17 +310,14 @@ pub fn own(record: &Path, rows: Option<&Path>, pane_key: &str, harness: Option<H
             .unwrap_or("")
             .to_owned(),
         Some(Reading::Unreadable { cause }) => {
-            return Owned::Unreadable {
-                path: rows.map(Path::to_path_buf).unwrap_or_default(),
-                cause: cause.to_owned(),
-            };
+            return unread(rows.unwrap_or(record), cause.to_owned());
         }
     };
     match &parsed.session_id {
         Some(session) if !started.is_empty() && !session.is_empty() && *session != started => {
-            Owned::Other
+            (Owned::Other, None)
         }
-        Some(_) | None => Owned::Own(parsed),
+        Some(_) | None => (Owned::Own(parsed), at_ms),
     }
 }
 
@@ -289,8 +325,15 @@ pub fn own(record: &Path, rows: Option<&Path>, pane_key: &str, harness: Option<H
 /// record's own `at` and the epoch of the last Stop row, 0 for none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Times {
-    Read { at: u64, stop: u64 },
-    Unread { path: PathBuf, cause: String },
+    Read {
+        at: u64,
+        stop: u64,
+        stop_ms: Option<u64>,
+    },
+    Unread {
+        path: PathBuf,
+        cause: String,
+    },
 }
 
 pub fn times(record: &ContextRecord, record_path: &Path, rows: Option<&Path>) -> Times {
@@ -300,9 +343,9 @@ pub fn times(record: &ContextRecord, record_path: &Path, rows: Option<&Path>) ->
             cause: format!("at={}", record.at.as_deref().unwrap_or("none")),
         };
     };
-    let stop = match rows.map(|r| last_event(r, "Stop")) {
-        None | Some(Reading::Gone) => 0,
-        Some(Reading::Live(row)) => stop_epoch(&row),
+    let (stop, stop_ms) = match rows.map(|r| last_event(r, "Stop")) {
+        None | Some(Reading::Gone) => (0, None),
+        Some(Reading::Live(row)) => (stop_epoch(&row), row.get("at_ms").and_then(Value::as_u64)),
         Some(Reading::Unreadable { cause }) => {
             return Times::Unread {
                 path: rows.map(Path::to_path_buf).unwrap_or_default(),
@@ -310,7 +353,74 @@ pub fn times(record: &ContextRecord, record_path: &Path, rows: Option<&Path>) ->
             };
         }
     };
-    Times::Read { at, stop }
+    Times::Read { at, stop, stop_ms }
+}
+
+pub(super) enum Freshness {
+    Current { at: u64 },
+    Stale { age: u64 },
+    Unread { path: PathBuf, cause: String },
+}
+
+/// The watch and the reset check use one judgement over an owned reading.
+pub(super) fn freshness(
+    reading: &ContextRecord,
+    path: &Path,
+    overseer: &Record,
+    now: u64,
+    at_ms: Option<u64>,
+    readers: &Readers<'_>,
+) -> Freshness {
+    let (at, stop, stop_ms) = match times(reading, path, overseer.session_rows.as_deref()) {
+        Times::Read { at, stop, stop_ms } => (at, stop, stop_ms),
+        Times::Unread { path, cause } => return Freshness::Unread { path, cause },
+    };
+    let age = now.saturating_sub(at);
+    if age <= STALE_SECS {
+        return Freshness::Current { at };
+    }
+    if reading.harness.as_deref() != Some(Harness::Copilot.name()) {
+        return if stop > at {
+            Freshness::Stale { age }
+        } else {
+            Freshness::Current { at }
+        };
+    }
+    // For legacy stamps use the latest possible reading and earliest
+    // possible Stop, so a shared second cannot establish their order.
+    let reading_limit = at_ms
+        .filter(|ms| ms / 1000 == at)
+        .unwrap_or_else(|| at.saturating_mul(1000).saturating_add(999));
+    let stop_limit = stop_ms.unwrap_or_else(|| stop.saturating_mul(1000));
+    if stop_limit <= reading_limit {
+        return Freshness::Current { at };
+    }
+    let cause = match copilot_turn_start(reading, overseer, stop_limit, readers) {
+        Reading::Live(start) if start > reading_limit => return Freshness::Stale { age },
+        Reading::Live(_) => return Freshness::Current { at },
+        Reading::Gone => "copilot-turn-unrecorded",
+        Reading::Unreadable { cause } => cause,
+    };
+    Freshness::Unread {
+        path: path.to_path_buf(),
+        cause: cause.to_owned(),
+    }
+}
+
+fn copilot_turn_start(
+    reading: &ContextRecord,
+    overseer: &Record,
+    stop_ms: u64,
+    readers: &Readers<'_>,
+) -> Reading<u64> {
+    let caller = Caller::of(overseer);
+    let (Some(home), Some(id)) = (
+        session_home(&caller, Harness::Copilot),
+        reading.session_id.as_deref(),
+    ) else {
+        return Reading::Gone;
+    };
+    (readers.copilot_turn_start)(Path::new(home), id, stop_ms)
 }
 
 fn stop_epoch(row: &Value) -> u64 {

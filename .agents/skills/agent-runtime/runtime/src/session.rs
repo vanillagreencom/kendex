@@ -673,6 +673,79 @@ pub fn user_turns(harness: Harness, file: &Path) -> Result<usize> {
     Ok(user_texts_after(harness, file, 0)?.len())
 }
 
+/// Start of the latest lead Copilot prompt before the recorded Stop,
+/// in epoch milliseconds, in `session`'s native store under `home`.
+/// Copilot's `user.message` delivery is `idle` for a new turn and `queued`
+/// when the next turn consumes a queued prompt. `steering` joins the
+/// current turn. [userPromptSubmitted] carries the submitted prompt but
+/// no delivery mode and can fire on a background-command completion.
+/// The native row records delivery to the lead loop. The SDK's
+/// [agent loop] emits `assistant.turn_start` for each model call. Older rows
+/// without [delivery] supply no prompt boundary.
+///
+/// [userPromptSubmitted]: https://docs.github.com/en/copilot/reference/hooks-reference#userpromptsubmitted--userpromptsubmit
+/// [agent loop]: https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/agent-loop
+/// [delivery]: https://github.github.com/copilot-sdk-java/1.0.29-preview.9/apidocs/com.github.copilot.java/com/github/copilot/generated/UserMessageDelivery.html
+pub fn copilot_turn_start_before(home: &Path, session: &str, stop_ms: u64) -> Reading<u64> {
+    if !crate::context::session_bound(session) {
+        return Reading::Gone;
+    }
+    let file = match fixed_id_file(Harness::Copilot, home, Path::new(""), session) {
+        Reading::Live(file) => file,
+        Reading::Gone => return Reading::Gone,
+        Reading::Unreadable { cause } => return Reading::Unreadable { cause },
+    };
+    let events = file.with_file_name("events.jsonl");
+    let unreadable = Reading::Unreadable {
+        cause: "record-unreadable",
+    };
+    let select = |line: &str| copilot_delivered_prompt(line).filter(|at| *at < stop_ms);
+    match crate::context::copilot_event_from_tail(
+        &events,
+        crate::context::COPILOT_SESSION_FIRST,
+        select,
+    ) {
+        Ok(Some(at)) => return Reading::Live(at),
+        Ok(None) => {}
+        Err(_) => return unreadable,
+    }
+    // The Stop can precede the tail, or follow a prompt with many tool rows.
+    // Stream the fallback so a long session does not require a full buffer.
+    let mut started = None;
+    let read = read_session_lines(&events, |line| {
+        if let Some(at) = select(line) {
+            started = Some(at);
+        }
+        false
+    });
+    if read.is_err() {
+        return unreadable;
+    }
+    started.map_or(Reading::Gone, Reading::Live)
+}
+
+fn copilot_delivered_prompt(line: &str) -> Option<u64> {
+    if !line.contains("\"user.message\"") {
+        return None;
+    }
+    let row: Value = serde_json::from_str(line).ok()?;
+    if row.get("type").and_then(Value::as_str) != Some("user.message")
+        || !lead_row(Harness::Copilot, &row)
+        || !matches!(
+            row.pointer("/data/delivery").and_then(Value::as_str),
+            Some("idle" | "queued")
+        )
+    {
+        return None;
+    }
+    let stamp = row
+        .get("timestamp")?
+        .as_str()?
+        .parse::<jiff::Timestamp>()
+        .ok()?;
+    u64::try_from(stamp.as_millisecond()).ok()
+}
+
 pub fn normalize_user_text(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -798,17 +871,20 @@ fn read_session_rows(
         Harness::Copilot => file.with_file_name("events.jsonl"),
         Harness::Claude | Harness::Codex | Harness::Pi => file.to_path_buf(),
     };
-    let f = match fs::File::open(&rows_file) {
+    read_session_lines(&rows_file, |line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|row| stop_after(&row))
+    })
+}
+
+fn read_session_lines(file: &Path, mut stop_after: impl FnMut(&str) -> bool) -> Result<()> {
+    let f = match fs::File::open(file) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::io("open", &rows_file, e)),
+        Err(e) => return Err(Error::io("open", file, e)),
     };
     for line in BufReader::new(f).lines() {
-        let line = line.map_err(|e| Error::io("read", &rows_file, e))?;
-        let Ok(row) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if stop_after(&row) {
+        let line = line.map_err(|e| Error::io("read", file, e))?;
+        if stop_after(&line) {
             break;
         }
     }

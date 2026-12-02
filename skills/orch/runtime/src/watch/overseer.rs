@@ -56,7 +56,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::baseline::{Baseline, Change};
-use super::context::{self, Owned, Times};
+use super::context::{self, Freshness, Owned, Times};
 use super::events::{Event, OverseerCase};
 use super::lanes::{
     Readers as LaneReaders, Relaunch, WallRoute, banner_payload, read_fleet_if_present,
@@ -1528,9 +1528,11 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     // The overseer's own context record, read once per pass where the
     // fleet has a mailbox root: the reading the judge is handed, the
     // wedge and the stale and gap judgements all read this one record.
-    let context = pass
-        .context_record
-        .map(|p| context::own(p, record.session_rows.as_deref(), &key, record.harness));
+    let (context, context_ms) = pass.context_record.map_or((None, None), |path| {
+        let (owned, at_ms) =
+            context::own_with_time(path, record.session_rows.as_deref(), &key, record.harness);
+        (Some(owned), at_ms)
+    });
     let context_arg = match &context {
         Some(Owned::Own(r)) => r.context_arg(),
         Some(Owned::Other | Owned::Absent | Owned::Unreadable { .. }) | None => None,
@@ -1730,7 +1732,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
                 (Some(Owned::Own(reading)), Some(path))
                     if reset_context_fresh(reading, path, &record, pass.now));
             mark_check(&record, &key, marks_now.as_ref(), pass, out, near_reset);
-            context_check(&record, &key, context.as_ref(), pass, out);
+            context_check(&record, &key, context.as_ref(), context_ms, pass, out);
             if let Some(pid) = pane_pid {
                 oom_baseline(&key, pid, pass, out);
             }
@@ -1762,7 +1764,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     // A working overseer on its reserve is the only cased one with a
     // context to judge: neither a dead nor a walled one runs a turn.
     if case == OverseerCase::Reserve {
-        context_check(&record, &key, context.as_ref(), pass, out);
+        context_check(&record, &key, context.as_ref(), context_ms, pass, out);
     }
     let prefix = case_prefix(case);
     let prior = pass.baseline.get(row, &key).unwrap_or("").to_owned();
@@ -1920,8 +1922,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
 /// The rows the session's verdict reads, and whether they are the
 /// session's own record of a failed turn. A Codex or Copilot session
 /// writes no hook row for a failed turn, so its own record is read first
-/// for one, under the home its account names (each harness's account is
-/// its home), else the record's home; a last turn that ended on no failure
+/// for one under its bound session home. A last turn with no failure
 /// leaves the hook rows to read, as for Claude and Pi, and so does a record
 /// that could not be read, its cause on the log.
 fn session_rows(record: &Record, pass: &Pass) -> (Option<Reading<SessionObservation>>, bool) {
@@ -1934,8 +1935,10 @@ fn session_rows(record: &Record, pass: &Pass) -> (Option<Reading<SessionObservat
     let caller = Caller::of(record);
     let (Some(harness @ (Harness::Codex | Harness::Copilot)), Some(home), Some(cwd), Some(id)) = (
         record.harness,
-        caller.account.or(caller.home),
-        caller.cwd,
+        record
+            .harness
+            .and_then(|harness| session_home(&caller, harness)),
+        caller.cwd.as_deref(),
         pass.fleet
             .overseer
             .as_ref()
@@ -1943,7 +1946,7 @@ fn session_rows(record: &Record, pass: &Pass) -> (Option<Reading<SessionObservat
     ) else {
         return (hook_rows(), false);
     };
-    match (pass.readers.session_failure)(harness, Path::new(&home), Path::new(&cwd), id) {
+    match (pass.readers.session_failure)(harness, Path::new(home), Path::new(cwd), id) {
         Reading::Live(Some(failure)) => (
             Some(Reading::Live(rows::observe_session(rows::failure_row(
                 harness, &failure,
@@ -1958,6 +1961,18 @@ fn session_rows(record: &Record, pass: &Pass) -> (Option<Reading<SessionObservat
             );
             (hook_rows(), false)
         }
+    }
+}
+
+/// Copilot's recorded native home locates its transcript. Codex keeps
+/// the account-first order of the overseer's native failure reader.
+pub(super) fn session_home(caller: &Caller, harness: Harness) -> Option<&str> {
+    let home = caller.home.as_deref();
+    let account = caller.account.as_deref();
+    if harness == Harness::Copilot {
+        home.or(account)
+    } else {
+        account.or(home)
     }
 }
 
@@ -2093,7 +2108,7 @@ fn wedged(r: &context::ContextRecord, record: &Record, pass: &Pass) -> bool {
         }
     }
     match context::times(r, path, record.session_rows.as_deref()) {
-        Times::Read { at, stop } => stop <= at,
+        Times::Read { at, stop, .. } => stop <= at,
         Times::Unread { path, cause } => {
             context::note(
                 "overseer-context-unread",
@@ -2105,16 +2120,15 @@ fn wedged(r: &context::ContextRecord, record: &Record, pass: &Pass) -> bool {
 }
 
 /// The context record of a working overseer: a gap is one standing gap's
-/// turn (`gap_turn`); a
-/// reading clears the gap row and is `overseer-context-stale` where the
-/// record's `at` is more than [`context::STALE_SECS`] old and a Stop row
-/// came after it, on every pass it stands. A record that is not this
-/// session's, or none, settles nothing and moves no row; one that could
-/// not be read is noted.
+/// turn (`gap_turn`). A reading clears the gap row and is
+/// `overseer-context-stale` on every pass [`context::freshness`] reads it
+/// stale. A missing or foreign record settles nothing and moves no row.
+/// An unreadable record is noted.
 fn context_check(
     record: &Record,
     key: &str,
     context: Option<&Owned>,
+    at_ms: Option<u64>,
     pass: &Pass,
     out: &mut Produced,
 ) {
@@ -2137,27 +2151,19 @@ fn context_check(
         return;
     }
     out.changes.push(clear(context::GAP_ROW, key));
-    let (at, stop) = match context::times(r, path, record.session_rows.as_deref()) {
-        Times::Read { at, stop } => (at, stop),
-        Times::Unread { path, cause } => {
+    match context::freshness(r, path, record, pass.now, at_ms, pass.readers) {
+        Freshness::Current { .. } => {}
+        Freshness::Stale { age } => out.events.push(Event::OverseerContextStale {
+            pane: record.pane.clone(),
+            age,
+        }),
+        Freshness::Unread { path, cause } => {
             context::note(
                 "overseer-context-unread",
                 &format!("path={} {cause}", path.display()),
             );
-            return;
         }
-    };
-    if let Some(age) = stale_context_age(pass.now, at, stop) {
-        out.events.push(Event::OverseerContextStale {
-            pane: record.pane.clone(),
-            age,
-        });
     }
-}
-
-fn stale_context_age(now: u64, at: u64, stop: u64) -> Option<u64> {
-    let age = now.saturating_sub(at);
-    (age > context::STALE_SECS && stop > at).then_some(age)
 }
 
 /// A retained reading can authorize a reset wait while it is current.
@@ -2167,8 +2173,8 @@ pub(crate) fn reset_context_fresh(
     record: &Record,
     now: u64,
 ) -> bool {
-    matches!(context::times(reading, path, record.session_rows.as_deref()),
-        Times::Read { at, stop } if at <= now && stale_context_age(now, at, stop).is_none())
+    matches!(context::freshness(reading, path, record, now, None, &LaneReaders::kernel()),
+        Freshness::Current { at } if at <= now)
 }
 
 /// One standing gap's turn (the owner's turn of `super::owner_alert`):

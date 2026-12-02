@@ -464,6 +464,7 @@ macro_rules! lane_driver {
                 start_epoch: &observe::start_epoch,
                 rows: &lane_rows,
                 session_failure: &no_session_record,
+                copilot_turn_start: Readers::kernel().copilot_turn_start,
                 status_file: &status_file,
                 windows: &windows_read,
                 receipts: &lanes::receipts_in,
@@ -2666,6 +2667,7 @@ macro_rules! overseer_driver {
                 start_epoch: &observe::start_epoch,
                 rows: &lane_rows,
                 session_failure: &no_session_record,
+                copilot_turn_start: Readers::kernel().copilot_turn_start,
                 status_file: &status_file,
                 windows: &windows_read,
                 receipts: &lanes::receipts_in,
@@ -3284,6 +3286,7 @@ fn a_copilot_controller_s_failed_turn_in_its_own_record_is_judged_by_its_kind() 
         let mut record = overseer_at(&server, &pane, &window_of(&server, &pane), dir.path());
         record["harness"] = json!("copilot");
         record["account"] = json!("/home/me/.copilot");
+        record["home"] = json!("/home/me/.copilot");
         record["session_id"] = json!("s1");
         record["harness_pid"] = json!(identity.pid.to_string());
         record["harness_start"] = json!(identity.start);
@@ -5158,6 +5161,168 @@ fn a_stale_context_record_with_a_later_stop_row_is_said_on_every_pass() {
     let unturned = driver.pass(&state);
     assert!(lines(&unturned).is_empty(), "{:?}", lines(&unturned));
     assert!(transfers.borrow().is_empty());
+}
+
+#[test]
+fn a_copilot_context_reading_stays_current_until_a_later_prompt_finishes() {
+    if !isolated_row("a_copilot_context_reading_stays_current_until_a_later_prompt_finishes") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let fleet = Fleet::new(&server);
+    let copilot = named_sleep(&root, "MainThread");
+    let pane = server.open_window(
+        "overseer",
+        &root,
+        &format!("exec {} 600", copilot.display()),
+    );
+    let identity = await_named(&server, &pane, "MainThread");
+    let rows = root.join("overseer-rows.jsonl");
+    let home = root.join("copilot-home");
+    let session = home.join("session-state/s1");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(
+        session.join("workspace.yaml"),
+        format!("id: s1\ncwd: {}\n", root.display()),
+    )
+    .unwrap();
+    let mut controller = overseer_at(&server, &pane, &window_of(&server, &pane), &root);
+    controller["harness"] = json!("copilot");
+    controller["account"] = json!(root.join("account"));
+    controller["home"] = json!(home);
+    controller["session_id"] = json!("s1");
+    controller["session_rows"] = json!(rows);
+    controller["harness_pid"] = json!(identity.pid);
+    controller["harness_start"] = json!(identity.start);
+    fleet.set_overseer(controller);
+
+    let record = root.join("context.json");
+    let at = 1_800_000_000 - 4000;
+    let second = at * 1000;
+    let native = |event: &str, at_ms: u64, data: Value| {
+        json!({
+            "type": event,
+            "timestamp": jiff::Timestamp::from_millisecond(at_ms.try_into().unwrap()).unwrap().to_string(),
+            "data": data,
+        })
+    };
+    let prompt = |at_ms, delivery| {
+        native(
+            "user.message",
+            at_ms,
+            json!({"content": "Check the watch.", "delivery": delivery}),
+        )
+    };
+    let mut subagent = prompt(second + 75, "idle");
+    subagent["agentId"] = json!("subagent-1");
+    let history = [
+        prompt(second - 60_000, "idle"),
+        subagent,
+        prompt(second + 80, "steering"),
+        // A later model call in the same interaction is part of the same prompt.
+        native("assistant.turn_start", second + 90, json!({"turnId": "1"})),
+        native("assistant.turn_end", second + 100, json!({"turnId": "1"})),
+        // The measured CLI delivered a lead prompt 40 ms before its Stop.
+        prompt(second + 127, "queued"),
+    ];
+    let older_prompt = prompt(second + 2127, "idle");
+    let next_prompt = prompt(second + 4000, "idle");
+    let tool_output =
+        json!({"type": "tool.execution_complete", "data": {"output": "x".repeat(65_537)}});
+    let session_failure = |harness, dir: &Path, cwd: &Path, id: &str| {
+        assert_eq!(dir, home);
+        (Readers::kernel().session_failure)(harness, dir, cwd, id)
+    };
+    overseer_driver!(server, fleet, below, no_walk, readers, transfers, driver);
+    driver.readers.session_failure = &session_failure;
+    driver.context_record = Some(record.clone());
+    let state = fleet.read();
+
+    for (label, events, stop_ms, reading_precise, stop_precise, expected) in [
+        (
+            "quiet after its own Stop",
+            &history[..5],
+            second + 110,
+            true,
+            true,
+            false,
+        ),
+        (
+            "prompt after the observed Stop",
+            &history[..],
+            second + 110,
+            true,
+            true,
+            false,
+        ),
+        (
+            "later prompt and Stop in the reading's second",
+            &history[..],
+            second + 167,
+            true,
+            true,
+            true,
+        ),
+        (
+            "seconds-only reading",
+            &history[..],
+            second + 167,
+            false,
+            true,
+            false,
+        ),
+        (
+            "seconds-only Stop",
+            &history[..],
+            second + 167,
+            true,
+            false,
+            false,
+        ),
+        (
+            "legacy bounds with a prompt before the tail",
+            &[older_prompt, tool_output, next_prompt][..],
+            second + 3000,
+            false,
+            false,
+            true,
+        ),
+    ] {
+        let mut stop = json!({"event": "Stop", "harness": "copilot", "session_id": "s1", "at": stop_ms / 1000});
+        if stop_precise {
+            stop["at_ms"] = json!(stop_ms);
+        }
+        let mut reading = json!({
+            "harness": "copilot", "session_id": "s1", "tokens": 100, "window": 1_000_000,
+            "pane_key": format!("{} {pane}", server.pid), "at": clock::iso_utc(at)
+        });
+        if reading_precise {
+            reading["at_ms"] = json!(second + 25);
+        }
+        std::fs::write(&record, reading.to_string()).unwrap();
+        session_rows(&session.join("events.jsonl"), events);
+        session_rows(
+            &rows,
+            &[
+                json!({"event": "SessionStart", "harness": "copilot", "session_id": "s1", "at": at - 120}),
+                stop,
+            ],
+        );
+        let age = driver.now - at;
+        let produced = driver.pass(&state);
+        let stale = produced.events.iter().find_map(|event| match event {
+            Event::OverseerContextStale { age, .. } => Some(*age),
+            _ => None,
+        });
+        assert_eq!(
+            driver.slot.read().unwrap().verdict,
+            Verdict::Live,
+            "{label}"
+        );
+        assert_eq!(stale, expected.then_some(age), "{label}");
+    }
 }
 
 /// A gap the overseer does not act on leaves the fleet unwatched, so it

@@ -1043,7 +1043,7 @@ pub const COPILOT_SESSION_SOURCE: &str =
 /// The window a read of a Copilot session's record takes first from its
 /// end: the CLI writes a figure row at each tool call, so the last one
 /// sits near the end.
-const COPILOT_SESSION_FIRST: u64 = 65_536;
+pub(crate) const COPILOT_SESSION_FIRST: u64 = 65_536;
 
 /// The most of a Copilot session's record a read takes from its end, the
 /// window growing fourfold from [`COPILOT_SESSION_FIRST`] up to it: a turn
@@ -1094,10 +1094,19 @@ pub fn copilot_session(home: &Path, session: &str) -> Result<Usage, String> {
 /// [`copilot_session`]'s read of the record at `path`, no further back from
 /// its end than `bound` bytes.
 fn copilot_events(path: &Path, bound: u64) -> Result<Usage, String> {
+    Ok(copilot_event_from_tail(path, bound, copilot_figure)?.unwrap_or(Usage::Absent))
+}
+
+/// Search whole JSONL lines backward within the requested tail bound.
+pub(crate) fn copilot_event_from_tail<T>(
+    path: &Path,
+    bound: u64,
+    select: impl Fn(&str) -> Option<T>,
+) -> Result<Option<T>, String> {
     let fail = |e: io::Error| format!("{}: {e}", path.display());
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Usage::Absent),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(fail(e)),
     };
     let len = file.metadata().map_err(fail)?.len();
@@ -1119,11 +1128,11 @@ fn copilot_events(path: &Path, bound: u64) -> Result<Usage, String> {
         } else {
             text.split_once('\n').map_or("", |(_, rest)| rest)
         };
-        if let Some(usage) = lines.lines().rev().find_map(copilot_figure) {
-            return Ok(usage);
+        if let Some(found) = lines.lines().rev().find_map(&select) {
+            return Ok(Some(found));
         }
         if from == 0 || window >= bound {
-            return Ok(Usage::Absent);
+            return Ok(None);
         }
         window = window.saturating_mul(4).min(bound);
     }

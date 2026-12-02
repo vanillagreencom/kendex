@@ -106,7 +106,7 @@ The watch tells the owner of each death once, through the overseer mailbox's own
 
 ### `overseer-context-stale`
 
-`EVENT overseer-context-stale [PANE] age=[SECONDS]`: the overseer's context record is more than an hour old, and a Stop row came after it, so nothing judges the context mark.
+`EVENT overseer-context-stale [PANE] age=[SECONDS]`: the context reading is more than an hour old and a later Stop is recorded. For Copilot, the watch also requires a lead prompt delivered after the reading and before the latest recorded Stop. Copilot uses millisecond timestamps when available. With a seconds-only reading or Stop, the prompt must fall outside that timestamp's second on the required side. The Stop records the hook call. The hook can still ask the agent to continue.
 
 - Hand the session over as for `overseer-context-unmeasured`.
 - Report the hook's stderr from that turn end.
