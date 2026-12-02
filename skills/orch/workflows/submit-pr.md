@@ -464,7 +464,7 @@ With a selected policy:
 1. Apply its capture criterion and visual QA target. If the criterion does not hold, continue to § 4.
 2. If no baseline-capable target exists, report why and continue to § 4 without capture.
 3. Apply the policy's approval, host and isolation gate before capture. On an unmet gate, continue to § 4 without capture.
-4. Only after those conditions pass, capture with the selected target in the worktree. Then stage and inspect:
+4. After those conditions pass, a bounded lane takes [Edits after publication](../references/lane-launch.md#edits-after-publication) for the capture paths. Capture with the selected target in the worktree. Then stage and inspect:
 
 ```bash
 git -C [WT_PATH] add [BASELINE_PATH]/
@@ -482,8 +482,9 @@ Check that every staged file is a baseline file.
 
 ```bash
 git -C [WT_PATH] commit -m "[BASELINE_SUBJECT]"
-.agents/skills/worktree/scripts/worktree push [WT_PATH] --no-rebase
 ```
+
+Publish from a bounded lane through § 2's branch request with `args: ["--no-rebase"]`. Match its confirmed commit, branch ref and selected destination, and take the same retry route for an unread answer. A caller with no admitted bound runs `.agents/skills/worktree/scripts/worktree push [WT_PATH] --no-rebase`.
 
 After the push succeeds, [refresh validation](#refresh-validation-after-a-push).
 

@@ -78,6 +78,18 @@ A running lane that asks for a path outside its admitted set meets the same judg
 
 Narrowing is available to a bounded mailbox lane running the `small` or `standard` workflow on the tmux surface, including hosted tmux. The overseer and lane use the narrowing-capable runtime and dev instructions.
 
+On a heartbeat, the watch narrows a running lane before it checks the launch queue. The current session must have published its own branch with a clean worktree at that commit. The latest dev round must have closed a passing implementation or fix before that push. The current head must still match the receipt. An open, unsuperseded `dev`, `implement` or `fix` stage keeps the full set. The watch compares the head with the matching open pull request's base or the push's recorded base. A folder or file keeps its coverage if the lane admitted it at or after the push began or a joined item still holds it. Other folders contract to their changed files. An open pull request can hold changed files outside its lane's narrower set, for example after its base changes. The launch checks those files against other requests without granting them to its lane. When the evidence is incomplete, the watch keeps the hold. It reports a failed evidence read as `launch-hold-narrow-unread` and a changed set as `launch-hold-narrowed`, then checks waiters in queue order.
+
+### Edits after publication
+
+After a push to the lane branch, ask the overseer to admit every path the next edit needs through the widening route above. Include paths from the opening brief. Wait for the answer and bound the edit to the requested paths. If the edit needs another path, ask again before changing it. Apply this step to direct edits and delegated rounds, including CI fixes.
+
+#### Paused restacks
+
+At each pause, read the worktree's conflict report. For a bounded lane after publication, ask for every path the report requires you to edit, stage, or remove. Include each saved `.restack-conflict` copy the report requires you to consume. Keep the restack paused until the paths are admitted. Follow the worktree's resolution and continue instructions. Use the next report if the restack pauses again.
+
+### Manual release
+
 1. The lane confirms by [mailbox notice](skill-rules.md#lane-mail) which paths its branch, worktree and PR have left unchanged and which no active dev round can edit. It lists the repository-relative names without trailing slashes and leaves them alone while the overseer considers the release. A release covers paths beneath each name, even if the name does not exist yet.
 2. After the confirmation, the overseer writes `{"item": "[ITEM_KEY]", "remove_paths": ["[PATH]"]}` with the confirmed names and runs the same `admit` command. It writes the narrowed set under the launch lock. The reply's `result.admitted_paths` is the complete set, or its `refusal.key` names the refusal. Additions take a separate request.
 3. The overseer [sends the lane](oversee-lanes.md#talking-to-a-lane) `Admitted paths: [SET]` using the entire committed JSON object, or sends the refusal to keep the current set. A lane that needs a released path again takes the widening route and its overlap check.

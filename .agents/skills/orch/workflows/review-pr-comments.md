@@ -483,10 +483,17 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    - Before § 6.3's `Fixed in` reply or § 8's `fix` entry uses one, resolve it through workflow state's `rebase_map`. Follow the chain until no key matches.
    - A chain that ends in `dropped` puts no SHA in the reply, and puts `dropped:[COMMIT_SHA]` in the entry.
 
-3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Push that commit to origin, then read the named pull request again.
+3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. A caller with no admitted bound pushes the exact commit to origin:
 
    ```bash
    git -C "[WORKTREE_PATH]" push origin "[FIX_HEAD]:refs/heads/[PR_BRANCH]"
+   ```
+
+   A bounded lane confirms the checkout is on `[PR_BRANCH]` at `[FIX_HEAD]`. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to the triage request file from step 2. Run that step's command and any retry with `BOT_REMOTE_NAME=origin`. Use the same exact-identity checks with origin and `refs/heads/[PR_BRANCH]`.
+
+   After the push, read the named pull request again:
+
+   ```bash
    .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,headRefOid
    ```
 

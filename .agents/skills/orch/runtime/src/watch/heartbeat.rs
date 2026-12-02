@@ -52,7 +52,7 @@ use crate::verify::wire::Pull;
 use agent_runtime::clock;
 
 use crate::ops::Host;
-use crate::ops::admission::{HeartbeatReads, ListedPull};
+use crate::ops::admission::{HeartbeatReads, ListedPull, narrow_published_holds};
 use crate::ops::{Clis, accounts, lane};
 use crate::settings::Settings;
 use crate::watch::tracker::{OwedItem, Shared};
@@ -651,7 +651,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         open: open_items.as_ref(),
         terminal: &terminal,
     };
-    let fleet = crate::watch::lanes::read_fleet(&ctx.path);
+    let mut fleet = crate::watch::lanes::read_fleet(&ctx.path);
     match &fleet {
         Ok(fleet) => {
             let scripts = crate::watch::overseer::scripts_dir(&ctx.settings.roots.project);
@@ -761,6 +761,27 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         nonce: ctx.nonce,
         owner: ctx.owner.clone(),
     };
+    if let Ok(standing) = &fleet {
+        match narrow_published_holds(
+            &ctx.path,
+            standing,
+            ctx.repos.first().map(String::as_str),
+            &host,
+            &reads,
+            ctx.locking,
+            &mut fail,
+        ) {
+            Ok(lines) if !lines.is_empty() => {
+                lines.into_iter().for_each(&mut body);
+                fleet = crate::watch::lanes::read_fleet(&ctx.path);
+            }
+            Ok(_) => {}
+            Err(error) => fail(format!(
+                "launch-hold-narrow-unread cause={} {error}",
+                error.key()
+            )),
+        }
+    }
     match &fleet {
         Ok(fleet) => match lane::queued_launch_checks(
             &ctx.path,

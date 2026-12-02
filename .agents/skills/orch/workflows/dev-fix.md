@@ -73,7 +73,7 @@ Check the round's base before stamping or delegating the round:
      ```
 
   3. Only exit 0 permits `.agents/skills/worktree/scripts/worktree create [ISSUE_ID] --restack`. Any other exit stops before rebasing; finish or recover a live round before the gate runs again.
-  4. Resolve conflicts and run `.agents/skills/worktree/scripts/worktree restack continue [ISSUE_ID]` until the restack completes.
+  4. Follow [Paused restacks](../references/lane-launch.md#paused-restacks) at each conflict pause.
   5. Apply Rules reload after a rebase from [SKILL.md § The Cycle](../SKILL.md#the-cycle).
   6. Run `base-freshness` again. Only its exit 0 permits stamping the round on the rebased HEAD.
 

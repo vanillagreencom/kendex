@@ -2103,12 +2103,7 @@ pub(super) fn open_restack(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("checkout={} {error}", root.display())),
     };
-    let common = lane_common(&worktree)?;
-    let state_dir = if common == lane_common(project)? {
-        fleet_state_dir.to_path_buf()
-    } else {
-        state_dir_for(&worktree, common)?
-    };
+    let state_dir = local_state_dir(&worktree, project, fleet_state_dir)?;
     match handoff_standing(&state_dir, lane) {
         HandoffReading::None => {}
         HandoffReading::Stands { .. } => return Ok(None),
@@ -4581,6 +4576,22 @@ fn lane_counters(
 /// walk up from the root into whatever repository holds it.
 fn lane_state_dir(root: &Path) -> Result<PathBuf, String> {
     state_dir_for(root, lane_common(root)?)
+}
+
+/// The local lane's state directory. A worktree of the fleet's repository
+/// shares its resolved directory, including overrides. A connected
+/// worktree's state follows its own checkout settings and common root.
+pub(crate) fn local_state_dir(
+    worktree: &Path,
+    project: &Path,
+    fleet_state_dir: &Path,
+) -> Result<PathBuf, String> {
+    let common = lane_common(worktree)?;
+    if common == lane_common(project)? {
+        Ok(fleet_state_dir.to_path_buf())
+    } else {
+        state_dir_for(worktree, common)
+    }
 }
 
 fn lane_common(root: &Path) -> Result<PathBuf, String> {

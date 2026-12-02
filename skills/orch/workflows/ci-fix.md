@@ -95,9 +95,9 @@ If the check stops the edit, take [dev-start.md § Paths ask](dev-start.md#paths
 git -C "[WORKTREE_PATH]" commit -am "fix([ISSUE_ID]): Resolve CI failure ([ERROR_TYPE])"
 ```
 
-```bash
-git -C "[WORKTREE_PATH]" push
-```
+A caller with no admitted bound runs `git -C "[WORKTREE_PATH]" push`.
+
+For a bounded lane, bind its commit, the named PR's head ref and the effective push remote from Git's `@{push}` configuration. Confirm that Git's destination ref is the checked-out PR branch. Set `BOT_REMOTE_NAME` to that remote for publication and any retry. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to a request file and send it with `orch-runtime op --item [STATE_KEY] --request [REQUEST_FILE]`. Verify the exact commit, ref and destination and recover a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3.
 
 → § 5.
 

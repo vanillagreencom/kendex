@@ -272,6 +272,9 @@ pub struct Pushed {
     pub validation: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Receipt>,
+    /// Why a successful branch publication could not report hold evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_evidence_unread: Option<String>,
 }
 
 fn refuse(key: &'static str, fields: &[(&str, &str)]) -> Error {
@@ -353,6 +356,87 @@ fn head(worktree: &Path) -> Result<String> {
             &[("path", &worktree.display().to_string()), ("cause", &cause)],
         )
     })
+}
+
+/// A detached checkout has no matching checked-out branch.
+pub(super) fn matches_branch_tip(
+    worktree: &Path,
+    reference: &str,
+    head: &str,
+) -> std::result::Result<bool, String> {
+    let attached = git(
+        worktree,
+        "publication-ref",
+        &[
+            "for-each-ref",
+            "--format=%(HEAD) %(refname) %(objectname)",
+            reference,
+        ],
+    )
+    .map_err(|cause| format!("publication-ref: {cause}"))?;
+    Ok(attached == format!("* {reference} {head}"))
+}
+
+/// Bind the clean-worktree report to the ref and commit the push sent.
+fn clean_hold_base(
+    project: &Path,
+    worktree: &Path,
+    send: &SendIdentity,
+) -> std::result::Result<Option<String>, String> {
+    let read_git = |operation, args: &[&str]| {
+        git(worktree, operation, args).map_err(|cause| format!("{operation}: {cause}"))
+    };
+    if !matches_branch_tip(worktree, &send.reference, &send.head)?
+        || !read_git(
+            "publication-status",
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ],
+        )?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let base = crate::repo::publication_base(project, worktree)
+        .map_err(|cause| format!("publication-base: {cause}"))?;
+    let base = read_git(
+        "publication-base",
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    )?;
+    Ok(matches_branch_tip(worktree, &send.reference, &send.head)?.then_some(base))
+}
+
+/// Use the same evidence owner when Git confirms a send or a retry
+/// observes it. The proof is advisory to the transport result.
+fn record_hold_evidence(
+    attempt: &mut Value,
+    project: &Path,
+    worktree: &Path,
+    send: &SendIdentity,
+) -> Option<String> {
+    if attempt["state"] != "confirmed"
+        || !matches!(attempt["mode"].as_str(), Some("branch" | "checkpoint"))
+        || attempt["preserve"] == true
+        || attempt.get("round").is_some()
+    {
+        return None;
+    }
+    match clean_hold_base(project, worktree, send) {
+        Ok(Some(base)) => {
+            attempt["clean_worktree"] = json!(true);
+            attempt["hold_base"] = json!(base);
+            None
+        }
+        Ok(None) => None,
+        Err(cause) => {
+            let diagnostic = format!("hold-evidence-unread head={} cause={cause}", send.head);
+            attempt["hold_evidence_unread"] = json!(diagnostic);
+            Some(diagnostic)
+        }
+    }
 }
 
 /// The worktree the request names, resolved: a directory git reads as a
@@ -2019,6 +2103,7 @@ fn run_resolved(
         prepared: None,
         validation: None,
         delivery: None,
+        hold_evidence_unread: None,
     };
     let record = state::load(path)?.map(|s| s.doc);
     if let Some(doc) = &record {
@@ -2127,7 +2212,9 @@ fn run_resolved(
             updated["state"] = json!(state);
             if let Some(send) = confirmed_send {
                 updated["head"] = json!(send.head);
-                updated["send"] = serde_json::to_value(send)?;
+                updated["send"] = serde_json::to_value(&send)?;
+                reply.hold_evidence_unread =
+                    record_hold_evidence(&mut updated, &settings.roots.project, &worktree, &send);
             }
             let landing = if state == "confirmed" && attempt.get("round").is_none() {
                 result.commit.as_deref()
@@ -2503,6 +2590,10 @@ fn run_resolved(
             if let Some(reports) = consume(path, &item, &map, PUSHED, locking, None, &mut || {})? {
                 reply.reconciled.extend(reports);
             }
+        }
+        if let Some(send) = send {
+            reply.hold_evidence_unread =
+                record_hold_evidence(&mut attempt, &at_worktree.roots.project, &worktree, send);
         }
         mark_attempt(
             store_path,

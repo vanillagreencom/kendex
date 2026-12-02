@@ -46,7 +46,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree create [ISSUE] --restack
    ```
 
-   - On conflicts, resolve every listed file, stage it, and run `worktree restack continue [ISSUE]` until the restack completes.
+   - Follow [Paused restacks](../references/lane-launch.md#paused-restacks) at each conflict pause.
    - Never force-push over an unresolved base.
 
    Then resolve validation for the restacked head, before step 3 pushes it. Bind the base branch the restack rebased onto as `[BASE_BRANCH]`. Then read the mode a range run in the worktree records:
@@ -117,6 +117,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - A fresh branch or checkpoint push is a request to publish the current checkout. Bind the intended branch ref and the selected remote's effective push URLs for this workflow. On exit 0, read `result.attempt`. Require `outcome: confirmed` and require its `commit`, `ref` and `repositories` to match the head, branch ref and destination this step needs. After a push-time rebase use the reconciled checkout head for the match.
    - On exit 75, save `result.attempt.id` and hand back the result with its cause and `overseer` route. An explicit retry uses the request below. It reads the recorded destination again even after a prior confirmation. It returns the original attempt ID, its live outcome and the saved commit. It sends nothing.
    - Advance on a confirmed result that matches this workflow's publication. A confirmed older publication or exit 1 with `not-landed` settles the named attempt. A fresh request through the usual gates publishes the current checkout. On an unresolved result give the attempt ID to the owning repository's overseer through the item's [lane route](../references/skill-rules.md#lane-mail). If a post-send refusal reports `attempt-id`, retain it with the refusal and recover that attempt before deciding to send again.
+   - A confirmed branch send or retry can also report `result.hold_evidence_unread`. Retain that advisory with the publication. The exact transport confirmation still governs this step.
 
    Before retry, bind `[EXPECTED_REF]` to the full publication branch ref this workflow needs. Use the workflow's branch or the named pull request's head branch. Write `{"op":"record-push","mode":"retry","worktree":"[WT_PATH]","attempt_id":"[ATTEMPT_ID]","ref":"[EXPECTED_REF]"}` to `[WT_PATH]/tmp/restack-push-retry-[ISSUE].json` and run:
 

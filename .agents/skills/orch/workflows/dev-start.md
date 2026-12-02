@@ -141,9 +141,10 @@ Run the steps below for every delegation: once for a single issue, once per grou
    The brief renders one `Near-ceiling:` line per entry.
 
 9. **Admitted paths.** In a lane, the brief's `Admitted paths:` line names the lane's admitted set. The runtime writes it into the lane's opening brief from the lane record.
+   - After publishing a bounded lane's branch, take [Edits after publication](../references/lane-launch.md#edits-after-publication).
    - A successful answer to the lane's widening or narrowing ask replaces it with the entire set ([lane-launch.md § Shared files](../references/lane-launch.md#shared-files)).
    - A `joined` directive's `Admitted paths:` line replaces it too: the line names the set the join widened. So does an `unjoined` directive's: the line names the set the unjoin narrowed. The runtime sends that line only where the lane's record renders one ([lane-directive.md § Brief file](../references/lane-directive.md#brief-file) item 1), so a lane that opened with no line stays unbounded through every join.
-   - Render the current set as the brief's `Admitted paths:` line. Copy the JSON array or object unchanged, including an object with an empty `include`.
+   - Render the brief's `Admitted paths:` line from the paths requested for a post-publication edit. In all other cases, copy the current set's JSON array or object unchanged, including an object with an empty `include`.
    - A lane whose opening brief carried no such line, and a session that is not a lane, render none.
 
 10. **Spawn.** Delegate with the [single issue](#single-issue) or [bundled issue](#bundled-issue) brief, and arm the watchdog per [Round Closure](../references/skill-rules.md#round-closure). On Codex, resolve the spawn parameters first:
