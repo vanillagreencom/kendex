@@ -41,6 +41,8 @@ TRANSPORT_SECONDS = 2
 # route also needs time to start the destination command and return its result.
 LOCAL_LOCK_MARGIN = 1
 REMOTE_LOCK_MARGIN = 2
+# Leave time after origin discovery to send the answers that can proceed.
+DELIVERY_WRITE_MARGIN = 2
 PAGE_ROWS = 32
 PAGE_BYTES = 16 * 1024
 # This result is the stdout of the command configured for Slack /asks and
@@ -71,8 +73,7 @@ PAGE_ROW_FIELDS = {
     "summary": "Request preview summary for an ask with a confirmed issue",
     "statusText": "Clarification, approval instructions or an unconfirmed link",
 }
-# A first page reuses the last complete collection younger than this, so
-# consoles polling an unchanged list share one mailbox read per window.
+# Both first pages reuse one collection, including when it is partial.
 COLLECTION_SECONDS = 60
 # A Done click is the owner's claim. The delegate who reads it decides
 # completion, so the claim says so where the delegate reads it.
@@ -361,7 +362,7 @@ def timed_mailbox_read(argv, data, operation, timeout):
         return result
 
 
-def diagnostic(error, operation, **context):
+def diagnostic_record(error, operation, **context):
     record = error.diagnostic if isinstance(error, Unavailable) else watch.failure(operation, error).record
     if record is None:
         if not context:
@@ -390,10 +391,19 @@ def diagnostic(error, operation, **context):
                 return pattern.sub("[redacted]", value)[:2048]
             return value
 
-        detail = encoded(sanitized(record))
+        return sanitized(record)
     except (OSError, ValueError, re.error):
-        detail = encoded({"key": [operation, "diagnostic-redaction-unavailable"], "detail": "unavailable"})
-    print("jarvis-session: owner-asks-failure=" + detail, file=sys.stderr)
+        return {"key": [operation, "diagnostic-redaction-unavailable"], "detail": "unavailable"}
+
+
+def print_diagnostic(record):
+    print("jarvis-session: owner-asks-failure=" + encoded(record), file=sys.stderr)
+
+
+def diagnostic(error, operation, **context):
+    record = diagnostic_record(error, operation, **context)
+    if record is not None:
+        print_diagnostic(record)
 
 
 def encoded(value):
@@ -463,6 +473,7 @@ class Sources:
 
     def __init__(self, session, settings):
         self.session, self.settings = session, settings
+        self.origin_deadline = None
         # Each file set is encoded at its first host read; a host read sends it once per destination and collect.
         self.closures = {}
 
@@ -492,14 +503,14 @@ class Sources:
                         argv[-1] = "sh -c " + shlex.quote(argv[-1])
                     execute = timed_mailbox_read if mailbox_read else watch.run
                     result = execute(argv, data=command + "\n" + payload,
-                                     operation=operation, timeout=self.remaining())
+                                     operation=operation, timeout=self.remaining(operation, place))
                 else:
                     command, _ = watch.remote_command(closure, name, args, shell_args=shell_args)
                     result = watch.run(watch.host_args(target, "bash -s"), data=command + data,
-                                       operation=operation, timeout=self.remaining())
+                                       operation=operation, timeout=self.remaining(operation, place))
             else:
                 result = watch.run([self.session.env["JARVIS_BASH"], *shell_args, watch.LIB.parents[2] / name, *args],
-                                   self.session.home, data, operation=operation, timeout=self.remaining())
+                                   self.session.home, data, operation=operation, timeout=self.remaining(operation, place))
             if check and result.returncode:
                 if mailbox_read and result.returncode == 2 and result.stdout.rsplit("\n", 2)[-2:] == [LOCK_REFUSAL, ""]:
                     raise watch.Failure(operation, "refusal", "lock-failed", result.stderr.strip())
@@ -508,9 +519,15 @@ class Sources:
         except (OSError, watch.Failure) as error:
             raise source_failure(operation, place, error, mailbox_read=mailbox_read) from error
 
-    def remaining(self):
-        remaining = self.session.deadline - time.monotonic()
+    def remaining(self, operation=None, destination=None):
+        deadline = self.session.deadline
+        if self.origin_deadline is not None:
+            deadline = min(deadline, self.origin_deadline)
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if operation is not None:
+                error = watch.Failure(operation, "timeout", None, "The deadline elapsed before the step started.")
+                raise source_failure(operation, destination, error, mailbox_read=operation == "mailbox/lane-mail")
             raise Unavailable("The request read reached its deadline.")
         return remaining
 
@@ -524,10 +541,10 @@ class Sources:
             raise source_failure(package + "/" + script, "local:" + self.session.home, error) from error
 
     def registered(self, target):
-        """Every folder the destination's registry names; any registration not in state ok makes the list unavailable."""
+        """Every folder the destination's registry names, all in state ok."""
         try:
             roots = []
-            for entry in watch.destination_projects(target, timeout=self.remaining()):
+            for entry in watch.destination_projects(target, timeout=self.remaining("project-list", target.key)):
                 if entry.state != "ok":
                     raise watch.Failure("project-list", "registration-unreadable", entry.state, entry.folder)
                 roots.append(entry.folder)
@@ -539,16 +556,17 @@ class Sources:
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
+        remaining = self.remaining("mailbox/lane-mail", target.key)
         if target.host:
             script = read_marker("mailbox-read") + "\n" + MAILBOX_READS
-            deadline_ns = int(max(0, self.remaining() - REMOTE_LOCK_MARGIN) * 1_000_000_000)
+            deadline_ns = int(max(0, remaining - REMOTE_LOCK_MARGIN) * 1_000_000_000)
             clock = "relative"
         else:
             script = MAILBOX_READS
             # The session clock can have a process-local origin on macOS.
             # Give lane-mail an OS-clock deadline without restarting its budget.
             now_ns = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
-            deadline_ns = now_ns + int(max(0, self.remaining() - LOCAL_LOCK_MARGIN) * 1_000_000_000)
+            deadline_ns = now_ns + int(max(0, remaining - LOCAL_LOCK_MARGIN) * 1_000_000_000)
             clock = "absolute"
         closes = "true" if include_closes else "false"
         script = (f"include_closes={closes}\nselected_root={shlex.quote(selected_root or '')}\n"
@@ -594,9 +612,12 @@ class Sources:
                                              skip_roots=skip_roots)]
 
     def shaped(self, target, record, own):
-        mailbox = {"destination": target.key, "root": record["root"],
-                   "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
-                   "own": own, "outward": self.events(record["outward"])}
+        try:
+            mailbox = {"destination": target.key, "root": record["root"],
+                       "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
+                       "own": own, "outward": self.events(record["outward"])}
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            raise source_failure("mailbox/lane-mail", target.key, error) from error
         if "closes" in record:
             mailbox["closes"] = record["closes"]
         if own:
@@ -632,14 +653,29 @@ class Sources:
                 diagnostic(error, "owner-asks-presentation-threads")
         return {}
 
-    def collect(self, requests=(), *, include_closes=False, skip_roots_by_destination=None):
+    def collect(self, requests=(), *, partial=False, include_closes=False, skip_roots_by_destination=None):
         targets = watch.destinations(self.settings)
         skip_roots_by_destination = skip_roots_by_destination or {}
+        mailboxes, failures = [], []
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
             reads = [pool.submit(self.destination, target, include_closes=include_closes,
                                  skip_roots=skip_roots_by_destination.get(target.key, ())) for target in targets]
-            mailboxes = [mailbox for read in reads for mailbox in read.result()]
-        return {"mailboxes": mailboxes}
+            for target, read in zip(targets, reads):
+                try:
+                    mailboxes.extend(read.result())
+                except Unavailable as error:
+                    if not partial:
+                        raise
+                    failures.append((target.key, error))
+        if len(failures) == len(targets):
+            for destination, error in failures[1:]:
+                diagnostic(error, "owner-asks-read", destination=destination)
+            raise failures[0][1]
+        source = {"mailboxes": mailboxes}
+        if failures:
+            source["readFailures"] = [diagnostic_record(error, "owner-asks-read", destination=destination)
+                                      for destination, error in failures]
+        return source
 
     def deliver(self, route, body, key, retry):
         """Add BODY to the conversation ROUTE names once per KEY: True once it
@@ -830,7 +866,11 @@ class Sources:
         settled = {row["ref"] for row in outgoing if row.get("owner_followup") == "resolution"}
         pending = {key: presentation for key, presentation in originals.items()
                    if key in queued or (key not in settled and PRESENTATION_ID.fullmatch(key))}
-        notices, undelivered = self.presented_routes(pending)
+        self.origin_deadline = self.session.deadline - DELIVERY_WRITE_MARGIN
+        try:
+            notices, undelivered = self.presented_routes(pending)
+        finally:
+            self.origin_deadline = None
         delivered = []
         for notice, reply in replies:
             if notice not in notices:
@@ -865,29 +905,27 @@ class Sources:
         groups, saved, missing, observed, unread = {}, {}, {}, {}, []
         for notice, presentation in notices.items():
             route = presentation["route"]
-            place = (route["destination"], route["root"])
-            groups.setdefault(place, []).append((notice, presentation))
-        for (destination, root), group in groups.items():
-            target = self.declared(destination)
-            stable_group = any(presentation["route"].get("origin") for _, presentation in group)
-            mailbox, error = self.read_presentation_mailbox(target, root, saved_legacy_path=not stable_group)
-            if stable_group and mailbox is not None:
+            roots = groups.setdefault(route["destination"], {})
+            roots.setdefault(route["root"], []).append((notice, presentation))
+        # Roots on one destination share its worker. A slow SSH or registry
+        # read cannot spend another destination's chance to read its origins.
+        with ThreadPoolExecutor(max_workers=max(1, len(groups))) as pool:
+            reads = [pool.submit(self.read_presentation_groups, destination, roots)
+                     for destination, roots in groups.items()]
+            batches = [batch for read in reads for batch in read.result()]
+        for destination, root, group, stable, legacy in batches:
+            mailbox, _ = stable
+            if mailbox is not None:
                 saved[destination, mailbox["root"]] = mailbox
-            legacy_mailbox, legacy_error = mailbox, error
-            if stable_group and mailbox is None and any(not presentation["route"].get("origin") for _, presentation in group):
-                # A registration failure spends no payload read. Legacy notices
-                # can still use the mailbox they proved when presented.
-                if error is None or (error.diagnostic or {}).get("key", [])[:1] == ["project-list"]:
-                    legacy_mailbox, legacy_error = self.read_presentation_mailbox(target, root, saved_legacy_path=True)
             for notice, presentation in group:
-                stable = bool(presentation["route"].get("origin"))
-                evidence, failure = (mailbox, error) if stable else (legacy_mailbox, legacy_error)
+                has_origin = bool(presentation["route"].get("origin"))
+                evidence, failure = stable if has_origin else legacy
                 if failure is not None:
                     diagnostic(failure, "owner-asks-origin", presentation=notice, destination=destination + ":" + root)
                     unread.append({"id": notice, "cause": str(failure)})
                     continue
                 ask = presentation_ask(evidence, presentation) if evidence else None
-                if ask is None and stable:
+                if ask is None and has_origin:
                     missing[notice] = (destination, root)
                 observed[notice] = (evidence, ask)
 
@@ -928,6 +966,22 @@ class Sources:
             resolved[notice] = (dict(presentation, route=route), ask, close)
         return resolved, unread
 
+    def read_presentation_groups(self, destination, roots):
+        target = self.declared(destination)
+        groups = []
+        for root, group in roots.items():
+            has_origin = any(presentation["route"].get("origin") for _, presentation in group)
+            mailbox, error = self.read_presentation_mailbox(target, root, saved_legacy_path=not has_origin)
+            stable = (mailbox, error) if has_origin else (None, None)
+            legacy = (mailbox, error)
+            if has_origin and mailbox is None and any(not presentation["route"].get("origin") for _, presentation in group):
+                # Legacy notices can still use the mailbox they proved when
+                # presented if a failed registration spent no payload read.
+                if error is None or (error.diagnostic or {}).get("key", [])[:1] == ["project-list"]:
+                    legacy = self.read_presentation_mailbox(target, root, saved_legacy_path=True)
+            groups.append((destination, root, group, stable, legacy))
+        return groups
+
     def read_presentation_mailbox(self, target, root, *, saved_legacy_path=False):
         if target is None:
             return None, None
@@ -935,9 +989,12 @@ class Sources:
             record = self.located(target, root, include_closes=True, saved_legacy_path=saved_legacy_path)
             if record is None:
                 return None, None
-            return presentation_mailbox(target.key, record, self.events(record["outward"])), None
         except Unavailable as error:
             return None, error
+        try:
+            return presentation_mailbox(target.key, record, self.events(record["outward"])), None
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            return None, source_failure("mailbox/lane-mail", target.key, error)
 
     def presented_outcomes(self, local, home, notices, outgoing):
         sent = {row["id"] for row in outgoing}
@@ -1182,7 +1239,7 @@ class OwnerAsks:
         if (not isinstance(state, dict) or state.get("v") != 1 or state.get("home") != self.session.home or not printable(state.get("homeId"))
                 or type(state.get("sequence")) is not int or not isinstance(state.get("deltas"), dict)
                 or not isinstance(state.get("requests"), dict) or not isinstance(state.get("pageSnapshots", {}), dict)
-                or not isinstance(state.get("collection", {}), dict)):
+                or not isinstance(state.get("collection", {}), dict) or not isinstance(state.get("partialCollection", {}), dict)):
             raise Unavailable("The main home's owner-action record could not be read.")
         if "tracker" in state.get("collection", {}).get("source", {}):
             state.pop("collection", None)
@@ -1195,11 +1252,12 @@ class OwnerAsks:
         # A complete read alone owns membership: an ask it no longer returns
         # was closed, compacted after closing, or sits in a root or on a host
         # no longer read.
-        closed_keys = [key for key in state["deltas"] if key not in rows]
-        if closed_keys:
-            for key in closed_keys:
-                del state["deltas"][key]
-            self.session.write(state)
+        if "partialCollection" not in state:
+            closed_keys = [key for key in state["deltas"] if key not in rows]
+            if closed_keys:
+                for key in closed_keys:
+                    del state["deltas"][key]
+                self.session.write(state)
         for key, row in rows.items():
             shown, until = self.shown(state["deltas"].get(key, {}), now)
             row.update(state=shown, snoozedUntil=until,
@@ -1221,34 +1279,48 @@ class OwnerAsks:
         return "checking" if delta.get("checking") else "open", None
 
     @staticmethod
-    def remember(state, source, at):
-        state["collection"] = {"at": at, "source": source}
+    def remember(state, source, at, *, older_complete=False):
+        collection = {"at": at, "source": source}
+        if source.get("readFailures"):
+            state["partialCollection"] = collection
+        else:
+            state["collection"] = collection
+            if not older_complete:
+                state.pop("partialCollection", None)
 
     @staticmethod
-    def saved(state):
-        saved = state.get("collection")
+    def forget(state):
+        complete = state.pop("collection", None)
+        partial = state.pop("partialCollection", None)
+        return complete is not None or partial is not None
+
+    @staticmethod
+    def saved(state, name="collection"):
+        saved = state.get(name)
         if saved is not None and all("own" in mailbox for mailbox in saved["source"]["mailboxes"]):
             return saved
         return None
 
     def collection(self, state):
-        """The last complete collection while it is younger than COLLECTION_SECONDS, else a new one.
+        """The last published collection while it is young enough, else a new one.
 
         Every caller holds the home's lock, so a first page that waits on a
         running collection takes its result here."""
-        saved = self.saved(state)
+        saved = self.saved(state, "partialCollection") or self.saved(state)
         if saved is not None and 0 <= self.clock() - saved["at"] < COLLECTION_SECONDS:
             return saved
-        source = self.sources.collect(state["requests"].values())
-        self.remember(state, source, self.clock())
+        source = self.sources.collect(state["requests"].values(), partial=True)
+        at = self.clock()
+        self.remember(state, source, at)
         self.session.write(state)
-        return state["collection"]
+        return {"source": source, "at": at}
 
-    def page(self, state, view, cursor):
+    def page(self, state, view, cursor, *, collection=None, report_failures=True):
         snapshots = state.setdefault("pageSnapshots", {})
         offset = 0
         if cursor is None:
-            collection = self.collection(state)
+            if collection is None:
+                collection = self.collection(state)
             rows, _, revision, _ = self.current(state, collection["source"])
             ordered = sorted(rows.values(), key=lambda row: (instant(row["askedAt"]), row["id"]))
             active = [row for row in ordered if row["state"] != "snoozed"]
@@ -1257,7 +1329,8 @@ class OwnerAsks:
             # the same rows from any refresh that finds the same revision.
             snapshot = {"sequence": state["sequence"], "revision": revision, "observedAt": iso(collection["at"]),
                         "activeCount": len(active), "snoozedCount": len(snoozed),
-                        "rows": active if view == "active" else snoozed}
+                        "rows": active if view == "active" else snoozed,
+                        "readFailures": collection["source"].get("readFailures", [])}
         else:
             try:
                 decoded = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
@@ -1296,11 +1369,16 @@ class OwnerAsks:
             if retained != snapshots:
                 state["pageSnapshots"] = retained
                 self.session.write(state)
+        if report_failures:
+            for failure in snapshot.get("readFailures", ()):
+                print_diagnostic(failure)
         return page
 
     def render(self, state):
         """Walk the two public views at one reading and bound only whole rows."""
-        pages = {view: self.page(state, view, None) for view in VIEWS}
+        collection = self.collection(state)
+        pages = {view: self.page(state, view, None, collection=collection, report_failures=view == "active")
+                 for view in VIEWS}
         reading = {key: pages["active"][key] for key in PAGE_READING}
         observed = instant(reading["observedAt"])
         rows = []
@@ -1313,7 +1391,7 @@ class OwnerAsks:
                 yield from ((view, row) for row in page["rows"])
                 if page["complete"]:
                     break
-                page = self.page(state, view, page["nextCursor"])
+                page = self.page(state, view, page["nextCursor"], report_failures=False)
 
         # Share the command's byte budget between the two views. All pages
         # still have to agree, even after no further rows fit.
@@ -1327,7 +1405,7 @@ class OwnerAsks:
         return document
 
     def observed(self, state, key):
-        """The time and complete source an action on row KEY is judged at.
+        """The observation an action on row KEY is judged at.
 
         Each mailbox read costs its own time, so two reads of every registered
         root can outlast the action's deadline. The revision covers every row,
@@ -1335,19 +1413,25 @@ class OwnerAsks:
         in the last collection, which keeps its time: no other mailbox was
         read again. Without a saved collection holding the row, or where no
         registration resolves to the row's root any more, every source is
-        read: only a complete read decides membership, and current() drops
-        the action records of every row it lacks."""
-        saved = self.saved(state)
-        if saved is not None:
+        read. If a partial list omitted a destination, an action from an
+        earlier page can still prove its saved route there."""
+        partial = self.saved(state, "partialCollection")
+        unread = {record.get("destination") for record in partial["source"]["readFailures"]} if partial else set()
+        for saved in filter(None, (partial, self.saved(state))):
             mailboxes = saved["source"]["mailboxes"]
             route = source_rows(saved["source"])[1].get(key)
-            index = next((index for index, mailbox in enumerate(mailboxes) if route is not None
-                          and (mailbox["destination"], mailbox["root"]) == (route["destination"], route["root"])), None)
+            older_complete = partial is not None and saved is not partial
+            if route is None or (older_complete and route["destination"] not in unread):
+                continue
+            index = next((index for index, mailbox in enumerate(mailboxes)
+                          if (mailbox["destination"], mailbox["root"]) == (route["destination"], route["root"])), None)
             if index is not None:
                 mailbox = matching(lambda: self.sources.reread(mailboxes[index]))
                 if mailbox is not None:
-                    return saved["at"], dict(saved["source"], mailboxes=mailboxes[:index] + [mailbox] + mailboxes[index + 1:])
-        return self.clock(), matching(lambda: self.sources.collect(state["requests"].values()))
+                    source = dict(saved["source"], mailboxes=mailboxes[:index] + [mailbox] + mailboxes[index + 1:])
+                    return saved["at"], source, older_complete
+            break
+        return self.clock(), matching(lambda: self.sources.collect(state["requests"].values())), False
 
     def receipt(self, request, kind, state, cause=""):
         return {"v": 1, "requestId": request["requestId"], "kind": kind, "state": state, "cause": cause}
@@ -1363,10 +1447,10 @@ class OwnerAsks:
             # A saved delivery whose outcome is unknown. Its own delivery
             # identity settles it; the revision it was sent at has moved on.
             return self.deliver(state, previous, retry=True)
-        at, source = self.observed(state, key)
+        at, source, older_complete = self.observed(state, key)
         # The next first page lists this read, so a refusal for a changed
         # list leads to the revision it was judged at.
-        self.remember(state, source, at)
+        self.remember(state, source, at, older_complete=older_complete)
         rows, routes, revision, now = self.current(state, source)
         row = rows.get(key)
 
@@ -1405,7 +1489,7 @@ class OwnerAsks:
         key, request = payload["id"], payload["request"]
         delivered = self.sources.deliver(entry["route"], entry["body"], entry["key"], retry)
         # Only a new read shows what the delivery settled, or that the ask had closed.
-        state.pop("collection", None)
+        self.forget(state)
         if not delivered:
             entry["receipt"] = self.receipt(request, "refused", "closed",
                                             "This ask is closed in its mailbox, so this request added nothing to it.")
@@ -1466,13 +1550,13 @@ def main(args, session_type, refusal_type):
             if args.action == "present":
                 result = owner.sources.present(args.destination, args.root, args.id, args.reserved)
                 state = owner.read()
-                if state.pop("collection", None) is not None:
+                if owner.forget(state):
                     session.write(state)
             elif args.action == "deliver":
                 result = owner.sources.deliver_presented()
                 if result["delivered"] or result["followups"] or result["bindings"]:
                     state = owner.read()
-                    state.pop("collection", None)
+                    owner.forget(state)
                     session.write(state)
             elif args.action == "list":
                 state = owner.read()

@@ -97,7 +97,7 @@ class CanonicalFixture:
         self.collections = self.rereads = 0
         self.deliveries, self.outcomes = [], []
 
-    def collect(self, requests=()):
+    def collect(self, requests=(), *, partial=False):
         self.collections += 1
         return copy.deepcopy(self.data)
 
@@ -334,8 +334,8 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertEqual(self.later(row, "expires-during-render", until=owner_asks.iso(expires))["state"], "snoozed")
         page = self.owner.page
 
-        def read_page(state, view, cursor):
-            reading = page(state, view, cursor)
+        def read_page(state, view, cursor, **options):
+            reading = page(state, view, cursor, **options)
             if view == "active":
                 self.assertEqual((reading["activeCount"], reading["snoozedCount"]), (0, 1))
                 self.now = expires
@@ -402,12 +402,12 @@ class OwnerAsksContract(unittest.TestCase):
         collecting, waiting = threading.Event(), threading.Event()
         collect = self.source.collect
 
-        def slow_collect(requests=()):
+        def slow_collect(requests=(), *, partial=False):
             collecting.set()
             # The second first page waits on the home's lock before this collection ends.
             if not waiting.wait(timeout=10):
                 raise AssertionError("second-page-not-waiting")
-            return collect(requests)
+            return collect(requests, partial=partial)
 
         class LockClock:
             def __getattr__(self, name):
@@ -868,8 +868,10 @@ class PublicOwnerAsks(MailWorld):
             path = Session(str(self.home), env=self.env).path.with_name("owner-asks.json")
         if path.exists():
             state = json.loads(path.read_text())
-            if state.get("collection", {}).get("at", 0) != 0:
-                state["collection"]["at"] = 0
+            collections = [state[name] for name in ("collection", "partialCollection") if name in state]
+            if any(collection["at"] != 0 for collection in collections):
+                for collection in collections:
+                    collection["at"] = 0
                 path.write_text(json.dumps(state, separators=(",", ":")) + "\n")
 
     def run_cli(self, action="list", home=None, payload=None, *args, view="active", skills=None):
@@ -1239,6 +1241,7 @@ os.execvp(argv[0], argv)
         self.assertEqual(refusal.exception.diagnostic["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
 
     def test_mailbox_read_names_a_typed_lock_refusal_after_trace_output(self):
+        self.mail(self.home, "ask", "Local original", "--to", "owner", "--options", "a,b", "--reserved")
         remote = make_project(self.root / "remote")
         registry = self.root / "remote-registry"
         self.register(registry, remote)
@@ -1249,15 +1252,49 @@ os.execvp(argv[0], argv)
             "os.execvp(argv[0], argv)", 'print("SSH startup warning", file=sys.stderr, flush=True)\nos.execvp(argv[0], argv)'))
         with self.held_mailbox(remote):
             result, page = self.run_cli()
-        self.assertEqual((result.returncode, page["kind"]), (1, "unavailable"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((page["activeCount"], [row["what"] for row in page["rows"]]), (1, ["Local original"]))
         record = json.loads(next(line.split("=", 1)[1] for line in result.stderr.splitlines()
                                  if line.startswith("jarvis-session: owner-asks-failure=")))
         self.assertEqual(record["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
         self.assertEqual(record["phase"], "mailbox-lock-wait")
-        self.assertIn("mailbox lock", page["cause"])
+        self.assertEqual(record["destination"], "ssh:fixture")
         self.assertIn("SSH startup warning", record["detail"])
         self.assertIn("trace: built-in: git", record["detail"])
         self.assertNotIn("owner-asks: phase=", record["detail"])
+
+    def test_slow_destination_keeps_list_render_and_healthy_action(self):
+        local = self.mail(self.home, "ask", "Local question", "--to", "owner", "--options", "a,b", "--reserved")
+        remote, _ = self.remote_origin("remote")
+        self.mail(remote, "ask", "Remote question", "--to", "owner", "--options", "a,b", "--reserved")
+        result, full = self.run_cli()
+        self.assertEqual((result.returncode, full["activeCount"]), (0, 2), result.stderr)
+        remote_row, = [row for row in full["rows"] if row["what"] == "Remote question"]
+        result, receipt = self.act_cli("later", remote_row, "remote-later", until=owner_asks.iso(time.time() + 3600))
+        self.assertEqual((result.returncode, receipt.get("state")), (0, "snoozed"), result.stderr)
+
+        ssh = (self.bin / "ssh").read_text()
+        self.executable("ssh", '#!/bin/sh\n[ "$2" = "kendex project list --json" ] || exit 96\nexec sleep 30\n')
+        with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "4"}):
+            for action, field in (("list", "what"), ("render", "question")):
+                with self.subTest(action=action):
+                    self.elapse_window()
+                    result, page = self.run_cli(action)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((page["activeCount"], page["snoozedCount"], [row[field] for row in page["rows"]]),
+                                     (1, 0, ["Local question"]))
+                    record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                               if line.startswith("jarvis-session: owner-asks-failure=")]
+                    self.assertEqual((record["destination"], record["key"][:2]), ("ssh:fixture", ["project-list", "timeout"]))
+                    if action == "list":
+                        row, = page["rows"]
+            result, receipt = self.act_cli("done", row, "local-done")
+            self.assertEqual((result.returncode, receipt.get("state")), (0, "checking"), result.stderr)
+            answer, = [entry for entry in self.box(self.home, "to-lane") if entry["kind"] == "answer"]
+            self.assertEqual(answer["re"], local)
+        self.executable("ssh", ssh)
+        result, recovered = self.run_cli(view="snoozed")
+        self.assertEqual((result.returncode, [row["id"] for row in recovered["rows"]]), (0, [remote_row["id"]]), result.stderr)
 
     def test_plain_ssh_marks_package_start_before_bash_initializes(self):
         startup = self.root / "bash-env"
@@ -1561,7 +1598,7 @@ sys.exit(result.returncode)
 
         @contextmanager
         def failing(read):
-            """READ's sources fail while the action runs; a complete list fails with them."""
+            """One destination is omitted while the action proves its route."""
             if read == "roots":
                 for folder in others:
                     (folder / ".git").rename(folder / "git-held")
@@ -1570,7 +1607,12 @@ sys.exit(result.returncode)
                 host_down.touch()
             try:
                 result, page = self.run_cli()
-                self.assertEqual((result.returncode, page["kind"]), (1, "unavailable"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                record = json.loads(next(line.split("=", 1)[1] for line in result.stderr.splitlines()
+                                         if line.startswith("jarvis-session: owner-asks-failure=")))
+                self.assertEqual(record["destination"], "local" if read == "roots" else "ssh:fixture")
+                if read == "roots":
+                    self.assertEqual(page["rows"], [])
                 yield
             finally:
                 if read == "roots":
@@ -1723,14 +1765,14 @@ sys.exit(result.returncode)
         self.assertEqual((answer["re"], answer["sender"], answer["delivery_id"], answer["text"], answer["owner_question"]["text"]),
                          (ask, "owner", "C123:1.000002", "Only the first one.", question))
 
-    def owner_presentation(self, *, stable, name="origin", presenter="jarvis-" + "a" * 64):
+    def owner_presentation(self, *, stable, name="origin", presenter="jarvis-" + "a" * 64, destination="local"):
         origin = make_project(self.root / name)
         self.register(self.registry, self.home, origin)
         ask = self.mail(origin, "ask", "Which option?", "--to", "owner", "--options", "a,b", "--reserved")
         original, = self.box(origin, "to-overseer")
         self.command([LANE_MAIL, "present", "--item", "overseer", "--id", ask, "--presenter", presenter],
                      origin).check_returncode()
-        route = {"destination": "local", "root": str(origin), "ask": ask}
+        route = {"destination": destination, "root": str(origin), "ask": ask}
         if stable:
             route["origin"] = original["origin"]
         self.mail(self.home, "present", json.dumps({"route": route, "question": original}),
@@ -1741,6 +1783,29 @@ sys.exit(result.returncode)
         origin, ask, presenter = self.owner_presentation(stable=stable)
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], origin).check_returncode()
         return origin, ask, presenter
+
+    def test_presented_delivery_continues_after_an_origin_read_times_out(self):
+        remote, _, failed_notice = self.owner_presentation(stable=True, destination="ssh:fixture")
+        local, ask, good_notice = self.owner_presentation(stable=True, name="other", presenter="jarvis-" + "b" * 64)
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.ssh('#!/bin/sh\n[ "$2" = "kendex project list --json" ] || exit 96\nexec sleep 30\n')
+        replies = []
+        for index, notice in enumerate((failed_notice, good_notice), start=2):
+            parent = self.root / f"parent-{index}"
+            parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": "Which option?", "envelope": notice}))
+            replies.append(self.queue_presented_reply(parent, f"C123:1.00000{index}"))
+
+        with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "6"}):
+            result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], [item["id"] for item in deliveries["undelivered"]]),
+                         (1, replies[1:], [failed_notice]), result.stderr)
+        record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        self.assertEqual((record["destination"], record["key"][:2], record["presentation"]),
+                         ("ssh:fixture", ["project-list", "timeout"], failed_notice))
+        answer, = [entry for entry in self.box(local, "to-lane") if entry["kind"] == "answer"]
+        self.assertEqual((answer["re"], answer["delivery_id"]), (ask, "C123:1.000003"))
+        self.assertFalse(any(entry["kind"] == "answer" for entry in self.box(remote, "to-lane")))
 
     def test_presented_delivery_reads_only_the_sources_with_pending_work(self):
         origin, ask, presenter = self.owner_presentation(stable=True)
@@ -2356,10 +2421,11 @@ exec "$BASH" -c "$2"
         self.assertEqual(hops.read_text().splitlines(), ["main", "vg-control", "vg-control"])
 
         self.register(account / "registry", origin, state="unreadable")
-        result, error = self.run_cli(home=satellite)
-        self.assertEqual((result.returncode, error["kind"]), (1, "unavailable"), result.stderr)
-        self.assertNotIn("complete", error)
-        self.assertIn("project-list evidence at ssh:vg-control", error["cause"])
+        result, partial = self.run_cli(home=satellite)
+        self.assertEqual((result.returncode, partial["rows"], partial["complete"]), (0, [], True), result.stderr)
+        record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        self.assertEqual((record["destination"], record["key"]), ("ssh:vg-control", ["project-list", "registration-unreadable", "unreadable"]))
 
 
 def render_fixture(home, mode_file):
@@ -2371,7 +2437,7 @@ def render_fixture(home, mode_file):
     args = argparse.Namespace(action="render", home=home)
     if mode == "blocked":
         class BlockedDestination(owner_asks.Sources):
-            def collect(self, requests=()):
+            def collect(self, requests=(), *, partial=False):
                 self.registered(owner_asks.watch.Destination("ssh:fixture", "fixture", None))
                 raise AssertionError("the blocking registry returned")
 
