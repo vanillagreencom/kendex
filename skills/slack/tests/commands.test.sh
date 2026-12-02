@@ -640,11 +640,13 @@ EOF
   "$fixture" >"$CMD/owner-default.json" || return $?
   printf 'near-limit\n' >"$CMD/owner-mode"
   "$fixture" >"$CMD/owner-near-limit.json" || return $?
+  printf 'partial\n' >"$CMD/owner-mode"
+  "$fixture" >"$CMD/owner-partial.json" 2>"$CMD/owner-partial.err" || return $?
   cat > "$configured" <<EOF
 #!/usr/bin/env bash
 read -r mode < "$CMD/owner-mode" || exit 1
 case "\$mode" in
-  default|near-limit) exec cat "$CMD/owner-\$mode.json" ;;
+  default|near-limit|partial) exec cat "$CMD/owner-\$mode.json" ;;
   blocked) exec "$fixture" ;;
   *) exit 1 ;;
 esac
@@ -688,6 +690,16 @@ EOF
   slash_text="$(reply "$(slash /asks U001)")"
   assert_has "$slash_text" 'Near-limit ' 'Slash admits its last row when there will be no omission notice'
   assert_lacks "$slash_text" 'Omitted rows' 'Slash reserves no omission space when every row fits'
+  printf 'partial\n' > "$CMD/owner-mode"
+  slash_text="$(reply "$(slash /asks U001)")"
+  home_open U001
+  reply "$(slash /deploy U001)" >/dev/null
+  home_text="$(last_view)"
+  for rendered in "$slash_text" "$home_text"; do
+    assert_has "$rendered" '*Active* 1 · *Set aside* 0' 'A partial read shows its available counts'
+    assert_has "$rendered" 'Question 0' 'A partial read shows its available question'
+    assert_has "$rendered" 'ssh:fixture · project-list · timeout' 'A partial read shows the failed destination and cause'
+  done
   printf 'blocked\n' > "$CMD/owner-mode"
   slash_text="$(reply "$(slash /asks U001)")"
   home_open U001

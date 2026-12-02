@@ -153,7 +153,7 @@ To show Jarvis's owner asks in Socket Mode, set `SLACK_ASKS_COMMAND` and `SLACK_
 /path/to/.agents/skills/jarvis/scripts/jarvis-session owner-asks render --home /path/to/jarvis-home
 ```
 
-Both views show the active and set-aside counts, reading time, and conversation links with status for the requested reply. They show the cause when a destination cannot be read. Each view counts whole rows it had to omit. A cut in `/asks` points to App Home, which can show more rows.
+Both views show the active and set-aside counts, reading time, and conversation links with status for the requested reply. A partial reading shows unread destinations and their causes beside the available questions. If the command returns only a cause, both views display it. Each view counts whole rows it had to omit. A cut in `/asks` points to App Home, which can show more rows.
 
 ## Credential boundary
 

@@ -425,6 +425,12 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
             raise ValueError("counts")
         heading = (f"*Owner asks* · Read {escape(document['observedAt'])}\n"
                    f"Revision `{revision}`\n*Active* {active} · *Set aside* {snoozed}")
+        unread = document.get("unread", [])
+        if not isinstance(unread, list) or any(not isinstance(warning, str) for warning in unread):
+            raise ValueError("unread destinations")
+        if unread:
+            warning = "\n".join(escape(item) for item in unread)
+            heading += "\n*Unread destinations*\n" + bounded(warning, limit // 3)
         labels = {"active": "Active", "snoozed": "Set aside"}
         lines = [(row["view"], owner_ask_line(row, labels[row["view"]])) for row in document["rows"]]
         if any(count < sum(view == scope for view, _ in lines) for scope, count in omitted.items()):
