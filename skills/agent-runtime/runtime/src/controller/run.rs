@@ -51,6 +51,9 @@ pub fn reach_words(reach: &crate::effects::Reach) -> Vec<String> {
     if let Some(socket) = &reach.socket {
         words.extend(["--socket".to_owned(), socket.display().to_string()]);
     }
+    if reach.notice_to == crate::effects::NoticeAudience::Overseer {
+        words.extend(["--notice-to".to_owned(), "overseer".to_owned()]);
+    }
     words
 }
 
@@ -455,7 +458,7 @@ pub fn settle(
 /// passes. A transfer's job records the runner it opened and then waits for
 /// the process that handed it the intent to exit before it retires the
 /// predecessor, so the caller waits no longer than that: the rest of the
-/// outcome is the job's, which owes the owner a notice where it fails.
+/// outcome is the job's, which owes a notice where it fails.
 pub fn await_job(
     path: &Path,
     intent_id: &str,

@@ -572,6 +572,7 @@ fn a_live_transfer_with_a_delivered_brief_and_no_answer_keeps_the_predecessor() 
             reach: effects::Reach {
                 mail_program: lane_mail().to_path_buf(),
                 mail_root: root.to_path_buf(),
+                notice_to: effects::NoticeAudience::Owner,
                 socket: Some(server.socket.clone()),
             },
             env: &env,

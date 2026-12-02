@@ -374,6 +374,40 @@ class SuccessionContract(SessionContract):
         self.assertEqual((status["state"], status["account"]), ("running", str(self.account)))
         self.assertEqual(self.controller()["pane"], before["pane"])
 
+    def test_failed_successor_notice_reaches_jarvis_inbox(self):
+        self.running()
+        self.fixture["mute"] = [str(self.account)]
+        self.write_fixture()
+        answer, code = self.succeed()
+        self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1), self.stderr)
+
+        # The detached job records the outcome before sending and marking its notice.
+        deadline = time.monotonic() + 70
+        while True:
+            (intent,) = [row for row in json.loads(self.fleet.read_text())["intents"]
+                         if row["op"] == "request-transfer"]
+            self.assertEqual(intent["observation"]["note"], "successor-not-ready", intent)
+            if intent["notice"]["owner"] != "owed":
+                break
+            self.assertLess(time.monotonic(), deadline, intent)
+            time.sleep(0.1)
+        self.assertEqual(intent["notice"]["owner"], "sent", intent)
+
+        mail = session_test.SKILLS / "mailbox/scripts/lane-mail"
+        for box in ("to-lane", "to-overseer"):
+            with self.subTest(box=box):
+                events = subprocess.run([str(mail), "events", "--item", "overseer", "--box", box],
+                                        cwd=self.home, env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(events.returncode, 0, events.stderr)
+                rows = [json.loads(line) for line in events.stdout.splitlines()[1:]]
+                notices = [row for row in rows if "agent-runtime:" in row.get("text", "")]
+                if box == "to-lane":
+                    self.assertEqual([(row["kind"], row["source"], row["delivery_id"], row["text"]) for row in notices],
+                                     [("data", "agent-runtime", intent["id"], intent["notice"]["text"])])
+                else:
+                    self.assertEqual(notices, [])
+                    self.assertFalse(any(row.get("to") == "owner" for row in rows), rows)
+
     def test_an_older_unproved_entry_on_the_attempted_account_does_not_retry_it(self):
         # The failure it stops: a mark from an earlier attempt, which the
         # walk let expire, read as this attempt's, so a failure that marks

@@ -29,14 +29,14 @@ disallowed-methods = [
     # the detached start and the harness's trust record
     { path = "agent_runtime::host::start_detached", reason = "a detached job is started only by the operation handle, its record written first" },
     { path = "agent_runtime::trust::prepare", reason = "a harness's trust record is written only before the window it serves opens" },
-    # the job launcher, its record and files, and the owner notice
+    # the job launcher, its record and files, and the notices
     { path = "agent_runtime::effects::job::read_handle", reason = "the launcher's record is read only by the operation handle" },
     { path = "agent_runtime::effects::job::unit_end", reason = "a unit is read only by the operation handle" },
     { path = "agent_runtime::effects::job::group_end", reason = "a job group is read only by the operation handle" },
     { path = "agent_runtime::effects::job::pgid_end", reason = "a job group is read only by the operation handle" },
     { path = "agent_runtime::effects::job::write_request", reason = "the job's request file is written only by the operation handle" },
     { path = "agent_runtime::effects::job::remove_files", reason = "the job's files are removed only by the recording boundary" },
-    { path = "agent_runtime::effects::job::send_owner_notice", reason = "the owner notice is sent only by the recording boundary, from the recorded owed notice" },
+    { path = "agent_runtime::effects::job::send_notice", reason = "a notice is sent only by the recording boundary, from the recorded owed notice" },
     { path = "agent_runtime::effects::job::mark_notice", reason = "an owed notice's mark is written only by the recording boundary" },
     # the store: a record is written only through the journal's `commit`, the
     # adoption's one write and the record module's own writers
