@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Run the shared installer against release/commit API fixtures and a recording
 # installer. The real jq judges API payloads; curl is the network boundary.
+# Inputs: refresh/tests/lib/sandbox.sh, skills/github-repository-settings/tests/lib/workflow-edit.sh,
+# skills/review-gate/scripts/install-latest.sh, skills/change-scope/scripts/lib/change-scope.sh.
 set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARNESS_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SKILL_DIR="$HARNESS_DIR/../review-gate"
+REFRESH_DIR="$(cd "$HARNESS_DIR/../../refresh" && pwd)"
 TMP="$(mktemp -d)" || { echo 'install-latest-test: scratch=mktemp-failed' >&2; exit 1; }
 [[ -d $TMP && ! -L $TMP ]] || { echo "install-latest-test: scratch=not-a-directory value=[$TMP]" >&2; exit 1; }
 TMP="$(cd -- "$TMP" && pwd -P)" || { echo 'install-latest-test: scratch=resolve-failed' >&2; exit 1; }
 trap 'rm -rf -- "${TMP:?}"' EXIT
-. "$SKILL_DIR/tests/lib/sandbox.sh"
-. "$SKILL_DIR/tests/lib/workflow-edit.sh"
+. "$REFRESH_DIR/tests/lib/sandbox.sh"
+. "$SKILLS_DIR/github-repository-settings/tests/lib/workflow-edit.sh"
 # The install suite supplies its recording curl in TMP/bin. Each run starts
 # with an explicit environment and empty records, including for controls.
 # INSTALL_ARGS holds the installer's command-line arguments, empty by default.
@@ -24,9 +26,9 @@ run_install_latest() { # SCRIPT RELEASE COMMIT FAIL_AT INSTALL_RC [GITHUB_ASSIGN
     mkdir -p "$checkout/.agents/skills/review-gate/scripts" "$checkout/.agents/skills/harness-ci/scripts/lib" "$checkout/.github/workflows"
     cp -- "$installer" "$checkout/.agents/skills/harness-ci/scripts/install-latest.sh"
     cp -- "$script" "$checkout/.agents/skills/$entry/scripts/install-latest.sh"
-    cp "$SKILL_DIR/../harness-ci/scripts/lib/change-class.sh" "$checkout/.agents/skills/harness-ci/scripts/lib/"
+    cp "$HARNESS_DIR/scripts/lib/change-class.sh" "$checkout/.agents/skills/harness-ci/scripts/lib/"
     mkdir -p "$checkout/.agents/skills/change-scope/scripts/lib"
-    cp "$SKILL_DIR/../change-scope/scripts/lib/change-scope.sh" "$checkout/.agents/skills/change-scope/scripts/lib/"
+    cp "$SKILLS_DIR/change-scope/scripts/lib/change-scope.sh" "$checkout/.agents/skills/change-scope/scripts/lib/"
     rm -f "${checkout:?}/.github/workflows/kendex-refresh.yml"
   fi
   if [ -n "$pin" ]; then
@@ -234,7 +236,7 @@ while IFS='|' read -r name args expected key; do
 done <<<"$ARGUMENT_ROWS"
 
 # Existing external callers retain the old public entry point until 2.0.
-run_install_latest "$SKILL_DIR/scripts/install-latest.sh" '{"tag_name":"v7.8.9"}' \
+run_install_latest "$SKILLS_DIR/review-gate/scripts/install-latest.sh" '{"tag_name":"v7.8.9"}' \
   '{"sha":"0123456789abcdef0123456789abcdef01234567"}' '' 0 '' '' '' '' review-gate
 if [ "$RC" = 0 ] && install_latest_matches v7.8.9 0123456789abcdef0123456789abcdef01234567 '' &&
     [ "$(grep -c '^kendex-install: warning=deprecated-path replacement=.agents/skills/harness-ci/scripts/install-latest.sh$' <<<"$OUT")" = 1 ]; then

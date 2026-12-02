@@ -46,7 +46,7 @@ for lib in "$CATALOG"/*/scripts/lib/kendex-env.sh "$CATALOG"/*/scripts/lib/setti
   case "$package:${lib##*/}" in
     *:kendex-env.sh) reader=kendex_load_project_env; error='kendex-env: value-syntax'; field='key=SETTINGS_LITERAL_TEST' ;;
     commit-guards:settings.sh) reader=gg_setting; error='commit-guards: settings-string='; field='kendex.settings.toml:2:SETTINGS_LITERAL_TEST'; found_guard=1 ;;
-    review-gate:settings.sh) reader=rg_setting; error='review-gate-error=settings-syntax'; field='value=SETTINGS_LITERAL_TEST' ;;
+    github-repository-settings:settings.sh) reader=rg_setting; error='review-gate-error=settings-syntax'; field='value=SETTINGS_LITERAL_TEST' ;;
     doc-limits:settings.sh) reader=sr_setting; error='doc-limits-error=settings-syntax'; field='value=SETTINGS_LITERAL_TEST' ;;
     *) fail "$package has no settings-reader test route"; continue ;;
   esac

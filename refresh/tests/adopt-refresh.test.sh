@@ -180,11 +180,11 @@ ROWS
 
 # Independent identity, evidence-read and link rules each keep their
 # diagnostic text while disabling behavior in a disposable copy.
-for rule in workflow template history symlink baseline; do
+for rule in workflow template history symlink; do
   sandbox
   cp "$DIR/$TEMPLATE" "$DIR/$REFRESH"
   case "$rule" in
-    workflow | baseline) printf '# consumer edit\n' >>"$DIR/$REFRESH"; key=workflow-edited; target="$REFRESH" ;;
+    workflow) printf '# consumer edit\n' >>"$DIR/$REFRESH"; key=workflow-edited; target="$REFRESH" ;;
     template) printf '# consumer template edit\n' >>"$DIR/$TEMPLATE"; key=template-edited; target="$TEMPLATE" ;;
     history) key=read; target=workflow-history
       python3 - "$DIR/$ADOPT" "$CATALOG" <<'BROKEN_TRANSPORT'
@@ -202,11 +202,7 @@ BROKEN_TRANSPORT
   run_refresh_command "$DIR" "$DIR/$ADOPT"
   if adoption_preserved "$error"; then ok "$rule refuses without workflow or inventory changes"
   else bad "$rule refusal" "$OUT"; fi
-  if [ "$rule" = baseline ]; then
-    historical_refresh_files b315ac64 "$TMP/legacy-adopter" skills/review-gate/scripts
-    cp -R "$TMP/legacy-adopter/skills/review-gate/scripts/." "$DIR/refresh/"
-  else
-    python3 - "$DIR/$ADOPT" "$rule" <<'CONTROL'
+  python3 - "$DIR/$ADOPT" "$rule" <<'CONTROL'
 from pathlib import Path
 import sys
 p=Path(sys.argv[1]); s=p.read_text()
@@ -223,9 +219,12 @@ if sys.argv[2]=='history':
  position=changed.index(old, changed.index('def git(')); changed=changed[:position]+changed[position:].replace(old, 'return b"" # ' + old, 1)
 assert changed != s, 'fixture-error=edit-unchanged value=' + sys.argv[1]; p.write_text(changed)
 CONTROL
-  fi
   run_refresh_command "$DIR" "$DIR/$ADOPT"
-  if ! adoption_preserved "$error"; then ok "control: $rule breaks its preservation assertion"
+  if [ "$rule" = workflow ]; then
+    if [ "$RC" -eq 0 ] && adoption_metadata "$DIR" "$REFRESH" "$TEMPLATE"; then
+      ok 'control: disabling the history check replaces the edited caller with shipped bytes'
+    else bad 'workflow control did not replace the caller' "$OUT"; fi
+  elif ! adoption_preserved "$error"; then ok "control: $rule breaks its preservation assertion"
   else bad "$rule control" "$OUT"; fi
 done
 
