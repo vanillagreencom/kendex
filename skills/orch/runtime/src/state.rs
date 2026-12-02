@@ -791,10 +791,8 @@ pub struct Lane {
     /// `done` record takes its request's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
-    /// The touched set the admission judged: the union
-    /// of the item's Location paths, the brief's paths, the change-scope
-    /// paths over the named range and the paths a running lane added,
-    /// with releases in `touched_excluded`. Entries are sorted and unique.
+    /// The path set admitted for the lane, with releases in
+    /// `touched_excluded`. Entries are sorted and unique.
     /// The set is empty where a `read_only` launch is judged,
     /// which writes none of them. A relaunch keeps the record's set, scope,
     /// `read_only`, Ancestor gate and tier, and the set meets the holders

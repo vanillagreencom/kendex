@@ -5,8 +5,9 @@
 //! paths over the range the request names and the paths the request adds,
 //! and every holder of a shared path judged by its lane's liveness through
 //! the occupancy identity reads, never by its status word.
-//! A first writing launch also admits Rust test companions of those paths
-//! wherever no holder or append-only scope covers them.
+//! A first writing launch also admits Rust test companions that fit its
+//! tier and overlap neither another lane's hold nor append-only scope.
+//! A joined item takes its carrier's tier and can share its companions.
 //!
 //! | Holder's lane reads (`occupancy::lane_charge`) | Judgement |
 //! |---|---|
@@ -423,31 +424,32 @@ fn read_tier(
     )
 }
 
-/// A first launch's requested cycle judged over its touched set by the arm
-/// the `tier` verb runs: a brief that requests a cycle narrower than the one
-/// its touched set earns refuses the launch, naming both; an arm that could
-/// not answer refuses it too, since an unjudged cycle grants nothing. A
-/// standard request is the widest cycle, which no touched set can widen.
+/// Check the cycle a first launch requests against the paths its sources
+/// supply, including for a read-only launch. Admit optional companions
+/// only where they fit the requested cycle.
 pub(super) fn tier_judged(
     item: &str,
-    requested: &str,
-    touched: &[String],
+    requested: Option<&str>,
+    admission: &mut Judged,
     dir: &Path,
     host: &Host,
 ) -> Result<()> {
-    let Some(judged) = wider_cycle(item, requested, touched, dir, host)? else {
-        return Ok(());
-    };
-    let cause = judged.cause.split(' ').next().unwrap_or_default();
-    Err(Error::from(agent_runtime::Error::refused(
-        "tier-narrower",
-        &[
-            ("item", item),
-            ("requested", requested),
-            ("judged", judged.cycle.word()),
-            ("cause", cause),
-        ],
-    )))
+    if let Some(requested) = requested
+        && let Some(judged) = wider_cycle(item, requested, &admission.classified, dir, host)?
+    {
+        let cause = judged.cause.split(' ').next().unwrap_or_default();
+        return Err(Error::from(agent_runtime::Error::refused(
+            "tier-narrower",
+            &[
+                ("item", item),
+                ("requested", requested),
+                ("judged", judged.cycle.word()),
+                ("cause", cause),
+            ],
+        )));
+    }
+    admission.admit_companions(item, requested, dir, host);
+    Ok(())
 }
 
 /// The cycle the tier arm judges over `touched` where it is wider than
@@ -631,13 +633,43 @@ pub(super) struct Judged {
     /// first writing launch. A read-only lane holds none.
     pub touched: Vec<String>,
     /// The sources' paths the tier classifies, whatever the lane writes.
-    pub classified: Vec<String>,
+    classified: Vec<String>,
+    /// Available test companions awaiting the first launch's or carrier's tier.
+    companions: Vec<String>,
     pub in_scope: Vec<String>,
     /// The running lane a first launch joins in place of opening its own.
     pub join: Option<Join>,
     /// The launch checkout's canonical common git folder, as the binding
     /// read it; `None` where no checkout was read.
     pub checkout_common: Option<PathBuf>,
+}
+
+impl Judged {
+    fn admit_companions(&mut self, item: &str, tier: Option<&str>, dir: &Path, host: &Host) {
+        if self.companions.is_empty() {
+            return;
+        }
+        if let Some(tier) = tier {
+            // The launch arm takes the widest class of its path inputs.
+            // If the batch is too wide, retain the paths that fit on their own.
+            match wider_cycle(item, tier, &self.companions, dir, host) {
+                Ok(None) => {}
+                Ok(Some(_)) if self.companions.len() > 1 => {
+                    self.companions.retain(|path| {
+                        matches!(
+                            wider_cycle(item, tier, std::slice::from_ref(path), dir, host),
+                            Ok(None)
+                        )
+                    });
+                }
+                Ok(Some(_)) | Err(_) => self.companions.clear(),
+            }
+        }
+        if !self.companions.is_empty() {
+            self.touched = union(&self.touched, &self.companions);
+            self.companions.clear();
+        }
+    }
 }
 
 /// A live holder before its review that a first launch ships with, at its
@@ -1978,9 +2010,13 @@ pub(super) fn judge(
                 PathSet::included(&read)
             }
         };
-        omit_held_companions(&mut companions, held);
         let paths = shared(candidate, held, &in_scope);
         let Some(file) = paths.first() else {
+            // A blocker tie can already select this carrier. Its shared
+            // companions still take the ordinary carried-item attribution.
+            if join.as_ref().is_none_or(|join| join.holder != index) {
+                omit_held_companions(&mut companions, held);
+            }
             continue;
         };
         if let Err(cause) = live {
@@ -2011,7 +2047,7 @@ pub(super) fn judge(
             Some(true) if joinable => {
                 join.get_or_insert(Join { holder: index, tie });
             }
-            Some(false) if direct => {}
+            Some(false) if direct => omit_held_companions(&mut companions, held),
             _ => {
                 return Err(Error::LaunchOverlap {
                     item: a.item.to_owned(),
@@ -2111,12 +2147,9 @@ pub(super) fn judge(
         join_checkout(path, a.item, checkout, &lanes[join.holder], intents)?;
     }
     Ok(Judged {
-        touched: if companions.is_empty() {
-            touched
-        } else {
-            union(&touched, &companions)
-        },
+        touched,
         classified,
+        companions,
         in_scope,
         join,
         checkout_common,
@@ -2324,9 +2357,8 @@ pub(super) fn judge_launch<'a>(
         return Ok(LaunchJudgement::Relaunch(common));
     }
     let judged = judge(path, lanes, intents, a, env, host)?;
-    match &judged.join {
-        Some(join) => check_join(a, &judged, join.holder, &lanes[join.holder], host)
-            .map(LaunchJudgement::Join),
+    match judged.join.as_ref().map(|join| join.holder) {
+        Some(index) => check_join(a, judged, index, &lanes[index], host).map(LaunchJudgement::Join),
         None => Ok(LaunchJudgement::First(judged)),
     }
 }
@@ -2335,15 +2367,16 @@ pub(super) fn judge_launch<'a>(
 /// caller can admit the join.
 fn check_join<'a>(
     a: &Admission,
-    judged: &Judged,
+    mut judged: Judged,
     index: usize,
     holder: &'a Lane,
     host: &Host,
 ) -> Result<CheckedJoin<'a>> {
-    let (touched, excluded) = widened(holder, &judged.touched);
-    if let Some(tier) = holder.extra.get("tier").and_then(Value::as_str) {
-        let dir = a.checkout().unwrap_or(Path::new(""));
-        if let Some(needs) = wider_cycle(a.item, tier, &touched, dir, host)? {
+    let tier = holder.extra.get("tier").and_then(Value::as_str);
+    let dir = a.checkout().unwrap_or(Path::new(""));
+    if let Some(tier) = tier.filter(|tier| *tier != super::tier::Cycle::Standard.word()) {
+        let required = union(holder.touched_paths().unwrap_or_default(), &judged.touched);
+        if let Some(needs) = wider_cycle(a.item, tier, &required, dir, host)? {
             return Err(Error::from(agent_runtime::Error::refused(
                 "join-tier-narrower",
                 &[
@@ -2355,6 +2388,8 @@ fn check_join<'a>(
             )));
         }
     }
+    judged.admit_companions(a.item, tier, dir, host);
+    let (touched, excluded) = widened(holder, &judged.touched);
     let in_scope = union(
         holder.in_scope.as_deref().unwrap_or_default(),
         &judged.in_scope,
@@ -2365,8 +2400,8 @@ fn check_join<'a>(
         touched,
         excluded,
         in_scope,
-        candidate: judged.touched.clone(),
-        candidate_scope: judged.in_scope.clone(),
+        candidate: judged.touched,
+        candidate_scope: judged.in_scope,
     })
 }
 

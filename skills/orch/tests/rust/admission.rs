@@ -1637,6 +1637,63 @@ fn a_first_rust_launch_admits_only_available_test_companions() {
 }
 
 #[test]
+fn inferred_test_companions_fit_both_first_and_joined_launch_tiers() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let checkout = |name| {
+        let root = fleet.checkout(name, None);
+        std::fs::write(
+            root.join("kendex.settings.toml"),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = \"src/module_tests/* src/extra_tests/*\"\n",
+        )
+        .unwrap();
+        root
+    };
+    let h = checkout("h");
+    let n = checkout("n");
+    let brief = fleet.dir.path().join("brief.md");
+    std::fs::write(
+        &brief,
+        "tier=micro brief=micro cause=estimate-within-micro production=1 estimate=1 delta=- paths=1\n",
+    )
+    .unwrap();
+    fleet.item("KEN-H", "`src/module.rs`", 0, &[]);
+    let mut first = launch("KEN-H", &h);
+    first["brief_file"] = json!(brief);
+    let out = fleet.op(&first);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    let recorded = fleet.lane("KEN-H");
+    assert_eq!(recorded["tier"], "micro");
+    assert_eq!(
+        recorded["touched"],
+        json!(["src/module.rs", "src/module_tests.rs"])
+    );
+
+    // The fixture cannot start a harness. Give the admitted carrier an
+    // owned process while keeping the actual tier and paths it recorded.
+    let harness = Owned::sleep();
+    let mut carrier = holder("KEN-H", "running", Some(&harness), None);
+    for field in ["mail_root", "tier", "touched"] {
+        carrier[field] = recorded[field].clone();
+    }
+    fleet.write_lanes(vec![carrier]);
+    fleet.item("KEN-N", "`src/module.rs`, `src/extra.rs`", 0, &[]);
+    let out = fleet.op(&launch("KEN-N", &n));
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    assert_eq!(joined_or_launched(&answer)["holder"], "KEN-H");
+    assert_eq!(
+        fleet.lane("KEN-H")["touched"],
+        json!([
+            "src/extra.rs",
+            "src/extra_tests.rs",
+            "src/module.rs",
+            "src/module_tests.rs"
+        ])
+    );
+}
+
+#[test]
 fn an_unowned_pull_holds_an_inferred_test_directory_without_refusing_launch() {
     let mut fleet = Fleet::new();
     fleet.init_fleet();
@@ -2017,8 +2074,9 @@ fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_b
 /// A join names on its carried row the entries it brought that the
 /// holder's own item does not hold, the holder's releases it lifted and the
 /// in-scope entries it added; a second item joining through those entries
-/// names them too. Handing the first back keeps what the second still
-/// holds; handing the second back takes the rest off the holder and puts
+/// names them too, including inferred Rust test companions. Handing the
+/// first back keeps what the second still holds. Handing the second back
+/// takes the rest off the holder and puts
 /// the lifted release back, each time telling the holder its set. An item
 /// the holder does not carry is refused, nothing written. The first item,
 /// still sharing a path with the holder, joins it again and its lane is
@@ -2037,7 +2095,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     );
     held["mail_root"] = json!(root.display().to_string());
     held["tier"] = json!("standard");
-    held["touched_excluded"] = json!(["ui/x.rs"]);
+    held["touched_excluded"] = json!(["ui/x.sh"]);
     // KEN-L joined once already, through `src/a.sh` alone.
     held["carried"] = json!([
         {"item": "KEN-L", "tracker": "linear", "at": "2026-01-01T00:00:00Z", "paths": []}
@@ -2045,7 +2103,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     fleet.write_lanes(vec![held]);
     fleet.item("KEN-H", "`src/a.sh`", 0, &[]);
     fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
-    fleet.item("KEN-N", "`web/b.sh`", 0, &[]);
+    fleet.item("KEN-N", "`web/b.rs`", 0, &[]);
     let brief = |item: &str, text: &str| {
         let file = fleet.dir.path().join(format!("{item}.md"));
         std::fs::write(&file, text).unwrap();
@@ -2054,13 +2112,13 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     let mut first = launch("KEN-L", &fleet.checkout("l", None));
     first["brief_file"] = json!(brief(
         "KEN-L",
-        "Change `src/a.sh`, `ui/x.rs` and `web/b.sh` for KEN-L.\n"
+        "Change `src/a.sh`, `ui/x.sh` and `web/b.rs` for KEN-L.\n"
     ));
     first["in_scope"] = json!(["docs/log.md"]);
     let mut second = launch("KEN-N", &fleet.checkout("n", None));
     second["brief_file"] = json!(brief(
         "KEN-N",
-        "Change `web/b.sh` and `ui/x.rs` for KEN-N.\n"
+        "Change `web/b.rs` and `ui/x.sh` for KEN-N.\n"
     ));
     let joined = |request: &Value| {
         let out = fleet.op(request);
@@ -2082,17 +2140,22 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     assert!(told(1).starts_with("joined item=KEN-L holder=KEN-H"));
     assert_eq!(joined(&second), "joined");
     let lane = fleet.lane("KEN-H");
+    let shared_paths = json!(["ui/x.sh", "web/b.rs", "web/b_tests.rs", "web/b_tests/"]);
+    let widened = json!([
+        "src/a.sh",
+        "ui/",
+        "ui/x.sh",
+        "web/b.rs",
+        "web/b_tests.rs",
+        "web/b_tests/"
+    ]);
     assert_eq!(
         (
             &lane["touched"],
             &lane["touched_excluded"],
             &lane["in_scope"]
         ),
-        (
-            &json!(["src/a.sh", "ui/", "ui/x.rs", "web/b.sh"]),
-            &json!([]),
-            &json!(["docs/log.md"])
-        ),
+        (&widened, &json!([]), &json!(["docs/log.md"])),
         "{lane}"
     );
     let rows = lane["carried"].as_array().unwrap();
@@ -2102,8 +2165,8 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         (&rows[1], "KEN-N", Value::Null),
     ] {
         assert_eq!(row["item"], item, "{lane}");
-        assert_eq!(row["paths"], json!(["ui/x.rs", "web/b.sh"]), "{lane}");
-        assert_eq!(row["exclusions"], json!(["ui/x.rs"]), "{lane}");
+        assert_eq!(row["paths"], shared_paths, "{lane}");
+        assert_eq!(row["exclusions"], json!(["ui/x.sh"]), "{lane}");
         assert_eq!(row["in_scope"], scope, "{lane}");
     }
     told(2);
@@ -2129,11 +2192,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
             &lane["touched_excluded"],
             &lane["in_scope"]
         ),
-        (
-            &json!(["src/a.sh", "ui/", "ui/x.rs", "web/b.sh"]),
-            &json!([]),
-            &json!([])
-        ),
+        (&widened, &json!([]), &json!([])),
         "what KEN-N holds stays: {lane}"
     );
     assert_eq!(lane["carried"].as_array().unwrap().len(), 1, "{lane}");
@@ -2142,7 +2201,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         text.lines().take(2).collect::<Vec<_>>(),
         [
             "unjoined item=KEN-L holder=KEN-H",
-            r#"Admitted paths: {"include":["src/a.sh","ui/","ui/x.rs","web/b.sh"],"exclude":[]}"#,
+            r#"Admitted paths: {"include":["src/a.sh","ui/","ui/x.sh","web/b.rs","web/b_tests.rs","web/b_tests/"],"exclude":[]}"#,
         ],
         "{text}"
     );
@@ -2151,7 +2210,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     let lane = fleet.lane("KEN-H");
     assert_eq!(
         (&lane["touched"], &lane["touched_excluded"]),
-        (&json!(["src/a.sh", "ui/"]), &json!(["ui/x.rs"])),
+        (&json!(["src/a.sh", "ui/"]), &json!(["ui/x.sh"])),
         "{lane}"
     );
     assert!(lane.get("carried").is_none(), "{lane}");
@@ -2163,10 +2222,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
 
     assert_ne!(joined(&second), "joined");
     assert_eq!(fleet.lane_count(), 2);
-    assert_eq!(
-        fleet.lane("KEN-N")["touched"],
-        json!(["ui/x.rs", "web/b.sh"])
-    );
+    assert_eq!(fleet.lane("KEN-N")["touched"], shared_paths);
     assert_eq!(fleet.lane("KEN-H")["status"], "running");
     end(&mut harness);
 }

@@ -141,7 +141,7 @@ A request naming `read_only: true` launches a lane that ships no repository chan
 - A cloud session refuses `read-only-unconfined`.
 - Its first launch is not judged on its item's launch blockers, or a container ancestor's: it starts beside them. The item's writing launch still waits for them.
 - Its first launch judges an empty touched set: it meets no holder, and its record holds no path.
-- The tier is still judged over the paths a writing lane's touched set would hold ([lane-launch.md § Shared files](lane-launch.md#shared-files)).
+- The tier is still judged over the paths the item, brief and request supply, including any change-scope paths in the requested range. Inferred Rust test companions apply only to writing launches ([lane-launch.md § Shared files](lane-launch.md#shared-files)).
 - A read-only lane takes no join on either side. A launch sharing a path with it passes it, and one whose launch blockers it alone carries refuses `launch-blocked`. A read-only launch opens its own lane beside a lane carrying its blockers.
 - `read_only` is decided where the launch is judged. A relaunch keeps the record's `read_only` and touched set whatever it names (§ Recovery relaunch): one naming `read_only: true` over a writing record launches a writing lane. A launch over a `done` record is judged, and takes its request's.
 
