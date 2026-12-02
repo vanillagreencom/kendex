@@ -106,7 +106,7 @@ The watch tells the owner of each death once, through the overseer mailbox's own
 
 ### `overseer-context-stale`
 
-`EVENT overseer-context-stale [PANE] age=[SECONDS]`: the overseer's context record is more than an hour old, and a Stop row came after it, so nothing judges the context mark.
+`EVENT overseer-context-stale [PANE] age=[SECONDS]`: the overseer's context record is more than an hour old, and a Stop row came after it. For Copilot, the watch also requires a lead prompt that started after the reading and before that Stop.
 
 - Hand the session over as for `overseer-context-unmeasured`.
 - Report the hook's stderr from that turn end.

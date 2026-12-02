@@ -56,7 +56,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::baseline::{Baseline, Change};
-use super::context::{self, Owned, Times};
+use super::context::{self, Freshness, Owned, Times};
 use super::events::{Event, OverseerCase};
 use super::lanes::{
     Readers as LaneReaders, Relaunch, WallRoute, banner_payload, read_fleet_if_present,
@@ -2105,12 +2105,10 @@ fn wedged(r: &context::ContextRecord, record: &Record, pass: &Pass) -> bool {
 }
 
 /// The context record of a working overseer: a gap is one standing gap's
-/// turn (`gap_turn`); a
-/// reading clears the gap row and is `overseer-context-stale` where the
-/// record's `at` is more than [`context::STALE_SECS`] old and a Stop row
-/// came after it, on every pass it stands. A record that is not this
-/// session's, or none, settles nothing and moves no row; one that could
-/// not be read is noted.
+/// turn (`gap_turn`). A reading clears the gap row and is
+/// `overseer-context-stale` on every pass [`context::freshness`] reads it
+/// stale. A missing or foreign record settles nothing and moves no row.
+/// An unreadable record is noted.
 fn context_check(
     record: &Record,
     key: &str,
@@ -2137,27 +2135,19 @@ fn context_check(
         return;
     }
     out.changes.push(clear(context::GAP_ROW, key));
-    let (at, stop) = match context::times(r, path, record.session_rows.as_deref()) {
-        Times::Read { at, stop } => (at, stop),
-        Times::Unread { path, cause } => {
+    match context::freshness(r, path, record, pass.now) {
+        Freshness::Current { .. } => {}
+        Freshness::Stale { age } => out.events.push(Event::OverseerContextStale {
+            pane: record.pane.clone(),
+            age,
+        }),
+        Freshness::Unread { path, cause } => {
             context::note(
                 "overseer-context-unread",
                 &format!("path={} {cause}", path.display()),
             );
-            return;
         }
-    };
-    if let Some(age) = stale_context_age(pass.now, at, stop) {
-        out.events.push(Event::OverseerContextStale {
-            pane: record.pane.clone(),
-            age,
-        });
     }
-}
-
-fn stale_context_age(now: u64, at: u64, stop: u64) -> Option<u64> {
-    let age = now.saturating_sub(at);
-    (age > context::STALE_SECS && stop > at).then_some(age)
 }
 
 /// A retained reading can authorize a reset wait while it is current.
@@ -2167,8 +2157,8 @@ pub(crate) fn reset_context_fresh(
     record: &Record,
     now: u64,
 ) -> bool {
-    matches!(context::times(reading, path, record.session_rows.as_deref()),
-        Times::Read { at, stop } if at <= now && stale_context_age(now, at, stop).is_none())
+    matches!(context::freshness(reading, path, record, now),
+        Freshness::Current { at } if at <= now)
 }
 
 /// One standing gap's turn (the owner's turn of `super::owner_alert`):

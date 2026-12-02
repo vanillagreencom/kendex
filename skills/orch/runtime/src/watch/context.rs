@@ -11,8 +11,8 @@
 //! The judgements, each over a record the session owns: `--context
 //! TOKENS:WINDOW` handed to the account judge, so the watch judges the
 //! context mark between turn ends as the hook judges it at one; `stale`,
-//! a record more than [`STALE_SECS`] old with a Stop row after it (the
-//! hook ran and the record did not follow); `unmeasured`, a record carrying
+//! a record more than [`STALE_SECS`] old when a later turn completed
+//! without refreshing it; `unmeasured`, a record carrying
 //! a gap instead of a reading, said to the overseer once and to the owner
 //! on the next pass; and `wedged`, a reading that fills the window with no
 //! Stop row after it, which the observation duty reads as the session gone
@@ -24,15 +24,17 @@ use std::path::{Path, PathBuf};
 
 use agent_runtime::clock;
 use agent_runtime::context::CLAUDE_DECLARED_WINDOW_SOURCE;
+use agent_runtime::controller::views::{Caller, Record};
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
+use agent_runtime::session;
 use serde_json::{Map, Value};
 
 use super::hosted::{self, Answer, Files};
 use crate::marker::CONTEXT_RECORD;
 use crate::state::Lane;
 
-/// A record older than this with a later Stop row is stale
+/// A reading older than this is stale once a later turn is proven
 /// (`OVERSEER_CONTEXT_STALE_SECS`).
 pub const STALE_SECS: u64 = 3600;
 
@@ -311,6 +313,57 @@ pub fn times(record: &ContextRecord, record_path: &Path, rows: Option<&Path>) ->
         }
     };
     Times::Read { at, stop }
+}
+
+pub(super) enum Freshness {
+    Current { at: u64 },
+    Stale { age: u64 },
+    Unread { path: PathBuf, cause: String },
+}
+
+/// The watch and the reset check use one judgement over an owned reading.
+pub(super) fn freshness(
+    reading: &ContextRecord,
+    path: &Path,
+    overseer: &Record,
+    now: u64,
+) -> Freshness {
+    let (at, stop) = match times(reading, path, overseer.session_rows.as_deref()) {
+        Times::Read { at, stop } => (at, stop),
+        Times::Unread { path, cause } => return Freshness::Unread { path, cause },
+    };
+    let age = now.saturating_sub(at);
+    if age <= STALE_SECS || stop <= at {
+        return Freshness::Current { at };
+    }
+    if reading.harness.as_deref() != Some(Harness::Copilot.name()) {
+        return Freshness::Stale { age };
+    }
+    // The usage hook can write before its own Stop. Require a new lead
+    // prompt after the reading, bounded by the observed Stop.
+    let cause = match copilot_turn_start(reading, overseer, stop) {
+        Reading::Live(start) if start > at => return Freshness::Stale { age },
+        Reading::Live(_) => return Freshness::Current { at },
+        Reading::Gone => "copilot-turn-unrecorded",
+        Reading::Unreadable { cause } => cause,
+    };
+    Freshness::Unread {
+        path: path.to_path_buf(),
+        cause: cause.to_owned(),
+    }
+}
+
+fn copilot_turn_start(reading: &ContextRecord, overseer: &Record, stop: u64) -> Reading<u64> {
+    let caller = Caller::of(overseer);
+    let (Some(home), Some(id)) = (
+        // The controller records the launch's native home separately from
+        // its account. Adopted sessions can have only the account recorded.
+        caller.home.or(caller.account),
+        reading.session_id.as_deref(),
+    ) else {
+        return Reading::Gone;
+    };
+    session::copilot_turn_start_before(Path::new(&home), id, stop)
 }
 
 fn stop_epoch(row: &Value) -> u64 {

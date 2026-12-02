@@ -5160,6 +5160,113 @@ fn a_stale_context_record_with_a_later_stop_row_is_said_on_every_pass() {
     assert!(transfers.borrow().is_empty());
 }
 
+#[test]
+fn a_copilot_context_reading_stays_current_until_a_later_prompt_finishes() {
+    if !isolated_row("a_copilot_context_reading_stays_current_until_a_later_prompt_finishes") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let fleet = Fleet::new(&server);
+    let copilot = named_sleep(&root, "MainThread");
+    let pane = server.open_window(
+        "overseer",
+        &root,
+        &format!("exec {} 600", copilot.display()),
+    );
+    let identity = await_named(&server, &pane, "MainThread");
+    let rows = root.join("overseer-rows.jsonl");
+    let home = root.join("copilot-home");
+    let session = home.join("session-state/s1");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(
+        session.join("workspace.yaml"),
+        format!("id: s1\ncwd: {}\n", root.display()),
+    )
+    .unwrap();
+    let events = session.join("events.jsonl");
+    let mut controller = overseer_at(&server, &pane, &window_of(&server, &pane), &root);
+    controller["harness"] = json!("copilot");
+    controller["account"] = json!(root.join("account"));
+    controller["home"] = json!(home);
+    controller["session_id"] = json!("s1");
+    controller["session_rows"] = json!(rows);
+    controller["harness_pid"] = json!(identity.pid);
+    controller["harness_start"] = json!(identity.start);
+    fleet.set_overseer(controller);
+
+    let record = root.join("context.json");
+    let at = 1_800_000_000 - 4000;
+    std::fs::write(
+        &record,
+        json!({
+            "harness": "copilot", "session_id": "s1", "tokens": 100, "window": 1_000_000,
+            "pane_key": format!("{} {pane}", server.pid), "at": clock::iso_utc(at)
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let native = |event: &str, at: u64, data: Value| {
+        json!({
+            "type": event,
+            "timestamp": clock::iso_utc(at).replace('Z', ".500Z"),
+            "data": data,
+        })
+    };
+    let stop =
+        |at: u64| json!({"event": "Stop", "harness": "copilot", "session_id": "s1", "at": at});
+    let stops = [
+        json!({"event": "SessionStart", "harness": "copilot", "session_id": "s1", "at": at - 120}),
+        stop(at + 3),
+        stop(at + 31),
+    ];
+    let prompt = |at, content, delivery| {
+        native(
+            "user.message",
+            at,
+            json!({"content": content, "delivery": delivery}),
+        )
+    };
+    let mut subagent = prompt(at + 1, "Check a detail.", "idle");
+    subagent["agentId"] = json!("subagent-1");
+    let history = [
+        prompt(at - 60, "Check the watch.", "idle"),
+        subagent,
+        prompt(at + 1, "Check the mark too.", "steering"),
+        // A later model call in the same interaction is part of the same prompt.
+        native("assistant.turn_start", at + 1, json!({"turnId": "1"})),
+        native("assistant.turn_end", at + 2, json!({"turnId": "1"})),
+        // This prompt opens in the same second as the preceding Stop.
+        prompt(at + 3, "Check again.", "queued"),
+        native("assistant.turn_start", at + 11, json!({"turnId": "2"})),
+        native("assistant.turn_end", at + 30, json!({"turnId": "2"})),
+    ];
+    overseer_driver!(server, fleet, below, no_walk, readers, transfers, driver);
+    driver.context_record = Some(record);
+    let state = fleet.read();
+
+    for (label, events_count, stop_count, expected) in [
+        ("quiet after its own Stop", 5, 2, None),
+        ("a later prompt still working", 7, 2, None),
+        ("a later prompt finished", 8, 3, Some(4480)),
+    ] {
+        session_rows(&events, &history[..events_count]);
+        session_rows(&rows, &stops[..stop_count]);
+        let produced = driver.pass(&state);
+        let stale = produced.events.iter().find_map(|event| match event {
+            Event::OverseerContextStale { age, .. } => Some(*age),
+            _ => None,
+        });
+        assert_eq!(
+            driver.slot.read().unwrap().verdict,
+            Verdict::Live,
+            "{label}"
+        );
+        assert_eq!(stale, expected, "{label}");
+    }
+}
+
 /// A gap the overseer does not act on leaves the fleet unwatched, so it
 /// goes to the owner: a gap is `overseer-context-unmeasured` once; on the
 /// next pass the owner's alert goes out and is marked only once sent, so a

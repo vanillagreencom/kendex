@@ -673,6 +673,51 @@ pub fn user_turns(harness: Harness, file: &Path) -> Result<usize> {
     Ok(user_texts_after(harness, file, 0)?.len())
 }
 
+/// Start of the latest lead Copilot turn that can precede the Stop at
+/// `stop`, in epoch seconds, in `session`'s native store under `home`.
+/// Copilot's `user.message` delivery is `idle` for a new turn and `queued`
+/// when the next turn consumes a queued prompt. `steering` joins the
+/// current turn. The caller's `agentStop` supplies completion of the
+/// response. The SDK's [agent loop] emits `assistant.turn_start` for each
+/// model call. Older rows without [delivery] supply no prompt boundary.
+///
+/// [agent loop]: https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/agent-loop
+/// [delivery]: https://github.github.com/copilot-sdk-java/1.0.29-preview.9/apidocs/com.github.copilot.java/com/github/copilot/generated/UserMessageDelivery.html
+pub fn copilot_turn_start_before(home: &Path, session: &str, stop: u64) -> Reading<u64> {
+    if !crate::context::session_bound(session) {
+        return Reading::Gone;
+    }
+    let file = match fixed_id_file(Harness::Copilot, home, Path::new(""), session) {
+        Reading::Live(file) => file,
+        Reading::Gone => return Reading::Gone,
+        Reading::Unreadable { cause } => return Reading::Unreadable { cause },
+    };
+    let mut started = None;
+    let read = read_session_rows(Harness::Copilot, &file, |row| {
+        if row.get("type").and_then(Value::as_str) == Some("user.message")
+            && lead_row(Harness::Copilot, row)
+            && matches!(
+                row.pointer("/data/delivery").and_then(Value::as_str),
+                Some("idle" | "queued")
+            )
+            && let Some(at) = row.get("timestamp").and_then(Value::as_str).and_then(|stamp| {
+                u64::try_from(stamp.parse::<jiff::Timestamp>().ok()?.as_second()).ok()
+            })
+            // A prompt within the Stop's second might follow that Stop.
+            && at < stop
+        {
+            started = Some(at);
+        }
+        false
+    });
+    match read {
+        Ok(()) => started.map_or(Reading::Gone, Reading::Live),
+        Err(_) => Reading::Unreadable {
+            cause: "record-unreadable",
+        },
+    }
+}
+
 pub fn normalize_user_text(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
