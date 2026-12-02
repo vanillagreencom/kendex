@@ -160,20 +160,26 @@ def validate_and_lock_pair(box, paths, deadline_ns=None):
     """Keep locks on the shell's inherited descriptors after this helper exits."""
     import fcntl
     validate_mailbox(box)
-    now_ns = time.monotonic_ns if deadline_ns is None else lock_clock_ns
     for fd, path in zip((8, 9), paths):
         if not path.is_file():
             continue
-        stop = now_ns() + 30_000_000_000 if deadline_ns is None else deadline_ns
+        if deadline_ns is None:
+            deadline = time.monotonic() + 30
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError as error:
-                left = stop - now_ns()
-                if error.errno not in (errno.EACCES, errno.EAGAIN) or left <= 0:
+                refuse = error.errno not in (errno.EACCES, errno.EAGAIN)
+                if deadline_ns is None:
+                    refuse = refuse or time.monotonic() >= deadline
+                    left = 0 if refuse else max(0, deadline - time.monotonic())
+                else:
+                    left = (deadline_ns - lock_clock_ns()) / 1_000_000_000
+                    refuse = refuse or left <= 0
+                if refuse:
                     raise StoreRefusal("lock-failed", path) from error
-                time.sleep(min(100_000_000, left) / 1_000_000_000)
+                time.sleep(min(0.1, left))
 
 
 def receipt_cursor(box, value, seen, absent, count, files=None):
