@@ -86,6 +86,64 @@ field() { jq -r "$2" < "$1"; }
 
 echo "=== lane-mail owner channel ==="
 
+# A holder outlives each reader. The parent bounds the fixture independently
+# of the lock deadline, allowing time for process startup and the refusal.
+new_repo lock_budget
+mkdir -p "$BOX"
+: >"$BOX/to-lane.jsonl"
+: >"$BOX/to-overseer.jsonl"
+python3 - "$BASH" "$LANE_MAIL" "$LANE" "$BOX" <<'PY'
+from contextlib import ExitStack
+import locale
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+bash, mail, root, box = sys.argv[1:]
+clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
+# The unlocked events read reaches flock's fractional timeout parser. Use a
+# comma-decimal locale when installed, but still check the unlocked read otherwise.
+env = dict(os.environ)
+try:
+    locale.setlocale(locale.LC_NUMERIC, "de_DE.UTF-8")
+except locale.Error:
+    pass
+else:
+    assert locale.localeconv()["decimal_point"] == ","
+    env["LC_ALL"] = "de_DE.UTF-8"
+deadline = time.clock_gettime_ns(clock) + 1_000_000_000
+result = subprocess.run([bash, mail, "events", "--item", "overseer", "--box", "to-lane",
+                         "--lock-deadline-ns", str(deadline)], cwd=root, env=env,
+                        capture_output=True, text=True, timeout=2)
+assert result.returncode == 0, result
+
+for verb, options, name in (
+    ("pending", ("--to", "owner"), "to-lane"),
+    ("events", ("--box", "to-overseer"), "to-overseer"),
+    ("events", ("--box", "to-lane"), "to-overseer"),
+):
+    path = Path(box) / f"{name}.jsonl"
+    with ExitStack() as held:
+        if shutil.which("flock"):
+            import fcntl
+            stream = held.enter_context(path.open("rb"))
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            mutex = Path(str(path) + ".d")
+            mutex.mkdir()
+            held.callback(mutex.rmdir)
+        deadline = time.clock_gettime_ns(clock) + 300_000_000
+        result = subprocess.run([bash, mail, verb, "--item", "overseer", *options,
+                                 "--lock-deadline-ns", str(deadline)], cwd=root, capture_output=True,
+                                text=True, timeout=2)
+        assert result.returncode == 2, result
+        assert result.stderr.splitlines()[:1] == [f"lane-mail: lock-failed={path}"], result
+        assert result.stdout == "", result
+PY
+
 # --- the owner ask's fields ---------------------------------------------------
 new_repo fields
 owner_ask 'Cut the scanner?' cut,keep cut 30

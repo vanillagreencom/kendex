@@ -520,6 +520,10 @@ Options:
   --after N     drain: the read cursor, the count a previous drain printed;
                 events with --box: print only envelopes past logical line N
   --box B       events only: to-lane or to-overseer, the one file to read
+  --lock-deadline-ns N
+                local pending and read-only events: stop waiting for locks
+                at N, in nanoseconds on this host's CLOCK_UPTIME_RAW (macOS)
+                or CLOCK_MONOTONIC (Linux)
   --peek        inbox only: read to-lane.cursor and leave it where it is,
                 unless it stands past the complete lines present
   --ack N       inbox only: the count a --peek printed, acknowledged once its
@@ -716,7 +720,7 @@ outside the alphabet, a lock, a write or a host that failed; 69 `host-busy`, a
 call `orch-runtime host` refused at the per-home bound on provider calls; 124
 `wait` reached --timeout with no answer. Refusal
 keys, first line `lane-mail: <key>=<value>`: verb-invalid, option-unknown,
-option-conflict, missing-value, option-required, item-invalid, after-invalid, box-invalid,
+option-conflict, missing-value, option-required, item-invalid, after-invalid, box-invalid, lock-deadline-invalid,
 seconds-invalid, minutes-invalid, to-invalid, ref-invalid, ref-unknown, progress-needs-ref,
 recommend-invalid, recommend-missing, recommend-required, effect-required, ask-reserved-effect, draft-field,
 draft-medium, attach-outside, attach-repeated,
@@ -858,6 +862,7 @@ fix=run `orch-runtime register --fleet` from the orch skill in the session that 
     ask-reserved-effect) text='A recommendation that is irreversible, spends, commits outside, is sent as the owner or is a release waits for the owner: send the ask with --reserved, which no deadline closes.' ;;
     owner-action-missing) text='Use --do with the action and the evidence that closes it.' ;;
     box-invalid) text='--box takes to-lane or to-overseer, the one mailbox file events reads.' ;;
+    lock-deadline-invalid) text='--lock-deadline-ns takes a nonnegative monotonic timestamp in nanoseconds.' ;;
     attach-outside) text='An attachment is a regular file, not itself a symlink, whose directory resolves physically to the progress-report directory, and it is recorded at that physical path. The report writer alone sets it; a path anywhere else is refused so nothing outside that directory can be carried to the owner.' ;;
     attach-repeated) text='A notice carries one attachment. Send each additional file in a separate notice.' ;;
     ask-reserved) text='The ask is an owner-reserved decision: no default stands for it at its deadline. Record the owner'"'"'s answer with send --re, then close it with resolve, or record and close together with resolve --text.' ;;
@@ -924,6 +929,7 @@ REPO=""
 HOST=0
 AFTER=""
 EVENT_BOX=""
+LOCK_DEADLINE_NS=""
 MARK_READ=0
 MARK_COUNT=""
 SET_ASIDE=0
@@ -1012,6 +1018,7 @@ while [ "$#" -gt 0 ]; do
     --repo) need_val "$@"; REPO="$2"; shift 2 ;;
     --after) need_val "$@"; AFTER="$2"; shift 2 ;;
     --box) need_val "$@"; EVENT_BOX="$2"; shift 2 ;;
+    --lock-deadline-ns) need_val "$@"; LOCK_DEADLINE_NS="$2"; shift 2 ;;
     --mark-read) MARK_READ=1; shift ;;
     --count) need_val "$@"; MARK_COUNT="$2"; shift 2 ;;
     --set-aside) SET_ASIDE=1; shift ;;
@@ -1186,6 +1193,13 @@ for given in $OPTS_GIVEN; do
     --box)
       [ "$VERB" = events ] || refuse option-unknown --box
       case "$EVENT_BOX" in to-lane | to-overseer) ;; *) refuse box-invalid "$EVENT_BOX" ;; esac ;;
+    --lock-deadline-ns)
+      case "$VERB:$HOST:$MARK_READ" in
+        pending:0:0 | events:0:0) ;;
+        *) refuse option-unknown "$given" ;;
+      esac
+      case "$LOCK_DEADLINE_NS" in *[!0-9]*) refuse lock-deadline-invalid "$LOCK_DEADLINE_NS" ;; esac
+      [ "${#LOCK_DEADLINE_NS}" -le 19 ] || refuse lock-deadline-invalid "$LOCK_DEADLINE_NS" ;;
     --mark-read)
       [ "$VERB:$ITEM:$EVENT_BOX:$HOST" = events:overseer:to-overseer:0 ] || refuse option-unknown --mark-read
       ;;
@@ -1340,7 +1354,7 @@ lm_locked() ( # FD PATH COMMAND...
     eval "exec $fd<\"\$path\"" 2>"$open_err" ||
       refuse file-unreadable "$path" "$(<"$open_err")"
   fi
-  orch_take_lock "$fd" "$path" 30 2>"$locked_err" ||
+  orch_take_lock "$fd" "$path" 30 "$LOCK_DEADLINE_NS" 2>"$locked_err" ||
     refuse lock-failed "$path" "$(<"$locked_err")"
   trap orch_release_lock EXIT
   "$@"
@@ -1377,7 +1391,8 @@ lm_read_pair() { # OVERSEER_FILE LANE_FILE COMMAND...
       eval "exec $fd</dev/null" || refuse file-unreadable /dev/null
     fi
   done
-  result="$(python3 "$SCRIPT_DIR/lib/lane-mail-store.py" plain-lock "$BOX" "$over" "$lane")" || refuse file-unreadable "$BOX"
+  result="$(python3 "$SCRIPT_DIR/lib/lane-mail-store.py" plain-lock "$BOX" "$over" "$lane" ${LOCK_DEADLINE_NS:+"$LOCK_DEADLINE_NS"})" ||
+    refuse file-unreadable "$BOX"
   if [ -n "$result" ]; then
     IFS=$'\x1f' read -r key value <<<"$result"
     refuse "$key" "$value"

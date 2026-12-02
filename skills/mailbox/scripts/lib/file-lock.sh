@@ -48,16 +48,31 @@ orch_arm_lock_signals() {
   trap 'orch_release_lock; exit 143' TERM
 }
 
+file_lock_ms_left() {
+  # Older macOS Python monotonic_ns() does not share an origin with callers.
+  python3 -I -c 'import sys, time
+now = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+print(max(0, (int(sys.argv[1]) - now) // 1_000_000))' "$1"
+}
+
 # FD is already open on LOCK_FILE at the caller's redirection, which is what
 # flock locks; the mutex arm ignores it and locks the path. Failure to take
 # the lock is a non-zero return the caller reports — never an unguarded write.
-orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS
-  local fd="$1" lock_file="$2" wait_s="$3" tries=0 limit
+orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
+  local fd="$1" lock_file="$2" wait_s="$3" deadline="${4:-}" tries=0 limit left_ms sleep_s=0.1
+  if [ -n "$deadline" ]; then
+    left_ms="$(file_lock_ms_left "$deadline")" || return 1
+    printf -v wait_s '%d.%03d' "$((left_ms / 1000))" "$((left_ms % 1000))"
+  fi
   if command -v flock >/dev/null 2>&1; then
-    flock -w "$wait_s" "$fd"
+    if [ -n "$deadline" ]; then
+      LC_ALL=C flock -w "$wait_s" "$fd"
+    else
+      flock -w "$wait_s" "$fd"
+    fi
     return
   fi
-  limit=$((wait_s * 10))
+  [ -n "$deadline" ] || limit=$((wait_s * 10))
   # Armed before the loop, never after it wins: recording the directory before
   # mkdir would let a losing contender rmdir the winner's mutex, and arming
   # after the win leaves a signal in that window holding the lock for good.
@@ -77,13 +92,23 @@ orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS
   # included, and the mutex outlives it.
   orch_arm_lock_signals
   trap orch_release_lock EXIT
-  while ! mkdir -- "$lock_file.d" 2>/dev/null; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge "$limit" ]; then
-      file_lock_message lock-timeout "$@" >&2
-      return 1
+  while :; do
+    if mkdir -- "$lock_file.d" 2>/dev/null; then
+      ORCH_LOCK_MUTEX_DIR="$lock_file.d"
+      return 0
     fi
-    sleep 0.1
+    if [ -n "$deadline" ]; then
+      left_ms="$(file_lock_ms_left "$deadline")" || return 1
+      [ "$left_ms" -gt 0 ] || break
+      [ "$left_ms" -le 100 ] || left_ms=100
+      printf -v sleep_s '0.%03d' "$left_ms"
+      LC_ALL=C sleep "$sleep_s"
+    else
+      tries=$((tries + 1))
+      [ "$tries" -lt "$limit" ] || break
+      sleep "$sleep_s"
+    fi
   done
-  ORCH_LOCK_MUTEX_DIR="$lock_file.d"
+  file_lock_message lock-timeout "$@" >&2
+  return 1
 }
