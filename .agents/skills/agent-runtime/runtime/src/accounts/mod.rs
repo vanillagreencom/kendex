@@ -25,13 +25,10 @@
 //! end the provider's stated day overrides, are reported lines, never a
 //! silent absence. An account `AGENT_RUNTIME_ACCOUNT_EXCLUDE`
 //! names is measured like any other and refused by that word for every
-//! choice, a lane's or an overseer's, and for every read of a named
-//! account the runtime makes on its own to place or resume work on it,
-//! from this machine's listing, a provider's rows or the owner's
-//! statement: the exclusion keeps work from moving onto the owner's
-//! accounts unasked. A read named at an entry point ([`Naming::Person`])
-//! judges its room whoever runs it, and a controller's question about its
-//! own account reads its figures.
+//! choice, a lane's or an overseer's, from this machine's listing, a
+//! provider's rows or the owner's statement; what a read of a named
+//! account answers for it is [`Naming`]'s. A controller's question about
+//! its own account reads its figures.
 //! Both kinds of account kept from workers read `reserve` to a reader.
 //!
 //! A listing that could not be read whole admits nothing: no pick, and a
@@ -232,9 +229,8 @@ pub struct AccountRow {
     pub limit_resets: Vec<LimitReset>,
     /// The machine's own stated end for this account.
     pub retire: Option<String>,
-    /// Whether `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names the account: the judge
-    /// refuses it by that word in every form but a read named at an entry
-    /// point ([`Naming::Person`]).
+    /// Whether `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names the account: every
+    /// choice refuses it, and a named read as its [`Naming`] says.
     pub excluded: bool,
     /// Whether the owner configured the account (`AGENT_RUNTIME_ACCOUNT_DIRS`, a
     /// provider's row, a stated pool): the chooser picks among these alone,
@@ -1226,20 +1222,21 @@ pub enum ProviderKey {
     Refused { status: String, reason: String },
 }
 
-/// Who names the account a `--lane` pick judges. The owner's exclusion
-/// keeps work from moving onto the owner's accounts unasked, so the
-/// runtime's own read of a lane's recorded account, to resume or relaunch
-/// it, refuses an excluded account as a choice does; an account named at
-/// an entry point is asked for, so that read judges its room.
+/// Who names the account a `--lane` pick judges, and so what
+/// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` answers for it. The exclusion keeps work
+/// from moving onto the owner's accounts unasked; the runtime's own read is
+/// not asked for, and an account named at an entry point is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Naming {
-    /// The runtime's own read, to place or resume work: the owner's
-    /// exclusion refuses the account.
+    /// The runtime's own read of an account it places or resumes work on:
+    /// the owner's exclusion refuses the account, `excluded`, whatever its
+    /// room, as the request's `--exclude-lane` does.
     Judge,
     /// A read named at an entry point (`accounts pick --account` given,
     /// orch's `lane pick --lane` and a launch's `judge_account`), whoever
-    /// runs it, the turn-end account mark among them: only the request's
-    /// `--exclude-lane` refuses it.
+    /// runs it, the turn-end account mark among them: the owner's exclusion
+    /// does not refuse it, so it is judged on its room, and only the
+    /// request's `--exclude-lane` refuses it.
     Person,
 }
 
@@ -2046,9 +2043,9 @@ pub enum PickAnswer {
         source: EndSource,
     },
     /// Exit 3 of `--lane`: `--exclude-lane` names the account, or
-    /// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` does and the read is the runtime's
-    /// own ([`Naming::Judge`]). Its word refuses it, whatever its room, as a retired
-    /// one is refused; the record's `verdict` is `excluded`.
+    /// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` does and the read's [`Naming`] refuses
+    /// it. Its word refuses it, whatever its room, as a retired one is
+    /// refused; the record's `verdict` is `excluded`.
     Excluded(Judged),
     /// Exit 5 of `--lane`: nothing measured the named account, a grant pool
     /// no reading covers among them ([`unmeasured_row`]).
@@ -2598,8 +2595,8 @@ pub fn judge_one(
 /// seat ranked as any account is; the first is the lane. With `lane` named,
 /// that one row is judged alone: one `--exclude-lane` names is refused by
 /// its word, `excluded`, as a retired one is, whatever was read of it, and
-/// so is one `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names unless `naming` is
-/// [`Naming::Person`], which judges it on its room; a Pi root on
+/// so is one `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names where `naming` refuses it
+/// ([`Naming`]); a Pi root on
 /// a grant pool that no row holds is judged on the row nothing measured
 /// ([`unmeasured_row`]), `unmeasured`, and so is one on a model whose
 /// provider nothing bills where the request carries Pi's read of its key
@@ -2805,8 +2802,8 @@ fn fallback(
 }
 
 /// A `--lane` pick's answer for `row`: `excluded` where the request
-/// leaves it out by name, the owner's exclusion only on the runtime's own
-/// read ([`Naming::Judge`]), else [`named_answer`] on its one judgement.
+/// leaves it out by name or `naming` refuses the owner's exclusion
+/// ([`Naming`]), else [`named_answer`] on its one judgement.
 fn named(
     row: &AccountRow,
     req: &PickRequest,

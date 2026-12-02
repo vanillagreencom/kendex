@@ -51,8 +51,7 @@ pub enum Close {
 /// judge as the runtime's own read (`Naming::Judge`), with the lane's own
 /// charge left out, so an account that cannot take the lane refuses before
 /// the close retires anything: with the launch's keys, and for an account
-/// the owner excludes with `account-excluded`, which a launch naming that
-/// account by hand does not meet; then the
+/// the owner excludes with `account-excluded`; then the
 /// record's own relaunch on that account and the start brief, which
 /// continues from the item's standing handoff, retiring the predecessor on
 /// the `restart-recovery` ground; on a lane such a close already left

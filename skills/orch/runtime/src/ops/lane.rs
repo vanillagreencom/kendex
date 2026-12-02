@@ -1085,7 +1085,7 @@ fn no_live_harness(lane: &Lane, ids: &Identities) -> Result<()> {
 /// launch that asks (`judge_account`) and names an account `agent-runtime
 /// accounts` measures is judged on that account's projection through the accounts
 /// judge as a person's pick by name ([`Naming::Person`]), since the request
-/// names the account by hand, so the owner's exclusion does not refuse it;
+/// names the account by hand;
 /// under the host the request names, else the fleet's, with the charge of the lane this relaunch replaces, its own
 /// record, left out, since the relaunch takes that record's slot (its
 /// reservation goes with the relaunch patch): a replacement adds no lane.
@@ -1137,10 +1137,10 @@ pub(crate) struct NamedAccount<'a> {
     pub(crate) naming: Naming,
 }
 
-/// [`room`]'s judgement of a named account, the one a relaunch from a
-/// record also asks before it closes anything, as its own read of the
-/// record's account ([`Naming::Judge`]): `Ok` where the launch's own judge
-/// admits the account, else the launch's own refusal.
+/// A named account judged under the caller's `naming`, [`room`] passing
+/// [`Naming::Person`] and a relaunch from a record [`Naming::Judge`]
+/// ([`Naming`] says what each admits): `Ok` where that judgement admits the
+/// account, else its answer as the launch's refusal keys.
 pub(crate) fn named_account_room(
     settings: &crate::settings::Settings,
     path: &Path,

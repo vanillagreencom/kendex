@@ -274,7 +274,7 @@ For a local lane whose session has ended, run the relaunch from the checkout wit
   - Where no handoff record stands for the item, the start brief closes with one sentence: the last session ended without a handoff, so before the next step the worker reads its worktree's Git state and the branch's remote head, settles the last command it saw no result for, and restarts any wait it held.
   - A standing handoff record leaves the sentence out.
 - Before the close, it judges the record's account with the launch's judge, with the lane's own charge left out, as the runtime's own read rather than a person's named one.
-  - An account the owner excludes ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`) refuses `account-unjudged` with `cause=account-excluded`, though a launch request naming it with `judge_account: true` is judged on its room.
+  - An account the owner excludes ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`) refuses `account-unjudged` with `cause=account-excluded`.
   - Any other account is admitted as the launch would admit it.
 - It reaches the controller record's `server_socket`, not the caller's `$TMUX`, and starts a gone server as § Tmux session states.
 - Exit 0 prints `resumed item=[ITEM_KEY] route=resume|fresh account=[DIR|-]`.

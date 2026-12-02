@@ -1022,7 +1022,7 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
                 && named.names_unbilled_provider(native_model.as_deref().unwrap_or_default());
             // An account given names it at this entry point; the default
             // Pi root a request without one judges is the runtime's own
-            // read, so the owner's exclusion refuses it.
+            // read (`accounts::Naming`).
             let naming = if account.is_some() {
                 accounts::Naming::Person
             } else {

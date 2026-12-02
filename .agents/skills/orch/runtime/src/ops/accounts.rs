@@ -806,9 +806,7 @@ fn cloud_repo(
 /// unread required reading is unjudged with the cause. A local lane
 /// can be placed on its local usage and charges when provider occupancy
 /// goes unread. `naming` says who named the account a `--lane` request
-/// judges: a read named at an entry point ([`Naming::Person`]) judges an
-/// account the owner excludes on its room, and the runtime's own
-/// ([`Naming::Judge`]) refuses it.
+/// judges ([`Naming`]).
 #[allow(
     clippy::too_many_arguments,
     reason = "one pick's inputs: the fleet's settings, record and host, the lane's host and the lane it replaces, the request, who named its account and the moment"
