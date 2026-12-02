@@ -1112,6 +1112,13 @@ enum StateOp {
     Inspect {
         #[command(flatten)]
         target: Target,
+        /// The start-controller proof for this tmux pane.
+        #[arg(long, requires_all = ["fleet", "server", "socket"])]
+        start_controller_pane: Option<String>,
+        #[arg(long, requires = "start_controller_pane")]
+        server: Option<u64>,
+        #[arg(long, requires = "start_controller_pane")]
+        socket: Option<String>,
     },
     /// An item's close-out: every entry of the state directory named for
     /// the item leaves but its mailbox and its record's lock file, after one
@@ -1146,6 +1153,12 @@ enum StateOp {
         #[command(flatten)]
         target: Target,
         pointer: Option<String>,
+        /// A bounded view of the fleet for overseer takeover.
+        #[arg(long, value_enum, requires = "fleet", conflicts_with_all = ["pointer", "standing_id"])]
+        view: Option<ops::store::FleetView>,
+        /// The standing instruction with this source id.
+        #[arg(long, requires = "fleet", conflicts_with = "pointer")]
+        standing_id: Option<String>,
     },
     /// Whether the record stands, with its key and path.
     Exists {
@@ -1527,6 +1540,11 @@ enum StandingOp {
         target: Target,
         #[arg(value_name = "FILE")]
         source: PathBuf,
+    },
+    /// Lift elapsed calendar instructions and return the remaining ids and ends.
+    Expire {
+        #[arg(long, required = true)]
+        fleet: bool,
     },
 }
 
@@ -3440,7 +3458,20 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
         fleet: false,
     };
     match op {
-        StateOp::Inspect { target } => Ok(serde_json::to_value(inspect_state(&path_of(&target))?)?),
+        StateOp::Inspect {
+            target,
+            start_controller_pane,
+            server,
+            socket,
+        } => {
+            let path = path_of(&target);
+            if let (Some(pane), Some(server), Some(socket)) =
+                (start_controller_pane, server, socket)
+            {
+                return state::inspect_start(&path, &store::read(&path)?, server, &socket, &pane);
+            }
+            Ok(serde_json::to_value(inspect_state(&path)?)?)
+        }
         StateOp::Init {
             target,
             agent,
@@ -3461,8 +3492,20 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 &fields,
             )?)?)
         }
-        StateOp::Get { target, pointer } => {
-            let doc = store::read(&path_of(&target))?;
+        StateOp::Get {
+            target,
+            pointer,
+            view,
+            standing_id,
+        } => {
+            let path = path_of(&target);
+            let doc = store::read(&path)?;
+            if let Some(view) = view {
+                return Ok(serde_json::json!({"value": store::fleet_view(&path, &doc, view)?}));
+            }
+            if let Some(id) = standing_id {
+                return Ok(serde_json::json!({"value": store::standing_rows(&path, &doc, &id)?}));
+            }
             let pointer = pointer.unwrap_or_default();
             let value = store::get(&doc, &pointer)?;
             Ok(serde_json::json!({"pointer": pointer, "value": value}))
@@ -3728,6 +3771,14 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
             StandingOp::Lift { target, source } => {
                 write(&target, Write::StandingLift { file: source })
             }
+            StandingOp::Expire { fleet } => write(
+                &Target {
+                    file: None,
+                    item: None,
+                    fleet,
+                },
+                Write::StandingExpire,
+            ),
         },
         StateOp::Remove { item, archive } => {
             let env = Env::system()?;

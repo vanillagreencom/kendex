@@ -1460,7 +1460,7 @@ fn launch_holds(doc: &Document, now: u64, technical: bool) -> Vec<String> {
             None | Some(Value::Bool(false)) => {}
             Some(Value::Bool(true)) => {
                 let end = field(row, "end").unwrap_or("unread");
-                if clock::epoch_secs(end).is_some_and(|at| at <= now) {
+                if crate::ops::store::standing_deadline(&row["end"]).is_some_and(|at| at <= now) {
                     continue;
                 }
                 let text = field(row, "text").filter(|text| !text.contains(['/', '\\', '`']));

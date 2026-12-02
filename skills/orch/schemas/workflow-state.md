@@ -272,7 +272,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 | `launch_queue_age` | string[] | `record-overseer-ledger` entry `launch-queue` | The same items in enqueue order, oldest first. |
 | `triaged` | object[] | `record-overseer-ledger` entry `triage` | `{issue, reason, verdict}` per issue the triage verifier judged, `verdict` being `kept` or `canceled`. |
 | `alerts_triaged` | object[] | `record-overseer-ledger` entry `alert-verdict` | `{repo, kind, number, verdict, item, reason}` per security alert judged. |
-| `standing` | object[] | `state standing add`, `state standing lift` | The owner's standing instructions, `{at, id, scope, end, text, holds_launches?}`. |
+| `standing` | object[] | `state standing add`, `state standing lift`, `state standing expire` | The owner's standing instructions, `{at, id, scope, end, text, holds_launches?}`. |
 | `fleet_log` | object[] | `state log append`, and the writers named below | One `{at, kind, item, text}` row per entry ([§ Recording policy](#recording-policy)). |
 
 The members' rules, in the table's order:
@@ -288,6 +288,7 @@ The members' rules, in the table's order:
 - `alerts_triaged`: the watch reports no alert it names.
 - `standing`: `add` appends one row and stamps an absent `at`.
 - `standing`: `lift` replaces the array with the file's and appends one `ruling` row naming the ids that left.
+- `standing`: `expire` removes rows whose UTC date or numeric epoch `end` has elapsed and logs the lifted ids in the same write. It returns the remaining `{id, end}` rows as `result.standing`. `state get --fleet --view standing-ends` reads those fields without a write.
 - `standing`: [communication-modes.md § Recording](../references/communication-modes.md#recording) says when to write a row.
 
 `fleet_log` kinds are `proposal`, `ruling`, `close`, `peer`, `use1`, `cycle`, `token`, `landing-disposed`, `model-switched`, `model-unavailable`, `model-recovery-limit` and `model-recovery-reset`.
@@ -440,7 +441,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 | Record | Readers | Retention |
 |---|---|---|
 | Fleet log rows, `fleet_log[]` | The successor overseer, audits and `orch-runtime report render`. | A row whose `at` is past the retention moves into the prune archive. |
-| Standing instructions, `standing[]` | The successor overseer, through `orch-runtime state get --fleet /standing`, and `orch-runtime report render`. | None: a row leaves when the overseer lifts it. |
+| Standing instructions, `standing[]` | The [successor overseer](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) and `orch-runtime report render`. | A row leaves when the overseer lifts it or expires its date. |
 | Overseer handoff file, `handoffs/OVERSEER-HANDOFF.md` | The successor overseer, at [oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff). | None. |
 | Lane records, `lanes[]` | The watch, the close, the overseer, and every rollup of a lane's times. | Judged by the record's recorded end. |
 | Operation intents, `intents[]` | The watch, the effect journal and detached jobs. | [§ Prune](#prune). |
@@ -501,7 +502,7 @@ The duty removes only these:
 
 - An item's record under the lane-record rules above.
 - An item's record no lane record names, last written past the retention. It stays while it names a linked worktree that stands, by its `worktree` or by its `branch` checked out there.
-- A closed intent row with a readable `completed_at` past the retention, a settled notice and no standing obligations. A lane intent stays while the lane relies on its launch or close, its launch is queued, its relaunch marker stands or another intent for that item remains open. A controller intent stays while the watch baseline refers to its transfer or a controller operation is open or pending. A live handoff caller also keeps its intent. The watch's own settled controller intents follow the controller rules.
+- A closed intent row with a readable `completed_at` past the retention, a settled notice and no standing obligations. A lane intent stays while the lane relies on its launch or close, its launch is queued, its relaunch marker stands or another intent for that item remains open. A controller intent stays while the watch baseline refers to its transfer or a controller operation is open or pending. The start that published the current controller stays for takeover's resume proof. A live handoff caller also keeps its intent. The watch's own settled controller intents follow the controller rules.
 - The removed intent's `intents/[ID].pane`, `intents/[ID].request` and `intents/[ID].job`. The row and all three paths stay while any of those files is within the retention or the job cannot be confirmed gone. A `.notice` belongs to the notice sender.
 - An owner progress report last written past the retention and sent. `report write` keeps its delivery attempt, `MM-DD-HH-MM.notice.json`, beside the report until the owner's notice is sent or none is owed; a report with its attempt standing stays.
 - At the watch's duty only, a scratch entry nothing uses, as [§ Scratch](#scratch) states.
