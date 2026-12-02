@@ -41,7 +41,28 @@ Use the lane's worktree as `[PUBLICATION_CHECKOUT]`. Outside a lane use the main
 
 Bind the result as `[MERGE_REPO_HOST]/[MERGE_REPO_SLUG]`. Split the slug into `[MERGE_REPO_OWNER]` and `[MERGE_REPO_NAME]`. A failed read or empty result stops before any PR read or state write.
 
-Use this repository on every GitHub call for the merge. The `GH_REPO` and `GH_HOST` values are command arguments in the environment, so project settings cannot reselect the repository. Where a runtime request or command names the repository, pass `[MERGE_REPO_SLUG]` in that argument and `GH_HOST="[MERGE_REPO_HOST]"` in its environment.
+Use this repository on every GitHub call for the merge. The `GH_REPO` and `GH_HOST` values are command arguments in the environment, so project settings cannot reselect the repository. Where a runtime request or command names the repository, pass `[MERGE_REPO_SLUG]` in that argument and `env GH_HOST="[MERGE_REPO_HOST]"` before the command.
+
+### Confirm a publication pull request
+
+Read when a caller outside merge-pr supplies a PR number for an early arm or an unarm. Bind the [publication repository](#publication-repository) using that caller's worktree. Verify the PR number and URL against the current-branch read before using the publication repository for the action. Set `[EXPECTED_PR_HEAD]` to the accepted head for an arm, or to an empty value for an unarm.
+
+```bash
+PR_BRANCH=$(.agents/skills/orch/scripts/git-context branch "[WORKTREE_PATH]") &&
+  PR_VIEW=$(.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,url,headRefName,headRefOid,isCrossRepository) &&
+  jq -e --argjson pr [PR_NUMBER] --arg repository "[MERGE_REPO_HOST]/[MERGE_REPO_SLUG]" \
+    --arg branch "$PR_BRANCH" --arg head "[EXPECTED_PR_HEAD]" '
+      .number == $pr and .isCrossRepository == false
+      and $branch != "" and .headRefName == $branch
+      and ($head == "" or .headRefOid == $head)
+      and (.url | type == "string" and test("^https?://")
+        and (sub("^https?://"; "") | ascii_downcase) == (($repository | ascii_downcase) + "/pull/" + ($pr | tostring)))
+    ' <<<"$PR_VIEW"
+```
+
+A failure or a result other than `true` hands the action back before a GitHub mutation. For a confirmed result, use the same host, slug and number for the action and its merge decision.
+
+### List the candidates
 
 ```bash
 env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-list-ready
@@ -160,7 +181,7 @@ Write every stop comment, review request and notice of this workflow in `[ITEM_D
 jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] --arg base "[REVIEW_BASE_CHECKOUT]" --argjson ready false \
   '{op: "verify-review", repo: $repo, pr: $pr, base_checkout: $base, mark_ready: $ready}' \
   > "[ITEM_DIR]/verify-review-request-[STATE_KEY].json"
-GH_HOST="[MERGE_REPO_HOST]" .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-review-request-[STATE_KEY].json"
+env GH_HOST="[MERGE_REPO_HOST]" .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-review-request-[STATE_KEY].json"
 ```
 
 **Ready-head review call.** Before each readiness check, run the merge's review call once on an open ready head. This covers a cloud PR whose lane requested no review.

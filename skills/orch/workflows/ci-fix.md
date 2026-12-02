@@ -86,9 +86,19 @@ If the check stops the edit, take [dev-start.md § Paths ask](dev-start.md#paths
 
 ### 3.1 Direct Fixes
 
-1. For a managed merge with a repository binding, use the caller's `worktree` and `issue_id`. If it supplies no issue worktree, hand back so the caller can route the failure.
-2. Otherwise resolve the pull request's worktree as `[DIR]`. Read its issue with `github.sh pr-issue [PR_NUMBER] --format=text`, then use `.agents/skills/worktree/scripts/worktree exists` and `worktree path` for that issue. Where it is missing, create it with `--pr [PR_NUMBER]`.
-3. On that lookup route, `[WORKTREE_PATH]` is `.agents/skills/orch/scripts/git-context repo-root "[DIR]"`.
+1. A managed merge with a supplied `worktree` can reuse it only where this read prints the registered linked worktree and its branch matches the pinned PR head. Bind `[CALLER_WORKTREE]` from the caller and `[MAIN_REPO_ROOT]` from `git-context common-root .`.
+
+   ```bash
+   CI_WORKTREE=$(.agents/skills/orch/scripts/git-context lane-worktree "[CALLER_WORKTREE]" "" "[MAIN_REPO_ROOT]") &&
+     [ -n "$CI_WORKTREE" ] &&
+     CI_BRANCH=$(.agents/skills/orch/scripts/git-context branch "$CI_WORKTREE") &&
+     PR_BRANCH=$(env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefName --jq .headRefName) &&
+     [ -n "$CI_BRANCH" ] && [ "$CI_BRANCH" = "$PR_BRANCH" ] &&
+     printf '%s\n' "$CI_WORKTREE"
+   ```
+
+2. With no reusable worktree, resolve the pull request's worktree as `[DIR]`. Read its issue with `github.sh pr-issue [PR_NUMBER] --format=text`, then use `.agents/skills/worktree/scripts/worktree exists` and `worktree path` for that issue. Where it is missing, create it with `--pr [PR_NUMBER]`. Use the caller's repository pin for these GitHub reads where supplied. If the issue lookup or worktree resolution cannot identify a linked PR worktree, hand back before any edit.
+3. Bind `[WORKTREE_PATH]` from the proved worktree in step 1 or `.agents/skills/orch/scripts/git-context repo-root "[DIR]"` in step 2. Require the lookup route to return a linked worktree with `git-context lane-worktree "[WORKTREE_PATH]" "" "[MAIN_REPO_ROOT]"` before any fix uses it. An empty or failed result hands back.
 4. Take [§ Edit bounds](#edit-bounds) before applying the fix. Commit and push after the edit passes that check:
 
 ```bash

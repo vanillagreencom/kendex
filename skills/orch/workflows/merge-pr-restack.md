@@ -15,7 +15,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 - Skip step 3 and the pull-request proof and merge steps.
 - A failed restack, validation or transport hands back without a completion notice.
 
-1. **Unarm the PR before any push.** Use the caller's `[MERGE_REPO_SLUG]`. If it is absent, read it by merge-pr.md § 1's publication repository from the checkout whose PR the caller names.
+1. **Unarm the PR before any push.** Use the host, slug and number that merge-pr already bound for this PR. For a caller outside merge-pr, take [Confirm a publication pull request](merge-pr.md#confirm-a-publication-pull-request) for this number and the caller's checkout before proceeding.
 
    - Read its node id and live arm with `env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json id,autoMergeRequest`.
    - Where `autoMergeRequest` is set, first disable auto-merge with `github.sh merge-queue-mutation disablePullRequestAutoMerge [PR_NODE_ID]` under the same repository and host environment as the read.

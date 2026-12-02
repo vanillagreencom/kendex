@@ -21,7 +21,7 @@ The wait is the runtime's `verify-pr` operation over the PR's current head. Run 
 jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
   '{op: "verify-pr", repo: $repo, pr: $pr, required_only: true}' \
   > "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
-GH_HOST="[MERGE_REPO_HOST]" [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
+env GH_HOST="[MERGE_REPO_HOST]" [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
 ```
 
 `[CI_PENDING_COUNT]` and `[MERGE_RETRY_COUNT]` start at `0` for `[PREPARED_HEAD]`. A re-entry on the same head keeps both.

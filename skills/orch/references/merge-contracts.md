@@ -42,7 +42,7 @@ Read when a merge call exits `75`: the direct attempt of [merge-attempt.md](merg
 An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter launch](waiter-launch.md), under every gate mode:
 
 ```bash
-GH_HOST="[MERGE_REPO_HOST]" [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime queue-watch --item [STATE_KEY] --repo [MERGE_REPO_SLUG] --pr [PR_NUMBER] --poll 180 --max-wait 540
+env GH_HOST="[MERGE_REPO_HOST]" [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime queue-watch --item [STATE_KEY] --repo [MERGE_REPO_SLUG] --pr [PR_NUMBER] --poll 180 --max-wait 540
 ```
 
 - Keep the `--max-wait` budget above `QUEUE_WAIT_ARM_GRACE` ([settings.md § Review and CI](settings.md#review-and-ci)).
@@ -173,7 +173,8 @@ Read when a head is about to re-enter the merge queue after a red merge-group ru
 
 ### Steps
 
-1. Run `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → merge-pr.md § 5 step 1` with context `worktree`, `lifecycle: "managed"`, `issue_id`, `merge_repo_slug` and `merge_repo_host`. Use the publication repository's slug and host.
+1. Run `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → merge-pr.md § 5 step 1` with context `lifecycle: "managed"`, `issue_id`, `merge_repo_slug` and `merge_repo_host`. Use the publication repository's slug and host.
+   - Supply `worktree` only if § 4 found an issue worktree. When § 4 fell back to the main checkout, omit `worktree` so ci-fix can resolve or create the PR's worktree.
    - A foreign PR in a lane has no issue worktree. Hand the failure back before calling ci-fix.
    - For a queue ejection, the failing run is the merge-group run (event `merge_group`), not necessarily the PR-head run.
    - Find it through the ejection's `failed_checks[].url`, which names each failed check's run, or through `gh run list --event merge_group --limit 10` in the publication repository.
