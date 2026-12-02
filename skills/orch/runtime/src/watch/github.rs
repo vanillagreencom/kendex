@@ -1209,19 +1209,13 @@ pub fn register(
     reason = "one fleet snapshot supplies the GitHub inventories and alert verdicts. A lane's pending pull request is written through the guarded store transition"
 )]
 fn load_fleet(path: &Path) -> Result<(Vec<Lane>, Vec<Value>)> {
-    let mut snapshot = state::load(path)?.ok_or_else(|| {
+    let snapshot = state::load(path)?.ok_or_else(|| {
         Error::Runtime(agent_runtime::Error::RecordMissing {
             path: path.to_path_buf(),
         })
     })?;
-    let alerts = snapshot.doc.shift_remove("alerts_triaged");
-    let lanes = snapshot.into_fleet_matching(path, |_| false)?.lanes;
-    let verdicts = match alerts {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(rows)) => rows,
-        Some(other) => vec![other],
-    };
-    Ok((lanes, verdicts))
+    let fleet = snapshot.into_fleet_matching(path, |_| false)?;
+    Ok((fleet.lanes, fleet.alert_verdicts))
 }
 
 /// The pass: the reads, under a sign-in this pass may renew once. A sign-in

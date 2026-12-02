@@ -479,6 +479,54 @@ fn standing_bot_fix(baseline: &Baseline) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// A grouped update belongs to one item only when the last readable link
+/// inventory and every open alert's filed verdict agree. The watch keeps
+/// its last bot-fix rows through an outage for display, so an unread source
+/// cannot authorize a takeover.
+pub(crate) fn owns_fix(
+    baseline: &Baseline,
+    verdicts: &[Value],
+    repo: &str,
+    pull: u64,
+    item: &str,
+) -> bool {
+    let alerts_source = format!("{repo}/dependabot");
+    let links_source = format!("{repo}/dependabot-prs");
+    if baseline.rows.iter().any(|row| {
+        row.kind == UNREAD_ROW
+            && [TOKEN_SOURCE, VERDICT_SOURCE, &alerts_source, &links_source]
+                .iter()
+                .any(|source| row.identity.eq_ignore_ascii_case(source))
+    }) {
+        return false;
+    }
+    let key = format!("{repo}#{pull}");
+    let Some(link) = baseline
+        .rows
+        .iter()
+        .find(|row| row.kind == BOT_FIX_ROW && row.identity.eq_ignore_ascii_case(&key))
+    else {
+        return false;
+    };
+    link.value.split(',').all(|number| {
+        let Ok(number) = number.parse::<u64>() else {
+            return false;
+        };
+        let mut matches = verdicts.iter().filter(|row| {
+            row["repo"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+                && row["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("dependabot"))
+                && row["number"].as_u64() == Some(number)
+        });
+        let names_item =
+            |row: &Value| row["verdict"] == "filed" && row["item"].as_str() == Some(item);
+        matches.next().is_some_and(names_item) && matches.all(names_item)
+    })
+}
+
 /// The verdicts `alerts_triaged` records,
 /// each `<repo>#<kind>/<number>` lowercased; a row naming no repository,
 /// no alert kind or no whole number is the record's `invalid`.

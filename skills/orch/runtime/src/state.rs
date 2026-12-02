@@ -1358,6 +1358,7 @@ pub struct FleetState {
     pub overseer: Option<Overseer>,
     pub fleet_log: Vec<Value>,
     pub triaged: Vec<Value>,
+    pub alert_verdicts: Vec<Value>,
     pub launch_queue: Vec<String>,
     pub intents: Vec<Intent>,
 }
@@ -1401,9 +1402,19 @@ impl FleetState {
             overseer: field(path, doc, "controller")?,
             fleet_log: field(path, doc, "fleet_log")?.unwrap_or_default(),
             triaged: field(path, doc, "triaged")?.unwrap_or_default(),
+            alert_verdicts: alert_verdicts(doc).to_vec(),
             launch_queue: field(path, doc, "launch_queue")?.unwrap_or_default(),
             intents: intents()?,
         })
+    }
+}
+
+/// Preserve a malformed ledger as evidence for the watch's unread report.
+pub(crate) fn alert_verdicts(doc: &Document) -> &[Value] {
+    match doc.get("alerts_triaged") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(rows)) => rows,
+        Some(other) => std::slice::from_ref(other),
     }
 }
 

@@ -4937,6 +4937,7 @@ mod tests {
             overseer: None,
             fleet_log: Vec::new(),
             triaged: Vec::new(),
+            alert_verdicts: Vec::new(),
             launch_queue: Vec::new(),
             intents: Vec::new(),
         };
@@ -5680,6 +5681,7 @@ mod tests {
             overseer: None,
             fleet_log: Vec::new(),
             triaged: Vec::new(),
+            alert_verdicts: Vec::new(),
             launch_queue: Vec::new(),
             intents: Vec::new(),
         };

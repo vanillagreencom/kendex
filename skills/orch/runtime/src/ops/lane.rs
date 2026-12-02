@@ -1483,6 +1483,7 @@ fn queued_launch_check(
         launch: admission::Launch::First(checkout),
         read_only,
         heartbeat: Some(reads),
+        alert_verdicts: &fleet.alert_verdicts,
     };
     admission::judge_launch(
         path,
@@ -1681,12 +1682,16 @@ pub(super) fn launch_lane(
         launch: admission::Launch::First(Path::new(&r.mail_root)),
         read_only,
         heartbeat: None,
+        alert_verdicts: &[],
     };
     let (mut judged, checkout_common) = match admission::judge_launch(
         path,
         &lanes,
         &intents,
-        &candidate,
+        &Admission {
+            alert_verdicts: state::alert_verdicts(doc),
+            ..candidate
+        },
         relaunch.map(|index| &lanes[index]),
         env,
         host,
