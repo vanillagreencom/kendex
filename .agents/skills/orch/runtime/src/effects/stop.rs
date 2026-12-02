@@ -16,6 +16,7 @@
 //! on only through its own recorded set. Also the close cells of the
 //! reconcile matrix.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use agent_runtime::controller::Overseer;
@@ -28,10 +29,11 @@ use super::lane_operation::{BranchKept, KeptBranch, LaneOperation, Unread, Workt
 use super::{Run, Target, fleet, lane_for_intent, launch_intent_of, pane_harness, read_intent};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::state::{CloseGround, CloseKind, CloseMail, Lane, LaneMembers, TerminalVerdict};
-use crate::watch::hosted::{self, Asked, HostClosed};
+use crate::state::{
+    CloseGround, CloseKind, CloseMail, DoneSandbox, Lane, LaneMembers, TerminalVerdict,
+};
+use crate::watch::hosted::{self, Asked, HostClosed, HostOwnership};
 use crate::watch::lanes::{self, LaneState};
-use crate::watch::mail::ClosingMail;
 use agent_runtime::effects::{
     EffectOutcome, Foreground, Identity, Observed, ProcessRead, ProcessReading, Reading, State,
     Stop, Word,
@@ -54,10 +56,22 @@ fn remove_local_grant_files(lane: &Lane, seat_view: Option<&Path>) -> Result<()>
 
 /// `stale` is what the reconcile of the same request already read stale,
 /// counted no second time here.
-pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Result<EffectOutcome> {
+pub(super) fn stop_effect(
+    run: &Run,
+    intent_id: &str,
+    stale: &[Identity],
+    done_sandbox: Option<hosted::ListedSandbox>,
+) -> Result<EffectOutcome> {
     let (lane, item) = lane_for_intent(run.engine.path, intent_id)?;
     let intent = read_intent(run.engine.path, intent_id)?;
     let members = LaneMembers::of(run.engine.path, &intent)?;
+    if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
+        let mut reads = run.close_reads.clone();
+        if let Some(sandbox) = done_sandbox {
+            reads.sandbox = Some(Ok(Some(sandbox)));
+        }
+        return done_close(run, &intent, &lane, target, reads);
+    }
     let overseer = fleet(run.engine.path)?.overseer;
     let launch = launch_intent_of(run.engine.path, &item)?;
     let harness = pane_harness(run.engine.path, &lane, launch.as_ref())?;
@@ -80,7 +94,7 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
         ground: members.close.as_ref(),
         cycle: members.cycle.as_ref().map(|row| &row.cycle),
         overseer: overseer.as_ref(),
-        prior: intent.observation.as_ref(),
+        mail_guard: members.mail_guard == Some(true),
     };
     // A lane whose stamp or launch keys are not the intent's is a moved lane
     // (the one judgement the store applies too): before any signal the close
@@ -88,6 +102,9 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
     // and never acts on the new session.
     if operation.lane_moved(&lane) {
         return moved_lane(run, operation, close.overseer, close.observed(json!({})));
+    }
+    if let Err(cause) = operation.restore_mail_power(&lane)? {
+        return Ok(close.hold(operation, json!({"mail_power_restore": cause})));
     }
     // The worktree's validation runs and the worktree itself are owed from
     // the close's start, acquired before the first signal, except under a
@@ -200,6 +217,277 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
     }
 }
 
+fn note_mail_unread(observation: &mut Value, unread: &Unread) {
+    observation["mail"] = json!("unread");
+    observation["cause"] = json!(unread.to_string());
+}
+
+fn note_mail_guard_refusal(observation: &mut Value, unread: &Unread) {
+    note_mail_unread(observation, unread);
+    match unread {
+        Unread::Busy { step } => {
+            observation["mail_guard_refusal"] = json!(hosted::BUSY);
+            observation["mail_step"] = json!(step);
+        }
+        Unread::Failed { cause } | Unread::Stopped { cause, .. } | Unread::Gone { cause } => {
+            observation["mail_guard_refusal"] = json!("mail-read-failed");
+            observation["mail_detail"] = json!(cause);
+        }
+    }
+}
+
+fn restore_power(
+    operation: &mut LaneOperation,
+    lane: &Lane,
+    observation: &mut Value,
+) -> Result<bool> {
+    match operation.restore_mail_power(lane)? {
+        Ok(()) => Ok(true),
+        Err(cause) => {
+            observation["mail_power_restore"] = json!(cause);
+            Ok(false)
+        }
+    }
+}
+
+fn hosted_absent(lane: &Lane, observation: &mut Value) {
+    observation["host_close"] = json!(format!("closed=absent item={}", lane.item));
+}
+
+/// One provider teardown for both a session close and a retry of a
+/// settled lane. Preserve the mailbox and map the provider's receipt here.
+fn hosted_teardown(
+    operation: &mut LaneOperation,
+    lane: &Lane,
+    asked: FailedLaunchClose,
+    observation: &mut Value,
+    merged: bool,
+    landed: bool,
+) -> Result<bool> {
+    let proof = match &asked {
+        FailedLaunchClose::Absent => {
+            hosted_absent(lane, observation);
+            operation.set_mail_power(None)?;
+            return Ok(true);
+        }
+        FailedLaunchClose::Unstarted(proof) => Some(proof),
+        FailedLaunchClose::Ordinary(root) => {
+            if lane.close_mail() == CloseMail::Read {
+                match operation.last_mail(lane, root.as_deref())? {
+                    Ok(Some(mail)) => observation["mail"] = json!(mail),
+                    Ok(None) => {}
+                    Err(Unread::Gone { .. }) => {
+                        hosted_absent(lane, observation);
+                        operation.set_mail_power(None)?;
+                        return Ok(true);
+                    }
+                    Err(unread) => {
+                        note_mail_unread(observation, &unread);
+                        return Ok(false);
+                    }
+                }
+            }
+            None
+        }
+    };
+    match operation.host_close(lane, merged, landed, proof)? {
+        Ok(HostClosed::Closed { line }) => {
+            observation["host_close"] = json!(line);
+            operation.set_mail_power(None)?;
+            Ok(true)
+        }
+        Ok(HostClosed::Refused { path, cause }) => {
+            observation["host_close"] = json!("refused");
+            observation["path"] = json!(path);
+            observation["cause"] = json!(cause);
+            Ok(false)
+        }
+        Err(Asked::Failed(cause)) => {
+            observation["host_close"] = json!("failed");
+            observation["cause"] = json!(cause);
+            Ok(false)
+        }
+        Err(Asked::Unknown(cause)) => {
+            observation["host_close"] = json!("unanswered");
+            observation["cause"] = json!(cause);
+            Ok(false)
+        }
+    }
+}
+
+pub(super) type HostListings = BTreeMap<String, std::result::Result<String, String>>;
+
+/// Observe a settled attempt without dispatching provider effects. A
+/// foreground repeat can take the same matching row into its own effect.
+fn reconcile_done(
+    run: &Run,
+    intent: &Intent,
+    lane: &Lane,
+    target: &DoneSandbox,
+    listings: Option<&mut HostListings>,
+    observed: &mut Option<hosted::ListedSandbox>,
+) -> Result<EffectOutcome> {
+    let operation = LaneOperation::open_close(run, intent, lane)?;
+    if !target.matches(lane) {
+        return Ok(operation.refuse("lane-moved", json!({"item": lane.item})));
+    }
+    let scripts = crate::watch::overseer::scripts_dir(&run.settings.roots.project);
+    let host = hosted::host_of(lane);
+    let read = || hosted::listing(&scripts, host);
+    let fresh;
+    let listing = if let Some(listings) = listings {
+        listings.entry(host.to_owned()).or_insert_with(read)
+    } else {
+        fresh = read();
+        &fresh
+    };
+    match listing
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|listing| hosted::lane_sandbox(listing, lane))
+    {
+        Ok(None) => settle_absent(operation, lane),
+        Ok(Some(sandbox)) => {
+            *observed = Some(sandbox);
+            Ok(operation.hold(reconcile_observation(
+                &lane.item,
+                json!({"close_out": "owed"}),
+            )))
+        }
+        Err(cause) => Ok(operation.hold(reconcile_observation(
+            &lane.item,
+            json!({"host_list_read": cause}),
+        ))),
+    }
+}
+
+fn settle_absent(mut operation: LaneOperation, lane: &Lane) -> Result<EffectOutcome> {
+    let mut observation = json!({"item": lane.item});
+    hosted_absent(lane, &mut observation);
+    operation.set_mail_power(None)?;
+    Ok(operation.settle(Word::Confirmed, observation))
+}
+
+/// The explicit close effect for the provider disk of a settled attempt.
+fn done_close(
+    run: &Run,
+    intent: &Intent,
+    lane: &Lane,
+    target: &DoneSandbox,
+    reads: super::lane_operation::CloseReads,
+) -> Result<EffectOutcome> {
+    let mut operation = LaneOperation::open_close(run, intent, lane)?;
+    let item = &lane.item;
+    if !target.matches(lane) {
+        return Ok(operation.refuse("lane-moved", json!({"item": item})));
+    }
+    operation.seed_close_reads(reads);
+    match operation.sandbox(lane) {
+        Ok(None) => return settle_absent(operation, lane),
+        Ok(Some(_)) => {}
+        Err(cause) => return Ok(operation.hold(json!({"host_list_read": cause}))),
+    }
+    if let Err(cause) = operation.restore_mail_power(lane)? {
+        return Ok(operation.hold(json!({"mail_power_restore": cause})));
+    }
+    let caps = match operation.host_capabilities(lane) {
+        Ok(caps) => caps,
+        Err(cause) => {
+            return Ok(operation.hold(json!({"host_close": "capabilities-unread", "cause": cause})));
+        }
+    };
+    let scripts = crate::watch::overseer::scripts_dir(&run.settings.roots.project);
+    let host = hosted::host_of(lane);
+    let asked = if caps.admission {
+        let Some(repo) = lane.repo.as_deref().filter(|repo| !repo.is_empty()) else {
+            return Ok(operation.settle(
+                Word::Failed,
+                json!({"host_close": "ownership-unread", "cause": "repo-unrecorded"}),
+            ));
+        };
+        match hosted::ownership(&scripts, host, item, repo) {
+            Ok(HostOwnership::Absent) => FailedLaunchClose::Absent,
+            Ok(HostOwnership::Started | HostOwnership::Legacy) => FailedLaunchClose::Ordinary(None),
+            Ok(HostOwnership::Unstarted(proof)) => FailedLaunchClose::Unstarted(proof),
+            Ok(HostOwnership::Refused) => {
+                return Ok(operation.settle(
+                    Word::Failed,
+                    json!({"host_close": "ownership-unread", "cause": "host-ownership-unproved"}),
+                ));
+            }
+            Ok(HostOwnership::Foreign(cause)) => {
+                return Ok(operation.settle(
+                    Word::Failed,
+                    json!({"host_close": "ownership-unread", "cause": cause}),
+                ));
+            }
+            Err(cause) => {
+                return Ok(
+                    operation.hold(json!({"host_close": "ownership-unread", "cause": cause}))
+                );
+            }
+        }
+    } else {
+        FailedLaunchClose::Ordinary(None)
+    };
+    let mut observation = json!({"item": item});
+    if matches!(asked, FailedLaunchClose::Ordinary(_)) {
+        match operation.sandbox(lane) {
+            Ok(None) => return settle_absent(operation, lane),
+            Ok(Some(sandbox)) if sandbox.state == "stopped" => {}
+            Ok(Some(_)) => {
+                if !done_writer_ended(&mut operation, lane, caps, &mut observation)? {
+                    return Ok(operation.hold(observation));
+                }
+            }
+            Err(cause) => return Ok(operation.hold(json!({"host_list_read": cause}))),
+        }
+    }
+    match hosted_teardown(&mut operation, lane, asked, &mut observation, false, false) {
+        Ok(true) => return Ok(operation.settle(Word::Confirmed, observation)),
+        Ok(false) => {}
+        Err(cause) => observation["cause"] = json!(cause.to_string()),
+    }
+    restore_power(&mut operation, lane, &mut observation)?;
+    Ok(operation.hold(observation))
+}
+
+/// A Done fleet row can outlive its provider writer. Read the named
+/// harness before teardown and require its provider to prove exit.
+fn done_writer_ended(
+    operation: &mut LaneOperation,
+    lane: &Lane,
+    caps: hosted::Capabilities,
+    observation: &mut Value,
+) -> Result<bool> {
+    let Some(harness) = lane.harness.as_deref().and_then(Harness::parse) else {
+        observation["cause"] = json!("harness-unrecorded");
+        return Ok(false);
+    };
+    if caps.status != hosted::Status::Verb {
+        observation["cause"] = json!("host-status-unsupported");
+        return Ok(false);
+    }
+    match operation.host_status(lane, harness.name()) {
+        Ok(hosted::HostStatus::Exited) => Ok(true),
+        Ok(hosted::HostStatus::Running) => {
+            if !matches!(
+                caps.stop,
+                Some(hosted::StopKind::Verb | hosted::StopKind::Window)
+            ) {
+                observation["cause"] = json!("host-stop-unsupported");
+                return Ok(false);
+            }
+            stop_host_harness(operation, lane, harness.name(), true, observation)
+        }
+        Err(cause) => {
+            observation["host_stop"] = json!("harness-unreadable");
+            observation["cause"] = json!(cause);
+            Ok(false)
+        }
+    }
+}
+
 /// One close in progress: the lane, its recorded harness and the ground the
 /// close stands on.
 struct Close<'a> {
@@ -214,9 +502,7 @@ struct Close<'a> {
     /// The controller record, whose tmux socket the lane's pane is looked
     /// for on before the ambient one, as the close's own read looks.
     overseer: Option<&'a Overseer>,
-    /// What an earlier run of this intent recorded ([`RECEIPTS`]): a repeat
-    /// whose own run reads them gone keeps them.
-    prior: Option<&'a Value>,
+    mail_guard: bool,
 }
 
 impl Close<'_> {
@@ -280,12 +566,8 @@ impl Close<'_> {
         )
     }
 
-    /// Every outcome's observation: the item, and the [`RECEIPTS`] an
-    /// earlier run of the intent recorded that this run did not.
-    fn observed(&self, observation: Value) -> Value {
-        let mut observation = observation;
+    fn observed(&self, mut observation: Value) -> Value {
         observation["item"] = json!(self.item);
-        keep_receipts(&mut observation, self.prior);
         observation
     }
 
@@ -481,53 +763,13 @@ impl Close<'_> {
     /// nothing).
     fn host_stopped(&self, operation: &mut LaneOperation, observation: &mut Value) -> Result<bool> {
         let harness = self.lane.harness.as_deref().unwrap_or_default();
-        let answer = operation.host_stop(self.lane, harness)?;
-        let processes = match read_stop(answer, self.no_landing()) {
-            StopRead::Stopped(processes) => processes,
-            StopRead::Skipped(cause) => {
-                observation["host_stop"] = json!(format!(
-                    "stop-skipped item={} harness={harness} cause={cause}",
-                    self.item
-                ));
-                return Ok(true);
-            }
-            StopRead::Refused(key, fields) => {
-                observation["host_stop"] = json!(key);
-                for (name, value) in fields {
-                    observation[name] = json!(value);
-                }
-                return Ok(false);
-            }
-        };
-        match operation.host_exited(self.lane, harness)? {
-            Ok(true) => {
-                observation["host_stop"] = json!(format!("stopped processes={processes}"));
-                Ok(true)
-            }
-            Ok(false) => {
-                observation["host_stop"] = json!("exit-timeout");
-                observation["processes"] = json!(processes);
-                observation["cause"] = json!("exit-timeout");
-                Ok(false)
-            }
-            Err(cause) => {
-                observation["host_stop"] = json!("pane-read-failed");
-                observation["cause"] = json!(cause);
-                Ok(false)
-            }
-        }
-    }
-
-    /// The lane's last mail, read before the provider's close takes its
-    /// box, where the record's box is read in full ([`Lane::close_mail`]).
-    fn last_mail(
-        &self,
-        operation: &LaneOperation,
-    ) -> std::result::Result<Option<ClosingMail>, Unread> {
-        match self.lane.close_mail() {
-            CloseMail::Read => operation.last_mail(self.lane),
-            CloseMail::AsksOnly | CloseMail::Unread => Ok(None),
-        }
+        stop_host_harness(
+            operation,
+            self.lane,
+            harness,
+            self.no_landing(),
+            observation,
+        )
     }
 
     /// The close of what remains once every process the close names has
@@ -542,96 +784,20 @@ impl Close<'_> {
         mut operation: LaneOperation,
         mut observation: Value,
     ) -> Result<EffectOutcome> {
-        if !self.no_landing()
-            && let Err(cause) = operation.stop_validations(self.lane)?
-        {
-            observation["validate"] = json!("stop-failed");
-            observation["cause"] = json!(cause);
+        let finished = self.finish_resources(&mut operation, &mut observation);
+        if !matches!(finished, Ok(true)) {
+            if let Err(error) = &finished {
+                observation["cause"] = json!(error.to_string());
+            }
+            if restore_power(&mut operation, self.lane, &mut observation)? {
+                finished?;
+                if observation.get("mail_guard_refusal").is_some() {
+                    // No local validations stand for a hosted lane.
+                    let _ = operation.stop_validations(self.lane)?;
+                    return Ok(operation.settle(Word::Failed, self.observed(observation)));
+                }
+            }
             return Ok(self.hold(operation, observation));
-        }
-        // The close-out and worktree release can carry the mailbox into
-        // the main checkout. The lane's credential must leave first.
-        remove_local_grant_files(self.lane, self.seat_view)?;
-        // The item's files leave before the provider's close, so a close
-        // that stops past this point repeats whole, the removal included.
-        let ends_item = self.ground.is_some_and(CloseGround::ends_item);
-        let delivered = self
-            .cycle
-            .and_then(|cycle| cycle["commit"].as_str())
-            .filter(|sha| {
-                !self.no_landing() && sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-        if ends_item || delivered.is_some() {
-            match operation.close_out_files(self.lane, ends_item, delivered)? {
-                Ok(archive) if ends_item => {
-                    observation["item_files"] = json!("removed");
-                    if let Some(archive) = archive {
-                        observation["archive"] = json!(archive.display().to_string());
-                    }
-                }
-                Ok(_) => {}
-                Err(cause) => {
-                    observation["item_files"] = json!("failed");
-                    observation["cause"] = json!(cause);
-                    return Ok(self.hold(operation, observation));
-                }
-            }
-        }
-        if provider_stops(self.ground, self.lane)
-            && !self.host_stopped(&mut operation, &mut observation)?
-        {
-            return Ok(self.hold(operation, observation));
-        }
-        if provider_closes(self.ground, self.lane) {
-            let read = operation.failed_launch_close(self.lane).and_then(|asked| {
-                let mail = match asked {
-                    FailedLaunchClose::Ordinary => self.last_mail(&operation)?,
-                    FailedLaunchClose::Absent | FailedLaunchClose::Unstarted(_) => None,
-                };
-                Ok((asked, mail))
-            });
-            let (asked, mail) = match read {
-                Ok(read) => read,
-                Err(unread) => {
-                    observation["mail"] = json!("unread");
-                    observation["cause"] = json!(unread.to_string());
-                    return Ok(self.hold(operation, observation));
-                }
-            };
-            if let Some(mail) = mail {
-                observation["mail"] = json!(mail);
-            }
-            if matches!(asked, FailedLaunchClose::Absent) {
-                // The ownership read found no sandbox. An unguarded close
-                // could remove a replacement allocated since that read.
-                observation["host_close"] = json!(format!("closed=absent item={}", self.item));
-            } else {
-                let proof = match &asked {
-                    FailedLaunchClose::Unstarted(proof) => Some(proof),
-                    FailedLaunchClose::Ordinary | FailedLaunchClose::Absent => None,
-                };
-                let merged = self.merged(&operation, &mut observation);
-                let landed = self.current_attempt_landed();
-                match operation.host_close(self.lane, merged, landed, proof)? {
-                    Ok(HostClosed::Closed { line }) => observation["host_close"] = json!(line),
-                    Ok(HostClosed::Refused { path, cause }) => {
-                        observation["host_close"] = json!("refused");
-                        observation["path"] = json!(path);
-                        observation["cause"] = json!(cause);
-                        return Ok(self.hold(operation, observation));
-                    }
-                    Err(Asked::Failed(cause)) => {
-                        observation["host_close"] = json!("failed");
-                        observation["cause"] = json!(cause);
-                        return Ok(self.hold(operation, observation));
-                    }
-                    Err(Asked::Unknown(cause)) => {
-                        observation["host_close"] = json!("unanswered");
-                        observation["cause"] = json!(cause);
-                        return Ok(self.hold(operation, observation));
-                    }
-                }
-            }
         }
         let window = operation.engine().close_target_window(self.overseer)?;
         observation["window"] = json!(window.word());
@@ -683,10 +849,98 @@ impl Close<'_> {
         Ok(outcome)
     }
 
-    /// Whether the close ends the lane's item, whose pushed branches it
-    /// then releases: a full close on the tracker's terminal verdict, of a
-    /// sandbox its provider no longer holds, or of a landing the record or
-    /// this close records.
+    /// Check the deferred ask before acting, then finish the resource work
+    /// that can hold the close before the provider tears down its disk.
+    fn finish_resources(
+        &self,
+        operation: &mut LaneOperation,
+        observation: &mut Value,
+    ) -> Result<bool> {
+        let asked = if self.mail_guard {
+            let mut asked = match operation.failed_launch_close(self.lane) {
+                Ok(asked) => asked,
+                Err(unread) => {
+                    note_mail_guard_refusal(observation, &unread);
+                    return Ok(false);
+                }
+            };
+            if let FailedLaunchClose::Ordinary(root) = &asked {
+                match operation.close_ask(self.lane, root.as_deref())? {
+                    Ok(None) => {}
+                    Ok(Some(ask)) => {
+                        observation["mail_guard_refusal"] = json!("ask-unanswered");
+                        observation["cause"] = json!("ask-unanswered");
+                        observation["ask"] = json!(ask);
+                        return Ok(false);
+                    }
+                    Err(Unread::Gone { .. }) => asked = FailedLaunchClose::Absent,
+                    Err(unread) => {
+                        note_mail_guard_refusal(observation, &unread);
+                        return Ok(false);
+                    }
+                }
+            }
+            Some(asked)
+        } else {
+            None
+        };
+        if !self.no_landing()
+            && let Err(cause) = operation.stop_validations(self.lane)?
+        {
+            observation["validate"] = json!("stop-failed");
+            observation["cause"] = json!(cause);
+            return Ok(false);
+        }
+        // The close-out and worktree release can carry the mailbox into
+        // the main checkout. The lane's credential must leave first.
+        remove_local_grant_files(self.lane, self.seat_view)?;
+        // The item's files leave before the provider's close, so a close
+        // that stops past this point repeats whole, the removal included.
+        let ends_item = self.ground.is_some_and(CloseGround::ends_item);
+        let delivered = self
+            .cycle
+            .and_then(|cycle| cycle["commit"].as_str())
+            .filter(|sha| {
+                !self.no_landing() && sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        if ends_item || delivered.is_some() {
+            match operation.close_out_files(self.lane, ends_item, delivered)? {
+                Ok(archive) if ends_item => {
+                    observation["item_files"] = json!("removed");
+                    if let Some(archive) = archive {
+                        observation["archive"] = json!(archive.display().to_string());
+                    }
+                }
+                Ok(_) => {}
+                Err(cause) => {
+                    observation["item_files"] = json!("failed");
+                    observation["cause"] = json!(cause);
+                    return Ok(false);
+                }
+            }
+        }
+        if provider_stops(self.ground, self.lane) && !self.host_stopped(operation, observation)? {
+            return Ok(false);
+        }
+        if !provider_closes(self.ground, self.lane) {
+            return Ok(true);
+        }
+        let asked = match asked {
+            Some(asked) => asked,
+            None => match operation.failed_launch_close(self.lane) {
+                Ok(asked) => asked,
+                Err(unread) => {
+                    note_mail_unread(observation, &unread);
+                    return Ok(false);
+                }
+            },
+        };
+        let merged = self.merged(operation, observation);
+        let landed = self.current_attempt_landed();
+        hosted_teardown(operation, self.lane, asked, observation, merged, landed)
+    }
+
+    /// Whether the close also releases the item's pushed branches.
     fn item_ended(&self) -> bool {
         CloseKind::of(self.ground) == CloseKind::Full
             && (self.ground.is_some_and(CloseGround::ends_item)
@@ -982,31 +1236,56 @@ fn moved_lane(
     Ok(outcome)
 }
 
-/// What a close's run records that its repeat cannot read again: the
-/// local archive of the item's files, which leave in the first run.
-const RECEIPTS: [&str; 1] = ["archive"];
-
-/// A reconciled close's observation: the reconcile's word and the item,
-/// with the [`RECEIPTS`] the intent's earlier run recorded (`prior`), which
-/// the repeated close it hands over to reads.
-fn reconcile_observation(item: &str, observation: Value, prior: Option<&Value>) -> Value {
-    let mut observation = observation;
-    observation["reconcile"] = json!("close");
-    observation["item"] = json!(item);
-    keep_receipts(&mut observation, prior);
-    observation
-}
-
-/// The [`RECEIPTS`] `prior` recorded, on an observation that records none of
-/// its own.
-fn keep_receipts(observation: &mut Value, prior: Option<&Value>) {
-    for key in RECEIPTS {
-        if let Some(kept) = prior.and_then(|p| p.get(key))
-            && observation.get(key).is_none()
-        {
-            observation[key] = kept.clone();
+/// Stop the provider harness and read its exit. The Done route requires
+/// exact exit proof, so an unowned or removed worktree answer cannot pass.
+fn stop_host_harness(
+    operation: &mut LaneOperation,
+    lane: &Lane,
+    harness: &str,
+    require_stop: bool,
+    observation: &mut Value,
+) -> Result<bool> {
+    let answer = operation.host_stop(lane, harness)?;
+    let processes = match read_stop(answer, require_stop) {
+        StopRead::Stopped(processes) => processes,
+        StopRead::Skipped(cause) => {
+            observation["host_stop"] = json!(format!(
+                "stop-skipped item={} harness={harness} cause={cause}",
+                lane.item
+            ));
+            return Ok(true);
+        }
+        StopRead::Refused(key, fields) => {
+            observation["host_stop"] = json!(key);
+            for (name, value) in fields {
+                observation[name] = json!(value);
+            }
+            return Ok(false);
+        }
+    };
+    match operation.host_exited(lane, harness)? {
+        Ok(true) => {
+            observation["host_stop"] = json!(format!("stopped processes={processes}"));
+            Ok(true)
+        }
+        Ok(false) => {
+            observation["host_stop"] = json!("exit-timeout");
+            observation["processes"] = json!(processes);
+            observation["cause"] = json!("exit-timeout");
+            Ok(false)
+        }
+        Err(cause) => {
+            observation["host_stop"] = json!("pane-read-failed");
+            observation["cause"] = json!(cause);
+            Ok(false)
         }
     }
+}
+
+fn reconcile_observation(item: &str, mut observation: Value) -> Value {
+    observation["reconcile"] = json!("close");
+    observation["item"] = json!(item);
+    observation
 }
 
 /// The close cells of the reconcile matrix. The durable set the close
@@ -1021,8 +1300,20 @@ fn keep_receipts(observation: &mut Value, prior: Option<&Value>) {
 /// still holds its set stops and closes nothing; one of a lane moved under
 /// the intent retries on the recorded set alone, stopping its standing
 /// processes by token and closing its own panes.
-pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
+pub(super) fn reconcile_close(
+    run: &Run,
+    intent: &Intent,
+    listings: Option<&mut HostListings>,
+    observed: &mut Option<hosted::ListedSandbox>,
+) -> Result<EffectOutcome> {
     let (lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
+    if let Some(target) = LaneMembers::of(run.engine.path, intent)?
+        .close
+        .as_ref()
+        .and_then(CloseGround::done_sandbox)
+    {
+        return reconcile_done(run, intent, &lane, target, listings, observed);
+    }
     let overseer = fleet(run.engine.path)?.overseer;
     let overseer = overseer.as_ref();
     let mut operation = LaneOperation::open_close(run, intent, &lane)?;
@@ -1035,16 +1326,15 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
             run,
             operation,
             overseer,
-            reconcile_observation(&item, json!({}), intent.observation.as_ref()),
+            reconcile_observation(&item, json!({})),
         );
     }
     let hold = |operation: LaneOperation, observation: Value| {
-        operation.hold(reconcile_observation(
-            &item,
-            observation,
-            intent.observation.as_ref(),
-        ))
+        operation.hold(reconcile_observation(&item, observation))
     };
+    if operation.owes_mail_power() {
+        return Ok(hold(operation, json!({"close_out": "owed"})));
+    }
     // The set's recorded pane as it stands, written on the observation; a
     // pane gone or none stands is what the close judges beside the recorded
     // process's end, a pane present or unobservable settles nothing here.
@@ -1096,10 +1386,8 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
                 .as_ref()
                 .and_then(|launch| launch.seat_view.as_deref()),
         )?;
-        let mut outcome = operation.settle(
-            Word::Confirmed,
-            reconcile_observation(&item, observation, intent.observation.as_ref()),
-        );
+        let mut outcome =
+            operation.settle(Word::Confirmed, reconcile_observation(&item, observation));
         // A recorded handle still standing after every read is the repeated
         // close's to stop: `stop: pending`, built from the set, never from
         // the lane record.

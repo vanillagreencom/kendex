@@ -162,10 +162,10 @@ Each verb, its arguments, and its answer:
   - Stops the sandbox's compute and keeps its disk whole: worktree, harness session store, mailbox and `tmp`.
   - Print exactly `sandbox-stopped item=ID`.
   - `--check` changes nothing and prints `sandbox-stoppable item=ID` where the provider implements `stop-sandbox` and `start` for the item; a provider without the pair exits `2`.
-  - `stop` has already stopped the lane's harness.
+  - A park ends a running harness before it stops compute.
 - `start --item ID`.
   - Brings a sandbox `stop-sandbox` stopped back up on the same disk and prints `sandbox-started item=ID`, also for a sandbox already up, as a relaunch asks of one a close kept up.
-  - It starts no harness: the relaunch's `create --relaunch` follows.
+  - `start` brings up compute without starting a harness. A relaunch asks `create --relaunch` for the target and prefix, then starts the harness through that prefix after any required admission. See [Launch on a provider](#launch-on-a-provider).
   - An item the host holds no sandbox for exits non-zero with `item-unknown item=ID` on stderr, after any provider prefix. The relaunch then asks `create` without `--relaunch` for a fresh sandbox.
 - `admit --item ID --proof PROOF`.
   - Immediately before starting the harness, the launcher submits the proof from its own create or wait. The provider checks it under the teardown lock, records that the instance admitted a start, and returns exit `0` with `admit item=ID proof=P2` for the new generation.
@@ -233,7 +233,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - An `admission=verb` host must admit the proof from that launch's create or wait before the window types the launch line or the detached launch runs the prefix. A refused or unread admission starts no harness.
   - It asks `cat` and `put` for the host files of § Launch on a provider and § Launch record.
   - On a `pane=verb` host it asks `status`, `capture`, `viewer-prefix` and, after a failure, `stop`.
-- The watch asks only of lanes in flight, apart from the heartbeat's list read below.
+- The watch observes lanes in flight. Reconciliation of a held Done close also reads `list` to check provider presence.
   - Each pass reads each host's `capabilities` once and makes one `read-many` per host for the hosted lanes' mailbox files under `<lane root>/tmp/lane-mail/<item>/`.
   - Its lane duty asks `cat`, `touch`, `status` on a `status=verb` host and `capture` on a `pane=verb` host.
   - Before a hosted relaunch it asks `stop`.
@@ -244,9 +244,10 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
 - `lane-mail` reads a hosted mailbox through `cat`, `touch` and `list`, and writes a hosted lane's mailbox through `append`.
   - A hosted peer send or ask asks `capabilities` before it writes. The validated `peer-mail=verb` declaration selects `peer-append`; a line with `files=verb` and no `peer-mail` selects legacy `append`.
   - A failure of the selected verb, an exit `2` included, is reported on that route and never retried through the other verb.
-- The close (`close-lane` request), whose procedure is [lane-reach.md § Lane close](../references/lane-reach.md#lane-close):
-  - It asks `stop`, `cat`, `list` and `close`; a park asks `stop-sandbox --check`, then `stop-sandbox`.
-  - [Lane reach § The answer](../references/lane-reach.md#the-answer) defines the failed launches whose full close asks `ownership` before it can skip the mailbox read.
+- The close (`close-lane` and `close-owned-resources` requests), whose procedure is [lane-reach.md § Lane close](../references/lane-reach.md#lane-close):
+  - It asks `stop`, `cat`, `list` and `close`. A park asks `stop-sandbox --check`, then `stop-sandbox`.
+  - A full close can ask `start` when a mailbox read fails and a `park=verb` provider lists its sandbox as stopped. If teardown does not complete, the close tries to restore stopped compute with `stop-sandbox`.
+  - The reply when restoration fails and the `ownership` reads for failed launches and hosted `done` records are covered in [Lane reach § The answer](../references/lane-reach.md#the-answer).
   - A Copilot lane on a `pane=verb` host is first sent `C-c` and `/exit` through `send`.
   - A Copilot lane on a `pane=local` host gets them in its window after the close transition, then is asked `stop` and `status`.
 - The account listing asks `accounts`.

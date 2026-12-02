@@ -37,8 +37,8 @@ use super::{
 use crate::error::{Error, Result, RetiredEnd, WalledWindow};
 use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY};
 use crate::state::{
-    self, CloseGround, CloseKind, FleetState, Lane, LaneMembers, LaneStatus, ModelClass,
-    Reservation, Selection, TerminalVerdict,
+    self, CloseGround, CloseKind, DoneSandbox, FleetState, Lane, LaneMembers, LaneStatus,
+    ModelClass, Reservation, Selection, TerminalVerdict,
 };
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest};
 use agent_runtime::intent::Intent;
@@ -516,6 +516,12 @@ pub struct CloseIdentity {
     pub tracker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The done attempt seen by the close-lane preflight. Only an internal
+    /// request can carry it into the transition.
+    #[serde(skip)]
+    pub(crate) done_sandbox: Option<DoneSandbox>,
+    #[serde(skip)]
+    pub(crate) mail_guard: bool,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -2212,6 +2218,48 @@ pub(super) fn close_owned_resources(
         .ok_or_else(|| Error::LaneMissing {
             item: r.item.clone(),
         })?;
+    if let Some(target) = r
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.done_sandbox.as_ref())
+    {
+        if !target.matches(&lane) {
+            return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+        }
+        // A launch that already won cannot be superseded by a Done retry.
+        // Persisting the close on this snapshot bars a later launch until
+        // its provider teardown is confirmed.
+        let open = journal::intents_matching(path, doc, Intent::open)?;
+        let effect = match journal::open_intent(&open, EffectOp::CloseResources, &r.item)? {
+            Some(intent) => {
+                if LaneMembers::of(path, &intent)?
+                    .close
+                    .as_ref()
+                    .and_then(CloseGround::done_sandbox)
+                    != Some(target)
+                {
+                    return Err(
+                        agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
+                    );
+                }
+                Effect::Reconciled { intent }
+            }
+            None => {
+                let mut intent = new_intent(EffectOp::CloseResources, &r.item, env)?;
+                LaneMembers {
+                    lane_since: lane.session_since.clone(),
+                    close: Some(CloseGround::DoneCleanup {
+                        target: target.clone(),
+                    }),
+                    ..LaneMembers::default()
+                }
+                .write(&mut intent.extra)?;
+                push_intent(path, doc, &intent)?;
+                Effect::Persisted { intent }
+            }
+        };
+        return Ok(CloseRequested { lane, effect });
+    }
     if lane.status == LaneStatus::Done {
         return Err(Error::LaneDone {
             item: r.item.clone(),
@@ -2222,7 +2270,7 @@ pub(super) fn close_owned_resources(
     match open_intent(&open, EffectOp::CloseResources, &r.item)? {
         Standing::Clear => {}
         Standing::Same(mut intent) => {
-            landing_on_repeat(path, doc, &mut intent, r)?;
+            update_close_on_repeat(path, doc, &mut intent, r)?;
             return Ok(CloseRequested {
                 lane,
                 effect: Effect::Reconciled { intent },
@@ -2281,6 +2329,10 @@ pub(super) fn close_owned_resources(
     LaneMembers {
         lane_since: lane.session_since.clone(),
         close: Some(ground),
+        mail_guard: r
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.mail_guard.then_some(true)),
         cycle: r.cycle.clone(),
         disposed: r.disposed.clone(),
         box_gap: r.box_gap.clone(),
@@ -2295,9 +2347,8 @@ pub(super) fn close_owned_resources(
     })
 }
 
-/// Attach a missing landing record to the open close. A fresh checklist
-/// check of the same named delivery can also replace or clear its gap.
-fn landing_on_repeat(
+/// Record additional requirements and landing evidence on the open close.
+fn update_close_on_repeat(
     path: &Path,
     doc: &mut Document,
     intent: &mut Intent,
@@ -2314,8 +2365,13 @@ fn landing_on_repeat(
     });
     let box_gap = (members.box_gap.is_none() && r.box_gap.is_some())
         || (same_check && members.box_gap != r.box_gap);
-    if !(cycle || disposed || box_gap) {
+    let mail_guard =
+        members.mail_guard != Some(true) && r.identity.as_ref().is_some_and(|id| id.mail_guard);
+    if !(cycle || disposed || box_gap || mail_guard) {
         return Ok(());
+    }
+    if mail_guard {
+        members.mail_guard = Some(true);
     }
     if cycle {
         members.cycle = r.cycle.clone();
@@ -2642,7 +2698,17 @@ pub(super) fn intent_lane(
         return Ok(IntentTarget::Moved { observed: None });
     };
     let lane = &lanes[index];
-    let since = LaneMembers::of(path, intent)?.lane_since;
+    let members = LaneMembers::of(path, intent)?;
+    if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
+        return Ok(if target.matches(lane) {
+            IntentTarget::Current { index }
+        } else {
+            IntentTarget::Moved {
+                observed: Some(lane.status),
+            }
+        });
+    }
+    let since = members.lane_since;
     let recorded = intent.obligations.as_ref().map(|record| PrincipalKeys {
         since: since.clone(),
         keys: record.principal_keys(Role::Harness),
@@ -3142,6 +3208,18 @@ pub(super) fn record_close_outcome(
     recorded: &mut TargetMoved,
 ) -> Result<()> {
     let members = LaneMembers::of(path, intent)?;
+    if members
+        .close
+        .as_ref()
+        .and_then(CloseGround::done_sandbox)
+        .is_some()
+    {
+        if r.outcome == Outcome::Confirmed {
+            sandbox_ended(lane_doc_mut(path, doc, index)?);
+            recorded.lane = Some(Box::new(lane_at(path, doc, index)?));
+        }
+        return Ok(());
+    }
     // The stop effect reports timeout_pid. Reconciliation replaces the
     // observation, so keep the timeout on the intent that owns this slot.
     if intent.extra.get(WALL_STOP_TIMED_OUT).is_none()
@@ -3216,6 +3294,7 @@ pub(super) fn record_close_outcome(
                     row["reason"] = json!(reason);
                     row["source"] = json!(source);
                 }
+                Some(CloseGround::DoneCleanup { .. }) => unreachable!("handled above"),
                 Some(
                     CloseGround::Exited | CloseGround::Terminal { .. } | CloseGround::Ended { .. },
                 )
@@ -3256,7 +3335,12 @@ pub(super) fn record_close_outcome(
                             row["disposition"] = json!("ended");
                             row["source"] = json!(source);
                         }
-                        Some(CloseGround::Exited | CloseGround::NoLanding { .. }) | None => {}
+                        Some(
+                            CloseGround::Exited
+                            | CloseGround::NoLanding { .. }
+                            | CloseGround::DoneCleanup { .. },
+                        )
+                        | None => {}
                     }
                 }
             }
@@ -4686,6 +4770,44 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn done_sandbox_cleanup_cannot_cross_a_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let item = "KEN-4468";
+        let mut row = record(item, "done", None);
+        row["host"] = json!("provider");
+        row["repo"] = json!("o/r");
+        fleet_with(&path, &[row.clone()]);
+        let Request::CloseOwnedResources(mut cleanup) = close(item) else {
+            panic!("a close request");
+        };
+        cleanup.identity = Some(CloseIdentity {
+            done_sandbox: DoneSandbox::read(&lane(&path, item)),
+            ..CloseIdentity::default()
+        });
+        let cleanup = Request::CloseOwnedResources(cleanup);
+
+        run(&path, &launch(item)).unwrap();
+        let launched = object(&path);
+        assert_eq!(run(&path, &cleanup).unwrap_err().key(), "lane-moved");
+        assert_eq!(object(&path), launched);
+
+        let mut replacement = row.clone();
+        replacement["session_since"] = json!("2026-01-29T15:20:00Z");
+        fleet_with(&path, &[replacement]);
+        let relaunched = object(&path);
+        assert_eq!(run(&path, &cleanup).unwrap_err().key(), "lane-moved");
+        assert_eq!(object(&path), relaunched);
+
+        fleet_with(&path, &[row]);
+        let intent = intend(&path, &cleanup);
+        let closing = object(&path);
+        assert_eq!(run(&path, &launch(item)).unwrap_err().key(), "intent-open");
+        assert_eq!(object(&path), closing);
+        assert_eq!(intend(&path, &cleanup), intent, "a retry keeps the cleanup");
     }
 
     /// A close asked for on a lane whose harness read gone persists its

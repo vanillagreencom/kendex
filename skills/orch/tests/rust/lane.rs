@@ -5227,9 +5227,10 @@ fn a_close_refuses_each_read_that_does_not_answer_by_its_key() {
     }
 }
 
-/// The records a close ends by what they already are: a done record
-/// answers `closed` and asks nothing; `terminal-state` answers the
-/// tracker's word alone, for a record parked on its own ask too, which
+/// The records a close ends by what they already are: a hosted done record
+/// answers `closed` after checking its provider's listing for a leftover
+/// sandbox; `terminal-state` answers the tracker's word alone, for a record
+/// parked on its own ask too, which
 /// waits on no pull request; a stopped or parked record's full close on a
 /// terminal item is the provider's close alone, with no stop and a stopped
 /// one's last mail read from its host before it; a parked record's close,
@@ -5259,7 +5260,7 @@ fn a_close_answers_a_record_by_what_it_already_is() {
             CloseCase2::new("done", vec![with("status", json!("done"))]),
             "closed",
             "done",
-            vec![],
+            vec!["list"],
         ),
         (
             CloseCase2::new("terminal state", vec![hosted_lane("KEN-1")]),

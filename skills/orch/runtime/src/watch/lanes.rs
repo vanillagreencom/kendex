@@ -66,7 +66,7 @@ use agent_runtime::controller::model::{Check, Place, launch_of, record_model_che
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, PANE_DEAD, Pane, PaneFields, PaneState};
 use agent_runtime::observe::{self, IdleTurn, ProcessReading, State, WallAge, WallKind};
-use agent_runtime::process::Identity;
+use agent_runtime::process::{self, Identity};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::reading::Reading;
 use agent_runtime::rows::{self, LaneVerdict};
@@ -227,6 +227,8 @@ pub struct Readers<'a> {
     pub capture: &'a dyn Fn(&Pane) -> Result<String, String>,
     /// The epoch second the identity's process started (the wall rule).
     pub start_epoch: &'a dyn Fn(&Identity) -> Reading<u64>,
+    /// Whether the exact recorded process still runs.
+    pub still_runs: &'a dyn Fn(&Identity) -> Reading<Identity>,
     /// One read binds the lane verdict to its row position.
     pub rows: &'a dyn Fn(&Path) -> Reading<rows::Row>,
     /// How the last turn of the Codex or Copilot session whose id the
@@ -315,6 +317,7 @@ impl Readers<'static> {
             foreground: &foreground,
             capture: &capture,
             start_epoch: &observe::start_epoch,
+            still_runs: &process::still_runs,
             rows: &rows::last_row,
             session_failure: &session_failure,
             copilot_turn_start: &|home, id, stop_ms| {
@@ -470,6 +473,13 @@ pub struct Inputs<'a> {
 /// the rows. A failed-turn pane can end a Working row. A Pi lane with no rows is unjudged,
 /// never idle off its pane.
 pub fn classify(inputs: &Inputs) -> LaneState {
+    classify_with(inputs, |_| None)
+}
+
+fn classify_with(
+    inputs: &Inputs,
+    read_pane: impl FnOnce(&LaneState) -> Option<LaneState>,
+) -> LaneState {
     match inputs.pane {
         None | Some(Reading::Live(_)) => {}
         Some(Reading::Gone) => return LaneState::Gone,
@@ -534,6 +544,9 @@ pub fn classify(inputs: &Inputs) -> LaneState {
             | ProcessReading::ForegroundOther { .. } => LaneState::Unjudged { cause },
         },
     };
+    if let Some(state) = read_pane(&screen_state) {
+        return state;
+    }
     if harness != Harness::Pi
         && matches!(
             screen_state,
@@ -565,6 +578,12 @@ pub fn classify(inputs: &Inputs) -> LaneState {
                 return LaneState::Working;
             }
             Reading::Live((_, LaneVerdict::Idle { cause })) => {
+                if matches!(
+                    process,
+                    ProcessReading::ForegroundShell { .. } | ProcessReading::ForegroundOther { .. }
+                ) {
+                    return screen_state;
+                }
                 return LaneState::Idle {
                     capacity: false,
                     cause,
@@ -853,6 +872,7 @@ fn read_lane<'a>(
     sockets: &[PathBuf],
     host: HostRead,
     account_room: Option<bool>,
+    scripts: &Path,
 ) -> Observed<'a> {
     let name = lane_name(lane);
     let harness = lane.harness.as_deref().and_then(Harness::parse);
@@ -882,6 +902,21 @@ fn read_lane<'a>(
         Some(Ok(HostStatus::Exited)) => return unread(LaneState::Exited),
         Some(Ok(HostStatus::Running)) => true,
         None => false,
+    };
+    // Capture can run after the harness ends. Only another read of the
+    // same provider's process can supersede its earlier Running answer.
+    let mut status_overrode_pane = false;
+    let mut check_host_exit = |state: &LaneState| {
+        let harness =
+            harness.filter(|_| harness_up && matches!(state, LaneState::Unjudged { .. }))?;
+        let reads = match hosted::status(scripts, hosted::host_of(lane), &lane.item, harness.name())
+        {
+            Ok(HostStatus::Exited) => Some(LaneState::Exited),
+            Ok(HostStatus::Running) => None,
+            Err(cause) => Some(LaneState::Unreadable { cause }),
+        };
+        status_overrode_pane = reads.is_some();
+        reads
     };
     let rows_unread = host
         .rows
@@ -918,7 +953,7 @@ fn read_lane<'a>(
         Some(Reading::Live(row)) => Some(row),
         Some(Reading::Gone | Reading::Unreadable { .. }) | None => None,
     };
-    let judge = |inputs: &Inputs| match (classify(inputs), rows_unread.as_ref()) {
+    let judge_rows = |state| match (state, rows_unread.as_ref()) {
         (LaneState::Unjudged { cause }, Some(refusal)) if cause == "rows-host-unread" => {
             LaneState::Unreadable {
                 cause: refusal.clone(),
@@ -927,14 +962,18 @@ fn read_lane<'a>(
         (state, _) => state,
     };
     if let Some(screen) = host.screen {
-        let state = judge(&Inputs {
+        let inputs = Inputs {
             pane: None,
             process: Some(&ProcessReading::HarnessUp),
             screen: Some(&screen),
             rows: current_rows,
             harness,
             account_room,
-        });
+        };
+        let state = judge_rows(classify_with(&inputs, check_host_exit));
+        if status_overrode_pane {
+            return unread(state);
+        }
         return Observed {
             lane,
             continuation_lane: None,
@@ -994,6 +1033,16 @@ fn read_lane<'a>(
         ),
         Reading::Gone | Reading::Unreadable { .. } => (None, None),
     };
+    // A helper may hold the terminal after the harness exits. A replacement
+    // harness in the foreground still needs its own judgement.
+    let local_liveness = identity
+        .as_ref()
+        .filter(|_| {
+            hosted::host_of(lane) == "local"
+                && matches!(&process, Some(ProcessReading::ForegroundOther { name, .. })
+                    if harness.is_some_and(|harness| !harness.owns_process(name)))
+        })
+        .map(readers.still_runs);
     let inputs = Inputs {
         pane: Some(&pane),
         process: process.as_ref(),
@@ -1002,23 +1051,32 @@ fn read_lane<'a>(
         harness,
         account_room,
     };
-    let state = judge(&inputs);
+    let mut pane_idle = false;
+    let state = match local_liveness {
+        Some(Reading::Gone) => LaneState::Exited,
+        Some(Reading::Unreadable { cause }) => LaneState::Unreadable {
+            cause: cause.to_owned(),
+        },
+        None | Some(Reading::Live(_)) => judge_rows(classify_with(&inputs, |pane| {
+            pane_idle = matches!(
+                pane,
+                LaneState::Idle {
+                    capacity: false,
+                    cause: None,
+                }
+            );
+            check_host_exit(pane)
+        })),
+    };
+    if status_overrode_pane {
+        return unread(state);
+    }
     // A held Stop writes PreToolUse or keeps the existing UserPromptSubmit.
-    // Check the live composer separately
-    // for a landing wake, leaving the ordinary turn verdict in place.
-    let restack_idle = state == LaneState::Working
+    // A live composer can admit a landing wake while the row reads working.
+    let restack_idle = pane_idle
+        && state == LaneState::Working
         && harness == Some(Harness::Codex)
-        && matches!(current_rows, Some(Reading::Live(row)) if matches!(row.event.as_deref(), Some("PreToolUse" | "UserPromptSubmit")))
-        && matches!(
-            classify(&Inputs {
-                rows: None,
-                ..inputs
-            }),
-            LaneState::Idle {
-                capacity: false,
-                cause: None
-            }
-        );
+        && matches!(current_rows, Some(Reading::Live(row)) if matches!(row.event.as_deref(), Some("PreToolUse" | "UserPromptSubmit")));
     Observed {
         lane,
         continuation_lane: None,
@@ -1100,7 +1158,7 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
             .and_then(agent_runtime::effects::overseer_socket),
         crate::effects::fleet_reach(settings)?.socket,
     );
-    let observed = read_lane(lane, &readers, &sockets, host, None);
+    let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
         lane,
@@ -1158,7 +1216,7 @@ pub(crate) fn judge(
             .ok()
             .and_then(|reach| reach.socket),
     );
-    read_lane(lane, &readers, &sockets, host, account_room).state
+    read_lane(lane, &readers, &sockets, host, account_room, &scripts).state
 }
 
 /// The non-blank lines of `block`, the last `cap` of them.
@@ -1337,7 +1395,7 @@ pub fn observe(pass: &Pass) -> Produced {
                 ));
             }
             let failed_status = matches!(host.status, Some(Err(_)));
-            let mut obs = read_lane(lane, pass.readers, &sockets, host, None);
+            let mut obs = read_lane(lane, pass.readers, &sockets, host, None, pass.scripts);
             obs.continuation_lane = continuation_lane;
             // The lane status verb carries this cause as unjudged. The
             // watch reports that failed provider read as lane-unreadable.

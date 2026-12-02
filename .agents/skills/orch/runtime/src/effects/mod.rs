@@ -106,6 +106,7 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
 struct Run<'a> {
     engine: agent_runtime::effects::Run<'a>,
     settings: &'a Settings,
+    close_reads: lane_operation::CloseReads,
 }
 
 impl<'a> Run<'a> {
@@ -119,6 +120,7 @@ impl<'a> Run<'a> {
         Ok(Run {
             engine: engine_run(path, settings, fleet_reach(settings)?, env, locking, clock),
             settings,
+            close_reads: lane_operation::CloseReads::default(),
         })
     }
 
@@ -350,11 +352,20 @@ pub fn run(
     locking: Locking,
     clock: &dyn Clock,
 ) -> Result<Option<Effected>> {
+    run_configured(request, report, || {
+        Run::new(path, settings, env, locking, clock)
+    })
+}
+
+fn run_configured<'a>(
+    request: &Request,
+    report: &Report,
+    run: impl FnOnce() -> Result<Run<'a>>,
+) -> Result<Option<Effected>> {
     let Some(effect) = live_effect(report) else {
         return Ok(None);
     };
-    let run = Run::new(path, settings, env, locking, clock)?;
-    run_effect(&run, request, effect).map(Some)
+    run_effect(&run()?, request, effect).map(Some)
 }
 
 /// The CLI waits for a newly admitted provider launch's reply while the
@@ -465,7 +476,25 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
         // A repeated request found an open intent: reconcile it rather than
         // start a second effect.
         Effect::Reconciled { intent } => {
-            let Reconciled { applied, stale, .. } = reconcile_intent(run, &intent.id)?;
+            let Reconciled {
+                applied,
+                stale,
+                done_sandbox,
+                ..
+            } = reconcile_intent(run, &intent.id, None)?;
+            if intent.op == agent_runtime::intent::EffectOp::CloseResources
+                && LaneMembers::of(run.engine.path, intent)?
+                    .close
+                    .as_ref()
+                    .and_then(state::CloseGround::done_sandbox)
+                    .is_some()
+            {
+                if let Some(sandbox) = done_sandbox {
+                    let outcome = stop::stop_effect(run, &intent.id, &stale, Some(sandbox))?;
+                    return run.apply_outcome(outcome).map(Effected::Recorded);
+                }
+                return Ok(Effected::Recorded(applied));
+            }
             // A close whose reconcile still reads a stop to run, the
             // recorded identity live and unchanged or a recorded pane
             // present, is a stop never completed. The request asked for that
@@ -476,7 +505,7 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
                     // The stop this request reruns takes the reconcile's stale
                     // readings: one request counts each identity once.
                     Request::CloseOwnedResources(_) => {
-                        Some(stop::stop_effect(run, &intent.id, &stale)?)
+                        Some(stop::stop_effect(run, &intent.id, &stale, None)?)
                     }
                     Request::LaunchLane(_) => None,
                     Request::RequestTransfer(_)
@@ -535,7 +564,7 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
     };
     let outcome = match request {
         Request::LaunchLane(r) => launch::launch_effect(run, &intent, r),
-        Request::CloseOwnedResources(_) => stop::stop_effect(run, &intent.id, &[]),
+        Request::CloseOwnedResources(_) => stop::stop_effect(run, &intent.id, &[], None),
         Request::RequestTransfer(_) | Request::StartController(_) | Request::StopController(_) => {
             unreachable!("a controller request's effect is the hand-over's")
         }
@@ -592,6 +621,7 @@ pub fn run_job(
     let run = Run {
         engine: engine_run(path, settings, reach, env, locking, clock),
         settings,
+        close_reads: lane_operation::CloseReads::default(),
     };
     with_controller(&run, |ctl| {
         agent_runtime::controller::run::run_job(ctl, intent_id)
@@ -691,7 +721,7 @@ fn supersede_launch(
     close: &ops::CloseOwnedResources,
     launch_id: &str,
 ) -> Result<Applied> {
-    let reconciled = reconcile_intent(run, launch_id)?;
+    let reconciled = reconcile_intent(run, launch_id, None)?;
     let Report::RecordOutcome(launch) = &reconciled.applied.report else {
         unreachable!("record-outcome returns its own report")
     };
@@ -759,7 +789,7 @@ fn supersede_launch(
     let Effect::Persisted { intent } = &persisted.effect else {
         unreachable!("the launch intent was closed above and no close stood open")
     };
-    let outcome = stop::stop_effect(run, &intent.id, &[])?;
+    let outcome = stop::stop_effect(run, &intent.id, &[], None)?;
     run.apply_outcome(outcome)
 }
 
@@ -1012,9 +1042,11 @@ pub fn reconcile(
     let run = Run::new(path, settings, env, locking, clock)?;
     let mut reconciled = Vec::new();
     let mut refused = Vec::new();
+    let mut listings = stop::HostListings::new();
     for intent in fleet(path)?.intents {
         let outcome = if intent.open() {
-            reconcile_intent(&run, &intent.id).map(|outcome| Some(outcome.applied))
+            reconcile_intent(&run, &intent.id, Some(&mut listings))
+                .map(|outcome| Some(outcome.applied))
         } else {
             lane_operation::finish_abandoned_hosted_job(&run, &intent).map(|_| None)
         };
@@ -1075,12 +1107,18 @@ pub struct IntentRefused {
 struct Reconciled {
     applied: Applied,
     stale: Vec<Identity>,
+    /// A matching Done sandbox observed without a provider effect.
+    done_sandbox: Option<crate::watch::hosted::ListedSandbox>,
     /// The owner was live or unreadable: the reconcile recorded nothing and
     /// the intent stays the owner's.
     deferred: bool,
 }
 
-fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
+fn reconcile_intent(
+    run: &Run,
+    intent_id: &str,
+    listings: Option<&mut stop::HostListings>,
+) -> Result<Reconciled> {
     let mut intent = read_intent(run.engine.path, intent_id)?;
     if intent.op.on_controller() {
         return with_controller(run, |ctl| {
@@ -1089,6 +1127,7 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
         .map(|r| Reconciled {
             applied: recorded(r),
             stale: Vec::new(),
+            done_sandbox: None,
             deferred: false,
         });
     }
@@ -1104,6 +1143,7 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
                     target: Default::default(),
                 })?,
                 stale: Vec::new(),
+                done_sandbox: None,
                 deferred: false,
             });
         }
@@ -1129,6 +1169,7 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
             .map(|applied| Reconciled {
                 applied,
                 stale: Vec::new(),
+                done_sandbox: None,
                 deferred: true,
             });
         }
@@ -1141,11 +1182,13 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
             .map(|applied| Reconciled {
                 applied,
                 stale: Vec::new(),
+                done_sandbox: None,
                 deferred: true,
             });
         }
         Reading::Gone => {}
     }
+    let mut done_sandbox = None;
     let outcome = match intent.op {
         agent_runtime::intent::EffectOp::LaunchSession => {
             // The recorded launch can still be stopping its provider
@@ -1156,13 +1199,16 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
                     |applied| Reconciled {
                         applied,
                         stale: Vec::new(),
+                        done_sandbox: None,
                         deferred: true,
                     },
                 );
             }
             launch::reconcile_launch(run, &intent)?
         }
-        agent_runtime::intent::EffectOp::CloseResources => stop::reconcile_close(run, &intent)?,
+        agent_runtime::intent::EffectOp::CloseResources => {
+            stop::reconcile_close(run, &intent, listings, &mut done_sandbox)?
+        }
         agent_runtime::intent::EffectOp::RequestTransfer
         | agent_runtime::intent::EffectOp::StartController
         | agent_runtime::intent::EffectOp::StopController => {
@@ -1173,6 +1219,7 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
     Ok(Reconciled {
         applied: run.apply_outcome(outcome)?,
         stale,
+        done_sandbox,
         deferred: false,
     })
 }

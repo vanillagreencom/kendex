@@ -502,6 +502,8 @@ pub(crate) fn admit(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HostOwnership {
     Unstarted(SandboxProof),
+    Started,
+    Legacy,
     Absent,
     Refused,
     Foreign(String),
@@ -568,7 +570,14 @@ fn parse_ownership(text: &str, item: &str, repo: &str) -> Option<HostOwnership> 
             match (*fields.get("handed")?, *fields.get("started")?) {
                 ("yes", "no") => {}
                 ("no", "no") if fields.contains_key("since") => {}
-                ("yes", "yes" | "unknown") => return Some(HostOwnership::Refused),
+                ("yes", "yes") => {
+                    SandboxProof::parse(fields.get("proof")?)?;
+                    return Some(HostOwnership::Started);
+                }
+                ("yes", "unknown") => {
+                    SandboxProof::parse(fields.get("proof")?)?;
+                    return Some(HostOwnership::Legacy);
+                }
                 _ => return None,
             }
             SandboxProof::parse(fields.get("proof")?).map(HostOwnership::Unstarted)
@@ -1075,6 +1084,11 @@ fn close_args<'a>(
     args
 }
 
+/// Whether the provider's normalized close receipt confirms teardown.
+pub(crate) fn close_receipt(item: &str, line: &str) -> bool {
+    line.starts_with("kept=") || line.strip_prefix("closed=absent item=") == Some(item)
+}
+
 fn close_answer(
     item: &str,
     preserve_branch: bool,
@@ -1102,7 +1116,7 @@ fn close_answer(
             }
             let line = text
                 .lines()
-                .find(|l| l.starts_with("kept=") || *l == absent)
+                .find(|line| close_receipt(item, line))
                 .map_or_else(|| "kept=none".to_owned(), str::to_owned);
             Ok(HostClosed::Closed { line })
         }
@@ -1229,6 +1243,38 @@ pub fn lists_item(
     listing(scripts, host).map(|rows| listed_in(&rows, item))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ListedSandbox {
+    pub(crate) state: String,
+    pub(crate) name: String,
+}
+
+/// A done lane can pay for a disk even after its fleet charge was removed.
+/// Match the key and its recorded repository before asking for teardown.
+pub(crate) fn lane_sandbox(listing: &str, lane: &Lane) -> Result<Option<ListedSandbox>, String> {
+    let mut matches = listed_rows(listing, &lane.item);
+    let Some((name, state, sandbox)) = matches.next() else {
+        return Ok(None);
+    };
+    if state.is_empty()
+        || matches.next().is_some()
+        || lane
+            .repo
+            .as_deref()
+            .filter(|repo| !repo.is_empty())
+            .is_some_and(|repo| {
+                let expected = format!("{repo}/{}", lane.item);
+                !name.eq_ignore_ascii_case(&expected)
+            })
+    {
+        return Err("sandbox-list-ownership-unproved".to_owned());
+    }
+    Ok(Some(ListedSandbox {
+        state: state.to_owned(),
+        name: sandbox.to_owned(),
+    }))
+}
+
 /// The provider's plain `list` reply, read once so a caller judging several
 /// items on one host asks the host once. `Err` as [`lists_item`].
 pub fn listing(scripts: &Path, host: &str) -> std::result::Result<String, String> {
@@ -1243,13 +1289,25 @@ pub fn listing(scripts: &Path, host: &str) -> std::result::Result<String, String
 /// whose first ends in `/ITEM`, in any case, outside an `available` row and
 /// the [`TORN_DOWN`] states.
 pub fn listed_in(listing: &str, item: &str) -> Option<String> {
+    listed_rows(listing, item)
+        .next()
+        .map(|(_, state, _)| state.to_owned())
+}
+
+fn listed_rows<'a>(
+    listing: &'a str,
+    item: &str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
     let suffix = format!("/{}", item.to_ascii_lowercase());
-    listing.lines().find_map(|row| {
+    listing.lines().filter_map(move |row| {
         let mut fields = row.split('\t');
-        let name = fields.next().unwrap_or("").to_ascii_lowercase();
+        let name = fields.next().unwrap_or("");
         let state = fields.next().unwrap_or("");
-        (state != "available" && !TORN_DOWN.contains(&state) && name.ends_with(&suffix))
-            .then(|| state.to_owned())
+        let sandbox = fields.nth(1).unwrap_or("");
+        (state != "available"
+            && !TORN_DOWN.contains(&state)
+            && name.to_ascii_lowercase().ends_with(&suffix))
+        .then_some((name, state, sandbox))
     })
 }
 
@@ -1265,6 +1323,8 @@ pub(crate) enum Unread {
     /// The provider lists no sandbox for the item, or one torn down: the box
     /// went with it, and nothing is left to read.
     Gone { cause: String },
+    /// A close mailbox was unreadable and the provider lists its compute stopped.
+    Stopped { cause: String, sandbox: String },
     /// Any other failure, its sandbox standing or its list failed.
     Failed { cause: String },
 }
@@ -1312,6 +1372,28 @@ impl Unread {
     }
 }
 
+/// Read the mailbox and, on failure, its sandbox's presence. Only the
+/// persisted close operation can recover a stopped sandbox.
+pub(crate) fn read_close_mail<T>(
+    listed: impl FnOnce() -> Result<Option<ListedSandbox>, String>,
+    read: impl FnOnce() -> Result<T, Unread>,
+) -> Result<T, Unread> {
+    let unread = match read() {
+        Err(Unread::Failed { cause }) => cause,
+        answer => return answer,
+    };
+    let listed = match listed() {
+        Ok(Some(ListedSandbox { state, name })) if state == "stopped" => {
+            return Err(Unread::Stopped {
+                cause: format!("listed=stopped {unread}"),
+                sandbox: name,
+            });
+        }
+        other => other.map(|row| row.map(|sandbox| sandbox.state)),
+    };
+    Err(Unread::Failed { cause: unread }.listed(|| listed))
+}
+
 /// Leads with the stable key a caller reads: `host-busy step=STEP`,
 /// `host-absent` or `mail-read-failed`, the cause after it.
 impl std::fmt::Display for Unread {
@@ -1319,7 +1401,9 @@ impl std::fmt::Display for Unread {
         match self {
             Unread::Busy { step } => write!(f, "{BUSY} step={step}"),
             Unread::Gone { cause } => write!(f, "{} {cause}", state::HOST_ABSENT),
-            Unread::Failed { cause } => write!(f, "mail-read-failed {cause}"),
+            Unread::Stopped { cause, .. } | Unread::Failed { cause } => {
+                write!(f, "mail-read-failed {cause}")
+            }
         }
     }
 }
@@ -3110,7 +3194,7 @@ fn refused_handoff(pass: &Pass, lane: &Lane, fields: String) -> Result<HandoffRe
         .listed(|| lists_item(pass.scripts, host_of(lane), &lane.item));
     match unread {
         Unread::Gone { .. } => Ok(HandoffReading::None),
-        Unread::Failed { cause } => Err(cause),
+        Unread::Stopped { cause, .. } | Unread::Failed { cause } => Err(cause),
         Unread::Busy { .. } => Err(format!("cause={unread}")),
     }
 }
@@ -3283,30 +3367,14 @@ pub(super) fn with_session_root<'a>(
     {
         return Ok(Cow::Borrowed(lane));
     }
-    let root = lane.launch.as_ref().and_then(|launch| {
-        let pane = launch.pane.as_deref()?;
-        let intent = intents.iter().rev().find(|intent| {
-            intent.target == lane.item
-                && lane.session_since.as_deref() == Some(intent.created_at.as_str())
-                && intent.op == EffectOp::LaunchSession
-                && intent.outcome == Outcome::Confirmed
-                && intent.reconciled.is_none()
-        })?;
-        let opened = intent.phase.as_ref()?.opened()?;
-        let identity = opened.identity.as_ref()?;
-        (opened.pane == pane
-            && launch.server == Some(opened.server)
-            && launch
-                .server_start
-                .is_none_or(|start| start == opened.server_start)
-            && launch.pid == Some(u64::from(identity.pid))
-            && launch.start.as_deref() == Some(identity.start.as_str()))
-        .then_some(opened.hosted_mail_root.as_deref())
-    });
-    let Some(root) = root else {
+    let Some(opened) = confirmed_session(lane, intents) else {
         return Ok(Cow::Borrowed(lane));
     };
-    let root = match root.filter(|root| !root.is_empty()) {
+    let root = match opened
+        .hosted_mail_root
+        .as_deref()
+        .filter(|root| !root.is_empty())
+    {
         Some(root) => root.to_owned(),
         None if caps.worktree_status && lane.status == LaneStatus::Running => {
             status_worktree(scripts, host_of(lane), &lane.item)?
@@ -3317,6 +3385,40 @@ pub(super) fn with_session_root<'a>(
     lane.mail_root = Some(root);
     lane.mail_root_confirmed = true;
     Ok(Cow::Owned(lane))
+}
+
+/// The matching launch's recorded root, without the watch's legacy fallback
+/// to reading the worktree of a running worker.
+pub(crate) fn confirmed_session_root<'a>(lane: &Lane, intents: &'a [Intent]) -> Option<&'a str> {
+    confirmed_session(lane, intents)?
+        .hosted_mail_root
+        .as_deref()
+        .filter(|root| !root.is_empty())
+}
+
+fn confirmed_session<'a>(
+    lane: &Lane,
+    intents: &'a [Intent],
+) -> Option<&'a agent_runtime::intent::OpenedPane> {
+    let launch = lane.launch.as_ref()?;
+    let pane = launch.pane.as_deref()?;
+    let intent = intents.iter().rev().find(|intent| {
+        intent.target == lane.item
+            && lane.session_since.as_deref() == Some(intent.created_at.as_str())
+            && intent.op == EffectOp::LaunchSession
+            && intent.outcome == Outcome::Confirmed
+            && intent.reconciled.is_none()
+    })?;
+    let opened = intent.phase.as_ref()?.opened()?;
+    let identity = opened.identity.as_ref()?;
+    (opened.pane == pane
+        && launch.server == Some(opened.server)
+        && launch
+            .server_start
+            .is_none_or(|start| start == opened.server_start)
+        && launch.pid == Some(u64::from(identity.pid))
+        && launch.start.as_deref() == Some(identity.start.as_str()))
+    .then_some(opened)
 }
 
 // --- the finished close -------------------------------------------------------
@@ -3595,11 +3697,11 @@ mod tests {
             ),
             (
                 "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=yes started=yes since=2026-12-01T11:00:00Z",
-                Some(HostOwnership::Refused),
+                Some(HostOwnership::Started),
             ),
             (
                 "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=yes started=unknown",
-                Some(HostOwnership::Refused),
+                Some(HostOwnership::Legacy),
             ),
             (
                 "ownership item=KEN-H repo=o/r proof=sandbox-a.bad handed=yes started=no",
