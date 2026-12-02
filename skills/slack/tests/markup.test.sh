@@ -162,32 +162,41 @@ def recovery_cases():
         assert len(payloads(api)) == count
         print(json.dumps({'report_recovery': 'existing' if existing else 'new', 'root': ts, 'prefix_repeated': False}))
 
-def question_cases():
-    # The real producers prepare different bodies for a new or existing root.
+def overdue_thread_case():
+    relay = root('overdue-thread')
+    ask = dict(envelope('ask', 'Can I ship the release?\n\nThe release notes are ready.'),
+               options=['approve', 'hold'], deadline=format_at(now + 300), reserved=True)
+    relay._mail = AskMailbox(ask['id'])
+    assert relay.post_ask(ask)
+    thread = relay.state.by_envelope['ask']
+    relay.api.requests.clear()
+    relay.post_overdue(dict(ask, deadline=format_at(now - 300)))
+    reminders = [(part.get('thread_ts'), part['markdown_text']) for part in payloads(relay.api)]
+    assert reminders == [(thread, '<@U001> This question is overdue and still waiting for your answer.')], reminders
+    print(json.dumps({'overdue_thread': thread, 'reminders': reminders}))
+
+def question_cases(only=None):
+    # Regular asks and overdue replacement roots both present the full question.
     for origin, draft, linked in [('ask', False, False), ('ask', False, True),
                                   ('ask', True, False), ('ask', True, True),
                                   ('overdue-new', False, False), ('overdue-new', False, True),
-                                  ('overdue-new', True, False), ('overdue-new', True, True),
-                                  ('overdue-thread', False, False), ('overdue-thread', False, True)]:
+                                  ('overdue-new', True, False), ('overdue-new', True, True)]:
+        if only is not None and origin != only:
+            continue
         for size in (11999, 12000, 12001):
             relay = root('question-' + origin + '-' + str(draft) + '-' + str(linked) + '-' + str(size))
             relay.journal.append(t='start', at='', ids=[])
             ask = dict(envelope('ask', 'KEN-1\n' if linked else 'Question\n'), options=['approve', 'hold'], recommend='hold',
                        deadline=format_at(now + 300), reserved=origin != 'ask')
             relay._mail = AskMailbox(ask['id'])
-            thread = None
-            if origin == 'overdue-thread':
-                assert relay.post_ask(dict(ask, text='Earlier question'))
-                thread = relay.state.by_envelope['ask']
-            elif origin == 'overdue-new':
+            if origin == 'overdue-new':
                 relay.post_refused(Refusal('slack-response-lost', 'fixture'), ask, 'ask')
-            if origin != 'ask':
                 ask['deadline'] = format_at(now - 300)
             if draft:
                 ask['draft'] = {'recipient': 'owner', 'medium': 'email', 'text': 'Literal KEN-123\nrun ```make```'}
             header = ('<@U001> Question from overseer:' if origin == 'ask'
                       else '<@U001> Overdue, no default. Question from overseer:')
-            pieces = [f'<@U001> Overdue, no default: {ask["text"]}'] if thread else relay.ask_pieces(ask, header)
+            pieces = relay.ask_pieces(ask, header)
             # Size the fixture using the real preparation; assertions below
             # hold the transmitted size/refusal to the independent cap table.
             initial = outbound(relay.path, pieces)[0]
@@ -215,12 +224,13 @@ def question_cases():
                 fields = dict(field.split('=', 1) for field in value.split())
                 assert fields == {'id': delivery, 'kind': kind, 'chars': str(size), 'limit': '12000',
                                   'fix': 'shorten-question-or-link-detail-in-file-issue-or-report'}
-                if not thread:
-                    assert 'ask' not in relay.state.by_envelope
+                assert 'ask' not in relay.state.by_envelope
             else:
                 parts = payloads(relay.api)
                 assert len(parts) == 1 and len(parts[0]['markdown_text']) == size
-                assert parts[0].get('thread_ts') == thread
+                assert parts[0].get('thread_ts') is None
+                if origin == 'overdue-new':
+                    assert 'Options: approve, hold.' in parts[0]['markdown_text']
                 if linked:
                     assert r'**[\[KEN-1\]](https://linear.app/workspace/issue/KEN-1)**' in parts[0]['markdown_text']
                 if draft:
@@ -234,6 +244,9 @@ def question_cases():
             print(json.dumps({'question': origin, 'draft': draft, 'linked': linked, 'final_chars': size,
                               'outcome': 'refused' if size > 12000 else 'routed'}))
 
+    if only is not None:
+        return
+
     # A whole-body secret still wins when the question is also oversized.
     for kind in ('ask', 'overdue'):
         relay = root('question-secret-' + kind)
@@ -243,8 +256,14 @@ def question_cases():
         lines = [json.loads(raw) for raw in relay.journal.path.read_text().splitlines()]
         assert [line['state'] for line in lines] == ['refused']
 
+if mode in ('all', 'overdue-thread'):
+    overdue_thread_case()
 if mode in ('all', 'questions'):
     question_cases()
+if mode == 'overdue-new':
+    question_cases('overdue-new')
+if mode in ('overdue-thread', 'overdue-new'):
+    sys.exit(0)
 if mode == 'questions':
     sys.exit(0)
 
@@ -388,6 +407,10 @@ PY
 
 if [ "${1:-}" = --continuations ]; then
   continuation_cases
+  exit "$?"
+fi
+if [ "${1:-}" = --overdue-thread ] || [ "${1:-}" = --overdue-new ]; then
+  continuation_cases "${1#--}"
   exit "$?"
 fi
 continuation_cases || exit 1
