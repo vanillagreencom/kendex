@@ -38,6 +38,7 @@ Read [references/finding-disposition.md](references/finding-disposition.md) befo
 - Verify before reporting.
   - If the repo contains the caller, config, test, or doc that settles a suspicion, read it.
   - Never file "maybe X handles this" when X is in the repo.
+- **Check removed or reworded rules and decisions.** For changes to decision records, architecture documents and other repository rule documents, read each removed or reworded sentence in its base revision. For each rule or decided point it carried, find wording that still preserves it in an authoritative document at the head. If the change retires the rule or decision, verify that it states the retirement and the reason. Report each loss without either form of evidence as a finding.
 - **Never trust a green check you have not seen fail.**
   - Prove each instrument the change adds or modifies once on a control input that must fail, regardless of how many times the suite invokes it, before trusting its pass.
   - An instrument carrying the statement [code-quality § Tests](../code-quality/SKILL.md#tests) takes in place of its control is judged on that statement.
