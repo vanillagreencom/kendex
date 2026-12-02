@@ -10,7 +10,7 @@
 class KendexCli < Formula
   desc "Package manager for agents, skills, and hooks across AI coding tools"
   homepage "https://kendex.ai"
-  version "1.25.0"
+  version "1.26.0"
   # 1.0.0 follows 5.0.1, so the version number restarts. brew compares
   # this scheme before the number: an installed 5.x sits on scheme 0 and
   # reads as outdated, so `brew upgrade` reaches it. The Arch recipes
@@ -27,11 +27,11 @@ class KendexCli < Formula
   on_macos do
     on_arm do
       url "https://github.com/vanillagreencom/kendex/releases/download/v#{version}/kendex-aarch64-apple-darwin"
-      sha256 "ac1068acc879c2460b83c7b4714b2f320989b98e472d0e1940ecfcd878216c51"
+      sha256 "96e9a6ebfda0c34fe95ed74fd8e6075270ea43f45182b34dba6162ff28900e63"
     end
     on_intel do
       url "https://github.com/vanillagreencom/kendex/releases/download/v#{version}/kendex-x86_64-apple-darwin"
-      sha256 "b88acfdeef4217a616292466a8a1d8a3cb79d22b8a615c73505fccacbb2180b8"
+      sha256 "193793480b96848aeab79cdd968002bc9e2c7366af8cf36cf440fe1bf27f98d6"
     end
   end
 
@@ -41,11 +41,11 @@ class KendexCli < Formula
 
     on_intel do
       url "https://github.com/vanillagreencom/kendex/releases/download/v#{version}/kendex-x86_64-unknown-linux-gnu"
-      sha256 "9dfbeaf3a681dc51882ca3bda25b9d29fed0b300cba0b28608e4b860db1c462e"
+      sha256 "e29c5f28a30ee7e6b70b1fc6cbb096dfb5247765f592982055f25fc3bd735280"
     end
     on_arm do
       url "https://github.com/vanillagreencom/kendex/releases/download/v#{version}/kendex-aarch64-unknown-linux-gnu"
-      sha256 "2e1f97d246b68ad5bc4dbb4a1fcbfe628d625490fe0060eeb975acaa99d618e2"
+      sha256 "7c5c713a32b88075a0e0053d9287b04bf66a17a2733f33c3fab55ac349f6faa2"
     end
   end
 
