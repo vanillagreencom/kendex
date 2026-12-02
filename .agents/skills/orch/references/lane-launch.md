@@ -50,7 +50,9 @@ A directed change's run comes back as the item [directed-change.md](directed-cha
 
 - Every first launch judges the files the item touches against the fleet's other lanes.
 - On surfaces 2 and 3, judge the same rule yourself.
-- The touched set is the item's Location paths, the paths the brief names and the paths the request adds.
+- The touched set starts with the item's Location paths, the paths the brief names, the change-scope paths in the requested range and the paths the request adds.
+- A first writing launch can also admit `X_tests.rs` and `X_tests/` beside an admitted Rust module `X.rs`, including companions that do not exist yet. A module name ending in `_tests` generates no further companions.
+- The launch admits each companion that fits the selected tier and lies outside the request's append-only scope and any hold by an unowned open pull request or a lane the launch does not join. A joined item uses its carrier's recorded tier and can share companions with other items on that carrier.
 - A path the request's `in_scope` names as an append-only addition holds nothing.
 - A `read_only` launch touches nothing, and its lane holds nothing ([lane-directive.md § A read-only launch](lane-directive.md#a-read-only-launch)).
 - The launch judges a holder by its lane's liveness:
