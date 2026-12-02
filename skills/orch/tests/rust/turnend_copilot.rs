@@ -187,6 +187,14 @@ fn a_copilot_usage_reading_is_recorded_at_eighty_percent_of_its_limit_in_its_rol
         (0, "", "")
     );
     let record = lane.record().expect("the reading is recorded");
+    let at_ms = record["at_ms"]
+        .as_u64()
+        .expect("the usage record carries numeric epoch milliseconds");
+    let at = record["at"]
+        .as_str()
+        .and_then(agent_runtime::clock::epoch_secs)
+        .expect("the usage record carries an ISO seconds timestamp");
+    assert_eq!(at_ms / 1000, at, "both stamps date the same reading");
     assert_eq!(
         [
             &record["harness"],
