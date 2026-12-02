@@ -797,7 +797,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         output, _ = self.read_pass(cursor)
         self.assertNotIn("EVENT overseer-unread", output)
 
-    def test_local_mail_poll_reads_changes_and_rechecks_idle_mail_at_ten_seconds(self):
+    def test_local_mail_poll_reads_only_the_changed_mailbox(self):
         calls = self.root / "mail.calls"
         self.intercept_mail('printf "%s %s\\n" "$PWD" "$*" >> ' + shlex.quote(str(calls)))
         self.registry.write_text(listing(self.peer))
@@ -810,7 +810,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         cursor_file = self.home / "tmp/lane-mail/overseer/to-lane.cursor"
         os.utime(cursor_file, ns=(1_000_000_000, 1_000_000_000))
         baseline = cursor_file.stat()
-        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "30"
+        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "86400"
 
         class Inline:
             def submit(self, call, *args, **kwargs):
@@ -821,8 +821,8 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
             watch = self.watch()
             # Other duties and batching have independent deadlines.
-            watch.next_wall = watch.next_relay = watch.next_report = watch.next_unanswered = 30
-            watch.next_presence["local"] = 30
+            watch.next_wall = watch.next_relay = watch.next_report = watch.next_unanswered = 10 ** 9
+            watch.next_presence["local"] = 10 ** 9
             pending = None
 
             def poll(seconds):
@@ -832,31 +832,103 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                     pending = watch._poll(Inline(), pending, seconds)
                 return calls.read_text().splitlines()[len(before):]
 
-            def assert_acquired(seconds):
-                drains = [command for command in poll(seconds) if command.endswith(" --receipts")]
+            def assert_acquired(seconds, *roots):
+                reads = [(root, command) for line in poll(seconds) for root, _, command in [line.partition(" ")]
+                         if command.startswith(("events ", "drain "))]
+                drains = [root for root, command in reads if command.startswith("drain ")
+                          and command.endswith(" --receipts")]
                 with self.subTest(poll=seconds):
-                    self.assertCountEqual(drains, [f"{root} drain --item overseer --after 0 --receipts"
-                                                   for root in (self.peer, self.home)])
+                    self.assertCountEqual(drains, map(str, roots))
+                    self.assertEqual({root for root, _ in reads}, set(map(str, roots)))
 
-            assert_acquired(0)
+            assert_acquired(0, self.peer, self.home)
             for seconds in (1, 2):
                 self.assertEqual(poll(seconds), [])
 
             self.mail(self.peer, "notice", "after the first poll", "--to", "owner")
-            assert_acquired(3)
+            assert_acquired(3, self.peer)
             self.assertEqual(poll(4), [])
             self.assertIn("\nafter the first poll\n", watch.log.read_text())
 
             self.owner_note("new input for the home inbox")
-            assert_acquired(6)
+            assert_acquired(6, self.home)
             receipt = self.command([*ack, "2"])
             self.assertEqual(receipt.returncode, 0, receipt.stderr)
             self.assertEqual(cursor_file.stat().st_size, baseline.st_size)
             self.assertNotEqual(cursor_file.stat().st_mtime_ns, baseline.st_mtime_ns)
-            assert_acquired(7)
-            for seconds in (8, 9, 16):
+            assert_acquired(7, self.home)
+            for seconds in (8, 9, 16, 17):
                 self.assertEqual(poll(seconds), [])
-            assert_acquired(17)
+
+            # The fallback discovers a newly registered project even when every
+            # known mailbox is still untouched.
+            newcomer = self.project("newcomer")
+            self.registry.write_text(listing(self.peer, newcomer))
+            assert_acquired(27, newcomer)
+
+            self.clock(0)
+            self.mail(self.peer, "send", "unread directive", "--directive")
+            assert_acquired(28, self.peer)
+            self.assertEqual(poll(29), [])
+            self.assertNotIn("EVENT overseer-unread", watch.log.read_text())
+            self.clock(901)
+            assert_acquired(38, self.peer)
+            self.assertEqual(poll(39), [])
+            self.assertIn("EVENT overseer-unread repo=peer unread=1", watch.log.read_text())
+            self.assertEqual(poll(48), [])
+
+            # The registered home's owner page has a separate, earlier deadline.
+            self.registry.write_text(listing(self.home, self.peer, newcomer))
+            self.clock(1000)
+            owner = self.owner_note("Unread owner request")
+            assert_acquired(49, self.home)
+            self.assertEqual(poll(50), [])
+            page = "EVENT owner-unread id=" + owner + " "
+            self.assertNotIn(page, watch.log.read_text())
+            self.clock(1601)
+            assert_acquired(59, self.home)
+            self.assertEqual(poll(60), [])
+            self.assertEqual(watch.log.read_text().count(page), 1)
+            self.assertEqual(poll(69), [])
+
+    def test_idle_satellite_starts_no_runtime_wrappers(self):
+        main = "main.example:/srv/home"
+        self.settings["JARVIS_MAIN_HOST"] = main
+        calls = self.root / "runtime.calls"
+        for package in ("agent-runtime", "orch"):
+            copied = self.packages / package
+            copied.unlink()
+            shutil.copytree(REPO / "skills" / package / "scripts", copied / "scripts", symlinks=True)
+            runtime = copied / "scripts" / (package if package == "agent-runtime" else "orch-runtime")
+            runtime.unlink()
+            runtime.write_text('#!/bin/sh\necho "$*" >> ' + shlex.quote(str(calls)) + '\nexit 72\n')
+            runtime.chmod(0o755)
+        probes = self.root / "forward-probes"
+        self.executable("ssh", '#!/bin/sh\nprintf "%s\\n" "$*" >> ' + shlex.quote(str(probes)) +
+                        '\nprintf "count=0 first=\\n"\n')
+
+        class Inline:
+            def submit(self, work, *args, **kwargs):
+                result = Future()
+                result.set_result(work(*args, **kwargs))
+                return result
+
+        home = self.project("satellite")
+        self.home = home
+        (home / "tmp/workflow-state-oversee.json").unlink()
+        with patch.dict(os.environ, self.env | {"JARVIS_MAIN_HOST": main}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            pending = None
+            for second in (0, 1, 10, 11, 30, 31, 60, 61, 62):
+                if second == 30:
+                    initialized = self.command([REPO / "skills/orch/scripts/orch-runtime", "state", "init", "--fleet"])
+                    self.assertEqual(initialized.returncode, 0, initialized.stderr)
+                with patch.object(self.module.time, "monotonic", return_value=second):
+                    pending = watch._poll(Inline(), pending, second)
+            self.assertEqual(sum(" main.example " in line for line in probes.read_text().splitlines()), 2)
+            self.assertEqual(watch.cursors["relay"], {"state": "ok"})
+            self.assertFalse(calls.exists(), calls.read_text() if calls.exists() else "")
 
     def test_watch_loop_reads_python_clock_and_sleeps_until_idle_deadline(self):
         args = ["watch.py", "loop", "--home", str(self.home), "--bash", BASH]
@@ -1044,6 +1116,15 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             # to-overseer mail stays out of the pass.
             check_unlisted(watch)
 
+    def record_archive(self, archived, operation, decision, *, index=True):
+        command = self.scripts / "progress-log"
+        result = self.command([command, "--handoff", archived, "--operation", operation, "--result", "checked",
+                               "--decision", decision, "--state-change", "none"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        if index:
+            result = self.command([command, "--archived", archived])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_an_open_voice_request_is_reminded_each_period(self):
         # A voice request a progress notice leaves open is reminded each
         # period until its final reply; a plain owner note beside it once.
@@ -1053,6 +1134,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         helper.write_text('printf "%s\\n" "$*" >> ' + shlex.quote(str(windows)) +
                           '\nexec "$BASH" "${BASH_SOURCE[0]%/*}/owner-unanswered-real" "$@"\n')
         self.settings["JARVIS_VOICE_REMIND_SECS"] = "120"
+        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "86400"
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
                 ThreadPoolExecutor(max_workers=1) as passes:
             pending = Future()
@@ -1062,52 +1144,69 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 watch.next_presence["local"] = 10 ** 9
                 return watch
 
-            def check(now, submits, reminded):
-                """One _poll at now and, where it starts a check, the poll that accepts it: the ids reminded."""
+            def check(age, submits, reminded):
+                """One poll at age and, where it starts a check, the poll that accepts it."""
+                self.clock(age)
+                now = base + age
                 before = watch.log.read_text() if watch.log.exists() else ""
-                watch._poll(passes, pending, now)
-                submitted = watch.unanswered_pending is not None
-                if submitted:
-                    watch.unanswered_pending.result(timeout=60)
+                with patch.object(self.module, "epoch", return_value=now):
                     watch._poll(passes, pending, now)
+                    submitted = watch.unanswered_pending is not None
+                    if submitted:
+                        watch.unanswered_pending.result(timeout=60)
+                        watch._poll(passes, pending, now)
                 added = watch.log.read_text()[len(before):] if watch.log.exists() else ""
                 self.assertEqual((submitted, re.findall(r"^EVENT owner-unanswered id=(\S+) ", added, re.M)),
-                                 (submits, reminded), now)
+                                 (submits, reminded), age)
 
             def saved():
                 memory = json.loads(watch.path.read_text())["unanswered"]
                 return [row["id"] for row in memory["pending"]], sorted(memory.get("reminded", {}))
 
+            archive = self.home / "state/archive"
+            archived = archive / "2026/earlier.md"
+            archived.parent.mkdir(parents=True)
+            archived.write_text("## Progress log\n\n")
+
             watch = started()
+            self.clock(0)
             voice = self.owner_note("voice-request: caller=owner operation=op-1\nBook the flight.")
             plain = self.owner_note("plain ask")
+            self.record_archive(archived, "Earlier work", "finished")
             self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", voice, "--progress")
             watch.accept(self.acquire_all(watch, 0))
-            # A period under the check interval is the next check's time.
-            for row in ((0, True, []), (119, False, [])):
+            base = int(self.module.instant(self.inbox()[0]["at"]).timestamp())
+            # Both asks stay open while two voice reminders reuse the first read.
+            for row in ((0, True, []), (119, False, []), (120, False, [voice]),
+                        (239, False, []), (240, False, [voice])):
                 check(*row)
-            self.clock(120)
-            check(120, True, [voice])
-            self.clock(240)
-            for row in ((239, False, []), (240, True, [voice])):
-                check(*row)
-            # A restart remembers the last reminder.
+            self.assertEqual(len(windows.read_text().splitlines()), 1)
+            # After a restart, a refused coverage read leaves the requests
+            # waiting. The next voice check retries before the full interval.
             watch = started()
-            self.clock(240)
-            check(0, True, [])
-            self.clock(600)
-            check(120, True, [voice, plain])
-            self.clock(720)
-            check(240, True, [voice])
+            self.intercept_mail('[ "$1" != events ] || exit 23')
+            try:
+                check(240, True, [])
+                self.assertEqual(saved(), ([voice, plain], [voice]))
+            finally:
+                shutil.copyfile(REPO / "skills/mailbox/scripts/lane-mail", self.mail_command)
+            check(360, True, [voice])
+            check(600, False, [voice, plain])
+            check(720, True, [voice])
             self.assertEqual(saved(), ([voice, plain], [voice]))
-            # A final reply ends the reminders; the plain note still waits.
-            self.mail(self.home, "notice", "booked", "--to", "owner", "--ref", voice)
-            self.clock(840)
-            check(360, True, [])
+            # A writer can cover the request in an archived handoff without
+            # touching either mailbox, the active handoff, or the archive index.
+            archived_before = archive.stat().st_mtime_ns
+            index_before = (archive / "INDEX.md").stat().st_mtime_ns
+            self.bin.joinpath("date").unlink()
+            self.record_archive(archived, "Handled " + voice, "no reply", index=False)
+            self.assertEqual(archive.stat().st_mtime_ns, archived_before)
+            self.assertEqual((archive / "INDEX.md").stat().st_mtime_ns, index_before)
+            self.assertFalse((self.home / "state/handoff.md").exists())
+            check(840, True, [])
             self.assertEqual(saved(), ([plain], []))
             self.mail(self.home, "notice", "answered", "--to", "owner", "--ref", plain)
-            self.clock(960)
-            for row in ((480, True, []), (600, False, [])):
+            for row in ((960, True, []), (1080, False, [])):
                 check(*row)
             # With the setting 0 a voice request is reminded once at 600 s,
             # and the check runs every 300 s.
@@ -1117,13 +1216,65 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             second = self.owner_note("voice-request: caller=owner operation=op-2\nRenew the lease.")
             self.mail(self.home, "notice", "renewing", "--to", "owner", "--ref", second, "--progress")
             watch.accept(self.acquire_all(watch, 0))
+            base = int(self.module.instant(next(row["at"] for row in self.inbox() if row["id"] == second)).timestamp())
             checks = len(windows.read_text().splitlines())
             check(0, True, [])
             for offset, reminded in ((300, []), (600, [second]), (900, [])):
-                self.clock(offset)
                 for row in ((offset - 1, False, []), (offset, True, reminded)):
                     check(*row)
             self.assertEqual(len(windows.read_text().splitlines()) - checks, 4)
+
+    def test_restored_nested_archive_retires_an_open_voice_request(self):
+        self.settings.update(JARVIS_VOICE_REMIND_SECS="120", JARVIS_WAKE_SETTLE_SECS="86400")
+        voice = self.owner_note("voice-request: caller=owner operation=op-1\nBook the flight.")
+        base = int(self.module.instant(self.inbox()[0]["at"]).timestamp())
+        archive = self.home / "state/archive"
+        index = archive / "INDEX.md"
+        archived = archive / "2026/previous.md"
+        archived.parent.mkdir(parents=True)
+        archived.write_text("## Progress log\n\n")
+        self.record_archive(archived, "Handled " + voice, "no reply")
+        for args in (("add", "--", archived, index),
+                     ("-c", "user.name=Watch Test", "-c", "user.email=watch@example.test",
+                      "commit", "-m", "Archive fixture")):
+            result = self.command(["git", *args])
+            self.assertEqual(result.returncode, 0, result.stderr)
+        archived.unlink()
+
+        class Inline:
+            def submit(self, work, *args):
+                result = Future()
+                if work.__name__ == "unanswered":
+                    result.set_result(work(*args))
+                return result
+
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            watch.accept(self.acquire_all(watch, base))
+            pending = Future()
+            executor = Inline()
+
+            def poll(age):
+                now = base + age
+                with patch.object(self.module, "epoch", return_value=now):
+                    watch._poll(executor, pending, now)
+                    watch._poll(executor, pending, now)
+
+            notice = "EVENT owner-unanswered id=" + voice + " "
+            poll(0)
+            self.assertEqual([row["id"] for row in watch.state["unanswered"]["pending"]], [voice])
+            with patch.object(self.module.os, "scandir", wraps=os.scandir) as scans:
+                poll(120)
+            scans.assert_not_called()
+            self.assertEqual(watch.log.read_text().count(notice), 1)
+
+            before = (archive.stat().st_mtime_ns, index.read_bytes())
+            result = self.command(["git", "restore", "--source", "HEAD", "--worktree", "--", archived])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((archive.stat().st_mtime_ns, index.read_bytes()), before)
+            poll(240)
+            self.assertEqual(watch.state["unanswered"]["pending"], [])
+            self.assertEqual(watch.log.read_text().count(notice), 1)
 
     def test_owner_unread_is_the_inbox_receipt(self):
         # The page keys on owner-unread; a read row only reminds the session.
@@ -2733,7 +2884,8 @@ with open(sys.argv[1], "ab") as out:
                     link.symlink_to(program)
         return directory
 
-    def controller(self, session, account, row, pane="%3", verdict=None, runtime=True, setup=True, harness="claude"):
+    def controller(self, session, account, row, pane="%3", verdict=None, runtime=True, setup=True, harness="claude",
+                   identity=None):
         """The home's live, bound controller SESSION on ACCOUNT in PANE, its
         context stamp a day old: agent-runtime's status read is planted, and
         the real wall verdict judges ROW, an object or a raw line, as the
@@ -2743,7 +2895,7 @@ with open(sys.argv[1], "ab") as out:
         false runs the real wrapper with no binary built on a PATH without
         cargo, whose gh GitHub refuses, where it fetches and builds nothing
         and refuses every command, setup-required, the status read first.
-        HARNESS is the recorded harness, in the home as its directory."""
+        HARNESS is the recorded harness. IDENTITY is the process it reports."""
         directory = self.packages / "agent-runtime"
         if directory.is_symlink():
             directory.unlink()
@@ -2779,13 +2931,25 @@ with open(sys.argv[1], "ab") as out:
             "live": True, "open_intents": [], "server_start": 1790000000,
             "recorded": {"server": 4242, "pane": pane, "session_id": session,
                          "account": account, "harness": harness, "cwd": str(self.home),
-                         "server_socket": "/sock"}}}))
+                         "server_socket": "/sock", **(identity or {})}}}))
         box = self.home / "tmp/lane-mail/overseer"
         box.mkdir(parents=True, exist_ok=True)
         box.joinpath("context.json").write_text(json.dumps(
             {"harness": "claude", "session_id": session, "at": "1970-01-02T00:00:00Z", "pane_key": "4242 " + pane}))
         line = json.dumps({"harness": "claude", "session_id": session, "at": 1, **row}) if isinstance(row, dict) else row
         box.joinpath("session-4242-" + pane[1:] + ".jsonl").write_text(line + "\n")
+        return status
+
+    def live_identity(self, pid):
+        if sys.platform == "linux":
+            # agent-runtime process.rs records the proc(5) starttime.
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            start = "ticks:" + fields[19]
+        else:
+            result = self.command(["env", "LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", pid])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            start = "lstart:" + " ".join(result.stdout.split())
+        return {"harness_pid": str(pid), "harness_start": start}
 
     def session_command(self, answer, code):
         """jarvis-session as the loop runs it: each succeed's arguments logged,
@@ -2855,6 +3019,104 @@ with open(sys.argv[1], "ab") as out:
                 self.assertEqual(len(self.owner_notice_rows()), 1)
             finally:
                 harness.terminate()
+
+    def test_live_wall_read_waits_for_new_rows_or_process_exit(self):
+        with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as harness:
+            try:
+                native = self.live_identity(harness.pid)
+                padded = dict(native, harness_start="lstart:Fri Dec 4 00:00:00 2026")
+                with patch.dict(os.environ, self.env, clear=True), \
+                        patch.object(self.module, "run", wraps=self.module.run) as calls:
+                    def read(watch):
+                        calls.reset_mock()
+                        result = watch.wall()
+                        runtime_calls = [call.args[0] for call in calls.call_args_list
+                                         if call.args[0][1:3] == [self.scripts / "lib/jarvis-env.sh", "wall"]]
+                        return result, len(runtime_calls)
+
+                    # ps pads a one-digit day. Runtime status carries the
+                    # canonical, squeezed value from process.rs::recorded_start.
+                    padded_ps = self.executable("ps", "#!/bin/sh\nprintf 'S Fri Dec  4 00:00:00 2026\\n'\n")
+                    self.controller("s1", "/accounts/a", {"event": "Stop"}, identity=padded)
+                    watch = self.watch()
+                    first, started = read(watch)
+                    self.assertEqual(started, 1)
+                    self.assertEqual(read(watch), (first, 0))
+                    padded_ps.unlink()
+
+                    status = self.controller("s1", "/accounts/a", {"event": "Stop"}, identity=native)
+                    watch = self.watch()
+                    self.assertEqual(read(watch), (first, 1))
+                    self.assertEqual(read(watch), (first, 0))
+
+                    self.controller("s1", "/accounts/a", {"event": "StopFailure", "error": "invalid_request",
+                                                         "message": "Prompt is too long"}, identity=native)
+                    wedged, started = read(watch)
+                    self.assertEqual(wedged[4]["verdict"], "wedged")
+                    self.assertEqual(started, 1)
+                    self.assertEqual(read(watch), (wedged, 0))
+                    harness.terminate()
+                    harness.wait(timeout=10)
+                    reply = json.loads(status.read_text())
+                    reply["result"]["live"] = False
+                    status.write_text(json.dumps(reply))
+                    self.assertEqual(read(watch), (None, 1))
+            finally:
+                if harness.poll() is None:
+                    harness.terminate()
+
+    def test_copilot_first_turn_invalidates_workspace_only_wall_read(self):
+        account = self.root / "copilot"
+        workspace = account / "session-state/s1/workspace.yaml"
+        workspace.parent.mkdir(parents=True)
+        workspace.write_text(f"id: s1\ncwd: {self.home}\n")
+        with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as harness:
+            try:
+                self.controller("s1", str(account), {"event": "Stop"}, harness="copilot",
+                                identity=self.live_identity(harness.pid))
+                with patch.dict(os.environ, self.env, clear=True):
+                    watch = self.watch()
+                    self.assertEqual(watch.wall()[4]["reading"], "gone")
+                    events = workspace.with_name("events.jsonl")
+                    events.write_text("\n".join(self.recorded_stop("copilot-quota.jsonl")) + "\n")
+                    self.assertEqual(watch.wall()[3], "usage")
+            finally:
+                harness.terminate()
+
+    def test_settled_stop_waits_for_a_session_record_change(self):
+        status = self.controller("s1", "/accounts/a", {"event": "Stop"})
+        reply = json.loads(status.read_text())
+        reply["result"]["live"] = False
+        recorded = reply["result"]["recorded"]
+        # The confirmed StopController transition sets off for its generation.
+        recorded.update(generation=7, off={"at": "2026-12-02T00:00:00Z", "generation": 7})
+        status.write_text(json.dumps(reply))
+        saved = self.command([REPO / "skills/orch/scripts/orch-runtime", "state", "set", "--fleet",
+                              "/controller", json.dumps(recorded)])
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+
+        def stop(*options):
+            result = self.command([self.scripts / "jarvis-session", "stop", "--home", self.home, *options])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["state"]
+
+        self.assertEqual(stop(), "stopped")
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(self.module, "run", wraps=self.module.run) as calls:
+            watch = self.watch()
+
+            def passes(now):
+                calls.reset_mock()
+                self.exited_passes(watch, now)
+                verbs = [call.args[0][2] for call in calls.call_args_list if call.args[0][1:3] in (
+                         [self.scripts / "lib/jarvis-env.sh", "wall"], [self.scripts / "jarvis-session", "status"])]
+                return verbs
+
+            self.assertEqual(passes(0), ["wall", "status"])
+            self.assertEqual(passes(30), [])
+            self.assertEqual(stop("--origin", "app-off"), "off")
+            self.assertEqual(passes(60), ["wall", "status"])
+            self.assertEqual(passes(90), [])
 
     def test_a_walled_controller_tells_the_owner_once_and_starts_one_succession(self, scenario=None):
         # The failure it stops: a controller whose every turn fails reads only

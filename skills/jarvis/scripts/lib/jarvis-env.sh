@@ -34,12 +34,14 @@ jarvis_load() {
 # box, server, pane and status.
 jarvis_bound() {
   local root="$1" runtime="$JARVIS_LIB/../../../agent-runtime/scripts/agent-runtime"
-  local record refusal diagnostic coordinates code=0
+  local record="${2:-}" refusal diagnostic coordinates code=0
   [[ -r "$MAILBOX_LIB/common-root.sh" ]] || { echo 'jarvis: dependency=mailbox-missing' >&2; return 1; }
   [[ -x "$runtime" ]] || { echo 'jarvis: dependency=agent-runtime-missing' >&2; return 1; }
   source "$MAILBOX_LIB/common-root.sh"
   box="$(mailbox_common_root "$root")" || box="$root"
-  record="$(mailbox_fleet_record full "$root")" || return 1
+  if [[ -z "$record" ]]; then
+    record="$(mailbox_fleet_record full "$root")" || return 1
+  fi
   [[ -e "$record" ]] || return 1
   refusal="$(mktemp)" || return 1
   status="$("$runtime" controller status --record "$record" 2>"$refusal")" || code=$?
@@ -89,7 +91,17 @@ jarvis_live() {
 # taken for an unbound session.
 jarvis_wall() {
   local box server pane status
-  jarvis_bound "$1" || return 1
+  if ! jarvis_bound "$1" "${2:-}"; then
+    [[ -n "${status:-}" ]] || return 1
+    # A confirmed stop retires its generation in controller/transition.rs.
+    # An open intent or an unread status still needs lifecycle handling.
+    jq -ec '
+      select(.ok == true) | .result
+      | select(.live == false and .open_intents == []) | .recorded
+      | select((.off.at | type) == "string" and .off.generation == (.generation // 0))
+      | {stopped: true}' <<<"$status"
+    return
+  fi
   jq -nc --argjson status "$status" --arg pane "$server $pane" \
     --arg rows "$box/tmp/lane-mail/overseer/session-$server-${pane#%}.jsonl" \
     '$status.result.recorded as $recorded
@@ -110,6 +122,15 @@ case "${1:-}" in
     source "$MAILBOX_LIB/common-root.sh"
     mailbox_common_root "$2"
     ;;
+  fleet-record)
+    [[ -r "$MAILBOX_LIB/common-root.sh" ]] || { echo 'jarvis: dependency=mailbox-missing' >&2; exit 1; }
+    source "$MAILBOX_LIB/common-root.sh"
+    mailbox_fleet_record full "$2"
+    ;;
+  session-record)
+    # Ask the session owner for its private record without a status call.
+    JARVIS_BASH="$BASH" python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from session import Session; print(Session(sys.argv[2], env={}).path)' "$JARVIS_LIB" "$2"
+    ;;
   live) jarvis_live "$2" ;;
-  wall) jarvis_wall "$2" ;;
+  wall) jarvis_wall "$2" "${3:-}" ;;
 esac

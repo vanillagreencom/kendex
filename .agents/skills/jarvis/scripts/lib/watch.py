@@ -35,6 +35,8 @@ LIVE_SECS = 300
 # The status readings of a recorded controller that is down with no Stop
 # asked: its exit, and each failure a Start stores (Session.start_failed).
 DOWN_READINGS = {("stopped", "ended"), ("failed", "launch-failed"), ("blocked", "sign-in-required")}
+NO_CONTROLLER = object()
+StoppedWall = namedtuple("StoppedWall", "fleet fleet_stamp session session_stamp")
 # A machine's role from JARVIS_MAIN_HOST: kind main, satellite or invalid. An
 # invalid value is still a satellite, so a typo never makes a second main.
 Role = namedtuple("Role", "kind dest home")
@@ -606,13 +608,14 @@ def mark_holds(mark, box):
 def owner_unread(bash, root, cursor, count, now, reported, events):
     """Owner rows past the home receipt cursor for OWNER_WAIT_SECS, each reported once."""
     if count <= cursor:
-        return []
+        return [], None
     _, rows = mailbox_events(bash, root, "to-lane", cursor)
-    owned = [row for row in rows if owner_row(row) and not row.get("answered")
-             and now - instant(row["at"]).timestamp() >= OWNER_WAIT_SECS]
+    open_rows = [(row, instant(row["at"]).timestamp() + OWNER_WAIT_SECS)
+                 for row in rows if owner_row(row) and not row.get("answered")]
+    owned = [row for row, due in open_rows if now >= due]
     events.extend(event("owner-unread", id=row["id"], at=row["at"])
                   for row in owned if row["id"] not in reported)
-    return [row["id"] for row in owned]
+    return [row["id"] for row in owned], min((due for _, due in open_rows if now < due), default=None)
 
 
 def mailbox_root(bash, root):
@@ -652,19 +655,63 @@ def mailbox_readers(bash, roots):
     return [(root, common, reader[common][1] if isinstance(common, Path) else root) for root, common in resolved]
 
 
+def file_stamp(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def same_controller(controller):
+    # controller status owns the death verdict. Match the start forms
+    # from process.rs::still_runs to wake that read without wrapper setup.
+    pid, start = controller.get("harness_pid"), controller.get("harness_start")
+    if isinstance(pid, str) and re.fullmatch(r"[0-9]{1,10}", pid):
+        pid = int(pid)
+    if type(pid) is not int or pid <= 0 or not isinstance(start, str):
+        return False
+    form, _, began = start.partition(":")
+    try:
+        if form == "ticks":
+            fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+            return fields[0] not in ("Z", "X") and fields[2] != "-1" and began.strip() == fields[19]
+        if form == "lstart":
+            result = checked(["ps", "-p", str(pid), "-o", "stat=", "-o", "lstart="],
+                             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+            state, *words = result.split()
+            return state[0] not in ("Z", "X") and began.split() == words and bool(words)
+    except (OSError, IndexError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def fleet_is_unstarted(record):
+    # controller status owns the fleet-record read. Recognize only an
+    # empty controller and intent journal, to avoid loading a runtime
+    # when an initialized home has no session or pending launch to read.
+    try:
+        fleet = json.loads(record.read_text())
+    except (OSError, ValueError):
+        return False
+    return (isinstance(fleet, dict) and fleet.get("issue_id") == "oversee"
+            and "record_version" not in fleet and "revision" not in fleet
+            and fleet.get("controller") is None and fleet.get("intents") in (None, []))
+
+
 def mailbox_stamp(common):
-    # Running lane-mail events --box and drain --receipts each poll starts
-    # Bash and jq for each mailbox, which contributes to the idle CPU cost.
-    # Stats only schedule earlier reads. The periodic lane-mail pass remains
-    # authoritative for mailbox contents, receipts and read errors.
-    stamp = []
-    for name in ("to-lane.jsonl", "to-overseer.jsonl", "to-lane.cursor"):
-        try:
-            stat = (common / "tmp/lane-mail/overseer" / name).stat()
-            stamp.append((stat.st_size, stat.st_mtime_ns))
-        except OSError:
-            stamp.append(None)
-    return tuple(stamp)
+    # lane-mail events --box and drain --receipts own envelope and receipt
+    # interpretation. Launching them for every mailbox on each idle fallback
+    # misses the CPU budget. Stamps schedule those reads, and failed stats
+    # never stand for unchanged files.
+    box = common / "tmp/lane-mail/overseer"
+    try:
+        return tuple(file_stamp(box / name) for name in ("to-lane.jsonl", "to-overseer.jsonl", "to-lane.cursor"))
+    except OSError:
+        return None
+
+
+MailCheck = namedtuple("MailCheck", "common boxes stamp mark batches due")
 
 
 def mailbox_cursor(state, key, mailbox, own_lane):
@@ -694,7 +741,7 @@ def mailbox_cursor(state, key, mailbox, own_lane):
 MailCandidate = namedtuple("MailCandidate", "root block binding peer_ref")
 
 
-def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, stamps=None):
+def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, checks=None):
     """One pass over every root. A local home read adds each owner row it reads to delivered.
 
     A satellite is no fleet contact: it reads its own home alone, as a
@@ -719,23 +766,33 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
         # Its to-lane read takes owner rows alone, so it never replaces a
         # listed root's full read of a shared mailbox, nor takes its cursors.
         readers += mailbox_readers(bash, [(home, None)])
-    if stamps is not None:
-        # Sample before any reads so a write during acquisition still wakes the next poll.
-        stamps.update({common: mailbox_stamp(common) for root, common, reader in readers
-                       if reader == root and isinstance(common, Path)})
+    previous = dict(checks) if checks is not None else {}
+    if checks is not None:
+        checks.clear()
     for root, common, reader in readers:
         if reader != root:
             continue
         boxes = ("to-lane",) if alone and root == home else ("to-lane", "to-overseer")
         key = str(root)
+        home_read = side == "local" and root == home
+        mark, unmarked = (marks or {}).get(key), None
+        check = None
+        if checks is not None and isinstance(common, Path):
+            # Sample before reading so an append during acquisition wakes the next poll.
+            check = MailCheck(common, boxes, mailbox_stamp(common), mark,
+                              tuple(batches) if home_read else (), None)
+            last = previous.get(root)
+            if (last is not None and check.stamp is not None and check == last._replace(due=None)
+                    and (last.due is None or now < last.due)):
+                checks[root] = last
+                continue
         prior = state.get(key, {})
         if isinstance(common, Path) and len(boxes) > 1:
             prior = mailbox_cursor(state, key, str(common), side == "local" and root == home)
         next_root = json.loads(json.dumps(prior))
         cause = None
         root_events, root_delivered = [], []
-        home_read = side == "local" and root == home
-        mark, unmarked = (marks or {}).get(key), None
+        deadlines = []
         try:
             if not isinstance(common, Path):
                 raise common
@@ -814,8 +871,10 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                 if home_read and len(boxes) > 1:
                     # Only the home inbox's receipts say whether owner mail was read.
                     unread_events = []
-                    owned = owner_unread(bash, root, cursor_read, lane_count, now,
-                                         prior.get("owner_unread", []), unread_events)
+                    owned, due = owner_unread(bash, root, cursor_read, lane_count, now,
+                                              prior.get("owner_unread", []), unread_events)
+                    if due is not None:
+                        deadlines.append(due)
                     # Page admission binds the shared mailbox; batch origins
                     # and acquisition cursors still belong to this home.
                     root_events.extend((common, block) for block in unread_events)
@@ -831,6 +890,8 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     next_root["unread"] = oldest
                 else:
                     next_root.pop("unread", None)
+                    if len(boxes) > 1 and unread:
+                        deadlines.append(int(unread[0][2]) + 900)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             cause = failure("root-read", error).record
         if not cause and mark is not None and len(boxes) > 1 and mark_holds(mark, next_root.get("to-overseer", {})):
@@ -859,6 +920,8 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                           for binding, block, *peer_ref in root_events)
             if delivered is not None:
                 delivered.extend(root_delivered)
+            if check is not None and unmarked is None:
+                checks[root] = check._replace(due=min(deadlines, default=None))
         state[key] = next_root
     # A root whose mailbox another root reads has no read outcome of its
     # own: its record takes the reader's outcome from this pass, so no field
@@ -882,8 +945,8 @@ def finalize_mail_pass(bash, home, side, states_and_events):
     return pass_output(side, state, events)
 
 
-def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, stamps=None):
-    candidates = mail_candidates(bash, home, side, cursor, delivered, satellite, marks, batches, stamps=stamps)
+def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, checks=None):
+    candidates = mail_candidates(bash, home, side, cursor, delivered, satellite, marks, batches, checks=checks)
     return finalize_mail_pass(bash, home, side, candidates)
 
 
@@ -1007,6 +1070,11 @@ class Watch:
         self.presence_pending = {}
         self.next_unanswered = 0
         self.unanswered_pending = None
+        self.unanswered_inputs = None
+        self.unanswered_rows = None
+        self.next_coverage = 0
+        self.archive_directories = {}
+        self.archive_files = ()
         self.report_pending = None
         self.next_report = 0
         self.relay_pending = None
@@ -1019,12 +1087,15 @@ class Watch:
         self.next_send = 0
         self.outcomes = {}
         self.mail_pending = {}
-        self.local_mail_stamps = {}
+        self.local_mail_checks = {}
+        self.local_mail_scan = None
         self.next_local_mail = 0
         # ("read" or "succession", future): one wall pass at a time, so a
         # succession in flight is never read for again.
         self.wall_pending = None
         self.next_wall = 0
+        self.wall_reading = None
+        self.stopped_wall = None
         # ("read" or "restart", future): the exited controller's status read
         # or its restart, one at a time, so a restart in flight is never judged.
         self.exited_pending = None
@@ -1301,15 +1372,50 @@ class Watch:
         Codex or Copilot record leaves the turn undecided, the pane's judged
         screen adds its `pane` state, and a provider `stop` an idle pane
         draws. Kind is None for a session its rows do not read walled; None
-        with no bound controller; a Failure where the controller, its rows or
-        its pane were not read: a missing package, or the runtime's refusal
-        of the status, record, verdict or screen read."""
+        with a record that binds no controller; StoppedWall for a freshly
+        confirmed stop; NO_CONTROLLER when no controller needs a status
+        read; Failure when evidence could not be read."""
         try:
-            result = run([self.bash, LIB / "jarvis-env.sh", "wall", self.home], operation="controller-wall")
+            command = [self.bash, LIB / "jarvis-env.sh"]
+            record = Path(checked([*command, "fleet-record", self.home], operation="controller-wall").rstrip("\n"))
+            stamp = file_stamp(record)
+            prior, self.wall_reading = self.wall_reading, None
+            if stamp is None:
+                return NO_CONTROLLER
+            stopped = self.stopped_wall
+            if stopped is not None and (record, stamp) == (stopped.fleet, stopped.fleet_stamp):
+                try:
+                    if file_stamp(stopped.session) == stopped.session_stamp:
+                        return NO_CONTROLLER
+                except OSError:
+                    pass  # The status command owns read errors on this record.
+            if prior is not None:
+                old_record, old_stamp, bound, evidence, screen, reading = prior
+                # agent-runtime resolves the session-file and judges the
+                # pane, and orch judges its rows. Use their last resolved
+                # inputs to skip startup when the process and evidence agree.
+                if (record == old_record and stamp == old_stamp and same_controller(bound["controller"])
+                        and all(file_stamp(path) == sampled for path, sampled in evidence)
+                        and (screen is None or self.pane_screen(bound) == screen)):
+                    self.wall_reading = prior
+                    return reading
+            if fleet_is_unstarted(record):
+                return NO_CONTROLLER
+            result = run([*command, "wall", self.home, record], operation="controller-wall")
             if result.returncode:
                 error = child_failure("controller-wall", result)
                 return error if error.record["key"][1:] == ["refusal", "dependency"] else None
             bound = json.loads(result.stdout)
+            if bound.get("stopped") is True:
+                # The wall probe only sees the fleet record. The status
+                # owner also reads its private record for new Start/Stop
+                # requests and failures. Sample it before asking for status.
+                try:
+                    session = Path(checked([*command, "session-record", self.home],
+                                           operation="controller-wall").rstrip("\n"))
+                    return StoppedWall(record, stamp, session, file_stamp(session))
+                except (OSError, Failure, subprocess.SubprocessError):
+                    return None  # No reusable evidence. Read status as usual.
             file, harness = bound["rows"], []
             recorded = bound["harness"] in SESSION_RECORDED
             if recorded:
@@ -1326,6 +1432,14 @@ class Watch:
                     # No turn has been written: none failed.
                     return bound["session"], bound["pane"], bound["account"], None, found
                 file, harness = found["file"], ["--harness", bound["harness"]]
+            rows_path, screen = Path(file), None
+            paths = [rows_path]
+            if bound["harness"] == "copilot":
+                # agent-runtime session-file resolves workspace.yaml, but
+                # session.rs::last_failure reads its sibling. The first
+                # turn creates it without modifying the workspace file.
+                paths.append(rows_path.with_name("events.jsonl"))
+            evidence = tuple((path, file_stamp(path)) for path in paths)
             verdict = run([self.bash, orch_runtime(), "watch", "wall", "--file", file, *harness],
                           operation="controller-wall")
             if verdict.returncode:
@@ -1342,22 +1456,28 @@ class Watch:
             # for a full context, which no continuation clears. Only that
             # undecided answer is read from the pane.
             if recorded and rows["reading"] == "live" and rows["verdict"] == "live" and rows.get("stop") is None:
-                rows = dict(rows, **self.pane_turn(bound))
-            return bound["session"], bound["pane"], bound["account"], rows["kind"] if walled else None, rows
+                screen = self.pane_screen(bound)
+                rows = dict(rows, **self.pane_turn(bound, screen))
+            reading = bound["session"], bound["pane"], bound["account"], rows["kind"] if walled else None, rows
+            if rows.get("verdict") == "wedged" or (rows.get("verdict") in (None, "live") and rows.get("stop") is None):
+                self.wall_reading = record, stamp, bound, evidence, screen, reading
+            return reading
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
             return failure("controller-wall", error)
 
-    def pane_turn(self, bound):
+    def pane_screen(self, bound):
+        if not bound.get("socket"):
+            raise Failure("controller-wall", "pane", "socket-unknown", "harness=" + bound["harness"])
+        return checked(["tmux", "-S", bound["socket"], "capture-pane", "-p", "-N", "-t", bound["pane"].split(" ")[1]],
+                       operation="controller-wall")
+
+    def pane_turn(self, bound, screen):
         """BOUND's pane as agent-runtime's `judge` reads its screen: its
         `pane` state, and `stop` provider for an idle turn the provider
         stopped, which a Codex or Copilot record need not hold, as with
         Codex's capacity refusal. An idle pane with no stop is a turn that
         returned. `judge` judges a capture the caller takes, and no live verb
         names that turn."""
-        if not bound.get("socket"):
-            raise Failure("controller-wall", "pane", "socket-unknown", "harness=" + bound["harness"])
-        screen = checked(["tmux", "-S", bound["socket"], "capture-pane", "-p", "-N", "-t", bound["pane"].split(" ")[1]],
-                         operation="controller-wall")
         judged = json.loads(checked([agent_runtime(), "judge", "--screen", "/dev/stdin", "--harness", bound["harness"]],
                                     data=screen, operation="controller-wall"))["result"]
         drawn = {"stop": "provider", "turn": judged["turn"]} if judged["state"] == "idle" and judged.get("turn") else {}
@@ -1926,7 +2046,7 @@ class Watch:
                     process.kill()
                 process.wait()
 
-    def acquire(self, now, side="local", *, stamps=None):
+    def acquire(self, now, side="local", *, checks=None):
         """One destination's pass, accepted independently by the loop thread."""
         destination = self.destination(side)
         try:
@@ -1934,12 +2054,14 @@ class Watch:
             if destination.host is None:
                 output = mail_pass(self.bash, self.home, side, self.cursors.get(side, {}), delivered, self.satellite,
                                    self.state.get("owed", {}).get(side, {}), [mark["id"] for mark in self.state.get("marks", [])],
-                                   stamps=stamps)
+                                   checks=checks)
             else:
                 output = remote_mail_pass(self.bash, self.home, destination, self.cursors.get(destination.key, {}),
                                           self.state.get("owed", {}).get(destination.key, {}))
             return [(side, output, None, delivered)]
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            if checks is not None:
+                checks.clear()
             return [(side, None, failure("host-pass" if destination.host else "local-pass", error).record, [])]
 
     def report(self):
@@ -2152,6 +2274,41 @@ class Watch:
                                     [(str(self.home), block) for block in blocks]))
         self.save()
 
+    def archive_coverage_stamp(self):
+        # owner-unanswered selects and reads the progress records. Stamping
+        # known paths keeps that scan off the idle reminder cadence. A Git
+        # restore can change a nested directory, and progress-log can edit
+        # a file in place, without updating the archive index.
+        held = self.archive_directories
+        if not held or any(file_stamp(path) != stamp for path, stamp in held.items()):
+            pending = [self.home / "state/archive"]
+            directories, files = {}, []
+            while pending:
+                directory = pending.pop()
+                # Sample before listing so a later write wakes the next read.
+                directories[directory] = file_stamp(directory)
+                if directories[directory] is None:
+                    continue
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                        else:
+                            files.append(Path(entry.path))
+            self.archive_directories, self.archive_files = directories, tuple(files)
+        return self.archive_directories, tuple(file_stamp(path) for path in self.archive_files)
+
+    def owner_coverage_inputs(self, waiting):
+        check = self.local_mail_checks.get(self.home)
+        common = check.common if check is not None else self.home
+        box = common / "tmp/lane-mail/overseer"
+        try:
+            return (tuple(row["id"] for row in waiting), file_stamp(box / "to-lane.jsonl"),
+                    file_stamp(box / "to-overseer.jsonl"), file_stamp(self.home / "state/handoff.md"),
+                    self.archive_coverage_stamp())
+        except OSError:
+            return None
+
     def _poll(self, passes, pending, now):
         relay = self.relay_pending
         if relay is not None and relay.done():
@@ -2162,14 +2319,29 @@ class Watch:
             self.relay_pending = passes.submit(self.relay_status)
         work = self.unanswered_pending
         if work is not None and work.done():
-            self.accept_unanswered(*work.result())
+            checked_waiting, rows, read_at, cause = work.result()
+            self.accept_unanswered(checked_waiting, rows, read_at, cause)
+            self.unanswered_rows = rows
+            if rows is not None and self.unanswered_inputs is not None:
+                # Retiring covered rows is part of this check. A delivery
+                # during it still changes the set the next poll sees.
+                listed = {row["id"] for row in rows}
+                ids, *files = self.unanswered_inputs
+                self.unanswered_inputs = (tuple(identity for identity in ids if identity in listed), *files)
             self.unanswered_pending = None
         # Only a delivered owner row that no check has found covered starts a check.
         waiting = self.state.get("unanswered", {}).get("pending", [])
         if self.unanswered_pending is None and waiting and now >= self.next_unanswered:
             self.next_unanswered = now + min(UNANSWERED_EVERY_SECS,
                                              int(self.settings["JARVIS_VOICE_REMIND_SECS"]) or UNANSWERED_EVERY_SECS)
-            self.unanswered_pending = passes.submit(self.unanswered, list(waiting))
+            inputs = self.owner_coverage_inputs(waiting)
+            if (self.unanswered_rows is not None and inputs is not None
+                    and inputs == self.unanswered_inputs and now < self.next_coverage):
+                self.accept_unanswered(waiting, self.unanswered_rows, now, None)
+            else:
+                self.next_coverage = now + UNANSWERED_EVERY_SECS
+                self.unanswered_inputs = inputs
+                self.unanswered_pending = passes.submit(self.unanswered, list(waiting))
         wall = self.wall_pending
         if wall is not None and wall[1].done():
             self.wall_pending = None
@@ -2179,6 +2351,10 @@ class Watch:
                 self.accept_provider(wall[1].result(), wall[2])
             else:
                 reading = wall[1].result()
+                recorded = reading is not NO_CONTROLLER
+                stopped = reading if isinstance(reading, StoppedWall) else None
+                if not recorded or stopped is not None:
+                    reading = None
                 self.accept_wedged(reading, now)
                 # A wall read that binds no live controller, or an exit's
                 # episode still open, reads the recorded one's status. A
@@ -2186,7 +2362,7 @@ class Watch:
                 # package that read needs, already reported this pass's
                 # controller status failure: the exit read would report it again.
                 unread = isinstance(reading, Failure) and reading.record["key"][1:] == ["refusal", "dependency"]
-                status = self.exited_pending is None and (reading is None or "exited" in self.state and not unread)
+                status = recorded and self.exited_pending is None and (reading is None or "exited" in self.state and not unread)
                 if not status and (self.exited_pending is None or self.exited_pending[0] != "read"):
                     # Held notices wait for a status read to be judged: a second exit replaces a held success.
                     self.release(now)
@@ -2195,7 +2371,7 @@ class Watch:
                 # before its recovery starts.
                 provider = self.provider_stop(reading)
                 if status:
-                    self.exited_pending = ("read", passes.submit(self.exited))
+                    self.exited_pending = ("read", passes.submit(self.exited), stopped)
                 if kind is not None:
                     usage = []
                     requested = False
@@ -2221,7 +2397,13 @@ class Watch:
         if exited is not None and exited[1].done():
             self.exited_pending = None
             if exited[0] == "read":
-                memory = self.accept_exited(exited[1].result(), now)
+                answer = exited[1].result()
+                memory = self.accept_exited(answer, now)
+                self.stopped_wall = None
+                if (exited[2] is not None and "exited" not in self.state and not isinstance(answer, Failure)
+                        and not answer.get("unread") and (answer.get("state"), answer.get("reason")) in
+                        (("stopped", "stopped"), ("off", "app-off"))):
+                    self.stopped_wall = exited[2]
                 self.release(now)
             else:
                 memory = self.accept_restart(exited[1].result(), now)
@@ -2284,14 +2466,17 @@ class Watch:
                 self.presence_pending[side] = passes.submit(self.presence, side)
         if pending is None or pending.done():
             self.tick(now, pending.result() if pending is not None else [])
+            if self.local_mail_scan is not None:
+                self.local_mail_checks, self.local_mail_scan = self.local_mail_scan, None
             monotonic = time.monotonic()
             pending = None
-            # The fallback covers topology changes, failed roots and age-based notices.
-            if monotonic >= self.next_local_mail or any(mailbox_stamp(path) != stamp
-                    for path, stamp in self.local_mail_stamps.items()):
+            # Re-resolve topology, retry failures and age unread mail on the
+            # fallback. Changed files can wake their mailbox earlier.
+            if monotonic >= self.next_local_mail or any(check.stamp is not None and
+                    mailbox_stamp(check.common) != check.stamp for check in self.local_mail_checks.values()):
                 self.next_local_mail = monotonic + LOCAL_MAIL_EVERY_SECS
-                self.local_mail_stamps = {}
-                pending = passes.submit(self.acquire, now, stamps=self.local_mail_stamps)
+                self.local_mail_scan = dict(self.local_mail_checks)
+                pending = passes.submit(self.acquire, now, checks=self.local_mail_scan)
         else:
             self.batch(now)
         return pending
