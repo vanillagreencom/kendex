@@ -85,9 +85,9 @@ agent_runtime_fetch() ( # BINARY
   mkdir -p -- "${binary%/*}" || { unavailable cache-unwritable; return 1; }
   scratch="$(mktemp -d -- "${binary%/*}/.fetch.XXXXXXXX")" || { unavailable cache-unwritable; return 1; }
   trap 'rm -rf -- "${scratch:?}"' EXIT
-  # Without cargo, the refusal must reach Jarvis's 10-second op_fifo.py
-  # record read; with it, this bounds how long a stalled request delays
-  # setup. The version probe shares this budget.
+  # Foreground and detached setup both try the artifact before Cargo. A
+  # stalled request must leave time for setup. The version probe shares
+  # the download budget.
   SECONDS=0
   within_budget() {
     local left=$((6 - SECONDS))
@@ -155,6 +155,25 @@ agent_runtime_fetch() ( # BINARY
 agent_runtime_setup_required() { # BINARY SETUP_PATH KEY
   local name="${1##*/}"
   printf '%s: setup-required key=%s run=%s\n' "${name%-*}" "$3" "$2" >&2
+}
+
+# A claim without a PID has ten seconds to hand off from the setup caller.
+# Read the same claim in setup, during pruning and while an exact read waits.
+agent_runtime_claim_lost() { # LOCK
+  local claim
+  claim="$(readlink -- "$1" 2>/dev/null)" || claim=""
+  # shellcheck disable=SC2086 # the claim's numbers, split on purpose
+  set -- $claim
+  claim_start="${1:-}" claim_cap="${2:-}" claim_pid="${3:-}"
+  case "$#" in
+    3) ! kill -0 "$3" 2>/dev/null ;;
+    2) [ "$(($(date +%s) - $1))" -ge 10 ] ;;
+    *) return 0 ;;
+  esac
+}
+
+agent_runtime_claim_capped() {
+  [ -n "$claim_pid" ] && [ "$(($(date +%s) - claim_start))" -ge "$claim_cap" ]
 }
 
 # The runtime declares this alongside its `version` result. Bump the value
@@ -226,16 +245,43 @@ agent_runtime_older_reader() { # BINARY RUNTIME_DIR NAME
 }
 
 # A compatible read leaves the exact key's fetch and build to detached setup.
-# With no compatible reader the wrapper uses its normal exact-key setup.
+# Its runtime owns the reply and stderr. Setup puts worker output in the log.
 agent_runtime_prepare_read() { # BINARY BUILDER RUNTIME_DIR NAME
   local binary="$1" builder="$2" runtime="$3" name="$4" fallback
   fallback="$(agent_runtime_older_reader "$binary" "$runtime" "$name")" || return 1
-  "$builder" --runtime "$runtime" --name "$name" --detach --fetch >&2 || :
+  "$builder" --runtime "$runtime" --name "$name" --detach --fetch >/dev/null 2>&1 || :
   if [ -x "$binary" ]; then
     printf '%s\n' "$binary"
   else
     printf '%s\n' "$fallback"
   fi
+}
+
+# Without a compatible reader, the wrapper waits on the same detached claim.
+# A caller's timeout ends the wrapper while the capped worker retains its claim.
+agent_runtime_wait_read() { # BINARY BUILDER RUNTIME_DIR NAME
+  local binary="$1" builder="$2" runtime="$3" name="$4"
+  local key="${1##*-}" claim_start claim_cap claim_pid setup_log cause='artifact-unavailable'
+  local build="${1%/bin/*}/build/$name/${1##*-}"
+  if setup_log="$("$builder" --runtime "$runtime" --name "$name" --detach --fetch 2>&1)"; then
+    while [ ! -x "$binary" ] && [ -L "$build.lock" ]; do
+      if agent_runtime_claim_lost "$build.lock"; then
+        [ ! -L "$build.lock" ] || cause='build-lost'
+        break
+      fi
+      if agent_runtime_claim_capped; then
+        cause='build-capped'
+        break
+      fi
+      sleep 0.2
+    done
+    [ ! -x "$binary" ] || return 0
+    if [ -f "$build.failed" ]; then cause="$(cat -- "$build.failed")" || cause='build-record-unreadable'; fi
+    setup_log="$name-setup: runtime-unbuilt cause=$cause key=$key log=$build.log"
+  fi
+  agent_runtime_setup_required "$binary" "$builder" "$key"
+  [ -z "$setup_log" ] || printf '%s\n' "$setup_log" >&2
+  return 69
 }
 
 agent_runtime_prepare() { # BINARY SETUP_PATH KEY

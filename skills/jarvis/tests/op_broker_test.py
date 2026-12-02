@@ -920,19 +920,21 @@ if sys.argv[1]=='read': sys.stdout.write('fixture-value')
             "op-broker: record=unreadable operation=agent-runtime-controller-status cause=TimeoutExpired",
             "op-broker: stderr=agent-runtime: fixture-stalled"])
 
-    def publish_runtime(self, binary):
-        """Supply the keyed binary through the fetcher's GitHub API boundary, without Cargo on PATH."""
-        for tool in ("jq", "unzip", "timeout", "uname", "mkdir", "mktemp", "chmod", "rm", "ln"):
+    def publish_runtime(self, binary, artifact_name=None):
+        """Supply a keyed artifact through the fetcher's GitHub API boundary."""
+        name = artifact_name or binary.name
+        for tool in ("jq", "unzip", "timeout", "uname", "mkdir", "mktemp", "chmod", "rm", "ln", "mv", "date",
+                     "sh", "sleep", "cat", "readlink"):
             path = self.bin / tool
             if not path.exists():
                 path.symlink_to(shutil.which(tool))
         # The artifact's small executable delegates record reads to the real prebuilt runtime.
         payload = ("#!" + sys.executable + "\nimport os,sys\n"
                    "os.execv(" + repr(str(binary)) + ", sys.argv)\n").encode()
-        archive = self.root / (binary.name + ".zip")
+        archive = self.root / (name + ".zip")
         with ZipFile(archive, "w") as zipped:
-            zipped.writestr(binary.name, payload)
-            zipped.writestr(binary.name + ".sha256", hashlib.sha256(payload).hexdigest() + "  " + binary.name)
+            zipped.writestr(name, payload)
+            zipped.writestr(name + ".sha256", hashlib.sha256(payload).hexdigest() + "  " + name)
         self.executable("gh", """import json,os,sys
 from pathlib import Path
 assert not any(key.startswith('OP_') for key in os.environ)
@@ -951,7 +953,7 @@ elif url == f'{base}/artifacts/2/zip':
 else:
     sys.exit(1)
 """)
-        return {"FIXTURE_RUNTIME_ARTIFACT": binary.name, "FIXTURE_RUNTIME_ZIP": str(archive),
+        return {"FIXTURE_RUNTIME_ARTIFACT": name, "FIXTURE_RUNTIME_ZIP": str(archive),
                 "FIXTURE_RUNTIME_HOME": str(self.home)}
 
     def runtime_key(self, wrapper, key_lib):
@@ -978,17 +980,18 @@ else:
         self.record_controller(self.own_controller())
         self.allow({"op": [["vault", "list"]]}, "jarvis-session")
         op = self.executable("op", OP)
-        self.executable("gh", """import json,os
+        unpublished = """import json,os
 from pathlib import Path
 assert not any(field.startswith('OP_') for field in os.environ)
 assert Path.cwd() == Path(os.environ['FIXTURE_RUNTIME_HOME'])
 print(json.dumps({'artifacts': []}))
-""")
+"""
+        self.executable("gh", unpublished)
         self.env["FIXTURE_RUNTIME_HOME"] = str(self.home)
         gate = self.root / "release-build"
         os.mkfifo(gate, 0o600)
         self.env["FIXTURE_BUILD_GATE"] = str(gate)
-        cargo = self.executable("cargo", r"""import os,shutil,signal
+        self.executable("cargo", r"""import os,shutil,signal
 from pathlib import Path
 assert not any(field.startswith('OP_') for field in os.environ)
 target = Path(os.environ['CARGO_TARGET_DIR'])
@@ -1032,66 +1035,124 @@ raise SystemExit(1)
                 peer.sendall(b'{"verb":"op","args":["vault","list"]}\n')
                 module.answer(connection, str(op), self.env, "session", self.allowed, self.home)
                 reply = json.loads(module.receive(peer.fileno(), deadline))
-            return reply, request_fields(journal.getvalue().splitlines()[-1])
+            *diagnostics, event = journal.getvalue().splitlines()
+            return reply, request_fields(event), diagnostics
+
+        def served():
+            reply, event, diagnostics = request()
+            self.assertEqual(reply["status"], "ok", (event, diagnostics))
+            self.assertEqual(base64.b64decode(reply["stdout"]), b"vault list\n")
+            self.assertEqual(event, logged("jarvis-session", "op", ["vault", "list"], "ok", "listed"))
+
+        def refused(operation, detail=None, cause=None):
+            before = len(self.calls())
+            reply, event, diagnostics = request()
+            self.assertEqual(reply["status"], "not-allowed", (event, diagnostics))
+            self.assertEqual(event, logged(None, "op", ["vault", "list"], "not-allowed", "record=unreadable"))
+            self.assertEqual(len(self.calls()), before)
+            self.assertIn("operation=" + operation, diagnostics[0])
+            if cause is not None:
+                self.assertIn("cause=" + cause, diagnostics[0])
+            if detail is not None:
+                self.assertTrue(diagnostics[1].startswith("op-broker: stderr=" + detail), diagnostics)
+
+        def wait_for(predicate, description):
+            deadline = time.monotonic() + 5
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline, description)
+                time.sleep(0.01)
+
+        def builds_released(base=cache):
+            return not any((base / build.relative_to(cache)).with_suffix(".lock").is_symlink() for _, build in current)
 
         release = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
         try:
             for _ in range(2):
-                reply, event = request()
-                self.assertEqual(reply["status"], "ok", event)
-                self.assertEqual(base64.b64decode(reply["stdout"]), b"vault list\n")
-                self.assertEqual(event, logged("jarvis-session", "op", ["vault", "list"], "ok", "listed"))
-            deadline = time.monotonic() + 5
-            while not all(build.with_suffix(".attempts").exists() for _, build in current):
-                self.assertLess(time.monotonic(), deadline, "detached builds did not start")
-                time.sleep(0.01)
+                served()
+            wait_for(lambda: all(build.with_suffix(".attempts").exists() for _, build in current),
+                     "detached builds did not start")
+
+            # Setup progress must not replace the first diagnostic from either reader.
+            settings = self.home / "kendex.settings.toml"
+            settings.write_text("[env")
+            refused("orch-runtime-state-path", "orch-runtime: settings-invalid")
+            settings.write_text(self.settings)
+            self.fleet.write_text("{")
+            refused("agent-runtime-controller-status", "agent-runtime: json-invalid")
+            self.record_controller(self.own_controller())
+
+            for previous, _ in installed:
+                previous.unlink()
+            # Repeated broker deadlines end their wait, leaving a single worker per exact key.
+            with patch.object(module, "RECORD_READ_SECONDS", 2):
+                for _ in range(2):
+                    refused("orch-runtime-state-path", cause="TimeoutExpired")
             for binary, build in current:
                 self.assertFalse(binary.exists(), str(binary))
                 self.assertEqual(build.with_suffix(".attempts").read_text().splitlines(), ["started"])
 
-            def candidate(previous, prebuilt, suffix, generation):
-                name = previous.name.rpartition("-")[0]
+            # The actual earlier executables publish the compatibility claim via their version verbs.
+            compatible = []
+            for _, prebuilt in installed:
+                cached = cache / "bin" / prebuilt.name
+                cached.symlink_to(prebuilt)
+                compatible.append(cached)
+            served()
+
+            os.write(release, b"XX")
+            wait_for(builds_released, "detached builds did not release their claims")
+            failed_logs = {}
+            for _, build in current:
+                self.assertEqual(build.with_suffix(".failed").read_text().splitlines(), ["build-failed"])
+                failed_logs[build] = build.with_suffix(".log").read_bytes()
+
+            def incompatible(prebuilt):
+                name = prebuilt.name.rpartition("-")[0]
                 return self.executable(name, f"""import json,os,sys
 if sys.argv[1:] == ['version']:
     protocol = {name + "-v1"!r}
     print(json.dumps({{'protocol': protocol, 'ok': True,
-                      'result': {{'protocol': protocol, 'read_compatibility': {generation!r}}}}}))
+                      'result': {{'protocol': protocol, 'read_compatibility': '2'}}}}))
 else:
     os.execv({str(prebuilt)!r}, sys.argv)
-""").rename(cache / "bin" / (name + "-" + suffix * 64))
+""").rename(cache / "bin" / (name + "-" + "b" * 64))
 
-            # After pruning, a binary from a different generation cannot authorize a request.
-            incompatible = [candidate(previous, prebuilt, "b", "2") for previous, prebuilt in installed]
-            for previous, _ in installed:
-                previous.unlink()
-            disabled = cargo.rename(self.bin / "cargo-disabled")
-            reply, event = request()
-            self.assertEqual(reply["status"], "not-allowed", event)
-            self.assertEqual(event, logged(None, "op", ["vault", "list"], "not-allowed", "record=unreadable"))
-            self.assertEqual(len(self.calls()), 2)
+            for cached, (_, prebuilt), operation in zip(compatible, installed,
+                    ("orch-runtime-state-path", "agent-runtime-controller-status")):
+                with self.subTest(incompatible=operation):
+                    cached.unlink()
+                    bad = incompatible(prebuilt)
+                    refused(operation)
+                    bad.unlink()
+                    cached.symlink_to(prebuilt)
+            wait_for(builds_released, "fetch-only attempts did not release their claims")
+            for _, build in current:
+                self.assertEqual(build.with_suffix(".failed").read_text().splitlines(), ["build-failed"])
+                self.assertEqual(build.with_suffix(".log").read_bytes(), failed_logs[build])
+                self.assertEqual(build.with_suffix(".attempts").read_text().splitlines(), ["started"])
 
-            compatible = [candidate(previous, prebuilt, "a", "1") for previous, prebuilt in installed]
-            for binary in compatible:
-                os.utime(binary, (1, 1))
-            reply, event = request()
-            self.assertEqual(reply["status"], "ok", event)
-            self.assertEqual(event, logged("jarvis-session", "op", ["vault", "list"], "ok", "listed"))
+            if os.uname().machine == "x86_64":
+                # Recover a locally failed key through the same fallback-owned claim when CI publishes it.
+                exact, build = current[0]
+                self.env.update(self.publish_runtime(installed[0][1], artifact_name=exact.name))
+                served()
+                wait_for(lambda: os.access(exact, os.X_OK) and not build.with_suffix(".lock").is_symlink(),
+                         "verified artifact did not replace the failed exact key")
+                self.assertFalse(build.with_suffix(".failed").exists())
+                self.assertEqual(build.with_suffix(".log").read_bytes(), failed_logs[build])
+                self.assertEqual(build.with_suffix(".attempts").read_text().splitlines(), ["started"])
 
             # With no earlier candidate and no artifact, the wrapper still waits for the exact-key build.
-            for path in compatible + incompatible:
-                path.unlink()
-            disabled.rename(cargo)
+            cold = self.root / "pruned-cache"
+            self.env["AGENT_RUNTIME_CACHE"] = str(cold)
+            self.executable("gh", unpublished)
             (self.root / "publish-exact").touch()
-            reply, event = request()
-            self.assertEqual(reply["status"], "ok", event)
-            self.assertEqual(event, logged("jarvis-session", "op", ["vault", "list"], "ok", "listed"))
-            self.assertTrue(all(os.access(binary, os.X_OK) for binary, _ in current))
+            served()
+            self.assertTrue(all(os.access(cold / "bin" / binary.name, os.X_OK) for binary, _ in current))
+            wait_for(lambda: builds_released(cold), "exact-key builds did not release their claims")
         finally:
             os.write(release, b"XX")
-            deadline = time.monotonic() + 5
-            while any(build.with_suffix(".lock").is_symlink() for _, build in current):
-                self.assertLess(time.monotonic(), deadline, "detached builds did not release their claims")
-                time.sleep(0.01)
+            wait_for(builds_released, "detached builds did not release their claims")
             os.close(release)
 
     @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux x86_64 publishes runtime builds")
