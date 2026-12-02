@@ -157,6 +157,7 @@ These causes need more:
 - `tmux-session-unresolved`, `tmux-session-missing`, `tmux-server-absent`, `tmux-server-unstarted`, `tmux-socket-dir-unsafe`, `tmux-socket-dir-unmade`: § Tmux session.
 - `session-owned-elsewhere`, `session-store-unreadable`: the same request meets the same refusal. Repair the store, or report the session to the operator.
 - `read-only-unconfined`: a Codex seat linked outside its grants (`linked-seat`) cannot hold a read-only lane. Repair the seat, or launch on another account.
+- `lane-gh-token-missing`: this host keeps no one-repository GitHub token for the lane's repository, as `repo`, `path` and `detail` name. Send the Jarvis session a notice asking the host's owner to enroll that repository in the host's Fleet token renewer, then send the request again. Never launch the lane unconfined, on this host or another, to get around it. A `detail` of `repo-unread` or `no-runtime-dir` instead names this launch's own reading to repair.
 
 ### Harness gate
 

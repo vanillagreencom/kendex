@@ -3792,6 +3792,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     let server = Server::start(dir.path(), "fleet");
     let runner = Runner::new(&server, "stub-resume");
     runner.init_fleet();
+    plant_fixture_origin(runner.state_dir());
     let a = dir.path().join("a");
     let b = dir.path().join("b");
     plant_credential(&a);
@@ -6603,6 +6604,13 @@ impl MergedLane {
         git(&repo, &["init", "-q", "-b", "main"]);
         seed_release_repository(&repo);
         runner.init_fleet();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        write_executable(
+            &tools.join("gh"),
+            format!("#!/bin/sh\n{GH_REPO_VIEW}exit 4\n"),
+        );
+        runner.tools = Some(tools);
         let wt = dir.path().join("wt");
         add_fixture_worktree(&repo, &wt);
         let launched = effect_report(&runner.op_fleet(&launch_request("KEN-W", &wt)));
@@ -7412,6 +7420,7 @@ fn cloud_lane(item: &str, runner: &Runner, wt: &Path) -> Value {
     let mut lane = worktree_lane(item, runner, wt);
     lane["host"] = json!("claude-cloud");
     lane["kind"] = json!("claude-cloud");
+    lane["repo"] = json!(FIXTURE_REPO);
     lane
 }
 
@@ -14662,6 +14671,7 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
     let server = Server::start(dir.path(), "fleet");
     let runner = Runner::new(&server, "stub-resume");
     runner.init_fleet();
+    plant_fixture_origin(runner.state_dir());
     let account = dir.path().join("account");
     std::fs::create_dir_all(&account).unwrap();
     plant_credential(&account);
@@ -15018,6 +15028,12 @@ fn launch_record_of(cwd: &Path) -> Value {
     }
 }
 
+/// A `gh` fixture's answer to the repository resolver's `gh repo view` in a
+/// checkout whose origin is a local path, as `gh` answers in a GitHub
+/// checkout of [`FIXTURE_REPO`]; where the origin names GitHub, it answers
+/// nothing and the resolver reads the origin.
+const GH_REPO_VIEW: &str = "if [ \"$1 $2\" = 'repo view' ]; then\n  case \"$(git remote get-url origin 2>/dev/null)\" in https://github.com/*) exit 4 ;; esac\n  echo o/r; exit 0\nfi\n";
+
 /// A harness stand-in that writes what the lane reaches into a probe file
 /// in its working directory, then runs `harness`: the display and the bus,
 /// a file made in each of `PROBE_SEATS`' folders, an append to each of
@@ -15032,8 +15048,9 @@ fn probe_script(harness: &Path) -> String {
 
 /// A launch world for the confinement's rows: the fleet server, a runtime
 /// folder the launch hides (a socket standing for the session bus, a
-/// second private server at `wayland-1` standing for the display), a `gh`
-/// that answers the bus's login, `GH_TOKEN` before it, and a probe harness
+/// second private server at `wayland-1` standing for the display, Fleet's
+/// token for the checkout's repository), a `gh` that answers the bus's
+/// login, `GH_TOKEN` before it, and a probe harness
 /// that writes what it reached into `probe-<item>.txt` in its worktree, or
 /// in the folder `PROBE_OUT` names, then runs the confirming stub. The
 /// world, its state directory with it, stands outside `/tmp`
@@ -15062,6 +15079,7 @@ impl Confined {
         let root = runner.state_dir().to_path_buf();
         let runtime = dir.path().join("rt");
         std::fs::create_dir_all(&runtime).unwrap();
+        plant_fleet_token(&runtime, FIXTURE_REPO);
         let bus = std::os::unix::net::UnixListener::bind(runtime.join("bus")).unwrap();
         let display = runtime.join("wayland-1");
         let out = tmux(&display, &["new-session", "-d", "-s", "display"]);
@@ -15070,7 +15088,9 @@ impl Confined {
         std::fs::create_dir_all(&tools).unwrap();
         write_executable(
             &tools.join("gh"),
-            "#!/bin/sh\n# gh's token read: GH_TOKEN first, else the login on the session bus.\nif [ \"$1 $2\" = \"auth token\" ]; then\n  if [ -n \"${GH_TOKEN:-}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n  if [ -S \"${XDG_RUNTIME_DIR:-/none}/bus\" ]; then echo bus-login-token; exit 0; fi\n  echo 'no oauth token found for github.com' >&2; exit 1\nfi\nexit 4\n",
+            format!(
+                "#!/bin/sh\n# gh's token read: GH_TOKEN first, else the login on the session bus.\nif [ \"$1 $2\" = \"auth token\" ]; then\n  if [ -n \"${{GH_TOKEN:-}}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n  if [ -S \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ]; then echo bus-login-token; exit 0; fi\n  echo 'no oauth token found for github.com' >&2; exit 1\nfi\n{GH_REPO_VIEW}exit 4\n"
+            ),
         );
         let probe = root.join("probe").join("claude");
         std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
@@ -16244,6 +16264,10 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
             "https://github.com/o/executor.git",
         ],
     );
+    // The executor's fleet installs the github package, and the host keeps
+    // its repository's token: the lane's launch takes the fleet's own.
+    github_skill_under(&executor);
+    plant_fleet_token(&world.dir.path().join("rt"), "o/executor");
     let runner = Runner {
         tools: world.runner.tools.clone(),
         env: world.runner.env.clone(),
@@ -16562,14 +16586,22 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
     assert_eq!(std::fs::read_dir(&host).unwrap().count(), 0);
 }
 
-/// A confined lane's `gh` reads the token the launch handed it, the bus it
-/// would read a login over hidden; the token's file is the lane's alone and
-/// is gone after the close.
+/// A confined lane's `gh` reads the one-repository token Fleet keeps for
+/// its checkout's repository, with the bus it would read the operator's
+/// login over hidden and the folder of every repository's token out of
+/// reach. The lane's mail folder holds no copy of a login: the launch
+/// removes the one an earlier launch left and writes none.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_lane_s_gh_reads_the_handed_token_with_the_bus_hidden_and_the_close_removes_its_file() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() {
     let world = Confined::new();
+    let mail = world.runner.state_dir().join("tmp/lane-mail/KEN-G");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(mail.join("gh-token"), "bus-login-token\n").unwrap();
+    world.probe_env(
+        "PROBE_RUN",
+        "[ -e \"$XDG_RUNTIME_DIR/fleet-worker\" ] && echo tokens=visible || echo tokens=hidden",
+    );
     let report = world.launch(&launch_request("KEN-G", world.runner.state_dir()));
     assert_eq!(
         report["intent"]["observation"]["gh_token"], "handed",
@@ -16577,19 +16609,62 @@ fn a_lane_s_gh_reads_the_handed_token_with_the_bus_hidden_and_the_close_removes_
     );
     let probe = world.probe("KEN-G", 1);
     assert!(probe.contains("bus=hidden"), "{probe}");
-    assert!(probe.contains("gh=bus-login-token"), "{probe}");
-    let token = world
-        .runner
-        .state_dir()
-        .join("tmp/lane-mail/KEN-G/gh-token");
-    let mode = std::fs::metadata(&token).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
-    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-G")));
-    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
-    assert!(
-        std::fs::symlink_metadata(&token).is_err(),
-        "the token's file is gone after the close"
-    );
+    assert!(probe.contains("tokens=hidden"), "{probe}");
+    assert!(probe.contains("gh=fleet-o-r\n"), "{probe}");
+    assert!(!mail.join("gh-token").exists(), "the earlier copy is gone");
+    for entry in std::fs::read_dir(&mail).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read(&path).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&text).contains("bus-login-token"),
+            "{} holds the operator's login",
+            path.display()
+        );
+    }
+}
+
+/// A confined launch on a host that keeps no token for the lane's
+/// repository refuses with the cause before any window opens, and hands
+/// the lane nothing in its place: the token's file absent, standing empty,
+/// or no runtime folder named to find it in.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_launch_with_no_repository_token_refuses_by_cause_and_opens_no_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let runtime = tempfile::tempdir().unwrap();
+    let token = plant_fleet_token(runtime.path(), FIXTURE_REPO);
+    runner.env.push((
+        "XDG_RUNTIME_DIR".to_owned(),
+        runtime.path().display().to_string(),
+    ));
+    for (item, cause) in [
+        ("KEN-A", "absent"),
+        ("KEN-E", "empty"),
+        ("KEN-N", "no-runtime-dir"),
+    ] {
+        match cause {
+            "absent" => std::fs::remove_file(&token).unwrap(),
+            "empty" => std::fs::write(&token, "").unwrap(),
+            _ => runner
+                .env
+                .push(("XDG_RUNTIME_DIR".to_owned(), String::new())),
+        }
+        let report = effect_report(&runner.op_fleet(&launch_request(item, runner.state_dir())));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(report["intent"]["outcome"], "failed", "{cause}: {report}");
+        assert_eq!(
+            observation["cause"], "lane-gh-token-missing",
+            "{cause}: {report}"
+        );
+        assert_eq!(observation["detail"], cause, "{report}");
+        assert_eq!(observation["repo"], FIXTURE_REPO, "{cause}: {report}");
+        assert_eq!(server.panes().len(), 1, "{cause}: no window opened");
+        let mail = runner.state_dir().join("tmp/lane-mail").join(item);
+        assert!(!mail.join("gh-token").exists(), "{cause}: no token copy");
+    }
 }
 
 /// A repository's own tool folder the overseer's `ORCH_LANE_WRITABLE`
