@@ -80,6 +80,14 @@ enum Verb {
         #[arg(long)]
         model: String,
     },
+    /// Print the settings and question-tool arguments for an unattended launch.
+    ///
+    /// The JSON reply's result.words is an argv array. This query starts no
+    /// session and excludes model, account and session options.
+    UnattendedWords {
+        #[arg(long)]
+        harness: String,
+    },
     /// Open a tmux window on the named socket and session, start the
     /// harness the intent file describes in it, and write the launch record.
     /// An intent naming its account and no home runs under the home that
@@ -2193,6 +2201,12 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             Ok(serde_json::Value::Array(rows))
         }
         Verb::CopilotContextWords { home, model } => copilot_context_words(home, model),
+        Verb::UnattendedWords { harness } => {
+            let harness = Harness::named(&harness)?;
+            let mut words = harness.settings_words();
+            words.extend(harness.question_off_words());
+            Ok(serde_json::json!({ "words": words }))
+        }
         Verb::Launch {
             intent,
             record: record_path,
