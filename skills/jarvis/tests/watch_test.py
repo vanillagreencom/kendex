@@ -19,7 +19,7 @@ import tempfile
 import time
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 from fixtures.runtime_cache import AGENT_RUNTIME_CACHE
 from mail_world import KENDEX, control_account, entry, listing, make_project, materialize_project
@@ -796,6 +796,90 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         self.assertIn("EVENT overseer-unread repo=peer unread=1", output)
         output, _ = self.read_pass(cursor)
         self.assertNotIn("EVENT overseer-unread", output)
+
+    def test_local_mail_poll_reads_changes_and_rechecks_idle_mail_at_ten_seconds(self):
+        calls = self.root / "mail.calls"
+        self.intercept_mail('printf "%s %s\\n" "$PWD" "$*" >> ' + shlex.quote(str(calls)))
+        self.registry.write_text(listing(self.peer))
+        self.mail(self.peer, "notice", "before the first poll", "--to", "owner")
+        self.mail(self.home, "notice", "outbound from an unlisted home", "--to", "owner")
+        self.owner_note("first input for the home inbox")
+        ack = [REPO / "skills/mailbox/scripts/lane-mail", "inbox", "--item", "overseer", "--ack"]
+        receipt = self.command([*ack, "1"])
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        cursor_file = self.home / "tmp/lane-mail/overseer/to-lane.cursor"
+        os.utime(cursor_file, ns=(1_000_000_000, 1_000_000_000))
+        baseline = cursor_file.stat()
+        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "30"
+
+        class Inline:
+            def submit(self, call, *args, **kwargs):
+                done = Future()
+                done.set_result(call(*args, **kwargs))
+                return done
+
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            # Other duties and batching have independent deadlines.
+            watch.next_wall = watch.next_relay = watch.next_report = watch.next_unanswered = 30
+            watch.next_presence["local"] = 30
+            pending = None
+
+            def poll(seconds):
+                nonlocal pending
+                before = calls.read_text().splitlines() if calls.exists() else []
+                with patch.object(self.module.time, "monotonic", return_value=seconds):
+                    pending = watch._poll(Inline(), pending, seconds)
+                return calls.read_text().splitlines()[len(before):]
+
+            def assert_acquired(seconds):
+                drains = [command for command in poll(seconds) if command.endswith(" --receipts")]
+                with self.subTest(poll=seconds):
+                    self.assertCountEqual(drains, [f"{root} drain --item overseer --after 0 --receipts"
+                                                   for root in (self.peer, self.home)])
+
+            assert_acquired(0)
+            for seconds in (1, 2):
+                self.assertEqual(poll(seconds), [])
+
+            self.mail(self.peer, "notice", "after the first poll", "--to", "owner")
+            assert_acquired(3)
+            self.assertEqual(poll(4), [])
+            self.assertIn("\nafter the first poll\n", watch.log.read_text())
+
+            self.owner_note("new input for the home inbox")
+            assert_acquired(6)
+            receipt = self.command([*ack, "2"])
+            self.assertEqual(receipt.returncode, 0, receipt.stderr)
+            self.assertEqual(cursor_file.stat().st_size, baseline.st_size)
+            self.assertNotEqual(cursor_file.stat().st_mtime_ns, baseline.st_mtime_ns)
+            assert_acquired(7)
+            for seconds in (8, 9, 16):
+                self.assertEqual(poll(seconds), [])
+            assert_acquired(17)
+
+    def test_watch_loop_reads_python_clock_and_sleeps_until_idle_deadline(self):
+        args = ["watch.py", "loop", "--home", str(self.home), "--bash", BASH]
+        env = self.env | {"JARVIS_LOG_DIR": self.settings["JARVIS_LOG_DIR"]}
+        clock = Mock(spec=time)
+        clock.time.return_value = 1800000000.75
+        clock.monotonic.return_value = 9.75
+        clock.sleep.side_effect = StopIteration
+
+        def idle_poll(watch, passes, pending, now):
+            watch.next_local_mail = 10
+
+        cwd = Path.cwd()
+        try:
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", args), \
+                    patch.object(self.module, "time", clock), \
+                    patch.object(self.module.Watch, "_poll", autospec=True, side_effect=idle_poll) as poll:
+                with self.assertRaises(StopIteration):
+                    self.module.main()
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(poll.call_args.args[-1], 1800000000)
+        clock.sleep.assert_called_once_with(0.25)
 
     def test_answered_overseer_notes_leave_the_unread_count(self):
         oldest = self.mail(self.peer, "send", "first note", "--directive")
