@@ -67,6 +67,19 @@ enum Verb {
         #[arg(long)]
         harness: Option<String>,
     },
+    /// Print the context words Fleet's Ncopilot should add for this home and model.
+    ///
+    /// The JSON reply's result.words contains ["--context", "long_context"]
+    /// if both tiers cost the same, or [] otherwise. If Copilot's model list
+    /// cannot be read, exit 1 with copilot_model_list_unavailable and its cause.
+    CopilotContextWords {
+        /// The absolute path to the Copilot home used for sign-in.
+        #[arg(long)]
+        home: PathBuf,
+        /// The Copilot model id.
+        #[arg(long)]
+        model: String,
+    },
     /// Open a tmux window on the named socket and session, start the
     /// harness the intent file describes in it, and write the launch record.
     /// An intent naming its account and no home runs under the home that
@@ -2117,6 +2130,40 @@ fn callers_pane(pane: &host::Pane) -> bool {
     own == pane.id && server == Some(pane.server.pid)
 }
 
+fn copilot_context_words(home: PathBuf, model: String) -> Result<Value> {
+    let mut intent = LaunchIntent {
+        harness: Harness::Copilot,
+        home: Some(home),
+        account: None,
+        cwd: std::env::current_dir().map_err(|e| Error::io("read", ".", e))?,
+        model: Some(model),
+        effort: None,
+        agent: None,
+        permission: launch::Permission::Native,
+        question_tool: launch::QuestionTool::Off,
+        compaction: launch::Compaction::Native,
+        brief: launch::Brief::None,
+        resume: None,
+        session_id: None,
+        env: Default::default(),
+        // The standalone query reads the named home's login. Both tokens
+        // otherwise outrank the stored login.
+        // https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli#how-copilot-cli-stores-credentials
+        env_remove: vec!["GH_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()],
+        compaction_env: None,
+        extra_args: Vec::new(),
+        program: None,
+        grants: None,
+        claude_sign_in: None,
+        context_tier: launch::ContextTier::Native,
+    };
+    launch::build_local(&mut intent)?;
+    let words = intent.context_tier.copilot_words().map_err(|cause| {
+        Error::refused(launch::COPILOT_MODEL_LIST_UNAVAILABLE, &[("cause", cause)])
+    })?;
+    Ok(serde_json::json!({ "words": words }))
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the session command's own launch and exact stop of the one session its record names"
@@ -2145,6 +2192,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             }
             Ok(serde_json::Value::Array(rows))
         }
+        Verb::CopilotContextWords { home, model } => copilot_context_words(home, model),
         Verb::Launch {
             intent,
             record: record_path,
