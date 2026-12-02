@@ -8168,9 +8168,15 @@ impl Fleet {
             "base": {"ref": "main", "sha": "1111111111111111111111111111111111111111"},
             "head": {"sha": "2222222222222222222222222222222222222222", "ref": "ken-1",
                 "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}}});
+        std::os::unix::fs::symlink(
+            orch_package().parent().unwrap().join("github"),
+            fleet.state_dir().join(".agents/skills/github"),
+        )
+        .unwrap();
         std::fs::write(
             bin.join("gh.json"),
-            json!({"repos/o/r/pulls/7": {"body": pull}}).to_string(),
+            json!({"repos/o/r/pulls/7": {"body": pull}, "graphql number=7 cursor=": merged_timeline()})
+                .to_string(),
         )
         .unwrap();
         let linear = orch_package()
@@ -8182,6 +8188,7 @@ impl Fleet {
         place_built_runtime(&runtime_cache);
         fleet.env.extend([
             ("PATH".to_owned(), tool_path(&[bin.as_path()])),
+            ("GH_TOKEN".to_owned(), "fixture-token".to_owned()),
             (
                 "AGENT_RUNTIME_CACHE".to_owned(),
                 runtime_cache.display().to_string(),
@@ -8261,17 +8268,12 @@ fn an_explicit_merged_delivery_records_proved_boxes_when_a_hosted_lane_exits() {
     for sandbox_gone in [true, false] {
         let missing = if sandbox_gone { "- [ ] third\n" } else { "" };
         let description = format!("{}{missing}{post_merge}\n", done_when(false));
-        let mut fleet = Fleet::boxes_world("Verifying", &description, body);
-        let skills = fleet.state_dir().join(".agents/skills");
-        let catalog = orch_package().parent().unwrap().to_path_buf();
-        std::os::unix::fs::symlink(catalog.join("github"), skills.join("github")).unwrap();
-        let gh = fleet.state_dir().join("bin/gh.json");
-        let mut replies: Value = serde_json::from_slice(&std::fs::read(&gh).unwrap()).unwrap();
-        replies["graphql number=7 cursor="] = merged_timeline();
-        std::fs::write(&gh, replies.to_string()).unwrap();
-        fleet
-            .env
-            .push(("GH_TOKEN".to_owned(), "fixture-token".to_owned()));
+        let state = if sandbox_gone {
+            "In Progress"
+        } else {
+            "Verifying"
+        };
+        let mut fleet = Fleet::boxes_world(state, &description, body);
         fleet.answer("HARNESS_STATE", "exited");
         if sandbox_gone {
             fleet.answer("CLOSE_LINE", "closed=absent item=KEN-1");
@@ -8298,7 +8300,7 @@ fn an_explicit_merged_delivery_records_proved_boxes_when_a_hosted_lane_exits() {
         assert!(description.contains("- [x] first\n  Evidence: tests/a.rs first_row"));
         assert!(description.contains("- [x] second\n  Evidence: tests/a.rs second_row"));
         assert!(description.contains("- [ ] Post-merge: Check deployment"));
-        assert_eq!(issue["state"]["name"], "Verifying");
+        assert_eq!(issue["state"]["name"], state);
         assert_eq!(fleet.sent("issueUpdate").len(), 1);
         if sandbox_gone {
             assert_eq!(
@@ -8309,11 +8311,16 @@ fn an_explicit_merged_delivery_records_proved_boxes_when_a_hosted_lane_exits() {
                 notes.contains(&json!("boxes-unticked cause=evidence-partial boxes=3")),
                 "{answer}"
             );
+            assert!(notes.contains(&json!("boxes-comment=posted")), "{answer}");
             assert!(description.contains("- [ ] third\n"));
             let comments = fleet.sent("commentCreate");
             assert_eq!(comments.len(), 1, "{comments:?}");
             let body = comments[0]["variables"]["input"]["body"].as_str().unwrap();
-            assert!(body.contains("Boxes without evidence: 3"), "{body}");
+            assert!(
+                body.lines()
+                    .any(|line| line == "- Boxes without evidence: 3"),
+                "{body}"
+            );
         }
     }
 }
@@ -8323,14 +8330,13 @@ fn an_explicit_merged_delivery_records_proved_boxes_when_a_hosted_lane_exits() {
 /// merged pull request's `## Done-when evidence` section proves ticked by
 /// the close, through the linear package's own `issues complete`, each
 /// Evidence line citing the merge and the close's cause, and the state the
-/// command sets. A box the section gives no evidence for ticks nothing and
-/// refuses the close `boxes-unsettled` with nothing moved and nothing
-/// posted; a close whose disposal gives the boxes up then ends the lane,
-/// posts the one comment that names the boxes with and without evidence,
-/// and writes its `landing-disposed` row. An item the lane completed is
-/// left alone.
+/// command sets. Missing proof on the recorded cycle refuses the close
+/// before any write. The retry either records its explicit delivery with
+/// no available proof or uses a disposal. Both report the evidence gap.
+/// Only the disposal writes a `landing-disposed` row.
 #[test]
 fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not() {
+    const NO_EVIDENCE: &str = "## Summary\n- work\n";
     let proved = "## Summary\n- work\n\n## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n\n## Test Plan\n- rows\n";
     let one = "## Done-when evidence\n1: tests/a.rs first_row\n";
     struct Case {
@@ -8351,7 +8357,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             state: "Verifying",
             ticked: false,
             body: proved,
-            note: Some("boxes-ticked by=close cause=sandbox-gone boxes=1,2"),
+            note: Some("boxes-ticked by=close cause=lane-ended boxes=1,2"),
             after: "Done",
             comment: None,
             absent: false,
@@ -8390,7 +8396,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             name: "no evidence section",
             state: "Verifying",
             ticked: false,
-            body: "## Summary\n- work\n",
+            body: NO_EVIDENCE,
             note: Some("boxes-unticked cause=evidence-absent boxes=1,2"),
             after: "Verifying",
             comment: Some(("with evidence: none", "without evidence: 1,2")),
@@ -8419,6 +8425,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         let before = fleet.issue()["description"].clone();
         let mut request = json!({"op": "close-lane", "item": "KEN-1"});
         let open = case.comment.is_some();
+        let explicit_empty = case.body == NO_EVIDENCE;
         if open {
             let answer = fleet.close(request.clone());
             assert_eq!(
@@ -8444,8 +8451,12 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
                     .any(|l| l.starts_with("stop ")),
                 "{name}: a refused close stops nothing"
             );
-            request["landing"] = json!({"disposed": {"by": "overseer", "id": "1769700000-9-31",
-                "reason": "the lane wrote no evidence", "of": "boxes"}});
+            if explicit_empty {
+                request["delivery"] = json!({"pr": {"pr": 7}});
+            } else {
+                request["landing"] = json!({"disposed": {"by": "overseer", "id": "1769700000-9-31",
+                    "reason": "the lane wrote no evidence", "of": "boxes"}});
+            }
         }
         let answer = fleet.close(request);
         let result = &answer["result"];
@@ -8469,7 +8480,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             .filter(|r| r["kind"] == "landing-disposed")
             .cloned()
             .collect();
-        if open {
+        if open && !explicit_empty {
             assert_eq!(disposed.len(), 1, "{name}: {disposed:?}");
             assert_eq!(disposed[0]["of"], "boxes", "{name}");
             assert_eq!(disposed[0]["by"], "overseer", "{name}");
@@ -8487,7 +8498,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         let description = issue["description"].as_str().unwrap();
         let updates = fleet.sent("issueUpdate");
         if updates_expected {
-            let cause = if case.absent || case.state != "Done" {
+            let cause = if case.absent {
                 "sandbox-gone"
             } else {
                 "lane-ended"
@@ -8509,7 +8520,11 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
                 assert_eq!(comments.len(), 1, "{name}: one comment: {comments:?}");
                 let body = comments[0]["variables"]["input"]["body"].as_str().unwrap();
                 assert!(
-                    body.contains(with) && body.contains(without),
+                    body.lines()
+                        .any(|line| line.strip_prefix("- Boxes ") == Some(with))
+                        && body
+                            .lines()
+                            .any(|line| line.strip_prefix("- Boxes ") == Some(without)),
                     "{name}: {body}"
                 );
             }
@@ -8545,7 +8560,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         .collect();
     assert_eq!(
         notes,
-        ["boxes-ticked by=close cause=sandbox-gone boxes=1,2"],
+        ["boxes-ticked by=close cause=lane-ended boxes=1,2"],
         "{answer}"
     );
     assert_eq!(

@@ -362,6 +362,8 @@ Report a capacity refusal and retry the relaunch when capacity is available.
 
 `EVENT lane-closed [ITEM]`: the watch ran the runtime close under [lane-reach.md § Lane close](lane-reach.md#lane-close), for a hosted lane, or for a parked or stopped record the tracker reads ended. Record a hosted close's line under it in the fleet log; [lane-host.md](../schemas/lane-host.md) `close` holds its forms.
 
+A merged delivery with missing evidence adds a `boxes-unticked` detail line with the affected box numbers and a `boxes-comment=` detail line with the tracker comment's result. The detail lines follow the provider's line, including when the tracker comment failed or its result is unknown.
+
 ### `lane-close-refused`
 
 `EVENT lane-close-refused [ITEM]`: the watch's close refused.

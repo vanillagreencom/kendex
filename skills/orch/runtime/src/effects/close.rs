@@ -67,8 +67,8 @@ pub enum Word {
 /// for `terminal-state`, the notes a step left (`stop-skipped`,
 /// `item-files-kept cause=`, `host-absent mail-status=`, `host-kept kind=
 /// session=`, `merged-unjudged`, the box completion's `boxes-ticked`,
-/// `boxes-unread cause=direct-delivery`, and under a disposal
-/// `cycle-unrecorded cause=`, the open boxes' note and `boxes-comment=`,
+/// `boxes-unread cause=direct-delivery`, missing evidence and
+/// `boxes-comment=`, or a disposed cycle's `cycle-unrecorded cause=`,
 /// and `base-follow refused cause=` where the base checkout could not
 /// follow a recorded landing), and the close transition's effect as
 /// recorded.
@@ -596,24 +596,25 @@ struct Landing {
     comment: Option<(String, String)>,
 }
 
-/// Why the close completes a merged item's boxes on `ground`, and whether
-/// its tracker read the item Done, or `None` where it completes none: its
-/// worktree or sandbox gone (`gone`, or the merged ground, which the close
-/// takes once the lane's work is over, [`Close::merged_and_done`]), or its
-/// item Done with the lane ended.
-fn boxes_cause(ground: &Ground, gone: bool) -> Option<(boxes::Cause, bool)> {
-    match ground {
-        Ground::Ended("merged") => Some((boxes::Cause::SandboxGone, false)),
+/// The close repairs branch evidence for a completed item or a lane ended
+/// on its merge. A named PR also supplies the source for other ended lanes.
+/// Only an observed absent sandbox establishes the sandbox-gone cause.
+fn boxes_cause(ground: &Ground, named_pr: bool, host_absent: bool) -> Option<(boxes::Cause, bool)> {
+    let done = match ground {
         Ground::Terminal(Terminal {
             verdict: state::TerminalVerdict::Completed,
             ..
-        }) if gone => Some((boxes::Cause::SandboxGone, true)),
-        Ground::Terminal(Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) => Some((boxes::Cause::LaneEnded, true)),
-        Ground::Terminal(_) | Ground::Exited | Ground::Ended(_) | Ground::Keep(_) => None,
-    }
+        }) => true,
+        Ground::Ended("merged") => false,
+        Ground::Exited | Ground::Ended(_) if named_pr => false,
+        Ground::Terminal(_) | Ground::Exited | Ground::Ended(_) | Ground::Keep(_) => return None,
+    };
+    let cause = if host_absent {
+        boxes::Cause::SandboxGone
+    } else {
+        boxes::Cause::LaneEnded
+    };
+    Some((cause, done))
 }
 
 impl Close<'_> {
@@ -693,7 +694,7 @@ impl Close<'_> {
         let mut notes = Vec::new();
         let ground = self.by_verdict(Ground::Ended("stop-none"), &mut notes)?;
         let session = self.lane.session_id.clone().unwrap_or_default();
-        let mut closed = self.close_on(ground)?;
+        let mut closed = self.close_on(ground, false)?;
         if closed.word == Word::Closed {
             notes.push(format!(
                 "host-kept kind={} session={session}",
@@ -733,6 +734,7 @@ impl Close<'_> {
             CloseMail::Read | CloseMail::AsksOnly => true,
             CloseMail::Unread => false,
         };
+        let mut host_absent = false;
         if !matches!(ground, Ground::Terminal(_)) {
             let mail = if self.keep() {
                 FailedLaunchClose::Ordinary
@@ -741,13 +743,13 @@ impl Close<'_> {
                     .map_err(|unread| self.unread(unread))?
             };
             if matches!(mail, FailedLaunchClose::Ordinary) && asks_read {
-                self.refuse_ask_unless_gone(&mut notes)?;
+                host_absent = self.refuse_ask_unless_gone(&mut notes)?;
             }
         }
         if self.keep() {
             return Ok(self.word(Word::Stopped, Some(LaneStatus::Stopped)));
         }
-        let mut closed = self.close_on(ground)?;
+        let mut closed = self.close_on(ground, host_absent)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
     }
@@ -765,7 +767,7 @@ impl Close<'_> {
         }
         let mut notes = Vec::new();
         let ground = self.by_verdict(Ground::Exited, &mut notes)?;
-        let mut closed = self.close_on(ground)?;
+        let mut closed = self.close_on(ground, false)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
     }
@@ -789,7 +791,7 @@ impl Close<'_> {
         } else {
             self.by_verdict(Ground::Exited, &mut notes)?
         };
-        let mut closed = self.close_on(ground)?;
+        let mut closed = self.close_on(ground, false)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
     }
@@ -825,7 +827,7 @@ impl Close<'_> {
             if !matches!(judged, LaneState::Exited) {
                 self.host_stop(&mut notes)?;
             }
-            let closed = self.close_on(Ground::Keep(Some(park.owed_mark())))?;
+            let closed = self.close_on(Ground::Keep(Some(park.owed_mark())), false)?;
             if closed.word != Word::Stopped {
                 return Ok(closed);
             }
@@ -879,7 +881,7 @@ impl Close<'_> {
         };
         let acts = !matches!(judged, LaneState::Exited) && self.hosted();
         let host_absent = acts && self.refuse_ask_unless_gone(&mut notes)?;
-        let landing = self.landing(&ground, boxes_cause(&ground, host_absent))?;
+        let landing = self.landing(&ground, host_absent)?;
         // A sandbox gone asks no provider stop. An ended item's asks the
         // provider nothing more; an open item's keeps its ground, the
         // provider's close answering its sandbox absent and the item's files
@@ -900,8 +902,8 @@ impl Close<'_> {
     }
 
     /// The close on `ground` with the landing its delivery names recorded.
-    fn close_on(&self, ground: Ground) -> Result<Closed> {
-        let landing = self.landing(&ground, None)?;
+    fn close_on(&self, ground: Ground, host_absent: bool) -> Result<Closed> {
+        let landing = self.landing(&ground, host_absent)?;
         self.persist(ground, landing)
     }
 
@@ -914,7 +916,7 @@ impl Close<'_> {
     /// the recorder refuses, or a completion that failed, holds the close
     /// unless the request's disposal gives that part up. Missing evidence
     /// from a named delivery is reported with the close.
-    fn landing(&self, ground: &Ground, boxes: Option<(boxes::Cause, bool)>) -> Result<Landing> {
+    fn landing(&self, ground: &Ground, host_absent: bool) -> Result<Landing> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
         let (mut record, mut open) = (false, false);
@@ -948,18 +950,8 @@ impl Close<'_> {
             }
         }
         let mut refresh_primary = false;
-        let boxes = boxes.or_else(|| match (&self.r.delivery, ground) {
-            (Some(ops::Delivery::Pr { .. }), Ground::Terminal(terminal))
-                if terminal.verdict == state::TerminalVerdict::Completed =>
-            {
-                Some((boxes::Cause::LaneEnded, true))
-            }
-            (Some(ops::Delivery::Pr { .. }), Ground::Exited | Ground::Ended(_)) => {
-                Some((boxes::Cause::LaneEnded, false))
-            }
-            _ => None,
-        });
-        if let Some((cause, done)) = boxes
+        let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
+        if let Some((cause, done)) = boxes_cause(ground, named_pr, host_absent)
             && let Some((key, completion)) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();

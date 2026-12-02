@@ -28,9 +28,9 @@ const BOUND: Duration = Duration::from_secs(120);
 /// Why the close completes the boxes rather than the lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// The lane's worktree or sandbox is gone.
+    /// The close observed that the lane's sandbox was absent.
     SandboxGone,
-    /// The lane ended with its item Done and its sandbox standing.
+    /// The lane ended. The close did not establish sandbox absence.
     LaneEnded,
 }
 
@@ -371,13 +371,14 @@ fn settle(
         let action = if !merged.explicit {
             "`issues complete` ticks every open branch-provable box or none."
         } else {
-            "The close records the proofs it finds and leaves the other boxes open."
+            "The close records the proofs it finds."
         };
         let comment = format!(
-            "## Done-when boxes left open at close\n\n\
+            "## Done-when evidence missing at close\n\n\
              The merged pull request {}#{} gives no usable `{HEADING}` line for the listed boxes. {action}\n\n\
              - Boxes with evidence: {}\n\
              - Boxes without evidence: {}\n\n\
+             A box without evidence may already be checked.\n\n\
              ticked-by=close cause={}\n",
             merged.repo,
             merged.pr,
