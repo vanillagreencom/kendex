@@ -9199,6 +9199,297 @@ fn hosted_mail_root_pending_at_close_is_unread() {
 }
 
 #[test]
+fn a_started_hosted_lane_closes_using_its_confirmed_launch_mail_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::new(
+        &server,
+        dir.path(),
+        json!({"runtime": "/cache/bin/orch-runtime-k"}),
+    );
+    let path = world.scripts.join("lane-host.json");
+    let mut answers: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let root = world.host();
+    let mail = format!("cat --item KEN-H {root}/tmp/lane-mail/KEN-H/to-overseer.jsonl");
+    for file in [
+        "to-lane.jsonl",
+        "to-overseer.jsonl",
+        "to-overseer.jsonl.numbering",
+        "to-lane.cursor",
+        "to-lane.cursor.lock",
+    ] {
+        answers[format!("cat --item KEN-H {root}/tmp/lane-mail/KEN-H/{file}")] = json!({"exit": 2});
+    }
+    std::fs::write(&path, answers.to_string()).unwrap();
+    world.launched_and_retired();
+    git_checkout(&world.host_path);
+    world.hosted_mail(&["notice", "--item", "KEN-H"]);
+    let notice = std::fs::read_to_string(
+        world
+            .host_path
+            .join("tmp/lane-mail/KEN-H/to-overseer.jsonl"),
+    )
+    .unwrap();
+    let mut fleet = world.runner.fleet();
+    let lane = &mut fleet["lanes"][0];
+    assert_eq!(lane["status"], "stopped");
+    lane["mail_root"] = lane["checkout"].clone();
+    lane["mail_root_confirmed"] = json!(false);
+    let checkout = lane["checkout"].as_str().unwrap().to_owned();
+    world.runner.write_fleet(&fleet);
+
+    let caps = answers["capabilities"]["stdout"]
+        .as_str()
+        .unwrap()
+        .trim_end();
+    answers["capabilities"]["stdout"] =
+        json!(format!("{caps}\tadmission=verb\tpreserve-branch=verb\n"));
+    answers["ownership --item KEN-H"] = json!({
+        "stdout": "ownership item=KEN-H repo=o/r proof=sandbox-a.5 handed=yes started=yes since=2026-01-29T15:20:00Z\n"
+    });
+    answers[&mail] = json!({"stdout": notice});
+    let cleanup = "close --item KEN-H --preserve-branch";
+    answers[cleanup] = json!({"stdout": "preserved=absent\nkept=none\n"});
+    std::fs::write(&path, answers.to_string()).unwrap();
+    let before = world.verbs().len();
+
+    let close = reply(
+        &world
+            .runner
+            .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+    );
+    assert_eq!(close["result"]["word"], "closed", "{close}");
+    assert_eq!(
+        world.runner.fleet()["lanes"][0]["status"],
+        "done",
+        "{close}"
+    );
+    assert_eq!(
+        close["result"]["observation"]["mail"]["count"], 1,
+        "{close}"
+    );
+    let verbs = world.verbs();
+    let calls = &verbs[before..];
+    assert!(
+        calls.iter().filter(|verb| *verb == &mail).count() >= 2,
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|verb| !verb.starts_with(&format!("cat --item KEN-H {checkout}/"))),
+        "{calls:?}"
+    );
+    assert_eq!(calls.last().map(String::as_str), Some(cleanup), "{calls:?}");
+}
+
+#[test]
+fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
+    for (case, preflight, started, stopped_again) in [
+        ("preflight reads after start", true, true, false),
+        ("preflight start refused", true, false, false),
+        ("effect reads after start", false, true, false),
+        (
+            "sandbox stops again before the effect reads",
+            true,
+            true,
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let world = HostedLaunch::new(&server, dir.path(), json!({}));
+        let mut record = lane("KEN-H", "stopped", &world.runner, Value::Null);
+        record["host"] = json!(world.provider());
+        record["kind"] = json!("ssh");
+        record["read_only"] = json!(true);
+        record["mail_root"] = json!(world.host());
+        record["mail_root_confirmed"] = json!(true);
+        let mut fleet = world.runner.fleet();
+        fleet["lanes"] = json!([record]);
+        world.runner.write_fleet(&fleet);
+        let start = "start --item KEN-H";
+        let close = "close --item KEN-H";
+        let unreachable = json!({"exit": 2, "stderr": "host-unreachable=KEN-H state=stopped\n"});
+        let mut answers = json!({
+            "capabilities": {"stdout": DETACHED_CAPABILITIES.replace("park=none", "park=verb")},
+            "list": {"stdout": "o/r/KEN-H\tstopped\t-\tsandbox-a\n"},
+            start: if started {
+                json!({"stdout": "sandbox-started item=KEN-H\n"})
+            } else {
+                json!({"exit": 1, "stderr": "start-refused item=KEN-H fix=retry-start\n"})
+            },
+            close: {"stdout": "kept=none\n"},
+            "touch --item KEN-H": {"after": start, "unmet": unreachable},
+        });
+        for file in [
+            "to-lane.jsonl",
+            "to-overseer.jsonl",
+            "to-overseer.jsonl.numbering",
+            "to-lane.cursor",
+            "to-lane.cursor.lock",
+        ] {
+            answers[format!(
+                "cat --item KEN-H {}/tmp/lane-mail/KEN-H/{file}",
+                world.host()
+            )] = json!({"exit": 2, "after": start, "unmet": unreachable});
+        }
+        if stopped_again {
+            for file in ["to-overseer.jsonl", "to-lane.jsonl"] {
+                answers[format!(
+                    "cat --item KEN-H {}/tmp/lane-mail/KEN-H/{file}#3",
+                    world.host()
+                )] = json!({"exit": 1, "stderr": "host-unreachable=KEN-H state=stopped\n"});
+            }
+        }
+        world.plant_detached("exec true", answers);
+        let request = if preflight {
+            json!({"op": "close-lane", "item": "KEN-H"})
+        } else {
+            json!({"op": "close-owned-resources", "item": "KEN-H"})
+        };
+        let out = world.runner.op_fleet(&request);
+        let answer = reply(&out);
+        let calls = world.verbs();
+        let sandbox_closed = started && !stopped_again;
+        if sandbox_closed {
+            assert_eq!(answer["ok"], true, "{case}: {answer}");
+        } else if !started {
+            assert_eq!(
+                answer["refusal"]["key"], "mail-read-failed",
+                "{case}: {answer}"
+            );
+            let cause = refusal_field(&answer, "cause").unwrap();
+            assert!(
+                cause.contains("start-refused item=KEN-H fix=retry-start"),
+                "{cause}"
+            );
+        } else {
+            assert_eq!(answer["result"]["word"], "unconfirmed", "{case}: {answer}");
+            assert_eq!(
+                answer["result"]["observation"]["mail"], "unread",
+                "{case}: {answer}"
+            );
+        }
+        let expected = if sandbox_closed { "done" } else { "stopped" };
+        assert_eq!(
+            world.runner.fleet()["lanes"][0]["status"],
+            expected,
+            "{case}: {answer}"
+        );
+        assert_eq!(
+            calls.iter().filter(|verb| *verb == start).count(),
+            1,
+            "{case}: {calls:?}"
+        );
+        assert_eq!(
+            calls.iter().any(|verb| verb == close),
+            sandbox_closed,
+            "{case}: {calls:?}"
+        );
+    }
+}
+
+#[test]
+fn settling_a_hosted_reading_lane_closes_its_sandbox_and_agent() {
+    let item = "verify-KEN-1-box-2";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::new(&server, dir.path(), json!({}));
+    let mut record = lane(item, "running", &world.runner, Value::Null);
+    record["host"] = json!(world.provider());
+    record["kind"] = json!("ssh");
+    record["read_only"] = json!(true);
+    record["mail_root"] = json!(world.host());
+    record["mail_root_confirmed"] = json!(true);
+    record["viewer"] = json!(true);
+    let mut fleet = world.runner.fleet();
+    fleet["lanes"] = json!([record]);
+    world.runner.write_fleet(&fleet);
+    let close = format!("close --item {item}");
+    let mut answers = json!({
+        format!("capture --item {item}"): {"stdout": CLAUDE_AT_COMPOSER},
+        format!("touch --item {item}"): {},
+        format!("status --item {item} --harness claude"): {
+            "after": close,
+            "unmet": {"stdout": "running\n"},
+            "stdout": "exited\n",
+        },
+        "list": {
+            "after": close,
+            "unmet": {"stdout": format!("o/r/{item}\trunning\t-\tsandbox-a\n")},
+            "stdout": "",
+        },
+        close.as_str(): {"stdout": "kept=none\n"},
+    });
+    for file in [
+        "to-lane.jsonl",
+        "to-overseer.jsonl",
+        "to-overseer.jsonl.numbering",
+        "to-lane.cursor",
+        "to-lane.cursor.lock",
+    ] {
+        answers[format!(
+            "cat --item {item} {}/tmp/lane-mail/{item}/{file}",
+            world.host()
+        )] = json!({"exit": 2});
+    }
+    world.plant_detached("exec true", answers);
+    let provider = world.provider();
+    let status = || {
+        world.runner.run(&[
+            "host",
+            "--host",
+            &provider,
+            "status",
+            "--item",
+            item,
+            "--harness",
+            "claude",
+        ])
+    };
+    let list = || world.runner.run(&["host", "--host", &provider, "list"]);
+    let lane_status = reply(&world.runner.run(&["lane", "status", "--item", item]));
+    assert_eq!(lane_status["result"]["state"], "idle", "{lane_status}");
+    let refused = reply(
+        &world
+            .runner
+            .op_fleet(&json!({"op": "close-lane", "item": item})),
+    );
+    assert_eq!(refused["refusal"]["key"], "lane-live", "{refused}");
+    assert_eq!(refusal_field(&refused, "state").as_deref(), Some("idle"));
+    assert!(world.verbs().iter().all(|verb| verb != &close));
+    let before = list();
+    assert!(before.status.success(), "{}", stderr(&before));
+    assert_eq!(
+        orch_runtime::watch::hosted::listed_in(&String::from_utf8_lossy(&before.stdout), item)
+            .as_deref(),
+        Some("running")
+    );
+
+    let settled = effect_report(&world.runner.op_fleet(&json!({
+        "op": "close-owned-resources",
+        "item": item,
+        "ended": {"source": "https://example.com/verification-result"},
+    })));
+    assert_eq!(settled["intent"]["outcome"], "confirmed", "{settled}");
+    assert_eq!(
+        world.runner.fleet()["lanes"][0]["status"],
+        "done",
+        "{settled}"
+    );
+    let after = list();
+    assert!(after.status.success(), "{}", stderr(&after));
+    assert_eq!(
+        orch_runtime::watch::hosted::listed_in(&String::from_utf8_lossy(&after.stdout), item),
+        None
+    );
+    let agent = status();
+    assert!(agent.status.success(), "{}", stderr(&agent));
+    assert_eq!(agent.stdout, b"exited\n");
+}
+
+#[test]
 fn a_hosted_failed_launch_closes_only_with_provider_proof() {
     for failure in HostedCloseFailure::CASES {
         for evidence in ["owned", "foreign", "admitted"] {
