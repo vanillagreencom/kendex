@@ -27,8 +27,7 @@
 //! names is measured like any other and refused by that word for every
 //! choice, a lane's or an overseer's, from this machine's listing, a
 //! provider's rows or the owner's statement; what a read of a named
-//! account answers for it is [`Naming`]'s. A controller's question about
-//! its own account reads its figures.
+//! account answers for it is [`Naming`]'s.
 //! Both kinds of account kept from workers read `reserve` to a reader.
 //!
 //! A listing that could not be read whole admits nothing: no pick, and a
@@ -1225,18 +1224,21 @@ pub enum ProviderKey {
 /// Who names the account a `--lane` pick judges, and so what
 /// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` answers for it. The exclusion keeps work
 /// from moving onto the owner's accounts unasked; the runtime's own read is
-/// not asked for, and an account named at an entry point is.
+/// not asked for, and an account named at an entry point is. Under either,
+/// the request's own exclusion ([`PickRequest::exclude`]) refuses the
+/// account, `excluded`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Naming {
     /// The runtime's own read of an account it places or resumes work on:
     /// the owner's exclusion refuses the account, `excluded`, whatever its
-    /// room, as the request's `--exclude-lane` does.
+    /// room, except a controller's question about its own account
+    /// ([`own_question`]: `for_overseer` with `lane`), which reads that
+    /// account's figures.
     Judge,
     /// A read named at an entry point (`accounts pick --account` given,
     /// orch's `lane pick --lane` and a launch's `judge_account`), whoever
     /// runs it, the turn-end account mark among them: the owner's exclusion
-    /// does not refuse it, so it is judged on its room, and only the
-    /// request's `--exclude-lane` refuses it.
+    /// does not refuse it, so it is judged on its room.
     Person,
 }
 
@@ -1246,11 +1248,13 @@ pub struct PickRequest {
     pub harness: Harness,
     /// The selector the harness runs (`--native-model`).
     pub model: Option<String>,
-    /// Config dirs the pick omits before judging (`--exclude-lane`).
+    /// Config dirs the pick omits before judging (`--exclude-account`;
+    /// orch's `lane pick --exclude-lane`).
     pub exclude: Vec<String>,
-    /// Judge seats as ordinary accounts (`--for-overseer`).
+    /// Judge seats as ordinary accounts (`--for-controller`).
     pub for_overseer: bool,
-    /// Judge one named account (`--lane DIR`) instead of choosing.
+    /// Judge one named account (`--account DIR`; orch's `lane pick --lane
+    /// DIR`) instead of choosing.
     pub lane: Option<String>,
     /// Judge the named account on the projection (`--projected`).
     pub projected: bool,
@@ -2042,7 +2046,8 @@ pub enum PickAnswer {
         ends: String,
         source: EndSource,
     },
-    /// Exit 3 of `--lane`: `--exclude-lane` names the account, or
+    /// Exit 3 of `--lane`: the request's exclusion
+    /// ([`PickRequest::exclude`]) names the account, or
     /// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` does and the read's [`Naming`] refuses
     /// it. Its word refuses it, whatever its room, as a retired one is
     /// refused; the record's `verdict` is `excluded`.
@@ -2489,13 +2494,13 @@ fn measures_declared_token(req: &PickRequest, billed: Harness) -> bool {
     billed == Harness::Claude && (req.opens_here || own_question(req))
 }
 
-/// Whether `req`'s `--exclude-lane` directories name the account: refused
-/// by every pick, one named at an entry point included.
+/// Whether `req.exclude`'s directories name the account: refused by every
+/// pick, one named at an entry point included.
 fn exclude_lane(row: &AccountRow, req: &PickRequest) -> bool {
     req.exclude.iter().any(|d| wall::canon(d) == row.canon)
 }
 
-/// Whether `req` leaves the account out by name: `--exclude-lane`'s
+/// Whether `req` leaves the account out by name: `req.exclude`'s
 /// directories, and the owner's exclusion, which keeps an account from
 /// every pick but a controller's question about its own account and a
 /// read named at an entry point, which reads only the first ([`named`]).
@@ -2587,13 +2592,13 @@ pub fn judge_one(
 
 /// The pick over `rows`: the candidates are the configured rows billed
 /// under the launch's harness and spending its pool, the directories
-/// `--exclude-lane` names and the accounts `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names left
+/// `req.exclude` names and the accounts `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names left
 /// out; each is judged on its projected wall; the room rows are ordered by
 /// tier (a grant first, plan windows, Codex credits last), the room's expiry
 /// (a grant's end or a stated plan end before the binding window's reset),
 /// the score, fewer claims, more projected headroom and the lower wall, a
 /// seat ranked as any account is; the first is the lane. With `lane` named,
-/// that one row is judged alone: one `--exclude-lane` names is refused by
+/// that one row is judged alone: one `req.exclude` names is refused by
 /// its word, `excluded`, as a retired one is, whatever was read of it, and
 /// so is one `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names where `naming` refuses it
 /// ([`Naming`]); a Pi root on
