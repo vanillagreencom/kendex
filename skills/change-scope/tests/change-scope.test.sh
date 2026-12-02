@@ -994,7 +994,10 @@ matching skill Markdown on a verifier without the switch|skill-markdown|supporte
 matching skill Markdown beside an unrelated README edit|HEAD|record-trails|record-trails|false||class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
 matching skill Markdown and unrelated prose with a current record|HEAD|supported|clean|false||class=trivial measured=true cause=documentation-paths lines=2
 SKILL_RECORD_ROWS
-[ "${1-}" != --skill-markdown-proof ] || exit 0
+if [ "${1-}" = --skill-markdown-proof ]; then
+  report change-scope
+  exit
+fi
 
 # A class is never read from an author-writable field. The branch name and the
 # label say render; the diff says otherwise and the diff decides.

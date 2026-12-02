@@ -63,7 +63,9 @@
 #   CHANGE_CLASS   render|trivial|micro|small|standard
 #   SKILL_MARKDOWN_RENDER_PROOF
 #                  true from change-class's closing measured trivial record
-#                  keeps catalog and focuses the core render/declaration checks.
+#                  keeps catalog for a trivial, docs-only range. Focus the
+#                  core tests only when its matrix entry contains just --lib
+#                  and no independent reader keeps the ordinary library tests.
 #                  An absent proof keeps the ordinary file-reader reach.
 #   DOCS_ONLY      true|false, the shipped `harness-only --mode docs` verdict
 #                  for the same diff; true runs only the jobs a reader of a

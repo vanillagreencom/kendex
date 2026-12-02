@@ -335,6 +335,7 @@ This step names no `lanes-from` and passes no `queue-only-default`, so it declar
   - `change_class`
   - `queue_only`, the value of `change-class`'s `queue-only:` line, which `github.sh pr-merge` asks again before the admin route
   - `quick`, `true` only where change-scope's `quick-proof:` line reads `proved=true` and `false` otherwise. Review-gate's `references/adoption.md` § Central Copilot request workflow defines when this proof skips a Copilot request.
+  - `skill_markdown_render_proof`, `true` only when the classifier's closing measured-trivial record confirms a passing mixed proof for skill Markdown and its tracked renders. An older classifier without that record yields `false`. Use ordinary selection when the output is false or empty.
   - `docs_only`, the `--mode docs` verdict for the same diff
   - `lanes` and `lanes_cause`, below
   - `lane_verdicts`, one verdict per derived or legacy lane, [§ Per-lane verdicts](#per-lane-verdicts)
