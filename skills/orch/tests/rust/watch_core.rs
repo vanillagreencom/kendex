@@ -3552,6 +3552,258 @@ fn place_as(cache: &Path, key: &str) -> PathBuf {
     placed
 }
 
+/// A guide-only update keeps the cache key. The wrapper's turn end and its
+/// detached watch child must both recognize the new pass on the claimed log.
+#[test]
+fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_recovery() {
+    use std::io::Write as _;
+    use std::os::unix::{fs::symlink, process::CommandExt as _};
+
+    let world = TurnWorld::new();
+    let session = "copilot-overseer";
+    world.plant_fleet(world.controller("%1", "copilot", &world.home, session));
+    let paths = Paths::of(&world.fleet_path()).unwrap();
+    std::fs::write(&paths.log, "").unwrap();
+    let other_log = world.root.join("other-fleet.log");
+    std::fs::write(&other_log, "").unwrap();
+
+    let skills = world.checkout.join(".agents/skills");
+    let installed = skills.join("orch");
+    let guide = installed.join("references/watch-delivery.md");
+    let wrapper = installed.join("scripts/orch-runtime");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(guide.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+    std::fs::copy(source.join("../scripts/orch-runtime"), &wrapper).unwrap();
+    symlink(source, installed.join("runtime")).unwrap();
+    symlink(
+        source.join("../../agent-runtime"),
+        skills.join("agent-runtime"),
+    )
+    .unwrap();
+    let (_cache_dir, cache) = outside_tmp();
+    let cached = place_as(&cache, &sources_key(source));
+    let command = || {
+        let mut command = program(&wrapper);
+        watch_env(&mut command, &world.checkout);
+        command
+            .arg("--no-private-env")
+            .arg("--state-dir")
+            .arg(&paths.dir)
+            .envs(world.on_pane("%1"))
+            .env("HOME", &world.home)
+            .env("COPILOT_HOME", &world.home)
+            .env("XDG_STATE_HOME", world.root.join("state"))
+            .env("AGENT_RUNTIME_CACHE", &cache)
+            .env(
+                "PATH",
+                tool_path(&[&world.stand_ins(), &world.checkout.join("bin")]),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+
+    let published_guide = include_str!("../../references/watch-delivery.md");
+    let published = shipped_single_pass();
+    let updated = format!("# Installed recipe update\n{published}");
+    let updated_guide = published_guide.replacen(&published, &updated, 1);
+    assert_ne!(updated_guide, published_guide);
+    let continuous = "tail -n \"+$2\" -F \"$1\"\n";
+    let wake_record = watch::wake::record_path(&paths.state);
+    let watch_stderr = paths.dir.join("oversee-watch.err");
+    // The watch can write startup events without satisfying the pass.
+    let cursor = 100_000;
+
+    struct RunningFollow {
+        identity: Identity,
+        _child: Owned,
+    }
+    impl Drop for RunningFollow {
+        fn drop(&mut self) {
+            let _ = agent_runtime::process::stop_group(&self.identity, Duration::ZERO);
+        }
+    }
+
+    struct DetachedWatch(PathBuf);
+    impl Drop for DetachedWatch {
+        fn drop(&mut self) {
+            let _ = agent_runtime::effects::job::stop_recorded(&self.0);
+        }
+    }
+
+    let check =
+        |name: &str, script: &str, log: &Path, turn_note: Option<&str>, error: Option<&str>| {
+            // Each start must observe its own wake pass and write its own cursor.
+            for path in [&paths.baseline, &wake_record, &watch_stderr] {
+                if path.exists() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            let reader = world.checkout.join("tmp").join(format!("waiter.{name}"));
+            std::fs::create_dir_all(&reader).unwrap();
+            let script_path = reader.join("follow.sh");
+            let linked_log = reader.join("watch.log");
+            std::fs::write(&script_path, script).unwrap();
+            symlink(log, &linked_log).unwrap();
+            let follow = Owned(
+                program("sh")
+                    .arg(script_path)
+                    .arg(linked_log)
+                    .arg(cursor.to_string())
+                    .process_group(0)
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let _follow = RunningFollow {
+                identity: Identity {
+                    pid: follow.pid(),
+                    start: follow.start(),
+                },
+                _child: follow,
+            };
+
+            let _watch = DetachedWatch(paths.dir.join("oversee-watch.runner"));
+            let out = bounded_output(
+                Owned(
+                    command()
+                        .args(["watch", "start", "--file"])
+                        .arg(&paths.state)
+                        .args([
+                            "--repo",
+                            "owner/watch-fixture",
+                            "--interval",
+                            "30",
+                            "--max-loops",
+                            "1",
+                        ])
+                        .spawn()
+                        .unwrap(),
+                ),
+                secs(20),
+                "watch start did not return",
+            );
+            assert!(out.status.success(), "{name}: {}", stderr(&out));
+            let deadline = Instant::now() + secs(20);
+            while !watch::Baseline::load(&paths.baseline)
+                .unwrap()
+                .passes
+                .contains_key(&Duty::Wake)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{name}: no wake pass: {:?}",
+                    lines_of(&watch_stderr)
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let claim = watch::claim::read(&paths)
+                .unwrap()
+                .expect("a live watch claim");
+            assert_eq!(Path::new(&claim.script), cached);
+
+            let mut turn = Owned(
+                command()
+                    .args(["turn-end", "--hook-dir"])
+                    .arg(world.hooks("copilot"))
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            write!(
+                turn.0.stdin.take().unwrap(),
+                "{}",
+                json!({"sessionId": session, "timestamp": 1})
+            )
+            .unwrap();
+            let turn = bounded_output(turn, secs(20), "turn end did not return");
+            let turn_err = stderr(&turn);
+            let watch_err = std::fs::read_to_string(&watch_stderr).unwrap();
+            let follow_start = match std::fs::read(&wake_record) {
+                Ok(bytes) => {
+                    serde_json::from_slice::<orch_runtime::ops::wake::WakeRecord>(&bytes)
+                        .unwrap()
+                        .follow_start
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => panic!("read wake record: {err}"),
+            };
+            let wake_notes: Vec<_> = turn_err
+                .lines()
+                .filter_map(|line| line.strip_prefix("lane-mail-check: wake-"))
+                .collect();
+            assert_eq!(wake_notes, turn_note.as_slice(), "{name}: {turn_err}");
+            assert!(turn.status.success(), "{name}: {turn_err}");
+            let blocked = turn_note.is_some() && error.is_none();
+            if blocked {
+                assert_eq!(reply(&turn)["decision"], "block", "{name}: {turn_err}");
+            } else {
+                assert!(turn.stdout.is_empty(), "{name}: unexpected turn-end reply");
+            }
+            let mut watch_lines = watch_err.lines();
+            let wake_failure =
+                watch_lines.find(|line| line.starts_with("watch-step-failed step=wake "));
+            assert_eq!(
+                wake_failure.is_some(),
+                error.is_some(),
+                "{name}: {watch_err}"
+            );
+            if let Some(operation) = error {
+                let cause = format!("{operation} on {}:", guide.display());
+                assert!(
+                    watch_lines
+                        .next()
+                        .is_some_and(|line| line.starts_with(&cause)),
+                    "{name}: {watch_err}"
+                );
+            }
+            assert_eq!(
+                follow_start,
+                turn_note.is_none().then_some(cursor),
+                "{name}: detached watch cursor; stderr: {watch_err}"
+            );
+
+            let stopped = watch::claim::stop(&paths, &agent_runtime::clock::SystemClock).unwrap();
+            assert!(matches!(stopped, watch::claim::Stopped::Released { .. }));
+        };
+    std::fs::write(&guide, published_guide).unwrap();
+    check("published", &published, &paths.log, None, None);
+    std::fs::write(&guide, updated_guide).unwrap();
+    check("updated", &updated, &paths.log, None, None);
+    check(
+        "continuous",
+        continuous,
+        &paths.log,
+        Some("single-pass=recipe-mismatch"),
+        None,
+    );
+    check(
+        "other-log",
+        &updated,
+        &other_log,
+        Some("single-pass=log-identity"),
+        None,
+    );
+    let recipe_note = format!("recipe={}", guide.display());
+    std::fs::remove_file(&guide).unwrap();
+    check(
+        "missing-guide",
+        &updated,
+        &paths.log,
+        Some(&recipe_note),
+        Some("read"),
+    );
+    std::fs::write(&guide, "# Watch delivery\n\n## Single passes\n").unwrap();
+    check(
+        "malformed-guide",
+        &updated,
+        &paths.log,
+        Some(&recipe_note),
+        Some("parse"),
+    );
+}
+
 /// The log's lines once `until` holds of them, bounded; a runner that ends
 /// first fails the row with its stderr.
 fn await_lines(
