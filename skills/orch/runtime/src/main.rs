@@ -29,6 +29,10 @@ use orch_runtime::state;
 use orch_runtime::verify;
 use orch_runtime::watch;
 
+// agent-runtime's scripts/lib/key.sh also reads this declaration. Change it
+// when the fleet state path command or its settings resolution is incompatible.
+const READ_COMPATIBILITY: &str = "1";
+
 #[derive(Parser)]
 #[command(
     name = "orch-runtime",
@@ -1728,6 +1732,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 "protocol": protocol::PROTOCOL,
                 "crate": env!("CARGO_PKG_VERSION"),
                 "agent_runtime_protocol": agent_runtime::protocol::PROTOCOL,
+                "read_compatibility": READ_COMPATIBILITY,
             });
             answer[watch::program::RESUMES] = serde_json::Value::Bool(true);
             answer

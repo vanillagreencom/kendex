@@ -21,16 +21,12 @@ import time
 SKILLS = Path(__file__).resolve().parents[3]
 ORCH_RUNTIME = SKILLS / "orch/scripts/orch-runtime"
 AGENT_RUNTIME = SKILLS / "agent-runtime/scripts/agent-runtime"
-KEY_SH = SKILLS / "agent-runtime/scripts/lib/key.sh"
-# Each runtime's answer to the session read, which the peer waits on.
-RECORD_SECONDS = 10
-
 CALL_SECONDS = 30
 CLIENT_SECONDS = 60
 # opq sends its request line as it connects; a silent connection holds the one-at-a-time broker no longer than this.
 REQUEST_SECONDS = 5
 # Both runtimes share the caller-check deadline, leaving time for the request, work and reply.
-RECORD_WAIT_SECONDS = CLIENT_SECONDS - REQUEST_SECONDS - CALL_SECONDS - 1
+RECORD_READ_SECONDS = CLIENT_SECONDS - REQUEST_SECONDS - CALL_SECONDS - 1
 # The longest request line opq sends, its newline included.
 REQUEST_BYTES = 4096
 # The tail of op's stderr the journal keeps for a read or renewal that never finished.
@@ -234,7 +230,7 @@ def unreadable_record(operation, cause, stderr):
 
 
 def runtime_call(operation, argv, home, env, deadline):
-    remaining = min(RECORD_SECONDS, deadline - time.monotonic())
+    remaining = deadline - time.monotonic()
     if remaining <= 0:
         unreadable_record(operation, "cause=TimeoutExpired", b"")
     try:
@@ -244,45 +240,9 @@ def runtime_call(operation, argv, home, env, deadline):
         unreadable_record(operation, "cause=" + type(error).__name__, getattr(error, "stderr", None) or b"")
 
 
-def runtime_binary(operation, wrapper, home, env, deadline):
-    # Ask the shipped key library for the same binary that setup and the wrapper select.
-    key_command = r"""
-refuse() { printf '%s\n' "$*" >&2; exit 1; }
-. "$1"
-cache="$(agent_runtime_cache)"
-key="$(agent_runtime_key "$2")"
-binary="$cache/bin/$3-$key"
-[ -x "$binary" ] || agent_runtime_fetch "$binary" >&2 || :
-printf '%s' "$binary"
-"""
-    lookup = runtime_call(operation, ["bash", "-euo", "pipefail", "-c", key_command, wrapper.name, KEY_SH,
-                                      wrapper.parents[1] / "runtime", wrapper.name], home, env, deadline)
-    if lookup.returncode or not lookup.stdout:
-        unreadable_record(operation, "cause=runtime-key", lookup.stderr)
-    binary = Path(home) / os.fsdecode(lookup.stdout)
-    unbuilt = (wrapper.name + "-setup: runtime-unbuilt ").encode()
-    key_field = b"key=" + os.fsencode(binary.name.rpartition("-")[2])
-    setup_log = lookup.stderr
-    while not os.access(binary, os.X_OK):
-        if time.monotonic() >= deadline:
-            unreadable_record(operation, "cause=runtime-wait-expired", setup_log)
-        # Detached setup reports the claim's status on each call and deduplicates builds by key.
-        setup = runtime_call(operation, [wrapper.with_name("setup"), "--detach"], home, env, deadline)
-        setup_log = lookup.stderr + setup.stdout + setup.stderr
-        if setup.returncode or any(line.startswith(unbuilt) and key_field in line.split()
-                                   for line in setup.stdout.splitlines()):
-            unreadable_record(operation, "cause=runtime-unbuilt", setup_log)
-        remaining = deadline - time.monotonic()
-        if remaining > 0 and not os.access(binary, os.X_OK):
-            time.sleep(min(0.5, remaining))
-    return binary
-
-
 def runtime_result(operation, argv, home, env, deadline, absent=None):
     """Return the keyed runtime's JSON result, or None where it refuses with the absent key."""
-    wrapper, *args = argv
-    binary = runtime_binary(operation, wrapper, home, env, deadline)
-    run = runtime_call(operation, [binary, *args], home, env, deadline)
+    run = runtime_call(operation, argv, home, env, deadline)
     try:
         reply = json.loads(run.stdout.splitlines()[-1])
         refusal, result = (reply.get("refusal") or {}).get("key"), reply.get("result")
@@ -306,7 +266,7 @@ def session_process(home):
         raise Refusal("home=unreadable")
     # op's session and account stay with op's own calls.
     env = {key: value for key, value in os.environ.items() if not key.startswith("OP_")}
-    deadline = time.monotonic() + RECORD_WAIT_SECONDS
+    deadline = time.monotonic() + RECORD_READ_SECONDS
     # The home's own orch settings place the record, as jarvis-session finds it.
     fleet = runtime_result("orch-runtime-state-path", [ORCH_RUNTIME, "state", "path", "--fleet"], home, env, deadline)
     if not isinstance(fleet.get("path"), str):

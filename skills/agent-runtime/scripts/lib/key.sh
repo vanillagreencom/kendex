@@ -157,6 +157,87 @@ agent_runtime_setup_required() { # BINARY SETUP_PATH KEY
   printf '%s: setup-required key=%s run=%s\n' "${name%-*}" "$3" "$2" >&2
 }
 
+# The runtime declares this alongside its `version` result. Bump the value
+# when the read command, record or identity proof becomes incompatible.
+agent_runtime_read_generation() { # RUNTIME_DIR
+  local generation
+  generation="$(awk -F '"' '/^const READ_COMPATIBILITY: &str = "[0-9]+";$/ { print $2 }' \
+    "$1/src/main.rs")" || return 1
+  case "$generation" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$generation"
+}
+
+# Generation 1 accepts these pre-marker keys from audited catalog cuts.
+# Remove the exception once supported homes have generation-marked binaries.
+agent_runtime_legacy_read_key() { # NAME KEY
+  case "$1:$2" in
+    # f6618e160, 784158366, 6b8ef922f and 1c5463cb7, respectively.
+    agent-runtime:6ca747ffd89c3fe87ea085ce734b64f32d88031f59e7e567d20d84b9801e2cf6 | \
+    agent-runtime:4ae5d624101db24f9a726a7bf14ccfa5408d7e10953974258f040f9aba114982 | \
+    agent-runtime:60cadd255bfe9fca67abc3ea64eb10f99bf9c021007d9f3da30e800471e89c96 | \
+    agent-runtime:c52e149fae4a2766faef14503d7a78500c0a608c674a9688fd573ddfaaf1d25a | \
+    orch-runtime:51d49383fe308f022607d4f95b0615d6c98c3400de9e440d3851e4d4624c9617 | \
+    orch-runtime:596925381daab8ed094d2806e1d19950d0d869828e7c6b2edb5be57c7855e722 | \
+    orch-runtime:22b835dd5de08a3b814e788f253ebb7c21b69f37492ae58dbfd916c52ea024e6 | \
+    orch-runtime:2133ac2c417c6e70211d713704a5e6aa3980c292c12a77a35905667e49c7861e) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Version probes start with the newest usable-looking cache entry, and stop
+# at the first match. Only the setup's fixed-form keyed names reach ls.
+agent_runtime_older_reader() { # BINARY RUNTIME_DIR NAME
+  local binary="$1" runtime="$2" name="$3"
+  local candidate key generation sorted
+  local -a entries probe
+  entries=() probe=()
+  generation="$(agent_runtime_read_generation "$runtime")" || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    probe=(timeout -k 1s 1s)
+  elif command -v gtimeout >/dev/null 2>&1; then
+    probe=(gtimeout -k 1s 1s)
+  fi
+  for candidate in "${binary%/*}/$name-"*; do
+    [ "$candidate" != "$binary" ] && [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    key="${candidate##*-}"
+    case "$key" in *[!0-9a-f]*) continue ;; esac
+    [ "${#key}" -eq 64 ] || continue
+    entries+=("${candidate##*/}")
+  done
+  [ "${#entries[@]}" -gt 0 ] || return 1
+  sorted="$(cd -- "${binary%/*}" && ls -1t -- "${entries[@]}")" || return 1
+  while IFS= read -r candidate; do
+    key="${candidate##*-}"
+    candidate="${binary%/*}/$candidate"
+    if [ "$generation" = 1 ] && agent_runtime_legacy_read_key "$name" "$key"; then
+      printf '%s\n' "$candidate"
+      return 0
+    elif command -v jq >/dev/null 2>&1 &&
+      ${probe[@]+"${probe[@]}"} "$candidate" version </dev/null 2>/dev/null |
+      jq -es --arg generation "$generation" --arg name "$name" '
+        length == 1 and (.[0] | .ok == true and .protocol == .result.protocol
+          and (.protocol | startswith($name + "-v")) and .result.read_compatibility == $generation)
+      ' >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done <<<"$sorted"
+  return 1
+}
+
+# A compatible read leaves the exact key's fetch and build to detached setup.
+# With no compatible reader the wrapper uses its normal exact-key setup.
+agent_runtime_prepare_read() { # BINARY BUILDER RUNTIME_DIR NAME
+  local binary="$1" builder="$2" runtime="$3" name="$4" fallback
+  fallback="$(agent_runtime_older_reader "$binary" "$runtime" "$name")" || return 1
+  "$builder" --runtime "$runtime" --name "$name" --detach --fetch >&2 || :
+  if [ -x "$binary" ]; then
+    printf '%s\n' "$binary"
+  else
+    printf '%s\n' "$fallback"
+  fi
+}
+
 agent_runtime_prepare() { # BINARY SETUP_PATH KEY
   local binary="$1" setup="$2" key="$3" fetch_log name="${1##*/}"
   if command -v cargo >/dev/null 2>&1; then

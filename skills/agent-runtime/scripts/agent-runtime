@@ -19,6 +19,8 @@
 # harness hook, reads the key and the cache through lib/key.sh before it
 # calls, and where <cache>/bin/<name>-<key> is absent starts the build with
 # `setup --detach` instead of calling.
+# `controller status --record PATH` can use a compatible installed key
+# while a detached fetch or build prepares this key.
 set -euo pipefail
 
 here="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd -P)"
@@ -37,6 +39,12 @@ runtime="$(cd -- "$here/../runtime" 2>/dev/null && pwd -P)" || refuse runtime-mi
 cache="$(agent_runtime_cache)"
 key="$(agent_runtime_key "$runtime")"
 binary="$cache/bin/agent-runtime-$key"
+if [ ! -x "$binary" ] && [ "$#" -eq 4 ] && [ "$1" = controller ] && [ "$2" = status ] && [ "$3" = --record ] &&
+  reader="$(agent_runtime_prepare_read "$binary" "$here/setup" "$runtime" agent-runtime)"; then
+  # Setup can prune the earlier key after publishing the exact one.
+  shopt -s execfail
+  exec "$reader" "$@" || shopt -u execfail
+fi
 if [ ! -x "$binary" ]; then
   agent_runtime_prepare "$binary" "$here/setup" "$key" || exit 69
 fi

@@ -13,7 +13,7 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage: setup [--runtime DIR] [--name NAME] [--offline]
-       setup --detach [--hold PATH] [--cap SECONDS] [--runtime DIR] [--name NAME] [--offline]
+       setup --detach [--fetch] [--hold PATH] [--cap SECONDS] [--runtime DIR] [--name NAME] [--offline]
   --runtime DIR    the crate to build: its Cargo.toml, Cargo.lock and src/
                    (default: the runtime beside this script)
   --name NAME      the binary the crate builds, and the cache entry's name
@@ -21,6 +21,7 @@ Usage: setup [--runtime DIR] [--name NAME] [--offline]
   --offline        pass --offline to cargo: no network, so every locked
                    dependency must already sit in the cargo cache
   --detach         start the build in the background and answer at once
+  --fetch          with --detach: try the verified published build before Cargo
   --hold PATH      with --detach: what the caller cannot serve without the
                    binary, such as a mailbox directory; the answer holds the
                    caller while PATH exists
@@ -103,6 +104,7 @@ here="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd -P)"
 name=agent-runtime
 runtime_arg="$here/../runtime"
 detach=0
+fetch=0
 hold=""
 cap=""
 
@@ -318,6 +320,7 @@ while [ "$#" -gt 0 ]; do
     --name) [ "$#" -ge 2 ] && [ -n "$2" ] || refuse usage "argument=$1 wanted=NAME"; name="$2"; shift ;;
     --offline) offline=1 ;;
     --detach) detach=1 ;;
+    --fetch) fetch=1 ;;
     --hold) [ "$#" -ge 2 ] && [ -n "$2" ] || refuse usage "argument=$1 wanted=PATH"; hold="$2"; shift ;;
     --cap)
       [ "$#" -ge 2 ] || refuse usage "argument=$1 wanted=SECONDS"
@@ -331,6 +334,8 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 [ "$detach" -eq 1 ] || { [ -z "$hold" ] && [ -z "$cap" ]; } || refuse usage "argument=--hold|--cap wanted=--detach"
+[ "$fetch" -eq 0 ] || [ "$detach" -eq 1 ] || refuse usage "argument=--fetch wanted=--detach"
+[ "$fetch" -eq 0 ] || [ "$offline" -eq 0 ] || refuse usage "argument=--fetch conflicts=--offline"
 cap="${cap:-$BUILD_CAP}"
 cargo_args=(build --release --locked)
 [ "$offline" -eq 0 ] || cargo_args+=(--offline)
@@ -382,13 +387,28 @@ if [ "$detach" -eq 1 ]; then
       rm -f -- "$lock"
       unbuilt "$(cat -- "$failed")"
     fi
-    if ! command -v cargo >/dev/null 2>&1; then
+    if [ "$fetch" -eq 0 ] && ! command -v cargo >/dev/null 2>&1; then
       rm -f -- "$lock"
       printf '%s-setup: cargo-missing key=%s\n' "$name" "$key" >"$log"
       unbuilt cargo-missing
     fi
     build=(--runtime "$runtime" --name "$name")
     [ "$offline" -eq 0 ] || build+=(--offline)
+    prepare() {
+      if [ "$fetch" -eq 1 ]; then
+        if agent_runtime_fetch "$binary" || [ -x "$binary" ]; then
+          rm -f -- "$failed"
+          return 0
+        fi
+        # With no Cargo, a later call can fetch an artifact published since
+        # this attempt. No local build ran to record as failed.
+        if ! command -v cargo >/dev/null 2>&1; then
+          printf '%s-setup: cargo-missing key=%s\n' "$name" "$key"
+          return 3
+        fi
+      fi
+      "$here/setup" "${build[@]}"
+    }
     # The build leads its own process group (`set -m` gives a background job
     # one, on Bash 3.2 as on 5), ignores SIGHUP and holds none of the
     # caller's descriptors: a harness that waits on its hook's output, or
@@ -401,7 +421,7 @@ if [ "$detach" -eq 1 ]; then
       me="$(exec sh -c 'echo "$PPID"')"
       ln -s -- "$start $cap $me" "$lock.$me"
       mv -f -- "$lock.$me" "$lock"
-      "$here/setup" "${build[@]}" >"$log" 2>&1 &
+      prepare >"$log" 2>&1 &
       child=$!
       cause=""
       while kill -0 "$child" 2>/dev/null; do
@@ -413,7 +433,9 @@ if [ "$detach" -eq 1 ]; then
         fi
         sleep 1
       done
-      if [ ! -x "$binary" ]; then
+      status=0
+      if [ -z "$cause" ]; then wait "$child" || status=$?; fi
+      if [ ! -x "$binary" ] && [ "$status" -ne 3 ]; then
         printf '%s\n' "${cause:-build-failed}" >"$failed.$me"
         mv -f -- "$failed.$me" "$failed"
       fi

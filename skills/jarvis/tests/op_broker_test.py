@@ -911,10 +911,10 @@ if sys.argv[1]=='read': sys.stdout.write('fixture-value')
         stalled = self.executable("stalled", "import signal,sys\n"
             "print('agent-runtime: fixture-stalled', file=sys.stderr, flush=True); signal.pause()\n")
         journal = io.StringIO()
-        with patch.object(module, "RECORD_SECONDS", 1), redirect_stderr(journal):
+        with redirect_stderr(journal):
             with self.assertRaises(module.Refusal) as refused:
                 module.runtime_call("agent-runtime-controller-status", [stalled], self.root, self.env,
-                                    time.monotonic() + 5)
+                                    time.monotonic() + 1)
         self.assertEqual(str(refused.exception), "record=unreadable")
         self.assertEqual(journal.getvalue().splitlines(), [
             "op-broker: record=unreadable operation=agent-runtime-controller-status cause=TimeoutExpired",
@@ -954,103 +954,171 @@ else:
         return {"FIXTURE_RUNTIME_ARTIFACT": binary.name, "FIXTURE_RUNTIME_ZIP": str(archive),
                 "FIXTURE_RUNTIME_HOME": str(self.home)}
 
+    def runtime_key(self, wrapper, key_lib):
+        return subprocess.check_output([shutil.which("bash"), "-euc", '. "$1"; agent_runtime_key "$2"', "fixture",
+                                        str(key_lib), str(wrapper.parents[1] / "runtime")],
+                                       cwd=self.home, env=self.env, text=True, timeout=5).strip()
+
     @unittest.skipUnless(sys.platform == "linux", "only Linux verifies the broker's caller")
-    def test_caller_verification_during_runtime_setup(self):
+    def test_caller_verification_during_runtime_refresh(self):
         module = load("lib/op_fifo.py")
         key_lib = module.AGENT_RUNTIME.parent / "lib/key.sh"
-        self.record_controller(self.own_controller())
         wrappers = {"ORCH_RUNTIME": module.ORCH_RUNTIME, "AGENT_RUNTIME": module.AGENT_RUNTIME}
-        binaries = {}
-        for wrapper in wrappers.values():
-            key = subprocess.check_output(["bash", "-ec", '. "$1"; agent_runtime_key "$2"', "fixture",
-                                           str(key_lib), str(wrapper.parents[1] / "runtime")],
-                                          cwd=self.home, env=self.env, text=True, timeout=5).strip()
-            binaries[wrapper] = Path(AGENT_RUNTIME_CACHE) / "bin" / (wrapper.name + "-" + key)
-
-        rows = [("ORCH_RUNTIME", "ready"), ("AGENT_RUNTIME", "ready"),
-                ("ORCH_RUNTIME", "waiting"), ("ORCH_RUNTIME", "unbuilt"),
-                ("ORCH_RUNTIME", "failed"), ("both", "shared-deadline")]
-        budget = 6
-        if os.uname().machine == "x86_64":
-            rows.extend((("ORCH_RUNTIME", "published"), ("AGENT_RUNTIME", "published")))
-        for missing, outcome in rows:
-            with self.subTest(missing=missing, outcome=outcome):
-                row = self.root / (missing + outcome)
-                cache = row / "cache"
-                (cache / "bin").mkdir(parents=True)
-                env = dict(self.env, AGENT_RUNTIME_CACHE=str(cache), OP_SESSION="fixture-only")
-                selected, launches, builds = {}, [], []
-                failed = row / "failed"
-                for name, wrapper in wrappers.items():
-                    target = binaries[wrapper]
-                    binary = cache / "bin" / target.name
-                    if missing not in (name, "both"):
-                        binary.symlink_to(target)
-                        continue
-                    scripts = row / name / "scripts"
-                    scripts.mkdir(parents=True)
-                    (scripts.parent / "runtime").symlink_to(wrapper.parents[1] / "runtime")
-                    launch = scripts.parent / "launch"
-                    selected[name] = self.executable(wrapper.name, "import signal,sys\n"
-                        "print(sys.argv[0].rsplit('/', 1)[-1] + ': setup-building', file=sys.stderr, flush=True)\n"
-                        "signal.pause()\n").rename(scripts / wrapper.name)
-                    setup_outcome = "unbuilt cause=cargo-missing" if outcome == "unbuilt" else "building"
-                    key = target.name.rpartition("-")[2]
-                    self.executable("setup", f"""import os,sys
+        # The installed binary names come from the audited pre-refresh catalog cut f6618e160.
+        earlier = {
+            "agent-runtime": "6ca747ffd89c3fe87ea085ce734b64f32d88031f59e7e567d20d84b9801e2cf6",
+            "orch-runtime": "51d49383fe308f022607d4f95b0615d6c98c3400de9e440d3851e4d4624c9617",
+        }
+        for tool in ("jq", "unzip", "timeout", "uname", "mkdir", "mktemp", "chmod", "rm", "ln", "mv", "date",
+                     "sh", "sleep", "cat", "ls", "readlink"):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        cache = self.root / "refreshed-cache"
+        (cache / "bin").mkdir(parents=True)
+        self.env.update(AGENT_RUNTIME_CACHE=str(cache), OP_SESSION="fixture-only")
+        self.record_controller(self.own_controller())
+        self.allow({"op": [["vault", "list"]]}, "jarvis-session")
+        op = self.executable("op", OP)
+        self.executable("gh", """import json,os
 from pathlib import Path
-assert sys.argv[1:] == ['--detach']
-assert not any(key.startswith('OP_') for key in os.environ)
-assert Path.cwd() == Path({str(self.home)!r})
-Path({str(launch)!r}).touch()
-status = 'unbuilt cause=build-failed' if Path({str(failed)!r}).exists() else {setup_outcome!r}
-print({wrapper.name!r} + '-setup: runtime-' + status + ' key=' + {key!r} + ' log=' + {str(row / "build.log")!r})
-""").rename(scripts / "setup")
-                    launches.append(launch)
-                    builds.append((binary, target))
-                    if outcome == "published":
-                        env.update(self.publish_runtime(target))
-                now = 0
+assert not any(field.startswith('OP_') for field in os.environ)
+assert Path.cwd() == Path(os.environ['FIXTURE_RUNTIME_HOME'])
+print(json.dumps({'artifacts': []}))
+""")
+        self.env["FIXTURE_RUNTIME_HOME"] = str(self.home)
+        gate = self.root / "release-build"
+        os.mkfifo(gate, 0o600)
+        self.env["FIXTURE_BUILD_GATE"] = str(gate)
+        cargo = self.executable("cargo", r"""import os,shutil,signal
+from pathlib import Path
+assert not any(field.startswith('OP_') for field in os.environ)
+target = Path(os.environ['CARGO_TARGET_DIR'])
+name = target.parent.name
+fixtures = Path(os.environ['FIXTURE_BUILD_GATE']).parent
+if (fixtures / 'publish-exact').exists():
+    output = target / 'release' / name
+    output.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(fixtures / name, output)
+    raise SystemExit(0)
+with target.with_suffix('.attempts').open('a') as started:
+    started.write('started\n')
+signal.alarm(45)
+with open(os.environ['FIXTURE_BUILD_GATE'], 'rb', buffering=0) as release:
+    release.read(1)
+raise SystemExit(1)
+""")
+        selected, current, installed = {}, [], []
+        for attribute, source in wrappers.items():
+            package = self.root / "skills" / source.parents[1].name
+            shutil.copytree(source.parents[1], package, ignore=shutil.ignore_patterns("target"))
+            wrapper = package / "scripts" / source.name
+            selected[attribute] = wrapper
+            prebuilt = Path(AGENT_RUNTIME_CACHE) / "bin" / (source.name + "-" + self.runtime_key(source, key_lib))
+            self.assertTrue(os.access(prebuilt, os.X_OK), str(prebuilt))
+            (self.root / source.name).symlink_to(prebuilt)
+            previous = cache / "bin" / (source.name + "-" + earlier[source.name])
+            previous.symlink_to(prebuilt)
+            installed.append((previous, prebuilt))
+            # A refresh changes the hashed sources of each installed package. No artifact exists for these keys.
+            (package / "runtime/src/refresh-fixture.rs").touch()
+        for wrapper in selected.values():
+            key = self.runtime_key(wrapper, key_lib)
+            current.append((cache / "bin" / (wrapper.name + "-" + key), cache / "build" / wrapper.name / key))
 
-                def wait(delay):
-                    # The builder publishes only after setup has answered and the broker starts waiting.
-                    nonlocal now
-                    now += delay
-                    self.assertTrue(launches[0].exists())
-                    if outcome == "ready":
-                        binary, target = builds[0]
-                        binary.symlink_to(target)
-                    elif outcome == "failed":
-                        failed.touch()
-                    elif outcome == "shared-deadline":
-                        for ready_at, (binary, target) in zip((4, 8), builds):
-                            if now >= ready_at and not binary.exists():
-                                binary.symlink_to(target)
+        def request():
+            connection, peer = socket.socketpair()
+            deadline = time.monotonic() + module.CLIENT_SECONDS
+            with connection, peer, patch.dict(os.environ, self.env, clear=True), patch.multiple(module, **selected), \
+                    redirect_stderr(io.StringIO()) as journal:
+                peer.sendall(b'{"verb":"op","args":["vault","list"]}\n')
+                module.answer(connection, str(op), self.env, "session", self.allowed, self.home)
+                reply = json.loads(module.receive(peer.fileno(), deadline))
+            return reply, request_fields(journal.getvalue().splitlines()[-1])
 
-                journal = io.StringIO()
+        release = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            for _ in range(2):
+                reply, event = request()
+                self.assertEqual(reply["status"], "ok", event)
+                self.assertEqual(base64.b64decode(reply["stdout"]), b"vault list\n")
+                self.assertEqual(event, logged("jarvis-session", "op", ["vault", "list"], "ok", "listed"))
+            deadline = time.monotonic() + 5
+            while not all(build.with_suffix(".attempts").exists() for _, build in current):
+                self.assertLess(time.monotonic(), deadline, "detached builds did not start")
+                time.sleep(0.01)
+            for binary, build in current:
+                self.assertFalse(binary.exists(), str(binary))
+                self.assertEqual(build.with_suffix(".attempts").read_text().splitlines(), ["started"])
+
+            def candidate(previous, prebuilt, suffix, generation):
+                name = previous.name.rpartition("-")[0]
+                return self.executable(name, f"""import json,os,sys
+if sys.argv[1:] == ['version']:
+    protocol = {name + "-v1"!r}
+    print(json.dumps({{'protocol': protocol, 'ok': True,
+                      'result': {{'protocol': protocol, 'read_compatibility': {generation!r}}}}}))
+else:
+    os.execv({str(prebuilt)!r}, sys.argv)
+""").rename(cache / "bin" / (name + "-" + suffix * 64))
+
+            # After pruning, a binary from a different generation cannot authorize a request.
+            incompatible = [candidate(previous, prebuilt, "b", "2") for previous, prebuilt in installed]
+            for previous, _ in installed:
+                previous.unlink()
+            disabled = cargo.rename(self.bin / "cargo-disabled")
+            reply, event = request()
+            self.assertEqual(reply["status"], "not-allowed", event)
+            self.assertEqual(event, logged(None, "op", ["vault", "list"], "not-allowed", "record=unreadable"))
+            self.assertEqual(len(self.calls()), 2)
+
+            compatible = [candidate(previous, prebuilt, "a", "1") for previous, prebuilt in installed]
+            for binary in compatible:
+                os.utime(binary, (1, 1))
+            reply, event = request()
+            self.assertEqual(reply["status"], "ok", event)
+            self.assertEqual(event, logged("jarvis-session", "op", ["vault", "list"], "ok", "listed"))
+
+            # With no earlier candidate and no artifact, the wrapper still waits for the exact-key build.
+            for path in compatible + incompatible:
+                path.unlink()
+            disabled.rename(cargo)
+            (self.root / "publish-exact").touch()
+            reply, event = request()
+            self.assertEqual(reply["status"], "ok", event)
+            self.assertEqual(event, logged("jarvis-session", "op", ["vault", "list"], "ok", "listed"))
+            self.assertTrue(all(os.access(binary, os.X_OK) for binary, _ in current))
+        finally:
+            os.write(release, b"XX")
+            deadline = time.monotonic() + 5
+            while any(build.with_suffix(".lock").is_symlink() for _, build in current):
+                self.assertLess(time.monotonic(), deadline, "detached builds did not release their claims")
+                time.sleep(0.01)
+            os.close(release)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux x86_64 publishes runtime builds")
+    def test_caller_verification_fetches_missing_current_key(self):
+        module = load("lib/op_fifo.py")
+        self.record_controller(self.own_controller())
+        key_lib = module.AGENT_RUNTIME.parent / "lib/key.sh"
+        cache = self.root / "published-cache"
+        (cache / "bin").mkdir(parents=True)
+        for missing, other in ((module.AGENT_RUNTIME, module.ORCH_RUNTIME), (module.ORCH_RUNTIME, module.AGENT_RUNTIME)):
+            with self.subTest(runtime=missing.name):
+                targets = {}
+                for wrapper in (missing, other):
+                    key = self.runtime_key(wrapper, key_lib)
+                    target = Path(AGENT_RUNTIME_CACHE) / "bin" / (wrapper.name + "-" + key)
+                    targets[wrapper] = target
+                    cached = cache / "bin" / target.name
+                    cached.unlink(missing_ok=True)
+                    if wrapper == other:
+                        cached.symlink_to(target)
+                env = dict(self.env, AGENT_RUNTIME_CACHE=str(cache), OP_SESSION="fixture-only",
+                           **self.publish_runtime(targets[missing]))
                 connection, peer = socket.socketpair()
-                with connection, peer, patch.dict(os.environ, env, clear=True), patch.multiple(module, **selected), \
-                        patch.object(module, "time", SimpleNamespace(monotonic=lambda: now, sleep=wait)), \
-                        patch.object(module, "RECORD_WAIT_SECONDS", budget), \
-                        patch.object(module, "RECORD_SECONDS", 2), redirect_stderr(journal):
+                with connection, peer, patch.dict(os.environ, env, clear=True), redirect_stderr(io.StringIO()) as journal:
                     caller = module.peer_caller(connection, self.home)
-                expected = ("jarvis-session", None) if outcome in ("ready", "published") else (None, "record=unreadable")
-                self.assertEqual(caller, expected, journal.getvalue())
-                self.assertTrue(all(launch.exists() == (outcome != "published") for launch in launches),
-                                journal.getvalue())
-                if outcome in ("waiting", "shared-deadline"):
-                    self.assertEqual(now, budget)
-                    self.assertIn("cause=runtime-wait-expired", journal.getvalue())
-                elif outcome == "unbuilt":
-                    self.assertEqual(now, 0)
-                    self.assertIn("cause=runtime-unbuilt", journal.getvalue())
-                elif outcome == "failed":
-                    self.assertLess(now, budget)
-                    self.assertIn("cause=build-failed", journal.getvalue())
-                    self.assertIn("log=" + str(row / "build.log"), journal.getvalue())
-                elif outcome == "published":
-                    self.assertEqual(now, 0)
-                else:
-                    self.assertGreater(now, 0)
+                self.assertEqual(caller, ("jarvis-session", None), journal.getvalue())
+                self.assertTrue(os.access(cache / "bin" / targets[missing].name, os.X_OK))
 
     def test_session_call_past_its_deadline_names_its_stderr(self):
         # jarvis-session's one deadline ends a wrapper still building its program; the call journals the stderr it
