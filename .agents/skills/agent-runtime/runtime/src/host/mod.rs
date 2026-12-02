@@ -305,8 +305,8 @@ pub fn run_tagged_in(
     .map_err(|failed| failed.into_error(caller))
 }
 
-/// `run_tagged_in` for callers that rely on the child's isolation from
-/// signals to the runtime's process group. All timed runs provide it.
+/// `run_tagged_in` with a new process group even inside another timed group.
+/// This call owns the deadline for default calls that join its child's group.
 pub fn run_tagged_in_own_group(
     tag: &'static str,
     program: &'static str,
@@ -316,7 +316,21 @@ pub fn run_tagged_in_own_group(
     place: Place,
     timeout: Duration,
 ) -> Result<Output> {
-    run_tagged_in(tag, program, executable, operation, args, place, timeout)
+    let caller = Caller {
+        program,
+        operation,
+        tag: Some(tag),
+    };
+    start(
+        caller,
+        executable.as_os_str(),
+        args,
+        place,
+        None,
+        true,
+        timeout,
+    )
+    .map_err(|failed| failed.into_error(caller))
 }
 
 /// `run_tagged_in` with `stdin` fed to the child: for a program that takes
@@ -378,6 +392,7 @@ pub fn run_tagged_fed_own_group(
         args,
         place,
         Some((stdin, hold)),
+        true,
         false,
         timeout,
     )
@@ -408,6 +423,7 @@ pub fn run_tagged_alone(
         args,
         place,
         None,
+        false,
         true,
         timeout,
     )
@@ -507,6 +523,7 @@ pub fn start_detached(
     for (name, value) in place.env {
         command.env(name, value);
     }
+    command.env_remove(TIMED_GROUP);
     command.stdin(Stdio::null()).stdout(Stdio::null());
     command.stderr(match stderr {
         Some(file) => Stdio::from(file),
@@ -535,15 +552,15 @@ fn enterable(cwd: &Path) -> std::result::Result<(), Failed> {
 
 /// Start `executable` in `place`, count it, and read its whole answer
 /// within `timeout`; a fed child's stdin closes once its bytes are written.
-/// Every timed child gets a process group, including callers that used
-/// to pass `false` for the group option.
+/// Default calls join an enclosing explicitly owned group when one is
+/// present. A call that requests its own group owns a separate deadline.
 pub(crate) fn start(
     caller: Caller,
     executable: &OsStr,
     args: &[&str],
     place: Place,
     stdin: Option<&[u8]>,
-    _own_group: bool,
+    own_group: bool,
     timeout: Duration,
 ) -> std::result::Result<Output, Failed> {
     spawn(
@@ -552,6 +569,7 @@ pub(crate) fn start(
         args,
         place,
         stdin.map(|bytes| (bytes, None)),
+        own_group,
         false,
         timeout,
     )
@@ -562,6 +580,34 @@ pub(crate) fn start(
 /// its own, on every unix std supports.
 fn lead_group(command: &mut Command) {
     std::os::unix::process::CommandExt::process_group(command, 0);
+}
+
+// Reserved for timed groups started here. External environment overrides
+// cannot give a child permission to inherit this scope.
+const TIMED_GROUP: &str = "KENDEX_HOST_TIMED_GROUP";
+
+#[allow(
+    unsafe_code,
+    reason = "read the kernel's process-group and parent identities"
+)]
+fn inherited_timed_group() -> Option<libc::pid_t> {
+    let marker = std::env::var(TIMED_GROUP).ok()?;
+    let (kind, pid) = marker.split_once(':')?;
+    let pid = pid.parse::<libc::pid_t>().ok()?;
+    // SAFETY: Both functions read kernel process metadata with no pointer
+    // arguments or caller-owned state and are thread-safe.
+    let (group, parent) = unsafe { (libc::getpgrp(), libc::getppid()) };
+    if group <= 1 {
+        return None;
+    }
+    match kind {
+        // The explicit launcher knows its own PID before spawning, and
+        // the newly isolated child leads the group after exec.
+        "parent" if pid == parent && group as u32 == std::process::id() => Some(group),
+        // Default children may also invoke the host runner, in the same group.
+        "group" if pid == group => Some(group),
+        _ => None,
+    }
 }
 
 /// Become `executable` with `args` in this process, its pid and start kept,
@@ -586,6 +632,7 @@ fn spawn(
     args: &[&str],
     place: Place,
     stdin: Option<(&[u8], Option<Hold>)>,
+    own_group: bool,
     alone: bool,
     timeout: Duration,
 ) -> std::result::Result<Output, Failed> {
@@ -597,12 +644,26 @@ fn spawn(
     if alone {
         command.env_clear();
     }
-    lead_group(&mut command);
+    let inherited_group = if own_group {
+        None
+    } else {
+        inherited_timed_group()
+    };
+    if inherited_group.is_none() {
+        lead_group(&mut command);
+    }
     if let Some(cwd) = place.cwd {
         command.current_dir(cwd);
     }
     for (name, value) in place.env {
         command.env(name, value);
+    }
+    if own_group {
+        command.env(TIMED_GROUP, format!("parent:{}", std::process::id()));
+    } else if let Some(group) = inherited_group.filter(|_| !alone) {
+        command.env(TIMED_GROUP, format!("group:{group}"));
+    } else {
+        command.env_remove(TIMED_GROUP);
     }
     command.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -648,8 +709,10 @@ fn spawn(
         let held = stderr_so_far.lock().map(|b| b.clone()).unwrap_or_default();
         let text = String::from_utf8_lossy(&held);
         let mut cause = format!("no answer within {}s", timeout.as_secs());
-        if let Err(error) = end_group(child) {
-            cause.push_str(&format!("; could not kill its process group: {error}"));
+        let owns_group = inherited_group.is_none();
+        if let Err(error) = end_child(child, owns_group) {
+            let target = if owns_group { "process group" } else { "child" };
+            cause.push_str(&format!("; could not kill its {target}: {error}"));
         }
         if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
             cause.push_str(STDERR_BEGAN);
@@ -687,19 +750,19 @@ fn spawn(
     })
 }
 
-/// End a timed child's group before reaping its leader. Give sudo a chance
-/// to relay TERM to a command the runtime lacks permission to signal.
+/// Give sudo time to relay TERM before KILL. A child sharing a timed
+/// group is signalled by PID so only the enclosing deadline ends that group.
 #[allow(
     unsafe_code,
     reason = "POSIX group signals must fit the timeout cleanup"
 )]
-fn end_group(mut child: Child) -> std::io::Result<()> {
+fn end_child(mut child: Child, owns_group: bool) -> std::io::Result<()> {
     let leader = libc::pid_t::try_from(child.id()).expect("Unix child PID fits pid_t");
-    assert!(leader > 1, "timed child leads an isolated process group");
+    assert!(leader > 1, "a timed child has a PID greater than one");
     let signal = |target, number| {
         // SAFETY: kill takes only initialized scalars and touches no caller
         // memory. The target is our unreaped child's PID or its negation,
-        // the group made by process_group(0). Reaping after both calls keeps
+        // the group it leads when owns_group is true. Reaping afterward keeps
         // either ID from being reused. The call and its errno are thread-safe.
         if unsafe { libc::kill(target, number) } == 0 {
             Ok(())
@@ -707,12 +770,15 @@ fn end_group(mut child: Child) -> std::io::Result<()> {
             Err(std::io::Error::last_os_error())
         }
     };
-    if signal(-leader, libc::SIGTERM).is_err() {
+    let target = if owns_group { -leader } else { leader };
+    if signal(target, libc::SIGTERM).is_err() && owns_group {
         let _ = signal(leader, libc::SIGTERM);
     }
     std::thread::sleep(Duration::from_millis(100));
-    let killed = signal(-leader, libc::SIGKILL);
-    let _ = child.kill();
+    let killed = signal(target, libc::SIGKILL);
+    if owns_group {
+        let _ = child.kill();
+    }
     // Retain ownership of the reap even when the leader is slow to exit,
     // for example while it is blocked in kernel I/O.
     reap_when_exited(child);
@@ -1184,12 +1250,12 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             dir.path(),
             "u8ac-default-bound",
             r#"
+if [ "$2" = closed ]; then exec >/dev/null 2>&1; fi
 sleep 5 &
 printf '%s\n' "$$" "$!" > "$1"
 case "$2" in
-    waiting) wait ;;
+    waiting|closed) wait ;;
     exited) exit ;;
-    closed) exec >/dev/null 2>&1; wait ;;
 esac
 "#,
         );
@@ -1222,6 +1288,77 @@ esac
             survivors.is_empty(),
             "processes still running: {survivors:?}"
         );
+    }
+
+    #[test]
+    fn an_outer_deadline_stops_nested_default_calls() {
+        const FIXTURE: &str = "KENDEX_TEST_NESTED_HOST_DEADLINE";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let root = Path::new(&root);
+            let limit = if root.ends_with("outer") {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(200)
+            };
+            std::fs::write(root.join("runner"), std::process::id().to_string()).unwrap();
+            let stub = root.parent().unwrap().join("nested-provider");
+            let pidfile = root.join("provider");
+            let error = run(
+                "nested-provider",
+                &stub,
+                "accounts",
+                &[pidfile.to_str().unwrap()],
+                limit,
+            )
+            .unwrap_err();
+            assert!(matches!(error, Error::External { .. }), "{error:?}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        stub(
+            dir.path(),
+            "nested-provider",
+            "printf '%s\\n' \"$$\" > \"$1\"\nexec sleep 5\n",
+        );
+        let exe = std::env::current_exe().unwrap();
+        for (first, outer_limit) in [
+            ("outer", Duration::from_millis(750)),
+            ("inner", Duration::from_secs(4)),
+        ] {
+            let root = dir.path().join(first);
+            std::fs::create_dir(&root).unwrap();
+            let answer = run_tagged_in_own_group(
+                "nested-runtime",
+                "nested-runtime",
+                &exe,
+                "lane-pick",
+                &[
+                    "--exact",
+                    "host::tests::an_outer_deadline_stops_nested_default_calls",
+                ],
+                Place {
+                    cwd: None,
+                    env: &[(FIXTURE, root.as_os_str())],
+                },
+                outer_limit,
+            );
+            if first == "outer" {
+                assert!(matches!(answer, Err(Error::External { .. })), "{answer:?}");
+            } else {
+                // The inner bound only owns its child. The enclosing runtime
+                // must be able to report that timeout and exit normally.
+                let output = answer.unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+            for role in ["runner", "provider"] {
+                let pid = std::fs::read_to_string(root.join(role)).unwrap();
+                assert!(
+                    !running_after_cleanup(pid.trim()),
+                    "{role} still runs after the {first} deadline"
+                );
+            }
+        }
     }
 
     // The child is reaped by the runner. An orphaned grandchild is reaped
@@ -1279,8 +1416,8 @@ wait
         );
     }
 
-    /// Timed children lead their own groups through both the default and
-    /// explicit isolation APIs, so a signal to the runner misses them.
+    /// Top-level timed children lead their own groups through both the
+    /// default and explicit isolation APIs.
     #[test]
     fn timed_children_lead_their_own_process_groups() {
         let dir = tempfile::tempdir().unwrap();
