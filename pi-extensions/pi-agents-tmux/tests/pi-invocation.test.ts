@@ -325,27 +325,6 @@ test("what the pane launcher hands the child", async () => {
 	for (const [label, world, expect] of launcherRows) assert.equal(await launcherLine(world), expect, label);
 });
 
-test("the pane launcher hands the child the lane's absolute ORCH_STATE_DIR", async () => {
-	const root = tempRuntime();
-	const stateDir = join(root, "lane's workflow state");
-	const entry = join(root, "pi");
-	writeFileSync(entry, "#!/bin/sh\nprintf '%s' \"${ORCH_STATE_DIR-}\"\n", { mode: 0o700 });
-	const previousStateDir = process.env.ORCH_STATE_DIR;
-	process.env.ORCH_STATE_DIR = stateDir;
-	try {
-		await withProcessEnv(undefined, entry, async () => {
-			const { launcherFile } = await writeLauncher(root, "parent", root, agent({ pane: true }), undefined, undefined);
-			// Like a tmux pane, the launcher starts outside the parent Pi's process environment.
-			const child = spawnSync("bash", [launcherFile], { env: { PATH: process.env.PATH }, encoding: "utf8", timeout: 3000 });
-			assert.equal(child.status, 0, child.stderr || String(child.error));
-			assert.equal(child.stdout, stateDir);
-		});
-	} finally {
-		if (previousStateDir === undefined) delete process.env.ORCH_STATE_DIR;
-		else process.env.ORCH_STATE_DIR = previousStateDir;
-	}
-});
-
 test("a resolved relative executable runs from a different delegated cwd", () => {
 	// The mocked spawn never exercises OS command resolution. A relative
 	// ./…/bin/pi override, resolved against the parent cwd, must execute when
@@ -411,5 +390,5 @@ test("PANE_LAUNCHER_VERSION is bumped when the launcher template changes", () =>
 	assert.notEqual(templateStart, -1, "launcher template start");
 	assert.ok(templateEnd > templateStart, "launcher template end");
 	const templateDigest = createHash("sha256").update(paneSource.slice(templateStart, templateEnd)).digest("hex").slice(0, 16);
-	assert.equal(`version=${PANE_LAUNCHER_VERSION} template=${templateDigest}`, "version=12 template=c1f274d1df5b84df");
+	assert.equal(`version=${PANE_LAUNCHER_VERSION} template=${templateDigest}`, "version=11 template=38837c68b7dc5b2a");
 });

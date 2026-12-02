@@ -15,7 +15,7 @@ export const COLLAPSED_ITEM_COUNT = 10;
 // Bump whenever writeLauncher's generated script content changes. The cleanup
 // path recycles panes with an older version, and tests/pi-invocation.test.ts
 // ties this constant to the template text.
-export const PANE_LAUNCHER_VERSION = 12;
+export const PANE_LAUNCHER_VERSION = 11;
 export const SUBAGENT_WIDGET_KEY = "kendex-agents-dashboard";
 export const FIRST_AGENT_COLUMN_ROWS = 3;
 export const NEXT_AGENT_COLUMN_ROWS = 4;

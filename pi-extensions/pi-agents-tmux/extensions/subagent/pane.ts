@@ -865,12 +865,9 @@ export async function writeLauncher(
 
 	const invocation = getPiInvocation(args);
 	const command = [invocation.command, ...invocation.args].map(shellQuote).join(" ");
-	// tmux starts the pane outside the lane process's environment. Carry the lane's state directory across that boundary.
-	const orchStateDir = process.env.ORCH_STATE_DIR;
 	const script = `#!/usr/bin/env bash
 set -euo pipefail
 cd ${shellQuote(cwd)}
-${orchStateDir !== undefined ? `export ORCH_STATE_DIR=${shellQuote(orchStateDir)}` : ""}
 export ${PI_SUBAGENT_DEPTH_ENV}=${invocation.childDepth}
 ${invocation.childEntryOverride ? `export ${PI_SUBAGENT_ENTRY_ENV}=${shellQuote(invocation.childEntryOverride)}` : `unset ${PI_SUBAGENT_ENTRY_ENV}`}
 export PI_SUBAGENT_CHILD_AGENT=${shellQuote(agent.name)}
@@ -936,6 +933,9 @@ export async function ensurePersistentPane(
 		const splitHorizontally = groupEntries.length === 0;
 		const splitTarget = splitHorizontally ? primaryPaneId : groupEntries[0].paneId;
 		const splitPercent = splitHorizontally ? "50" : String(Math.max(10, Math.floor(100 / (groupEntries.length + 1))));
+		// Pass the lane's state directory across the tmux session boundary. tmux treats a trailing semicolon as a command separator.
+		const orchStateDir = process.env.ORCH_STATE_DIR;
+		const paneStateDir = orchStateDir?.endsWith(";") ? `${orchStateDir.slice(0, -1)}\\;` : orchStateDir;
 		const result = await tmux([
 			"split-window",
 			splitHorizontally ? "-h" : "-v",
@@ -949,6 +949,7 @@ export async function ensurePersistentPane(
 			splitTarget,
 			"-c",
 			cwd,
+			...(paneStateDir === undefined ? [] : ["-e", `ORCH_STATE_DIR=${paneStateDir}`]),
 			"bash",
 			paths.launcherFile,
 		]);
