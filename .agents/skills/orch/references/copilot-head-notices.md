@@ -87,7 +87,7 @@ While the lane status file's `Review:` line reads `pending` for that pull reques
   1. Where it holds, write one comment to a file saying why each decline holds.
   2. Approve the head at once with one `approve-head` request whose `comment_file` names that file, with no Copilot re-review. `approve-head` is the comment's one writer: once the review-reply check passes, it posts the comment as the app, then records and posts the approval.
   3. A comment that did not land approves nothing. Repeat the same request: it reads the comments back, and posts again only after a complete read finds none from the app with that text.
-- `copilot-fallback`: approve the head with `approve-head`, `hold_copilot` `true`, when the lane's own review of it passed with no open blocker. Otherwise direct the lane on what its review left open.
+- `copilot-fallback`: take [§ Fallback approval](#fallback-approval) step 1 when the lane's own review of the head passed with no open blocker. Otherwise direct the lane on what its review left open.
   - On the review call's own notice, judge the lane's review from the lane status file the notice names, in the lane's worktree.
   - The notice's `cause=off` does not say the repository's `PR_COPILOT_REQUESTS` reads `off` now.
   - On approving a head whose notice ends in `cause=refused exit=N`, also send the Jarvis session, while one runs, one notice naming the pull request, the head and that cause.
@@ -118,16 +118,18 @@ The proved-render branch starts no internal review, GitHub agent review or Copil
 
 ## Fallback approval
 
-For a proved quick change whose pull request the overseer app authors, skip `approve-head` and follow the Copilot approval route in [micro.md § 4](../workflows/micro.md#4-arm-and-wait).
+While an overseer-authored quick change still runs at micro, follow the Copilot approval route in [micro.md § 4](../workflows/micro.md#4-arm-and-wait). A tracker item that escaped micro returns here after its internal review.
 
 An `awaiting-stale` line means no approval reached the head within the quiet period. A `refresh-ready` line enters here after § Consumer refresh approval reads a completed classifier result that cannot prove render.
 
 - A pending review line takes § While the lane's review is pending first.
 - A head a `copilot-declined-unchanged` notice names takes that notice's rule instead.
 
-1. When the owning lane's own review of that head passed with no open blocker, approve the head with `approve-head`, `hold_copilot` `true`.
+1. When the owning lane's own review of that head passed with no open blocker, read the pull request's current head and author through `gh api repos/[OWNER/REPO]/pulls/[N]`. Require `.head.sha` to match the reviewed head and read `.user.login`. A failed read or moved head stays unapproved and takes its normal review route.
+   - Read the configured `ORCH_OVERSEER_REVIEW_LOGIN` from the trusted consumer checkout with `orch-env`. Compare the complete login from `.user.login`, including the app's `[bot]` suffix. If the author is that login, keep the PR open. Once `github.sh check-review-replies [N]` passes, use [communication-modes.md § Item asks](communication-modes.md#item-asks) to ask the repository owner for an independent eligible reviewer to approve the reviewed head in GitHub. Name the PR and full SHA and reuse an open ask for that head. Close it when GitHub reports approval on that head. A later head takes its own review and approval.
+   - When the configured app is independent of the author, approve the head with `approve-head`, `hold_copilot` `true`.
    - The base's rules count the app's approval like Copilot's, and no ruleset or setting changes.
-   - Send the Jarvis session, while one runs, one notice naming the pull request and the head.
+   - On an app approval, send the Jarvis session, while one runs, one notice naming the pull request and the head.
 2. Otherwise, use the [Copilot request owner](gates.md#copilot-requests), with `[PR_NUMBER]` set to `[N]` and `[REVIEW_BASE_CHECKOUT]` bound per that reference. Route its answer before any review wait:
    - `fallback`: a consumer workflow can still request Copilot on that head, so step 1's approval keeps `hold_copilot` `true`.
    - `fallback cause=quick`: follow § Notice rules with the current range's `copilot-fallback` notice.

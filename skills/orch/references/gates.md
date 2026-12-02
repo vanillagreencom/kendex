@@ -130,8 +130,6 @@ Route the `request` before the verdict word:
   - `refused` with `exit`: GitHub answered the request with a 4xx refusal.
   - `unconfirmed`: the request and its resend drew neither Copilot's work in flight nor a Copilot review of the head.
 
-The micro tier routes the head's `no-files` and `refused` fallbacks through [micro.md § Escape](../workflows/micro.md#escape) before a merge attempt.
-
 A fallback grants no approval:
 
 - Without a standing approval, the wait follows the review period. At expiry, a silent head can return `proceeded` under the configured timeout policy.
@@ -170,6 +168,16 @@ Where the retry cannot stand, the verdict is `copilot-error`, its `reason` `copi
 - Past the bound, `copilot.state` reads `expired` and the verdict stands as read: the expiry grants no approval.
 - A step that merges runs the call before every merge call, and repeats it while it answers `pending copilot-pending` ([merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 1).
 - The triage waits on the same work through `orch-runtime copilot-wait` before it reads threads ([copilot-head-route.md § Current-head Copilot wait](copilot-head-route.md#current-head-copilot-wait)), never through this call.
+
+### Micro escape read
+
+For every micro review reply for the head the caller bound, check the reply's `request` against [micro.md § Escape](../workflows/micro.md#escape) conditions 9 and 10 before using the verdict. If the request matches, take the escape. A refusal of Copilot's error retry can leave the original `request` in the reply. If neither condition matched the request, use the review call's checkout and item key to read the saved retry for this head:
+
+```bash
+.agents/skills/orch/scripts/orch-runtime state get --item [STATE_KEY] /pr_review/heads/[HEAD_SHA]/retry
+```
+
+The result's `value` is `null` before a retry is recorded. The gate stores an error retry's refused POST as `outcome: "fallback"`, `cause: "refused exit=N"` and numeric `exit: N`. That value takes escape condition 10 even when a later reply carries no `copilot-error` verdict. If the read fails, report the diagnostic and stop before a merge attempt.
 
 ## Which waiter answers which state
 

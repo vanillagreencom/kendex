@@ -251,8 +251,8 @@ The accepted answer is the line that opens `tier=micro`. Any other `tier=` answe
 
 1. Bind `[REVIEW_BASE_CHECKOUT]` to the consumer base per [Gate-mode routing](../references/gates.md#gate-mode-routing).
 2. Read the gate mode through [the review call](../references/gates.md#the-review-call), run once from `[MAIN_REPO_ROOT]` with `[MARK_READY]` `false`. For a quick change, run it from `[WT_PATH]`. The call is not a pure read: under `approval` it also settles the pushed head's Copilot request ([Copilot requests](../references/gates.md#copilot-requests)).
-3. Continue only on `approval`. `off`, a refusal or an `unreadable` reply escapes (§ Escape condition 6).
-4. For a reply whose `head` equals `[HEAD_SHA]`, route its `request` by [§ Escape](#escape) conditions 9 and 10 before checking merge readiness.
+3. For a reply whose `head` equals `[HEAD_SHA]`, take the [micro escape read](../references/gates.md#micro-escape-read) with `[STATE_KEY]` set to `[ISSUE_ID]`.
+4. Continue only on `approval`. `off`, a command refusal or an `unreadable` reply escapes (§ Escape condition 6).
 
 Before any merge attempt, ask the merge gate for its readiness object. Its JSON stdout is `[CHECK]`:
 
@@ -345,7 +345,7 @@ The tier holds only while the item and its change stay inside it. Each condition
 7. merge-pr.md § 5 step 1 returns to its § 3.2: the refusal's cause carries no `retry: same-head` line (`ci-classify-refusal --help`). A refusal retried on the same head is not this condition.
 8. merge-pr.md § 5 step 1 refuses: the `orch-runtime tier` answer it reads over the prepared endpoints is not `tier=micro`, the gate mode its review call reads is not `approval`, or `[PREPARED_HEAD]` is not `[MICRO_HEAD]`. A fix this run pushed re-enters § 4 first, so it is not this condition.
 9. [The review call](../references/gates.md#the-review-call) returns the pushed head with `request.outcome` `fallback` and `request.cause` `no-files`.
-10. The same call returns the pushed head with `request.outcome` `fallback` and `request.cause` `refused`.
+10. The same call returns the pushed head with `request.outcome` `fallback` and `request.cause` `refused`, or the [micro escape read](../references/gates.md#micro-escape-read) finds the head's saved refusal of the error retry.
 
 The § 1 control-host refusal also ends the run, before any condition above can apply. It is no escape: the item stays at the `micro` tier and launches as a hosted lane.
 
@@ -361,7 +361,7 @@ At conditions 9 and 10, a tracker item records the promised round as the review 
 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-route","review_floor":"small"}'
 ```
 
-Once the write succeeds, set `[BRIEF]` to `small` and relaunch as `/orch small [ISSUE_ID]` for one internal review round. Send no further Copilot request for that head. Follow [copilot-head-notices.md § Fallback approval](../references/copilot-head-notices.md#fallback-approval) under the repository's approval rules.
+Once the write succeeds, set `[BRIEF]` to `small` and relaunch as `/orch small [ISSUE_ID]` for one internal review round. Send no further Copilot request for that head. Keep the pull request and pass its head to the [fallback approval owner](../references/copilot-head-notices.md#fallback-approval) after the review passes. The PR author's identity determines who can approve.
 
 At every other condition, the item relaunches at the next class up, as [lane-launch.md](../references/lane-launch.md) § Item Tier assigns it from the branch's state. `[BRIEF]` is that answer's `brief=` word.
 The relaunched run keeps the review passes and checks already accepted on the branch. Its review runs one pass over the full branch with the reviewers the new class adds.
