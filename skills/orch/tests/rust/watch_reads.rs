@@ -4710,8 +4710,8 @@ exec "$here/gh" "$@"
 }
 
 #[test]
-fn a_queue_without_repository_hints_does_not_take_the_first_watched_repo() {
-    if !isolated_row("a_queue_without_repository_hints_does_not_take_the_first_watched_repo") {
+fn never_launched_queue_items_use_the_first_watched_repo() {
+    if !isolated_row("never_launched_queue_items_use_the_first_watched_repo") {
         return;
     }
     let mut world = queued_world();
@@ -4720,39 +4720,61 @@ fn a_queue_without_repository_hints_does_not_take_the_first_watched_repo() {
         "graphql",
         json!({"body":{"data":{"repository(owner:\"owner\", name:\"repo\")":{
             "issue(number:7)":{"url":"https://github.com/owner/repo/issues/7",
-            "body":"> **Story:** The unrelated repo keeps its settings.",
+            "body":"> **Story:** The item repository keeps its settings.",
             "labels(first:100)":{"nodes":[{"name":"blocked"}],"pageInfo":{"hasNextPage":false}}}
         }}}}),
+    );
+    let root = world.dir.path();
+    let resolver = root.join(".agents/skills/github/scripts/lib/gh-repo.sh");
+    std::fs::create_dir_all(resolver.parent().unwrap()).unwrap();
+    std::fs::write(
+        resolver,
+        "kendex_github_resolve_gh_repo() { printf '%s\\n' owner/repo; }\n",
+    )
+    .unwrap();
+    // The blocked issue exists only in the item repository.
+    let gh = root.join("queue-gh");
+    write_executable(
+        &gh,
+        r#"#!/usr/bin/env bash
+if [ "$*" = 'issue view 7 --repo owner/repo --json body,labels,state' ]; then
+  printf '%s\n' '{"state":"OPEN","body":"**Location**: `src/b.sh`","labels":[{"name":"blocked"}]}'
+  exit 0
+fi
+exec "$(dirname "$0")/gh" "$@"
+"#,
     );
     world.write_fleet(
         &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q", "issue-7"], "lanes": []}),
     );
-    let mut context = queue_context(&world, &[]);
-    context.repos.push("other/repo".to_owned());
-    let report = queue_report(&context);
-    let clock = FakeClock::new();
-    let mut baseline = Baseline::default();
-    let mut body = heartbeat::body(context);
-    assert_eq!(
-        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
-        [
-            "launch-queue KEN-Q verdict=queue-repo-unresolved",
-            "launch-queue issue-7 verdict=queue-repo-unresolved"
-        ]
-    );
-    assert!(world.linear_calls().is_empty());
-    assert!(
-        world
-            .gh_calls()
-            .iter()
-            .all(|call| !call.starts_with("issue view"))
-    );
-    let text = report::render(&report, SINCE_EPOCH + 1000).unwrap();
-    assert!(text.contains("issue-7 The issue details could not be read _(whether the work can start could not be read)_"), "{text}");
-    assert!(
-        !text.contains("https://github.com/owner/repo/issues/7"),
-        "{text}"
-    );
+    for additional_repos in [&[][..], &["other/repo"][..]] {
+        let mut context = queue_context(&world, &[]);
+        context
+            .repos
+            .extend(additional_repos.iter().map(|repo| (*repo).to_owned()));
+        context.gh.clone_from(&gh);
+        let report = queue_report(&context);
+        let now = SINCE_EPOCH + 1000;
+        assert_eq!(
+            queue_lines(
+                &world,
+                &mut heartbeat::body(context),
+                &mut Baseline::default(),
+                &FakeClock::new(),
+                now,
+            ),
+            [
+                "launch-queue KEN-Q verdict=ready",
+                "launch-queue issue-7 verdict=item-ineligible cause=selection-blocked"
+            ],
+            "additional repositories: {additional_repos:?}"
+        );
+        let text = report::render(&report, now).unwrap();
+        assert!(
+            text.contains("[issue-7](https://github.com/owner/repo/issues/7) The item repository keeps its settings _(the issue was marked blocked and the reason is unavailable)_"),
+            "additional repositories: {additional_repos:?}\n{text}"
+        );
+    }
 }
 
 /// Under a full ordinary lane cap the heartbeat names no queued item, as

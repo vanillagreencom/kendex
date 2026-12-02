@@ -1548,7 +1548,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         .collect();
     let fleet = (!technical).then(|| FleetState::view(&ctx.fleet, &doc));
     let limit = usize::try_from(policy.upcoming).unwrap_or(usize::MAX);
-    let queue_repo = (ctx.repos.len() == 1).then(|| ctx.repos[0].as_str());
+    let queue_repo = ctx.repos.first().map(String::as_str);
     let mut queue_refs = BTreeMap::new();
     let queue: Vec<_> = if let Some(Ok(fleet)) = &fleet {
         lane::queued_launch_candidates(fleet, queue_repo)

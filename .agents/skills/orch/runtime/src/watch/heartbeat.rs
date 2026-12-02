@@ -766,10 +766,8 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             &ctx.path,
             fleet,
             &env,
-            match ctx.repos.as_slice() {
-                [repo] => Some(repo.as_str()),
-                _ => None,
-            },
+            // The oversee workflow passes the item repository first.
+            ctx.repos.first().map(String::as_str),
             &host,
             &reads,
         ) {
