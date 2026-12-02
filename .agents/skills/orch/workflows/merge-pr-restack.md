@@ -4,7 +4,7 @@ Run this cycle when the base, not CI, blocks a pull request. Two verdicts route 
 
 - A submit-pr caller runs steps 1-3, then continues its own workflow.
 - A merge-pr caller runs steps 1-4, and step 4 returns it to merge-pr.md.
-- [§ Unarm at a stop](#unarm-at-a-stop) runs step 1 alone and pushes or restacks nothing.
+- [§ Unarm at a stop](#unarm-at-a-stop) uses [Unarm evidence](#unarm-evidence).
 - Never route a base conflict into ci-fix.
 
 With `ORCH_DELIVERY=push-base`, no pull request exists:
@@ -17,11 +17,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
 1. **Unarm the PR before any push.**
 
-   - Read its node id and live arm with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json id,autoMergeRequest`.
-   - Where `autoMergeRequest` is set, first disable auto-merge with `github.sh merge-queue-mutation disablePullRequestAutoMerge [PR_NODE_ID]`.
-   - Then read the PR's `mergeQueueEntry` with the GraphQL query of [merge-contracts.md § Entry-ahead wait](../references/merge-contracts.md#entry-ahead-wait), given this PR's number and its repository's owner and name.
-   - Where the entry is non-null, call `github.sh merge-queue-mutation dequeuePullRequest [PR_NODE_ID]`.
-   - Then read `autoMergeRequest` and `mergeQueueEntry` again. Either one still set hands back without pushing.
+   For an existing PR, take [Unarm evidence](#unarm-evidence). Only a confirmed removal permits the push. A submit with a confirmed missing PR skips this step.
 
 2. **Restack the branch and validate the restacked head.** Resolve the managed worktree as `[WT_PATH]`:
 
@@ -107,14 +103,14 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - For a local run, only `validate=pass` goes on to step 3.
    - Every other result pushes nothing and hands back with the verdict and the run's log path: `FAILING` (a stall among them), `no-verdict`, or a record at `state=lost`. Like a fix round's red verdict, it ends the workflow with no second run. The PR stays unarmed from step 1, and the cycle never reaches step 4.
 
-3. **Push through the guarded owner.** Write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`, then send it:
+3. **Push through the guarded owner.** For an existing PR, refresh the publication binding and require the same open PR and observed head. Write the [bound branch request](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to `[WT_PATH]`. Before a PR exists, use `{"op":"record-push","mode":"branch","worktree":"[WT_PATH]"}`. Save the request to `[WT_PATH]/tmp/restack-push-[ISSUE].json` and send it:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-[ISSUE].json
    ```
 
    - Never skip this step, and never replace it with another push: this request alone reconciles the SHAs the item recorded before the restack, and records the run as the item's restack `validate` stage.
-   - A fresh branch or checkpoint push is a request to publish the current checkout. Bind the intended branch ref and the selected remote's effective push URLs for this workflow. On exit 0, read `result.attempt`. Require `outcome: confirmed` and require its `commit`, `ref` and `repositories` to match the head, branch ref and destination this step needs. After a push-time rebase use the reconciled checkout head for the match.
+   - On exit 0, read `result.attempt`. Require `outcome: confirmed` and match `commit` and `ref` to the expected local commit and branch. For a bound send, match `publication` to the PR's repository. For a send before a PR exists, match `repositories` to the selected remote's effective push URLs. After a push-time rebase use the reconciled checkout head for the match.
    - On exit 75, save `result.attempt.id` and hand back the result with its cause and `overseer` route. An explicit retry uses the request below. It reads the recorded destination again even after a prior confirmation. It returns the original attempt ID, its live outcome and the saved commit. It sends nothing.
    - Advance on a confirmed result that matches this workflow's publication. A confirmed older publication or exit 1 with `not-landed` settles the named attempt. A fresh request through the usual gates publishes the current checkout. On an unresolved result give the attempt ID to the owning repository's overseer through the item's [lane route](../references/skill-rules.md#lane-mail). If a post-send refusal reports `attempt-id`, retain it with the refusal and recover that attempt before deciding to send again.
    - A confirmed branch send or retry can also report `result.hold_evidence_unread`. Retain that advisory with the publication. The exact transport confirmation still governs this step.
@@ -195,7 +191,81 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - Keep the reader's reply, its `proof` word and the rows it names with the merge decision.
    - A `pending` reply stays pending until the exact-head CI wait or the queue proves it.
 
-4. **Return to the merge.** The head changed. Re-confirm the gate mode, then return to merge-pr.md § 5 step 1. That step reads the new exact head, repeats its proof read, waits for CI and takes the merge route again.
+4. **Return to the merge.** Refresh the publication binding on the confirmed pushed head. Return to merge-pr.md § 3 for readiness and approval on the new head.
+
+## Unarm evidence
+
+Reuse the caller's bound publication PR. A caller without a binding takes [merge-pr.md § Read the publication pull request](merge-pr.md#read-the-publication-pull-request) through its publication-caller route. A failed identity read hands back immediately.
+
+Set `PUBLICATION_PR_FILE` to that binding and `MERGE_ROOT` to the main checkout root. Read both arm fields together on the bound PR before changing either.
+
+```bash
+(
+  set -eu
+  repository=$(jq -er '.repository' "$PUBLICATION_PR_FILE") || exit 2
+  number=$(jq -er '.number' "$PUBLICATION_PR_FILE") || exit 2
+  node=$(jq -er '.node' "$PUBLICATION_PR_FILE") || exit 2
+  host=${repository%%/*}
+  slug=${repository#*/}
+  github="$MERGE_ROOT/.agents/skills/github/scripts/github.sh"
+
+  read_arm() {
+    local snapshot answer
+    snapshot=$(env -u GH_REPO -u GITHUB_REPOSITORY gh api graphql --hostname "$host" \
+      -f query='query($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $number) {
+            id number state headRefOid headRefName
+            autoMergeRequest { enabledAt }
+            mergeQueueEntry { position }
+          }
+        }
+      }' -f owner="${slug%/*}" -f repo="${slug#*/}" -F number="$number") || return 4
+    answer=$(jq -er --slurpfile binding "$PUBLICATION_PR_FILE" '
+      $binding[0] as $pr |
+      . as $response | .data.repository.pullRequest |
+      if .id == null or .number == null or .headRefName == null or .state == null then "unreadable"
+      elif .id != $pr.node or .number != $pr.number or .headRefName != $pr.branch
+        or ($pr.state == "CLOSED" and .state != "CLOSED") then "unconfirmed"
+      elif ($response.errors // [] | length) != 0 or .headRefOid == null
+        or ((has("autoMergeRequest") and has("mergeQueueEntry")) | not) then "unreadable"
+      elif .headRefOid != $pr.head then "moved"
+      elif .autoMergeRequest != null then "automatic"
+      elif .mergeQueueEntry != null then "queued"
+      else "unarmed"
+      end
+    ' <<<"$snapshot") || return 4
+    case "$answer" in
+      unconfirmed) printf 'publication-pr-unconfirmed\n' >&2; return 2 ;;
+      moved) printf 'publication-head-moved\n' >&2; return 3 ;;
+      unreadable) printf 'publication-arm-unreadable\n' >&2; return 4 ;;
+      *) printf '%s\n' "$answer" ;;
+    esac
+  }
+
+  arm=$(read_arm) || exit "$?"
+  if [ "$arm" = automatic ]; then
+    env -u GITHUB_REPOSITORY GH_HOST="$host" GH_REPO="$slug" \
+      "$github" -C "$MERGE_ROOT" merge-queue-mutation disablePullRequestAutoMerge "$node" >&2 || :
+    arm=$(read_arm) || exit "$?"
+  fi
+  if [ "$arm" = queued ]; then
+    env -u GITHUB_REPOSITORY GH_HOST="$host" GH_REPO="$slug" \
+      "$github" -C "$MERGE_ROOT" merge-queue-mutation dequeuePullRequest "$node" >&2 || :
+    arm=$(read_arm) || exit "$?"
+  fi
+  printf '%s\n' "$arm"
+  [ "$arm" = unarmed ]
+)
+```
+
+Exit 0 confirms removal. Exit 1 confirms the PR is still armed or queued. Exit 2 refuses the publication identity. Exit 3 finds the same PR on a different head. Exit 4 leaves the arm read unconfirmed.
+
+- Exit 1 retries this operation once because the PR remains armed or queued.
+- Exit 3 or 4 takes the [publication refresh](merge-pr.md#read-the-publication-pull-request). Confirm the same repository, number, node and branch. For a closed stop require `CLOSED`. On a confirmed refresh, retry the operation once on the refreshed head.
+- Exit 2, a failed refresh, or any nonzero exit after the retry leaves removal unresolved. Keep the final diagnostic for the caller.
+
+Where readiness could not re-read identity, confirm the same PR through the publication refresh before this operation. A failed refresh hands back without a GitHub mutation. Submit's failed-refresh route uses its last confirmed binding for this operation alone. The operation always reads fresh identity and arm fields before changing either arm field.
 
 ## Unarm at a stop
 
@@ -207,21 +277,23 @@ A PR that [submit-pr.md](submit-pr.md) § 2 step 5 armed at creation stays armed
 
 The caller supplies `[STATE_KEY]` and `[STOP_DIR]`, the folder its own stop route renders into.
 
-Run step 1 above on the PR. It reads the live arm and queue membership and unarms in its order.
+Take [Unarm evidence](#unarm-evidence) on the bound PR.
 
-- A PR it finds neither armed nor queued needs nothing.
-- A hand-back means its last read still found the PR armed or queued: run step 1 once more.
-- A second hand-back replaces the caller's stop with one saying the PR is still armed, and the run ends there:
+- Confirmed removal permits the caller's stop.
+- Unresolved identity, head or arm keeps the standing stop and posts no stop comment. Report the diagnostic and use the overseer notice below.
+- When the last read after the retry still confirms the PR is armed or queued (exit 1), replace the caller's stop with `disarm-unconfirmed`. End the run there:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name disarm-unconfirmed --gate merge --remaining "PR #[PR_NUMBER] is still armed or queued: the lane could not disarm it, and GitHub can merge it with no lane watching" --comment-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
 ```
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
 ```
 
-In a lane, also tell the overseer. Write a notice naming the PR and the stop to `[STOP_DIR]/disarm-unconfirmed-[STATE_KEY].md` with the harness file-write tool, then send it:
+### Unresolved disarm notice
+
+In a lane, notify the overseer when the run hands back without confirming removal, including when the identity or arm is unreadable. Write a notice naming the bound PR and the final diagnostic or stop to `[STOP_DIR]/disarm-unconfirmed-[STATE_KEY].md` with the harness file-write tool, then send it:
 
 ```bash
 .agents/skills/mailbox/scripts/lane-mail notice --item [STATE_KEY] --file [STOP_DIR]/disarm-unconfirmed-[STATE_KEY].md

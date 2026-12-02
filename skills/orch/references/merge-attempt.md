@@ -4,11 +4,7 @@ Read when [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 
 
 ## Direct attempt
 
-Every entry waits on the PR's CI before the attempt. Before the wait, read the PR's merge state:
-
-```bash
-env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check
-```
+Every entry waits on the PR's CI before the attempt. Before the wait, use [Read publication readiness](../workflows/merge-pr.md#read-publication-readiness) on the bound PR. A confirmed close takes merge-pr.md § 7. Keep the standing stop during this read. With confirmed identity, a transient check failure goes on to the bounded CI wait below. An unreadable identity re-read or a non-transient unreadable check takes merge-pr.md § 3.2's unarm hand-back.
 
 The JSON's `mergeable` routes first:
 
@@ -21,7 +17,7 @@ The wait is the runtime's `verify-pr` operation over the PR's current head. Run 
 jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
   '{op: "verify-pr", repo: $repo, pr: $pr, required_only: true}' \
   > "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
-[MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
+env GH_HOST="[MERGE_REPO_HOST]" [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
 ```
 
 `[CI_PENDING_COUNT]` and `[MERGE_RETRY_COUNT]` start at `0` for `[PREPARED_HEAD]`. A re-entry on the same head keeps both.
@@ -36,28 +32,12 @@ The lane owns this wait on the approved head. Read its completion file:
   - Otherwise add one to `[CI_PENDING_COUNT]`. While it is below `[CI_PENDING_LIMIT]=3`, relaunch through Waiter launch.
   - At the limit, record `merge-ci-pending-limit`, gate `ci`, with the head, the pending checks and the wait logs. Then unarm by merge-contracts.md § Stop routes and hand back.
   - Never attempt the merge on that pending bound.
-- `status=complete` with `verdict=fail`: rerun a transient runner failure once per head before the attempt. [publication.md § One rerun per head](publication.md#one-rerun-per-head) reads and records it, with `[ISSUE_ID]` being `[STATE_KEY]`.
-
-**One rerun per head.** Where the item's recorded `ci_rerun.head` is not the verdict's `result.head` (`[HEAD]`), record the rerun, then request it:
-
-```bash
-[MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-pr-progress","step":"ci-rerun","head":"[HEAD]"}'
-```
-
-```bash
-env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-rerun [PR_NUMBER] --required-only
-```
-
-On `rerun run=[RUN_ID]`, record the run. Then relaunch the wait through Waiter launch after the wait's interval between calls, never at once.
-
-```bash
-[MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-pr-progress","step":"ci-rerun-run","head":"[HEAD]","run":[RUN_ID]}'
-```
+- `status=complete` with `verdict=fail`: rerun a transient runner failure once per head through [publication.md § One rerun per head](publication.md#one-rerun-per-head). Pass `[STATE_KEY]` as `[ISSUE_ID]` and the bound publication file. A confirmed rerun relaunches the existing wait.
 
 Every other result takes the attempt, a `no-rerun` line and the command's exit `1` included. `--expected-head` refuses a moved head:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --expected-head [PREPARED_HEAD]
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --expected-head [PREPARED_HEAD]
 ```
 
 ## Record the merge decision
@@ -68,7 +48,7 @@ Record the decision after each attempt, here or in the arm of submit-pr.md § 2 
 - A lane ([skill-rules.md § Lane Output](skill-rules.md#lane-output)) stores them in the lane status file under [lane-launch.md § Lane directive](lane-launch.md#lane-directive).
 - A session outside a lane keeps the durable record in the PR body alone and reports failures in that section's output mode.
 
-On exit `1`, first apply [merge-pr-restack.md § Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) with `[STATE_KEY]` and `[STOP_DIR]=[WORKTREE_PATH]/tmp`.
+On exit `1` with a closed verdict, take the closed route below. On any other exit `1`, first apply [merge-pr-restack.md § Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) with `[STATE_KEY]` and `[STOP_DIR]=[WORKTREE_PATH]/tmp`.
 
 - Do this before any read or update of the PR body.
 - Confirm that any earlier arm or queue entry is gone before going on.
@@ -82,7 +62,7 @@ Then write the body:
 4. Write the whole body to `[WORKTREE_PATH]/tmp/pr-body-[STATE_KEY]-merge.md` and publish it:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-edit-body [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/pr-body-[STATE_KEY]-merge.md
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-edit-body [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/pr-body-[STATE_KEY]-merge.md
 ```
 
 - Report a failed body read or update in the status file, with the exit and the route.
@@ -100,7 +80,7 @@ Exit `1` with a line `CLOSED (not merged) PR #[PR_NUMBER]` found the PR closed: 
 Any other exit `1` (`BLOCKED`): classify the refusal.
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-classify-refusal [PR_NUMBER]
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-classify-refusal [PR_NUMBER]
 ```
 
 `ci-classify-refusal --help` states its output and retry contract.

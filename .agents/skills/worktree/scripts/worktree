@@ -238,13 +238,13 @@ git_stored_history() {
 # branch and its deletion reach: ORIGIN_PUSH_URL is that destination after
 # Git's URL rewrites, and ORIGIN_PUSH_ENDPOINT an alias mapped to it. Fails
 # where origin has no single push destination or the alias misses it.
-bind_push_endpoint() { # WT URL
+bind_push_endpoint() { # WT URL [NONCE]
   local wt="$1" resolved=""
   ORIGIN_PUSH_URL="$2"
   # Keep the URL scheme and host visible to the existing GitHub credential
   # router even after the named remote points elsewhere. The longer alias
   # rule pins this lookup to the recorded effective endpoint.
-  ORIGIN_PUSH_ENDPOINT="$ORIGIN_PUSH_URL/kendex-worktree-push-$$"
+  ORIGIN_PUSH_ENDPOINT="$ORIGIN_PUSH_URL/kendex-worktree-push-${3:-$$}"
   resolved="$(git -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
     [[ "$resolved" == "$ORIGIN_PUSH_URL" ]]
 }
@@ -272,14 +272,19 @@ origin_push_git() { # WT GIT-ARG...
 
 # One exact ref at a previously resolved push URL. Empty stdout means absent.
 push_endpoint_oid() ( # WT URL REF
-  local rows="" oid=""
+  local rows=""
   bind_push_endpoint "$1" "$2" || return 1
   rows="$(origin_push_git "$1" ls-remote --refs -- "$ORIGIN_PUSH_ENDPOINT" "$3")" || return 1
+  endpoint_ref_oid "$rows" "$3"
+)
+
+endpoint_ref_oid() { # LS-REMOTE-ROWS REF
+  local rows="$1" oid
   [[ -n "$rows" ]] || return 0
   oid="${rows%%$'\t'*}"
-  [[ "$rows" == "$oid"$'\t'"$3" && "$oid" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  [[ "$rows" == "$oid"$'\t'"$2" && "$oid" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
   printf '%s\n' "$oid"
-)
+}
 
 # The refs the bound push destination advertises for PATTERN...: one
 # `<oid>\t<ref>` row each, after a `ref: <target>\t<ref>` row for a symbolic
@@ -905,7 +910,11 @@ remote_ref_lease_oid() {
   LEASE_EXPECTED_OID=""
   REPUBLISH_REWRITE=false
 
-  expected_oid="$(git -C "$wt" show-ref --verify --hash "$remote_tracking_ref" 2>/dev/null || true)"
+  if [[ $# -ge 4 ]]; then
+    expected_oid="$4"
+  elif ! expected_oid="$(git -C "$wt" show-ref --verify --hash "$remote_tracking_ref" 2>/dev/null)"; then
+    expected_oid=""
+  fi
 
   if [[ -z "$expected_oid" && "$remote" != "origin" ]]; then
     fetch_err="$(mktemp "${TMPDIR:-/tmp}/worktree-lease-fetch.XXXXXX")"
@@ -1036,10 +1045,10 @@ push_trace_hook_rejected() { # TRACE_FILE
 # managed callers consume the new classification.
 send_push_transport() (
   local output="" trace="" status=0
-  local -a machine=() checkpoint=()
-  if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+  local -a machine=() single_ref=()
+  if [[ -n "$PUSH_CHECKPOINT_REF$PUSH_PUBLICATION_REPOSITORY" ]]; then
     # A repository's tag and submodule settings must not widen the send.
-    checkpoint=(--no-follow-tags --recurse-submodules=no)
+    single_ref=(--no-follow-tags --recurse-submodules=no)
   fi
   if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
     machine=(--porcelain)
@@ -1049,11 +1058,16 @@ send_push_transport() (
       export GIT_TRACE2_EVENT="$trace"
     fi
   fi
-  output="$(
-    LC_ALL=C without_committed_settings git_with_github_https_auth -C "$WT_PATH" push \
-      ${machine[@]+"${machine[@]}"} ${PUSH_UPSTREAM_ARGS[@]+"${PUSH_UPSTREAM_ARGS[@]}"} \
-      ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} ${checkpoint[@]+"${checkpoint[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
-  )" || status=$?
+  if [[ -n "$PUSH_PUBLICATION_REPOSITORY" ]]; then
+    output="$(LC_ALL=C publication_endpoint_git "$WT_PATH" "$PUSH_REF" push \
+      ${machine[@]+"${machine[@]}"} ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} "${single_ref[@]}" 2>&1)" || status=$?
+  else
+    output="$(
+      LC_ALL=C without_committed_settings git_with_github_https_auth -C "$WT_PATH" push \
+        ${machine[@]+"${machine[@]}"} ${PUSH_UPSTREAM_ARGS[@]+"${PUSH_UPSTREAM_ARGS[@]}"} \
+        ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} ${single_ref[@]+"${single_ref[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
+    )" || status=$?
+  fi
   [[ "$status" != 0 ]] || return 0
   if [[ -n "$PUSH_TO_BASE" ]] && push_output_lease_rejected "$output" base; then
     worktree_message push-base-rejected "origin/$DEFAULT_BRANCH" "The remote base advanced. Restack, prepare and validate again. No force push is permitted." >&2
@@ -1489,6 +1503,9 @@ parse_push_args() {
   PUSH_CHECKPOINT_REF=""
   PUSH_CHECKPOINT_HEAD=""
   PUSH_ATTEMPT_FILE=""
+  PUSH_PUBLICATION_REPOSITORY=""
+  PUSH_PUBLICATION_REF=""
+  PUSH_PUBLICATION_HEAD=""
   local arg_seen=false LC_ALL=C
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1502,6 +1519,15 @@ parse_push_args() {
           return 1
         fi
         PUSH_ATTEMPT_FILE="$2"; shift 2 ;;
+      --publication-target)
+        if [[ $# -lt 4 || -n "$PUSH_PUBLICATION_REPOSITORY" || -z "$2" ||
+              "$3" != refs/heads/* || ! "$4" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+           ! git check-ref-format "$3"; then
+          worktree_message push-publication-options target "Pass one repository, full branch ref and observed PR head." >&2
+          return 1
+        fi
+        PUSH_PUBLICATION_REPOSITORY="$2" PUSH_PUBLICATION_REF="$3" PUSH_PUBLICATION_HEAD="$4"
+        shift 4 ;;
       --publish-candidate)
         if [[ -n "$PUSH_CANDIDATE_HEAD" || $# -lt 3 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
           worktree_message push-candidate-identities "${2:-missing}" "Pass complete head and base commit identities once for candidate publication." >&2
@@ -1562,6 +1588,12 @@ parse_push_args() {
         ;;
     esac
   done
+  if [[ -n "$PUSH_PUBLICATION_REPOSITORY" ]] &&
+     [[ -z "$PUSH_ATTEMPT_FILE" || "$PUSH_PREPARE_BASE" == true || -n "$PUSH_TO_BASE" ||
+        -n "$PUSH_CANDIDATE_HEAD" || -n "$PUSH_CHECKPOINT_REF" ]]; then
+    worktree_message push-publication-options target "Publication identity requires a recorded branch push." >&2
+    return 1
+  fi
   if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
     if [[ -z "$PUSH_ATTEMPT_FILE" || "$PUSH_AUTO_REBASE" != true || -n "$PUSH_SET_UPSTREAM" ||
           "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CANDIDATE_HEAD" || "$PUSH_PREPARE_BASE" == true ||
@@ -1632,6 +1664,70 @@ push_urls() ( # WT REMOTE
     printf '%s\n' "$url"
   done <<<"$urls"
 )
+
+# Resolve just one authenticated GitHub service from the common and item
+# checkouts. The auth wrapper can rewrite SSH to HTTPS before this read.
+resolve_publication_endpoint() { # CHECKOUT REPOSITORY
+  local route actual
+  PUBLICATION_URL="$(push_urls "$1" origin)" &&
+    [[ "$PUBLICATION_URL" != *$'\n'* ]] &&
+    route="$(kendex_github_url_candidate "$PUBLICATION_URL" publication)" || return 1
+  read -r actual PUBLICATION_SSH_HOST PUBLICATION_SSH_PORT <<<"$route"
+  (shopt -s nocasematch; [[ "$actual" == "$2" ]]) || return 1
+  if [[ -n "$PUBLICATION_SSH_HOST" ]]; then
+    [[ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}${GIT_SSH_VARIANT:-}" ]] || return 1
+    local rc=0
+    git -C "$1" config --includes --get-regexp '^(core\.sshcommand|ssh\.variant)$' >/dev/null || rc=$?
+    [[ "$rc" == 1 ]] || return 1
+  fi
+}
+
+# Keep the GitHub credential router and hooks. The exact alias wins over
+# ordinary rewrite prefixes and its result is never looked up as a remote.
+publication_endpoint_git() ( # CHECKOUT REF GIT-ARG...
+  local wt="$1" ref="$2"
+  shift 2
+  local -a options=()
+  bind_push_endpoint "$wt" "$PUBLICATION_URL" "$$-$RANDOM-$RANDOM-$RANDOM" || return 1
+  if [[ -n "$PUBLICATION_SSH_HOST" ]]; then
+    local key_alias="$PUBLICATION_SSH_HOST"
+    [[ "$PUBLICATION_SSH_PORT" == 22 ]] || key_alias="[$key_alias]:$PUBLICATION_SSH_PORT"
+    export GIT_ALLOW_PROTOCOL=ssh GIT_SSH_VARIANT=ssh
+    export GIT_SSH_COMMAND="ssh -oHostName=$PUBLICATION_SSH_HOST -oPort=$PUBLICATION_SSH_PORT -oUser=git"
+    GIT_SSH_COMMAND+=" -oProxyCommand=none -oProxyJump=none -oControlPath=none"
+    GIT_SSH_COMMAND+=" -oHostKeyAlias='$key_alias' -oStrictHostKeyChecking=yes -oPermitLocalCommand=no"
+  else
+    unset GIT_SSL_NO_VERIFY
+    export GIT_ALLOW_PROTOCOL=https
+    options=(-c "http.$PUBLICATION_URL.sslVerify=true" -c "http.$PUBLICATION_URL.followRedirects=false")
+  fi
+  without_committed_settings git_with_github_https_auth -C "$wt" \
+    -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" \
+    -c "url.$ORIGIN_PUSH_URL.pushInsteadOf=$ORIGIN_PUSH_ENDPOINT" \
+    ${options[@]+"${options[@]}"} "$@" -- "$ORIGIN_PUSH_ENDPOINT" "$ref"
+)
+
+publication_endpoint_oid() { # CHECKOUT REF
+  local rows
+  rows="$(publication_endpoint_git "$1" "$2" ls-remote --refs)" || return 1
+  endpoint_ref_oid "$rows" "$2"
+}
+
+publication_checkout() { # LINKED-CHECKOUT REF REPOSITORY
+  local current configured
+  current="$(git -C "$1" symbolic-ref --quiet HEAD)" &&
+    [[ "$current" == "$2" ]] &&
+    configured="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured)" &&
+    (shopt -s nocasematch; [[ "$configured" == "$3" ]]) &&
+    trusted_push_transport_matches "$1" "$2" publication &&
+    resolve_publication_endpoint "$PROJECT_ROOT" "$3" &&
+    resolve_publication_endpoint "$1" "$3"
+}
+
+publication_refusal() {
+  worktree_message push-publication-target-unconfirmed "$1" "Could not confirm the publication branch or authenticated origin service." >&2
+  return 1
+}
 
 local_file_url_path() { # URL OUT
   local encoded decoded="" tail hex octet
@@ -1760,14 +1856,14 @@ push_remote() { # WT PREFERRED
 
 # A plain send keeps its transport behavior even when a read is unavailable.
 # Record null for that observation and an empty string for an absent ref.
-record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE [REPOSITORIES]
-  local repositories="${8:-}" observations="" url="" oid="" lease=null
-  if [[ -z "$repositories" ]]; then
+record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE [REPOSITORIES] [PUBLICATION]
+  local repositories="${8:-}" publication="${9:-}" observations="" url="" oid="" lease=null
+  if [[ -z "$repositories" && -z "$publication" ]]; then
     repositories="$(push_urls "$2" "$3")" || return 1
   fi
   if [[ -n "$6" ]]; then
     lease="$(jq -cn --arg value "${6#--force-with-lease="$4":}" '$value')" || return 1
-  elif [[ -z "$7" ]]; then
+  elif [[ -z "$7" && -z "$publication" ]]; then
     while IFS= read -r url; do
       if oid="$(push_endpoint_oid "$2" "$url" "$4" 2>/dev/null)"; then
         observations+="$(jq -cn --arg oid "$oid" '$oid')"$'\n'
@@ -1778,8 +1874,10 @@ record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE [REPOSITORIES]
   fi
   write_push_attempt "$1" --arg repositories "$repositories" --argjson observations "$(jq -cs . <<<"$observations")" \
     --arg ref "$4" --arg head "$5" --argjson lease "$lease" --arg before "$7" --argjson publisher "$$" \
+    --arg publication "$publication" \
     '{version:1, phase:"sending", publisher:$publisher, repositories:($repositories | split("\n")),
-      observations:$observations, ref:$ref, head:$head, lease:$lease, before:$before}'
+      observations:$observations, ref:$ref, head:$head, lease:$lease, before:$before}
+     | if $publication == "" then . else . + {publication:$publication} end'
 )
 
 install_push_tracking() { # WT REMOTE BRANCH
@@ -5604,6 +5702,24 @@ case "${1:-}" in
     echo "{\"uncommitted\": $UNCOMMITTED, \"unpushed\": $UNPUSHED, \"unpushed_commits\": ${UNPUSHED_LIST:-[]}}"
     ;;
 
+  push-destination|push-read-publication)
+    [[ $# == 4 ]] || exit 1
+    require_non_main_project_worktree "$2" "check its publication target" || exit 1
+    [[ "$3" == refs/heads/* ]] && git check-ref-format "$3" || exit 1
+    read_committed_unexport || exit 1
+    if [[ "$1" == push-destination ]]; then
+      publication_checkout "$2" "$3" "$4" || publication_refusal "$3" || exit 1
+    else
+      configured="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured)" &&
+        (shopt -s nocasematch; [[ "$configured" == "$4" ]]) &&
+        trusted_push_transport_matches "$PROJECT_ROOT" "$3" publication &&
+        resolve_publication_endpoint "$PROJECT_ROOT" "$4" ||
+        { worktree_message push-target-mismatch "$3" "The common origin does not prove the recorded publication repository." >&2; exit 1; }
+      oid="$(publication_endpoint_oid "$PROJECT_ROOT" "$3")" || exit 1
+      jq -cn --arg oid "$oid" --arg ref "$3" --arg repo "$4" '{version:1, oid:$oid, ref:$ref, publication:$repo}'
+    fi
+    ;;
+
   push-read|push-read-base|push-read-trusted)
     [[ $# -ge 4 ]] || exit 1
     READ_MODE="$1"
@@ -5712,7 +5828,7 @@ case "${1:-}" in
     fi
 
     REMOTE="${BOT_REMOTE_NAME:-origin}"
-    if [[ "$BASE_DELIVERY" == true || "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF" ]]; then
+    if [[ "$BASE_DELIVERY" == true || "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF$PUSH_PUBLICATION_REPOSITORY" ]]; then
       REMOTE=origin
     fi
     REMOTE="$(push_remote "$WT_PATH" "$REMOTE")"
@@ -5755,6 +5871,19 @@ case "${1:-}" in
       worktree_message push-settings-unread "$PROJECT_ROOT" "Error: could not read the main checkout's committed settings to keep them out of the commit and pre-push hooks; refusing to push." >&2
       exit 1
     fi
+    LEASE_SOURCE=()
+    if [[ -n "$PUSH_PUBLICATION_REPOSITORY" ]]; then
+      require_non_main_project_worktree "$WT_PATH" "publish its branch" || exit 1
+      publication_checkout "$WT_PATH" "$PUSH_PUBLICATION_REF" "$PUSH_PUBLICATION_REPOSITORY" ||
+        publication_refusal "$PUSH_PUBLICATION_REF" || exit 1
+      publication_tip="$(publication_endpoint_oid "$WT_PATH" "$PUSH_PUBLICATION_REF")" || exit 1
+      if [[ "$publication_tip" != "$PUSH_PUBLICATION_HEAD" &&
+            ( "$PUSH_PRESERVE_HEAD" != true || -n "$publication_tip" ) ]]; then
+        worktree_message push-publication-head-moved "$PUSH_PUBLICATION_REF" "The pinned branch differs from the observed pull request head." >&2
+        exit 1
+      fi
+      LEASE_SOURCE=("$publication_tip")
+    fi
     PUSH_LEASE=()
     LEASE_EXPECTED_OID=""
     REPUBLISH_REWRITE=false
@@ -5779,7 +5908,7 @@ case "${1:-}" in
         # Preparation may proceed without an admitted branch head, but only
         # the ordinary lease proof can authorize recovery after its rewrites.
         remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" 2>/dev/null || true
-      elif remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH"; then
+      elif remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" ${LEASE_SOURCE[@]+"${LEASE_SOURCE[@]}"}; then
         PUSH_LEASE=("--force-with-lease=refs/heads/$CURRENT_BRANCH:$LEASE_EXPECTED_OID")
       else
         exit 1
@@ -6035,15 +6164,31 @@ case "${1:-}" in
     fi
     SEND_REF="refs/heads/$PUSH_TARGET"
     SEND_REPOSITORIES=""
+    if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
+      SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
+    fi
     if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" checkpoint)" || exit 1
+    elif [[ -n "$PUSH_PUBLICATION_REPOSITORY" ]]; then
+      [[ "$SEND_REF" == "$PUSH_PUBLICATION_REF" ]] &&
+        publication_checkout "$WT_PATH" "$SEND_REF" "$PUSH_PUBLICATION_REPOSITORY" ||
+        publication_refusal "$SEND_REF" || exit 1
+      # Preserve the existing rewrite authorization. In its absence,
+      # require ancestry before adding an exact lease for the observed tip.
+      if [[ -n "${PUSH_LEASE[0]-}" ]]; then
+        [[ "$LEASE_EXPECTED_OID" == "$publication_tip" ]] ||
+          { worktree_message push-publication-head-moved "$SEND_REF" "The recorded lease differs from the pinned branch." >&2; exit 1; }
+      elif [[ -n "$publication_tip" ]] && ! git_stored_history -C "$WT_PATH" merge-base --is-ancestor "$publication_tip" "$SEND_HEAD"; then
+        worktree_message push-publication-non-fast-forward "$SEND_REF" "The branch requires an authorized rewrite before publication." >&2
+        exit 1
+      fi
+      PUSH_LEASE=("--force-with-lease=$SEND_REF:$publication_tip")
     elif [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" preserve)" || exit 1
     fi
     if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
-      SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
       if [[ -z "$CURRENT_BRANCH" ]] || ! record_push_attempt "$PUSH_ATTEMPT_FILE" "$WT_PATH" "$REMOTE" "$SEND_REF" \
-          "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE" "$SEND_REPOSITORIES"; then
+          "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE" "$SEND_REPOSITORIES" "$PUSH_PUBLICATION_REPOSITORY"; then
         worktree_message push-attempt-unrecorded "$PUSH_TARGET" "Could not record the push attempt before transport." >&2
         exit 1
       fi

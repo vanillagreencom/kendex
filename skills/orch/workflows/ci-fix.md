@@ -6,12 +6,16 @@ Analyze a pull request's CI failure. Fix it directly or route it to the right ag
 |---------|------|
 | `ci-fix` \| `ci-fix [PR_NUMBER]` | § 1 → § 2 → § 3 → § 5, with § 4 first for a merge-group run |
 
-**Caller context** (via `⤵`): a managed `lifecycle` uses the caller's `issue_id` as the state key. Standalone is the default.
+**Caller context** (via `⤵`): a managed `lifecycle` uses the caller's `issue_id` and `publication_pr_file`. Standalone is the default.
 
 ## 1. Identify Failures
 
+Reuse the managed caller's bound publication PR. Standalone takes [merge-pr.md § Publication repository](merge-pr.md#publication-repository) from the main checkout or supplied worktree. Use that host and slug to list failures. Read the selected PR by [merge-pr.md § Read the publication pull request](merge-pr.md#read-the-publication-pull-request).
+
+Keep the PR number, repository, branch and head from that file. Confirm the binding reads an open PR before going on. A failed or mismatched read leaves the stop intact and ends recovery before any edit or delegation.
+
 ```bash
-.agents/skills/github/scripts/github.sh pr-list-failing
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-list-failing
 ```
 
 With several failures and no argument, present them and ask which to fix.
@@ -28,38 +32,20 @@ Output: [Lane Output](../references/skill-rules.md#lane-output).
 
 </output_format>
 
-**Standalone state.** `[STATE_KEY]` is the tracker key printed by `pr-issue`, or `pr-[PR_NUMBER]` where the command returns an empty result. Run each command as its own tool call:
+**Standalone state.** Extract the issue key from the bound `PR_BRANCH`. Use `pr-[PR_NUMBER]` for state when the branch has no issue key:
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text
+.agents/skills/github/scripts/github.sh pr-issue --branch-name "$PR_BRANCH"
 ```
 
-```bash
-env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefName --jq .headRefName
-```
+Read state with `orch-runtime state exists --item [STATE_KEY]`. Only where `exists` reads `false`, create it with `orch-runtime state init --item "$STATE_KEY" --branch "$PR_BRANCH"`.
 
-```bash
-.agents/skills/orch/scripts/orch-runtime state exists --item [STATE_KEY]
-```
-
-Only where the reply's `exists` is `false`, create the state with the branch the second command printed:
-
-```bash
-.agents/skills/orch/scripts/orch-runtime state init --item [STATE_KEY] --branch [PR_BRANCH]
-```
-
-Then lift any standing post-PR stop:
-
-```bash
-.agents/skills/orch/scripts/orch-runtime state post-pr-stop clear --item [STATE_KEY]
-```
-
-Managed, `[STATE_KEY]` is the caller's `issue_id`. Every `[ISSUE_ID]` below is this key.
+Managed, `[STATE_KEY]` is the caller's `issue_id`. Every `[ISSUE_ID]` below is this key. Keep the same publication binding for every CI log, review and verification read.
 
 ## 2. Fetch Error Details
 
 ```bash
-.agents/skills/github/scripts/github.sh ci-logs [PR_NUMBER]
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh ci-logs [PR_NUMBER]
 ```
 
 `ci-logs` reads only the pull request head's checks. § 4 reads a merge-group run's failed logs.
@@ -84,20 +70,47 @@ A bounded fix takes [dev § Round Contract](../../dev/SKILL.md#round-contract) b
 
 If the check stops the edit, take [dev-start.md § Paths ask](dev-start.md#paths-ask) with the file the check wrote. Recheck against the whole set in the answer before any edit resumes.
 
+### Recovery worktree
+
+Use the caller's worktree when supplied. With no worktree, read the issue's linked worktree through `worktree path` using the managed key or standalone issue key. Standalone can still create the missing issue worktree with `worktree create [ISSUE] --pr [PR_NUMBER]` on the bound host and repository. A managed recovery needs the caller's worktree or a linked worktree for its item.
+
+Check the final candidate for direct fixes, delegated fixes and integration analysis. Pass `CI_CANDIDATE` as an absolute path, `MERGE_ROOT` as the main checkout and `PUBLICATION_PR_FILE` as the bound PR:
+
+```bash
+(
+  set -eu
+  context="$MERGE_ROOT/.agents/skills/orch/scripts/git-context"
+  . "$MERGE_ROOT/.agents/skills/github/scripts/lib/gh-origin.sh"
+  want_branch=$(jq -er '.branch' "$PUBLICATION_PR_FILE")
+  want_repo=$(jq -er 'select(.fork == false) | .repository' "$PUBLICATION_PR_FILE")
+  linked=$("$context" lane-worktree "$CI_CANDIDATE" "" "$MERGE_ROOT")
+  if [ -z "$linked" ]; then
+    printf 'ci-fix: linked-worktree-required path=%s\n' "$CI_CANDIDATE" >&2
+    exit 1
+  fi
+  branch=$("$context" branch "$linked")
+  repository=$(kendex_github_origin_candidate "$linked" configured)
+  if [ "$branch" != "$want_branch" ] || [ "$repository" != "$want_repo" ]; then
+    printf 'ci-fix: publication-worktree-mismatch path=%s branch=%s repository=%s\n' "$linked" "$branch" "$repository" >&2
+    exit 1
+  fi
+  printf '%s\n' "$linked"
+)
+```
+
+Bind the printed path as `[WORKTREE_PATH]`. On a failure, report it and stop. Refresh the bound PR before editing or delegating and require the same open PR and head. Repeat worktree and publication checks after any restack or worktree change.
+
+Before editing or delegating a fix, take [Publication push destination](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to that worktree. Repeat the check after any restack or worktree change. Clear an earlier standalone stop only after the linked worktree, open PR and publication push destination checks pass.
+
 ### 3.1 Direct Fixes
 
-1. Resolve the pull request's worktree as `[DIR]`. Read its issue with `github.sh pr-issue [PR_NUMBER] --format=text`, then run `.agents/skills/worktree/scripts/worktree exists` and `worktree path` for that issue.
-2. Where the worktree is missing, create it with `--pr [PR_NUMBER]`.
-3. `[WORKTREE_PATH]` is `.agents/skills/orch/scripts/git-context repo-root "[DIR]"`.
-4. Take [§ Edit bounds](#edit-bounds) before applying the fix. Commit and push after the edit passes that check:
+Use [§ Recovery worktree](#recovery-worktree), then [§ Edit bounds](#edit-bounds). Commit and push after the edit passes that check:
 
 ```bash
 git -C "[WORKTREE_PATH]" commit -am "fix([ISSUE_ID]): Resolve CI failure ([ERROR_TYPE])"
 ```
 
-A caller with no admitted bound runs `git -C "[WORKTREE_PATH]" push`.
-
-For a bounded lane, bind its commit, the named PR's head ref and the effective push remote from Git's `@{push}` configuration. Confirm that Git's destination ref is the checked-out PR branch. Set `BOT_REMOTE_NAME` to that remote for publication and any retry. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to a request file and send it with `orch-runtime op --item [STATE_KEY] --request [REQUEST_FILE]`. Verify the exact commit, ref and destination and recover a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3.
+Before direct or delegated publication, repeat [Publication push destination](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to the verified worktree. Use the guarded branch request in that route with `--no-rebase`, including for a caller without admitted paths. Confirm its exact commit, repository and branch ref using the transport reply. Recover a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3 before advancing.
 
 → § 5.
 
@@ -107,7 +120,7 @@ For a bounded lane, bind its commit, the named PR's head ref and the effective p
 - Apply [Delegation](../references/skill-rules.md#delegation) before each dev or integration-analysis delegation.
 - A test failure in concurrent code that passes locally may be flaky. Check the project's testing conventions (missing barriers, iteration-based waits, static mutable state) before treating it as a regression.
 
-Before the round is stamped, send it through the gate of [dev-fix.md § Base freshness](dev-fix.md#base-freshness), with `[WORKTREE_PATH]` as § 3.1's.
+Before the round is stamped, send it through the gate of [dev-fix.md § Base freshness](dev-fix.md#base-freshness), with `[WORKTREE_PATH]` confirmed by [§ Recovery worktree](#recovery-worktree). Check that worktree and the publication binding again after base freshness and before stamping the round.
 
 Stamp the round immediately before delegating, each command as its own tool call. Apply the cleanup condition and arm the watchdog per [Round Closure](../references/skill-rules.md#round-closure).
 
@@ -129,7 +142,7 @@ Stamp the round immediately before delegating, each command as its own tool call
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"delegated","round":"ci"}'
    ```
 
-Carry the current `Admitted paths:` line into the brief when [§ Edit bounds](#edit-bounds) holds a set. Arm the watchdog with the CI token. Before accepting the round, check `[WORKTREE_PATH]/tmp/paths-ask-[STATE_KEY]-[CI_ROUND_ID].md`. If present, take [dev-start.md § Paths ask](dev-start.md#paths-ask) before a new delegation. Otherwise accept as [Round Closure](../references/skill-rules.md#round-closure) states for CI rounds. `[WORKTREE_PATH]` is § 3.1's. After accepting the round, publish it through the guarded `record-push` `branch` request of **Push** step 2 in [review-pr-comments.md § 6.1](review-pr-comments.md#61-delegate-fixes), whatever `pr_order` reads.
+Carry the current `Admitted paths:` line into the brief when [§ Edit bounds](#edit-bounds) holds a set. Arm the watchdog with the CI token. Before accepting the round, check `[WORKTREE_PATH]/tmp/paths-ask-[STATE_KEY]-[CI_ROUND_ID].md`. If present, take [dev-start.md § Paths ask](dev-start.md#paths-ask) before a new delegation. Otherwise accept as [Round Closure](../references/skill-rules.md#round-closure) states for CI rounds. After accepting the round, publish it through the checked transport of § 3.1, whatever `pr_order` reads.
 
 <delegation_format>
 CI failure on PR #[PR_NUMBER] ([BRANCH_NAME]).
@@ -164,32 +177,34 @@ Report: what was fixed, the validate status, and any unrelated failures.
 1. The group's head, `[GROUP_HEAD]`:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh run view [RUN_ID] --json headSha --jq .headSha
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh run view [RUN_ID] --json headSha --jq .headSha
    ```
 
 2. The pull request's base branch, `[BASE_REF]`:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json baseRefName --jq .baseRefName
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json baseRefName --jq .baseRefName
    ```
 
-3. The commits the head carries past that base:
+3. The commits the head carries past that base. Pass `BASE_REF`, `GROUP_HEAD`, `MERGE_REPO_HOST` and `MERGE_REPO_SLUG` as environment data:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/{owner}/{repo}/compare/[BASE_REF]...[GROUP_HEAD]" --jq '.commits[] | [.sha, .commit.message] | @tsv'
+   encoded_base=$(jq -nr --arg base "$BASE_REF" '$base | @uri') &&
+     env -u GH_REPO -u GITHUB_REPOSITORY gh api --hostname "$MERGE_REPO_HOST" \
+       "repos/$MERGE_REPO_SLUG/compare/$encoded_base...$GROUP_HEAD" --jq '.commits[] | [.sha, .commit.message] | @tsv'
    ```
 
 4. The run's failed logs, which every route below carries as its error output:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh run view [RUN_ID] --log-failed
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh run view [RUN_ID] --log-failed
    ```
 
 Match those commits to their pull requests. Find the failed file, the commit that introduced the failure, and the pull request that holds that commit:
 
 - This pull request's own commits caused it: § 3.
-- One other identifiable pull request caused it: route it to that pull request's agent.
-- A cross-PR integration issue: delegate the analysis to the architecture reviewer from this pull request's worktree, with the brief below. `[WORKTREE_PATH]` is this pull request's, resolved as in § 3.1.
+- One other identifiable pull request caused it: hand that failure to the other PR’s agent with its own publication binding and item context.
+- A cross-PR integration issue: delegate the analysis to the architecture reviewer from this pull request's worktree, with the brief below. `[WORKTREE_PATH]` is this pull request's, confirmed by [§ Recovery worktree](#recovery-worktree).
 
 Where the source stays unclear after that analysis, `auto-recommended` records the named stop `ci-source-unclear`. Under `ask`, present the evidence to the user.
 
@@ -219,11 +234,11 @@ Report findings for a user decision.
 On every repository, confirm the review gate at the new head **before** waiting on CI:
 
 1. Bind `[REVIEW_BASE_CHECKOUT]` per [Gate-mode routing](../references/gates.md#gate-mode-routing).
-2. Write [the review call](../references/gates.md#the-review-call)'s request file from `[WORKTREE_PATH]` with `[MARK_READY]` `false`.
+2. Refresh the publication binding after the confirmed fix push. Require the same repository, number, node and branch and the pushed head. Write [the review call](../references/gates.md#the-review-call)'s request file from `[WORKTREE_PATH]` with that repository and `[MARK_READY]` `false`.
 3. Run the exact-head confirmation with the shorter review period:
 
 ```bash
-env PR_REVIEW_WAIT_SECS=300 .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[WORKTREE_PATH]/tmp/verify-review-request-[STATE_KEY].json"
+env GH_HOST="[MERGE_REPO_HOST]" PR_REVIEW_WAIT_SECS=300 .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[WORKTREE_PATH]/tmp/verify-review-request-[STATE_KEY].json"
 ```
 
 - The reply's `mode` is `GATE_MODE`, the item's recorded mode.
@@ -262,12 +277,12 @@ The pull-request wait proves nothing about a merge-group fix. The caller re-arms
 
 The wait is the runtime's `verify-pr` operation over the pull request's current head.
 
-- Run it as [submit-pr.md § 5](submit-pr.md#5-verify-ci) does: merge-state read first, through [Waiter launch](../references/waiter-launch.md), repeated while `result.status` is `pending` or `unreadable`.
-- `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` prints from the checkout.
+- Run it as [submit-pr.md § 5](submit-pr.md#5-verify-ci) does: merge-state read first, through [Waiter launch](../references/waiter-launch.md), repeated while `result.status` is `pending` or `unreadable`. Use the bound host and slug for the merge-state read and every waiter invocation.
+- Use the bound publication slug as `[OWNER/REPO]`.
 - Write the request to `[WORKTREE_PATH]/tmp/verify-pr-request-[STATE_KEY].json` with the harness file tool as `{"op": "verify-pr", "repo": "[OWNER/REPO]", "pr": [PR_NUMBER], "required_only": true}`, then run it:
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[WORKTREE_PATH]/tmp/verify-pr-request-[STATE_KEY].json"
+env GH_HOST="[MERGE_REPO_HOST]" .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[WORKTREE_PATH]/tmp/verify-pr-request-[STATE_KEY].json"
 ```
 
 A `pr-not-open` refusal means the pull request is closed or merged: report its `state` and stop.
@@ -276,22 +291,6 @@ A `pr-not-open` refusal means the pull request is closed or merged: report its `
 
 - Follow [publication.md § One rerun per head](../references/publication.md#one-rerun-per-head), with `[ISSUE_ID]` being `[STATE_KEY]`.
 - Never rerun a merge group's run; a same-head re-queue under [merge-contracts.md § Re-queue rule](../references/merge-contracts.md#re-queue-rule) takes its place.
-- Where the recorded `ci_rerun.head` is not the verdict's `result.head`, record the rerun, then request it:
-
-```bash
-.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-pr-progress","step":"ci-rerun","head":"[HEAD]"}'
-```
-
-```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh ci-rerun [PR_NUMBER] --required-only
-```
-
-On `rerun run=[RUN_ID]`, record the run. Repeat the wait after submit-pr.md § 5's interval between calls, never at once.
-
-```bash
-.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-pr-progress","step":"ci-rerun-run","head":"[HEAD]","run":[RUN_ID]}'
-```
-
 **Passing CI.** `status=complete` with `verdict=pass` or `verdict=none` clears the standalone CI-fix budget:
 
 ```bash
@@ -336,7 +335,7 @@ Output: [Lane Output](../references/skill-rules.md#lane-output).
 - A standalone `auto-recommended` run spends one cycle of the pull request's budget, which counts as [settings.md § Review and CI](../references/settings.md#review-and-ci) states for `CI_FIX_MAX_CYCLES`. Read the head, then take the cycle:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefOid --jq .headRefOid
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefOid --jq .headRefOid
 ```
 
 ```bash
@@ -356,7 +355,7 @@ The reply's `verdict`:
   ```
 
   ```bash
-  .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[STATE_KEY].md
+  env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[STATE_KEY].md
   ```
 
   Under `ask`, present `Run ci-fix again` | `Stop`; continuing clears the stop.

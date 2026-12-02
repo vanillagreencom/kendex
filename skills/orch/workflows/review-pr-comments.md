@@ -15,6 +15,9 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 - `lifecycle`: `"managed"`, which returns at § 8, or `"self"`, the default.
 - `issue_id`: the workflow-state key. It is the normalized issue ID, never the bare GitHub issue number.
 - `pr_number`.
+- `publication_pr_file` when the caller has already bound the PR.
+
+**Publication binding.** Reuse the caller's binding or take [Read the publication pull request](merge-pr.md#read-the-publication-pull-request) from the triage worktree. Use its host, slug and number for every GitHub call, including nested reads, replies and summary posting. Compare the checkout's branch with the binding before editing or delegating. A failed identity read holds the pass before the continuing-action clear.
 
 **Decision mode.** Resolve it once for this workflow:
 
@@ -24,7 +27,7 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 
 **Standalone init**, under `lifecycle: "self"`:
 
-1. Take `PR_NUMBER` from `gh pr view --json number -q .number`.
+1. Take `PR_NUMBER` from the publication binding.
 2. Take `ISSUE_ID` from `git-context issue-from-branch .` when the branch carries an issue id.
    - Otherwise `ISSUE_ID` is `pr-[PR_NUMBER]`, the repository-local key [ci-fix.md](ci-fix.md) § 1 and [merge-pr.md](merge-pr.md) § 3 use.
    - A branch with no issue id is ordinary, not a stop.
@@ -40,7 +43,7 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
   1. Report `unavailable: workflow state absent`.
   2. Skip the recurrence lookup. History stays unknown, never empty or zero.
 
-**Continuing action.** Except under `--dry-run`, this triage pass is a continuing action, and it clears a standing stop. Run the clear once the key resolves and the state exists:
+**Continuing action.** A standalone triage pass clears a standing stop once the key and publication identity are confirmed and state exists. A managed submit owns this clear through its publication refresh. A dry run writes no state:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop clear --item [ISSUE_ID]
@@ -60,7 +63,7 @@ Triage what stands on the pull request once Copilot's work on the current head h
 2. Read the pull request without `--actionable`, which drops the outdated threads the Filter below keeps:
 
    ```bash
-   .agents/skills/github/scripts/github.sh pr-data "[PR_NUMBER]"
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-data "[PR_NUMBER]"
    ```
 
 **Baseline for re-runs.**
@@ -68,7 +71,7 @@ Triage what stands on the pull request once Copilot's work on the current head h
 1. Find the prior summary comment this run's GitHub identity posted, whether a person or a GitHub App installation. Find it by the `## Recommendations Processed` heading that [post-summary.md § 1](post-summary.md#1-post-the-summary) keeps in every summary § 7 and submit-pr post:
 
    ```bash
-   .agents/skills/github/scripts/github.sh find-comment [PR_NUMBER] --pattern "Recommendations.*Processed" --self
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh find-comment [PR_NUMBER] --pattern "Recommendations.*Processed" --self
    ```
 
 2. Take its `updated_at` as `SUMMARY_TS`. An answer of `{}` means no prior summary and no `SUMMARY_TS`.
@@ -86,7 +89,7 @@ Triage what stands on the pull request once Copilot's work on the current head h
 **Bot review summaries.** The bot logins are the authors in the data that end in `[bot]`. Fetch each bot's summary comment, one command per bot, with the literal login:
 
 ```bash
-.agents/skills/github/scripts/github.sh find-comment [PR_NUMBER] --author "[BOT_LOGIN]" --review-summary
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh find-comment [PR_NUMBER] --author "[BOT_LOGIN]" --review-summary
 ```
 
 Where no bot has posted yet, continue with the human and inline comments that exist.
@@ -464,40 +467,17 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
 
 **Push.** Push a fix round only once every configured reviewer has reported on the current head. A pass with nothing to push skips this step.
 
-1. Read the pull request, bind its `url` and `headRefName`, and record whether `autoMergeRequest` is armed:
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,state,autoMergeRequest
-   ```
-
-2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
-   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}` and run it. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
-   - [submit-pr.md](submit-pr.md) § 2 step 1 pushes next, so GitHub receives one combined head:
+1. Refresh the bound publication PR through [Read the publication pull request](merge-pr.md#read-the-publication-pull-request). Require the same open node, branch and head that this pass used before choosing a push destination. Keep its `armed` field for step 4.
+2. Bind `MERGE_ROOT` with `git-context common-root [WORKTREE_PATH]`. Take [Publication push destination](merge-pr.md#publication-push-destination) before transport. Write the guarded branch `record-push` request that section defines to `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json`. Run it through the push owner:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json
    ```
 
-   That push may rebase this round's fix commits, whose SHAs come from the dev return.
-
-   - Before § 6.3's `Fixed in` reply or § 8's `fix` entry uses one, resolve it through workflow state's `rebase_map`. Follow the chain until no key matches.
-   - A chain that ends in `dropped` puts no SHA in the reply, and puts `dropped:[COMMIT_SHA]` in the entry.
-
-3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. A caller with no admitted bound pushes the exact commit to origin:
-
-   ```bash
-   git -C "[WORKTREE_PATH]" push origin "[FIX_HEAD]:refs/heads/[PR_BRANCH]"
-   ```
-
-   A bounded lane confirms the checkout is on `[PR_BRANCH]` at `[FIX_HEAD]`. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to the triage request file from step 2. Run that step's command and any retry with `BOT_REMOTE_NAME=origin`. Use the same exact-identity checks with origin and `refs/heads/[PR_BRANCH]`.
-
-   After the push, read the named pull request again:
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,headRefOid
-   ```
-
-   Continue when Git confirms the push, the PR number, URL and head branch match step 1 and its live `headRefOid` equals `[FIX_HEAD]`. Hand back a failed or mismatching read before any `Fixed in` reply.
+   - With `pr_order` `open-first-returned` or `push-first-returned`, the guarded push can rebase and reconcile the early review's commits. Verify the resulting checkout head, branch ref and confirmed destination. Resolve each fix SHA through the recorded rebase map before citing it. A map that ends in `dropped` puts no SHA in the reply and puts `dropped:[COMMIT_SHA]` in the entry.
+   - With any other `pr_order`, use `--no-rebase` and require confirmation of the exact fix commit, branch ref and checked destination.
+   - Use [merge-pr-restack.md](merge-pr-restack.md) step 3's observation route for a lost reply, with the same receipt match.
+3. After the confirmed push, refresh the publication PR again. Require the same repository, number, node and branch and the confirmed pushed commit. Hand back a failed or mismatching read before any `Fixed in` reply.
 
 4. After § 6.3 finds no new thread and §§ 7-8 finish:
    - an armed standalone triage enters [merge-pr.md](merge-pr.md) at its entry point;
@@ -537,11 +517,11 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
 **Inline threads.** Write `[REPLY_BODY]` with the harness file tool to `tmp/pr-reply-[THREAD_ID].md`, and bind it as `[BODY_FILE]`. Run each of these per thread:
 
 ```bash
-.agents/skills/github/scripts/github.sh post-reply "[THREAD_ID]" --body-file [BODY_FILE] --pr "[PR_NUMBER]"
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-reply "[THREAD_ID]" --body-file [BODY_FILE] --pr "[PR_NUMBER]"
 ```
 
 ```bash
-.agents/skills/github/scripts/github.sh resolve-thread "[THREAD_ID]"
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh resolve-thread "[THREAD_ID]"
 ```
 
 ```bash
@@ -554,7 +534,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    - Its first line is `Dispositions at [BODY_REVIEW_HEAD]`, the full source-reviewed SHA that [copilot-head-route.md § Body findings](../references/copilot-head-route.md#body-findings) saved in this pass's context.
    - Keep that marker unchanged across any fix push, a rebase included. A reconciled fix SHA belongs in the reply text, and never replaces it.
    - Open each line with the item's original `source_id` (`file:line` or `review:<ID>`), per `check-review-replies --help`.
-2. Write the comment to a file with the harness file tool, and post it with `github.sh post-comment [PR_NUMBER] --body-file [BODY_FILE]`.
+2. Write the comment to a file with the harness file tool. Post it with `github.sh post-comment [PR_NUMBER] --body-file [BODY_FILE]` using the bound GitHub environment.
 3. Record each item with the `reply` entry above, with the item's token as its `source_id`.
 
 PR-level comments and human-only threads stay for § 7.
@@ -577,7 +557,7 @@ PR-level comments and human-only threads stay for § 7.
    ```
 
    ```bash
-   .agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
    ```
 
 4. A thread is new when its `threads[].id` is not in `known`.
@@ -604,7 +584,7 @@ A Copilot thread posted after this read routes as [copilot-head-route.md § Curr
    - A question is not a finding. It takes no disposition, and is never answered `Declined:`.
 3. A skip that contradicts a recorded decision spells its `[REASON]` as `contradicts [DECISION_ID]`. File the issue a `Tracked:` reply names before you post the reply.
 4. Write each reply body with the harness file tool to `tmp/pr-reply-[SOURCE_ID].md`, and bind it as `[BODY_FILE]`.
-   - Use `github.sh post-reply [ID] --body-file [BODY_FILE]` for a thread.
+   - Use `github.sh post-reply [ID] --body-file [BODY_FILE]` with the bound GitHub environment for a thread.
    - Use `github.sh post-comment [PR_NUMBER] --body-file [BODY_FILE]` for a PR-level comment.
    - Number lists `1.` `2.` `3.`, never `#N`.
 5. **Contested bot reviews.** When a domain agent classifies a bot's blocking comment as noise:
@@ -654,7 +634,7 @@ Under `ask`, when this step awaits a choice: awaiting your response to ask quest
 
 **Standalone only.** When the triage fixed anything or created issues:
 
-1. Write the cumulative summary to a file, in the session-summary form of [post-summary.md § 1](post-summary.md#1-post-the-summary), and post it as a PR comment. Items not addressed go under its Skipped subsection, with their reason.
+1. Write the cumulative summary to a file, in the session-summary form of [post-summary.md § 1](post-summary.md#1-post-the-summary), and post it as a PR comment on the bound host, repository and number. Items not addressed go under its Skipped subsection, with their reason.
 2. Post no copy on the tracker item.
 
 ## 8. Update State And Return

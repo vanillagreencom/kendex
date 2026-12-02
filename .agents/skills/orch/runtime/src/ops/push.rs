@@ -67,6 +67,8 @@ pub enum RecordPush {
         /// A lane retiring its attempt or closing its stopped disk uses this.
         #[serde(default)]
         preserve: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publication: Option<PublicationTarget>,
     },
     Checkpoint {
         worktree: PathBuf,
@@ -100,6 +102,16 @@ pub enum RecordPush {
         worktree: PathBuf,
         run_dir: PathBuf,
     },
+}
+
+/// The workflow's verified existing PR, reduced to the Git transport target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationTarget {
+    repository: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    head: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +254,8 @@ struct AttemptResult {
     reference: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     repositories: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cause: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1446,6 +1460,8 @@ struct SendIdentity {
     version: u32,
     publisher: u32,
     repositories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<String>,
     observations: Vec<Option<String>>,
     #[serde(rename = "ref")]
     reference: String,
@@ -1505,6 +1521,15 @@ struct PushRefs {
     oids: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct PublicationRef {
+    version: u32,
+    oid: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    publication: String,
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "read the recorded endpoints through the worktree package"
@@ -1517,7 +1542,9 @@ fn observed_refs(
     trusted_remote: Option<&str>,
 ) -> Result<Vec<String>> {
     let worktree = worktree.display().to_string();
-    let command = if !send.before.is_empty() {
+    let command = if send.publication.is_some() {
+        "push-read-publication"
+    } else if !send.before.is_empty() {
         "push-read-base"
     } else if trusted_remote.is_some() {
         "push-read-trusted"
@@ -1525,8 +1552,12 @@ fn observed_refs(
         "push-read"
     };
     let mut args: Vec<&str> = vec![command, &worktree, &send.reference];
-    args.extend(trusted_remote);
-    args.extend(send.repositories.iter().map(String::as_str));
+    if let Some(repository) = send.publication.as_deref() {
+        args.push(repository);
+    } else {
+        args.extend(trusted_remote);
+        args.extend(send.repositories.iter().map(String::as_str));
+    }
     let out = host::run_tagged_in_own_group(
         TAG,
         "worktree",
@@ -1560,6 +1591,17 @@ fn observed_refs(
         }
         return Err(unsettled("remote-unreadable"));
     }
+    if let Some(repository) = &send.publication {
+        let reference: PublicationRef = serde_json::from_slice(&out.stdout)
+            .map_err(|_| unsettled("recovery-cli-incompatible"))?;
+        if reference.version != ATTEMPT_VERSION
+            || reference.reference != send.reference
+            || reference.publication != *repository
+        {
+            return Err(unsettled("recovery-cli-incompatible"));
+        }
+        return Ok(vec![reference.oid]);
+    }
     let refs: PushRefs =
         serde_json::from_slice(&out.stdout).map_err(|_| unsettled("remote-unreadable"))?;
     if refs.version != ATTEMPT_VERSION || refs.oids.len() != send.repositories.len() {
@@ -1576,12 +1618,12 @@ impl SendIdentity {
         lane_local: bool,
         trusted_remote: Option<&str>,
     ) -> Result<()> {
-        if self.repositories.is_empty() {
+        if self.repositories.is_empty() && self.publication.is_none() {
             return Err(unsettled("missing-repository"));
         }
         let common = &settings.roots.common;
         let common_settings;
-        let (cli, cwd) = if lane_local {
+        let (cli, cwd) = if lane_local && self.publication.is_none() {
             (&settings.worktree_cli, worktree)
         } else if &settings.roots.project == common {
             (&settings.worktree_cli, common.as_path())
@@ -1614,7 +1656,7 @@ fn unsettled(cause: &str) -> Error {
 // Git aggregates the exit status across push URLs. A named refusal in that
 // combined transcript accounts for the entire send only with one destination.
 fn definitive_rejection(push: &PushRun, send: &SendIdentity) -> bool {
-    send.repositories.len() == 1
+    (send.repositories.len() == 1 || send.publication.is_some())
         && push.stderr.lines().any(|line| {
             [
                 "worktree-push-rejected: ",
@@ -1635,6 +1677,7 @@ impl AttemptResult {
             commit: attempt["head"].as_str().map(str::to_owned),
             reference: None,
             repositories: Vec::new(),
+            publication: None,
             cause: None,
             overseer: None,
         }
@@ -1644,6 +1687,7 @@ impl AttemptResult {
         self.commit = Some(send.head.clone());
         self.reference = Some(send.reference.clone());
         self.repositories.clone_from(&send.repositories);
+        self.publication.clone_from(&send.publication);
     }
 
     fn hold(&mut self, cause: impl Into<String>, path: &Path, common: &Path) {
@@ -1719,6 +1763,13 @@ fn retry_attempt(
             return Ok(AttemptOutcome::NotLanded);
         };
         result.bind(&send);
+        if let Some(target) = attempt.get("publication")
+            && (send.publication.as_deref() != target["repository"].as_str()
+                || Some(send.reference.as_str()) != target["ref"].as_str())
+        {
+            return Err(unsettled("publication-identity-mismatch"));
+        }
+
         if let Some((base, head)) = prepared {
             if send.before != base || send.head != head {
                 return Err(unsettled("prepared-identity-mismatch"));
@@ -1741,6 +1792,7 @@ fn retry_attempt(
             return Err(unsettled("checkpoint-identity-mismatch"));
         }
         let lane_local = !base_attempt
+            && send.publication.is_none()
             && round.is_none()
             && confined
             && settings.roots.project == worktree
@@ -2078,6 +2130,23 @@ fn run_resolved(
         return Err(refuse("invalid-issue", &[("issue", &item)]));
     }
     let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
+    let publication = match r {
+        RecordPush::Branch { publication, .. } => publication.as_ref(),
+        _ => None,
+    };
+    // The attempt record stands before Worktree validates the endpoint.
+    // Admit repository coordinates only, so it cannot store URL credentials.
+    if publication.is_some_and(|target| {
+        target.repository.split('/').count() != 3
+            || target.repository.split('/').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+    }) {
+        return Err(refuse("publication-repository", &[("issue", &item)]));
+    }
     let bound_worktree = if preserve {
         let at_worktree = crate::validate::entry::resolve_at(&worktree, flags)?;
         if at_worktree.roots.common != settings.roots.common || worktree == at_worktree.roots.common
@@ -2108,6 +2177,11 @@ fn run_resolved(
     let record = state::load(path)?.map(|s| s.doc);
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
+    }
+    if let RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } = r
+        && args.iter().any(|arg| arg == "--publication-target")
+    {
+        return Err(refuse("publication-options", &[("issue", &item)]));
     }
     let checkpoint = match r {
         RecordPush::Checkpoint {
@@ -2500,6 +2574,14 @@ fn run_resolved(
         }
         _ => unreachable!("the read-only modes answered above"),
     };
+    if let Some(target) = publication {
+        args.extend([
+            "--publication-target".to_owned(),
+            target.repository.clone(),
+            target.reference.clone(),
+            target.head.clone(),
+        ]);
+    }
     let name = format!("push-attempt-{}", env.round_id());
     let (store_path, previous) = if record.is_some() {
         (path, latest)
@@ -2514,6 +2596,9 @@ fn run_resolved(
         "id": name, "state": "attempted", "mode": r.word(), "receipt": name, "at": env.now_secs,
         "preserve": preserve,
     });
+    if let Some(target) = publication {
+        attempt["publication"] = serde_json::to_value(target)?;
+    }
     if let Some(round) = checkpoint {
         attempt["round"] = serde_json::to_value(round)?;
     }
@@ -2546,6 +2631,10 @@ fn run_resolved(
                 attempt["send"] = serde_json::to_value(send)?;
                 if (push.status == PushStatus::Failed && !definitive_rejection(&push, send))
                     || checkpoint.is_some_and(|round| !round.matches(&item, send))
+                    || publication.is_some_and(|target| {
+                        send.publication.as_deref() != Some(target.repository.as_str())
+                            || send.reference != target.reference
+                    })
                 {
                     push.status = PushStatus::Unknown;
                 }

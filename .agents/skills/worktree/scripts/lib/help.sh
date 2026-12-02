@@ -678,6 +678,7 @@ print_push_help() {
 Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase]
        worktree push [ID|/path] --preserve-head
        worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
+       worktree push /path --record-attempt FILE --publication-target HOST/OWNER/REPO REF PR_HEAD
        worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
        worktree push [ID|/path] --prepare-base [--message-file FILE]
        worktree push [ID|/path] --to-base BASE_OID
@@ -699,6 +700,15 @@ REF auto|origin URL... requires the common checkout's effective destinations.
 For a prepared base, push-read-base /path REF URL... also requires its default
 ref. The common checkout's Git configuration owns both trusted reads. The orch
 record-push operation binds the destination ref and owns attempt IDs and results.
+
+Existing pull request. --publication-target requires the bound repository,
+full branch ref and observed PR head. Pass the normal branch options or
+--preserve-head. Worktree verifies the common and linked checkout origins,
+pins the linked checkout's authenticated push endpoint and sends one ref
+from the exact local commit. It records the repository identity rather than
+URL spellings. push-destination /path REF HOST/OWNER/REPO checks the checkout
+before editing. push-read-publication /path REF HOST/OWNER/REPO confirms the
+recorded ref through the common checkout's authenticated origin.
 
 Review checkpoint. REF is refs/heads/recovery/<item>-review-<round> and
 HEAD_OID must equal the current head of a materialized non-default item branch.

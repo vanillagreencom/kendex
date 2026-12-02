@@ -158,6 +158,10 @@ while IFS= read -r row; do
 done <<<"$ROWS"
 [[ "$((PASS + FAIL))" -gt 0 ]] || { echo "no row was asserted (a probe run renders rows instead)" >&2; exit 2; }
 
+grep -Fqx -- '       worktree push /path --record-attempt FILE --publication-target HOST/OWNER/REPO REF PR_HEAD' \
+  <("$WORKTREE_SCRIPT" push --help) && publication_help=present || publication_help=missing
+assert_eq "$publication_help" present 'push help exposes the bound publication arguments'
+
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

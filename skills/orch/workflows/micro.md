@@ -223,7 +223,9 @@ git -C [MAIN_REPO_ROOT] checkout [BASE_BRANCH]
 
 For a proved quick change whose pull request the overseer app authors, use Copilot's approval on the current head. The request comes from review-gate's references/adoption.md § Central Copilot request workflow. Skip the overseer's [fallback approval](../references/copilot-head-notices.md#fallback-approval) and follow the repository's existing merge route below.
 
-This entry skips [merge-pr.md](merge-pr.md) § 1 and § 3. So bind here what those sections bind once per run and its § 4-7 read. `[MAIN_REPO_ROOT]` is § 1's, `[WORKTREE_PATH]` is `[WT_PATH]`, and `[ALREADY_MERGED]` is unset.
+Take [Publication repository](merge-pr.md#publication-repository) and [Read the publication pull request](merge-pr.md#read-the-publication-pull-request) with `[WT_PATH]` as the publication checkout. Require the work branch and head. In a lane, pass its item and starting worktree through [Bind per-PR ownership](merge-pr.md#bind-per-pr-ownership). Carry its resulting `[STATE_KEY]`, `[PR_OWNERSHIP]` and `[LANE_CHECKOUT]` into merge. Follow that section's foreign PR rule. Outside a lane, use the caller's state key and `[PR_OWNERSHIP]=foreign`.
+
+`[WORKTREE_PATH]` is `[WT_PATH]` and `[ALREADY_MERGED]` is unset.
 
 Read the decision mode:
 
@@ -237,10 +239,12 @@ Bind `[ITEM_DIR]` to the folder that holds the record path this command prints a
 .agents/skills/orch/scripts/orch-runtime state path --item [ISSUE_ID]
 ```
 
+A bound `CLOSED` state goes straight to merge-pr.md § 7.
+
 Through the github skill, read the pull request's recorded base, not the base branch's tip, and its head. Bind them as `[BASE_SHA]` and `[HEAD_SHA]`:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-view [PR_NUMBER] --json baseRefOid,headRefOid
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-view [PR_NUMBER] --json baseRefOid,headRefOid
 ```
 
 Check the pushed range's paths and production lines against the tier:
@@ -254,15 +258,12 @@ The accepted answer is the line that opens `tier=micro`. Any other `tier=` answe
 1. Bind `[REVIEW_BASE_CHECKOUT]` to the consumer base per [Gate-mode routing](../references/gates.md#gate-mode-routing).
 2. Read the gate mode through [the review call](../references/gates.md#the-review-call), run once from `[MAIN_REPO_ROOT]` with `[MARK_READY]` `false`. For a quick change, run it from `[WT_PATH]`. The call is not a pure read: under `approval` it also settles the pushed head's Copilot request ([Copilot requests](../references/gates.md#copilot-requests)).
 3. For a reply whose `head` equals `[HEAD_SHA]`, take the [micro escape read](../references/gates.md#micro-escape-read) with `[STATE_KEY]` set to `[ISSUE_ID]`.
-4. Continue only on `approval`. `off`, a command refusal or an `unreadable` reply escapes (§ Escape condition 6).
+4. A `pr-not-open` refusal with `state=CLOSED` takes merge-pr.md § 7. Continue only on `approval`. `off`, another command refusal or an `unreadable` reply escapes (§ Escape condition 6).
 
-Before any merge attempt, ask the merge gate for its readiness object. Its JSON stdout is `[CHECK]`:
+Before any merge attempt, use [Read publication readiness](merge-pr.md#read-publication-readiness) on the same bound PR. Its result is `[CHECK]`.
 
-```bash
-env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check
-```
-
-- Require a valid readiness object for an open pull request. A command failure, an unreadable object or a pull request that is not open escapes (§ Escape condition 6).
+- A confirmed `CLOSED` result takes merge-pr.md § 7 with the ownership and lane checkout bound above. Apply this route as soon as any publication read confirms closure.
+- A verified open, readable check continues. On an unreadable check preserve its diagnostics and take merge-pr.md § 3.2's unarm hand-back. An identity refusal or another non-open state escapes (§ Escape condition 6).
 - A red required check or a merge conflict never reaches a merge. `pr-merge` refuses both, and merge-pr's § 5 step 1 routes that refusal.
 
 A Copilot finding that only a review body carries takes the body-finding route of [copilot-head-route.md § Body findings](../references/copilot-head-route.md#body-findings), with managed context, as [submit-pr.md § 6.1](submit-pr.md#61-merge-gates) sends it. In a lane, that route sends the overseer the notice that copilot-head-route.md § Copilot head route selects for the head. A reply alone sends none.
@@ -272,7 +273,7 @@ A Copilot finding that only a review body carries takes the body-finding route o
 - Complete the route's triage pass and [review-pr-comments.md](review-pr-comments.md) §§ 7.2-8. A fix that pass makes follows the path rules of the late-findings triage below.
 - Then re-enter this section from its top on the current head.
 
-**Run Workflow**: `⤵ workflows/merge-pr.md [PR_NUMBER] § 4-7 → § 5` with `[ISSUE]` as `[ISSUE_ID]`, `[PR_BRANCH]` as `[BRANCH]` and `[STATE_KEY]` as `[ISSUE_ID]`.
+**Run Workflow**: `⤵ workflows/merge-pr.md [PR_NUMBER] § 4-7 → § 5` with the publication binding, ownership and state key from this section. Use the bound branch as `[PR_BRANCH]` and the caller item as `[ISSUE]` for the owned worktree.
 
 - Bind `[MICRO_ENTRY]` to `true` and `[MICRO_HEAD]` to `[HEAD_SHA]`. merge-pr's § 5 step 1 refuses a prepared head that is not this one.
 - In a lane, merge-pr skips its § 5 steps 3 and 4. After a confirmed merge, run [merge-pr.md § 5 step 6](merge-pr.md#5-execute-the-merge) on the regular route before going to § 5, including in a hosted lane.

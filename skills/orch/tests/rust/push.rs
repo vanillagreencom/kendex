@@ -3107,6 +3107,123 @@ mod push {
     }
 
     #[test]
+    fn a_bound_retry_proves_repository_and_ref_through_the_common_transport() {
+        let repo = Repo::new("KEN-1", "");
+        let head = repo.head();
+        let reference = "refs/heads/ken-1";
+        git(&repo.wt, &["push", "origin", reference]);
+        git(
+            &repo.main,
+            &["remote", "set-url", "origin", "https://github.com/o/r.git"],
+        );
+
+        // A lost branch-send reply left an SSH publication receipt. Only
+        // network transport is planted. The real worktree reader must
+        // resolve the common origin and ask its HTTPS route for the ref.
+        let id = "push-attempt-lost-publication";
+        let attempt = |repository: &str| {
+            json!({
+                "id": id, "state":"attempted", "mode":"branch",
+                "send":{
+                    "version":1,"publisher":u32::MAX,
+                    "repositories":["git@github.com:o/r.git"],
+                    "publication":repository, "observations":[],
+                    "ref":reference,"head":head,"lease":null,"before":""
+                }
+            })
+        };
+        let bin = repo.root.join("bin");
+        let real = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = std::str::from_utf8(&real.stdout).unwrap().trim();
+        let calls = repo.root.join("retry-contacts");
+        write_executable(
+            &bin.join("git"),
+            format!(
+                r#"#!/bin/bash
+for arg in "$@"; do
+  if [ "$arg" = --refs ]; then
+    printf '%s\n' "$*" >> '{}'
+    GIT_ALLOW_PROTOCOL=file exec '{}' -C '{}' ls-remote --refs '{}' "${{@: -1}}"
+  fi
+done
+exec '{}' "$@"
+"#,
+                calls.display(),
+                real,
+                repo.main.display(),
+                repo.root.join("origin.git").display(),
+                real,
+            ),
+        );
+        let wrong = attempt("github.com/o/other");
+        repo.record(json!({"push_attempt": wrong}));
+        let refused = repo.retry(&json!(id), &[]);
+        assert_eq!(exit(&refused), Some(75));
+        assert!(!calls.exists());
+        assert_eq!(repo.read()["push_attempt"], wrong);
+
+        let pending = attempt("github.com/o/r");
+        repo.record(json!({"push_attempt": pending}));
+
+        let reader = orch_runtime::settings::WORKTREE_CLI_DEFAULT;
+        let common_cli = repo.main.join(reader);
+        let lane_cli = repo.wt.join(reader);
+        for cli in [&common_cli, &lane_cli] {
+            fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        }
+        write_executable(
+            &lane_cli,
+            format!("#!/bin/sh\necho lane >> '{}'\nexit 1\n", calls.display()),
+        );
+        // An older reader's endpoint-list answer cannot settle a bound ref,
+        // even if it happens to contain this commit.
+        write_executable(
+            &common_cli,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+                json!({"version":1,"oids":[head]})
+            ),
+        );
+        let retry_from_lane = || {
+            repo.op_command_at(
+                &repo.wt,
+                &repo.item,
+                &json!({"op":"record-push","mode":"retry","worktree":repo.wt,"attempt_id":id}),
+            )
+            .env_remove("WORKTREE_CLI")
+            .env(agent_runtime::confine::CONFINED_VAR, "1")
+            .env("KENDEX_LANE_ORIGIN", &repo.wt)
+            .output()
+            .unwrap()
+        };
+        let incompatible = retry_from_lane();
+        assert_eq!(exit(&incompatible), Some(75));
+        assert_eq!(
+            result(&incompatible)["attempt"]["cause"],
+            "recovery-cli-incompatible"
+        );
+        assert_eq!(repo.read()["push_attempt"], pending);
+        assert!(!calls.exists(), "a lane-local reader must not run");
+
+        write_executable(
+            &common_cli,
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", worktree_cli().display()),
+        );
+        let recovered = retry_from_lane();
+        let reply = result(&recovered);
+        assert_eq!(reply["attempt"]["outcome"], "confirmed", "{reply}");
+        assert_eq!(reply["attempt"]["commit"], head);
+        assert!(
+            fs::read_to_string(calls)
+                .unwrap()
+                .contains("https://github.com/o/r.git")
+        );
+    }
+
+    #[test]
     fn a_shipped_legacy_attempt_has_an_explicit_resolution() {
         let repo = Repo::new("KEN-1", "");
         repo.record(json!({

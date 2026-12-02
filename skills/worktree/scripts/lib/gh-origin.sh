@@ -18,14 +18,8 @@ kendex_github_cloud_host() { # HOST
 # configured keeps the forge identity through transport rewrites. effective
 # serves the offline resolver whose existing callers read the transport URL.
 kendex_github_origin_candidate() { # ROOT configured|effective
-  local root="$1" mode="$2" url="" host="" slug="" ssh_config="" line="" rc=0
-  local uri='^(https?|ssh|git)://([^/@]*@)?([A-Za-z0-9][A-Za-z0-9.-]*)(:[0-9]+)?/(.+)$'
-  local scp='^([^/@:]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([^/].*)$'
-  local hostname='^[A-Za-z0-9][A-Za-z0-9.-]*$'
-  local ipv4='^[0-9]+(\.[0-9]+){3}$'
-  local public_ssh='^([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]$'
-  local operation="" absent="" scheme="" user="" port=""
-  local ssh_options=()
+  local root="$1" mode="$2" url="" rc=0
+  local operation="" absent=""
   case "$mode" in
     configured)
       operation='git config --get-all remote.origin.url'
@@ -46,7 +40,21 @@ kendex_github_origin_candidate() { # ROOT configured|effective
     printf '%s failed (exit %s): %s\n' "$operation" "$rc" "$url" >&2
     return 2
   fi
-  url="${url%%$'\n'*}"
+  kendex_github_url_candidate "${url%%$'\n'*}"
+}
+
+# The publication route also proves the transport's effective service.
+# Its SSH answer includes the peer and port the caller pins in Git.
+kendex_github_url_candidate() { # URL [publication]
+  local url="$1" mode="${2:-}" host="" slug="" ssh_config="" line="" rc=0
+  local login="" peer_port="" proxy="" ssh_peer=""
+  local uri='^(https?|ssh|git)://([^/@]*@)?([A-Za-z0-9][A-Za-z0-9.-]*)(:[0-9]+)?/(.+)$'
+  local scp='^([^/@:]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([^/].*)$'
+  local hostname='^[A-Za-z0-9][A-Za-z0-9.-]*$'
+  local ipv4='^[0-9]+(\.[0-9]+){3}$'
+  local public_ssh='^([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]$'
+  local scheme="" user="" port=""
+  local ssh_options=()
   if [[ "$url" =~ $uri ]]; then
     scheme="${BASH_REMATCH[1]}" host="${BASH_REMATCH[3]}" slug="${BASH_REMATCH[5]}"
     user="${BASH_REMATCH[2]}" port="${BASH_REMATCH[4]}"
@@ -67,7 +75,7 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   # OpenSSH evaluates other SSH hosts with the remote user and port.
   # Git can use a transport rewrite when OpenSSH is absent.
   # https://man.openbsd.org/ssh
-  if [[ "$scheme" == ssh && ! "$host" =~ $public_ssh ]] && command -v ssh >/dev/null 2>&1; then
+  if [[ "$scheme" == ssh && ( "$mode" == publication || ! "$host" =~ $public_ssh ) ]] && command -v ssh >/dev/null 2>&1; then
     # OpenSSH can expand the remote login into a local Match exec command.
     if [[ -n "$user" && ! "${user%@}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
       printf 'origin has an unsupported SSH login for %s\n' "$host" >&2
@@ -82,18 +90,40 @@ kendex_github_origin_candidate() { # ROOT configured|effective
       return 2
     fi
     while IFS= read -r line; do
-      [[ "$line" == 'hostname '* ]] || continue
-      host="${line#hostname }"
-      break
+      case "$line" in
+        'hostname '*) ssh_peer="${line#hostname }" ;;
+        'port '*) peer_port="${line#port }" ;;
+        'user '*) login="${line#user }" ;;
+        'proxycommand '*|'proxyjump '*)
+          [[ "${line#* }" == none ]] || proxy=present ;;
+      esac
     done <<<"$ssh_config"
-    if [[ "$line" != 'hostname '* || -z "$host" ]]; then
+    if [[ -z "$ssh_peer" ]]; then
       printf 'ssh -G did not return a hostname\n' >&2
       return 2
     fi
+    host="$ssh_peer"
   fi
   # IP literals remain native Git destinations.
   [[ "$host" =~ $hostname && ! "$host" =~ $ipv4 ]] || return 1
   host="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$host")" || return 2
+  if [[ "$mode" == publication ]]; then
+    case "$scheme" in
+      https)
+        [[ ( -z "$port" || "$port" == :443 ) && "$host" != ssh.github.com ]] || return 1 ;;
+      ssh)
+        [[ "$login" == git && -z "$proxy" ]] || return 1
+        if [[ "$host" == ssh.github.com ]]; then
+          [[ "$peer_port" == 443 ]] || return 1
+          printf 'github.com/%s %s %s\n' "$slug" "$host" "$peer_port"
+        else
+          [[ "$peer_port" == 22 ]] || return 1
+          printf '%s/%s %s %s\n' "$host" "$slug" "$host" "$peer_port"
+        fi
+        return ;;
+      *) return 1 ;;
+    esac
+  fi
   [[ "$host" != ssh.github.com ]] || host=github.com
   printf '%s/%s\n' "$host" "$slug"
 }
