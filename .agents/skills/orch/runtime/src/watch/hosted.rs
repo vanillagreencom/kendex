@@ -1371,11 +1371,12 @@ pub(crate) struct CreateOptions {
 pub(crate) enum CreateFailed {
     /// The create failed and named no other holder of the item: its call
     /// never ran, the ssh provider's lock held the item's clone
-    /// (`host-create-busy`), or it exited a status other than `0` and `75`
-    /// (`host-create-failed`).
+    /// (`host-create-busy`), or it exited a status below `128` other than
+    /// `0` and `75` (`host-create-failed`).
     Unclaimed(String),
     /// Every other failure: an item another session owns (`item-owned`), a
-    /// line the launch cannot use, or a call with no answer.
+    /// line the launch cannot use, or a call with no answer, which is one a
+    /// signal ended, one past its bound or one that exited `128` or more.
     Other(Asked),
 }
 
@@ -3639,10 +3640,11 @@ mod tests {
 
     /// A failed create names no other holder of the item only where it
     /// never reached the provider, met the ssh provider's lock, or exited a
-    /// refusal other than `75`. An exit `75` (the ssh provider's answer to
-    /// a clone another item's marker holds) and an unusable answer line are
-    /// another failure, so a relaunch reads neither as leaving its sandbox
-    /// as it stood.
+    /// refusal below `128` other than `75`. An exit `75` (the ssh provider's
+    /// answer to a clone another item's marker holds), the ssh provider's
+    /// lost lifecycle reply, which may follow its act, and an unusable
+    /// answer line are another failure, so a relaunch reads none of them as
+    /// leaving its sandbox as it stood.
     #[test]
     fn a_create_names_no_other_holder_only_on_a_refusal_other_than_an_owned_item() {
         let dir = tempfile::tempdir().unwrap();
@@ -3661,6 +3663,13 @@ mod tests {
             (
                 "another item's clone",
                 Some("echo 'lane-host-ssh: remote-failed target=t exit=75' >&2; exit 75"),
+                false,
+            ),
+            (
+                "lost lifecycle reply",
+                Some(
+                    "echo 'lane-host-ssh: ownership-channel-failed target=t clone=c fix=retry once SSH to the target holds the connection' >&2; exit 255",
+                ),
                 false,
             ),
             ("unusable line", Some("printf 'path=/w\\n'"), false),

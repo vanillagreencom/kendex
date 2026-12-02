@@ -190,7 +190,10 @@ done
         except (BrokenPipeError, EOFError):
             notice("ownership-channel-failed", target=self.row["target"], clone=self.row["clone"],
                    fix="retry once SSH to the target holds the connection")
-            raise SystemExit(1) from None
+            # The request may have run on the host before its reply was lost,
+            # so exit as ssh does for a lost connection: the runtime reads 128
+            # and above as a call that may have acted.
+            raise SystemExit(255) from None
         return subprocess.CompletedProcess(command, code, output, error)
 
     def close(self):
