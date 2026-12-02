@@ -133,6 +133,11 @@ settings_consumer selected-private-off "$ENABLED" "$WORKFLOW" 'KENDEX_ENV_FILE =
 printf '%s\n' 'GITHUB_STANDARD_PLATFORM_CHECKS=false' >"$TMP/consumer-selected-private-off/private.env"
 printf '%s\n' 'GITHUB_STANDARD_PLATFORM_CHECKS=true' >"$TMP/consumer-selected-private-off/.env.local"
 settings_consumer legacy-path "$CONTEXTS"
+settings_consumer retired-aliases "$ENABLED" "$WORKFLOW" \
+  'REVIEW_GATE_STANDARD_CONTEXTS = "Cargo (workspace tests); CI"' \
+  'REVIEW_GATE_STANDARD_QUEUE_BYPASS = "Integration:4925608:always"' \
+  'REVIEW_GATE_STANDARD_CHECKS_BYPASS = "Integration:5115517:pull_request"' \
+  'REVIEW_GATE_STANDARD_LAND_BYPASS = "Integration:5726115:always"'
 settings_consumer empty-override "$ENABLED" "$WORKFLOW" "$CONTEXTS" "$QUEUE_BYPASS" "$CHECKS_BYPASS"
 printf '%s\n' 'GITHUB_STANDARD_QUEUE_BYPASS=' 'GITHUB_STANDARD_CHECKS_BYPASS=' \
   >"$TMP/consumer-empty-override/.env.local"
@@ -435,6 +440,17 @@ a required gate context the repository also declares~gated~.[5].parameters.requi
 a required gate context a repository with no context list fails~no-contexts~.[5].parameters.required_status_checks += [{"context": "Review gate"}]~standard-required-contexts=gate-required:CI\;Cargo\ \(workspace\ tests\)\;Review\ gate
 a required gate context a repository with an empty context list fails~empty-contexts~.[5].parameters.required_status_checks += [{"context": "Review gate"}]~standard-required-contexts=gate-required:CI\;Cargo\ \(workspace\ tests\)\;Review\ gate
 ROWS
+
+# The retired aliases leave the context list empty and admit no actor on
+# the merge-queue-only, checks-only and pull-request-only rulesets.
+name="retired report aliases leave contexts undeclared and actors unadmitted"
+drift_case "$name" "" rules.json,ruleset-3.json,ruleset-4.json,org-ruleset-5.json '
+  if type == "array" then .[2].ruleset_id = 5
+  elif .id == 3 then .bypass_actors = [{"actor_type": "Integration", "actor_id": 4925608, "bypass_mode": "always"}]
+  elif .id == 4 then .bypass_actors = [{"actor_type": "Integration", "actor_id": 5115517, "bypass_mode": "pull_request"}]
+  else {"id": 5, "bypass_actors": [{"actor_type": "Integration", "actor_id": 5726115, "bypass_mode": "always"}]}
+  end' 'advisory:standard-required-contexts=undeclared:CI\;Cargo\ \(workspace\ tests\)^standard-bypass-actors=5=Integration:5726115:always\,3=Integration:4925608:always\,4=Integration:5115517:pull_request' retired-aliases
+if [ "$CASE_MATCH" = true ]; then ok "$name"; else bad "$name" "$CASE_DIFF"; fi
 
 # A disabled report must stop before the first GitHub read. Force that
 # read to fail so an accidentally enabled route cannot pass this table.
