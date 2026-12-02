@@ -325,11 +325,19 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
 pub fn linux_words(grants: &Grants) -> Vec<Word> {
     // Callers that take the words directly still get a mask if inspection
     // fails. The launch path reports the error before starting bwrap.
-    let masks = credential_masks().filter_map(|(path, mask)| mask.unwrap_or(Some(path)));
+    let masks = credential_masks().filter_map(|(path, mask)| {
+        mask.unwrap_or(Some(CredentialMask {
+            directory: path,
+            preserve_harness: false,
+        }))
+    });
     linux_words_with_masks(grants, masks)
 }
 
-fn linux_words_with_masks(grants: &Grants, masks: impl IntoIterator<Item = PathBuf>) -> Vec<Word> {
+fn linux_words_with_masks(
+    grants: &Grants,
+    masks: impl IntoIterator<Item = CredentialMask>,
+) -> Vec<Word> {
     let mut words: Vec<Word> = BASE.iter().map(|w| plain(w)).collect();
     if let Some(dir) = &grants.runtime_dir {
         words.push(plain("--tmpfs"));
@@ -362,8 +370,15 @@ fn linux_words_with_masks(grants: &Grants, masks: impl IntoIterator<Item = PathB
     }
     // Mask host credentials after the grants so a bind of a parent folder
     // cannot cover one of these mounts.
-    for path in masks {
-        words.extend([plain("--tmpfs"), plain(&path.display().to_string())]);
+    for mask in masks {
+        words.extend([
+            plain("--tmpfs"),
+            plain(&mask.directory.display().to_string()),
+        ]);
+        if mask.preserve_harness {
+            // Bubblewrap takes the bind source from the host even after the parent is masked.
+            pair(&mut words, "--ro-bind", &mask.directory.join("harness"));
+        }
     }
     for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
         words.extend([plain("--unsetenv"), plain(name)]);
@@ -372,13 +387,18 @@ fn linux_words_with_masks(grants: &Grants, masks: impl IntoIterator<Item = PathB
     words
 }
 
-fn checked_credential_masks() -> Result<Vec<PathBuf>> {
+struct CredentialMask {
+    directory: PathBuf,
+    preserve_harness: bool,
+}
+
+fn checked_credential_masks() -> Result<Vec<CredentialMask>> {
     credential_masks()
         .filter_map(|(_, mask)| mask.transpose())
         .collect()
 }
 
-fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<PathBuf>>)> {
+fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<CredentialMask>>)> {
     std::env::home_dir()
         .filter(|path| path.is_absolute())
         .into_iter()
@@ -391,22 +411,25 @@ fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<PathBuf>>)
         })
 }
 
-fn credential_mask(path: &Path, is_fleet: bool) -> Result<Option<PathBuf>> {
-    if !credential_directory(path)? {
-        return Ok(None);
-    }
-    // Fleet control keeps its live shared harness assets under this tree.
-    if is_fleet && credential_directory(&path.join("harness"))? {
+fn credential_mask(path: &Path, is_fleet: bool) -> Result<Option<CredentialMask>> {
+    if !credential_directory(path, path.metadata())? {
         return Ok(None);
     }
     // Bubblewrap needs the backing directory as its mount destination.
-    path.canonicalize()
-        .map(Some)
-        .map_err(|error| Error::io("resolve confinement mask", path, error))
+    let directory = path
+        .canonicalize()
+        .map_err(|error| Error::io("resolve confinement mask", path, error))?;
+    let harness = directory.join("harness");
+    // Fleet provisions a real subtree. A link could name a private sibling.
+    let preserve_harness = is_fleet && credential_directory(&harness, harness.symlink_metadata())?;
+    Ok(Some(CredentialMask {
+        directory,
+        preserve_harness,
+    }))
 }
 
-fn credential_directory(path: &Path) -> Result<bool> {
-    match path.metadata() {
+fn credential_directory(path: &Path, metadata: std::io::Result<std::fs::Metadata>) -> Result<bool> {
+    match metadata {
         Ok(metadata) => Ok(metadata.is_dir()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(Error::io("inspect confinement mask", path, error)),
@@ -549,16 +572,20 @@ mod tests {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
             let dirs = [".ssh", ".config/fleet", ".fleet"].map(|dir| home.join(dir));
             let config = home.join(".config");
+            let fleet_harness = dirs[2].join("harness");
+            let fleet_private = dirs[2].join("private");
             let mut grants = grants("/work/tree");
             for (present, managed) in [(false, false), (true, false), (true, true)] {
                 if present {
                     for path in &dirs {
                         std::fs::create_dir_all(path).unwrap();
                     }
+                    std::fs::write(&fleet_private, "synthetic private sibling").unwrap();
                     grants.writable = vec![config.clone()];
                 }
                 if managed {
-                    std::fs::create_dir(home.join(".fleet/harness")).unwrap();
+                    std::fs::create_dir(&fleet_harness).unwrap();
+                    std::fs::write(fleet_harness.join("asset"), "synthetic harness asset").unwrap();
                 }
                 let Confinement::Confined { wrapper } =
                     confinement(Host::Linux, Harness::Claude, &grants).unwrap()
@@ -574,14 +601,32 @@ mod tests {
                         .position(|words| words == bind)
                         .unwrap()
                 });
-                for (path, expected) in dirs.iter().zip([present, present, present && !managed]) {
+                for path in &dirs {
                     let mount = [plain("--tmpfs"), plain(path.to_str().unwrap())];
                     let mask = wrapper.words.windows(2).position(|words| words == mount);
-                    assert_eq!(mask.is_some(), expected, "{path:?}");
+                    assert_eq!(mask.is_some(), present, "{path:?}");
                     if let (Some(bind), Some(mask)) = (config_bind, mask) {
                         assert!(bind < mask, "{path:?}");
                     }
                 }
+                let fleet_word = plain(dirs[2].to_str().unwrap());
+                let harness_word = plain(fleet_harness.to_str().unwrap());
+                let preserve = [
+                    plain("--tmpfs"),
+                    fleet_word,
+                    plain("--ro-bind"),
+                    harness_word.clone(),
+                    harness_word,
+                ];
+                assert_eq!(
+                    wrapper.words.windows(5).any(|words| words == preserve),
+                    managed
+                );
+                assert!(
+                    !wrapper
+                        .words
+                        .contains(&plain(fleet_private.to_str().unwrap()))
+                );
                 let unset = [plain("--unsetenv"), plain(SOCKET_VAR)];
                 assert!(wrapper.words.windows(2).any(|pair| pair == unset));
             }
