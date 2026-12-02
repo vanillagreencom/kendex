@@ -1725,10 +1725,6 @@ def main(args, session_type, refusal_type):
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError, watch.DestinationRefusal, refusal_type) as error:
         diagnostic(error, "owner-asks-" + args.action)
         cause = str(error) if isinstance(error, Unavailable) else "The owner-ask operation could not read its required evidence."
-        if args.action == "render":
-            # The adapter still needs to display the configured read's cause.
-            print(RENDER_HEADER + encoded({"cause": cause}))
-            return 0
         fields = error.fields if isinstance(error, Unavailable) else {}
         print(encoded({**fields, "v": 1, "kind": "unavailable", "cause": cause}))
         return 1
