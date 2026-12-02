@@ -24,9 +24,6 @@ Either case beside a re-review block declares the pass unscoped: open § 3's art
 ## 2. Review
 
 - Review the changed code and directly affected call paths per your agent file and the reviewer skill's Ethos.
-- Where the branch has a pull request, check its description's claims under that Ethos. Read it with `.agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] --json body`.
-  - A `no_pr` status means none exists yet.
-  - A failed read leaves the description unchecked: say so in § 3's artifact `summary`.
 - Read from the worktree as needed.
 - Inspect a deleted path through the diff or git history.
 - Exclude research documents from what you read.

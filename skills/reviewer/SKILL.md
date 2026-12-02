@@ -58,7 +58,8 @@ Read [references/finding-disposition.md](references/finding-disposition.md) befo
 - **A behavior claim needs the code that makes it true.**
   - For every sentence the diff adds to a `--help`, SKILL.md, CHANGELOG entry, comment, or diagnostic that claims program behavior, find the code that makes it true.
   - None found is a blocker on the claim.
-  - A pull request description is a claim surface too: each behaviour change it states, and each part it calls unchanged, matches the diff. A mismatch is a blocker on the claim.
+  - A pull request description is a claim surface too: each behaviour change it states, and each part it calls unchanged, matches the whole branch diff against its base, whatever a round's `Diff-range`.
+  - A mismatch is a defect on the claim, which the body's builder corrects before publishing it, by [orch publication.md § PR body](../orch/references/publication.md#pr-body).
 - **Plausible by default.**
   - Never refute a finding as "speculative" or "depends on runtime state" when the state is realistic, meaning reached by a producer you can name rather than merely conceivable: nil/undefined on a rare-but-reachable path (error handler, cold cache, missing optional field); a falsy zero treated as missing; an off-by-one on a boundary the code does not exclude; retry storms and partial failures; a regex or allowlist that lost an anchor.
   - A finding is refuted only when the refutation is constructible from the code: factually wrong (quote the line), provably impossible (show the type, constant, or invariant), already guarded in the diff (cite the guard), or pure style with no observable effect.
