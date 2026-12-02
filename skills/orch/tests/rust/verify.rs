@@ -7502,17 +7502,23 @@ fn a_current_quick_notice_can_approve_once_its_proof_is_readable() {
 }
 
 #[test]
-fn quick_approval_retrieves_only_the_missing_range_blobs() {
-    // Git 2.45.1+ can test absence without hydrating a promisor object.
-    let supports_fence = support::program("git")
-        .args(["--no-lazy-fetch", "version"])
-        .status()
-        .unwrap();
-    if !supports_fence.success() {
-        return;
-    }
-
-    for (available, sources_changed) in [(true, false), (false, false), (true, true)] {
+fn quick_approval_retrieves_only_the_missing_proof_blobs() {
+    let manifest = "kendex.toml";
+    let settings = "kendex.settings.toml";
+    let override_settings = ".kendex/settings.toml";
+    let inventory = ".kendex-generated.json";
+    for (change, cached, unavailable) in [
+        (manifest, "base", None),
+        (manifest, "base", Some("manifest-sources-unreadable")),
+        (manifest, "cold", None),
+        (manifest, "cold", Some("unreadable-base-inventory")),
+        (manifest, "manifest", Some("base-settings-unreadable")),
+        ("settings.json", "base", None),
+        ("README.md", "base", None),
+        ("sources", "base", None),
+    ] {
+        let available = unavailable.is_none();
+        let sources_changed = change == "sources";
         let mut gh = Github::review_world();
         let root = fs::canonicalize(gh.dir.path()).unwrap();
         let source = root.join("source");
@@ -7537,38 +7543,66 @@ fn quick_approval_retrieves_only_the_missing_range_blobs() {
         ] {
             git(&source, &["config", key, value]);
         }
-        let manifest = "kendex.toml";
-        let settings = "kendex.settings.toml";
         fs::write(source.join(manifest), "[sources]\n").unwrap();
         fs::write(source.join(settings), "[env]\nKEY = 'before'\n").unwrap();
-        fs::write(source.join(".kendex-generated.json"), "[]\n").unwrap();
+        fs::write(source.join(inventory), "[]\n").unwrap();
         fs::write(source.join("unrelated.txt"), "outside the proof\n").unwrap();
+        fs::write(source.join("settings.json"), "{}\n").unwrap();
+        fs::write(source.join("README.md"), "Before\n").unwrap();
         git(&source, &["add", "."]);
         git(&source, &["commit", "-qm", "base"]);
-        let base = git(&source, &["rev-parse", "HEAD"]);
-        let baseline = git(
-            &source,
-            &[
-                "rev-parse",
-                "HEAD:kendex.toml",
-                "HEAD:kendex.settings.toml",
-                "HEAD:.kendex-generated.json",
-            ],
-        );
-        let mut changed = "[project]\nname = 'consumer'\n[sources]\n".to_owned();
-        if sources_changed {
-            changed.push_str("example = 'https://example.invalid/catalog'\n");
+        let fork = git(&source, &["rev-parse", "HEAD"]);
+        git(&source, &["checkout", "-qb", "candidate"]);
+        match change {
+            "settings.json" => fs::write(source.join(change), "{\"theme\":\"dark\"}\n").unwrap(),
+            "README.md" => fs::write(source.join(change), "After\n").unwrap(),
+            _ => {
+                let mut changed = "[project]\nname = 'consumer'\n[sources]\n".to_owned();
+                if sources_changed {
+                    changed.push_str("example = 'https://example.invalid/catalog'\n");
+                }
+                fs::write(source.join(manifest), changed).unwrap();
+                fs::write(source.join(settings), "[env]\nKEY = 'after'\n").unwrap();
+            }
         }
-        fs::write(source.join(manifest), changed).unwrap();
-        fs::write(source.join(settings), "[env]\nKEY = 'after'\n").unwrap();
         git(&source, &["commit", "-qam", "head"]);
         let head = git(&source, &["rev-parse", "HEAD"]);
-        let missing = git(
-            &source,
-            &["rev-parse", "HEAD:kendex.settings.toml", "HEAD:kendex.toml"],
-        );
-        let ids: Vec<_> = missing.lines().collect();
-        let unrelated = git(&source, &["rev-parse", "HEAD:unrelated.txt"]);
+        git(&source, &["checkout", "-q", "main"]);
+        fs::create_dir(source.join(".kendex")).unwrap();
+        fs::write(source.join(override_settings), "[env]\nKEY = 'trusted'\n").unwrap();
+        git(&source, &["add", override_settings]);
+        git(&source, &["commit", "-qm", "advance trusted base"]);
+        let base = git(&source, &["rev-parse", "HEAD"]);
+        let blob = |rev: &str, path: &str| git(&source, &["rev-parse", &format!("{rev}:{path}")]);
+        let mut policy = BTreeSet::from([
+            blob(&fork, inventory),
+            blob(&base, settings),
+            blob(&base, override_settings),
+        ]);
+        let changed_paths = if matches!(change, "settings.json" | "README.md") {
+            vec![change]
+        } else {
+            vec![manifest, settings]
+        };
+        let mut required = policy.clone();
+        for path in changed_paths {
+            required.extend([blob(&fork, path), blob(&head, path)]);
+        }
+        let warm = match cached {
+            "base" => {
+                policy.insert(blob(&fork, manifest));
+                policy
+            }
+            "manifest" => BTreeSet::from([
+                blob(&fork, inventory),
+                blob(&fork, manifest),
+                blob(&head, manifest),
+                blob(&base, settings),
+            ]),
+            _ => BTreeSet::new(),
+        };
+        let ids: BTreeSet<&str> = required.difference(&warm).map(String::as_str).collect();
+        let unrelated = blob(&head, "unrelated.txt");
         let url = format!("file://{}", source.display());
         git(
             &root,
@@ -7580,14 +7614,17 @@ fn quick_approval_retrieves_only_the_missing_range_blobs() {
                 "-c",
                 "maintenance.auto=false",
                 "--no-checkout",
+                "--no-single-branch",
                 "--filter=blob:none",
                 &url,
                 checkout.to_str().unwrap(),
             ],
         );
-        let mut warm = vec!["fetch", "--no-tags", "--no-write-fetch-head", "origin"];
-        warm.extend(baseline.lines());
-        git(&checkout, &warm);
+        if !warm.is_empty() {
+            let mut args = vec!["fetch", "--no-tags", "--no-write-fetch-head", "origin"];
+            args.extend(warm.iter().map(String::as_str));
+            git(&checkout, &args);
+        }
         let trace = root.join("upload-pack.calls");
         let upload_pack = root.join("upload-pack");
         support::write_executable(
@@ -7607,8 +7644,10 @@ fn quick_approval_retrieves_only_the_missing_range_blobs() {
         );
         let present = |id: &str| {
             support::program("git")
+                .env("GIT_ALLOW_PROTOCOL", "")
+                .env("GIT_NO_LAZY_FETCH", "1")
                 .current_dir(&checkout)
-                .args(["--no-lazy-fetch", "cat-file", "-e", id])
+                .args(["cat-file", "-e", id])
                 .output()
                 .unwrap()
                 .status
@@ -7656,20 +7695,21 @@ fn quick_approval_retrieves_only_the_missing_range_blobs() {
             );
             if sources_changed {
                 assert_eq!(refusal["key"], "quick-range-ineligible", "{result}");
-            } else {
+            } else if let Some(reason) = unavailable {
                 assert_eq!(refusal["key"], "quick-proof-unreadable", "{result}");
                 let fields = refusal["fields"].as_array().unwrap();
-                assert!(
-                    fields.contains(&json!(["reason", "manifest-sources-unreadable"])),
-                    "{result}"
-                );
-                assert!(
-                    fields.contains(&json!(["absent", ids.join(" ")])),
-                    "{result}"
-                );
-                let fix = fields.iter().find(|field| field[0] == "fix").unwrap()[1]
-                    .as_str()
-                    .unwrap();
+                let field = |name: &str| {
+                    fields
+                        .iter()
+                        .find(|field| field[0] == name)
+                        .and_then(|field| field[1].as_str())
+                        .unwrap()
+                };
+                assert_eq!(field("reason"), reason, "{result}");
+                assert!(field("blob-fetch").starts_with("exit-"), "{result}");
+                let absent: BTreeSet<&str> = field("absent").split_whitespace().collect();
+                assert_eq!(absent, ids, "{result}");
+                let fix = field("fix");
                 for id in &ids {
                     assert!(
                         fix.contains(&format!(
