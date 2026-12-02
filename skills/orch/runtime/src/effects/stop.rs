@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use super::close::{FailedLaunchClose, StopRead, read_stop};
 use super::grants;
 use super::lane_operation::{
-    BranchKept, CloseStep, KeptBranch, LaneOperation, Unread, WorktreeRelease,
+    BranchKept, CloseStep, HostCloseDispatch, KeptBranch, LaneOperation, Unread, WorktreeRelease,
 };
 use super::{Run, Target, fleet, lane_for_intent, launch_intent_of, pane_harness, read_intent};
 use crate::error::Result;
@@ -163,9 +163,11 @@ pub(super) fn stop_effect(
         // pane it ran in may hold another process now: the pane route reads
         // and stops what stands there by its own identity.
         ProcessRead::Gone => {
+            local_writer_ended(&mut operation, &lane);
             return close.by_pane(operation, None, json!({"identity": "gone"}));
         }
         ProcessRead::Stale { other } => {
+            local_writer_ended(&mut operation, &lane);
             return close.by_pane(
                 operation,
                 Some(&identity),
@@ -220,6 +222,13 @@ pub(super) fn stop_effect(
     }
 }
 
+/// A local guard protects the harness that can answer its pending ask.
+fn local_writer_ended(operation: &mut LaneOperation, lane: &Lane) {
+    if lane.host.is_none() {
+        operation.close_step_answered(CloseStep::Ask);
+    }
+}
+
 fn note_mail_unread(operation: &mut LaneOperation, observation: &mut Value, unread: &Unread) {
     operation.close_step_failed(
         CloseStep::Mail,
@@ -267,6 +276,7 @@ fn hosted_absent(operation: &mut LaneOperation, lane: &Lane, observation: &mut V
         CloseStep::Mail,
         CloseStep::Stop,
         CloseStep::Ownership,
+        CloseStep::Preserve,
         CloseStep::ProviderClose,
     ] {
         operation.close_step_answered(step);
@@ -321,13 +331,21 @@ fn hosted_teardown(
         }
     };
     match operation.host_close(lane, merged, landed, proof)? {
-        Ok(HostClosed::Closed { line }) => {
+        HostCloseDispatch::PreserveBlocked(cause) => {
+            operation.close_step_failed(
+                CloseStep::Preserve,
+                observation,
+                json!({"host_close": "failed", "cause": cause}),
+            );
+            Ok(false)
+        }
+        HostCloseDispatch::Provider(Ok(HostClosed::Closed { line })) => {
             operation.close_step_answered(CloseStep::ProviderClose);
             observation["host_close"] = json!(line);
             operation.set_mail_power(None)?;
             Ok(true)
         }
-        Ok(HostClosed::Refused { path, cause }) => {
+        HostCloseDispatch::Provider(Ok(HostClosed::Refused { path, cause })) => {
             operation.close_step_failed(
                 CloseStep::ProviderClose,
                 observation,
@@ -335,7 +353,7 @@ fn hosted_teardown(
             );
             Ok(false)
         }
-        Err(Asked::Failed(cause)) => {
+        HostCloseDispatch::Provider(Err(Asked::Failed(cause))) => {
             operation.close_step_failed(
                 CloseStep::ProviderClose,
                 observation,
@@ -343,7 +361,7 @@ fn hosted_teardown(
             );
             Ok(false)
         }
-        Err(Asked::Unknown(cause)) => {
+        HostCloseDispatch::Provider(Err(Asked::Unknown(cause))) => {
             operation.close_step_failed(
                 CloseStep::ProviderClose,
                 observation,
@@ -1078,6 +1096,7 @@ impl Close<'_> {
             // No addressable pane stands: the wake and validation runs are
             // what remains to end.
             None => {
+                local_writer_ended(&mut operation, self.lane);
                 observation["observed"] = json!("unrecorded");
                 count(&mut operation, &mut observation)?;
                 if self.wake_held(&mut operation, &mut observation)? {
@@ -1086,6 +1105,7 @@ impl Close<'_> {
                 return self.finish(operation, observation);
             }
             Some(Observed::Gone { cause }) => {
+                local_writer_ended(&mut operation, self.lane);
                 observation["observed"] = json!("gone");
                 observation["cause"] = json!(cause);
                 count(&mut operation, &mut observation)?;
@@ -1107,6 +1127,7 @@ impl Close<'_> {
             Reading::Live(pid) => pid,
             // The pane went between the two reads.
             Reading::Gone => {
+                local_writer_ended(&mut operation, self.lane);
                 observation["observed"] = json!("gone");
                 count(&mut operation, &mut observation)?;
                 if self.wake_held(&mut operation, &mut observation)? {
@@ -1179,6 +1200,7 @@ impl Close<'_> {
             | ProcessReading::HarnessUp
             | ProcessReading::ForegroundShell { .. }
             | ProcessReading::ForegroundOther { .. } => {
+                local_writer_ended(&mut operation, self.lane);
                 if self.wake_held(&mut operation, &mut observation)? {
                     return Ok(self.hold(operation, observation));
                 }
@@ -1432,7 +1454,10 @@ pub(super) fn reconcile_close(
     let pane = |operation: &mut LaneOperation, observation: &mut Value| -> Result<bool> {
         let (word, cause, judged) = match operation.engine().observe_target_pane(overseer)? {
             None => ("unrecorded", None, true),
-            Some(Observed::Gone { cause }) => ("gone", Some(cause), true),
+            Some(Observed::Gone { cause }) => {
+                local_writer_ended(operation, &lane);
+                ("gone", Some(cause), true)
+            }
             Some(Observed::Present(_)) => ("present", None, false),
             Some(Observed::Unobservable { cause }) => ("unobservable", Some(cause), false),
         };
@@ -1511,6 +1536,7 @@ pub(super) fn reconcile_close(
             // The recorded process ended: confirmed gone when the pid holds
             // nothing, a reused pid when it holds another process.
             ProcessRead::Gone => {
+                local_writer_ended(&mut operation, &lane);
                 let mut observation = json!({"identity": "gone"});
                 if pane(&mut operation, &mut observation)? {
                     settled(operation, observation)
@@ -1519,6 +1545,7 @@ pub(super) fn reconcile_close(
                 }
             }
             ProcessRead::Stale { other } => {
+                local_writer_ended(&mut operation, &lane);
                 let mut observation = json!({
                     "identity": "stale",
                     "observed_start": other.start,

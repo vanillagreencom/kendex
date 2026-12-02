@@ -605,6 +605,7 @@ pub(super) enum CloseStep {
     Mail,
     Stop,
     Ownership,
+    Preserve,
     ProviderClose,
     List,
 }
@@ -613,88 +614,203 @@ pub(super) enum CloseStep {
 struct CloseFailures(BTreeMap<CloseStep, Map<String, Value>>);
 
 impl CloseFailures {
-    fn read(prior: Option<&Value>) -> Result<Self> {
+    fn read(prior: Option<&Value>, done: bool) -> Result<Self> {
         let Some(prior) = prior else {
             return Ok(Self::default());
         };
         if let Some(failures) = prior.get("close_failures") {
             return Ok(Self(serde_json::from_value(failures.clone())?));
         }
-        // Older records have one flat cause. Only import a receipt where
-        // its own marker identifies it, including the list's legacy alias.
+        let cause = prior["cause"].as_str();
+        let ask_refused = match cause {
+            Some("ask-unanswered") => prior["ask"].is_string(),
+            Some("ask-check-failed") => prior["detail"].is_string(),
+            _ => false,
+        };
+        let ask = prior["mail_guard_refusal"].is_string() || ask_refused;
+        let unread = prior["mail"] == "unread" || prior["mail_read"] == "unread";
+        let done_stop = done
+            && matches!(
+                cause,
+                Some("harness-unrecorded" | "host-status-unsupported" | "host-stop-unsupported")
+            );
+        let stop = done_stop
+            || matches!(
+                prior["host_stop"].as_str(),
+                Some(
+                    "stop-failed"
+                        | "host-busy"
+                        | "exit-timeout"
+                        | "pane-read-failed"
+                        | "harness-unreadable"
+                )
+            );
+        let close = match prior["host_close"].as_str() {
+            Some("refused" | "failed" | "unanswered") => Some(CloseStep::ProviderClose),
+            Some("capabilities-unread" | "ownership-unread") => Some(CloseStep::Ownership),
+            _ => None,
+        };
+        // Shipped replies could keep a provider marker and path while a
+        // failed drain supplied the one flat cause. Recover only the cause
+        // whose producer the record identifies.
+        let cause_owner = match cause {
+            Some(_) if prior["host_close"] == "list-unread" => None,
+            Some(_) if ask && matches!(cause, Some("ask-unanswered" | "ask-check-failed")) => {
+                Some(CloseStep::Ask)
+            }
+            Some(cause)
+                if unread
+                    && (cause.starts_with("mail-read-failed ")
+                        || cause.starts_with("host-busy step=")) =>
+            {
+                Some(if ask { CloseStep::Ask } else { CloseStep::Mail })
+            }
+            Some(_) if done_stop => Some(CloseStep::Stop),
+            Some(cause)
+                if prior["host_close"] == "failed"
+                    && (cause.starts_with("host-preserve-branch-unsupported ")
+                        || cause.starts_with("host-preserve-branch-unread ")
+                        || cause.starts_with("host-capabilities-unread ")) =>
+            {
+                Some(CloseStep::Preserve)
+            }
+            Some(_)
+                if !(ask
+                    || unread
+                    || stop
+                    || prior["reconcile"] == "close" && prior["observed"].is_string()) =>
+            {
+                close
+            }
+            Some(_)
+                if stop
+                    && !ask
+                    && !unread
+                    && close.is_none()
+                    && prior["host_stop"] != "host-busy" =>
+            {
+                Some(CloseStep::Stop)
+            }
+            _ => None,
+        };
         let mut failures: BTreeMap<CloseStep, Map<String, Value>> = BTreeMap::new();
-        let list_alias = prior["host_close"] == "list-unread";
         let mut copy = |step, keys: &[&str]| {
-            let fields = keys
+            let mut fields: Map<_, _> = keys
                 .iter()
-                .filter(|&&key| key != "cause" || !list_alias)
-                .filter_map(|&key| prior.get(key).map(|value| (key.to_owned(), value.clone())))
+                .filter_map(|&key| {
+                    prior
+                        .get(key)
+                        .filter(|value| !value.is_null())
+                        .map(|value| (key.to_owned(), value.clone()))
+                })
                 .collect();
+            if cause_owner == Some(step)
+                && let Some(cause) = cause
+            {
+                fields.insert("cause".to_owned(), json!(cause));
+            }
             failures.insert(step, fields);
         };
-        if prior.get("mail_guard_refusal").is_some()
-            || matches!(
-                prior["cause"].as_str(),
-                Some("ask-unanswered" | "ask-check-failed")
-            )
-        {
-            copy(
-                CloseStep::Ask,
-                &[
-                    "mail_guard_refusal",
-                    "ask",
-                    "mail_step",
-                    "mail_detail",
-                    "detail",
-                    "cause",
-                ],
-            );
-        } else if prior["mail"] == "unread" || prior["mail_read"] == "unread" {
-            copy(CloseStep::Mail, &["cause"]);
+        if ask {
+            let keys: &[&str] = if cause == Some("ask-check-failed") {
+                &["detail"]
+            } else {
+                &["mail_guard_refusal", "ask", "mail_step", "mail_detail"]
+            };
+            copy(CloseStep::Ask, keys);
+        } else if unread {
+            copy(CloseStep::Mail, &[]);
         }
-        if matches!(
-            prior["host_stop"].as_str(),
-            Some(
-                "stop-failed"
-                    | "host-busy"
-                    | "exit-timeout"
-                    | "pane-read-failed"
-                    | "harness-unreadable"
-            )
-        ) {
-            copy(
-                CloseStep::Stop,
-                &[
-                    "host_stop",
-                    "status",
-                    "detail",
-                    "step",
-                    "processes",
-                    "cause",
-                ],
-            );
+        if stop {
+            let keys: &[&str] = if cause == Some("ask-check-failed") {
+                &["host_stop", "status", "step", "processes"]
+            } else {
+                &["host_stop", "status", "detail", "step", "processes"]
+            };
+            copy(CloseStep::Stop, keys);
         }
-        match prior["host_close"].as_str() {
-            Some("refused" | "failed" | "unanswered") => {
-                copy(CloseStep::ProviderClose, &["host_close", "path", "cause"]);
-            }
-            Some("capabilities-unread" | "ownership-unread") => {
-                copy(CloseStep::Ownership, &["host_close", "cause"]);
-            }
-            _ => {}
+        if cause_owner == Some(CloseStep::Preserve) {
+            copy(CloseStep::Preserve, &["host_close"]);
+        } else if let Some(step) = close {
+            copy(step, &["host_close", "path"]);
         }
-        if prior.get("host_list_read").is_some() {
+        if prior["host_list_read"].is_string() {
             copy(CloseStep::List, &["host_list_read"]);
         }
-        let unread = prior["mail"] == "unread" || prior["mail_read"] == "unread";
-        if unread && let Some(fields) = failures.get_mut(&CloseStep::Ask) {
-            fields.insert("mail".to_owned(), json!("unread"));
-        }
-        if let Some(fields) = failures.get_mut(&CloseStep::Mail) {
+        if unread
+            && let Some(fields) =
+                failures.get_mut(&if ask { CloseStep::Ask } else { CloseStep::Mail })
+        {
             fields.insert("mail".to_owned(), json!("unread"));
         }
         Ok(Self(failures))
     }
+
+    /// The flat reply can carry a step only if all its diagnostic fields
+    /// belong together. A saved mailbox is payload and can accompany an
+    /// unread marker. Engine and lane causes are already on the outcome.
+    fn project(&self, observation: &Value, outcome: &mut EffectOutcome) {
+        if self.0.is_empty() || observation["lane"] == "moved" {
+            return;
+        }
+        let reconcile_cause = observation
+            .get("cause")
+            .and_then(Value::as_str)
+            .filter(|_| observation["reconcile"] == "close");
+        let saved_mail = observation["mail"].is_object();
+        let mut cause_taken = outcome.notes("cause") && reconcile_cause.is_none();
+        for (step, fields) in &self.0 {
+            let coupled_cause = match step {
+                CloseStep::List => false,
+                CloseStep::Stop => {
+                    fields.get("host_stop").and_then(Value::as_str) != Some(hosted::BUSY)
+                }
+                CloseStep::Ask
+                | CloseStep::Mail
+                | CloseStep::Ownership
+                | CloseStep::Preserve
+                | CloseStep::ProviderClose => true,
+            };
+            if (coupled_cause
+                && (cause_taken || (reconcile_cause.is_some() && !fields.contains_key("cause"))))
+                || fields.keys().any(|key| {
+                    key != "cause" && !(key == "mail" && saved_mail) && outcome.notes(key)
+                })
+            {
+                continue;
+            }
+            cause_taken |= coupled_cause;
+            for (key, value) in fields {
+                if key == "cause"
+                    && let Some(cause) = reconcile_cause
+                {
+                    outcome.annotate("reconcile_cause", json!(cause));
+                }
+                if key == "mail" && saved_mail {
+                    outcome.annotate("mail_read", value.clone());
+                } else {
+                    outcome.annotate(key, value.clone());
+                }
+            }
+        }
+        if !cause_taken
+            && !outcome.notes("cause")
+            && !outcome.notes("host_close")
+            && let Some(cause) = self
+                .0
+                .get(&CloseStep::List)
+                .and_then(|list| list.get("host_list_read"))
+        {
+            outcome.annotate("cause", cause.clone());
+            outcome.annotate("host_close", json!("list-unread"));
+        }
+        outcome.annotate("close_failures", json!(self.0));
+    }
+}
+
+pub(super) enum HostCloseDispatch {
+    PreserveBlocked(String),
+    Provider(std::result::Result<hosted::HostClosed, hosted::Asked>),
 }
 
 /// A lane's close: the engine handle, owned by value, and the lane set.
@@ -723,12 +839,12 @@ impl<'a> LaneOperation<'a> {
         lane: &Lane,
     ) -> Result<LaneOperation<'a>> {
         let members = LaneMembers::of(run.engine.path, intent)?;
-        let bootstrap = if members
+        let done = members
             .close
             .as_ref()
             .and_then(CloseGround::done_sandbox)
-            .is_some()
-        {
+            .is_some();
+        let bootstrap = if done {
             // The settled lane no longer owes a window or any local process.
             Bootstrap::Launch {
                 launch: None,
@@ -752,7 +868,7 @@ impl<'a> LaneOperation<'a> {
             while_owner: intent.owner.clone(),
             reads: CloseReads::default(),
             prior: intent.observation.clone(),
-            failures: CloseFailures::read(intent.observation.as_ref())?,
+            failures: CloseFailures::read(intent.observation.as_ref(), done)?,
         };
         if owed {
             operation.add(LaneObligation::Validation)?;
@@ -1328,17 +1444,15 @@ impl<'a> LaneOperation<'a> {
     }
 
     /// The provider's close of a hosted lane's sandbox (its `close --item
-    /// ITEM [--merged]`), signalled before it runs: what it answered,
-    /// or `Err` with the cause of a close that refused at the dispatcher or
-    /// gave no answer.
+    /// ITEM [--merged]`), signalled before it runs. The preservation
+    /// prerequisite can refuse before the provider close is dispatched.
     pub(super) fn host_close(
         &mut self,
         lane: &Lane,
         merged: bool,
         landed: bool,
         proof: Option<&crate::watch::hosted::SandboxProof>,
-    ) -> Result<std::result::Result<crate::watch::hosted::HostClosed, crate::watch::hosted::Asked>>
-    {
+    ) -> Result<HostCloseDispatch> {
         use crate::watch::hosted;
         let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
         let host = hosted::host_of(lane);
@@ -1361,29 +1475,30 @@ impl<'a> LaneOperation<'a> {
                     Ok(_) => match self.sandbox(lane) {
                         Ok(None) => false,
                         Ok(Some(sandbox)) => {
-                            return Ok(Err(hosted::Asked::Failed(format!(
+                            return Ok(HostCloseDispatch::PreserveBlocked(format!(
                                 "host-preserve-branch-unsupported item={} sandbox={}",
                                 lane.item, sandbox.state
-                            ))));
+                            )));
                         }
                         Err(cause) => {
-                            return Ok(Err(hosted::Asked::Failed(format!(
+                            return Ok(HostCloseDispatch::PreserveBlocked(format!(
                                 "host-preserve-branch-unread item={} cause={cause}",
                                 lane.item
-                            ))));
+                            )));
                         }
                     },
-                    Err(cause) => return Ok(Err(hosted::Asked::Failed(cause))),
+                    Err(cause) => return Ok(HostCloseDispatch::PreserveBlocked(cause)),
                 },
             }
         } else {
             false
         };
+        self.close_step_answered(CloseStep::Preserve);
         let _signalled = self.engine.signal()?;
         self.reads.invalidate_sandbox();
-        Ok(hosted::close(
+        Ok(HostCloseDispatch::Provider(hosted::close(
             &scripts, host, &lane.item, merged, preserve, proof,
-        ))
+        )))
     }
 
     pub(super) fn host_status(
@@ -1496,43 +1611,11 @@ impl<'a> LaneOperation<'a> {
         ))
     }
 
-    /// Retain unresolved step receipts, then project their legacy flat fields.
-    /// A fresh action keeps its primary cause. A reconcile's pane diagnosis
-    /// remains separate when a close step already owns the primary cause.
-    fn retain_close_observation(&self, mut observation: Value, held: bool) -> Value {
-        if held && observation["lane"] != "moved" {
-            if self
-                .failures
-                .0
-                .values()
-                .any(|fields| fields.get("cause").is_some_and(|cause| !cause.is_null()))
-                && observation["reconcile"] == "close"
-                && let Some(cause) = observation
-                    .as_object_mut()
-                    .and_then(|fields| fields.remove("cause"))
-                && !cause.is_null()
-            {
-                observation["reconcile_cause"] = cause;
-            }
-            for (step, fields) in &self.failures.0 {
-                // The hosted watch decodes host_close together with cause.
-                // Project that pair only when both describe the same reply.
-                if matches!(step, CloseStep::ProviderClose | CloseStep::Ownership)
-                    && !observation["cause"].is_null()
-                    && fields.get("cause") != observation.get("cause")
-                {
-                    continue;
-                }
-                for (key, value) in fields {
-                    if observation[key].is_null() {
-                        observation[key] = value.clone();
-                    }
-                }
-            }
-            if !self.failures.0.is_empty() {
-                observation["close_failures"] = json!(self.failures.0);
-            }
-        }
+    fn retain_close_observation(
+        self,
+        mut observation: Value,
+        close: impl FnOnce(Operation<'a>, Value) -> EffectOutcome,
+    ) -> EffectOutcome {
         if let Some(prior) = &self.prior {
             for key in ["archive", "mail"] {
                 if let Some(value) = prior
@@ -1554,55 +1637,37 @@ impl<'a> LaneOperation<'a> {
                 observation["mail_power_restore"] = cause.clone();
             }
         }
-        if let Some(cause) = observation.get("host_list_read")
-            && observation["cause"].is_null()
-        {
-            observation["cause"] = cause.clone();
-            if observation["host_close"].is_null() {
-                observation["host_close"] = json!("list-unread");
-            }
+        let LaneOperation {
+            engine,
+            lane,
+            failures,
+            ..
+        } = self;
+        let mut outcome = close(engine, observation.clone());
+        note_cause(&mut outcome, lane.cause());
+        if !outcome.ended() {
+            failures.project(&observation, &mut outcome);
         }
-        observation
+        outcome
     }
 
     pub(super) fn settle(self, word: Word, observation: Value) -> EffectOutcome {
         if self.lane.settled().is_none() {
             return self.hold(observation);
         }
-        // A pane or process can still stand in the engine's own set.
-        let held = (!self.failures.0.is_empty())
-            .then(|| self.retain_close_observation(observation.clone(), true));
-        let observation = self.retain_close_observation(observation, false);
-        let LaneOperation { engine, lane, .. } = self;
-        let mut outcome = engine.settle(word, observation);
-        if !outcome.ended()
-            && let Some(Value::Object(held)) = held
-        {
-            for (key, value) in held {
-                outcome.annotate(&key, value);
-            }
-        }
-        note_cause(&mut outcome, lane.cause());
-        outcome
+        self.retain_close_observation(observation, |engine, observation| {
+            engine.settle(word, observation)
+        })
     }
 
-    /// Nothing ends here: the intent stays open with what stands in both
-    /// sets.
     pub(super) fn hold(self, observation: Value) -> EffectOutcome {
-        let observation = self.retain_close_observation(observation, true);
-        let LaneOperation { engine, lane, .. } = self;
-        let mut outcome = engine.hold(observation);
-        note_cause(&mut outcome, lane.cause());
-        outcome
+        self.retain_close_observation(observation, Operation::hold)
     }
 
-    /// A refusal with `cause` where the engine's record says nothing was
-    /// signalled, which every lane act writes first, else the same cause
-    /// held with everything standing.
-    pub(super) fn refuse(self, cause: &str, mut observation: Value) -> EffectOutcome {
-        observation["cause"] = json!(cause);
-        let observation = self.retain_close_observation(observation, self.engine.signalled());
-        self.engine.refuse(cause, observation)
+    pub(super) fn refuse(self, cause: &str, observation: Value) -> EffectOutcome {
+        self.retain_close_observation(observation, |engine, observation| {
+            engine.refuse(cause, observation)
+        })
     }
 }
 
@@ -2021,6 +2086,50 @@ mod tests {
             nonce: 77,
             owner: None,
         }
+    }
+
+    #[test]
+    fn a_held_window_close_keeps_its_engine_cause_beside_a_previous_list_failure() {
+        let w = Detached::new();
+        let env = env();
+        let run = super::super::Run {
+            close_reads: CloseReads::default(),
+            engine: super::super::engine_run(
+                &w.path,
+                &w.settings,
+                w.reach(),
+                &env,
+                Locking::FLOCK,
+                &agent_runtime::clock::SystemClock,
+            ),
+            settings: &w.settings,
+        };
+        let mut lane = w.lane();
+        // The test's own process is alive but does not answer as a pane server.
+        lane.launch = Some(launch(
+            Some("%1"),
+            Some(u64::from(std::process::id())),
+            None,
+            None,
+        ));
+        let mut intent = w.intent();
+        intent.observation = Some(json!({"host_list_read": "list exit=1 prior failure"}));
+        let mut close = LaneOperation::open_close(&run, &intent, &lane).unwrap();
+        assert!(matches!(
+            close.engine().close_target_window(None).unwrap(),
+            agent_runtime::effects::WindowClose::Unobservable {
+                cause: "server-unreachable"
+            }
+        ));
+        let outcome = close.settle(Word::Confirmed, json!({}));
+        assert!(!outcome.ended());
+        let observation = outcome.wire("orch-runtime").observation.unwrap();
+        assert_eq!(observation["cause"], "pane-close:server-unreachable");
+        assert_eq!(
+            observation["close_failures"]["list"]["host_list_read"],
+            "list exit=1 prior failure"
+        );
+        assert!(observation["host_close"].is_null());
     }
 
     /// A detached close reads the lane's pending asks through the mailbox

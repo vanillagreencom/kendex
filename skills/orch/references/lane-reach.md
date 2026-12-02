@@ -141,7 +141,7 @@ A close held before the provider's close because the box did not read answers `u
 - `host-busy step=[STEP]`, which a retry clears.
 - `mail-read-failed` with the read's cause.
 
-While a close is held, `result.observation.close_failures` keeps outstanding failures by step. Read `ask`, `mail`, `stop`, `ownership`, `provider-close` and `list` for the fields from each failed step. An answer or discharge clears the previous failure for that step. When a reconciliation reads another cause alongside a close failure, `result.observation.reconcile_cause` records the reconciliation cause.
+While a close is held, `close_failures` in its observation keeps outstanding failures by step. Read `ask`, `mail`, `stop`, `ownership`, `preserve`, `provider-close` and `list` for the fields from each failed step. A step replaces its previous failure when it answers again and clears it on success or discharge. A provider list failure appears in `close_failures.list.host_list_read`. When a held reconciliation has its own cause and reports a retained close-step cause in `cause`, it records its own cause in `reconcile_cause`. For direct `reconcile --fleet`, read `result.reconciled[].report.intent.observation`.
 
 A full close supersedes a parked relaunch held at an unanswered `start`. A host with both capabilities takes the ownership read described above. If the close stays held, resolve its recorded cause and retry the same close. A park or a close whose read of the lane's unanswered asks fails refuses with the same keys.
 
