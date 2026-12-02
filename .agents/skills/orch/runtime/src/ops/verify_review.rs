@@ -859,7 +859,7 @@ impl Gate<'_> {
         // retry, claimed in the same write, so no second POST follows.
         let mut retry = None;
         let request = if let Some(cause) = ineligible {
-            self.eligibility_fallback(cause)
+            self.fallback_record(cause)
         } else {
             let reviews = self.reviews()?.clone();
             let work = self.work()?.is_some();
@@ -923,16 +923,16 @@ impl Gate<'_> {
         Ok(claimed)
     }
 
-    fn eligibility_fallback(&self, cause: &str) -> RequestRecord {
+    fn fallback_record(&self, cause: &str) -> RequestRecord {
         let reason = self.quick_reason.as_deref().filter(|_| cause == QUICK);
         RequestRecord::new(FALLBACK, reason, Some(cause), None)
     }
 
-    /// An eligibility fallback replaces the request this call reconciled.
+    /// A fallback replaces the request this call reconciled.
     /// The same write owes its notice, including after vanished work.
     fn replace_with_fallback(&mut self, request: &RequestRecord, cause: &str) -> Step<HeadRecord> {
         let owed = self.notice_for(cause, None);
-        let fallback = self.eligibility_fallback(cause);
+        let fallback = self.fallback_record(cause);
         let path = self.path;
         let (head, now) = self.update_head(|standing| {
             let mut head = standing.ok_or_else(|| shape(path, "heads"))?;
@@ -949,7 +949,8 @@ impl Gate<'_> {
 
     /// A standing `requested`, or an `existing-run` that stood for one, read
     /// against GitHub's record of it: Copilot's work in flight, the pending
-    /// request among it, or a Copilot review on the head confirms it. Work
+    /// request among it, or a Copilot review on the head confirms it. If an
+    /// existing run ended with a no-files review, record that fallback. Work
     /// that ended with no review of the head, its check completed or
     /// cancelled or the request removed, confirms nothing: an
     /// `existing-run` is claimed as `requested` and sent, a `requested` is
@@ -968,8 +969,17 @@ impl Gate<'_> {
             return Ok(head);
         }
         let reviews = self.reviews()?.clone();
-        let landed = self.work()?.is_some() || reviews.latest.is_some() || reviews.any_non_error;
-        if landed {
+        let work = self.work()?.is_some();
+        if !work
+            && request.stood_for_run()
+            && reviews
+                .latest
+                .as_ref()
+                .is_some_and(|latest| latest.no_files)
+        {
+            return self.replace_with_fallback(&request, "no-files");
+        }
+        if work || reviews.latest.is_some() || reviews.any_non_error {
             return Ok(head);
         }
         let eligible = match self.eligible()? {
