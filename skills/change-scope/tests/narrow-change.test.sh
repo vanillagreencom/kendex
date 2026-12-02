@@ -249,7 +249,7 @@ an inventory entry whose hash changed stays excluded|class=standard measured=tru
 an inventory that unlists a path the diff edits is excluded|class=standard measured=true cause=excluded-path|edited-unlisted
 a prose schema document takes the trivial rule|class=trivial measured=true cause=documentation-paths|skills/orch/schemas/state.md=12
 a package README takes the trivial rule|class=trivial measured=true cause=documentation-paths|skills/review-gate/README.md=12
-a package suite measures as test lines|class=micro measured=true cause=production-within-micro|skills/review-gate/tests/gate.test.sh=200
+a package suite measures as test lines|class=micro measured=true cause=production-within-micro|skills/github-repository-settings/tests/settings-parsing.test.sh=200
 a package reference takes the trivial rule|class=trivial measured=true cause=documentation-paths|skills/preflight/references/lanes.md=12
 a hook suite measures as test lines|class=micro measured=true cause=production-within-micro|hooks/tests/guard.test.sh=200
 a hook package's markdown takes the trivial rule|class=trivial measured=true cause=documentation-paths|hooks/README.md=12

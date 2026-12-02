@@ -6,7 +6,7 @@
 # Inputs: skills/github/, skills/github-repository-settings/scripts/,
 # skills/github-repository-settings/SKILL.md, skills/github-repository-settings/schemas/renders.md,
 # skills/github-repository-settings/schemas/repo-toml.md,
-# skills/review-gate/scripts/lib/settings.sh, skills/review-gate/scripts/lib/diagnostics.sh.
+# skills/github-repository-settings/tests/lib/.
 set -euo pipefail
 REAL_KENDEX=""
 # Check the runner requirement before sandbox.sh clears consumer settings.
@@ -18,7 +18,6 @@ if ! REAL_KENDEX="$(command -v kendex)"; then
 fi
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REFRESH_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SKILL_DIR="$REFRESH_DIR/../skills/review-gate"
 TMP="$(mktemp -d)" || { echo 'refresh-consumer: scratch=mktemp-failed' >&2; exit 1; }
 [[ -d $TMP && ! -L $TMP ]] || { echo "refresh-consumer: scratch=not-a-directory value=[$TMP]" >&2; exit 1; }
 TMP="$(cd -- "$TMP" && pwd -P)" || { echo 'refresh-consumer: scratch=resolve-failed' >&2; exit 1; }
@@ -30,7 +29,8 @@ done
 unset inherited
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 . "$TEST_DIR/lib/refresh-fixture.sh"
-cp -R "$SKILL_DIR/../github" "$PRISTINE/.agents/skills/github"
+cp -R "$SKILLS_DIR/github" "$PRISTINE/.agents/skills/github"
+link_release_skill "$PRISTINE" github
 commit "$PRISTINE"
 if python3 - "$REFRESH_DIR/refresh-consumer.sh" "$TMP" <<'SOURCE_CASES'
 import copy, json, os, pathlib, re, subprocess, sys
@@ -411,13 +411,6 @@ case "$1" in
       done <.fixture-render-removes
     fi
     if [ -f .fixture-render-lock ]; then cp .fixture-render-lock .kendex-lock.json; fi
-    if [ -f .fixture-render-retired-settings ]; then
-      path="$(cat .fixture-render-retired-path)"
-      mkdir -p "$(dirname "$path")"
-      cp .fixture-render-retired-settings "$path"
-      jq --arg path "$path" '. + [$path] | sort' .kendex-generated.json >inventory-next
-      mv inventory-next .kendex-generated.json
-    fi
     if [ -f "$TEST_STATE/classifier-proof" ]; then
       mkdir -p .agents/skills/probe
       printf 'a gained render\n' >.agents/skills/probe/SKILL.md
@@ -433,9 +426,10 @@ case "$1" in
       cp -R "$TEST_REFRESH_BOT" .agents/skills/github-repository-settings
     fi
     if [ -n "${TEST_HOSTILE:-}" ]; then
-      for path in adopt-refresh.sh validate-standard.sh lib/diagnostics.sh lib/settings.sh lib/standard.sh; do
-        if [ "$path" = adopt-refresh.sh ]; then target="refresh/$path"
-        else target=".agents/skills/review-gate/scripts/$path"; fi
+      settings_scripts=.agents/skills/github-repository-settings/scripts
+      mkdir -p "$settings_scripts/lib"
+      for target in refresh/adopt-refresh.sh "$settings_scripts/validate-standard.sh" \
+        "$settings_scripts/lib/"{diagnostics,settings,standard}.sh; do
         printf '#!/usr/bin/env bash\nprintf "executed=%%s\\n" "$0" >>"$TEST_STATE/hostile"\nexit 89\n' >"$target"
       done
     fi
@@ -571,6 +565,7 @@ mkdir -p "$repo/.agents/skills/harness-ci/scripts"
 # the release tree holds under the commit-guards package.
 mkdir -p "$repo/.agents/skills/commit-guards/scripts"
 cp -R "$REFRESH_DIR/../skills/commit-guards/scripts/lib" "$repo/.agents/skills/commit-guards/scripts/lib"
+link_release_skill "$repo" commit-guards
 cat >"$TMP/stub-change-class" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -948,7 +943,7 @@ if [ "$RC" -eq 0 ] && [ "$first" = "$second" ] && [ "$(wc -l <"$TMP/state/create
 # GitHub's visible head can lag the push. Its merge command can also succeed
 # without arming the pull request. Keep those service outcomes independent.
 cp "$runner" "$TMP/arm-runner"
-arm_helper="${runner%/*}/../skills/review-gate/scripts/lib/arm-published-head.sh"
+arm_helper="${runner%/*}/lib/arm-published-head.sh"
 cp "$arm_helper" "$TMP/arm-helper"
 printf '%s\n' "$second" >"$TMP/state/old-head"
 for row in \
@@ -1725,12 +1720,10 @@ for row in \
 done
 # A report that cannot read the retired list stops before publication or
 # merge changes.
-cp "$repo/.kendex-generated.json" "$TMP/settings-inventory"
 for mode in refusal refusal-control; do
   reset_default
   cp "$TMP/stale-runner" "$runner"
-  rm -f -- "${repo:?}/.agents/skills/review-gate/retired-settings.json"
-  jq '. + [".agents/skills/review-gate/retired-settings.json"]' "$TMP/settings-inventory" >"$repo/.kendex-generated.json"
+  rm -f -- "${repo:?}/refresh/retired-settings.json"
   if [ "$mode" = refusal-control ]; then
     file_edit "$repo" refresh/refresh-consumer.sh 1 \
       'refresh-error=settings-report' '/refresh-error=settings-report/{n;s/exit 1/: # exit 1/;}'
@@ -1750,8 +1743,7 @@ for mode in refusal refusal-control; do
 done
 reset_default
 cp "$TMP/stale-runner" "$runner"
-cp "$TMP/settings-inventory" "$repo/.kendex-generated.json"
-cp "$SKILL_DIR/retired-settings.json" "$repo/.agents/skills/review-gate/retired-settings.json"
+cp "$REFRESH_DIR/retired-settings.json" "$repo/refresh/retired-settings.json"
 cp "$TMP/models-settings" "$repo/kendex.settings.toml"
 commit "$repo"
 git -C "$repo" push -q origin main
@@ -1791,29 +1783,17 @@ git -C "$CATALOG" commit -qm 'Catalog entries accumulated over a long catch-up i
 catalog_catchup="$(git -C "$CATALOG" rev-parse HEAD)"
 
 saved_runner="$runner"
-for report_case in pull landed legacy catch-up; do
+for report_case in pull landed catch-up; do
   reset_default
   route=pull
   catalog_tip="$catalog_after"
-  retired_key=RENDER_ONLY_RETIRED_KEY
-  rendered_path=.agents/skills/review-gate/retired-settings.json
+  retired_key=PR_REVIEW_GATE
   case "$report_case" in
-    landed)
-      route=landed
-      rendered_path=.claude/skills/review-gate/retired-settings.json ;;
-    legacy) retired_key=PR_REVIEW_GATE ;;
+    landed) route=landed ;;
     catch-up) catalog_tip="$catalog_catchup" ;;
   esac
   printf 'schema = 7\n[sources.kendex]\nrepo = "vanillagreencom/kendex"\n' >"$repo/kendex.toml"
   printf '[env]\n%s = "on"\n' "$retired_key" >"$repo/kendex.settings.toml"
-  if [ "$report_case" = legacy ]; then
-    # A pinned pre-list review-gate still emits its skill tree.
-    rm -f -- "$repo/.agents/skills/review-gate/retired-settings.json" \
-      "$repo/.fixture-render-retired-settings" "$repo/.fixture-render-retired-path"
-  else
-    printf '%s\n' "$rendered_path" >"$repo/.fixture-render-retired-path"
-    jq '.keys += ["RENDER_ONLY_RETIRED_KEY"]' "$SKILL_DIR/retired-settings.json" >"$repo/.fixture-render-retired-settings"
-  fi
   for record in ".kendex-lock.json:$catalog_before" ".fixture-render-lock:$catalog_tip"; do
     jq -cn --arg commit "${record#*:}" \
       '{version:12,installations:{},entries:{},sources:{kendex:{repo:"VanillaGreenCom/kendex",commit:$commit}}}' \
@@ -1909,8 +1889,7 @@ for report_case in pull landed legacy catch-up; do
 done
 runner="$saved_runner"
 reset_default
-rm -f -- "$repo/.fixture-render-retired-settings" "$repo/.fixture-render-retired-path" "$repo/.fixture-render-lock" "$repo/.kendex-lock.json" "$repo/kendex.toml"
-cp "$SKILL_DIR/retired-settings.json" "$repo/.agents/skills/review-gate/retired-settings.json"
+rm -f -- "$repo/.fixture-render-lock" "$repo/.kendex-lock.json" "$repo/kendex.toml"
 cp "$TMP/models-settings" "$repo/kendex.settings.toml"
 commit "$repo"
 git -C "$repo" push -q origin main
@@ -2219,7 +2198,7 @@ MEASURED=true; CLASS_EXIT=0; CLASS_REASON='cause=renders-match-their-sources'
 # through the runner.
 cp "$repo/.agents/skills/harness-ci/scripts/change-class" "$TMP/class-double"
 cp "$repo/.kendex-generated.json" "$TMP/class-inventory"
-cp -R "$SKILL_DIR/../harness-ci/." "$repo/.agents/skills/harness-ci/"
+cp -R "$SKILLS_DIR/harness-ci/." "$repo/.agents/skills/harness-ci/"
 cp "$repo/.agents/skills/harness-ci/scripts/change-class" "$TMP/class-proof-script"
 cp "$repo/.agents/skills/change-scope/scripts/change-scope" "$TMP/class-proof-scope"
 printf '[".kendex-generated.json","rendered.txt"]\n' >"$repo/.kendex-generated.json"
@@ -2280,15 +2259,17 @@ reset_default
 mkdir -p "$TMP/judging-release/skills"
 cp -R "$PRISTINE/.agents/skills/github" "$TMP/judging-release/skills/github"
 cp -R "$REFRESH_DIR" "$TMP/judging-release/refresh"
-cp -R "$SKILL_DIR" "$TMP/judging-release/skills/review-gate"
-cp -R "$SKILL_DIR/../harness-ci" "$TMP/judging-release/skills/harness-ci"
-cp -R "$SKILL_DIR/../change-scope" "$TMP/judging-release/skills/change-scope"
-cp -R "$SKILL_DIR/../orch" "$TMP/judging-release/skills/orch"
+cp -R "$SKILLS_DIR/github-repository-settings" "$TMP/judging-release/skills/github-repository-settings"
+cp -R "$SKILLS_DIR/harness-ci" "$TMP/judging-release/skills/harness-ci"
+cp -R "$SKILLS_DIR/change-scope" "$TMP/judging-release/skills/change-scope"
+cp -R "$SKILLS_DIR/orch" "$TMP/judging-release/skills/orch"
 printf '#!/usr/bin/env bash\nset -euo pipefail\n: >"$TEST_STATE/adopted"\n' >"$TMP/judging-release/refresh/adopt-refresh.sh"
 chmod +x "$TMP/judging-release/refresh/adopt-refresh.sh"
 cp "$TEST_DIR/fixtures/stale-change-class" "$repo/.agents/skills/harness-ci/scripts/change-class"
 chmod +x "$repo/.agents/skills/harness-ci/scripts/change-class"
-git -C "$SKILL_DIR" show a75766f9d:skills/review-gate/scripts/refresh-consumer.sh >"$repo/.agents/skills/review-gate/scripts/refresh-consumer.sh"
+historical_refresh_files a75766f9d "$TMP/retired-inline-source" skills/review-gate
+inline_package="$TMP/retired-inline-source/skills/review-gate"
+cp -R "$inline_package/scripts" "$inline_package/retired-settings.json" "$repo/.agents/skills/review-gate/"
 cp "$TMP/judging-release/refresh/adopt-refresh.sh" "$repo/.agents/skills/review-gate/scripts/adopt-refresh.sh"
 printf '[".github/copilot-instructions.md",".kendex-generated.json","rendered.txt"]\n' >"$repo/.kendex-generated.json"
 # This consumer installs no orch; the release runner reads orch from its own tree.
@@ -2589,7 +2570,7 @@ commit "$repo"
 git -C "$repo" push -q origin main
 git -C "$repo" worktree add --detach "$TMP/settings-trusted" HEAD
 runner="$TMP/settings-trusted/refresh/refresh-consumer.sh"
-release_settings="$TMP/settings-trusted/.agents/skills/review-gate/scripts/lib/settings.sh"
+release_settings="$TMP/settings-trusted/skills/github-repository-settings/scripts/lib/settings.sh"
 cp "$release_settings" "$TMP/boundary-settings"
 for command in tail sed; do
   real_command="$(command -v "$command")" || exit 1
@@ -2738,11 +2719,9 @@ copilot = true
 '
 printf 'schema = 7\n\n%s' "$bot_table" >"$repo/kendex.toml"
 cp "$TMP/stub-change-class" "$repo/.agents/skills/harness-ci/scripts/change-class"
-cp -R "$SKILL_DIR/../github-repository-settings" "$TMP/bot-release"
+cp -R "$SKILLS_DIR/github-repository-settings" "$TMP/bot-release"
 rm -rf -- "${TMP:?}/bot-release/tests"
 cp -R "$TMP/bot-release" "$repo/.agents/skills/github-repository-settings"
-mkdir -p "$repo/.agents/skills/review-gate/scripts/lib"
-cp "$SKILL_DIR/scripts/lib/"{settings,diagnostics}.sh "$repo/.agents/skills/review-gate/scripts/lib/"
 printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n' >"$repo/kendex.settings.toml"
 python3 - "$repo/.agents/skills/github-repository-settings/SKILL.md" <<'OLD_SPEC'
 from pathlib import Path
@@ -3181,7 +3160,8 @@ DISCARD_CONTROL
       commit "$repo"
       git -C "$repo" push -q origin main
     elif [ "$row" = baseline ]; then
-      git -C "$SKILL_DIR" show b315ac64:skills/review-gate/scripts/refresh-consumer.sh >"$runner"
+      historical_refresh_files b315ac64 "$TMP/legacy-runner" skills/review-gate/scripts
+      cp -R "$TMP/legacy-runner/skills/review-gate/scripts/." "$repo/refresh/"
       commit "$repo"
       git -C "$repo" push -q origin main
     fi
@@ -3304,7 +3284,6 @@ RECORD_CONTROL
   # row commits the render on the default branch, so nothing carries the
   # finding and verify's exit stands. The runner this change replaced stops
   # at verify with no pull request.
-  git -C "$SKILL_DIR" show a9a3f081d78d51c7e247bdf8eaddc6318a02d334:refresh/refresh-consumer.sh >"$TMP/unheld-runner"
   cp "$TMP/state/start-state.json" "$TMP/held-start-state.json"
   for row in new retained existing current before-control; do
     if [ "$row" = retained ]; then
@@ -3339,7 +3318,14 @@ RECORD_CONTROL
         done
       fi
       # The historical runner is committed, so it starts from a clean tree.
-      [ "$row" != before-control ] || cp "$TMP/unheld-runner" "$repo/refresh/refresh-consumer.sh"
+      if [ "$row" = before-control ]; then
+        historical_refresh_files a9a3f081d78d51c7e247bdf8eaddc6318a02d334 "$TMP/unheld-release" \
+          refresh/refresh-consumer.sh refresh/refresh-report.py refresh/lib skills/review-gate
+        cp -R "$TMP/unheld-release/refresh/." "$repo/refresh/"
+        unheld_package="$TMP/unheld-release/skills/review-gate"
+        cp -R "$unheld_package/scripts/lib" "$repo/.agents/skills/review-gate/scripts/"
+        cp "$unheld_package/retired-settings.json" "$repo/.agents/skills/review-gate/"
+      fi
       publish_real_fixture
       [ "$row" != existing ] || printf '1\n' >"$TMP/state/pr"
     fi

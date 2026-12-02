@@ -4,7 +4,7 @@
 # refresh/kendex-refresh.yml, skills/harness-ci/tests/lib/gh-eval.py.
 set -euo pipefail
 TEST_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-ROOT="$TEST_DIR/../../.."
+ROOT="$TEST_DIR/../.."
 
 python3 - "$ROOT" <<'PY'
 import contextlib

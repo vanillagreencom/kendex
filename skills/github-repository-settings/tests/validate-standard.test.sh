@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Inputs: scripts/, standard.json, ../review-gate/scripts/lib/settings.sh,
-# ../review-gate/scripts/lib/diagnostics.sh, ../review-gate/scripts/validate-standard.sh,
-# ../review-gate/tests/lib/. Exercises repository settings against GitHub fixtures.
+# Inputs: scripts/, standard.json, tests/lib/, ../review-gate/scripts/validate-standard.sh.
+# Exercises repository settings against GitHub fixtures and the supported forwarder.
 # validate-standard.sh against a fake GitHub: a repository matching the
 # standard reports every row ok, and each drifted element reports its own
 # row and no other. The whole verdict listing is compared, so a row that
@@ -31,11 +30,10 @@ REPORT="$SKILL/scripts/validate-standard.sh"
 LEGACY_REPORT="$TMP/review-gate/scripts/validate-standard.sh"
 BIN="$TMP/bin"
 BASE="$TMP/base"
-mkdir -p "$SKILL" "$TMP/review-gate/scripts/lib" "$BIN" "$BASE"
+mkdir -p "$SKILL" "$TMP/review-gate/scripts" "$BIN" "$BASE"
 cp -R "$SKILL_DIR/scripts" "$SKILL/scripts"
-cp "$REVIEW_GATE/scripts/lib/diagnostics.sh" "$REVIEW_GATE/scripts/lib/settings.sh" "$TMP/review-gate/scripts/lib/"
 cp "$REVIEW_GATE/scripts/validate-standard.sh" "$LEGACY_REPORT"
-. "$REVIEW_GATE/tests/lib/workflow-edit.sh"
+. "$TEST_DIR/lib/workflow-edit.sh"
 
 cat >"$SKILL/standard.json" <<'JSON'
 {
@@ -43,7 +41,7 @@ cat >"$SKILL/standard.json" <<'JSON'
   "gate_context": "Review gate"
 }
 JSON
-cp "$REVIEW_GATE/tests/lib/gh-shim.sh" "$BIN/gh"
+cp "$TEST_DIR/lib/gh-shim.sh" "$BIN/gh"
 chmod +x "$BIN/gh"
 
 # This suite's wrapper injects real gh diagnostics at the branch read only.
@@ -515,8 +513,8 @@ if [ "$CASE_MATCH" = false ] && [ "$RC" -eq 1 ] &&
 else bad "control: bypass reads that drop the selected private file" "$CASE_DIFF"; fi
 cp "$TMP/standard-lib.keep" "$SKILL/scripts/lib/standard.sh"
 # The control's shared reader ignores KENDEX_ENV_FILE and reads .env.local.
-cp "$TMP/review-gate/scripts/lib/settings.sh" "$TMP/settings-lib.keep"
-file_edit "$TMP/review-gate" scripts/lib/settings.sh 1 '^  file=.*rg_setting KENDEX_ENV_FILE' \
+cp "$SKILL/scripts/lib/settings.sh" "$TMP/settings-lib.keep"
+file_edit "$SKILL" scripts/lib/settings.sh 1 '^  file=.*rg_setting KENDEX_ENV_FILE' \
   's/^  file=.*rg_setting KENDEX_ENV_FILE.*$/  file=/'
 CONSUMER="$TMP/consumer-selected-private-off"
 run "$BASE" repository
@@ -531,7 +529,7 @@ if [ "$CASE_MATCH" = false ] && [ "$RC" -eq 2 ] &&
   grep -qx 'review-gate-error=standard-bypass-invalid value=invalid' <<<"$RAW"; then
   ok "control: a reader that reads .env.local turns the selected-private case red"
 else bad "control: a reader that reads .env.local" "$CASE_DIFF"; fi
-cp "$TMP/settings-lib.keep" "$TMP/review-gate/scripts/lib/settings.sh"
+cp "$TMP/settings-lib.keep" "$SKILL/scripts/lib/settings.sh"
 
 echo "=== a ruleset holding one rule type admits the standard's actors there ==="
 # The matching world's repository rulesets, the merge queue in ruleset 3

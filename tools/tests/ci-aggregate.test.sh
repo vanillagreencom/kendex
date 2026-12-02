@@ -428,7 +428,7 @@ prefetch jarvis_change group_selection micro false skills/jarvis/scripts/task
 prefetch slack publishing_selection micro false skills/slack/tests/commands.test.sh
 # The path is a selection input. The fixture reads no bytes from that
 # document, and making it a reach input would select this runtime shard.
-handoff_doc='skills/review-gate/references/adoption'".md"
+handoff_doc='refresh/guide'".md"
 prefetch handoff_docs publishing_selection trivial true "$handoff_doc"
 prefetch lane_source selection standard false .github/workflows/skill-tests.yml
 prefetch push_unread push_selection
@@ -774,7 +774,7 @@ ROWS
 publish_only="$(ctx merge_group success "$handoff_docs" | jq -c '.runner.os = "Linux"')"
 check "the docs selection retains only non-runtime Linux shards alongside the publisher" true \
   "$(jq -r '.needs.changes.outputs |
-    (.shards | fromjson) == ["review-gate","refresh"] and
+    (.shards | fromjson) == ["refresh"] and
     (.jobs | fromjson | index("package-runtimes-linux")) != null' <<<"$publish_only")"
 check "publication with non-runtime shards stages the keyed runtime and skips the transfer" 'true false false' \
   "$(runtime_step_runs package-runtimes-linux runtime-publish "$publish_only") $(runtime_producer_route package-runtimes-linux "$publish_only")"
@@ -1004,7 +1004,7 @@ done
 
 # --- 2a. The one context ---------------------------------------------------
 # `CI` is the aggregate context the organization standard has every repository
-# report, checked by review-gate's standard-ci-context row.
+# report, checked by the GitHub repository settings report's standard-ci-context row.
 # Every other merge-group job reports into it; it runs on a pull request and
 # a merge group whatever its needs did. The changes job selects group and
 # main work and decides whether a scheduled head needs testing.

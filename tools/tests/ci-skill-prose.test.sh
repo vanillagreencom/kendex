@@ -145,14 +145,14 @@ inventory_rows() {
   git clone -q --shared "$ROOT" "$world"
   # Use actual checkout permissions. Each fault leaves the other inventories readable.
   (
-    local blocked="$world/skills/review-gate/tests"
+    local blocked="$world/refresh/tests"
     trap 'chmod u+rwx "$blocked"' EXIT
     chmod 000 "$blocked"
     SELECT_IN="$world" SELECT_EVENT=merge_group selection small false refresh/kendex-refresh.yml
   ) >"$TMP/unread-suite"
   got="$(cat "$TMP/unread-suite")"
-  check "unread discovery keeps the tracked review-gate reader" 'true true' \
-    "$(field shards <<<"$got" | jq 'index("review-gate") != null') $(field skipped_suites <<<"$got" | jq 'index("skills/review-gate/tests/refresh-workflow.test.sh") == null')"
+  check "unread discovery keeps the tracked refresh reader" 'true true' \
+    "$(field shards <<<"$got" | jq 'index("refresh") != null') $(field skipped_suites <<<"$got" | jq 'index("refresh/tests/refresh-workflow.test.sh") == null')"
 
   (
     local blocked="$world/skills/agent-runtime/runtime"
@@ -320,13 +320,13 @@ WF="$ROOT/.github/workflows/skill-tests.yml"
 step_dir() { # STEP-NAME — the stub tree, its step.sh, or `no-step`
   local dir="$TMP/step"
   rm -rf -- "${TMP:?}/step"
-  mkdir -p "$dir/tools/tests" "$dir/skills/review-gate/tests" "$dir/skills/pooled/tests" "$dir/skills/orch/tests" "$dir/.github/workflows"
+  mkdir -p "$dir/tools/tests" "$dir/refresh/tests" "$dir/skills/pooled/tests" "$dir/skills/orch/tests" "$dir/.github/workflows"
   cp "$JOB_SET" "$dir/tools/ci-job-set"
   cp "$WF" "$dir/.github/workflows/skill-tests.yml"
   printf '#!/usr/bin/env bash\nexit 0\n' >"$dir/tools/rust-reads"
   chmod +x "$dir/tools/rust-reads"
-  : >"$dir/skills/review-gate/tests/a.test.sh"
-  : >"$dir/skills/review-gate/tests/b.test.sh"
+  : >"$dir/refresh/tests/a.test.sh"
+  : >"$dir/refresh/tests/b.test.sh"
   # A package no shard claims, which the pooled step takes as a candidate.
   : >"$dir/skills/pooled/tests/c.test.sh"
   # An orch suite, which each orch shard step takes as a candidate.
@@ -348,12 +348,12 @@ step_run() { # STEP-NAME SKIPPED — the runners' arguments, or `none`, and the 
   printf '%s exit=%s' "$( [ -f "$dir/calls" ] && sed 's/ $//' "$dir/calls" || echo none)" "$status"
 }
 while IFS='|' read -r skipped expected; do
-  check "review-gate step: '$skipped'" "$expected" "$(step_run 'review-gate suites' "$skipped")"
+  check "refresh step: '$skipped'" "$expected" "$(step_run 'refresh suites' "$skipped")"
 done <<'ROWS'
-[]|--battery skills/review-gate/tests =a.test =b.test exit=0
-["skills/other/tests/b.test.sh"]|--battery skills/review-gate/tests =a.test =b.test exit=0
-["skills/review-gate/tests/b.test.sh"]|--battery skills/review-gate/tests =a.test exit=0
-["skills/review-gate/tests/a.test.sh","skills/review-gate/tests/b.test.sh"]|none exit=0
+[]|--battery refresh/tests =a.test =b.test exit=0
+["skills/other/tests/b.test.sh"]|--battery refresh/tests =a.test =b.test exit=0
+["refresh/tests/b.test.sh"]|--battery refresh/tests =a.test exit=0
+["refresh/tests/a.test.sh","refresh/tests/b.test.sh"]|none exit=0
 ROWS
 # Every shard step that runs a suite, read from the workflow, runs none
 # where the skips name each of its candidates. The candidates are what the
@@ -363,7 +363,7 @@ steps="$(awk '
   /^        if: matrix\.shard == / { shard = 1; next }
   shard && !/^ *#/ && /(^|[ !])bash (skills\/orch\/tests\/run-all\.sh|tools\/tests\/run-all\.sh|"\$t")/ && !seen[name]++ { print name }
 ' "$WF")"
-for required in 'review-gate suites' 'tools suites' 'the two slowest tools suites' 'linear must-fail controls' 'Jarvis suites' 'all other skill suites'; do
+for required in 'refresh suites' 'tools suites' 'the two slowest tools suites' 'linear must-fail controls' 'Jarvis suites' 'all other skill suites'; do
   grep -qxF "$required" <<<"$steps" || bad "step discovery found no '$required'"
 done
 while IFS= read -r step; do

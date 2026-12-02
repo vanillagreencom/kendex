@@ -489,11 +489,10 @@ PART="$CONTROL_TMP/partition"
 
 # Dedicated owners disappear independently. Their declarations and the
 # generic rest invocation must not answer the claims search themselves.
-for package in slack review-gate jarvis; do
+for package in slack jarvis; do
   owner=""
   case "$package" in
     slack) owner="- name: Slack suites" ;;
-    review-gate) owner="- name: review-gate suites" ;;
     jarvis) owner="- name: Jarvis suites" ;;
   esac
   wf_owner_removed="$TMP/wf-owner-removed-$package.yml"
@@ -883,7 +882,7 @@ claims_file "$wf_nostep" "$TMP/claims-nostep"
 check "with the step that globs a package deleted, no suite of it is unclaimed" \
   "" "$(comm -23 "$UNIV" <(sort -u "$TMP/claims-nostep"))"
 
-for package in slack review-gate jarvis; do
+for package in slack jarvis; do
   wf_owner_removed="$CONTROL_TMP/wf-owner-removed-$package.yml"
   claims_file "$wf_owner_removed" "$TMP/claims-owner-removed-$package"
   check "$package suites move to rest when dedicated ownership is removed" \
@@ -1128,7 +1127,7 @@ check "the queue fallback equals the nightly roster less its macOS exclusions" \
   "$(comm -23 <(sed -n "s/^        shard: &skill-suite-shards .*'\[\([^]]*\)\]'.*/\1/p" "$WORKFLOW" | tr -d ' "' | tr ',' '\n' | sort -u) <(printf '%s\n' "$excluded"))" "$queue_shards"
 check "no queue macOS shard is Linux-only" "" \
   "$(comm -12 <(printf '%s\n' "$queue_shards") <(linux_only_shards "$JOB_SET"))"
-sed "s/'\[\"review-gate\", /'[\"linear-controls\", \"review-gate\", /" "$WORKFLOW" > "$TMP/queue-linux.yml"
+sed "s/'\[\"refresh\", /'[\"linear-controls\", \"refresh\", /" "$WORKFLOW" > "$TMP/queue-linux.yml"
 cmp -s "$WORKFLOW" "$TMP/queue-linux.yml" &&
   bad "must-fail: the queue fallback list is no longer one line in $WORKFLOW"
 check "must-fail: a queue fallback naming a Linux-only shard is named" "linear-controls" \
@@ -1484,11 +1483,11 @@ awk -v download="      - name: $RUNTIME_DOWNLOAD" -v install="      - name: $RUN
 awk -F '\t' '$1 == "slack"' "$TMP/runtime-suites-macos" >"$TMP/runtime-slack-suites"
 missing_runtimes="$(unbuilt_runtime_legs "$TMP/runtime-after-slack.yml" macOS merge_group "$TMP/runtime-slack-suites")" || exit 1
 check "must-fail: a handoff after the Slack battery leaves macOS Slack unprepared" "macOS slack" "$missing_runtimes"
-printf '%s\t%s\n' review-gate skills/jarvis/tests/controls.test.sh guards-scans skills/jarvis/tests/succession-controls.test.sh \
+printf '%s\t%s\n' guards-commit-tail skills/jarvis/tests/controls.test.sh guards-scans skills/jarvis/tests/succession-controls.test.sh \
   pi-claude-bridge skills/jarvis/tests/owner-note.test.sh > "$TMP/runtime-jarvis-owners"
 runtime_suites "$TMP/runtime-jarvis-owners" "$TMP/runtime-jarvis-suites"
 check "must-fail: Jarvis's controls, succession-controls and owner-note suites on legs that build nothing name each leg" \
-  "$(printf '%s\n' 'Linux guards-scans' 'Linux pi-claude-bridge' 'Linux review-gate')" \
+  "$(printf '%s\n' 'Linux guards-commit-tail' 'Linux guards-scans' 'Linux pi-claude-bridge')" \
   "$(unbuilt_runtime_legs "$WORKFLOW" Linux merge_group "$TMP/runtime-jarvis-suites")"
 # The three runtime steps can have overlapping conditions. Find their
 # bodies by the step names they expose in the workflow.

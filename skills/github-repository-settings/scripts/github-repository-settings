@@ -181,10 +181,10 @@ if [ "$verb" = retire ] || [ "$verb" = setup-retire ]; then
   effects "$operation" "$PWD" "$script_dir"
   exit $?
 fi
-review_gate_lib="$script_dir/../../review-gate/scripts/lib"
-[ -r "$review_gate_lib/settings.sh" ] || fail dependency review-gate 'Install the required review-gate package beside this package.'
-# shellcheck source=../../review-gate/scripts/lib/settings.sh
-source "$review_gate_lib/settings.sh" || exit 2
+settings_lib="$script_dir/lib/settings.sh"
+[ -r "$settings_lib" ] || fail settings-load "$settings_lib" 'Could not load the settings library.'
+# shellcheck source=lib/settings.sh
+source "$settings_lib" || exit 2
 if [ "$staged" = true ]; then
   staged_settings="$(mktemp -d)" || fail scratch settings 'Could not create the staged settings copies.'
   trap 'rm -rf -- "$staged_settings"' EXIT

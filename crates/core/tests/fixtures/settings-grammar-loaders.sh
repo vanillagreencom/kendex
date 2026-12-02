@@ -24,7 +24,7 @@ set -euo pipefail
 root="$(cd -- "$1" && pwd)"
 corpus="$2"
 env_lib="$root/orch/scripts/lib/kendex-env.sh"
-settings_lib="$root/review-gate/scripts/lib/settings.sh"
+settings_lib="$root/github-repository-settings/scripts/lib/settings.sh"
 for lib in "$env_lib" "$settings_lib"; do
   [ -r "$lib" ] || { echo "cannot read the loader at $lib" >&2; exit 1; }
 done
@@ -57,7 +57,7 @@ env_sh() { # KEY -> loads:VALUE | refused | unread
   )
 }
 
-# The same file under skills/review-gate/scripts/lib/settings.sh. A key name
+# The same file under skills/github-repository-settings/scripts/lib/settings.sh. A key name
 # that resolver refuses outright reads nothing, which is the same answer as
 # a table it walks past.
 settings_sh() { # KEY -> loads:VALUE | refused | unread

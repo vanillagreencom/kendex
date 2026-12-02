@@ -5,7 +5,6 @@
 set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REFRESH_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SKILL_DIR="$REFRESH_DIR/../skills/review-gate"
 TMP_ROOT="$(mktemp -d)" || { echo "refresh-reviews: scratch=mktemp-failed" >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "refresh-reviews: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo "refresh-reviews: scratch=resolve-failed" >&2; exit 1; }
@@ -13,7 +12,7 @@ trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 TMP="$TMP_ROOT"
 . "$TEST_DIR/lib/sandbox.sh"
 BIN="$TMP/bin"
-mkdir -p "$BIN" "$TMP/home" "$TMP/skills/harness-ci/scripts" "$TMP/skills/review-gate"
+mkdir -p "$BIN" "$TMP/home" "$TMP/skills/harness-ci/scripts"
 cp "$TEST_DIR/lib/refresh-gh.py" "$BIN/gh"
 chmod +x "$BIN/gh"
 # Every copy of the writer sits beside this classifier, as the package does.

@@ -45,7 +45,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Load from the trusted runner before refresh replaces its installed files.
-source "$SCRIPT_DIR/../skills/review-gate/scripts/lib/arm-published-head.sh"
+source "$SCRIPT_DIR/lib/arm-published-head.sh"
 source "$SCRIPT_DIR/../skills/github/scripts/lib/gh-repo.sh"
 source "$SCRIPT_DIR/../skills/github/scripts/lib/repo-settings.sh"
 source "$SCRIPT_DIR/lib/landing.sh"
@@ -166,7 +166,7 @@ if [ "${KENDEX_ENV_FILE+set}" = set ]; then project_env+=("KENDEX_ENV_FILE=$KEND
 if [ "${REVIEW_GATE_SETTINGS_FILE+set}" = set ]; then project_env+=("REVIEW_GATE_SETTINGS_FILE=$REVIEW_GATE_SETTINGS_FILE"); fi
 if ! env -i PATH="$PATH" HOME="$HOME" ${project_env[@]+"${project_env[@]}"} bash -s -- "$SCRIPT_DIR" "$ROOT" >"$TMP/project-entries" <<'PROJECT_SETTINGS'
 set -euo pipefail
-source "$1/../skills/review-gate/scripts/lib/settings.sh"
+source "$1/../skills/github-repository-settings/scripts/lib/settings.sh"
 source "$1/../skills/orch/scripts/lib/kendex-env.sh"
 KENDEX_ENV_FILE="$(rg_setting KENDEX_ENV_FILE "" "")"
 kendex_private_env_file private_file "$2"
@@ -502,7 +502,7 @@ cd -- "$ROOT"
 # tree consumes its output or publishes.
 if ! env -i PATH="$PATH" HOME="$HOME" bash -s -- "$SCRIPT_DIR" >"$TMP/settings.json" <<'SETTINGS_PARSE'
 set -euo pipefail
-source "$1/../skills/review-gate/scripts/lib/settings.sh"
+source "$1/../skills/github-repository-settings/scripts/lib/settings.sh"
 # List every committed [env] setting as key and value pairs for the
 # retired-settings match. The report warns and changes no exit. A comment,
 # another table and a private override are not committed [env] values.
@@ -529,7 +529,7 @@ fi
 # stops publication and auto-merge.
 report_settings() {
   if ! settings_report="$(jq -c --args '. + {notes: $ARGS.positional}' -- ${setting_notes[@]+"${setting_notes[@]}"} <"$TMP/settings.json" |
-    python3 "$SCRIPT_DIR/refresh-report.py" --settings "$ROOT")"; then
+    python3 "$SCRIPT_DIR/refresh-report.py" --settings)"; then
     printf 'refresh-error=settings-report value=%s\n' "$SCRIPT_DIR/refresh-report.py" >&2
     exit 1
   fi
