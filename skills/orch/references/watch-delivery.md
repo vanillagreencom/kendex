@@ -91,7 +91,7 @@ Copilot CLI runs § Single passes as its standing follow:
 - After Autopilot stops, a pass's exit starts no turn: the CLI holds its result for the next typed message.
 - Autopilot stops at `Task complete`, and at its continuation limit when no attached pass runs, as when the pass is detached. So never call `Task complete` while overseeing; the watch's typed line delivers a held result.
 - Measured on Copilot CLI 1.0.114 with autopilot on 2026-11-21: attached async passes and sync passes that outlived their wait each started a turn within 4 seconds of their exit; a detached async pass, and async and sync passes running at `Task complete`, had their exit held; a 520-second wait returned after 266 to 267 seconds.
-- Separate CPU observations on vg-control (Fleet note 1796177770 / [FLT-1962](https://linear.app/vanillagreen/issue/FLT-1962/measure-what-a-working-copilot-overseer-costs-in-cpu-on-the-control-vm)): two Copilot CLI sessions used 48% and 50% of one CPU over 20 seconds inside their single-pass shell calls. A third used 48% over 30 seconds inside a plain `sleep` call. One of the single-pass sessions read 7% with its turn ended and its pass still attached.
+- Separate CPU observations on vg-control: two Copilot CLI sessions used 48% and 50% of one CPU over 20 seconds inside their single-pass shell calls. A third used 48% over 30 seconds inside a plain `sleep` call. One of the single-pass sessions read 7% with its turn ended and its pass still attached.
 
 ## Single passes
 
