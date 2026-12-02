@@ -17,6 +17,7 @@ use super::store::{array_at, one_value, stamp};
 use crate::error::{Error, Result};
 use crate::settings::Settings;
 use crate::state;
+use crate::watch::security::validate_verdict;
 use agent_runtime::journal::Env;
 
 const TRACKER_TIMEOUT: Duration = Duration::from_secs(120);
@@ -260,48 +261,6 @@ pub(crate) fn kept_out_of_triage(settings: &Settings, file: &Path) -> Result<Opt
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum AlertOutcome {
-    Filed,
-    Dismissed,
-}
-
-/// The verdict fields beside the alert's key, which the watch's own reader
-/// judges.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AlertVerdict {
-    #[serde(rename = "repo")]
-    _repo: String,
-    #[serde(rename = "kind")]
-    _kind: String,
-    #[serde(rename = "number")]
-    _number: u64,
-    verdict: AlertOutcome,
-    item: Option<String>,
-    #[serde(rename = "reason")]
-    _reason: String,
-}
-
-/// A verdict the watch keys its alert by, naming the item it was filed
-/// under exactly when it was filed: a row the watch cannot key makes its
-/// whole verdict list unreadable.
-fn alert_verdict(row: &Value) -> std::result::Result<(), String> {
-    let verdict: AlertVerdict = serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
-    let keyed = crate::watch::security::recorded(std::slice::from_ref(row))
-        .is_some_and(|keys| keys.len() == 1);
-    if !keyed {
-        return Err("no repository, alert kind and number the watch reads".into());
-    }
-    match (verdict.verdict, verdict.item.as_deref()) {
-        (AlertOutcome::Filed, Some(item)) if !item.is_empty() => Ok(()),
-        (AlertOutcome::Dismissed, None) => Ok(()),
-        (AlertOutcome::Filed, _) => Err("a filed verdict names no item".into()),
-        (AlertOutcome::Dismissed, Some(_)) => Err("a dismissed verdict names an item".into()),
-    }
-}
-
 /// The overseer's handoff record: an object, its `written_at` stamped.
 pub(crate) fn handoff(doc: &mut Document, env: &Env, mut value: Value) -> Result<Value> {
     let Value::Object(record) = &mut value else {
@@ -371,7 +330,7 @@ pub(crate) fn record_overseer_ledger(
         }
         RecordOverseerLedger::AlertVerdict { file } => {
             let row = one_value(file)?;
-            alert_verdict(&row).map_err(|cause| {
+            validate_verdict(&row).map_err(|cause| {
                 refused(
                     "alert-verdict",
                     &[("file", &file.display().to_string()), ("cause", &cause)],
@@ -427,5 +386,5 @@ pub(crate) fn check_triaged(was: Option<&Value>, now: &Value) -> std::result::Re
 pub(crate) fn check_alerts(was: Option<&Value>, now: &Value) -> std::result::Result<(), String> {
     added_entries(was, now)?
         .into_iter()
-        .try_for_each(alert_verdict)
+        .try_for_each(validate_verdict)
 }

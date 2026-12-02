@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use crate::error::Result;
 use crate::settings::{Audit, Settings};
-use crate::verify::wire::{GraphReply, Nullable};
+use crate::verify::wire::{GraphReply, Nullable, PageInfo};
 use crate::watch::{Baseline, Change, Event, Produced};
 
 use crate::verify::{self, Answer, Gh, Unrun};
@@ -133,6 +133,8 @@ struct PrRepository {
 
 #[derive(Debug, Deserialize)]
 struct PrAlerts {
+    #[serde(rename = "pageInfo")]
+    page_info: PageInfo,
     nodes: Vec<PrNode>,
 }
 
@@ -479,11 +481,69 @@ fn standing_bot_fix(baseline: &Baseline) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AlertOutcome {
+    Filed,
+    Dismissed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlertVerdict<'a> {
+    #[serde(rename = "repo")]
+    _repo: &'a str,
+    #[serde(rename = "kind")]
+    _kind: &'a str,
+    #[serde(rename = "number")]
+    _number: u64,
+    verdict: AlertOutcome,
+    item: Option<&'a str>,
+    #[serde(rename = "reason")]
+    _reason: &'a str,
+}
+
+fn filed_item(row: &Value) -> std::result::Result<Option<&str>, String> {
+    let verdict = AlertVerdict::deserialize(row).map_err(|error| error.to_string())?;
+    match (verdict.verdict, verdict.item) {
+        (AlertOutcome::Filed, Some(item)) if !item.is_empty() => Ok(Some(item)),
+        (AlertOutcome::Dismissed, None) => Ok(None),
+        (AlertOutcome::Filed, _) => Err("a filed verdict names no item".into()),
+        (AlertOutcome::Dismissed, Some(_)) => Err("a dismissed verdict names an item".into()),
+    }
+}
+
+pub(crate) fn validate_verdict(row: &Value) -> std::result::Result<(), String> {
+    filed_item(row)?;
+    if alert_key(row).is_some_and(|key| key.is_some()) {
+        Ok(())
+    } else {
+        Err("no repository, alert kind and number the watch reads".into())
+    }
+}
+
 /// The verdicts `alerts_triaged` records,
 /// each `<repo>#<kind>/<number>` lowercased; a row naming no repository,
-/// no alert kind or no whole number is the record's `invalid`.
-pub(crate) fn recorded(verdicts: &[Value]) -> Option<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
+/// no alert kind or no whole number is the record's `invalid`. A key can
+/// acknowledge an alert without supplying ownership if its outcome cannot
+/// be read or its verdicts disagree.
+fn recorded(verdicts: &[Value]) -> Option<BTreeMap<String, Option<&str>>> {
+    let mut out = BTreeMap::new();
+    for row in verdicts {
+        let Some(key) = alert_key(row)? else { continue };
+        let filed = filed_item(row).ok().flatten();
+        out.entry(key)
+            .and_modify(|standing| {
+                if *standing != filed {
+                    *standing = None;
+                }
+            })
+            .or_insert(filed);
+    }
+    Some(out)
+}
+
+fn alert_key(row: &Value) -> Option<Option<String>> {
     // A field is a string's text, `null` when absent, or its JSON, so a
     // row missing a field is `invalid`, not skipped.
     let text = |value: Option<&Value>| match value {
@@ -491,33 +551,26 @@ pub(crate) fn recorded(verdicts: &[Value]) -> Option<BTreeSet<String>> {
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
     };
-    for row in verdicts {
-        let repo = text(row.get("repo"));
-        let kind = text(row.get("kind"));
-        let number = text(row.get("number"));
-        let repo = repo.to_ascii_lowercase();
-        let kind = kind.to_ascii_lowercase();
-        if repo.is_empty() && kind.is_empty() && number.is_empty() {
-            continue;
-        }
-        let repo_ok = repo.split_once('/').is_some_and(|(o, r)| {
-            let word = |s: &str| {
-                !s.is_empty()
-                    && s.bytes().all(|b| {
-                        b.is_ascii_lowercase()
-                            || b.is_ascii_digit()
-                            || matches!(b, b'.' | b'_' | b'-')
-                    })
-            };
-            word(o) && word(r)
-        });
-        let number_ok = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-        if !repo_ok || !KINDS.contains(&kind.as_str()) || !number_ok {
-            return None;
-        }
-        out.insert(format!("{repo}#{kind}/{number}"));
+    let repo = text(row.get("repo")).to_ascii_lowercase();
+    let kind = text(row.get("kind")).to_ascii_lowercase();
+    let number = text(row.get("number"));
+    if repo.is_empty() && kind.is_empty() && number.is_empty() {
+        return Some(None);
     }
-    Some(out)
+    let repo_ok = repo.split_once('/').is_some_and(|(owner, name)| {
+        let word = |text: &str| {
+            !text.is_empty()
+                && text.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'.' | b'_' | b'-')
+                })
+        };
+        word(owner) && word(name)
+    });
+    let number_ok = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    (repo_ok && KINDS.contains(&kind.as_str()) && number_ok)
+        .then(|| Some(format!("{repo}#{kind}/{number}")))
 }
 
 /// One alert list under the token handle, every page: the typed rows, or
@@ -596,6 +649,23 @@ fn alert_rows(kind: &str, members: Value) -> Option<Vec<AlertRow>> {
     Some(rows)
 }
 
+fn read_alerts(gh: &Gh, repo: &str, kind: &str) -> ReadEnd<Vec<AlertRow>> {
+    let extra = if kind == "secret-scanning" {
+        "&hide_secret=true"
+    } else {
+        ""
+    };
+    let path = format!("repos/{repo}/{kind}/alerts?state=open{extra}");
+    match alert_list::<Value>(gh, "alerts", &path) {
+        ReadEnd::Read(members) => match alert_rows(kind, Value::Array(members)) {
+            Some(rows) if rows.iter().all(|r| row_valid(kind, r)) => ReadEnd::Read(rows),
+            Some(_) | None => ReadEnd::Invalid("invalid"),
+        },
+        ReadEnd::Failed { cause, stderr } => ReadEnd::Failed { cause, stderr },
+        ReadEnd::Invalid(cause) => ReadEnd::Invalid(cause),
+    }
+}
+
 /// The Dependabot alerts in any state that carry an open pull request,
 /// `(alert, alert state, pr)` each, through the GraphQL record paged by
 /// gh.
@@ -631,15 +701,21 @@ fn dependabot_prs(gh: &Gh, repo: &str) -> ReadEnd<Vec<(u64, String, u64)>> {
         }
     };
     let mut out = Vec::new();
+    let mut more = true;
     for page in serde_json::Deserializer::from_slice(&stdout).into_iter::<GraphReply<PrData>>() {
         let Ok(GraphReply {
             data: Nullable::Present(data),
-            ..
+            errors,
         }) = page
         else {
             return ReadEnd::Invalid(body_cause(&stdout));
         };
-        for node in data.repository.vulnerability_alerts.nodes {
+        if !more || errors.present().is_some_and(|errors| !errors.is_empty()) {
+            return ReadEnd::Invalid("invalid");
+        }
+        let alerts = data.repository.vulnerability_alerts;
+        more = alerts.page_info.has_next_page;
+        for node in alerts.nodes {
             let Nullable::Present(update) = node.dependabot_update else {
                 continue;
             };
@@ -660,7 +736,58 @@ fn dependabot_prs(gh: &Gh, repo: &str) -> ReadEnd<Vec<(u64, String, u64)>> {
             out.push((node.number, node.state, pull.number));
         }
     }
-    ReadEnd::Read(out)
+    if more {
+        ReadEnd::Invalid("invalid")
+    } else {
+        ReadEnd::Read(out)
+    }
+}
+
+/// A gated launch can use only current, complete security reads. The
+/// watch's display inventory deliberately survives failed passes.
+pub(crate) type LiveFixes = BTreeMap<u64, BTreeSet<u64>>;
+
+pub(crate) fn live_fixes(gh: &Gh, settings: &Settings, repo: &str) -> Option<LiveFixes> {
+    if settings.watch.get().ok()?.security_alerts == Audit::Off {
+        return None;
+    }
+    let token = read_token(settings.reads.security_alert_token_file.as_deref()).ok()?;
+    let gh = gh.adding_env(vec![("GH_TOKEN".to_owned(), token.into())]);
+    let ReadEnd::Read(alerts) = read_alerts(&gh, repo, "dependabot") else {
+        return None;
+    };
+    let ReadEnd::Read(links) = dependabot_prs(&gh, repo) else {
+        return None;
+    };
+    let open: BTreeSet<_> = alerts.into_iter().map(|alert| alert.number).collect();
+    let mut fixes = LiveFixes::new();
+    for (alert, state, pr) in links {
+        let is_open = state == "OPEN";
+        if is_open != open.contains(&alert) {
+            return None;
+        }
+        if is_open {
+            fixes.entry(pr).or_default().insert(alert);
+        }
+    }
+    Some(fixes)
+}
+
+pub(crate) fn filed_dependabot_alerts(verdicts: &[Value], repo: &str, item: &str) -> BTreeSet<u64> {
+    let Some(verdicts) = recorded(verdicts) else {
+        return BTreeSet::new();
+    };
+    let prefix = format!("{}#dependabot/", repo.to_ascii_lowercase());
+    verdicts
+        .into_iter()
+        .filter_map(|(key, filed)| {
+            if filed == Some(item) {
+                key.strip_prefix(&prefix)?.parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The pass (`check_security_alerts`): the token, the verdicts, each
@@ -721,21 +848,9 @@ pub(super) fn pass(
     for repo in repos {
         for kind in KINDS {
             let mut source = format!("{repo}/{kind}");
-            let mut query = "state=open".to_owned();
             // A secret's plaintext value is in the list unless GitHub is
             // told to leave it out, and the check never reads it.
-            if kind == "secret-scanning" {
-                query.push_str("&hide_secret=true");
-            }
-            let path = format!("repos/{repo}/{kind}/alerts?{query}");
-            let mut end = match alert_list::<Value>(&alerts, "alerts", &path) {
-                ReadEnd::Read(members) => match alert_rows(kind, Value::Array(members)) {
-                    Some(rows) if rows.iter().all(|r| row_valid(kind, r)) => ReadEnd::Read(rows),
-                    Some(_) | None => ReadEnd::Invalid("invalid"),
-                },
-                ReadEnd::Failed { cause, stderr } => ReadEnd::Failed { cause, stderr },
-                ReadEnd::Invalid(cause) => ReadEnd::Invalid(cause),
-            };
+            let mut end = read_alerts(&alerts, repo, kind);
             let mut prs: Vec<(u64, String, u64)> = Vec::new();
             if matches!(end, ReadEnd::Read(_)) && kind == "dependabot" {
                 unread.read(source);
@@ -814,7 +929,7 @@ pub(super) fn pass(
             }
             for row in rows {
                 let key = format!("{repo}#{kind}/{}", row.number);
-                if recorded.contains(&key) {
+                if recorded.contains_key(&key) {
                     continue;
                 }
                 keys.insert(key.clone());
@@ -1141,9 +1256,9 @@ mod tests {
         ];
         assert_eq!(
             recorded(&rows),
-            Some(BTreeSet::from([
-                "owner/repo#dependabot/7".to_owned(),
-                "owner/repo#secret-scanning/3".to_owned()
+            Some(BTreeMap::from([
+                ("owner/repo#dependabot/7".to_owned(), None),
+                ("owner/repo#secret-scanning/3".to_owned(), None)
             ]))
         );
         let bad = vec![serde_json::json!({"repo": "owner/repo", "kind": "npm", "number": 7})];
@@ -1151,7 +1266,7 @@ mod tests {
         let missing = vec![serde_json::json!({"repo": "owner/repo", "number": 7})];
         assert_eq!(recorded(&missing), None);
         let empty = vec![serde_json::json!({"repo": "", "kind": "", "number": ""})];
-        assert_eq!(recorded(&empty), Some(BTreeSet::new()));
-        assert_eq!(recorded(&[]), Some(BTreeSet::new()));
+        assert_eq!(recorded(&empty), Some(BTreeMap::new()));
+        assert_eq!(recorded(&[]), Some(BTreeMap::new()));
     }
 }

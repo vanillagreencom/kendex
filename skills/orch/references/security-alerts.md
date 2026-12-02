@@ -48,6 +48,7 @@ The overseer runs every dismissal and resolution itself, from its own host, with
 
 - **Take-over.** A lane taking over a Dependabot pull request branches from its head (`git fetch origin pull/[N]/head`), adds the version bump, changelog fragment and suite, merges through the queue, and closes the bot's pull request linking its own.
 - **`bot-fix pr=[N] alert=[ALERTS]`**, after the repository and a tab, on a heartbeat is a security update the listed alerts link: those alerts take § Triage, and the lane that works the filed item takes the pull request over as above.
+  - Queue preview and launch admission read the current open alerts and pull request links with the security App. An open Dependabot pull request belongs to the fix item when every linked open alert has a filed verdict for that item. Disabled security reads or an unread source leave the ordinary path-overlap check in force.
 - **`bot-fix pr=[N] alert=none`** on a heartbeat is a security update whose every linked alert has left the open list: close it saying so.
 - **Owner.** The overseer owns every open Dependabot pull request, version updates included, from the first heartbeat that lists it.
 - **A plain heartbeat line** on a Dependabot pull request, a `dependabot/` head branch, is one no alert links: a version update, or one opened since the last long pass.

@@ -35,7 +35,8 @@
 //! `pending_pr` or `parked` number, or by its head branch (the lane's
 //! recorded branch, or its item key); the join then refuses by its tie.
 //! An open pull request owned by neither the candidate (its branch, key,
-//! issue number or a body line `Closes` naming it) nor a fleet lane holds
+//! issue number, a body line `Closes` naming it, or a recorded Dependabot
+//! security fix assigned to it) nor a fleet lane holds
 //! its changed paths against a first launch: `launch-overlap holder=#N`.
 //! The open pull requests are read once after the lanes through `verify::Gh`
 //! where a join stands or a first launch names touched paths. Closed, merged
@@ -92,6 +93,7 @@ use crate::settings::{Delivery, Settings};
 use crate::state::{self, Carried, Lane, LaneMembers, LaneStatus, NarrowedPaths, StageKind};
 use crate::verify::wire::{Nullable, Pull, PullFile};
 use crate::verify::{Answer, Gh};
+use crate::watch::security;
 use agent_runtime::journal::{Env, intents};
 
 /// The item as its tracker reports it: the body the Location paths are
@@ -165,6 +167,7 @@ pub(super) struct OpenPull {
     /// Its head branch, `head.ref`.
     pub branch: String,
     pub body: Nullable<String>,
+    dependabot: bool,
     /// The detail's count, used to check the completeness of its files list.
     changed_files: Option<u64>,
 }
@@ -230,6 +233,7 @@ pub(crate) struct HeartbeatReads {
     asks: Cache<(), Vec<crate::mailbox::Envelope>>,
     items: Cache<TrackerItemKey, TrackerItem>,
     branches: Cache<HostedBranchKey, BranchChange, BranchUnread>,
+    security_fixes: Cache<String, security::LiveFixes, &'static str>,
 }
 
 impl HeartbeatReads {
@@ -600,6 +604,7 @@ pub(super) struct Admission<'r> {
     pub read_only: bool,
     /// The read-only inputs shared by this heartbeat, where it is the caller.
     pub heartbeat: Option<&'r HeartbeatReads>,
+    pub alert_verdicts: &'r [Value],
 }
 
 /// What the judged set is to the fleet, which decides what a live holder
@@ -1819,6 +1824,7 @@ pub(super) fn relaunch_held(
         launch: Launch::Relaunch(paths.exclude),
         read_only: record.read_only,
         heartbeat,
+        alert_verdicts: &[],
     };
     judge(path, lanes, intents, &a, env, host).map(drop)
 }
@@ -2108,6 +2114,7 @@ pub(super) fn judge(
                     .filter(|lane| lane.status != LaneStatus::Done && same_repo(lane, a.repo))
                     .map(|lane| Ok((lane, holder_branch(path, &lane.item)?)))
                     .collect::<Result<Vec<_>>>()?;
+                let mut owned_fixes = None;
                 for pull in pulls {
                     if own_branch.as_deref() == Some(pull.branch.as_str())
                         || pull.branch.eq_ignore_ascii_case(a.item)
@@ -2116,6 +2123,42 @@ pub(super) fn judge(
                         || named
                             .iter()
                             .any(|(lane, branch)| names_pull(lane, branch.as_deref(), pull, repo))
+                    {
+                        continue;
+                    }
+                    if pull.dependabot
+                        && !a.alert_verdicts.is_empty()
+                        && owned_fixes
+                            .get_or_insert_with(|| {
+                                let filed = security::filed_dependabot_alerts(
+                                    a.alert_verdicts,
+                                    repo,
+                                    a.item,
+                                );
+                                if filed.is_empty() {
+                                    return BTreeSet::new();
+                                }
+                                observe(
+                                    a.heartbeat.map(|pass| &pass.security_fixes),
+                                    || repo.to_ascii_lowercase(),
+                                    || {
+                                        let settings =
+                                            host.accounts.ok_or("settings-unavailable")?;
+                                        let gh = crate::watch::github::handle(&reads.clis.gh);
+                                        security::live_fixes(&gh, settings, repo)
+                                            .ok_or("security-ownership-unavailable")
+                                    },
+                                )
+                                .map(|fixes| {
+                                    fixes
+                                        .iter()
+                                        .filter(|(_, alerts)| alerts.is_subset(&filed))
+                                        .map(|(&pr, _)| pr)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                            })
+                            .contains(&pull.number)
                     {
                         continue;
                     }
@@ -2989,6 +3032,7 @@ pub(super) fn admit_paths(
             launch: Launch::Added,
             read_only: position.is_some_and(|i| lanes[i].read_only),
             heartbeat: None,
+            alert_verdicts: &[],
         },
         env,
         host,
@@ -3457,6 +3501,13 @@ fn read_open_details(
             number,
             branch: pull.head.branch,
             body: pull.body,
+            // Branch names can be chosen by anyone. GitHub identifies the
+            // PR by user.login in its Dependabot automation guide:
+            // https://docs.github.com/en/code-security/tutorials/secure-your-dependencies/automate-dependabot-with-actions
+            dependabot: matches!(
+                pull.user,
+                Nullable::Present(user) if user.login == "dependabot[bot]" && user.kind == "Bot"
+            ),
             changed_files: pull.changed_files.present().copied(),
         });
     }
@@ -3687,6 +3738,7 @@ mod tests {
             launch: Launch::Added,
             read_only: false,
             heartbeat: None,
+            alert_verdicts: &[],
         }
     }
 
@@ -4522,6 +4574,7 @@ mod tests {
             number,
             branch: branch.to_owned(),
             body: Nullable::Null,
+            dependabot: false,
             changed_files: None,
         };
         let lane = |record: Value| -> Lane {
