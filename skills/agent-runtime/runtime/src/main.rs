@@ -1020,9 +1020,9 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
             let named = Harness::named(&harness)?;
             let admit_default = admit_unbilled.is_some()
                 && named.names_unbilled_provider(native_model.as_deref().unwrap_or_default());
-            // An account given is a person's pick by name; the default Pi
-            // root a request without one judges is nobody's, so the owner's
-            // exclusion refuses it.
+            // An account given names it at this entry point; the default
+            // Pi root a request without one judges is the runtime's own
+            // read, so the owner's exclusion refuses it.
             let naming = if account.is_some() {
                 accounts::Naming::Person
             } else {

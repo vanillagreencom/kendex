@@ -2204,6 +2204,7 @@ mod tests {
                     pick(
                         std::slice::from_ref(&row),
                         req,
+                        Naming::Judge,
                         &FleetFacts::default(),
                         &settings,
                         &tokens,
@@ -2659,6 +2660,7 @@ mod tests {
                         pick(
                             &roster.rows,
                             req,
+                            Naming::Judge,
                             &FleetFacts {
                                 relaunch: true,
                                 ..FleetFacts::default()

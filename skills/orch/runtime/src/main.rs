@@ -3173,12 +3173,14 @@ fn lane_verb(op: LaneOp, flags: &Flags, locking: Locking) -> Result<serde_json::
                 provider_key: None,
                 opens_here: false,
             };
-            Ok(ops::accounts::pick_by_person(
+            Ok(ops::accounts::pick_fleet(
                 &settings,
                 &target_path(&target, &settings),
                 &host,
+                None,
                 replaces.as_deref(),
                 &request,
+                agent_runtime::accounts::Naming::Person,
                 now,
             )
             .reply())

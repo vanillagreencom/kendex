@@ -1022,6 +1022,7 @@ fn each_pick_reads_the_stated_ends_as_they_stand_at_that_pick() {
         None,
         None,
         &claude(None),
+        accounts::Naming::Judge,
         now(),
     ) {
         accounts::PickAnswer::Lane(judged) => Ok(Some(judged.row.alias)),

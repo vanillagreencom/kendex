@@ -25,12 +25,13 @@
 //! end the provider's stated day overrides, are reported lines, never a
 //! silent absence. An account `AGENT_RUNTIME_ACCOUNT_EXCLUDE`
 //! names is measured like any other and refused by that word for every
-//! pick a caller makes on its own, a lane's or an overseer's, a choice or
-//! a named account's read, from this machine's listing, a provider's rows
-//! or the owner's statement: the exclusion keeps work from moving onto the
-//! owner's accounts unasked. A pick a person makes by naming the account
-//! ([`Naming::Person`]) judges its room, since naming it is the asking,
-//! and a controller's question about its own account reads its figures.
+//! choice, a lane's or an overseer's, and for every read of a named
+//! account the runtime makes on its own to place or resume work on it,
+//! from this machine's listing, a provider's rows or the owner's
+//! statement: the exclusion keeps work from moving onto the owner's
+//! accounts unasked. A read named at an entry point ([`Naming::Person`])
+//! judges its room whoever runs it, and a controller's question about its
+//! own account reads its figures.
 //! Both kinds of account kept from workers read `reserve` to a reader.
 //!
 //! A listing that could not be read whole admits nothing: no pick, and a
@@ -232,8 +233,8 @@ pub struct AccountRow {
     /// The machine's own stated end for this account.
     pub retire: Option<String>,
     /// Whether `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names the account: the judge
-    /// refuses it by that word in every form but a pick a person makes by
-    /// naming it ([`Naming::Person`]).
+    /// refuses it by that word in every form but a read named at an entry
+    /// point ([`Naming::Person`]).
     pub excluded: bool,
     /// Whether the owner configured the account (`AGENT_RUNTIME_ACCOUNT_DIRS`, a
     /// provider's row, a stated pool): the chooser picks among these alone,
@@ -1226,17 +1227,19 @@ pub enum ProviderKey {
 }
 
 /// Who names the account a `--lane` pick judges. The owner's exclusion
-/// keeps work from moving onto the owner's accounts unasked, so a read a
-/// caller makes on its own, a wall resume's, a relaunch's or a launch's
-/// check of a lane's recorded account, refuses an excluded account as a
-/// choice does; an account a person names is asked for, so that pick
-/// judges its room.
+/// keeps work from moving onto the owner's accounts unasked, so the
+/// runtime's own read of a lane's recorded account, to resume or relaunch
+/// it, refuses an excluded account as a choice does; an account named at
+/// an entry point is asked for, so that read judges its room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Naming {
-    /// A caller's own read: the owner's exclusion refuses the account.
+    /// The runtime's own read, to place or resume work: the owner's
+    /// exclusion refuses the account.
     Judge,
-    /// A person's pick by name (`lane pick --lane`, `accounts pick
-    /// --account` given): only the request's `--exclude-lane` refuses it.
+    /// A read named at an entry point (`accounts pick --account` given,
+    /// orch's `lane pick --lane` and a launch's `judge_account`), whoever
+    /// runs it, the turn-end account mark among them: only the request's
+    /// `--exclude-lane` refuses it.
     Person,
 }
 
@@ -2043,8 +2046,8 @@ pub enum PickAnswer {
         source: EndSource,
     },
     /// Exit 3 of `--lane`: `--exclude-lane` names the account, or
-    /// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` does and no person named it
-    /// ([`Naming`]). Its word refuses it, whatever its room, as a retired
+    /// `AGENT_RUNTIME_ACCOUNT_EXCLUDE` does and the read is the runtime's
+    /// own ([`Naming::Judge`]). Its word refuses it, whatever its room, as a retired
     /// one is refused; the record's `verdict` is `excluded`.
     Excluded(Judged),
     /// Exit 5 of `--lane`: nothing measured the named account, a grant pool
@@ -2490,7 +2493,7 @@ fn measures_declared_token(req: &PickRequest, billed: Harness) -> bool {
 }
 
 /// Whether `req`'s `--exclude-lane` directories name the account: refused
-/// by every pick, a person's named one included.
+/// by every pick, one named at an entry point included.
 fn exclude_lane(row: &AccountRow, req: &PickRequest) -> bool {
     req.exclude.iter().any(|d| wall::canon(d) == row.canon)
 }
@@ -2498,7 +2501,7 @@ fn exclude_lane(row: &AccountRow, req: &PickRequest) -> bool {
 /// Whether `req` leaves the account out by name: `--exclude-lane`'s
 /// directories, and the owner's exclusion, which keeps an account from
 /// every pick but a controller's question about its own account and a
-/// person's pick by name, which reads only the first ([`named`]).
+/// read named at an entry point, which reads only the first ([`named`]).
 fn left_out(row: &AccountRow, req: &PickRequest) -> bool {
     exclude_lane(row, req) || (row.excluded && !own_question(req))
 }
@@ -2585,19 +2588,6 @@ pub fn judge_one(
     judged
 }
 
-/// [`pick_by`] for a caller's own pick ([`Naming::Judge`]): every pick
-/// but one a person makes by naming the account.
-pub fn pick(
-    rows: &[AccountRow],
-    req: &PickRequest,
-    facts: &FleetFacts,
-    settings: &AccountSettings,
-    tokens: &settings::Judged<Vec<(String, PathBuf)>>,
-    now: u64,
-) -> PickAnswer {
-    pick_by(rows, req, Naming::Judge, facts, settings, tokens, now)
-}
-
 /// The pick over `rows`: the candidates are the configured rows billed
 /// under the launch's harness and spending its pool, the directories
 /// `--exclude-lane` names and the accounts `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names left
@@ -2608,15 +2598,15 @@ pub fn pick(
 /// seat ranked as any account is; the first is the lane. With `lane` named,
 /// that one row is judged alone: one `--exclude-lane` names is refused by
 /// its word, `excluded`, as a retired one is, whatever was read of it, and
-/// so is one `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names unless `naming` is a
-/// person's, which judges it on its room ([`Naming`]); a Pi root on
+/// so is one `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names unless `naming` is
+/// [`Naming::Person`], which judges it on its room; a Pi root on
 /// a grant pool that no row holds is judged on the row nothing measured
 /// ([`unmeasured_row`]), `unmeasured`, and so is one on a model whose
 /// provider nothing bills where the request carries Pi's read of its key
 /// ([`keyed`]); any other directory no row holds is
 /// no record: [`pick_fleet`] measures a named directory that exists, so it
 /// is one that does not.
-pub fn pick_by(
+pub fn pick(
     rows: &[AccountRow],
     req: &PickRequest,
     naming: Naming,
@@ -2815,8 +2805,8 @@ fn fallback(
 }
 
 /// A `--lane` pick's answer for `row`: `excluded` where the request
-/// leaves it out by name, the owner's exclusion only where no person named
-/// it ([`Naming`]), else [`named_answer`] on its one judgement.
+/// leaves it out by name, the owner's exclusion only on the runtime's own
+/// read ([`Naming::Judge`]), else [`named_answer`] on its one judgement.
 fn named(
     row: &AccountRow,
     req: &PickRequest,
@@ -3340,7 +3330,7 @@ mod tests {
                 model: model_reset.map(|_| "claude-sonnet-5-5".to_owned()),
                 ..PickRequest::new(Harness::Claude)
             };
-            let answer = pick(&rows, &req, &facts, &settings, &tokens, now);
+            let answer = pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, now);
             let PickAnswer::Lane(chosen) = answer else {
                 panic!("expected a pick, got {}", answer.reply());
             };
@@ -3486,7 +3476,15 @@ mod tests {
                     .collect(),
                 ..FleetFacts::default()
             };
-            let answer = pick(&rows, &req, &facts, &settings(), &tokens, now);
+            let answer = pick(
+                &rows,
+                &req,
+                Naming::Judge,
+                &facts,
+                &settings(),
+                &tokens,
+                now,
+            );
             let got = match &answer {
                 PickAnswer::Lane(judged) => Some(judged.row.config_dir.as_str()),
                 _ => None,

@@ -690,7 +690,7 @@ pub fn judge(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FleetFacts, pick, wall};
+    use super::super::{FleetFacts, Naming, pick, wall};
     use super::*;
     use crate::settings::Judged;
 
@@ -788,7 +788,15 @@ mod tests {
                         })
                     },
                     pick: &mut |req, _| {
-                        pick(&rows, req, &FleetFacts::default(), &settings, &tokens, NOW)
+                        pick(
+                            &rows,
+                            req,
+                            Naming::Judge,
+                            &FleetFacts::default(),
+                            &settings,
+                            &tokens,
+                            NOW,
+                        )
                     },
                     controller_launch: None,
                 },
@@ -992,7 +1000,16 @@ mod tests {
             projected: true,
             ..PickRequest::new(Harness::Claude)
         };
-        let reply = pick(&rows, &req, &FleetFacts::default(), &settings, &tokens, NOW).reply();
+        let reply = pick(
+            &rows,
+            &req,
+            Naming::Judge,
+            &FleetFacts::default(),
+            &settings,
+            &tokens,
+            NOW,
+        )
+        .reply();
         assert_eq!(
             reply["record"]["projected_window"]["bucket"],
             json!("session")
@@ -1016,7 +1033,16 @@ mod tests {
             .map(|raw| AccountRow::parse(raw, &settings).unwrap())
             .collect();
         let req = PickRequest::new(Harness::Claude);
-        let reply = pick(&rows, &req, &FleetFacts::default(), &settings, &tokens, NOW).reply();
+        let reply = pick(
+            &rows,
+            &req,
+            Naming::Judge,
+            &FleetFacts::default(),
+            &settings,
+            &tokens,
+            NOW,
+        )
+        .reply();
         assert_eq!(reply["record"]["config_dir"], json!("/h/.b"), "{reply}");
         assert_eq!(reply["record"]["lanes"], json!(0), "{reply}");
     }
@@ -1055,7 +1081,8 @@ mod tests {
                     for_overseer,
                     ..PickRequest::new(Harness::Claude)
                 };
-                pick(&rows, &req, &facts, &settings, &tokens, NOW).reply()["record"].clone()
+                pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, NOW).reply()["record"]
+                    .clone()
             };
             let lane = ask(false);
             let overseer = ask(true);
@@ -1092,7 +1119,7 @@ mod tests {
             ));
             assert!(notes.is_empty(), "{notes:?}");
             let rows = [AccountRow::parse(&read[0], &settings).unwrap()];
-            let reply = pick(&rows, &req, &facts, &settings, &tokens, NOW).reply();
+            let reply = pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, NOW).reply();
             let record = &reply["record"];
             assert_eq!(record["lanes"], count, "{field}: {reply}");
             assert_eq!(record["claims"], json!(claims), "{field}: {reply}");
@@ -1131,7 +1158,7 @@ mod tests {
             projected: true,
             ..req
         };
-        let reply = pick(&rows, &req, &facts, &settings, &tokens, NOW).reply();
+        let reply = pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, NOW).reply();
         assert_eq!(reply["answer"], json!("walled"), "{reply}");
         assert_eq!(reply["record"]["claims"], json!(4), "{reply}");
         assert_eq!(
@@ -1225,7 +1252,16 @@ mod tests {
                 AccountRow::parse(&local, &settings).unwrap(),
                 AccountRow::parse(&provider[0], &settings).unwrap(),
             ];
-            let reply = pick(&rows, &req, &FleetFacts::default(), &settings, &tokens, NOW).reply();
+            let reply = pick(
+                &rows,
+                &req,
+                Naming::Judge,
+                &FleetFacts::default(),
+                &settings,
+                &tokens,
+                NOW,
+            )
+            .reply();
             let record = &reply["record"];
             assert_eq!(
                 (
@@ -1462,7 +1498,7 @@ mod tests {
                 others: per(others),
                 ..FleetFacts::default()
             };
-            let reply = pick(&rows, &req, &facts, &settings, &tokens, NOW).reply();
+            let reply = pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, NOW).reply();
             let dir = reply["record"]["config_dir"].as_str().unwrap_or("");
             if reply["answer"] != json!(answer) || !named.contains(&dir) {
                 wrong.push(format!("{case}: {reply}"));

@@ -32,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use account_planters::*;
 use agent_runtime::accounts::{
-    self, AccountRow, EndSource, FleetFacts, PickAnswer, PickRequest, Roster, Word,
+    self, AccountRow, EndSource, FleetFacts, Naming, PickAnswer, PickRequest, Roster, Word,
 };
 use agent_runtime::controller::views::{AccountState, Caller, MarkKind};
 use agent_runtime::harness::Harness;
@@ -603,6 +603,7 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
             accounts::pick(
                 rows,
                 &request(lane),
+                Naming::Judge,
                 &FleetFacts::default(),
                 &settings,
                 &tokens,
@@ -704,6 +705,7 @@ fn a_declared_claude_token_keeps_its_reading_in_an_ssh_fleet() {
         accounts::pick(
             rows,
             &request,
+            Naming::Judge,
             &FleetFacts::default(),
             &settings,
             &tokens,
@@ -1025,6 +1027,7 @@ fn a_token_setting_naming_one_home_twice_judges_no_session_opening_here() {
         accounts::pick(
             &rows,
             &req,
+            Naming::Judge,
             &FleetFacts::default(),
             &settings,
             &tokens,
@@ -1064,6 +1067,7 @@ fn a_reserve_account_is_never_picked_and_keeps_its_figures_in_the_roster() {
     let answer = accounts::pick(
         &rows,
         &req,
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -1077,6 +1081,7 @@ fn a_reserve_account_is_never_picked_and_keeps_its_figures_in_the_roster() {
     let alone = accounts::pick(
         &rows[..1],
         &req,
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -1238,6 +1243,7 @@ fn a_lane_on_a_model_is_judged_on_that_models_window_not_the_fullest() {
         accounts::pick(
             &rows,
             &claude(model),
+            Naming::Judge,
             &facts,
             &world.settings.accounts.get().unwrap(),
             &no_tokens(),
@@ -1378,6 +1384,7 @@ fn judged(world: &World, listing: &[Value], req: &PickRequest, facts: &FleetFact
     accounts::pick(
         &rows(listing, &world.settings),
         req,
+        Naming::Judge,
         facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -1739,7 +1746,15 @@ fn an_overseers_choice_takes_an_account_another_controller_sits_on_where_it_has_
         let headroom = judged.projection.as_ref().unwrap().headroom;
         let expected = 95.0 - f64::from(1 + others) * controller;
         assert!((headroom - expected).abs() < 1e-9, "{others}: {headroom}");
-        let answer = accounts::pick(&rows, &req, &facts, &settings, &no_tokens(), now());
+        let answer = accounts::pick(
+            &rows,
+            &req,
+            Naming::Judge,
+            &facts,
+            &settings,
+            &no_tokens(),
+            now(),
+        );
         match verdict {
             "room" => assert_eq!(picked(&answer), Some(dir.clone()), "{answer:?}"),
             _ => assert_eq!(
@@ -1894,7 +1909,7 @@ fn the_billed_verb_names_the_account_a_pi_lane_spends_by_its_models_provider() {
 /// launch is refused unread, as before any admission.
 #[test]
 fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key() {
-    use accounts::{Naming, ProviderKey};
+    use accounts::ProviderKey;
     let today = accounts::today(now());
     let world = World::new(&[
         ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "pi-owned-out"),
@@ -2002,7 +2017,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ..FleetFacts::default()
         };
         let reply =
-            accounts::pick_by(&[], &req, naming, &facts, &settings, &no_tokens(), now()).reply();
+            accounts::pick(&[], &req, naming, &facts, &settings, &no_tokens(), now()).reply();
         let record = &reply["record"];
         assert_eq!(
             (
@@ -2089,6 +2104,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let chosen = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2117,6 +2133,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let next = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2130,6 +2147,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let walled = accounts::pick(
         &rows[1..2],
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2180,6 +2198,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let chosen = accounts::pick(
         &rows,
         &pi,
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2194,6 +2213,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
     let unmeasured = accounts::pick(
         &rows,
         &pi,
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2225,6 +2245,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
     let loose = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2238,6 +2259,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
     let tight = accounts::pick(
         &rows,
         &trigger,
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2253,6 +2275,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
             lane: Some("/home/me/.aclaude".to_owned()),
             ..trigger
         },
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2273,6 +2296,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
     let open = accounts::pick(
         &rows,
         &sonnet,
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2289,6 +2313,7 @@ fn the_trigger_is_the_bound_in_the_records_unit_and_the_floor_holds_the_accounts
             binding_floor: true,
             ..sonnet
         },
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2323,6 +2348,7 @@ fn the_candidate_lane_is_charged_and_the_reset_bonus_orders_rooms_without_buying
     let chosen = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2354,6 +2380,7 @@ fn the_candidate_lane_is_charged_and_the_reset_bonus_orders_rooms_without_buying
     let late_judged = accounts::pick(
         &rows,
         &named("/home/me/.late", claude(None)),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2372,6 +2399,7 @@ fn the_candidate_lane_is_charged_and_the_reset_bonus_orders_rooms_without_buying
     let bounded = accounts::pick(
         &rows,
         &claude(None),
+        Naming::Judge,
         &facts,
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2403,6 +2431,7 @@ fn a_lane_and_a_controller_are_each_charged_one_hour_whatever_the_reset() {
     let lane = accounts::pick(
         &rows,
         &claude(Some("opus")),
+        Naming::Judge,
         &facts,
         &settings,
         &no_tokens(),
@@ -2418,7 +2447,15 @@ fn a_lane_and_a_controller_are_each_charged_one_hour_whatever_the_reset() {
         min_headroom_pct: Some(5),
         ..claude(Some("opus"))
     };
-    let chosen = accounts::pick(&rows, &controller, &facts, &settings, &no_tokens(), now());
+    let chosen = accounts::pick(
+        &rows,
+        &controller,
+        Naming::Judge,
+        &facts,
+        &settings,
+        &no_tokens(),
+        now(),
+    );
     let PickAnswer::Lane(judged) = &chosen else {
         panic!("a controller on the account has room: {chosen:?}");
     };
@@ -2573,6 +2610,7 @@ fn a_plan_end_that_names_no_calendar_day_leaves_the_row_unpicked_with_its_figure
     let answer = accounts::pick(
         &rows,
         &req,
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2586,6 +2624,7 @@ fn a_plan_end_that_names_no_calendar_day_leaves_the_row_unpicked_with_its_figure
     let alone = accounts::pick(
         &rows[..1],
         &req,
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -2602,6 +2641,7 @@ fn a_plan_end_that_names_no_calendar_day_leaves_the_row_unpicked_with_its_figure
             lane: Some("/home/me/.v".to_owned()),
             ..req.clone()
         },
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),
@@ -4359,6 +4399,7 @@ fn an_excluded_account_is_refused_to_every_pick_but_one_a_person_makes_by_name()
     let unasked = accounts::pick(
         &rows(&[measured("xclaude", 0, 0)], &world.settings),
         &named("/home/me/.xclaude", claude(None)),
+        Naming::Judge,
         &FleetFacts::default(),
         &world.settings.accounts.get().unwrap(),
         &no_tokens(),

@@ -1223,7 +1223,16 @@ pub(super) fn pick_account(
     now: u64,
 ) -> agent_runtime::accounts::PickAnswer {
     let host = ops::Host::kernel();
-    ops::accounts::pick_fleet(settings, path, &host, Some(lane_host), None, request, now)
+    ops::accounts::pick_fleet(
+        settings,
+        path,
+        &host,
+        Some(lane_host),
+        None,
+        request,
+        agent_runtime::accounts::Naming::Judge,
+        now,
+    )
 }
 
 /// The lane set's store transition, applied as the engine's progress

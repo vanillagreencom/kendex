@@ -4,7 +4,7 @@ Read the matching section when [lane-launch.md § Lane directive](lane-launch.md
 
 ## No lane has room
 
-The account judge is `.agents/skills/orch/scripts/orch-runtime lane pick --fleet --harness [HARNESS] --native-model [MODEL]`; `--lane [CONFIG_DIR]` judges one named account. A request with `judge_account: true` checks its named account through the same judge.
+The account judge is `.agents/skills/orch/scripts/orch-runtime lane pick --fleet --harness [HARNESS] --native-model [MODEL]`; `--lane [CONFIG_DIR]` judges one named account. A request with `judge_account: true` checks its named account through the same judge, as `--lane` does, so both answer alike for an account the owner excludes ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`).
 
 Read `.result.answer`:
 

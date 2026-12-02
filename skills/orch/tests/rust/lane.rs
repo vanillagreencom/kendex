@@ -355,6 +355,55 @@ fn a_relaunch_is_judged_with_its_own_lanes_charge_left_out() {
     );
 }
 
+/// The owner's exclusion refuses the runtime's own placing of a lane, never
+/// a launch a person names the account for. KEN-1's stopped record is on
+/// [`ACCOUNT`], which `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names and which has
+/// room: its relaunch from the record is refused `account-excluded`, and
+/// the launch request naming the account by hand (`judge_account`) is
+/// admitted on that room.
+#[test]
+fn an_excluded_account_refuses_a_relaunch_from_the_record_and_admits_a_launch_naming_it() {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    fleet.env.push((
+        "AGENT_RUNTIME_ACCOUNT_EXCLUDE".to_owned(),
+        "aclaude".to_owned(),
+    ));
+    fleet.plant_listing(&[listing_row(10, epoch_now())]);
+    let mut stopped = lane_on("KEN-1", "stopped", None, None, fleet.state_dir());
+    stopped["model"] = json!("opus");
+    fleet.write_lanes(vec![stopped]);
+    let mut record = fleet.fleet();
+    record["controller"] = json!({
+        "server_socket": fleet.state_dir().join("no-such.sock").display().to_string()
+    });
+    std::fs::write(fleet.fleet_path(), record.to_string()).unwrap();
+    let before = fleet.lane("KEN-1");
+
+    let out = fleet.run(&["lane", "relaunch", "--fleet", "KEN-1"]);
+    let answer = reply(&out);
+    assert_eq!(
+        answer["refusal"]["key"],
+        "account-unjudged",
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        refusal_fields(&answer)["cause"],
+        format!("account-excluded account={ACCOUNT}")
+    );
+    assert_eq!(
+        fleet.lane("KEN-1"),
+        before,
+        "a refused relaunch moves nothing"
+    );
+
+    let out = fleet.op(&launch_on("KEN-1", fleet.state_dir()));
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    assert_eq!(fleet.lane("KEN-1")["account"], ACCOUNT);
+}
+
 /// A launch with no record replaces no lane, so every standing charge
 /// counts against it. KEN-1's reservation on the account counts against a
 /// fresh launch of KEN-3, refused `account-walled` on that one charge with

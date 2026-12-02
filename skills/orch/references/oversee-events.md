@@ -148,7 +148,8 @@ The overseer judges the same marks between turn ends, and for a lane whose hook 
    - A Claude or Pi lane adds `--native-model [MODEL]`, the lane record's `model`.
    - In the reply's `answer`, `lane` is room and `walled` is the mark reached.
    - A `lane` or `walled` answer whose `record.status` is `rate_limited` is a usage read the provider refused: the mark is reached, as at the turn end.
-   - `reserved`, `retired` or `excluded` means its owner's setting refused the account: tell the owner.
+   - The read names the account, so an account `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names is judged on its room ([settings.md](settings.md)).
+   - `reserved` or `retired` means its owner's setting refused the account: tell the owner.
    - Any other answer leaves the mark unknown.
 4. Treat no record, another session's record, an unreadable or stale one, and an unknown mark as unknown, never as room.
 5. Where a mark is reached and no handoff record stands, send the lane a directive ([oversee-lanes.md § Talking to a lane](oversee-lanes.md#talking-to-a-lane)) to reach its next safe point: a pushed head, a landed merge or a held pull request.

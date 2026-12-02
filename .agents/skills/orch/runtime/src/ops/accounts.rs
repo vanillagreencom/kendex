@@ -805,8 +805,14 @@ fn cloud_repo(
 /// repository rule where one applies, and the judgement over them. An
 /// unread required reading is unjudged with the cause. A local lane
 /// can be placed on its local usage and charges when provider occupancy
-/// goes unread. The pick is the caller's own: an account the request
-/// names that the owner excludes is refused ([`Naming::Judge`]).
+/// goes unread. `naming` says who named the account a `--lane` request
+/// judges: a read named at an entry point ([`Naming::Person`]) judges an
+/// account the owner excludes on its room, and the runtime's own
+/// ([`Naming::Judge`]) refuses it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one pick's inputs: the fleet's settings, record and host, the lane's host and the lane it replaces, the request, who named its account and the moment"
+)]
 pub fn pick_fleet(
     settings: &Settings,
     fleet_path: &Path,
@@ -814,53 +820,22 @@ pub fn pick_fleet(
     lane_host: Option<&str>,
     replaces: Option<&str>,
     req: &PickRequest,
-    now: u64,
-) -> PickAnswer {
-    let fleet = Fleet {
-        settings,
-        path: fleet_path,
-        host,
-        replaces,
-        now,
-        local_usage: LocalUsage::All,
-    };
-    fleet_pick(&fleet, lane_host, req, Naming::Judge)
-}
-
-/// [`pick_fleet`] for a pick a person makes, `lane pick`: an account the
-/// request names is judged on its room though the owner excludes it
-/// ([`Naming::Person`]).
-pub fn pick_by_person(
-    settings: &Settings,
-    fleet_path: &Path,
-    host: &Host,
-    replaces: Option<&str>,
-    req: &PickRequest,
-    now: u64,
-) -> PickAnswer {
-    let fleet = Fleet {
-        settings,
-        path: fleet_path,
-        host,
-        replaces,
-        now,
-        local_usage: LocalUsage::All,
-    };
-    fleet_pick(&fleet, None, req, Naming::Person)
-}
-
-/// One pick for `fleet`, live occupancy read for the launch question.
-fn fleet_pick(
-    fleet: &Fleet,
-    lane_host: Option<&str>,
-    req: &PickRequest,
     naming: Naming,
+    now: u64,
 ) -> PickAnswer {
+    let fleet = Fleet {
+        settings,
+        path: fleet_path,
+        host,
+        replaces,
+        now,
+        local_usage: LocalUsage::All,
+    };
     let mut reads = Reads {
         live_occupancy: req.launch(),
         ..Reads::default()
     };
-    pick_read(fleet, lane_host, req, naming, &mut reads)
+    pick_read(&fleet, lane_host, req, naming, &mut reads)
 }
 
 pub(crate) fn pick_account_for_marks(
@@ -982,7 +957,7 @@ fn pick_read(
             Err(cause) => return PickAnswer::Unjudged { cause },
         };
     }
-    accounts::pick_by(
+    accounts::pick(
         &rows,
         req,
         naming,

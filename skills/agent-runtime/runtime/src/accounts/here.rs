@@ -158,7 +158,7 @@ fn judge(
         }
     };
     match super::roster_for_pick(settings, None, req, now) {
-        Ok(roster) => super::pick_by(
+        Ok(roster) => super::pick(
             &roster.rows,
             req,
             naming,
