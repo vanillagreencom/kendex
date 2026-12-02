@@ -14,13 +14,6 @@ Check the merge conditions of one or more pull requests, merge them, and close o
 
 ## 1. Identify Candidates
 
-```bash
-.agents/skills/github/scripts/github.sh pr-list-ready
-```
-
-- With no argument, present the list and ask which PR to merge.
-- With `all`, take every ready PR in turn.
-
 Read the decision mode once. It governs every choice below, and an unset key reads `ask`:
 
 ```bash
@@ -35,7 +28,29 @@ Bind the main checkout's root as `[MAIN_REPO_ROOT]`:
 .agents/skills/orch/scripts/git-context common-root .
 ```
 
-Every route below that ends the run without a merged PR, and every route that `records [STOP_NAME]`, takes [merge-contracts.md § Stop routes](../references/merge-contracts.md#stop-routes). That section unarms the PR first.
+### Publication repository
+
+For a call from start-worktree.md § 5.5 or micro.md § 4 in a lane, bind `[LANE_ITEM]` and `[LANE_WORKTREE]` from the caller's item and worktree. On a direct invocation in a lane, use the item from the status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)) and the root from `git-context repo-root .` in the lane's starting checkout. Outside a lane, leave both empty.
+
+Use the lane's worktree as `[PUBLICATION_CHECKOUT]`. Outside a lane use the main checkout, or the checkout whose PR a publication caller hands over. Read its configured origin:
+
+```bash
+. "[MAIN_REPO_ROOT]/.agents/skills/github/scripts/lib/gh-origin.sh" &&
+  kendex_github_origin_candidate "[PUBLICATION_CHECKOUT]" configured
+```
+
+Bind the result as `[MERGE_REPO_HOST]/[MERGE_REPO_SLUG]`. Split the slug into `[MERGE_REPO_OWNER]` and `[MERGE_REPO_NAME]`. A failed read or empty result stops before any PR read or state write.
+
+Use this repository on every GitHub call for the merge. The `GH_REPO` and `GH_HOST` values are command arguments in the environment, so project settings cannot reselect the repository. Where a runtime request or command names the repository, pass `[MERGE_REPO_SLUG]` in that argument and `GH_HOST="[MERGE_REPO_HOST]"` in its environment.
+
+```bash
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-list-ready
+```
+
+- With no argument, present the list and ask which PR to merge.
+- With `all`, take every ready PR in turn.
+
+Every route below that ends the run without a merged PR after accepting it for handling, and every route that `records [STOP_NAME]`, takes [merge-contracts.md § Stop routes](../references/merge-contracts.md#stop-routes). That section unarms the PR first.
 
 ## 2. Cross-Check (batch merges only)
 
@@ -47,7 +62,7 @@ A stop here records against one PR:
 2. Record and post both stops below against that PR.
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-cross-check [PR_NUMBERS] --quick --json
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-cross-check [PR_NUMBERS] --quick --json
 ```
 
 Show any high-severity finding, which is a conflict. On one:
@@ -58,7 +73,7 @@ Show any high-severity finding, which is a conflict. On one:
 With no such finding, verify:
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-cross-check [PR_NUMBERS] --verify --json
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-cross-check [PR_NUMBERS] --verify --json
 ```
 
 - `can_batch_merge: true` goes to § 3, in the reported `merge_order`.
@@ -68,37 +83,43 @@ With no such finding, verify:
 
 ## 3. Check Merge Readiness
 
-**Per-PR state.** Run this block for each PR in scope.
-
-In a lane, bind `[LANE_ITEM]` and `[LANE_WORKTREE]` from the caller's `[ISSUE_ID]` and `[WORKTREE_PATH]` when entering from [start-worktree.md § 5.5](start-worktree.md#55-merge). On a direct invocation, take the item from the status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)) and the worktree from `git-context repo-root .` in the lane's starting checkout.
-
-Read `[LANE_BRANCH]` in a lane. An empty result or a failed read stops the lane's merge. Outside a lane, use an empty `[LANE_BRANCH]`.
+**Per-PR state.** Use the publication repository for every PR. The ownership read returns one JSON reply with the branch, its relation to the lane, the issue, and the state key:
 
 ```bash
-.agents/skills/orch/scripts/git-context branch "[LANE_WORKTREE]"
-```
-
-Read the PR branch and its relation to the lane from the same GitHub response:
-
-```bash
-PR_HEAD=$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefName,isCrossRepository) &&
-  jq -er --arg lane_branch "[LANE_BRANCH]" '
+(
+  set -e
+  LANE_ITEM="[LANE_ITEM]"
+  LANE_BRANCH=
+  if [ -n "$LANE_ITEM" ]; then
+    LANE_BRANCH=$(.agents/skills/orch/scripts/git-context branch "[LANE_WORKTREE]")
+    if [ -z "$LANE_BRANCH" ]; then
+      printf 'merge-pr: lane-branch-unavailable\n' >&2
+      exit 1
+    fi
+  fi
+  PR_HEAD=$(env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefName,isCrossRepository)
+  PR_OWNERSHIP=$(jq -er --arg lane_branch "$LANE_BRANCH" '
     if (.headRefName | type) != "string" or .headRefName == "" or (.isCrossRepository | type) != "boolean" then
       error("pull request head branch or repository unavailable")
-    else
-      [.headRefName, (if .headRefName == $lane_branch and .isCrossRepository == false then "own" else "foreign" end)] | @tsv
+    elif .headRefName == $lane_branch and .isCrossRepository == false then "own"
+    else "foreign"
     end
-  ' <<<"$PR_HEAD"
+  ' <<<"$PR_HEAD")
+  PR_BRANCH=$(jq -er '.headRefName' <<<"$PR_HEAD")
+  ISSUE=
+  if [ -z "$LANE_ITEM" ]; then
+    ISSUE=$(env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-issue --branch-name "$PR_BRANCH")
+  elif [ "$PR_OWNERSHIP" = own ]; then
+    ISSUE=$LANE_ITEM
+  fi
+  jq -cn --arg branch "$PR_BRANCH" --arg ownership "$PR_OWNERSHIP" --arg issue "$ISSUE" \
+    --arg key "${ISSUE:-pr-[PR_NUMBER]}" '{branch: $branch, ownership: $ownership, issue: $issue, state_key: $key}'
+)
 ```
 
-- Bind the tab-separated fields as `[PR_BRANCH]` and `[PR_OWNERSHIP]`. If the read fails, report the cause and stop.
-- For `own`, bind `[ISSUE]` and `[STATE_KEY]` to `[LANE_ITEM]` before any state writes. A confined lane can write only its own item folder.
-- For `foreign`, read `[ISSUE]` with `pr-issue` and use the returned tracker key as `[STATE_KEY]`. With an empty result, use `pr-[PR_NUMBER]`. A failed command stops this pass.
-- § 4 reuses this `[ISSUE]` and `[PR_BRANCH]`.
-
-```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text
-```
+- A failed read stops the pass. Bind `[PR_BRANCH]`, `[PR_OWNERSHIP]`, `[ISSUE]` and `[STATE_KEY]` from the JSON reply. Save the JSON as data under the starting checkout's `tmp/` with the harness file tool and bind its path as `[PR_CONTEXT_FILE]`.
+- A foreign PR in a lane has PR-scoped state and no issue worktree. If the lane is confined, report the PR and hand it back before any PR state write or unarm. The lane has write access only to its item folder.
+- § 4 reuses the resulting issue and branch.
 
 Read whether the item has state:
 
@@ -109,7 +130,9 @@ Read whether the item has state:
 Run `init` only where `exists` reads `false`:
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime state init --item [STATE_KEY] --branch [PR_BRANCH]
+PR_BRANCH=$(jq -er '.branch' "[PR_CONTEXT_FILE]") &&
+  STATE_KEY=$(jq -er '.state_key' "[PR_CONTEXT_FILE]") &&
+  .agents/skills/orch/scripts/orch-runtime state init --item "$STATE_KEY" --branch "$PR_BRANCH"
 ```
 
 Then clear any earlier stop:
@@ -130,14 +153,14 @@ Write every stop comment, review request and notice of this workflow in `[ITEM_D
 
 - Bind `[REVIEW_BASE_CHECKOUT]` by [gates.md § Gate-mode routing](../references/gates.md#gate-mode-routing).
 - Run the call from `[MAIN_REPO_ROOT]`, with `[MARK_READY]` `false`, and its request file in `[ITEM_DIR]`.
-- `[OWNER/REPO]` is the answer of `env -u GH_REPO -u GITHUB_REPOSITORY gh repo view --json nameWithOwner --jq .nameWithOwner` there.
+- `[OWNER/REPO]` is `[MERGE_REPO_SLUG]`.
 - gates.md owns the reply's fields, verdicts and refusals.
 
 ```bash
 jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] --arg base "[REVIEW_BASE_CHECKOUT]" --argjson ready false \
   '{op: "verify-review", repo: $repo, pr: $pr, base_checkout: $base, mark_ready: $ready}' \
   > "[ITEM_DIR]/verify-review-request-[STATE_KEY].json"
-.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-review-request-[STATE_KEY].json"
+GH_HOST="[MERGE_REPO_HOST]" .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-review-request-[STATE_KEY].json"
 ```
 
 **Ready-head review call.** Before each readiness check, run the merge's review call once on an open ready head. This covers a cloud PR whose lane requested no review.
@@ -148,7 +171,7 @@ jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] --arg base "[REVIEW_BA
 Read whether the PR is open and ready:
 
 ```bash
-if ! MERGE_PR_OPEN_READY="$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json state,isDraft --jq '.state == "OPEN" and .isDraft == false')"; then
+if ! MERGE_PR_OPEN_READY="$(env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json state,isDraft --jq '.state == "OPEN" and .isDraft == false')"; then
   exit 1
 fi
 ```
@@ -174,13 +197,13 @@ fi
 Read the head the readiness check judges as `[CHECK_HEAD]`:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefOid --jq .headRefOid
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefOid --jq .headRefOid
 ```
 
 Run the check. Its JSON is `CHECK`:
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-merge [PR_NUMBER] --check
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-merge [PR_NUMBER] --check
 ```
 
 ### 3.1 Resolve Transient Blockers First
@@ -258,7 +281,7 @@ Reuse the `[ISSUE]` and `[PR_BRANCH]` that § 3 read for this PR. Run the worktr
 
 A [micro.md](micro.md) § 4 entry starts here.
 
-- The entry itself binds `[ISSUE]`, `[PR_BRANCH]`, `[STATE_KEY]`, § 1's run-level bindings and the `[ITEM_DIR]` read of § 3.
+- The entry supplies the publication repository and, in a lane, § 3's ownership result from the actual lane item and worktree. It also supplies `[ISSUE]`, `[PR_BRANCH]`, `[STATE_KEY]` and `[ITEM_DIR]`.
 - A return from § 5 step 1 to § 3.2 makes that entry escape, since § 3 produced no `CHECK` for it.
 
 Read the identity the merge lands under:
@@ -329,11 +352,7 @@ Post it on the original item:
 
 Use `-C` and absolute paths, never `cd &&` chains.
 
-**Clear `GH_REPO` and `GITHUB_REPOSITORY` on every command in this section that reaches GitHub, fenced or inline.**
-
-- The `github.sh` router and `worktree` call `gh` inside, so they reach GitHub too.
-- The orch runtime's verbs name the repository on every call, and `container-close` clears both variables for the `gh` it starts. Their fences carry no `env -u`.
-- Before you add a command here, read the script it names.
+Carry the [publication repository](#publication-repository) through every PR read, attempt and stop. On a resume without these bindings, take that section and § 3's ownership read before a PR call. Use the caller's actual lane item and worktree, and apply the foreign-lane hand-back before any state write.
 
 1. **Merge**, before any cleanup.
 
@@ -342,20 +361,12 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Nothing persists it. A run resumed after a compaction, or relaunched by the overseer, starts a fresh count.
    - Whatever the count says, a run that keeps returning to ci-fix is the signal the cap exists for.
 
-   Read the repository:
-
-   ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh repo view --json nameWithOwner --jq .nameWithOwner
-   ```
-
-   Save it as `[MERGE_REPO_SLUG]`. Split it at `/` into `[MERGE_REPO_OWNER]` and `[MERGE_REPO_NAME]`.
-
    `[ALREADY_MERGED]=true` skips to step 2. It keeps the recorded merge decision in the status file and the PR body.
 
    **Thread read.** Run § 3.3 on every entry to this step, and on every return from the cycles of [merge-contracts.md](../references/merge-contracts.md). Then read the endpoints:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json baseRefOid,headRefOid --jq '[.baseRefOid,.headRefOid]|@tsv'
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json baseRefOid,headRefOid --jq '[.baseRefOid,.headRefOid]|@tsv'
    ```
 
    - The head is `[PREPARED_HEAD]`, and the base is `[PREPARED_BASE]`.
@@ -424,7 +435,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    **The `--auto` arm** takes only that same head:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --auto --queue --expected-head [PREPARED_HEAD]
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --auto --queue --expected-head [PREPARED_HEAD]
    ```
 
    Route its exit:
@@ -440,7 +451,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
 2. **Post the merge comment, complete the issue and close a finished container.** **Skip if** `TRACKER=none`, as for a directed change ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)), which has no tracker item to post to or complete.
 
-   Before tracker completion or worktree cleanup, post the merge summary through [post-summary.md § 1](post-summary.md#1-post-the-summary), with this PR's and item's caller context.
+   Before tracker completion or worktree cleanup, post the merge summary through [post-summary.md § 1](post-summary.md#1-post-the-summary), with this PR's and item's caller context. Apply the publication repository environment to its PR comment command.
 
    - A direct delivery ([base-publication.md](base-publication.md)) passes no `pr_number`, so the summary goes on the Linear item alone. A direct delivery of a GitHub-tracked item posts no summary.
    - Include the Validation Routes of every actual round and run under [dev-implement.md § 9.1](../../dev/workflows/dev-implement.md#91-completion-summary-file), the fix and restack runs since the previous summary among them.
@@ -470,7 +481,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    ```
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json mergedAt --jq .mergedAt
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json mergedAt --jq .mergedAt
    ```
 
    That live UTC timestamp is `[MERGED_AT]`. An absent or unreadable timestamp is a tracker-completion failure.
@@ -478,7 +489,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    On a pull-request delivery, read the PR body:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json body --jq .body
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json body --jq .body
    ```
 
    Write `[EVIDENCE_FILE]` under the checkout's `tmp/`: one `N: text` line per selected box, the text citing the recorded proof.
@@ -562,10 +573,10 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - A run outside a lane cleans up only the PR's own branch and worktree, never unrelated branches or sibling worktrees:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefName --jq .headRefName
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefName --jq '{branch: .headRefName}'
    ```
 
-   Judge the PR's worktree by [merge-contracts.md § Disposal predicate](../references/merge-contracts.md#disposal-predicate). A worktree kept on another branch leaves the merged branch to the branch delete below.
+   Bind `[PR_BRANCH]` from the reply and save the JSON to `[PR_CONTEXT_FILE]` as in § 3. Judge the PR's worktree by [merge-contracts.md § Disposal predicate](../references/merge-contracts.md#disposal-predicate). A worktree kept on another branch leaves the merged branch to the branch delete below.
 
    **The merged predicate is `worktree cleanup`'s.** A branch carrying commits past its merged PR is unmerged work.
 
@@ -582,20 +593,21 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Where no such line stands, and the branch is present locally and not current, compare the PR's head with the branch's tip:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefOid --jq .headRefOid
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefOid --jq .headRefOid
    ```
 
    ```bash
-   git -C [MAIN_REPO_ROOT] rev-parse "refs/heads/[PR_BRANCH]"
+   PR_BRANCH=$(jq -er '.branch | select(type == "string" and length > 0)' "[PR_CONTEXT_FILE]") &&
+     git -C [MAIN_REPO_ROOT] rev-parse --verify "refs/heads/$PR_BRANCH"
    ```
 
-   - Equal: run `git -C [MAIN_REPO_ROOT] branch -D "[PR_BRANCH]"`.
+   - Equal: read `PR_BRANCH` into a shell variable from the same JSON file as above, then run `git -C [MAIN_REPO_ROOT] branch -D -- "$PR_BRANCH"`.
    - Different: the branch carries commits the merge did not take. Keep it, and report it `kept` in § 6's `Branch` row.
    - Never run `git branch -d` here.
 
    For `merge-pr all`, or on the user's request, also sweep the project:
 
-   - Check each local branch with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr list --head [BRANCH] --base [BASE_BRANCH] --state all --json number,state,headRefOid,isCrossRepository`.
+   - Read each local branch into a shell variable and check it with `env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr list --head "$BRANCH" --base [BASE_BRANCH] --state all --json number,state,headRefOid,isCrossRepository`.
    - Delete without asking only a branch with no worktree whose tip equals the `headRefOid` of one of its **merged**, non-cross-repository PRs. That is the predicate `worktree cleanup` applies. Neither state alone nor a merge into another base passes.
    - Leave every other branch.
    - Ask before you remove a stale worktree or a branch with no PR.
@@ -604,17 +616,17 @@ Use `-C` and absolute paths, never `cd &&` chains.
 5. **Answer the threads the wait's guard did not catch.** Read the merged PR's unresolved threads once, and answer each. Resolve the merge commit first:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json mergeCommit --jq .mergeCommit.oid
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json mergeCommit --jq .mergeCommit.oid
    ```
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-threads [PR_NUMBER] --unresolved
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-threads [PR_NUMBER] --unresolved
    ```
 
    - That oid is `[MERGE_SHA]`.
    - Each reply is one of the three dispositions of [finding-disposition.md](../../reviewer/references/finding-disposition.md): `Declined: [reason]`, `Fixed in [MERGE_SHA]`, or `Tracked: [ISSUE_ID]`.
    - For `Tracked`, first create the issue under [skill-rules.md § Coordination](../references/skill-rules.md#coordination).
-   - Reply and resolve through `github.sh post-reply` and `github.sh resolve-thread`. Clear the two variables and pass `-C [MAIN_REPO_ROOT]`, as the read above does.
+   - Reply and resolve through `github.sh post-reply` and `github.sh resolve-thread`. Use the same publication repository and `-C [MAIN_REPO_ROOT]` as the read above.
    - This read happens once: nothing reads a merged PR's threads after it.
 
 6. **Verify the project and close the item out.**
@@ -671,7 +683,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
      - Where every part holds, remove the worktree from `[MAIN_REPO_ROOT]`:
 
        ```bash
-       env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree remove [ISSUE]
+       env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree remove [ISSUE]
        ```
 
    A foreign-lease refusal keeps the worktree. Carry its diagnostic onto § 6's worktree line. Where § 4 found an issue worktree, read its path last, whichever way the removal went:
@@ -684,7 +696,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
 ### Resume Close-out
 
-For a start handoff at close-out, results or return, select the merged pull request for the handoff's `branch` from its `merged` entries. Read each recorded PR number through the github skill's `pr-view [N] --json number,state,headRefName,title` in the current repository. Bind `[PR_NUMBER]`, `[PR_BRANCH]` and `[TITLE]` from the one reply with state `MERGED` and the handoff's branch. If a read fails or the match is missing or ambiguous, report the cause and take § 7's unfinished close-out route.
+For a start handoff at close-out, results or return, bind the main checkout and [publication repository](#publication-repository) first. Select the merged pull request for the handoff's `branch` from its `merged` entries. Read each recorded PR number through the github skill's `pr-view [N] --json number,state,headRefName,title` in that repository. Bind `[PR_NUMBER]`, `[PR_BRANCH]` and `[TITLE]` from the one reply with state `MERGED` and the handoff's branch. If a read fails or the match is missing or ambiguous, report the cause and take § 7's unfinished close-out route.
 
 Bind `[ISSUE]` and `[STATE_KEY]` from the caller's `[ISSUE_ID]`. Use § 1's common-root read for `[MAIN_REPO_ROOT]` and § 4's worktree lookup for `[WORKTREE_PATH]`. Use § 3's state-path read for `[ITEM_DIR]` when presenting results. A failed context read takes § 7's unfinished close-out route.
 
@@ -752,8 +764,8 @@ Legend: ✅ merged  ⏭️ skipped (user)  ❌ skipped (error)
 
 Read when a merge call or a queue wait finds this PR closed without a merge. [merge-attempt.md](../references/merge-attempt.md) and [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait) route each such result here.
 
-1. Unarm the PR by [Stop routes](../references/merge-contracts.md#stop-routes).
-2. Use `[PR_OWNERSHIP]` from § 3. If the merge entered after § 3, perform its branch and ownership reads here. For `foreign`, record the stop `pr-closed-unmerged`, gate `merge`, by Stop routes. Report the verdict and end.
+1. In a lane, use the ownership decision for this PR in the publication repository. If the merge entered after § 3 and has no decision, bind the actual lane item and worktree through [Publication repository](#publication-repository), then perform § 3's ownership read. Apply its foreign-lane hand-back before any state write or unarm. Outside a lane, use the caller's existing state key or § 3's.
+2. Unarm by [Stop routes](../references/merge-contracts.md#stop-routes). Outside a lane or on a `foreign` decision, record `pr-closed-unmerged`, gate `merge`, under that state key. Report the verdict and end.
 3. For `own`, use `[LANE_ITEM]` as `[STATE_KEY]` for the stop and read `[ITEM_DIR]` for that key by § 3. Push the lane's branch before recording the stop, by [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
 
    ```bash

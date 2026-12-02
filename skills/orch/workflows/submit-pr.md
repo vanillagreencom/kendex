@@ -262,6 +262,7 @@ Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or p
 - `pr`, or no value, takes the steps below.
 - `push-base` takes [base-publication.md](base-publication.md) instead and runs no pull-request section, also where a tier enters only steps 1-4.
 - A failed setting read stops publication.
+- On the PR route, bind `[MERGE_REPO_SLUG]` from `[WORKTREE_PATH]` by [Publication repository](merge-pr.md#publication-repository) before the first PR read. Use that slug and host for PR calls and their runtime review and CI requests on this route.
 
 **A cut after the last review pass.**
 
@@ -272,10 +273,11 @@ Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or p
 **Before every push**, read the pull request and whether auto-merge is armed:
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,autoMergeRequest
+BRANCH=$(.agents/skills/orch/scripts/git-context branch "[WORKTREE_PATH]") &&
+  env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-view "$BRANCH" --json number,state,autoMergeRequest
 ```
 
-Record whether `autoMergeRequest` is set.
+Record whether `autoMergeRequest` is set. The GitHub reader's `no_pr` answer means no PR is armed. Another failure stops before the push.
 
 - While workflow state `pr_order` reads `open-first` or `push-first`, an armed pull request was armed before its internal review returned. Unarm it first by [merge-pr-restack.md](merge-pr-restack.md) step 1. Its hand-back pushes nothing and returns to the caller.
 - After § 6.1 confirms every merge gate, an armed standalone submit enters [merge-pr.md](merge-pr.md) from its entry point.
@@ -283,7 +285,7 @@ Record whether `autoMergeRequest` is set.
 
 1. **Push.** With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, the first pass after the internal review of the pull request [start-worktree.md](start-worktree.md) § 2.1 opened runs § 3's triage first.
 
-   - Apply this section's quick-change triage rule before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 2 step 1 push` with managed context. `[PR_NUMBER]` is the `number` the `pr view` read above printed.
+   - Apply this section's quick-change triage rule before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 2 step 1 push` with managed context and the publication repository as `merge_repo_slug` and `merge_repo_host`. `[PR_NUMBER]` is the `number` the `pr view` read above printed.
    - Its fix round commits on top of the internal review's, and its `record-push` request (that workflow's § 6.1) carries both.
    - It resolves its own fix SHAs through `.rebase_map` before its replies cite them.
    - The triage returns to the push request below, never to the start of this step.
@@ -327,10 +329,11 @@ Record whether `autoMergeRequest` is set.
 2. **Check for an existing pull request**:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state
+   BRANCH=$(.agents/skills/orch/scripts/git-context branch "[WORKTREE_PATH]") &&
+     env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-view "$BRANCH" --json number,state
    ```
 
-   `{"status":"no_pr","number":null}` means create one in step 4. A failed read exits 1: stop and report it.
+   A `no_pr` status means create one in step 4. Stop and report every other failed read.
 
 3. **Build and check the PR body** by [publication.md § PR body](../references/publication.md#pr-body). Before step 4 publishes it, the agent running this workflow checks the body's claims and uses the diff and the repository's release policy to check for any required `## Callers` section. Bind the file's path as `BODY_FILE`.
 
@@ -341,7 +344,7 @@ Record whether `autoMergeRequest` is set.
    - The title names no tracker id but `[ISSUE_ID]`: Linear's GitHub automation moves every item a merged pull request's title names. Where `[ISSUE_TITLE]` names another item, drop that id from the title and name the item in the body as `Related to [ID]`.
 
    ```bash
-   .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-create --title "[PREFIX]([ISSUE_ID]): [ISSUE_TITLE]" --body-file "$BODY_FILE"
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-create --title "[PREFIX]([ISSUE_ID]): [ISSUE_TITLE]" --body-file "$BODY_FILE"
    ```
 
    With `pr_order` reading `push-first`, add `--draft` to that command. The caller's first-head review call ([start-worktree.md](start-worktree.md) § 2.1), run with `[MARK_READY]` `true`, owns the ready transition.
@@ -349,7 +352,7 @@ Record whether `autoMergeRequest` is set.
    With an existing pull request, update its body instead:
 
    ```bash
-   .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-edit-body "$PR_NUM" --body-file "$BODY_FILE"
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-edit-body "$PR_NUM" --body-file "$BODY_FILE"
    ```
 
    **Push-first ready head.** With `pr_order` reading `push-first-returned`:
@@ -399,7 +402,7 @@ Record whether `autoMergeRequest` is set.
    4. Before arming a head whose `SUBMIT_VALIDATE_MODE` is `ci`, run [Live CI coverage](#live-ci-coverage) with `SUBMIT_CI_BASE` empty. It must prove that the PR is open at the head § 1.1 accepted and its current base still requires the declared CI. A mismatch in the prepared head calls for § 1.1 on that head. A failed coverage read takes the refused-arm route below, including confirmation that an earlier arm was removed. Arm only after coverage passes:
 
       ```bash
-      env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]
+      env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]
       ```
 
    5. Before you route the exit, record the merge decision as publication.md § Arm auto-merge states, with `[HEAD_SHA]`, this call's exit and its returned route.
@@ -426,7 +429,7 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 Bot prose is never a gate signal: never parse emoji reactions, sticky comments or checklist text for gating. Triage what exists now and move on. Every bot comment still gets a reply and a resolution.
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
 ```
 
 - On `.unresolved_count == 0`, go to § 3.2.
@@ -558,7 +561,7 @@ The gate reads only GitHub-native review state, from any reviewer, human or bot.
    **Restart check.** Every automatic path that would restart the wait passes the item's review-wait budget first. Read the pull request's head immediately before each take, so that a triage push restarts the count:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" [PR_NUMBER] --json headRefOid
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-view [PR_NUMBER] --json headRefOid
    ```
 
    Bind its `.headRefOid` as `[REVIEW_HEAD]`:
@@ -575,7 +578,7 @@ The gate reads only GitHub-native review state, from any reviewer, human or bot.
    ```
 
    ```bash
-   .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
    ```
 
    The cap is the overseer's ruling point. Follow § 7's retirement route only once the ruling ends the lane's work.
@@ -613,7 +616,7 @@ After any fix-up push, in order:
 Read the pull request's merge state before the first call:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh pr-merge [PR_NUMBER] --check
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-merge [PR_NUMBER] --check
 ```
 
 Its JSON's `mergeable` routes first:
@@ -625,13 +628,13 @@ The runtime's `verify-pr` operation reads the pull request's current head, base 
 
 - Run it through [Waiter launch](../references/waiter-launch.md), within the lane's CI budget `CI_WAIT_MAX_SECS`.
 - Repeat it while `result.status` is `pending` or `unreadable`, no more often than every 180 seconds.
-- `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` answers from `[WORKTREE_PATH]`:
+- `[OWNER/REPO]` is `[MERGE_REPO_SLUG]`:
 
 ```bash
 jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
   '{op: "verify-pr", repo: $repo, pr: $pr, required_only: true}' \
   > "[WORKTREE_PATH]/tmp/verify-pr-request-[ISSUE_ID].json"
-.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-pr-request-[ISSUE_ID].json"
+GH_HOST="[MERGE_REPO_HOST]" .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-pr-request-[ISSUE_ID].json"
 ```
 
 Retain the waiter's JSON reply in `SUBMIT_CI_REPLY`. Before routing a result for a head, require the accepted `SUBMIT_HEAD`. An unreadable result whose pull request read yielded no head takes the unreadable route. Route a `pr-not-open` refusal separately:
@@ -702,7 +705,7 @@ The read-only validation resolver checks whether the current base requires `DEV_
 ```bash
 submit_ci_identity() {
   local view
-  view="$(.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,headRefOid,baseRefName)" || return 1
+  view="$(env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-view [PR_NUMBER] --json number,state,headRefOid,baseRefName)" || return 1
   jq -er --argjson number [PR_NUMBER] --arg head "$SUBMIT_HEAD" --arg base "${SUBMIT_CI_BASE:-}" '
     select(.number == $number and .state == "OPEN" and .headRefOid == $head)
     | .baseRefName | select(type == "string" and length > 0 and ($base == "" or . == $base))
@@ -732,7 +735,7 @@ Its reply's `limit` is `MAX_CYCLES`.
 
 Take [publication.md § One rerun per head](../references/publication.md#one-rerun-per-head) first. Its `verify-pr` call is the § 5 call, and its next route is Run Workflow below.
 
-**Run Workflow**: `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → § 5.1 tail` with context `worktree`, `lifecycle: "managed"` and `issue_id`. Ci-fix pushes, re-confirms the § 4 gate at the new head, and only then re-verifies CI. It reads the gate at the new head through the review call, whose `mode` is the item's recorded one.
+**Run Workflow**: `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → § 5.1 tail` with context `worktree`, `lifecycle: "managed"`, `issue_id` and the publication repository as `merge_repo_slug` and `merge_repo_host`. Ci-fix pushes, re-confirms the § 4 gate at the new head, and only then re-verifies CI. It reads the gate at the new head through the review call, whose `mode` is the item's recorded one.
 
 - After a confirmed push by ci-fix, [refresh validation](#refresh-validation-after-a-push) before accepting its § 4 result or routing its CI reply.
 - Record that mode as `GATE_MODE`, and its gate re-confirmation as the § 4 result. An unblocked `off` has no re-confirmation to record.
@@ -760,7 +763,7 @@ Judge the four gates of [publication.md § Merge gates](../references/publicatio
 **Gate 3**, the final live check:
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
 ```
 
 On `unresolved_count > 0`:
@@ -772,7 +775,7 @@ On `unresolved_count > 0`:
    - Run it with the shorter period, and route each reply by § 4 step 1's table:
 
 ```bash
-env PR_REVIEW_WAIT_SECS=300 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-review-request-[ISSUE_ID].json"
+env PR_REVIEW_WAIT_SECS=300 GH_HOST="[MERGE_REPO_HOST]" .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-review-request-[ISSUE_ID].json"
 ```
 
 Run the gate 3 command once more. If threads remain, read the external-round cap with `orch-runtime state cap REVIEW_MAX_EXTERNAL_ROUNDS --item [ISSUE_ID]`:
@@ -786,7 +789,7 @@ Run the gate 3 command once more. If threads remain, read the external-round cap
 Then read what the replies say, live:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" check-review-replies [PR_NUMBER]
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" check-review-replies [PR_NUMBER]
 ```
 
 - On exit `1`, rewrite the replies by gate 3 of [publication.md § Merge gates](../references/publication.md#merge-gates).
@@ -808,7 +811,7 @@ On `MERGE_READY = false`, record the unmet gate here, so § 7 returns a named st
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop record-if-empty --item [ISSUE_ID] --name merge-gates-unmet --gate merge --remaining "[UNMET_GATE_AND_REMAINING_WORK]" --comment-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
-.agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
 ```
 
 Post a summary comment when the run made fixes or created issues:
@@ -818,7 +821,7 @@ Post a summary comment when the run made fixes or created issues:
 3. Post it:
 
 ```bash
-.agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file "$SUMMARY_FILE"
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file "$SUMMARY_FILE"
 ```
 
 The tracker item gets no copy.

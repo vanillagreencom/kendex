@@ -46,6 +46,8 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop clear --item [ISSUE_ID]
 ```
 
+For a managed merge caller that supplies `merge_repo_slug` and `merge_repo_host`, apply merge-pr.md § 1's publication repository environment to each PR read, write and reply in this workflow. For the two named PR reads in § 6.1's **Push** step, use `github.sh -C "[WORKTREE_PATH]" pr-view [PR_NUMBER] --json` with the fields that step names and the same environment. The runtime's checkout-based lookup cannot take a repository pin.
+
 **GitHub read failures.** On a `gh` or `github.sh` failure:
 
 1. Report the error.

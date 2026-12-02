@@ -6,7 +6,7 @@ Analyze a pull request's CI failure. Fix it directly or route it to the right ag
 |---------|------|
 | `ci-fix` \| `ci-fix [PR_NUMBER]` | § 1 → § 2 → § 3 → § 5, with § 4 first for a merge-group run |
 
-**Caller context** (via `⤵`): a managed `lifecycle` uses the caller's `issue_id` as the state key. Standalone is the default.
+**Caller context** (via `⤵`): a managed `lifecycle` uses the caller's `issue_id` as the state key. Standalone is the default. When a managed merge supplies `merge_repo_slug` and `merge_repo_host`, use that value as `[OWNER/REPO]` and apply merge-pr.md § 1's publication repository environment to every GitHub call in this workflow, including the host on runtime review and CI requests, in place of any repository environment prefix shown below.
 
 ## 1. Identify Failures
 
@@ -86,9 +86,9 @@ If the check stops the edit, take [dev-start.md § Paths ask](dev-start.md#paths
 
 ### 3.1 Direct Fixes
 
-1. Resolve the pull request's worktree as `[DIR]`. Read its issue with `github.sh pr-issue [PR_NUMBER] --format=text`, then run `.agents/skills/worktree/scripts/worktree exists` and `worktree path` for that issue.
-2. Where the worktree is missing, create it with `--pr [PR_NUMBER]`.
-3. `[WORKTREE_PATH]` is `.agents/skills/orch/scripts/git-context repo-root "[DIR]"`.
+1. For a managed merge with a repository binding, use the caller's `worktree` and `issue_id`. If it supplies no issue worktree, hand back so the caller can route the failure.
+2. Otherwise resolve the pull request's worktree as `[DIR]`. Read its issue with `github.sh pr-issue [PR_NUMBER] --format=text`, then use `.agents/skills/worktree/scripts/worktree exists` and `worktree path` for that issue. Where it is missing, create it with `--pr [PR_NUMBER]`.
+3. On that lookup route, `[WORKTREE_PATH]` is `.agents/skills/orch/scripts/git-context repo-root "[DIR]"`.
 4. Take [§ Edit bounds](#edit-bounds) before applying the fix. Commit and push after the edit passes that check:
 
 ```bash
@@ -263,7 +263,7 @@ The pull-request wait proves nothing about a merge-group fix. The caller re-arms
 The wait is the runtime's `verify-pr` operation over the pull request's current head.
 
 - Run it as [submit-pr.md § 5](submit-pr.md#5-verify-ci) does: merge-state read first, through [Waiter launch](../references/waiter-launch.md), repeated while `result.status` is `pending` or `unreadable`.
-- `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` prints from the checkout.
+- With no managed repository binding, `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` prints from the checkout.
 - Write the request to `[WORKTREE_PATH]/tmp/verify-pr-request-[STATE_KEY].json` with the harness file tool as `{"op": "verify-pr", "repo": "[OWNER/REPO]", "pr": [PR_NUMBER], "required_only": true}`, then run it:
 
 ```bash
