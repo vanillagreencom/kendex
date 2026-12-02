@@ -1655,13 +1655,25 @@ fn every_event_renders_to_its_recorded_bytes() {
 }
 
 // The hosted close through `watch run`.
-/// The watch over a stalled cloud lane in `dir`, the state directory its
-/// close verb is asked under, started as the leader of its own process
-/// group, so a crash that ends the group ends it and the close it runs
-/// together, with the `gh` fixture first on `PATH`.
+/// The watch over a stalled cloud lane in `dir`. The launcher passes its
+/// PID through `exec` so the tracker can crash the watch across process groups.
 fn spawn_hosted_watch_run(dir: &Path) -> Owned {
     use std::os::unix::process::CommandExt;
-    let mut command = watch_run_command(dir, &["--interval", "1"]);
+    let mut launcher = program(Path::new("/bin/sh"));
+    launcher
+        .args(["-c", "export FIXTURE_WATCH_PID=$$; exec \"$@\"", "sh"])
+        .arg(binary())
+        .arg("--no-private-env")
+        .env("XDG_RUNTIME_DIR", isolated_runtime());
+    let state = dir.join(FLEET_FILE_NAME);
+    let mut command = watch_run_reaching(
+        launcher,
+        dir,
+        &["--file", state.to_str().unwrap()],
+        &["--interval", "1"],
+        &lane_mail(),
+        dir,
+    );
     command.env("ORCH_STATE_DIR", dir).process_group(0);
     Owned(command.spawn().expect("spawn watch run"))
 }
@@ -1671,7 +1683,7 @@ fn spawn_hosted_watch_run(dir: &Path) -> Owned {
 /// stall bound, the real close verb (`close-lane CC-1` through the
 /// runtime's entry) is asked once with the close marker written before it;
 /// the tracker's CLI, whose read the close makes before it writes anything,
-/// ends the watch's process group, the close with it, before it answers.
+/// ends the watch and the close by their fixture PIDs before it answers.
 /// The next run finds the marker beside the open lane, asks nothing, and
 /// says `lane-close-unconfirmed` as the duty's failure.
 #[test]
@@ -1691,14 +1703,14 @@ fn a_cloud_stall_close_cut_by_a_crash_is_not_asked_again_by_the_next_run() {
     write_executable(
         &tracker,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nkill -KILL 0\n",
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\nkill -KILL \"$FIXTURE_WATCH_PID\" \"$FIXTURE_CLOSE_PID\"\n",
             tracker_log.display()
         ),
     );
     write_executable(
         &scripts.join("orch-runtime"),
         format!(
-            "#!/bin/sh\nexec env OVERSEE_WATCH_TRACKER='{}' '{}' \"$@\"\n",
+            "#!/bin/sh\nexec env FIXTURE_CLOSE_PID=$$ OVERSEE_WATCH_TRACKER='{}' '{}' \"$@\"\n",
             tracker.display(),
             binary().display()
         ),
@@ -1913,17 +1925,24 @@ fn watch_run_command(dir: &Path, flags: &[&str]) -> Command {
 /// [`watch_run_command`] with its start naming the mailbox program `mail`.
 fn watch_run_with(dir: &Path, flags: &[&str], mail: &Path) -> Command {
     let state = dir.join(FLEET_FILE_NAME);
-    watch_run_reaching(dir, &["--file", state.to_str().unwrap()], flags, mail, dir)
+    watch_run_reaching(
+        isolated(),
+        dir,
+        &["--file", state.to_str().unwrap()],
+        flags,
+        mail,
+        dir,
+    )
 }
 
 fn watch_run_reaching(
+    mut command: Command,
     dir: &Path,
     target: &[&str],
     flags: &[&str],
     mail: &Path,
     root: &Path,
 ) -> Command {
-    let mut command = isolated();
     watch_env(&mut command, dir);
     command
         .args(["watch", "run"])
@@ -2052,6 +2071,7 @@ fn retention_lists_the_default_and_named_watch_on_one_mailbox_and_refuses_mixed_
     let default_paths = paths_in(&root);
     let mut default = Owned(
         watch_run_reaching(
+            isolated(),
             &root,
             &["--fleet"],
             &["--state-dir", root.to_str().unwrap()],
@@ -2094,7 +2114,7 @@ fn retention_lists_the_default_and_named_watch_on_one_mailbox_and_refuses_mixed_
     );
     let named_paths = Paths::of(&named_state).unwrap();
     let mut named = Owned(
-        watch_run_reaching(&root, &target, &[], &old_mail, &alias)
+        watch_run_reaching(isolated(), &root, &target, &[], &old_mail, &alias)
             .spawn()
             .unwrap(),
     );
