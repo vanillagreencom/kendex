@@ -169,7 +169,7 @@ On every surface the watch reports a lane's questions as `lane-question` and new
      - being a container, as [skill-rules.md § Containers](../references/skill-rules.md#containers) defines one, judged from the item's children of any state as [start.md § 3](start.md#3-resolve-work-item) reads them;
      - an open ancestor whose `blocked_by_launch` names a blocker;
      - an open in-PR bundle root ancestor, whose own lane works its children;
-     - a last lane record that is running, preparing or parked.
+     - a latest carrying lane record that is running, preparing or parked. This includes a lane the item joined.
    - A GitHub item labeled `blocked` is no candidate.
 
    ```bash

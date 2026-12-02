@@ -61,7 +61,7 @@ The overseer mailbox carries owner and delegate notes, and data notices a progra
    - Load only the reference section the current event needs.
 7. Fill the launch queue from the tracker, before [§ 2](#2-claim-and-follow-the-watch) reports the watch ready.
    - Read the current queue with `orch-runtime state get --fleet /launch_queue`.
-   - Run [oversee.md § 2](oversee.md#2-select-work) selection against the tracker live, through every page. Read the item keys held by a running, preparing or parked last lane record with `orch-runtime state get --fleet --view launch-holders`.
+   - Run [oversee.md § 2](oversee.md#2-select-work) selection against the tracker live, through every page. Read the items whose latest carrying lane is running, preparing or parked with `orch-runtime state get --fleet --view launch-holders`. The view includes joined items.
    - Read the handoff's queue list as an index only. Once the selection completes, an item the list names that the selection does not keep leaves the queue, and an item the selection keeps that the list lacks joins it.
    - Leave queue launch refusals out of the [handoff](../references/communication-modes.md#handoff), including any from the preceding session. Use the fresh heartbeat verdict for each queued item.
    - A selection that stops leaves the queue as it is.

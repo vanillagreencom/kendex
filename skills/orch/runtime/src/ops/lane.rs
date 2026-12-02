@@ -1381,13 +1381,12 @@ pub(crate) fn queued_launch_candidates<'a>(
     fleet: &'a FleetState,
     repo: Option<&'a str>,
 ) -> impl Iterator<Item = QueuedLaunchCandidate<'a>> {
+    let latest = state::latest_carrying_rows(fleet.lanes.iter().map(Lane::item_keys));
     fleet.launch_queue.iter().filter_map(move |item| {
-        let available = fleet
-            .lanes
-            .iter()
-            .rfind(|lane| lane.carries(item))
-            .is_none_or(|lane| !lane.status.in_flight() && lane.status != LaneStatus::Parked);
-        if !available {
+        if latest
+            .get(item.as_str())
+            .is_some_and(|&index| fleet.lanes[index].status.holds_queued_launch())
+        {
             return None;
         }
         let record = fleet.lanes.iter().rfind(|lane| lane.item == *item);

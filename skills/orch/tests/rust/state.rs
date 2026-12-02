@@ -270,13 +270,21 @@ fn takeover_projects_running_lanes_and_current_launch_holders() {
     store.init_fleet();
     let path = store.fleet_path();
     let mut doc = store.doc(&path);
-    let running = json!({"item": "KEN-1", "status": "running", "window": "%1"});
+    let running = json!({
+        "item": "KEN-1", "status": "running", "window": "%1",
+        "carried": [
+            {"item": "KEN-6", "at": "2026-01-01T00:00:00Z"},
+            {"item": "KEN-7", "at": "2026-01-01T00:00:00Z"}
+        ]
+    });
     let another = json!({"item": "KEN-5", "status": "running", "window": "%5"});
     doc["lanes"] = json!([
         {"item": "KEN-1", "status": "closed", "history": "omit"},
         {"item": "KEN-2", "status": "parked", "history": "omit"},
         {"item": "KEN-2", "status": "done"},
+        {"item": "KEN-6", "status": "done"},
         running,
+        {"item": "KEN-7", "status": "done"},
         {"item": "KEN-3", "status": "preparing"},
         {"item": "KEN-4", "status": "parked"},
         another
@@ -286,7 +294,7 @@ fn takeover_projects_running_lanes_and_current_launch_holders() {
     assert_eq!(view("running-lanes"), json!([running, another]));
     assert_eq!(
         view("launch-holders"),
-        json!(["KEN-1", "KEN-3", "KEN-4", "KEN-5"])
+        json!(["KEN-1", "KEN-6", "KEN-3", "KEN-4", "KEN-5"])
     );
 }
 

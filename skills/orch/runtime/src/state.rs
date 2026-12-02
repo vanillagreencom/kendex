@@ -13,7 +13,7 @@
 //! atomic replacement, the write check and the refusal of a stamped file.
 //! This module owns the read views and the kind a file's name selects.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -647,6 +647,30 @@ impl LaneStatus {
             LaneStatus::Stopped | LaneStatus::Parked | LaneStatus::Done => false,
         }
     }
+
+    /// Whether this recorded lane holds an item out of queued dispatch.
+    pub(crate) fn holds_queued_launch(self) -> bool {
+        self.in_flight() || self == LaneStatus::Parked
+    }
+}
+
+/// The latest carrying row index for each item. A newer terminal row
+/// supersedes an older active row.
+pub(crate) fn latest_carrying_rows<'a>(
+    rows: impl IntoIterator<Item = impl IntoIterator<Item = &'a str>>,
+) -> BTreeMap<&'a str, usize> {
+    let mut latest = BTreeMap::new();
+    for (index, items) in rows.into_iter().enumerate() {
+        latest.extend(items.into_iter().map(|item| (item, index)));
+    }
+    latest
+}
+
+pub(crate) fn lane_item_keys<'a>(
+    item: &'a str,
+    carried: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::once(item).chain(carried)
 }
 
 /// A deliberate, finite hold on a lane's slot in the fleet cap:
@@ -898,7 +922,11 @@ impl Lane {
 
     /// Whether the lane delivers `item`: its own, or one joined to it.
     pub fn carries(&self, item: &str) -> bool {
-        self.item == item || self.carried.iter().any(|c| c.item == item)
+        self.item_keys().any(|key| key == item)
+    }
+
+    pub(crate) fn item_keys(&self) -> impl Iterator<Item = &str> {
+        lane_item_keys(&self.item, self.carried.iter().map(|row| row.item.as_str()))
     }
 
     /// Whether the lane runs in a Claude cloud session, reached through a

@@ -7,7 +7,6 @@
 //! none is a `Request`.
 
 use agent_runtime::record::{self, Document, Locking};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,6 +14,8 @@ use agent_runtime::clock;
 use agent_runtime::controller::heal::{self, Heal};
 use agent_runtime::controller::model::{self, Check, Place};
 use agent_runtime::host;
+use serde::Deserialize;
+use serde::de::value::{Error as DeserializeError, StrDeserializer};
 use serde_json::{Map, Value, json};
 
 use super::{findings, ledger, loaded, progress, reviewers};
@@ -88,7 +89,7 @@ pub fn get(doc: &Document, pointer: &str) -> Result<Value> {
 pub enum FleetView {
     /// Recorded running lanes in fleet order.
     RunningLanes,
-    /// Items whose last lane row is running, preparing or parked.
+    /// Own and joined items whose latest carrying lane is running, preparing or parked.
     LaunchHolders,
     /// The id and end of each standing instruction.
     StandingEnds,
@@ -102,37 +103,49 @@ pub fn fleet_view(path: &Path, doc: &Document, view: FleetView) -> Result<Value>
                 .filter(|row| row["status"].as_str() == Some(LaneStatus::Running.word()))
                 .collect::<Vec<_>>()
         )),
-        FleetView::LaunchHolders => {
-            // A later row supersedes every earlier row of the same item.
-            // The takeover's queue selection only needs the item keys held.
-            let mut seen = BTreeSet::new();
-            let mut holders = Vec::new();
-            for row in fleet_rows(path, doc, "lanes")?.iter().rev() {
-                let item = row["item"].as_str().ok_or_else(|| {
-                    shape(
-                        path,
-                        "lanes",
-                        ShapeReason::TypeMismatch,
-                        "expected a lane item",
-                    )
-                })?;
-                let status = row["status"].as_str().ok_or_else(|| {
-                    shape(
-                        path,
-                        "lanes",
-                        ShapeReason::TypeMismatch,
-                        "expected a lane status",
-                    )
-                })?;
-                if seen.insert(item) && matches!(status, "running" | "preparing" | "parked") {
-                    holders.push(item);
-                }
-            }
-            holders.reverse();
-            Ok(json!(holders))
-        }
+        FleetView::LaunchHolders => launch_holders(path, doc),
         FleetView::StandingEnds => Ok(standing_ends(fleet_rows(path, doc, "standing")?)),
     }
+}
+
+fn launch_holders(path: &Path, doc: &Document) -> Result<Value> {
+    // Decode only the membership fields. Released terminal statuses such
+    // as "closed" still supersede a previous row in this projection.
+    #[derive(Deserialize)]
+    struct Member<'a> {
+        item: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct Membership<'a> {
+        item: &'a str,
+        status: &'a str,
+        #[serde(borrow)]
+        carried: Option<Vec<Member<'a>>>,
+    }
+    impl Membership<'_> {
+        fn item_keys(&self) -> impl Iterator<Item = &str> {
+            state::lane_item_keys(self.item, self.carried.iter().flatten().map(|row| row.item))
+        }
+    }
+
+    let lanes: Vec<Membership<'_>> = fleet_rows(path, doc, "lanes")?
+        .iter()
+        .map(|row| record::decode_field(path, "lanes", row))
+        .collect::<std::result::Result<_, _>>()?;
+    let mut latest = state::latest_carrying_rows(lanes.iter().map(Membership::item_keys));
+    let mut held = Vec::new();
+    for (index, lane) in lanes.iter().enumerate() {
+        let status = StrDeserializer::<DeserializeError>::new(lane.status);
+        if LaneStatus::deserialize(status).is_ok_and(LaneStatus::holds_queued_launch) {
+            for item in lane.item_keys() {
+                if latest.get(item) == Some(&index) {
+                    held.push(item);
+                    latest.remove(item);
+                }
+            }
+        }
+    }
+    Ok(json!(held))
 }
 
 pub fn standing_rows(path: &Path, doc: &Document, id: &str) -> Result<Value> {
