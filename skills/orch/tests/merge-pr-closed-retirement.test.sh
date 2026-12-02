@@ -57,23 +57,35 @@ cat > "$TMP_ROOT/bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -eu
 case "$*" in
-  "pr view 42 --repo github.test/o/r --json number,url,id,state,headRefName,headRefOid,isCrossRepository")
+  'api graphql '*mutation*)
+    printf 'attempt %s/%s %s\n' "${GH_HOST:-}" "${GH_REPO:-}" "$*" >> "$GH_FIXTURE/attempts" ;;
+esac
+case "$*" in
+  "pr view 42 --repo github.test/o/r --json number,url,id,state,headRefName,headRefOid,isCrossRepository,autoMergeRequest")
     jq -cn --arg head "$PR_HEAD" --arg state "${FIXTURE_STATE:-CLOSED}" --argjson fork "${FIXTURE_FORK:-false}" \
-      '{number:42,url:"https://github.test/o/r/pull/42",id:"PR_42",state:$state,headRefName:"issue-1",headRefOid:$head,isCrossRepository:$fork}' ;;
+      '{number:42,url:"https://github.test/o/r/pull/42",id:"PR_42",state:$state,headRefName:"issue-1",headRefOid:$head,isCrossRepository:$fork,autoMergeRequest:null}' ;;
   "pr view 42 --repo github.test/o/r --json id,headRefName,headRefOid,state")
-    jq -cn --arg head "$PR_HEAD" --arg node "${READINESS_NODE:-PR_42}" \
-      '{id:$node,headRefName:"issue-1",headRefOid:$head,state:"CLOSED"}' ;;
+    jq -cn --arg head "$PR_HEAD" --arg node "${READINESS_NODE:-PR_42}" --arg state "${FIXTURE_STATE:-CLOSED}" \
+      '{id:$node,headRefName:"issue-1",headRefOid:$head,state:$state}' ;;
   "pr view 42 --repo o/r --json headRefOid,baseRefName,state")
     [[ "$GH_HOST" == github.test ]]
     jq -cn --arg head "$PR_HEAD" '{headRefOid:$head,baseRefName:"main",state:"CLOSED"}' ;;
   "pr view 42 --json state,mergedAt")
     printf 'read %s/%s\n' "$GH_HOST" "$GH_REPO" >> "$GH_FIXTURE/trace"
+    if [[ "${READINESS_FAILURE:-}" == lifecycle ]]; then
+      printf 'HTTP 502 lifecycle fixture\n' >&2
+      exit 1
+    fi
     state=MERGED
-    [[ "$GH_HOST/$GH_REPO" != github.test/o/r ]] || state=CLOSED
+    [[ "$GH_HOST/$GH_REPO" != github.test/o/r ]] || state="${FIXTURE_STATE:-CLOSED}"
     jq -cn --arg state "$state" '{state:$state,mergedAt:null}' ;;
   "pr view 42 --json headRefName --jq .headRefName")
     printf 'topic/ISSUE-1\n' ;;
   "api graphql --hostname github.test "*'-f owner=o -f repo=r -F number=42')
+    if [[ "${ARM_READ_UNREADABLE:-}" == 1 ]]; then
+      jq -cn '{errors:[{message:"arm temporarily unreadable"}]}'
+      exit 0
+    fi
     automatic=null queue=null
     [[ ! -e "$GH_FIXTURE/auto-42" ]] || automatic='{"enabledAt":"now"}'
     [[ ! -e "$GH_FIXTURE/queue-42" ]] || queue='{"position":1}'
@@ -89,11 +101,17 @@ case "$*" in
       *dequeuePullRequest*)
         verb=dequeuePullRequest
         [[ ! -e "$GH_FIXTURE/auto-42" ]]
+        if [[ "${DEQUEUE_REFUSED:-}" == 1 ]]; then
+          jq -cn '{errors:[{message:"dequeue refused"}]}'
+          exit 0
+        fi
         rm -f -- "${GH_FIXTURE:?}/queue-42" ;;
       *) exit 4 ;;
     esac
     printf 'mutate %s/%s PR_42 %s\n' "$GH_HOST" "$GH_REPO" "$verb" >> "$GH_FIXTURE/trace"
     jq -cn --arg verb "$verb" '{data:{($verb):{}}}' ;;
+  'api --hostname github.test repos/o/r/compare/'*)
+    printf '%s\n' "$4" ;;
   *) printf 'gh: no fixture answers: %s\n' "$*" >&2; exit 4 ;;
 esac
 SH
@@ -124,6 +142,7 @@ lane() {
   mkdir -p "$main/.agents/skills"
   ln -s "$REPO_ROOT/skills/orch" "$main/.agents/skills/orch"
   ln -s "$REPO_ROOT/skills/github" "$main/.agents/skills/github"
+  ln -s "$REPO_ROOT/skills/worktree" "$main/.agents/skills/worktree"
   wt="$(cd "$main" && PATH="$FIXTURE_PATH" "$WORKTREE_CLI" create "$ITEM" | tail -n 1)" || return 1
   [[ -d "$wt" ]] || return 1
   ln -s "$main/.agents" "$wt/.agents"
@@ -146,7 +165,7 @@ lane() {
 run_in() {
   (cd "$1" && env -u ORCH_PR_ORDER PATH="$FIXTURE_PATH" \
     GH_HOST=alternate.test GH_REPO=alternate/r GITHUB_REPOSITORY=other/r \
-    GH_FIXTURE="$TMP_ROOT" PR_HEAD="$PR_HEAD" MERGE_ROOT="$MAIN" STATE_KEY="$ITEM" \
+    GH_FIXTURE="$TMP_ROOT" PR_HEAD="${LIVE_PR_HEAD:-$PR_HEAD}" MERGE_ROOT="$MAIN" STATE_KEY="$ITEM" \
     PUBLICATION_REPOSITORY="$REPOSITORY" PUBLICATION_NUMBER="$PR" \
     PUBLICATION_PR_FILE="${BINDING_OVERRIDE:-$BINDING}" PUBLICATION_CHECKOUT="$WT" \
     LANE_ITEM="$ITEM" LANE_CHECKOUT="$WT" REMAINING=merge ITEM_DIR="$WT/tmp" \
@@ -199,14 +218,18 @@ READINESS="$(fence "$MERGE_DOC" 'publication-readiness-unconfirmed')" || fixture
 "$RUNTIME" --state-dir "$MAIN/tmp" state post-pr-stop record --item "$ITEM" --name preserved-stop \
   --gate merge --remaining test --comment-file "$WT/tmp/preceding-stop.md" >/dev/null
 rc=0
-READINESS_NODE=PR_foreign run_in "$WT" "$READINESS" >/dev/null 2>&1 || rc=$?
+READINESS_NODE=PR_foreign CLEAR_READY_STOP=1 run_in "$WT" "$READINESS" >/dev/null 2>&1 || rc=$?
 assert_eq "$([[ $rc != 0 ]] && printf refused) $(state_of "$WT" /post_pr_stop | jq -r .name)" \
   'refused preserved-stop' 'inconsistent readiness identity preserves the standing stop'
-OUT="$(run_in "$WT" "$READINESS" 2>/dev/null)" || fixture_failed readiness
+OUT="$(CLEAR_READY_STOP=1 run_in "$WT" "$READINESS" 2>/dev/null)" || fixture_failed readiness
 assert_eq "$(jq -r .state <<<"$OUT") $(state_of "$WT" /post_pr_stop | jq -r .name)" \
   'CLOSED preserved-stop' 'readiness confirms closure while leaving the stop intact'
 assert_eq "$(awk '/^read/ {print $2}' "$TMP_ROOT/trace")" \
   "$REPOSITORY"$'\n'"$REPOSITORY" 'readiness never checks the alternate repository'
+OUT="$(FIXTURE_STATE=OPEN CLEAR_READY_STOP=1 READINESS_FAILURE=lifecycle run_in "$WT" "$READINESS" 2>/dev/null)" \
+  || fixture_failed unreadable-readiness
+assert_eq "$(jq -r '[.readable, .state, .issues[0]] | join(" ")' <<<"$OUT") $(state_of "$WT" /post_pr_stop | jq -r .name)" \
+  'false OPEN gh_error: HTTP 502 lifecycle fixture preserved-stop' 'an unreadable check retains its cause and the standing stop'
 
 echo '=== a detached worktree unarms only the confirmed PR ==='
 UNARM="$(fence "$RESTACK_DOC" 'read_arm()')" || fixture_failed unarm-fence
@@ -215,36 +238,90 @@ FIXTURE_STATE=OPEN run_in "$WT" "$PR_READ" > "$OPEN_BINDING" || fixture_failed o
 git -C "$WT" checkout -q --detach
 OUT="$(BINDING_OVERRIDE="$OPEN_BINDING" run_in "$WT" "$OWNERSHIP")" || fixture_failed detached-owner
 assert_eq "$(jq -r '.state_key' <<<"$OUT")" "$ITEM" 'the detached lane uses the branch in its workflow state'
-touch "$TMP_ROOT/auto-42" "$TMP_ROOT/queue-42" "$TMP_ROOT/auto-43" "$TMP_ROOT/auto-alternate-42"
+touch "$TMP_ROOT/auto-42" "$TMP_ROOT/queue-42" "$TMP_ROOT/attempts"
 rc=0
 ARM_NODE=PR_foreign BINDING_OVERRIDE="$OPEN_BINDING" FIXTURE_STATE=OPEN \
   run_in "$WT" "$UNARM" >/dev/null 2>&1 || rc=$?
-assert_eq "$rc $(awk '/^mutate/ {count++} END {print count+0}' "$TMP_ROOT/trace")" \
+assert_eq "$rc $(awk 'END {print NR+0}' "$TMP_ROOT/attempts")" \
   '2 0' 'an unconfirmed arm target receives no mutation'
-OUT="$(BINDING_OVERRIDE="$OPEN_BINDING" FIXTURE_STATE=OPEN run_in "$WT" "$UNARM")" || fixture_failed unarm
+rc=0
+BINDING_OVERRIDE="$OPEN_BINDING" FIXTURE_STATE=OPEN LIVE_PR_HEAD="$HEAD_SHA" run_in "$WT" "$UNARM" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc $(awk 'END {print NR+0}' "$TMP_ROOT/attempts")" \
+  '3 0' 'a moved head on the same node needs a refresh before mutation'
+REFRESHED="$WT/tmp/refreshed.json"
+BINDING_OVERRIDE="$OPEN_BINDING" FIXTURE_STATE=OPEN LIVE_PR_HEAD="$HEAD_SHA" PUBLICATION_REFRESH=1 \
+  run_in "$WT" "$PR_READ" > "$REFRESHED" || fixture_failed moved-head-refresh
+OUT="$(BINDING_OVERRIDE="$REFRESHED" FIXTURE_STATE=OPEN LIVE_PR_HEAD="$HEAD_SHA" run_in "$WT" "$UNARM")" || fixture_failed unarm
 assert_eq "$OUT" 'unarmed' 'detached HEAD does not stop unarm from confirming both removals'
-assert_eq "$(awk '/^mutate/ {print $2, $3, $4}' "$TMP_ROOT/trace")" \
-  "$REPOSITORY PR_42 disablePullRequestAutoMerge"$'\n'"$REPOSITORY PR_42 dequeuePullRequest" 'only the bound node is mutated and auto-merge is disabled first'
+assert_eq "$(awk '{print $2, $NF}' "$TMP_ROOT/attempts")" \
+  "$REPOSITORY id=PR_42"$'\n'"$REPOSITORY id=PR_42" 'both attempted mutations name the bound host, repository and node'
+assert_eq "$(awk '/^mutate/ {print $4}' "$TMP_ROOT/trace")" \
+  $'disablePullRequestAutoMerge\ndequeuePullRequest' 'auto-merge is disabled before dequeuing'
 git -C "$WT" checkout -q "$ITEM"
 OUT="$(run_in "$WT" "$UNARM")" || fixture_failed closed-unarm
 assert_eq "$OUT $(awk '/^mutate/ {count++} END {print count+0}' "$TMP_ROOT/trace")" \
   'unarmed 2' 'the closed stop sends no extra mutation'
-assert_eq "$([[ -f "$TMP_ROOT/auto-43" && -f "$TMP_ROOT/auto-alternate-42" ]] && printf armed)" \
-  'armed' 'the second batch candidate and same-numbered alternate stay armed'
+touch "$TMP_ROOT/queue-42"
+rc=0
+OUT="$(BINDING_OVERRIDE="$REFRESHED" FIXTURE_STATE=OPEN LIVE_PR_HEAD="$HEAD_SHA" DEQUEUE_REFUSED=1 run_in "$WT" "$UNARM" 2>/dev/null)" || rc=$?
+assert_eq "$rc $OUT" '1 queued' 'a refused dequeue leaves the final read queued'
+rc=0
+BINDING_OVERRIDE="$REFRESHED" FIXTURE_STATE=OPEN LIVE_PR_HEAD="$HEAD_SHA" ARM_READ_UNREADABLE=1 \
+  run_in "$WT" "$UNARM" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc $(awk 'END {print NR+0}' "$TMP_ROOT/attempts")" \
+  '4 3' 'an unreadable arm read needs a retry without an additional mutation'
 
 echo '=== CI recovery requires a linked worktree on the published branch ==='
 RECOVERY="$(fence "$CI_DOC" 'ci-fix: linked-worktree-required')" || fixture_failed ci-worktree-fence
 WRONG="$TMP_ROOT/lane/wrong"
 git -C "$MAIN" worktree add -q -b issue-1-retry "$WRONG" HEAD
-for candidate in "$MAIN" "$WRONG" "$WT"; do
+for candidate in "$WRONG" "$WT"; do
   rc=0
   OUT="$(CI_CANDIDATE="$candidate" run_in "$WT" "$RECOVERY" 2>/dev/null)" || rc=$?
   case "$candidate" in
     "$WT") assert_eq "$rc $OUT" "0 $WT" 'the matching linked worktree is admitted' ;;
-    "$MAIN") assert_eq "$rc $OUT" '1 ' 'the main checkout is refused' ;;
     "$WRONG") assert_eq "$rc $OUT" '1 ' 'a linked branch from the same issue is refused' ;;
   esac
 done
+git -C "$WT" checkout -q --detach
+git -C "$MAIN" checkout -q "$ITEM"
+rc=0
+OUT="$(CI_CANDIDATE="$MAIN" run_in "$WT" "$RECOVERY" 2>/dev/null)" || rc=$?
+assert_eq "$rc $OUT" '1 ' 'the main checkout is refused even on the published branch'
+git -C "$MAIN" checkout -q main
+git -C "$WT" checkout -q "$ITEM"
+
+echo '=== restack checks the worktree the CLI will actually change ==='
+FRESHNESS_DOC="$REPO_ROOT/skills/orch/workflows/dev-fix.md"
+RESTACK_TARGET="$(fence "$FRESHNESS_DOC" 'restack-publication-worktree-mismatch')" || fixture_failed restack-target-fence
+git -C "$WT" checkout -q --detach
+git -C "$WRONG" checkout -q "$ITEM"
+git -C "$WT" checkout -q issue-1-retry
+rc=0
+OUT="$(ISSUE_ID="$ITEM" WORKTREE_PATH="$WRONG" run_in "$MAIN" "$RESTACK_TARGET" 2>/dev/null)" || rc=$?
+assert_eq "$rc $OUT" '1 ' 'the issue path on a different branch cannot restack the caller worktree'
+git -C "$WT" checkout -q --detach
+git -C "$WRONG" checkout -q issue-1-retry
+git -C "$WT" checkout -q "$ITEM"
+
+echo '=== publication checks effective push routing ==='
+PUSH_TARGET="$(fence "$MERGE_DOC" 'publication-push-target-unconfirmed')" || fixture_failed push-target-fence
+rewritten="url.file://$TMP_ROOT/lane/origin.git.insteadOf"
+git -C "$WT" config --unset-all "$rewritten"
+OUT="$(PUSH_CHECKOUT="$WT" run_in "$WT" "$PUSH_TARGET")" || fixture_failed push-target
+assert_eq "$(jq -r '[.ref, .repositories[0]] | join(" ")' <<<"$OUT")" \
+  "refs/heads/$ITEM https://$REPOSITORY.git" 'the expected receipt names the exact origin destination and ref'
+git -C "$WT" remote set-url --push origin https://alternate.test/alternate/r.git
+rc=0
+OUT="$(PUSH_CHECKOUT="$WT" run_in "$WT" "$PUSH_TARGET" 2>/dev/null)" || rc=$?
+assert_eq "$rc $OUT" '1 ' 'a different origin push URL is refused'
+git -C "$WT" config --unset-all remote.origin.pushurl
+git -C "$WT" config "$rewritten" "https://$REPOSITORY.git"
+
+COMPARE="$(fence "$CI_DOC" 'encoded_base=')" || fixture_failed compare-fence
+OUT="$(BASE_REF='topic/$KEEP' GROUP_HEAD="$HEAD_SHA" MERGE_REPO_HOST=github.test MERGE_REPO_SLUG=o/r run_in "$WT" "$COMPARE")" \
+  || fixture_failed literal-compare
+assert_eq "$OUT" "repos/o/r/compare/topic%2F%24KEEP...$HEAD_SHA" 'the comparison encodes the literal base branch as data'
 
 echo '=== the queue wait: armed_blocked, then the CI reread finds the PR closed ==='
 REREAD="$(fence "$ATTEMPT_DOC" 'op: "verify-pr"')" || fixture_failed verify-pr-fence

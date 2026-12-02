@@ -100,6 +100,8 @@ Check the final candidate for direct fixes, delegated fixes and integration anal
 
 Bind the printed path as `[WORKTREE_PATH]`. On a failure, report it and stop. Refresh the bound PR before editing or delegating and require the same open PR and head. Repeat worktree and publication checks after any restack or worktree change. Once both checks pass, clear an earlier standalone stop with `orch-runtime state post-pr-stop clear --item [STATE_KEY]`.
 
+Before editing or delegating a fix, take [Publication push destination](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to that worktree. Repeat the check after any restack or worktree change.
+
 ### 3.1 Direct Fixes
 
 Use [§ Recovery worktree](#recovery-worktree), then [§ Edit bounds](#edit-bounds). Commit and push after the edit passes that check:
@@ -108,9 +110,7 @@ Use [§ Recovery worktree](#recovery-worktree), then [§ Edit bounds](#edit-boun
 git -C "[WORKTREE_PATH]" commit -am "fix([ISSUE_ID]): Resolve CI failure ([ERROR_TYPE])"
 ```
 
-A caller with no admitted bound runs `git -C "[WORKTREE_PATH]" push`.
-
-For a bounded lane, bind its commit, the named PR's head ref and the effective push remote from Git's `@{push}` configuration. Confirm that Git's destination ref is the checked-out PR branch. Set `BOT_REMOTE_NAME` to that remote for publication and any retry. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to a request file and send it with `orch-runtime op --item [STATE_KEY] --request [REQUEST_FILE]`. Verify the exact commit, ref and destination and recover a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3.
+Before direct or delegated publication, repeat [Publication push destination](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to the verified worktree. Write the branch `record-push` request with `--no-rebase` and publish with `BOT_REMOTE_NAME=origin`, including for a caller without admitted paths. Confirm its exact commit, repository and branch ref using the transport reply. Recover a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3 before advancing.
 
 → § 5.
 
@@ -142,7 +142,7 @@ Stamp the round immediately before delegating, each command as its own tool call
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"delegated","round":"ci"}'
    ```
 
-Carry the current `Admitted paths:` line into the brief when [§ Edit bounds](#edit-bounds) holds a set. Arm the watchdog with the CI token. Before accepting the round, check `[WORKTREE_PATH]/tmp/paths-ask-[STATE_KEY]-[CI_ROUND_ID].md`. If present, take [dev-start.md § Paths ask](dev-start.md#paths-ask) before a new delegation. Otherwise accept as [Round Closure](../references/skill-rules.md#round-closure) states for CI rounds. After accepting the round, publish it through the guarded `record-push` `branch` request of **Push** step 2 in [review-pr-comments.md § 6.1](review-pr-comments.md#61-delegate-fixes), whatever `pr_order` reads.
+Carry the current `Admitted paths:` line into the brief when [§ Edit bounds](#edit-bounds) holds a set. Arm the watchdog with the CI token. Before accepting the round, check `[WORKTREE_PATH]/tmp/paths-ask-[STATE_KEY]-[CI_ROUND_ID].md`. If present, take [dev-start.md § Paths ask](dev-start.md#paths-ask) before a new delegation. Otherwise accept as [Round Closure](../references/skill-rules.md#round-closure) states for CI rounds. After accepting the round, publish it through the checked transport of § 3.1, whatever `pr_order` reads.
 
 <delegation_format>
 CI failure on PR #[PR_NUMBER] ([BRANCH_NAME]).
@@ -186,10 +186,12 @@ Report: what was fixed, the validate status, and any unrelated failures.
    env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json baseRefName --jq .baseRefName
    ```
 
-3. The commits the head carries past that base:
+3. The commits the head carries past that base. Pass `BASE_REF`, `GROUP_HEAD`, `MERGE_REPO_HOST` and `MERGE_REPO_SLUG` as environment data:
 
    ```bash
-   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh api "repos/{owner}/{repo}/compare/[BASE_REF]...[GROUP_HEAD]" --jq '.commits[] | [.sha, .commit.message] | @tsv'
+   encoded_base=$(jq -nr --arg base "$BASE_REF" '$base | @uri') &&
+     env -u GH_REPO -u GITHUB_REPOSITORY gh api --hostname "$MERGE_REPO_HOST" \
+       "repos/$MERGE_REPO_SLUG/compare/$encoded_base...$GROUP_HEAD" --jq '.commits[] | [.sha, .commit.message] | @tsv'
    ```
 
 4. The run's failed logs, which every route below carries as its error output:
@@ -369,7 +371,7 @@ The reply's `verdict`:
   ```
 
   ```bash
-  .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[STATE_KEY].md
+  env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[STATE_KEY].md
   ```
 
   Under `ask`, present `Run ci-fix again` | `Stop`; continuing clears the stop.

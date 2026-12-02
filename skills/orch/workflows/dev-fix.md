@@ -66,7 +66,23 @@ Check the round's base before stamping or delegating the round. When this gate n
 - **Exit 0.** The base is current. Keep the current validation route, the later `restack-skip` check included.
 - **Exit 4.** The base is stale.
   1. Unarm any open PR through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop).
-  2. Ask the live-round owner. Write `[WORKTREE_PATH]/tmp/live-round-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "check-live-round", "worktree": "[WORKTREE_PATH]"}` and run it:
+  2. With a publication-bound caller, ask the same worktree CLI that will create the restack for its actual destination. Run both calls from the same checkout and settings. Pass the bound PR file, verified path and issue key as environment data:
+
+     ```bash
+     (
+       set -eu
+       target=$(.agents/skills/worktree/scripts/worktree path "$ISSUE_ID")
+       publication_branch=$(jq -er '.branch' "$PUBLICATION_PR_FILE")
+       target_branch=$(.agents/skills/orch/scripts/git-context branch "$target")
+       if [ "$target" != "$WORKTREE_PATH" ] || [ "$target_branch" != "$publication_branch" ]; then
+         printf 'restack-publication-worktree-mismatch: %s\n' "$target" >&2
+         exit 1
+       fi
+       printf '%s\n' "$target"
+     )
+     ```
+
+     A failure stops before restack. Keep this path for the live-round check and restack. Ask the live-round owner. Write `[WORKTREE_PATH]/tmp/live-round-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "check-live-round", "worktree": "[WORKTREE_PATH]"}` and run it:
 
      ```bash
      .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/live-round-[ISSUE_ID].json

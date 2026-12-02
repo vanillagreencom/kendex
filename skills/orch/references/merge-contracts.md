@@ -21,7 +21,7 @@ The unarm comes first on each of these routes:
 - an `ask` answer that skips the merge;
 - the `closed` verdict.
 
-A closed verdict takes merge-pr.md § 7 and unarms only the PR that returned the verdict, including in a batch. A batch-wide hand-back for any other cause can unarm another candidate only after independently confirming that candidate's publication binding. Keep each candidate's number, binding and item directory together.
+In merge-pr.md § 7, unarm only the PR that returned the closed verdict, including in a batch. A batch-wide hand-back for any other cause can unarm another candidate only after independently confirming that candidate's publication binding. Keep each candidate's number, binding and item directory together.
 
 After unarm succeeds, a `records [STOP_NAME]` route records the stop against the PR's `[STATE_KEY]`. The record renders the stop's comment into the PR's `[ITEM_DIR]`:
 
