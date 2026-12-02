@@ -864,6 +864,113 @@ fn a_relaunch_meets_a_live_holder_of_its_recorded_path_and_is_never_joined() {
     }
 }
 
+#[test]
+fn a_stopped_or_parked_lane_can_release_a_held_path_before_relaunch() {
+    for status in ["stopped", "parked"] {
+        let fleet = Fleet::new();
+        fleet.init_fleet();
+        fleet.item("KEN-R", "`src/keep.sh`", 0, &[]);
+        let harness = Owned::sleep();
+        let mut old_harness = Owned::sleep();
+        let live = holder("KEN-H", "running", Some(&harness), Some(&["src/old.sh"]));
+        let mut idle = holder("KEN-R", status, Some(&old_harness), Some(&["src/"]));
+        idle["tier"] = json!("standard");
+        idle["surface"] = json!("tmux");
+        if status == "parked" {
+            idle["parked"] =
+                json!({"pr": 7, "repo": "o/r", "head": "abc", "at": "2026-01-29T15:00:00Z"});
+        }
+        fleet.write_lanes(vec![live.clone(), idle]);
+        let release = json!({"item": "KEN-R", "remove_paths": ["src/old.sh"]});
+        let before = fleet.fleet();
+        let (key, fields) = refusal(&fleet.admit(&release));
+        assert_eq!(key, "admit-narrow", "{status}");
+        assert_eq!(
+            fields,
+            pairs(&[("item", "KEN-R"), ("cause", "lane-not-running")])
+        );
+        assert_eq!(
+            fleet.fleet(),
+            before,
+            "{status}: the old harness is still live"
+        );
+
+        end(&mut old_harness);
+        let relaunch = launch("KEN-R", fleet.state_dir().as_path());
+        assert_eq!(
+            refusal(&fleet.op(&relaunch)).0,
+            "launch-overlap",
+            "{status}"
+        );
+
+        let out = fleet.admit(&release);
+        let answer = reply(&out);
+        assert_eq!(answer["ok"], true, "{status}: {answer}");
+        let set = json!({"include": ["src/"], "exclude": ["src/old.sh"]});
+        assert_eq!(answer["result"]["admitted_paths"], set, "{status}");
+        assert_eq!(fleet.lane("KEN-R")["status"], status);
+
+        let out = fleet.op(&relaunch);
+        assert_eq!(reply(&out)["ok"], true, "{status}: {}", stderr(&out));
+        let relaunched = fleet.lane("KEN-R");
+        assert_eq!(relaunched["touched"], set["include"], "{status}");
+        assert_eq!(relaunched["touched_excluded"], set["exclude"], "{status}");
+        assert_eq!(fleet.lane("KEN-H"), live, "{status}");
+    }
+}
+
+#[test]
+fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    fleet.item("KEN-R", "`src/keep.sh`, `src/new.sh`", 0, &[]);
+    let harness = Owned::sleep();
+    let mut old_harness = Owned::sleep();
+    let live = holder("KEN-H", "running", Some(&harness), Some(&["src/new.sh"]));
+    let stopped = holder(
+        "KEN-R",
+        "stopped",
+        Some(&old_harness),
+        Some(&["src/keep.sh"]),
+    );
+    fleet.write_lanes(vec![live.clone(), stopped]);
+
+    let add = json!({"item": "KEN-R", "tracker": "linear"});
+    let before = fleet.fleet();
+    assert_eq!(refusal(&fleet.admit(&add)).0, "launch-overlap");
+    assert_eq!(fleet.fleet(), before, "the old harness is still live");
+
+    end(&mut old_harness);
+    let addition = reply(&fleet.admit(&add));
+    let updated = fleet.fleet();
+    let relaunch = fleet.op(&launch("KEN-R", fleet.state_dir().as_path()));
+    let answer = reply(&relaunch);
+    assert_eq!(
+        answer["refusal"]["key"], "launch-overlap",
+        "add returned {addition}; relaunch returned {answer}"
+    );
+    assert_eq!(
+        refusal(&relaunch).1,
+        pairs(&[
+            ("item", "KEN-R"),
+            ("file", "src/new.sh"),
+            ("holder", "KEN-H")
+        ])
+    );
+    assert_eq!(addition["result"]["recorded"], true, "{addition}");
+    assert_eq!(
+        fleet.lane("KEN-R")["touched"],
+        json!(["src/keep.sh", "src/new.sh"])
+    );
+    assert_eq!(fleet.lane("KEN-R")["status"], "stopped");
+    assert_eq!(fleet.lane("KEN-H"), live);
+    assert_eq!(
+        fleet.fleet(),
+        updated,
+        "the relaunch refusal writes nothing"
+    );
+}
+
 /// A stopped record no judgement wrote, whose item names no Location path,
 /// holds no set its relaunch could meet a holder with: the relaunch is
 /// refused `touched-unreadable read=location` beside a live holder, nothing

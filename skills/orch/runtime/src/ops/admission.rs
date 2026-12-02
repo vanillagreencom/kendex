@@ -1,5 +1,5 @@
 //! The admission judgement a lane launch runs before the cap, and a
-//! running lane runs for a path it adds: the item's eligibility from its
+//! lane runs for a path it adds: the item's eligibility from its
 //! body, its touched set as the
 //! union of the item's Location paths, the brief's edit paths, the change-scope
 //! paths over the range the request names and the paths the request adds,
@@ -8,6 +8,8 @@
 //! A first writing launch also admits Rust test companions that fit its
 //! tier and overlap neither another lane's hold nor append-only scope.
 //! A joined item takes its carrier's tier and can share its companions.
+//! A stopped or parked lane that yields can record additions before its
+//! relaunch, whose holder check then uses the updated set.
 //!
 //! | Holder's lane reads (`occupancy::lane_charge`) | Judgement |
 //! |---|---|
@@ -491,10 +493,11 @@ fn wider_cycle(
     Ok((judged.cycle.word() != requested).then_some(judged))
 }
 
-/// Judge the paths a lane adds, release paths from a running lane, or hand
+/// Record the paths a lane adds, release paths from its admission, or hand
 /// an item the lane carries back to the launch queue. Without
-/// `remove_paths` or `unjoin`, the request judges the union of its sources
-/// and `paths`, and adds that set to the existing lane record, if any.
+/// `remove_paths` or `unjoin`, the request reads the union of its sources
+/// and `paths`. A stopped or parked lane that yields meets the holders of
+/// that set at relaunch. Other additions meet them before recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdmitPaths {
     pub item: String,
@@ -505,7 +508,7 @@ pub struct AdmitPaths {
     /// The paths added, judged as touched.
     #[serde(default)]
     pub paths: Vec<String>,
-    /// Release these repository-relative names from a running lane.
+    /// Release these repository-relative names from a lane's admission.
     /// This request takes no paths or sources to add.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remove_paths: Option<Vec<String>>,
@@ -626,6 +629,8 @@ pub(super) enum Launch<'r> {
     Relaunch(&'r [String]),
     /// Paths a running lane adds, bound when it was admitted.
     Added,
+    /// Paths recorded for a stopped or parked lane while it yields.
+    BeforeRelaunch,
 }
 
 impl<'r> Admission<'r> {
@@ -633,7 +638,7 @@ impl<'r> Admission<'r> {
     fn checkout(&self) -> Option<&'r Path> {
         match self.launch {
             Launch::First(checkout) => Some(checkout),
-            Launch::Relaunch(_) | Launch::Added => None,
+            Launch::Relaunch(_) | Launch::Added | Launch::BeforeRelaunch => None,
         }
     }
 }
@@ -1956,13 +1961,6 @@ pub(super) fn judge(
     } else {
         classified.clone()
     };
-    let candidate = match a.launch {
-        Launch::Relaunch(exclude) => PathSet {
-            include: &touched,
-            exclude,
-        },
-        Launch::First(_) | Launch::Added => PathSet::included(&touched),
-    };
     let in_scope: Vec<String> = a
         .in_scope
         .iter()
@@ -1970,6 +1968,23 @@ pub(super) fn judge(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let candidate = match a.launch {
+        Launch::Relaunch(exclude) => PathSet {
+            include: &touched,
+            exclude,
+        },
+        Launch::First(_) | Launch::Added => PathSet::included(&touched),
+        Launch::BeforeRelaunch => {
+            return Ok(Judged {
+                touched,
+                classified,
+                companions: Vec::new(),
+                in_scope,
+                join: None,
+                checkout_common,
+            });
+        }
+    };
     // An inferred path may be held without changing the launch's explicit
     // overlap judgement. Keep it out of the candidate that can tie a join.
     let mut companions = if matches!(a.launch, Launch::First(_)) {
@@ -2063,7 +2078,7 @@ pub(super) fn judge(
         let direct = match a.launch {
             Launch::First(_) => direct(host)?,
             Launch::Relaunch(_) => unreachable(lane).is_none() && direct(host)?,
-            Launch::Added => false,
+            Launch::Added | Launch::BeforeRelaunch => false,
         };
         let before = if joinable || direct {
             Some(before_review(path, lane, a.item, &tie)?)
@@ -2394,7 +2409,7 @@ fn set_paths(lane: &mut Document, touched: &[String], excluded: Option<&[String]
     Ok(())
 }
 
-/// Restore released paths only after the added paths have met the holders.
+/// Restore released paths covered by an addition.
 fn widened(standing: &Lane, added: &[String]) -> (Vec<String>, Option<Vec<String>>) {
     let set = PathSet::from(standing);
     let include = union(set.include, added);
@@ -2883,7 +2898,10 @@ fn tell(path: &Path, holder: &Lane, notice: &Notice, env: &Env, host: &Host) -> 
 
 enum Narrowing<'a> {
     /// A manual release leaves coverage beneath remaining entries intact.
-    Remove(&'a [String]),
+    Remove {
+        paths: &'a [String],
+        before_relaunch: bool,
+    },
     /// A publication replaces folder entries with changed files and
     /// keeps paths the lane is still entitled to work on.
     Published(&'a PublishedPaths),
@@ -3383,7 +3401,7 @@ fn narrow(
         ))
     };
     let removed = match &narrowing {
-        Narrowing::Remove(removed) => {
+        Narrowing::Remove { paths: removed, .. } => {
             if removed.is_empty() {
                 return Err(refused("paths-empty"));
             }
@@ -3404,7 +3422,15 @@ fn narrow(
         Narrowing::Published(_) => &[],
     };
     let (index, lane) = standing.ok_or_else(|| refused("lane-missing"))?;
-    if lane.status != LaneStatus::Running {
+    if lane.status != LaneStatus::Running
+        && !matches!(
+            narrowing,
+            Narrowing::Remove {
+                before_relaunch: true,
+                ..
+            }
+        )
+    {
         return Err(refused("lane-not-running"));
     }
     // Micro work and cloud sessions edit directly, and surface records
@@ -3446,7 +3472,7 @@ fn narrow(
     }
     let (include, own) = match narrowing {
         Narrowing::Published(paths) => (paths.include.clone(), Some(&paths.own)),
-        Narrowing::Remove(_) => (
+        Narrowing::Remove { .. } => (
             include
                 .iter()
                 .filter(|entry| !removed.iter().any(|name| covers(name, entry)))
@@ -3526,8 +3552,8 @@ fn recorded_paths(path: &Path, doc: &Document, index: usize) -> Result<PathsAdmi
 }
 
 /// The `admit-paths` transition runs under the launch lock. A narrowing
-/// releases paths. An addition judges the request's sources and paths
-/// against the current holders before widening the record.
+/// releases paths. A stopped or parked lane that yields can record
+/// additions before its relaunch judges them against the current holders.
 pub(super) fn admit_paths(
     path: &Path,
     doc: &mut Document,
@@ -3567,15 +3593,38 @@ pub(super) fn admit_paths(
         },
     };
     let standing = position.map(|i| (i, &lanes[i]));
-    match r.mode()? {
+    let removed = match r.mode()? {
         AdmitMode::Unjoin(item) => return unjoin(path, doc, standing, r, item, env, host),
-        AdmitMode::Narrow(removed) => {
-            narrow(path, doc, standing, &r.item, Narrowing::Remove(removed))?;
-            return recorded_paths(path, doc, position.expect("narrowed a standing lane"));
-        }
-        AdmitMode::Add => {}
+        AdmitMode::Narrow(removed) => Some(removed),
+        AdmitMode::Add => None,
+    };
+    let waiting = standing
+        .filter(|(_, lane)| matches!(lane.status, LaneStatus::Stopped | LaneStatus::Parked));
+    let intents = if removed.is_none() || waiting.is_some() {
+        intents(path, doc)?
+    } else {
+        Vec::new()
+    };
+    let before_relaunch = waiting
+        .is_some_and(|(_, lane)| matches!(holding(lane, &intents, env, host), Holding::Yields));
+    if let Some(removed) = removed {
+        narrow(
+            path,
+            doc,
+            standing,
+            &r.item,
+            Narrowing::Remove {
+                paths: removed,
+                before_relaunch,
+            },
+        )?;
+        return recorded_paths(path, doc, position.expect("narrowed a standing lane"));
     }
-    let intents = intents(path, doc)?;
+    let launch = if before_relaunch {
+        Launch::BeforeRelaunch
+    } else {
+        Launch::Added
+    };
     let standing_scope = position
         .and_then(|i| lanes[i].in_scope.clone())
         .unwrap_or_default();
@@ -3593,7 +3642,7 @@ pub(super) fn admit_paths(
             scope_range: r.scope_range.as_ref(),
             in_scope: &in_scope,
             paths: &r.paths,
-            launch: Launch::Added,
+            launch,
             read_only: position.is_some_and(|i| lanes[i].read_only),
             heartbeat: None,
             alert_verdicts: &[],
@@ -3625,7 +3674,7 @@ pub(super) fn admit_paths(
         excluded.as_deref(),
         &judged.in_scope,
     )?;
-    // The running lane asks for its own item, so what it adds is its own
+    // The request names the lane's own item, so what it adds is its own
     // item's too: no unjoin or release of a row takes an entry it adds,
     // restores a release one of them covers, or drops an in-scope entry it
     // names.
