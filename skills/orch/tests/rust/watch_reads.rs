@@ -4182,10 +4182,16 @@ fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(St
     )
 }
 
+enum RetargetAdmission {
+    Named,
+    Implicit,
+    ImplicitWithForeignState,
+}
+
 /// A narrowed holder's open pull is retargeted before a second lane asks
 /// to widen its own admission. Exercise the real locked `admit` command.
 fn retargeted_pull_admit(
-    implicit: bool,
+    placement: RetargetAdmission,
     included: &[&str],
     excluded: &[&str],
     changed: &str,
@@ -4195,17 +4201,37 @@ fn retargeted_pull_admit(
     let root = world.dir.path();
     git_checkout(root);
     github_skill_under(root);
-    let out = program("git")
-        .current_dir(root)
-        .args([
+    publication_git(
+        root,
+        &[
             "remote",
             "add",
             "origin",
             "https://github.com/owner/repo.git",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", stderr(&out));
+        ],
+    );
+    let state_dir = if matches!(placement, RetargetAdmission::ImplicitWithForeignState) {
+        let foreign = root.join("foreign");
+        git_checkout(&foreign);
+        publication_git(
+            &foreign,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/foreign.git",
+            ],
+        );
+        let state = foreign.join("state");
+        std::fs::create_dir(&state).unwrap();
+        world.gh(
+            "repos/owner/foreign/pulls?state=open&per_page=100&page=1",
+            json!({"body": []}),
+        );
+        state
+    } else {
+        root.to_path_buf()
+    };
 
     let process = Owned::sleep();
     let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), included);
@@ -4216,7 +4242,7 @@ fn retargeted_pull_admit(
         Some(&process),
         &["tools/own.sh"],
     );
-    if implicit {
+    if !matches!(placement, RetargetAdmission::Named) {
         holder.as_object_mut().unwrap().remove("repo");
         asking.as_object_mut().unwrap().remove("repo");
     }
@@ -4248,39 +4274,115 @@ fn retargeted_pull_admit(
         json!({"item": "KEN-W", "paths": [requested]}).to_string(),
     )
     .unwrap();
-    let before = held_bytes(&world);
-    let out = isolated()
-        .arg("--state-dir")
-        .arg(root)
-        .args(["admit", "--fleet", "--request"])
-        .arg(&file)
-        .env("PATH", tool_path(&[root]))
-        .current_dir(root)
-        .output()
-        .unwrap();
-    let answer = reply(&out);
-    assert_eq!(answer["refusal"]["key"], "launch-overlap", "{answer}");
+    let fleet = state_dir.join(FLEET_FILE_NAME);
+    if fleet != world.fleet_path() {
+        std::fs::copy(world.fleet_path(), &fleet).unwrap();
+    }
+    let world_before = held_bytes(&world);
+    let before = std::fs::read(&fleet).unwrap();
+    let admit = || {
+        let out = isolated()
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .args(["admit", "--fleet", "--request"])
+            .arg(&file)
+            .env("PATH", tool_path(&[root]))
+            .current_dir(root)
+            .output()
+            .unwrap();
+        (reply(&out), world.gh_calls())
+    };
+    let (answer, calls) = admit();
+    assert_eq!(
+        answer["refusal"]["key"], "launch-overlap",
+        "{answer}, {calls:?}"
+    );
     let fields = answer["refusal"]["fields"].as_array().unwrap();
     assert!(fields.contains(&json!(["file", requested])), "{answer}");
     assert!(fields.contains(&json!(["holder", "#7"])), "{answer}");
     assert_eq!(
-        held_bytes(&world),
+        std::fs::read(&fleet).unwrap(),
         before,
+        "the refused admit keeps the fleet record"
+    );
+    assert_eq!(
+        held_bytes(&world),
+        world_before,
         "the refused admit writes nothing"
     );
+    if matches!(placement, RetargetAdmission::ImplicitWithForeignState) {
+        assert!(
+            calls
+                .iter()
+                .any(|line| line.contains("repos/owner/repo/pulls?state=open")),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|line| !line.contains("repos/owner/foreign/pulls")),
+            "{calls:?}"
+        );
+
+        publication_git(root, &["remote", "remove", "origin"]);
+        let (unread, calls_after) = admit();
+        assert_eq!(unread["refusal"]["key"], "holders-unreadable", "{unread}");
+        let fields = unread["refusal"]["fields"].as_array().unwrap();
+        assert!(fields.contains(&json!(["read", "repo"])), "{unread}");
+        assert!(
+            fields.contains(&json!(["repo", root.canonicalize().unwrap()])),
+            "{unread}"
+        );
+        assert!(
+            calls_after[calls.len()..]
+                .iter()
+                .all(|line| !line.contains("/pulls")),
+            "{calls_after:?}"
+        );
+        assert_eq!(
+            std::fs::read(&fleet).unwrap(),
+            before,
+            "an unread checkout keeps the standing admission"
+        );
+    }
 }
 
 #[test]
 fn retargeted_pull_refuses_locked_admit_in_the_implicit_fleet_repo() {
     if isolated_row("retargeted_pull_refuses_locked_admit_in_the_implicit_fleet_repo") {
-        retargeted_pull_admit(true, &[], &[], "src/a.sh", "src/a.sh");
+        retargeted_pull_admit(
+            RetargetAdmission::Implicit,
+            &[],
+            &[],
+            "src/a.sh",
+            "src/a.sh",
+        );
+    }
+}
+
+#[test]
+fn retargeted_pull_refuses_locked_admit_with_fleet_state_in_a_foreign_checkout() {
+    if isolated_row("retargeted_pull_refuses_locked_admit_with_fleet_state_in_a_foreign_checkout") {
+        retargeted_pull_admit(
+            RetargetAdmission::ImplicitWithForeignState,
+            &[],
+            &[],
+            "src/a.sh",
+            "src/a.sh",
+        );
     }
 }
 
 #[test]
 fn retargeted_pull_refuses_locked_admit_for_a_released_descendant() {
     if isolated_row("retargeted_pull_refuses_locked_admit_for_a_released_descendant") {
-        retargeted_pull_admit(false, &["src/a/"], &["src/a/data"], "src/a", "src/a/data");
+        retargeted_pull_admit(
+            RetargetAdmission::Named,
+            &["src/a/"],
+            &["src/a/data"],
+            "src/a",
+            "src/a/data",
+        );
     }
 }
 

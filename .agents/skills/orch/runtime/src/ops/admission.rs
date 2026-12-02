@@ -2091,11 +2091,22 @@ pub(super) fn judge(
                 && holds(lane, a.repo)
                 && lane.extra.contains_key(NARROWED_PUBLICATION)
         });
-    // An implicit lane belongs to the fleet's own repository. Keep that
-    // identity for holder attribution and resolve the slug for the PR read.
-    let repo_dir = a
-        .repo_dir
-        .or_else(|| check_narrowed.then(|| path.parent().unwrap_or(Path::new("/"))));
+    // Use the fleet project for an implicit lane's PR read. Its state may
+    // be stored outside the project. Keep the lane's implicit identity for
+    // holder attribution.
+    let repo_dir = match (a.repo, a.repo_dir) {
+        (None, None) if check_narrowed => Some(
+            host.accounts
+                .map(|settings| settings.roots.project.as_path())
+                .ok_or_else(|| Error::HoldersUnreadable {
+                    item: a.item.to_owned(),
+                    repo: String::new(),
+                    read: "repo",
+                    cause: "fleet-project-unavailable".to_owned(),
+                })?,
+        ),
+        (_, dir) => dir,
+    };
     if (join.is_some() || check_unowned || check_narrowed)
         && (a.repo.is_some() || repo_dir.is_some())
     {
