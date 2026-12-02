@@ -20,6 +20,11 @@ import time
 import uuid
 
 LIB = Path(__file__).resolve().parent
+WATCH_LAUNCHER = LIB.parent / "watch-loop"
+WATCH_EXEC = "_JARVIS_WATCH_EXEC"
+# Other package helpers run as fresh commands on each use. The config read
+# supplies settings held for the life of this interpreter.
+WATCH_SOURCES = (LIB / "watch.py", WATCH_LAUNCHER, LIB / "jarvis-env.sh")
 CAP = 60 * 1024
 # This loop's own batch directives carry this delivery-key prefix.
 BATCH_KEY = "jarvis-"
@@ -661,6 +666,14 @@ def file_stamp(path):
     except FileNotFoundError:
         return None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def watch_key(source=None):
+    key = hashlib.sha256()
+    for path in WATCH_SOURCES:
+        content = source if source is not None and path == WATCH_SOURCES[0] else path.read_bytes()
+        key.update(hashlib.sha256(content).digest())
+    return key.hexdigest()
 
 
 def same_controller(controller):
@@ -2332,12 +2345,12 @@ class Watch:
         except OSError:
             return None
 
-    def _poll(self, passes, pending, now):
+    def _poll(self, passes, pending, now, *, closing=False):
         relay = self.relay_pending
         if relay is not None and relay.done():
             self.accept_relay(relay.result())
             self.relay_pending = None
-        if self.relay_pending is None and now >= self.next_relay:
+        if not closing and self.relay_pending is None and now >= self.next_relay:
             self.next_relay = now + 30
             self.relay_pending = passes.submit(self.relay_status)
         work = self.unanswered_pending
@@ -2354,7 +2367,7 @@ class Watch:
             self.unanswered_pending = None
         # Only a delivered owner row that no check has found covered starts a check.
         waiting = self.state.get("unanswered", {}).get("pending", [])
-        if self.unanswered_pending is None and waiting and now >= self.next_unanswered:
+        if not closing and self.unanswered_pending is None and waiting and now >= self.next_unanswered:
             self.next_unanswered = now + min(UNANSWERED_EVERY_SECS,
                                              int(self.settings["JARVIS_VOICE_REMIND_SECS"]) or UNANSWERED_EVERY_SECS)
             inputs = self.owner_coverage_inputs(waiting)
@@ -2372,7 +2385,7 @@ class Watch:
                 self.accept_succession(wall[1].result(), wall[2], now)
             elif wall[0] == "provider":
                 self.accept_provider(wall[1].result(), wall[2])
-            else:
+            elif not closing:
                 reading = wall[1].result()
                 recorded = reading is not NO_CONTROLLER
                 stopped = reading if isinstance(reading, StoppedWall) else None
@@ -2419,7 +2432,10 @@ class Watch:
         exited = self.exited_pending
         if exited is not None and exited[1].done():
             self.exited_pending = None
-            if exited[0] == "read":
+            memory = None
+            if exited[0] == "restart":
+                memory = self.accept_restart(exited[1].result(), now)
+            elif not closing:
                 answer = exited[1].result()
                 memory = self.accept_exited(answer, now)
                 self.stopped_wall = None
@@ -2428,11 +2444,13 @@ class Watch:
                         (("stopped", "stopped"), ("off", "app-off"))):
                     self.stopped_wall = exited[2]
                 self.release(now)
-            else:
-                memory = self.accept_restart(exited[1].result(), now)
             if memory is not None:
-                self.exited_pending = ("restart", passes.submit(self.restart, dict(memory)))
-        if self.wall_pending is None and now >= self.next_wall:
+                if closing:
+                    # A refused resume already committed its fallback route.
+                    self.accept_restart(self.restart(dict(memory)), now)
+                else:
+                    self.exited_pending = ("restart", passes.submit(self.restart, dict(memory)))
+        if not closing and self.wall_pending is None and now >= self.next_wall:
             self.next_wall = now + 30
             self.wall_pending = ("read", passes.submit(self.wall))
         if self.satellite:
@@ -2454,7 +2472,7 @@ class Watch:
             if self.forward_pending is None:
                 if self.forward_ready_due is not None:
                     self.next_forward = min(self.next_forward, self.forward_ready_due)
-            if self.forward_pending is None and now >= self.next_forward:
+            if not closing and self.forward_pending is None and now >= self.next_forward:
                 # This pass covers already-ingested deliveries. Later cursors
                 # retain their earliest deadline while the worker runs.
                 self.forward_ready_due = None
@@ -2466,7 +2484,7 @@ class Watch:
             if report is not None and report.done():
                 self.accept_report(report.result())
                 self.report_pending = None
-            if self.report_pending is None and now >= self.next_report:
+            if not closing and self.report_pending is None and now >= self.next_report:
                 self.next_report = now + 30
                 self.report_pending = passes.submit(self.report)
             sides = tuple(target.key for target in self.destinations)
@@ -2477,16 +2495,20 @@ class Watch:
                 if work is not None and work.done():
                     self.accept(work.result())
                     del self.mail_pending[side]
-                if side not in self.mail_pending:
+                if not closing and side not in self.mail_pending:
                     self.mail_pending[side] = passes.submit(self.acquire, now, side)
         for side in sides:
             work = self.presence_pending.get(side)
             if work is not None and work.done():
                 self.accept_presence(side, work.result())
                 del self.presence_pending[side]
-            if side not in self.presence_pending and now >= self.next_presence.get(side, 0):
+            if not closing and side not in self.presence_pending and now >= self.next_presence.get(side, 0):
                 self.next_presence[side] = now + 120
                 self.presence_pending[side] = passes.submit(self.presence, side)
+        if closing:
+            if pending is not None:
+                self.accept(pending.result())
+            return None
         if pending is None or pending.done():
             self.tick(now, pending.result() if pending is not None else [])
             if self.local_mail_scan is not None:
@@ -2570,7 +2592,7 @@ def install(bash, home, settings, print_only):
                           "Save the satellite binding with jarvis-session main-host --set before installing.")
     unit = LIB.parents[1] / "systemd/jarvis-watch.service"
     rendered = Template(unit.read_text()).substitute(
-        directory=str(home).replace("%", "%%"), launcher=unit_word(str(LIB.parent / "watch-loop")),
+        directory=str(home).replace("%", "%%"), launcher=unit_word(str(WATCH_LAUNCHER)),
         home=unit_word(str(home)), environment=" ".join(unit_word(f"{key}={value}") for key, value in paths.items()),
         unset=" ".join(unset))
     if print_only:
@@ -2641,6 +2663,13 @@ def main():
                     raise Failure("mail-pass", "refusal", "destination-required", "--remote-home requires --side ssh:ALIAS")
                 print(mail_pass(args.bash, home, args.side, cursor, marks=marks), end="")
     else:
+        inherited = None
+        resume = os.environ.pop(WATCH_EXEC, None)
+        if resume is not None:
+            fd, previous_key, log_dir = resume.split(":", 2)
+            inherited = int(fd)
+            os.set_inheritable(inherited, False)
+        key = watch_key(globals().get("_WATCH_SOURCE")) if args.mode == "loop" and initial_passes is None else None
         settings = config(args.bash, home)
         if (args.mode == "install" or args.satellite) and role(settings).kind != "satellite":
             raise Failure("watch-loop", "refusal", "satellite-required", str(home))
@@ -2651,27 +2680,55 @@ def main():
         if not re.fullmatch(r"0|[1-9][0-9]*", settings["JARVIS_VOICE_REMIND_SECS"]):
             raise RuntimeError("voice-remind-invalid")
         os.chdir(home)
+        if inherited is not None:
+            settings["JARVIS_LOG_DIR"] = log_dir
         # A second launch can reach the same log through a repeated session
         # start. Hold the OS lock for this loop's whole lifetime.
         directory = Path(os.path.expanduser(settings["JARVIS_LOG_DIR"]))
         directory.mkdir(parents=True, exist_ok=True)
-        with (directory / "watch.lock").open("a") as lock:
+        lock_path = directory / "watch.lock"
+        with (os.fdopen(inherited, "a") if inherited is not None else lock_path.open("a")) as lock:
+            if inherited is not None:
+                if not os.path.samestat(os.fstat(lock.fileno()), lock_path.stat()):
+                    raise RuntimeError("watch lock changed during replacement: " + str(lock_path))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             watch = Watch(home, args.bash, settings, initial_passes)
             if initial_passes is not None:
                 return
-            if args.satellite and "NOTIFY_SOCKET" in os.environ:
+            if inherited is not None and previous_key != key:
+                print(event("watch-replaced", **{"from": previous_key, "to": key}),
+                      end="", file=sys.stderr, flush=True)
+            if inherited is None and args.satellite and "NOTIFY_SOCKET" in os.environ:
                 checked(["systemd-notify", "--ready"], operation="watch-ready")
             # Slow SSH and mailbox reads cannot extend an already-started
             # settle. Only this thread appends results or commits batch state.
             with ThreadPoolExecutor(max_workers=2 * len(watch.destinations) + 4) as passes:
                 pending = None
+                stamps = None
                 while True:
+                    try:
+                        installed = tuple(file_stamp(path) for path in WATCH_SOURCES)
+                        if installed != stamps:
+                            if watch_key() != key:
+                                break
+                            stamps = installed
+                        watch.outcomes.pop("watch-code", None)
+                    except OSError as error:
+                        watch.reported("watch-code", str(error), "watch-code-unread cause=" + str(error))
                     pending = watch._poll(passes, pending, int(time.time()))
                     delay = 1
                     if pending is None:
                         delay = min(delay, max(0, watch.next_local_mail - time.monotonic()))
                     time.sleep(delay)
+            # Done workers can hold receipts for effects they already made.
+            # Commit those receipts before the next interpreter opens state.
+            watch._poll(passes, pending, int(time.time()), closing=True)
+            os.set_inheritable(lock.fileno(), True)
+            env = os.environ | {WATCH_EXEC: f"{lock.fileno()}:{key}:{directory.absolute()}"}
+            command = [args.bash, str(WATCH_LAUNCHER), "--home", str(home)]
+            if args.satellite:
+                command.append("--satellite")
+            os.execve(args.bash, command, env)
 
 
 if __name__ == "__main__":

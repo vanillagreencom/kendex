@@ -3,6 +3,7 @@ import contextlib
 import datetime
 from concurrent.futures import Future, ThreadPoolExecutor
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -13,6 +14,7 @@ import select
 import shlex
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -952,6 +954,96 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             os.chdir(cwd)
         self.assertEqual(poll.call_args.args[-1], 1800000000)
         clock.sleep.assert_called_once_with(0.25)
+
+    def test_running_watch_loads_refreshed_code_and_keeps_state(self):
+        source = self.scripts / "lib/watch.py"
+        original = source.read_text()
+        poll = "                    pending = watch._poll(passes, pending, int(time.time()))"
+        self.assertEqual(original.count(poll), 1)
+        self.executable("ssh", "#!/bin/sh\nexit 255\n")
+        notify = self.root / "ready"
+        self.executable("systemd-notify", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$READY_FILE"\n')
+
+        def observe_pass(version):
+            probe = f'                    print(f"pass-{version} {{os.getpid()}}", file=sys.stderr, flush=True)\n'
+            if version == "before":
+                probe += ('                    if not getattr(watch, "_fixture_ready", False):\n'
+                          '                        watch._fixture_ready = True\n'
+                          '                        sys.stdin.readline()\n')
+            return original.replace(poll, probe + poll)
+
+        for service in (False, True):
+            with self.subTest(service=service):
+                notify.unlink(missing_ok=True)
+                self.settings.update(JARVIS_LOG_DIR=str(self.root / f"log-{service}"),
+                                     JARVIS_MAIN_HOST="main.example:/isolated-home", JARVIS_WAKE_SETTLE_SECS="86400")
+                watch = self.watch()
+                self.append(watch, "EVENT fixture\nwaiting on a batch before refresh\n")
+                watch.batch(int(time.time()))
+                saved_log, saved_state = watch.log.read_bytes(), json.loads(watch.path.read_text())
+                source.write_text(observe_pass("before"))
+                updated = observe_pass("after").replace('if __name__ == "__main__":\n',
+                    'if __name__ == "__main__":\n'
+                    '    print(f"replacement-start {os.getpid()}", file=sys.stderr, flush=True)\n'
+                    '    sys.stdin.readline()\n')
+                env = self.env | self.settings | {"READY_FILE": str(notify)}
+                env.update({f"XDG_{kind}_HOME": str(self.root / kind.lower())
+                            for kind in ("CONFIG", "DATA", "STATE", "CACHE")})
+                command = [BASH, self.scripts / "watch-loop", "--home", "."]
+                if service:
+                    command.append("--satellite")
+                    env["NOTIFY_SOCKET"] = str(self.root / "notify.sock")
+                with subprocess.Popen(command, cwd=self.home, env=env, stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                      bufsize=0, start_new_session=True) as child:
+                    observed = []
+
+                    def wait_for(prefix, *, unexpected=None):
+                        end = monotonic() + 6
+                        while select.select([child.stderr], [], [], max(0, end - monotonic()))[0]:
+                            if monotonic() >= end:
+                                break
+                            line = child.stderr.readline().decode().strip()
+                            self.assertTrue(line, observed)
+                            observed.append(line)
+                            self.assertNotEqual(line, unexpected, observed)
+                            if line.startswith(prefix):
+                                return line.removeprefix(prefix)
+                        self.fail(f"timed out waiting for {prefix!r}: {observed}")
+
+                    try:
+                        pid = wait_for("pass-before ")
+                        replacement = source.with_suffix(".refreshed")
+                        replacement.write_text(updated)
+                        replacement.replace(source)
+                        child.stdin.write(b"\n")
+                        self.assertEqual(wait_for("replacement-start ", unexpected=f"pass-before {pid}"), pid)
+                        # At this barrier the replaced interpreter has yet to open its state.
+                        with (watch.directory / "watch.lock").open("a") as contender, \
+                                self.assertRaises(BlockingIOError):
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        child.stdin.write(b"\n")
+                        self.assertEqual(wait_for("pass-after "), pid)
+                        self.assertEqual(wait_for("pass-after "), pid)
+                        self.assertEqual(observed.count(f"pass-before {pid}"), 1, observed)
+                        events = [line for line in observed if line.startswith("EVENT watch-replaced ")]
+                        self.assertEqual(len(events), 1, observed)
+                        fields = re.fullmatch(r"EVENT watch-replaced from=([0-9a-f]+) to=([0-9a-f]+)", events[0])
+                        self.assertIsNotNone(fields, events)
+                        self.assertNotEqual(*fields.groups())
+                        self.assertTrue(watch.log.read_bytes().startswith(saved_log))
+                        recovered = json.loads(watch.path.read_text())
+                        for field in ("generation", "due"):
+                            self.assertEqual(recovered[field], saved_state[field])
+                        self.assertTrue(all(span in recovered["spans"] for span in saved_state["spans"]))
+                        if service:
+                            self.assertEqual(notify.read_text().splitlines(), ["--ready"])
+                    finally:
+                        try:
+                            os.killpg(child.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        child.communicate(timeout=10)
 
     def test_answered_overseer_notes_leave_the_unread_count(self):
         oldest = self.mail(self.peer, "send", "first note", "--directive")

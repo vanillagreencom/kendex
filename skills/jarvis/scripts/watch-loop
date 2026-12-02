@@ -10,6 +10,23 @@ if [[ "${1:-}" == install ]]; then
   shift
   exec python3 -B "$SCRIPT_ROOT/lib/watch.py" install --bash "$BASH" "$@"
 fi
+# Read and identify the same Python source bytes, even if refresh replaces
+# the file while the interpreter is starting.
+loop_code='
+import os
+import sys
+
+__file__ = sys.argv.pop(1)
+sys.argv[0] = __file__
+sys.path[0] = os.path.dirname(__file__)
+with open(__file__, "rb") as handle:
+    _WATCH_SOURCE = handle.read()
+exec(compile(_WATCH_SOURCE, __file__, "exec"))
+'
+runner=(python3 -B -c "$loop_code" "$SCRIPT_ROOT/lib/watch.py" loop --bash "$BASH" "$@")
+if [[ -n "${_JARVIS_WATCH_EXEC:-}" ]]; then
+  exec "${runner[@]}"
+fi
 # Keep this foreground shell in the job's process group. The existing wake
 # check matches its home-specific argv; the job runner stops the whole group.
-python3 -B "$SCRIPT_ROOT/lib/watch.py" loop --bash "$BASH" "$@"
+"${runner[@]}"
