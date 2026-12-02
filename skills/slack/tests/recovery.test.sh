@@ -95,11 +95,15 @@ for route in catch-up aged live; do
     BOX="$(sk_box "$ROOT")/to-overseer.jsonl"
     jq -c --arg id "$ASK" 'if .id == $id then .deadline = .at else . end' "$BOX" >"$SK_TMP/expired.jsonl" || exit 1
     mv -- "$SK_TMP/expired.jsonl" "$BOX" || exit 1
+    REPLY_COUNT_QUERY="[.messages.${CH}[] | select(.thread_ts == \"$TS\")] | length"
     sk_poll "$ROOT"
-    assert_eq "$RC|$(asks "$CH" 'Overdue, no default')" '0|1' "the aged ask has a posted reminder"
+    REPLY_COUNT="$(sk_state "$REPLY_COUNT_QUERY")" || exit 1
+    assert_eq "$RC|$REPLY_COUNT" '0|1' "the aged ask has a posted reminder"
     mv -- "$(sk_journal "$ROOT")" "$SK_TMP/lost-journal-overdue.aside" || exit 1
     sk_poll "$ROOT"
-    assert_eq "$RC|$(asks "$CH" 'Overdue, no default')|$(jq -c .refused "$ROOT/tmp/slack/status.json")" \
+    REPLY_COUNT="$(sk_state "$REPLY_COUNT_QUERY")" || exit 1
+    REFUSED="$(jq -c .refused "$ROOT/tmp/slack/status.json")" || exit 1
+    assert_eq "$RC|$REPLY_COUNT|$REFUSED" \
       '0|1|[]' "restoring an overdue ask before it has an answer keeps its single reminder and healthy status"
   fi
   mv -- "$(sk_journal "$ROOT")" "$SK_TMP/lost-journal-$route.aside" || exit 1
