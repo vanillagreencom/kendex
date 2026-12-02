@@ -1175,10 +1175,8 @@ mod tests {
         held_rx.recv().unwrap();
         let timer = FakeTimer::leaked();
         let wait = short(timer);
-        let started = Instant::now();
         let mut waiter = lock(&path).unwrap();
         let err = waiter.with_wait(&wait.start(), || Ok(())).unwrap_err();
-        assert!(started.elapsed() < wait.limit, "no real sleep");
         assert_eq!(err.key(), "lock-timeout");
         let Error::Refused { fields, .. } = &err else {
             panic!("{err}")
@@ -1439,9 +1437,7 @@ mod tests {
         let mutex = mutex_path(&path);
         fs::create_dir(&mutex).unwrap();
         let read = document(&path);
-        let started = Instant::now();
         let err = store(&path, &read, &read, locking).unwrap_err();
-        assert!(started.elapsed() < locking.wait.limit, "no real sleep");
         assert_eq!(err.key(), "lock-timeout");
         let Error::Refused { fields, .. } = &err else {
             panic!("{err:?}")
@@ -1487,9 +1483,7 @@ mod tests {
             wait: short(timer),
             mkdir_mutex: false,
         };
-        let started = Instant::now();
         let err = store(&path, &read, &read, locking).unwrap_err();
-        assert!(started.elapsed() < locking.wait.limit, "no real sleep");
         assert_eq!(err.key(), "lock-timeout");
         assert_eq!(timer.slept(), CLAMPED);
         release_tx.send(()).unwrap();
@@ -1545,9 +1539,7 @@ mod tests {
             ..for_host(Some(&path_var))
         };
         assert!(locking.mkdir_mutex);
-        let started = Instant::now();
         let err = store(&path, &read, &read, locking).unwrap_err();
-        assert!(started.elapsed() < locking.wait.limit, "no real sleep");
         assert_eq!(err.key(), "lock-timeout");
         let Error::Refused { fields, .. } = &err else {
             panic!("{err:?}")

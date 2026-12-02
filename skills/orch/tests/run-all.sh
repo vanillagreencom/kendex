@@ -106,21 +106,19 @@
 # is optional and defaults to the selected battery. skill-tests.yml supplies
 # its review and margin inputs; this package sets no defaults for those inputs.
 #
-# Two bounds can hold a suite, each only where set; a local run sets neither
-# and stops no suite. RUN_ALL_SUITE_SECS counts from the suite's own start;
-# CI sets it from the job's ceiling (skill-tests.yml). RUN_ALL_DEADLINE_EPOCH
-# is the Unix time in seconds by which the whole run ends, whatever time each
-# suite started, and
-# no suite starts once it has passed; CI's orch steps get it from the job's
-# first step, which sets it inside the job's ceiling (skill-tests.yml). A
-# suite still running at the earlier of the two is stopped: TERM to it and
+# RUN_ALL_SUITE_SECS is the warning mark and the default suite hang guard.
+# RUN_ALL_SUITE_HANG_SECS overrides the guard without moving the mark. The
+# guard counts from the suite's own start. Local runs set neither by default.
+# RUN_ALL_DEADLINE_EPOCH is an optional caller deadline for the whole run.
+# No suite starts after it passes. A suite still running at the first bound
+# to expire is stopped: TERM to it and
 # every process under it, KILL ten seconds later to any of them still
 # running, a process that left the suite's process group included. It is then
 # a red suite, and between its output and its line come two lines: a keyed
 # line, the first form below where its own bound came first and the second
 # where the run's deadline did, and the row it reached:
 #
-#   run-all.sh: suite-timeout suite=<name> seconds=<RUN_ALL_SUITE_SECS>
+#   run-all.sh: suite-timeout suite=<name> seconds=<effective hang guard>
 #   run-all.sh: run-deadline suite=<name> started=yes
 #   last line: <the last line it printed before the stop>
 #
@@ -586,16 +584,21 @@ case "$JOBS" in
   '' | *[!0-9]* | 0) echo "run-all.sh: nproc printed '$JOBS', not a worker count" >&2; exit 1 ;;
 esac
 
-# A suite's own bound, where set: on a CI leg it stops a suite hung early in
-# time for the ALONE suites, which wait for every other suite to end, to run
-# before the deadline. A local run has none: a working suite is never
-# stopped there, and a run that stops working is the caller's to end.
+# Retain the original combined input for callers that set only one value.
 SUITE_SECS="${RUN_ALL_SUITE_SECS:-}"
 if [ -n "${RUN_ALL_SUITE_SECS+set}" ]; then
   case "$SUITE_SECS" in
     '' | *[!0-9]* | 0*) echo "run-all.sh: RUN_ALL_SUITE_SECS is '$SUITE_SECS', not a positive whole number of seconds" >&2; exit 1 ;;
   esac
 fi
+SUITE_HANG_SECS="${RUN_ALL_SUITE_HANG_SECS-$SUITE_SECS}"
+if [ -n "${RUN_ALL_SUITE_HANG_SECS+set}" ]; then
+  case "$SUITE_HANG_SECS" in
+    '' | *[!0-9]* | 0*) echo "run-all.sh: RUN_ALL_SUITE_HANG_SECS is '$SUITE_HANG_SECS', not a positive whole number of seconds" >&2; exit 1 ;;
+  esac
+fi
+# The current runner owns this override. Nested fixture runners set their own.
+unset RUN_ALL_SUITE_HANG_SECS
 # The run's deadline on the SECONDS clock, or empty for none. It is fixed at
 # the run's start, so a suite that starts late gets only the time left.
 DEADLINE=""
@@ -653,7 +656,7 @@ report() { # BASE STATUS SECONDS [STOP LAST]
   [[ ! -s "$OUT_DIR/$1.out" || -z "$(tail -c 1 -- "$OUT_DIR/$1.out")" ]] || echo
   case "${4:-}" in
     '') ;;
-    suite-timeout) printf 'run-all.sh: suite-timeout suite=%s seconds=%s\n' "$1" "$SUITE_SECS" ;;
+    suite-timeout) printf 'run-all.sh: suite-timeout suite=%s seconds=%s\n' "$1" "$SUITE_HANG_SECS" ;;
     run-deadline) printf 'run-all.sh: run-deadline suite=%s started=yes\n' "$1" ;;
     unstarted) printf 'run-all.sh: run-deadline suite=%s started=no\n' "$1" ;;
     *) echo "run-all.sh: report given stop '$4', not one this runner makes" >&2; exit 1 ;;
@@ -763,8 +766,8 @@ while [ "$finished" -lt "$RUN" ]; do
       SLOT_START[k]=$SECONDS
       SLOT_DUE[k]=""
       SLOT_BOUND[k]=""
-      if [ -n "$SUITE_SECS" ]; then
-        SLOT_DUE[k]=$((SECONDS + SUITE_SECS))
+      if [ -n "$SUITE_HANG_SECS" ]; then
+        SLOT_DUE[k]=$((SECONDS + SUITE_HANG_SECS))
         SLOT_BOUND[k]=suite-timeout
       fi
       if [ -n "$DEADLINE" ] && { [ -z "${SLOT_DUE[k]}" ] || [ "$DEADLINE" -le "${SLOT_DUE[k]}" ]; }; then

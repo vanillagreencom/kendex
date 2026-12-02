@@ -2739,12 +2739,12 @@ mod tests {
             pid,
             start: "ticks:1".to_owned(),
         };
-        let asked = std::time::Instant::now();
+        let began = operation.clock.now();
         Launcher {
             clock: operation.clock,
         }
         .end_child(&mut child, Some(&not_its_start));
-        let waited = asked.elapsed();
+        let waited = operation.clock.now() - began;
         let running = matches!(process::identity(pid), Reading::Live(_));
         let launched = Launcher {
             clock: operation.clock,
@@ -2778,7 +2778,10 @@ mod tests {
         let _ = child.reap();
         let after_end = next_read();
         assert!(running, "the child runs on");
-        assert!(waited < Duration::from_secs(5), "no wait on it: {waited:?}");
+        assert!(
+            (KILL_GRACE..KILL_GRACE + POLL).contains(&waited),
+            "the live child only gets the fake-clock grace: {waited:?}"
+        );
         assert_eq!(
             launched.read,
             SidecarRead::Present(JobHandle::Pgid(pid)),

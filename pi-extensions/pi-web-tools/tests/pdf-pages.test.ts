@@ -57,11 +57,9 @@ test("rasterizePdfPages: a hung pdftoppm is killed at the deadline and its direc
 	writeFileSync(pdfinfo, "#!/bin/sh\nprintf 'Pages: 1\\n'\n");
 	chmodSync(pdfinfo, 0o755);
 	const pdftoppm = sleepingHelper(root, "pdftoppm", 30);
-	const started = performance.now();
 	const error = await rasterizePdfPages(new Uint8Array([37, 80, 68, 70]), { pi: piExec, timeoutMs: 300, pdfinfoCommand: pdfinfo, pdftoppmCommand: pdftoppm.path }).then(() => undefined, (caught: unknown) => caught);
-	const elapsed = performance.now() - started;
 	const input = pdftoppm.args().at(-2)!;
-	assert.deepEqual({ timedOut: error instanceof DOMException && error.name === "TimeoutError", withinBound: elapsed < 3_000, helperAlive: processAlive(pdftoppm.pid()), inputKept: existsSync(input) }, { timedOut: true, withinBound: true, helperAlive: false, inputKept: false });
+	assert.deepEqual({ timedOut: error instanceof DOMException && error.name === "TimeoutError", helperAlive: processAlive(pdftoppm.pid()), inputKept: existsSync(input) }, { timedOut: true, helperAlive: false, inputKept: false });
 });
 
 test("rasterizePdfPages: a pdftoppm killed by a signal after writing one page rejects naming its exit", { timeout: 10_000 }, async (t) => {

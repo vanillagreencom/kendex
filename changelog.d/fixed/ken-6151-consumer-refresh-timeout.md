@@ -1,0 +1,1 @@
+- Consumer refresh can finish on a slower runner without hitting a fixed 30-minute job limit.

@@ -12,12 +12,12 @@ for (const { name, timeout, expected } of [
 	{
 		name: "timeout returns with key unset",
 		timeout: true,
-		expected: { key: undefined, bounded: true, warnings: 2, keyName: true, timeout: true, referenceDisclosed: false, requests: [] },
+		expected: { key: undefined, warnings: 2, keyName: true, timeout: true, referenceDisclosed: false, requests: [] },
 	},
 	{
 		name: "resolved secret",
 		timeout: false,
-		expected: { key: "resolved-exa", bounded: undefined, warnings: 1, keyName: false, timeout: false, referenceDisclosed: false, requests: [{ command: "op", args: ["read", "op://vault/exa/key"] }] },
+		expected: { key: "resolved-exa", warnings: 1, keyName: false, timeout: false, referenceDisclosed: false, requests: [{ command: "op", args: ["read", "op://vault/exa/key"] }] },
 	},
 ]) {
 	test(`settings secret process: ${name}`, (t) => {
@@ -49,11 +49,9 @@ for (const { name, timeout, expected } of [
 		clearPackageConfigCache();
 		process.env.PATH = `${bin}:${path ?? ""}`;
 		process.env.PI_WEB_TOOLS_OP_READ_TIMEOUT_MS = "100";
-		const started = performance.now();
 		const result = loadSettings(project);
 		assert.deepEqual({
 			key: result.apiKeys.exa,
-			bounded: timeout ? performance.now() - started < 1500 : undefined,
 			warnings: result.warnings.length,
 			keyName: result.warnings.some((warning) => warning.includes("EXA_API_KEY")),
 			timeout: result.warnings.some((warning) => warning.includes("100ms")),

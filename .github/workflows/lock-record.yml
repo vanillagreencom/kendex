@@ -59,7 +59,6 @@ jobs:
       contents: read
     environment: kendex
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     env:
       # A step condition cannot read secrets, so the job carries only whether
       # the landing pair is complete, and whether either name is set, which

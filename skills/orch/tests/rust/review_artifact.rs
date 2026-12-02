@@ -2125,15 +2125,19 @@ fn the_wait_polls_past_missing_and_stale_confirms_a_fresh_rejection_once_and_end
 
     // An accepted artifact ends a real wait at once, through the binary.
     let accepted = w.put("review-done-1.json", &w.stamped(QA_OK), Some(AFTER));
-    let began = Instant::now();
     let out = w.glob("done", &["--wait", "60", "--interval", "30"]);
     assert_eq!(
         (out.code, out.value()["path"].clone()),
         (Some(0), json!(accepted))
     );
-    assert!(
-        began.elapsed() < Duration::from_secs(15),
-        "{:?}",
-        began.elapsed()
+    let (clock, thread) = start(CheckArtifact {
+        worktree: w.wt.clone(),
+        ..request("done", 60, 30)
+    });
+    let (answer, took) = finish(&clock, thread, 60);
+    assert_eq!(
+        (answer.unwrap().value["path"].clone(), took),
+        (json!(accepted), Duration::ZERO),
+        "an accepted artifact returns before another poll"
     );
 }

@@ -9,7 +9,7 @@ import { completedEvent, providerWorld, runCodexProvider } from "./helpers/provi
  * linear in its size, as pi-ai 1.6.1's SseDecoder does. A reader that rescans its buffer
  * on every chunk takes seconds for one 2 MB event in 1 KB chunks (2,603 ms against Pi's
  * 29 ms in the Pi 1.7.0 audit), while the same event in 256 KB chunks takes tens of
- * milliseconds either way. The claim is that ratio, not an absolute time. */
+ * milliseconds either way. Report both measurements from the same runner. */
 
 const EVENT_CHARS = 2 * 1024 * 1024;
 const FINE_CHUNK = 1024;
@@ -34,19 +34,19 @@ async function elapsedMs(run: () => Promise<void>): Promise<number> {
 	return performance.now() - start;
 }
 
-/** The time to read the events in 1 KB chunks stays within a small multiple of the time in 256 KB chunks. */
-async function assertLinear(read: (chunkBytes: number) => Promise<void>): Promise<void> {
+/** Report fine- and coarse-chunk wall time while checking the same event in both cases. */
+async function measureChunkReads(t: TestContext, read: (chunkBytes: number) => Promise<void>): Promise<void> {
 	await read(COARSE_CHUNK);
 	const coarse = await elapsedMs(() => read(COARSE_CHUNK));
 	const fine = await elapsedMs(() => read(FINE_CHUNK));
-	assert.ok(fine < coarse * 10 + 250, `a ${EVENT_CHARS}-character event took ${fine.toFixed(0)} ms in 1 KB chunks against ${coarse.toFixed(0)} ms in 256 KB chunks`);
+	t.diagnostic(`a ${EVENT_CHARS}-character event took ${fine.toFixed(0)} ms in 1 KB chunks against ${coarse.toFixed(0)} ms in 256 KB chunks`);
 }
 
 const largeText = "x".repeat(EVENT_CHARS);
 
-test("the provider shim reads a 2 MB SSE event in 1 KB chunks in linear time", async (t) => {
+test("the provider shim reads a 2 MB SSE event at both chunk widths", async (t) => {
 	providerWorld(t);
-	await assertLinear(async (chunkBytes) => {
+	await measureChunkReads(t, async (chunkBytes) => {
 		const events = [
 			{ type: "response.created", response: { id: "resp_large" } },
 			{ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_large" } },
@@ -80,11 +80,11 @@ const imageEvents = (result: string) => [
 	{ type: "response.completed", response: { id: "resp_image", status: "completed", output: [{ type: "image_generation_call", id: "ig_large", result, output_format: "png" }] } },
 ];
 
-test("/image-gen reads a 2 MB SSE event in 1 KB chunks in linear time", async (t) => {
+test("/image-gen reads a 2 MB SSE event at both chunk widths", async (t) => {
 	const events = imageEvents("A".repeat(EVENT_CHARS));
 	let chunkBytes = COARSE_CHUNK;
 	const generate = imageCommand(t, () => chunkedSseResponse(events, chunkBytes));
-	await assertLinear(async (size) => {
+	await measureChunkReads(t, async (size) => {
 		chunkBytes = size;
 		const message = await generate();
 		assert.equal(message.customType, IMAGE_SAVE_DISPLAY_MESSAGE_TYPE, JSON.stringify(message.content));

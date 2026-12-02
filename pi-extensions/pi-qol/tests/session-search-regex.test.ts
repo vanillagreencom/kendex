@@ -11,6 +11,13 @@ test("a pathological user regex over 1 MiB returns a deadline error without bloc
 	const check = async (search: typeof searchQolSessionHits) => {
 		const terminate = spyOn(Worker.prototype, "terminate");
 		const unref = spyOn(Worker.prototype, "unref");
+		const timers = spyOn(globalThis, "setTimeout");
+		const postMessage = Worker.prototype.postMessage;
+		const dispatchDeadlines: Array<number | undefined> = [];
+		const post = spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker, ...args: Parameters<Worker["postMessage"]>) {
+			dispatchDeadlines.push(timers.mock.calls.at(-1)?.[1]);
+			return postMessage.apply(this, args);
+		});
 		let ticked = false;
 		// A real timer proves that the busy regex does not run on Pi's input thread.
 		const timer = setTimeout(() => { ticked = true; }, 5);
@@ -19,13 +26,15 @@ test("a pathological user regex over 1 MiB returns a deadline error without bloc
 			await expect(search([value], "re:^(a+)+$", "/missing", new AbortController().signal)).rejects.toThrow("SESSION_SEARCH_REGEX_DEADLINE");
 			const elapsedMs = performance.now() - start;
 			console.log(`QOL_REGEX_DEADLINE ${JSON.stringify({ bytes: Buffer.byteLength(text), elapsedMs })}`);
-			expect(elapsedMs).toBeLessThan(500);
+			expect(dispatchDeadlines).toEqual([25]);
 			expect(ticked).toBe(true);
 			expect(terminate).toHaveBeenCalledTimes(1);
 			expect(unref).toHaveBeenCalledTimes(1);
 		} finally {
 			clearTimeout(timer);
 			const exits = terminate.mock.results.map((result) => result.value);
+			post.mockRestore();
+			timers.mockRestore();
 			terminate.mockRestore();
 			unref.mockRestore();
 			// Keep real thread cleanup in the test, outside the response deadline.

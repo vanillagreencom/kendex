@@ -660,10 +660,8 @@ fn an_installer_that_exits_zero_with_no_verdict_is_not_all_clear() {
 /// inside a hook the harness gives 20 — the whole drift report lost to the
 /// harness's own kill. This is what notices.
 ///
-/// One test, because it costs the bound in wall clock. The assertion is
-/// not the discriminating one: a bound that fired relays `no result after
-/// 10s` and a `sleep` that ran to completion relays an exit with no
-/// verdict, so the wall clock only has to separate 10 seconds from 60.
+/// The timeout refusal carries the configured duration. A fixture that
+/// finishes on its own produces no verdict instead.
 ///
 /// Two shapes, because the direct child is not the only thing that can hold
 /// the run open. The second exits at once and leaves a descendant on the
@@ -691,16 +689,8 @@ fn a_wedged_installer_gives_up_inside_the_session_start_bound() {
         std::fs::write(&installer, script).unwrap();
         std::fs::set_permissions(&installer, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let started = std::time::Instant::now();
         let out = run(home, &root, "kendex", &["check"]);
-        let elapsed = started.elapsed();
         let text = said(&out);
-
-        assert!(
-            elapsed < std::time::Duration::from_secs(50),
-            "the bound was not applied to {script:?} — the run took {elapsed:?}, \
-             which is the script finishing rather than the check giving up:\n{text}"
-        );
         assert_eq!(
             out.status.code(),
             Some(2),
@@ -708,7 +698,7 @@ fn a_wedged_installer_gives_up_inside_the_session_start_bound() {
         );
         assert!(text.contains("commit hooks"), "{script:?}: {text}");
         assert!(
-            text.contains("no result after"),
+            text.contains("no result after 10s"),
             "the line does not name the timeout, for {script:?}: {text}"
         );
     }

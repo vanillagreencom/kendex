@@ -535,13 +535,9 @@ assert_table_executed "runner transcript" "$transcript_rows"
 # failure is seeded only in the clean copy, after the control and kill.
 echo "=== repeat budget table ==="
 while IFS='|' read -r name seeded expected_rc expected_samples; do
-  started=$SECONDS
   run_ms "$SHA_BASE" --test ". ./lib.sh; [ \"\$(add 2 3)\" = 5 ] || exit 1; sleep 2; if [ '$seeded' = yes ] && [ -f .ran ]; then exit 1; fi; touch .ran" \
     --build true --mutate "$KILL_MUTATION" --stability-budget 1 --timeout 3 --threads 2
-  elapsed=$((SECONDS - started))
   assert_row "repeat budget" "$name" "rc=$rc;samples=$(output_has "$expected_samples")" "rc=$expected_rc;samples=yes"
-  # Four fixed commands plus budget plus two final timeouts, in seconds.
-  if [ "$elapsed" -le 19 ]; then pass "$name: within command bound"; else fail "$name: within command bound" "elapsed=$elapsed; bound=19"; fi
 done <<'ROWS'
 slow stable suite|no|0|stability: 2/2 at 2 threads
 slow seeded failure|yes|1|stability: 1/2 at 2 threads

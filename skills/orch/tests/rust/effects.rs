@@ -1177,20 +1177,36 @@ fn a_fleet_server_that_exits_at_once_refuses_at_once_with_its_own_line() {
     let mut fleet = runner.fleet();
     fleet["controller"] = json!({"server_socket": socket.display().to_string()});
     runner.write_fleet(&fleet);
-    let bound = Duration::from_secs(60);
-    let started = Instant::now();
-    let report = effect_report(&runner.op_fleet_env(
+    // Supervise the completion event. An exited server cannot become ready,
+    // so this hang guard ends before the deliberately distant verify deadline.
+    let mut child = Owned(runner.spawn_op_fleet(
         &launch_request("KEN-13", runner.state_dir()),
         &[
             ("TMUX", &format!("{},0,0", socket.display())),
-            (
-                "AGENT_RUNTIME_TMUX_VERIFY_SECS",
-                &bound.as_secs().to_string(),
-            ),
+            ("AGENT_RUNTIME_TMUX_VERIFY_SECS", "600"),
         ],
+        dir.path(),
     ));
-    let elapsed = started.elapsed();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        let status = child.0.try_wait().unwrap();
+        if status.is_some() || Instant::now() >= deadline {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = status.expect("launch kept waiting for a server that already exited");
+    let out = std::process::Output {
+        status,
+        stdout: std::io::read_to_string(child.0.stdout.take().unwrap())
+            .unwrap()
+            .into_bytes(),
+        stderr: std::io::read_to_string(child.0.stderr.take().unwrap())
+            .unwrap()
+            .into_bytes(),
+    };
+    let report = effect_report(&out);
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     let observation = &report["intent"]["observation"];
     assert_eq!(
@@ -1203,7 +1219,6 @@ fn a_fleet_server_that_exits_at_once_refuses_at_once_with_its_own_line() {
         said.lines().rev().find(|l| !l.trim().is_empty()),
         "{observation}"
     );
-    assert!(elapsed < bound / 2, "{elapsed:?}: {observation}");
 }
 
 /// A server that stands without the fleet's session, as a user's tmux

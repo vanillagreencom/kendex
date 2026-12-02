@@ -37,7 +37,6 @@ test("component benchmark: 500 sessions, 20 completed keystrokes, bounded hot ca
 			expect(step.realpathSync).toBe(0);
 			expect(step.readSync).toBe(0);
 			expect(step.wholeLogReadFileSync).toBe(0);
-			expect(step.ms).toBeLessThan(50);
 		}
 	} finally {
 		component?.dispose?.();

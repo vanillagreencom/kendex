@@ -215,10 +215,43 @@ assert_contains "$TMP_ROOT/orphan.err" \
   "group-leader-missing: path=$ORPHAN_DIR/../../github/scripts/lib/group-leader.sh" \
   "the refusal names the prefix it could not find"
 
+# capture_under_guard LABEL GUARD COMMAND...: report guarded if the command's
+# output pipe is still held when the parent hang guard expires.
+# The capture has to be a COMMAND SUBSTITUTION — a survivor holding that pipe
+# open is the failure under test, and a file redirect would never show it.
+#
+# The bound is polled rather than delegated to `timeout`, which stock macOS
+# does not ship: borrowing the binary here would make this control fail with
+# "command not found" on the one platform it most needs to run.
+capture_under_guard() {
+  local label="$1" guard="$2" rc=0 end job stray
+  shift 2
+  : > "$TMP_ROOT/$label.ready"; : > "$TMP_ROOT/$label.kid"
+  CLI_READY_FILE="$TMP_ROOT/$label.ready" CLI_KID_FILE="$TMP_ROOT/$label.kid" \
+    bash -c 'rc=0; out=$("$@" < /dev/null) || rc=$?; printf %s "$out"; exit "$rc"' \
+    _ "$@" >"$TMP_ROOT/$label.out" 2>"$TMP_ROOT/$label.stderr" &
+  job=$!
+  end=$((SECONDS + guard))
+  while kill -0 "$job" 2>/dev/null; do
+    if [[ $SECONDS -ge $end ]]; then
+      kill -KILL "$job" 2>/dev/null || true
+      wait "$job" 2>/dev/null || true
+      # Release the tree the bound left behind: killing the capture does not
+      # reach the CLI's child, and it would otherwise hold on for its own life.
+      stray="$(cat < "$TMP_ROOT/$label.kid" 2>/dev/null || true)"
+      [[ -z "$stray" ]] || kill -KILL "$stray" 2>/dev/null || true
+      printf 'guarded'
+      return 0
+    fi
+    sleep 0.2
+  done
+  wait "$job" || rc=$?
+  printf '%s' "$rc"
+}
+
 echo "=== a per-CLI timeout takes the CLI's children with it ==="
 # The caller CAPTURES stdout, so a surviving grandchild holds that pipe open.
-# This measures the caller's wall time, not just the status: the defect was a
-# 2-second timeout returning after the child's full 600.
+# The caller must release that pipe while the child would otherwise still run.
 #
 # NEEDS A TIMEOUT BINARY, and stock macOS ships neither `timeout` nor
 # `gtimeout`. Without one the runtime says so and runs the CLI unbounded, so
@@ -229,19 +262,12 @@ echo "=== a per-CLI timeout takes the CLI's children with it ==="
 if ! command -v timeout >/dev/null 2>&1 && ! command -v gtimeout >/dev/null 2>&1; then
   printf 'SKIP: per-CLI timeout case needs timeout or gtimeout; this host has neither\n'
 else
-: > "$TMP_ROOT/tree.ready"; : > "$TMP_ROOT/tree.kid"
-start=$(date +%s)
-rc=0
-captured=$(CLI_READY_FILE="$TMP_ROOT/tree.ready" CLI_KID_FILE="$TMP_ROOT/tree.kid" \
-  SECOND_OPINION_CODEX_CMD=treeish-codex SECOND_OPINION_TIMEOUT=1 \
-  "$SECOND_OPINION" quick question --cwd "$TMP_ROOT/work" \
-  2> "$TMP_ROOT/tree.stderr") || rc=$?
-elapsed=$(( $(date +%s) - start ))
+rc="$(capture_under_guard tree 60 env SECOND_OPINION_CODEX_CMD=treeish-codex \
+  SECOND_OPINION_TIMEOUT=1 "$SECOND_OPINION" quick question --cwd "$TMP_ROOT/work")"
 kid="$(read_pid "$TMP_ROOT/tree.kid" "the timed-out CLI")"
 STRAYS+=("$kid")
-[[ $elapsed -lt 60 ]] \
-  || fail "the caller waited ${elapsed}s for a 1s timeout — a survivor held the pipe open"
-ok "the capturing caller returns promptly (${elapsed}s) after a 1s timeout"
+[[ $rc != guarded ]] || fail "a survivor held the timed-out caller's output pipe"
+ok "the capturing caller returns after timeout"
 await_gone "$kid" || fail "the CLI's child $kid survived the timeout"
 ok "the timeout took the CLI's child with it"
 [[ $rc -ne 0 ]] || fail "a timed-out CLI must not read as success"
@@ -253,19 +279,12 @@ echo "=== the CLI's leader exiting first does not end the teardown ==="
 # that forks, and a teardown probing the LEADER reads that as "the tree is
 # gone". It is not: the child still holds the captured pipe, which is the same
 # hang the per-CLI timeout above exists to prevent, one level down.
-: > "$TMP_ROOT/orphan.ready"; : > "$TMP_ROOT/orphan.kid"
-start=$(date +%s)
-rc=0
-captured=$(CLI_READY_FILE="$TMP_ROOT/orphan.ready" CLI_KID_FILE="$TMP_ROOT/orphan.kid" \
-  SECOND_OPINION_CODEX_CMD=orphan-codex SECOND_OPINION_TIMEOUT=600 \
-  "$SECOND_OPINION" quick question --cwd "$TMP_ROOT/work" \
-  2> "$TMP_ROOT/orphan.stderr") || rc=$?
-elapsed=$(( $(date +%s) - start ))
+rc="$(capture_under_guard orphan 60 env SECOND_OPINION_CODEX_CMD=orphan-codex \
+  SECOND_OPINION_TIMEOUT=600 "$SECOND_OPINION" quick question --cwd "$TMP_ROOT/work")"
 orphan_kid="$(read_pid "$TMP_ROOT/orphan.kid" "the orphan CLI")"
 STRAYS+=("$orphan_kid")
-[[ $elapsed -lt 60 ]] \
-  || fail "the capture waited ${elapsed}s after the CLI leader exited — the child held the pipe"
-ok "the capture returns (${elapsed}s) once the leader exits"
+[[ $rc != guarded ]] || fail "the child held the output pipe open after the CLI leader exited"
+ok "the capture returns once the leader exits"
 await_gone "$orphan_kid" \
   || fail "the CLI's surviving child $orphan_kid outlived the run"
 ok "the surviving child is torn down with the group"
@@ -283,50 +302,16 @@ cmp -s "$RUNTIME" "$LEADER_MUTANT" && fail "the leader-probe control mutated not
 grep -q 'process_group_alive() { kill -0 "$1" 2>/dev/null; }' "$LEADER_MUTANT" \
   || fail "the leader-probe control did not replace the group probe"
 ok "the leader-probe control probes the leader instead of the group"
-# capture_group_run <runtime> <label>: capture group-run's stdout under a hard
-# bound and report 124 if the capture was still held when the bound expired.
-# The capture has to be a COMMAND SUBSTITUTION — a survivor holding that pipe
-# open is the failure under test, and a file redirect would never show it.
-#
-# The bound is polled rather than delegated to `timeout`, which stock macOS
-# does not ship: borrowing the binary here would make this control fail with
-# "command not found" on the one platform it most needs to run.
-capture_group_run() { # RUNTIME LABEL -> "rc", 124 when the capture outran the bound
-  local runtime="$1" label="$2" rc=0 end job stray
-  : > "$TMP_ROOT/$label.ready"; : > "$TMP_ROOT/$label.kid"
-  CLI_READY_FILE="$TMP_ROOT/$label.ready" CLI_KID_FILE="$TMP_ROOT/$label.kid" \
-    bash -c 'out=$("$1" group-run "$2" orphan-codex < /dev/null); printf %s "$out" > "$3"' \
-    _ "$runtime" "$TMP_ROOT/$label.stderr" "$TMP_ROOT/$label.out" &
-  job=$!
-  # 3s: the shipped runtime releases the capture as soon as the orphan CLI's
-  # leader exits (0.2s in), and the leader-probe control never releases it at
-  # all, so anything above the leader's own life only lengthens the control.
-  end=$(($(date +%s) + 3))
-  while kill -0 "$job" 2>/dev/null; do
-    if [[ $(date +%s) -ge $end ]]; then
-      kill -KILL "$job" 2>/dev/null || true
-      wait "$job" 2>/dev/null || true
-      # Release the tree the bound left behind: killing the capture does not
-      # reach the CLI's child, and it would otherwise hold on for its own life.
-      stray="$(cat < "$TMP_ROOT/$label.kid" 2>/dev/null || true)"
-      [[ -z "$stray" ]] || kill -KILL "$stray" 2>/dev/null || true
-      printf '124'
-      return 0
-    fi
-    sleep 0.2
-  done
-  wait "$job" || rc=$?
-  printf '%s' "$rc"
-}
-real_rc="$(capture_group_run "$RUNTIME" ctl-real)"
+real_rc="$(capture_under_guard ctl-real 60 "$RUNTIME" group-run "$TMP_ROOT/ctl-real.clierr" orphan-codex)"
 real_kid="$(cat < "$TMP_ROOT/ctl-real.kid" 2>/dev/null || true)"
 STRAYS+=("$real_kid")
-[[ "$real_rc" != 124 ]] || fail "the shipped runtime held the capture open"
+[[ "$real_rc" != guarded ]] || fail "the shipped runtime held the capture open"
 ok "the shipped runtime releases the capture (rc=$real_rc)"
-mutant_rc="$(capture_group_run "$LEADER_MUTANT" ctl-mutant)"
+# The mutation leaves its fixture's output pipe held open.
+mutant_rc="$(capture_under_guard ctl-mutant 10 "$LEADER_MUTANT" group-run "$TMP_ROOT/ctl-mutant.clierr" orphan-codex)"
 mutant_kid="$(read_pid "$TMP_ROOT/ctl-mutant.kid" "the leader-probe control CLI")"
 STRAYS+=("$mutant_kid")
-[[ "$mutant_rc" == 124 ]] \
+[[ "$mutant_rc" == guarded ]] \
   || fail "the leader-probe control released the capture too (rc=$mutant_rc) — the case above proves nothing"
 ok "the leader-probe control holds the capture open, so the group probe is what releases it"
 kill -KILL "$mutant_kid" 2>/dev/null || true
