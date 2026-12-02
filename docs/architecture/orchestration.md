@@ -32,7 +32,9 @@ Review holds each rule that names no list, workflow or test.
 
 ## The canonical example
 
-Use the [keyed directive in `send_notice`](../../skills/orch/runtime/src/send.rs) as the example for a validation end notice. Orch records what it owes and mailbox deduplicates delivery. Agent-runtime wakes the idle pane with an instruction to read its mailbox. The receiving lane acknowledges the message after it records its answer.
+For a validation end notice to a lane without a session channel, use the [keyed mailbox directive in `send_notice`](../../skills/orch/runtime/src/send.rs). Orch records what it owes and mailbox deduplicates delivery. Agent-runtime wakes the idle pane with an instruction to read its mailbox. The [turn-end hook](../../skills/orch/runtime/src/turnend/mod.rs) acknowledges the lines after it writes and flushes the output carrying them. Failed output and [Copilot prompts](../../skills/orch/runtime/src/turnend/mail.rs) leave the lines unread. A caller that delivers context itself receives the acknowledgement command to run after delivery.
+
+For a lane with a session channel, use the keyed session send in the same sender. Reconcile repeated requests against its send record.
 
 ## Revisit when
 
