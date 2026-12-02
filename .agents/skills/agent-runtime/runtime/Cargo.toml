@@ -35,10 +35,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "ti
 # The reset a usage-limit banner names, resolved in the zone it names or the
 # runner's own, with the fall-back hour's two instants (`stop::reset`).
 jiff = "0.2"
-
-# proc_pidpath, the one call that names a running tmux server's program on
-# macOS (host/tmux.rs).
-[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
@@ -73,8 +69,8 @@ name = "stop"
 path = "../tests/rust/stop.rs"
 
 [lints.rust]
-# Denied, not forbidden, so the one FFI call macOS needs carries its own
-# allowance and SAFETY comment (host/tmux.rs, own_program).
+# Denied, not forbidden, so FFI sites carry their own allowances and
+# SAFETY comments.
 unsafe_code = "deny"
 
 [lints.clippy]
