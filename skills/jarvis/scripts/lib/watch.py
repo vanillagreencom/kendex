@@ -27,6 +27,7 @@ BATCH_KEY = "jarvis-"
 OWNER_WAIT_SECS = 600
 UNANSWERED_EVERY_SECS = 300
 FORWARD_EVERY_SECS = 60
+LOCAL_MAIL_EVERY_SECS = 10
 # A controller is live while its heartbeat is this recent. A restarted
 # controller that exits inside this window of its restart has not outlived
 # it, so that exit fails the restart rather than opening another.
@@ -651,6 +652,18 @@ def mailbox_readers(bash, roots):
     return [(root, common, reader[common][1] if isinstance(common, Path) else root) for root, common in resolved]
 
 
+def mailbox_stamp(common):
+    stamp = []
+    for name in ("to-lane.jsonl", "to-overseer.jsonl", "to-lane.cursor"):
+        try:
+            stat = (common / "tmp/lane-mail/overseer" / name).stat()
+            stamp.append((stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            # The periodic read owns error reporting and retries.
+            stamp.append(None)
+    return tuple(stamp)
+
+
 def mailbox_cursor(state, key, mailbox, own_lane):
     """The record of root key as the reader of mailbox, its cursors handed over from the last reader.
 
@@ -678,7 +691,7 @@ def mailbox_cursor(state, key, mailbox, own_lane):
 MailCandidate = namedtuple("MailCandidate", "root block binding peer_ref")
 
 
-def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=()):
+def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, stamps=None):
     """One pass over every root. A local home read adds each owner row it reads to delivered.
 
     A satellite is no fleet contact: it reads its own home alone, as a
@@ -703,6 +716,10 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
         # Its to-lane read takes owner rows alone, so it never replaces a
         # listed root's full read of a shared mailbox, nor takes its cursors.
         readers += mailbox_readers(bash, [(home, None)])
+    if stamps is not None:
+        # Sample before any reads so a write during acquisition still wakes the next poll.
+        stamps.update({common: mailbox_stamp(common) for root, common, reader in readers
+                       if reader == root and isinstance(common, Path)})
     for root, common, reader in readers:
         if reader != root:
             continue
@@ -779,13 +796,23 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
                     root_events.append((root, block) if peer_ref is None else (root, block, peer_ref))
             if len(boxes) > 1 or home_read:
-                receipts = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", "0", "--receipts"], root, operation="mailbox-receipts").split("\n")
-                _, cursor_read, lane_count, listed = mailbox_receipts(receipts)
+                # --after is a to-overseer position. The to-lane receipts stay complete.
+                after = next_root.get("to-overseer", {}).get("count", 0) if len(boxes) > 1 else prior.get("receipts_after", 0)
+                receipts = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", str(after),
+                                    "--receipts"], root, operation="mailbox-receipts").split("\n")
+                _, cursor_read, lane_count, directives = mailbox_receipts(receipts)
                 if cursor_read is None:
                     raise Failure("mailbox-read", "protocol", "receipts-missed", "receipts-missed")
-                unread = [row for row in listed if row[2] is not None and row[0] > cursor_read]
+                if len(boxes) == 1:
+                    header = mailbox_header(receipts[0])
+                    if header is None:
+                        raise Failure("mailbox-read", "protocol", "drain-header-unread", "drain-header-unread")
+                    next_root["receipts_after"] = header[0]
+                else:
+                    next_root.pop("receipts_after", None)
+                unread = [row for row in directives if row[2] is not None and row[0] > cursor_read]
                 if home_read:
-                    lines = {row[1]: row[0] for row in listed}
+                    lines = {row[1]: row[0] for row in directives}
                     drained = [batch for batch in batches if lines.get(batch, cursor_read + 1) <= cursor_read]
                     if drained:
                         next_root["drained"] = drained[-1]
@@ -862,8 +889,8 @@ def finalize_mail_pass(bash, home, side, states_and_events):
     return pass_output(side, state, events)
 
 
-def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=()):
-    candidates = mail_candidates(bash, home, side, cursor, delivered, satellite, marks, batches)
+def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, stamps=None):
+    candidates = mail_candidates(bash, home, side, cursor, delivered, satellite, marks, batches, stamps=stamps)
     return finalize_mail_pass(bash, home, side, candidates)
 
 
@@ -999,6 +1026,8 @@ class Watch:
         self.next_send = 0
         self.outcomes = {}
         self.mail_pending = {}
+        self.local_mail_stamps = {}
+        self.next_local_mail = 0
         # ("read" or "succession", future): one wall pass at a time, so a
         # succession in flight is never read for again.
         self.wall_pending = None
@@ -1904,14 +1933,15 @@ class Watch:
                     process.kill()
                 process.wait()
 
-    def acquire(self, now, side="local"):
+    def acquire(self, now, side="local", *, stamps=None):
         """One destination's pass, accepted independently by the loop thread."""
         destination = self.destination(side)
         try:
             delivered = []
             if destination.host is None:
                 output = mail_pass(self.bash, self.home, side, self.cursors.get(side, {}), delivered, self.satellite,
-                                   self.state.get("owed", {}).get(side, {}), [mark["id"] for mark in self.state.get("marks", [])])
+                                   self.state.get("owed", {}).get(side, {}), [mark["id"] for mark in self.state.get("marks", [])],
+                                   stamps=stamps)
             else:
                 output = remote_mail_pass(self.bash, self.home, destination, self.cursors.get(destination.key, {}),
                                           self.state.get("owed", {}).get(destination.key, {}))
@@ -2259,9 +2289,16 @@ class Watch:
             if side not in self.presence_pending and now >= self.next_presence.get(side, 0):
                 self.next_presence[side] = now + 120
                 self.presence_pending[side] = passes.submit(self.presence, side)
-        if pending.done():
-            self.tick(now, pending.result())
-            pending = passes.submit(self.acquire, now)
+        if pending is None or pending.done():
+            self.tick(now, pending.result() if pending is not None else [])
+            monotonic = time.monotonic()
+            pending = None
+            # The fallback covers topology changes, failed roots and age-based notices.
+            if monotonic >= self.next_local_mail or any(mailbox_stamp(path) != stamp
+                    for path, stamp in self.local_mail_stamps.items()):
+                self.next_local_mail = monotonic + LOCAL_MAIL_EVERY_SECS
+                self.local_mail_stamps = {}
+                pending = passes.submit(self.acquire, now, stamps=self.local_mail_stamps)
         else:
             self.batch(now)
         return pending
@@ -2427,9 +2464,9 @@ def main():
             # Slow SSH and mailbox reads cannot extend an already-started
             # settle. Only this thread appends results or commits batch state.
             with ThreadPoolExecutor(max_workers=2 * len(watch.destinations) + 4) as passes:
-                pending = passes.submit(watch.acquire, epoch())
+                pending = None
                 while True:
-                    pending = watch._poll(passes, pending, epoch())
+                    pending = watch._poll(passes, pending, int(time.time()))
                     time.sleep(1)
 
 
