@@ -99,7 +99,7 @@ Use single passes on a harness that wakes only when a background command exits. 
 
 A readable check with no valid single pass reports `lane-mail-check: wake=unarmed`. Stop a continuous follow before switching forms. Use a fresh reader directory and the same next unhandled line. If the check cannot read the relevant process evidence, it reports `lane-mail-check: wake-process=…` and continues the turn-end checks. Copilot surfaces the gap as a nonblocking warning on an otherwise passing turn.
 
-Without a live watch claim, Copilot checks the home settings for a waiter in its own process tree or a standing service outside the harness process trees. On other harnesses the check matches the home pattern across the host process table. Use a pattern specific to the home for a standing service, such as one that includes its absolute directory. A readable check with no match prints the configured start command. When neither a claim nor home settings cover the session, the turn end has no wake to check.
+Without a live watch claim, Copilot checks the home settings for a waiter in its own process tree or a standing service outside the harness process trees. On macOS, that standing service must have the hook's effective user ID. On other harnesses the check matches the home pattern across the host process table. Use a pattern specific to the home for a standing service, such as one that includes its absolute directory. A readable check with no match prints the configured start instruction. When neither a claim nor home settings cover the session, the turn end has no wake to check.
 
 Use the reader directory, link and cursor of § Reader directory, and save this follow as `[RUN_DIR]/follow.sh`:
 

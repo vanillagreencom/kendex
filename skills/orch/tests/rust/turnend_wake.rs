@@ -744,6 +744,35 @@ fn each_wake_gap_is_reported_under_its_key() {
     );
 }
 
+#[test]
+fn copilot_jarvis_warns_after_an_unjudged_mark_passes() {
+    let world = TurnWorld::new();
+    let (mut env, account) = copilot_on(&world, PANE);
+    let mut controller = world.controller(PANE, "copilot", &account, SESSION);
+    controller["seat"] = json!("jarvis");
+    world.plant_fleet(controller);
+    env.extend([
+        ("ORCH_WAKE_PROCESS".to_owned(), "watch-loop".to_owned()),
+        ("ORCH_HANDOFF_CONTEXT_PCT".to_owned(), "most".to_owned()),
+    ]);
+
+    let out = registered_stop(&world, &env, "copilot", None);
+    assert_eq!(out.code, 2, "{}", out.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.stdout).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        out.keyed(),
+        [
+            "wake-setting=ORCH_WAKE_START",
+            "setting-range=ORCH_HANDOFF_CONTEXT_PCT=most"
+        ],
+        "{}",
+        out.stderr,
+    );
+}
+
 /// The mailbox package's own reader, which the mail rows run.
 fn lane_mail() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../mailbox/scripts/lane-mail")

@@ -2367,7 +2367,10 @@ pub fn hook_in_harness(
 ) -> Command {
     let shell = root.join(harness);
     if !shell.exists() {
-        std::fs::copy("/bin/bash", &shell).unwrap();
+        // Copy in a child so a concurrent fixture's fork cannot inherit
+        // a write descriptor for the executable we are about to run.
+        let copied = program("cp").arg("/bin/bash").arg(&shell).output().unwrap();
+        assert!(copied.status.success(), "{}", stderr(&copied));
     }
     let (mode, path, log, cursor) = match waiter {
         Some(HookWaiter::Follow {

@@ -274,8 +274,19 @@ impl Turn {
         }
     }
 
-    /// The answer with the settings load's notices after its own stderr.
+    /// Encode the final hook answer after the judges finish using it.
     fn finish(&self, mut answer: Answer) -> Answer {
+        if answer.code == 0
+            && answer.stdout.is_empty()
+            && self.harness == Harness::Copilot
+            && self.arm == Some(Arm::Stop)
+            && self.wake.as_ref().is_some_and(|notice| notice.unjudged)
+        {
+            // Stop status 2 surfaces stderr. A neutral JSON object keeps
+            // the generated wrapper from supplying its empty-output denial.
+            answer.stdout = "{}\n".to_owned();
+            answer.code = 2;
+        }
         for line in &self.skipped {
             answer.stderr.push_str(line);
             answer.stderr.push('\n');
@@ -336,17 +347,6 @@ impl Turn {
     }
 
     fn pass(&mut self) -> Answer {
-        if self.harness == Harness::Copilot
-            && self.arm == Some(Arm::Stop)
-            && self.wake.as_ref().is_some_and(|notice| notice.unjudged)
-        {
-            // Copilot surfaces stderr for a Stop warning at status 2. The
-            // generated wrapper treats empty stdout at status 2 as a legacy
-            // denial, so return a neutral hook object.
-            let mut warning = self.said("{}\n");
-            warning.code = 2;
-            return warning;
-        }
         self.said("")
     }
 
