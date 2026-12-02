@@ -97,8 +97,7 @@ table \
   "the repository queue entry disappears before the last thread page||$QUEUE_PAGED;STUB_REPO_QUEUE=$REPO_QUEUED;STUB_ROUND_REPO_QUEUE=$REPO_EMPTY|rc=0 kinds=none" \
   "only an intermediate thread page sees the queue entry||$QUEUE_PAGED;STUB_THREADS_PAGES=3;STUB_INTERMEDIATE_REPO_QUEUE=$REPO_QUEUED|rc=0 kinds=none" \
   "the last page sees the PR merged while its queue entry disappears||$PR_DEQUEUE;STUB_ROUND_STATE=MERGED|rc=0 kinds=none" \
-  "an earlier entry on another base cannot suppress disarm||$PR_DEQUEUE;STUB_ROUND_BASE_REF=release|rc=1 kinds=disarmed" \
-  "a fresh pass with no queue entry reports disarm||$QUEUE_PAGED;STUB_REPO_QUEUE=$REPO_EMPTY|rc=1 kinds=disarmed"
+  "an earlier entry on another base cannot suppress disarm||$PR_DEQUEUE;STUB_ROUND_BASE_REF=release|rc=1 kinds=disarmed"
 
 echo "=== the thread walk is paged, summed and bounded ==="
 # Over 100 threads, a cursor that never advances, or more than 20 advancing

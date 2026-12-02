@@ -246,7 +246,7 @@ answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" -
            | if $ENV.STUB_ROUND_DECISION then .reviewDecision = opt($ENV.STUB_ROUND_DECISION) else . end
            | if $ENV.STUB_ROUND_QUEUED then
                .isInMergeQueue = ($ENV.STUB_ROUND_QUEUED == "true")
-               | .mergeQueueEntry = (if .isInMergeQueue then {position: 1} else null end)
+               | if .isInMergeQueue then . else .mergeQueueEntry = null end
              else . end
            | if $ENV.STUB_ROUND_BASE_REF then .baseRefName = $ENV.STUB_ROUND_BASE_REF else . end
            | if $ENV.STUB_ROUND_DROP then del(.[$ENV.STUB_ROUND_DROP]) else . end)} ) | from_entries)}}

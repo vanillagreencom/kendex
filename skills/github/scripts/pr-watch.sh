@@ -72,6 +72,9 @@ Attention kinds:
                      --admin is unarmed by design until its lane's direct
                      merge attempt, so for such a PR the line reports that
                      wait, not an eviction.
+                     If an earlier page in the pass saw the same head
+                     queued for the same base, the watcher defers the
+                     alert until the next pass.
   awaiting-stale     reviewDecision REVIEW_REQUIRED and the head has sat
                      unapproved longer than the quiet period
                      (PR_REVIEW_WAIT_SECS, default 900), counted from the
