@@ -1495,7 +1495,7 @@ class RootRelay:
                         question = ask.get("text", "").split("\n", 1)[0]
                         readback = ("Ask for a readback of the exact action before approving."
                                     if ask.get("reserved") or ask.get("draft") else "")
-                        tail = (link, deadline_clause(ask) if thread_ts is None else "", readback)
+                        tail = (link, deadline_clause(ask), readback)
                         written = " ".join(part for part in (header, question, *tail) if part) + conversation_link
                         text, body_arg = outbound(self.path, written)
                         if len(text) > MARKDOWN_LIMIT:
@@ -1726,35 +1726,40 @@ class RootRelay:
             self.confirm_presentation(envelope)
 
     def post_overdue(self, envelope: Dict) -> None:
-        """A reserved ask past its deadline, posted again in its thread once,
+        """A reserved ask past its deadline gets one reminder in its thread,
         under its own journal id so no later poll posts it again. If Slack
         deleted the thread, the reminder's thread takes over its binding."""
         ask_id = str(envelope["id"])
         reminder = dict(envelope, id=overdue_id(ask_id))
         thread_ts = self.state.post_thread(ask_id)
+        if thread_ts is not None:
+            text = f"{mention(self.binding)} This question is overdue and still waiting for your answer."
+            link = ask_issue(envelope)
+            if link:
+                text = f"{text} {link}"
+            if self._send(reminder, "overdue", text, thread_ts) is not None:
+                self._out(reminder, "overdue", "resolved", thread=thread_ts)
+            return
         header = f"{mention(self.binding)} Overdue, no default"
-        header = f"{header}:" if thread_ts is not None else f"{header}. Question from {envelope.get('from', 'overseer')}:"
+        header = f"{header}. Question from {envelope.get('from', 'overseer')}:"
         # A new thread may be the owner's first sight of the question, so it
         # gets the full presentation when it fits.
-        pieces: List[Union[str, Verbatim]] = (
-            [f"{header} {envelope.get('text', '')}"] if thread_ts is not None
-            else self.ask_pieces(envelope, header))
         binding = self.state.threads.get(self.state.by_envelope.get(ask_id, ""))
         established = (envelope.get("presentation") or {}).get("presenter") == self.presenter or (
             binding is not None and binding.presenter == self.presenter)
-        retained = thread_ts is None and (established or self.mail.retains_presentations())
+        retained = established or self.mail.retains_presentations()
         if retained and not envelope.get("presentation"):
             receipt = self.mail.present(ask_id, self.presenter)
             if receipt is None or receipt["presenter"] != self.presenter:
                 return
             envelope = dict(envelope, presentation={"presenter": self.presenter})
-        landed = self._send(reminder, "overdue", pieces, thread_ts, presentation=retained,
+        landed = self._send(reminder, "overdue", self.ask_pieces(envelope, header), None, presentation=retained,
                             ask_post=(envelope, header))
         if landed is None:
             return
         if retained:
             self.confirm_presentation(envelope)
-        self._out(reminder, "overdue", "resolved", thread=thread_ts or landed)
+        self._out(reminder, "overdue", "resolved", thread=landed)
 
     def post_notice(self, envelope: Dict, record: Optional[Dict] = None) -> None:
         """A notice, in its reference's thread when it has one. A forwarded

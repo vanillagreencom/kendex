@@ -307,9 +307,9 @@ if create_tracker_ask tracker-overflow-reminder '' "$LONG_TRACKER_ASK" --reserve
   if [ -n "$ASK_TS" ]; then
     past_deadline
     assert_eq "$(reminders)" 1 'an oversized reserved ask gets one reminder in its original thread'
-    assert_eq "$(sk_state ".messages.${CH}[] | select(.thread_ts == \"$ASK_TS\" and (.text | contains(\"Overdue, no default\"))) | .text")" \
-      "<@U001> <@U002> Overdue, no default: Approve action? $PROJECTED_LINK $READBACK" \
-      'the short in-thread reminder keeps the first line and item link'
+    assert_eq "$(sk_state ".messages.${CH}[] | select(.thread_ts == \"$ASK_TS\" and .user == \"UBOT\") | .text")" \
+      "<@U001> <@U002> This question is overdue and still waiting for your answer. $PROJECTED_LINK" \
+      'the one-line overdue reminder keeps the item link'
   else
     bad 'the oversized reserved ask opens a thread for the reminder'
   fi
@@ -479,7 +479,8 @@ reply_to_reminder
 sk_assert_red "$([ -n "$(reminder_ts)" ] && echo reminded)|$(answers_to_ask)" "reminded|1" \
   "control: without the rebind a reply to the replacement thread is no answer"
 
-sk_mutant reserved-short relay.py 'if thread_ts is not None\n' 'if True\n'
+sk_mutant reserved-short relay.py '"overdue", self\.ask_pieces\(envelope, header\), None, presentation=retained,' \
+  '"overdue", [envelope["text"]], None, presentation=retained,'
 reserved_ask control-short 30
 sk_ctl /_test/delete "{\"channel\":\"$CH\",\"ts\":\"$ASK_TS\"}" >/dev/null
 sk_poll "$ROOT"
