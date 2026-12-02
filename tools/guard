@@ -543,14 +543,14 @@ note_covers() { # ITEM PATH
 # The lanes --full runs. orch-runtime validate entry hands over what the
 # classifier and its docs reader answer over one range: DEV_VALIDATE_CLASS,
 # DEV_VALIDATE_DOCS_ONLY and the changed paths in the file DEV_VALIDATE_PATHS
-# names, the three inputs CI's changes job gives tools/ci-job-set. An unset
+# names. CI's changes job also forwards the hosted mixed render proof.
+# Local validation uses the ordinary file-reader rules. An unset
 # class is a run outside that runner, and runs every lane. So does a class
 # with an empty paths file: the runner's fallback when it could not read a
 # class, which it hands over as standard, docs-only false and no paths. Any
-# other class runs the lanes ci-job-set selects from those inputs, so
-# completion validation stands a lane down where the merge group's checks
-# do and nowhere else. A class ci-job-set does not know is refused;
-# any other selection failure is a finding, and every lane still runs. The
+# other class runs the lanes ci-job-set selects from the local inputs.
+# A class ci-job-set does not know is refused.
+# Any other selection failure is a finding, and every lane still runs. The
 # commit chain reads no class.
 #
 # The three are this run's and no one else's: they are read here and removed
@@ -572,9 +572,9 @@ if [ "$MODE" = full ] && [ -n "$validate_class" ]; then
     # The rows come from the output file alone; stderr, which repeats them,
     # is shown and read for a refusal's cause.
     selection_status=0
-    # The pull request's selection, which --event-parity holds equal to the
-    # merge group's: what CI runs in the group is what completion validation
-    # stands a lane down against.
+    # Read the pull-request projection with the local classifier inputs.
+    # Event parity compares projections over the same inputs. The hosted
+    # merge group can also supply a trusted mixed render proof.
     selection=$(CHANGE_CLASS="$validate_class" DOCS_ONLY="$validate_docs_only" EVENT=pull_request \
       CHANGED_PATHS="$selected_paths" GITHUB_OUTPUT="$selection_rows" "$TOOLS_DIR/ci-job-set" 2>&1) ||
       selection_status=$?

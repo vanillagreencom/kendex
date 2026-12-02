@@ -65,25 +65,6 @@ micro|.github/workflows/skill-tests.yml|true
 micro|tools/guard|true
 ROWS
 }
-catalog_rows "$JOB_SET"
-check "compiled catalog prose selects both jobs" 'catalog=true
-smoke=true' "$(catalog_bits "$(SELECT_IN="$READ_WORLD" selection trivial true docs/a.md)")"
-# Plant the inverse of the inputs rule. The assertions remain the same as the
-# positive table; the copy must fail at least one of them.
-reads_tools "$TMP/catalog"
-catalog_copy="$TMP/catalog/tools/ci-job-set"
-needle='  catalog_input && catalog=true'
-replacement='  catalog_input && catalog=false'
-[ "$(grep -cxF -- "$needle" "$JOB_SET")" -eq 1 ] || exit 1
-NEEDLE="$needle" REPLACEMENT="$replacement" awk '$0 == ENVIRON["NEEDLE"] { print ENVIRON["REPLACEMENT"]; next } { print }' "$JOB_SET" >"$catalog_copy"
-! cmp -s "$JOB_SET" "$catalog_copy" || exit 1
-chmod +x "$catalog_copy"
-if (PASS=0 FAIL=0; catalog_rows "$catalog_copy" >"$TMP/catalog-control-inputs"; [ "$FAIL" -eq 0 ]); then
-  bad "must-fail: inputs inverse leaves catalog selection green"
-else
-  ok "must-fail: inputs inverse fails catalog selection"
-fi
-
 # Skill text: a world where catalog_reads runs, from the checkout's layout
 # sources and its catalog_render_lint target, whose head commit edits each
 # file below in place since its base, adds one skill Markdown file and
@@ -109,6 +90,8 @@ skills/notes.md|Base prose.\n|Base prose.\nMore prose.\n
 skills/orch/SKILL.md|---\nname: orch\ndescription: a\nsummary: b\n---\nBody.\n|---\nname: orch\ndescription: c\nsummary: b\n---\nBody.\n
 skills/orch/README.md|Base prose.\n|Base prose.\nMore prose.\n
 skills/orch/references/r.md|Base prose.\n|Base prose.\nMore prose.\n
+.agents/skills/orch/references/r.md|Base prose.\n|Base prose.\nMore prose.\n
+.kendex-generated.json|[".agents/skills/orch/references/r.md"]\n|[".agents/skills/orch/references/r.md"]\n
 skills/orch/workflows/w.md|Base prose.\n|Base prose.\nMore prose.\n
 skills/orch/references/link.md|Prose.\n\nSee [doc](a.md).\n|Prose.\n\nSee [doc](b.md).\n
 skills/orch/references/url.md|Prose.\n\nSee https://example.com/a.\n|Prose.\n\nSee https://example.com/b.\n
@@ -136,6 +119,42 @@ printf 'New prose.\n' >"$TEXT_WORLD/skills/orch/references/new.md"
 text_git rm -q skills/orch/gone.md agents/gone.md
 text_git add -A
 text_git commit -q -m head
+
+paired_skill_text() { # SCRIPT
+  local source=skills/orch/references/r.md
+  local pair="$source"$'\n'".agents/$source"
+  check "measured skill prose with its tracked render keeps catalog" 'catalog=true
+smoke=false' "$(catalog_bits "$(SKILL_MARKDOWN_RENDER_PROOF=true CHANGE_BASE="$TEXT_BASE" SELECT_IN="$TEXT_WORLD" \
+    SELECT_WITH="$1" SELECT_EVENT=merge_group selection trivial true "$pair")")"
+  check "a trivial class without mixed render proof keeps ordinary catalog selection" 'catalog=false
+smoke=false' "$(catalog_bits "$(SKILL_MARKDOWN_RENDER_PROOF= CHANGE_BASE="$TEXT_BASE" SELECT_IN="$TEXT_WORLD" \
+    SELECT_WITH="$1" SELECT_EVENT=merge_group selection trivial true "$pair")")"
+}
+if [ "${1-}" = --paired-skill-text ]; then
+  paired_skill_text "$JOB_SET"
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+paired_skill_text "$JOB_SET"
+
+catalog_rows "$JOB_SET"
+check "compiled catalog prose selects both jobs" 'catalog=true
+smoke=true' "$(catalog_bits "$(SELECT_IN="$READ_WORLD" selection trivial true docs/a.md)")"
+# Plant the inverse of the inputs rule. The assertions remain the same as the
+# positive table; the copy must fail at least one of them.
+reads_tools "$TMP/catalog"
+catalog_copy="$TMP/catalog/tools/ci-job-set"
+needle='  catalog_input && catalog=true'
+replacement='  catalog_input && catalog=false'
+[ "$(grep -cxF -- "$needle" "$JOB_SET")" -eq 1 ] || exit 1
+NEEDLE="$needle" REPLACEMENT="$replacement" awk '$0 == ENVIRON["NEEDLE"] { print ENVIRON["REPLACEMENT"]; next } { print }' "$JOB_SET" >"$catalog_copy"
+! cmp -s "$JOB_SET" "$catalog_copy" || exit 1
+chmod +x "$catalog_copy"
+if (PASS=0 FAIL=0; catalog_rows "$catalog_copy" >"$TMP/catalog-control-inputs"; [ "$FAIL" -eq 0 ]); then
+  bad "must-fail: inputs inverse leaves catalog selection green"
+else
+  ok "must-fail: inputs inverse fails catalog selection"
+fi
 
 # BASE|PATHS|CATALOG, every row micro at the merge group; BASE `base` is
 # TEXT_BASE, `-` unset and `unread` a commit the world does not hold. Smoke

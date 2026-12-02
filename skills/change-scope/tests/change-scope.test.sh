@@ -960,33 +960,44 @@ skill_base="$(git -C "$repo" rev-parse HEAD)"
 commit_paths "$repo" 'Markdown edit in the skill and its render' skills/orch/SKILL.md .agents/skills/orch/SKILL.md
 git -C "$repo" branch skill-markdown
 commit_paths "$repo" 'an unrelated README edit' README.md
-while IFS='|' read -r label head capability failure want_flag want_class; do
+while IFS='|' read -r label head capability failure want_flag want_proof want_class; do
   set_verifier clean
   printf '%s\n' "$capability" >"$KENDEX_STUB_HELP"
   case "$failure" in
+    clean) echo 0 ;;
     record-trails) echo record-trails ;;
     *) echo 1 ;;
   esac >"$KENDEX_STUB_STATUS"
   document unchanged ok 0 | jq --arg failure "$failure" '
-    .clean = false
-    | if $failure == "byte-mismatch" then
+    if $failure == "clean" then .
+    elif $failure == "byte-mismatch" then
+      .clean = false |
       .failed = 1
       | .rows |= map(if .kind == "skill" then .state = "failed" else . end)
     else
-      .rows |= map(if .kind == "record" then .state = "record-trails" else . end)
+      .clean = false | .rows |= map(if .kind == "record" then .state = "record-trails" else . end)
     end' >"$KENDEX_STUB_LEDGER"
   skill_err="$(PATH="$stub_bin:$PATH" "$CHANGE_SCOPE" --repo "$repo" \
     --event merge_group --base "$skill_base" --head "$head" 2>&1 >/dev/null)"
-  assert_eq "$label classification" "$want_class" "$(sed -n 's/^class: //p' <<<"$skill_err")"
+  skill_class="$(sed -n '$s/^class: //p' <<<"$skill_err")"
+  assert_eq "$label classification" "$want_class" "${skill_class% skill-markdown-render-proof=true}"
+  assert_eq "$label mixed render proof" "$want_proof" \
+    "$(sed -n '$s/^class: class=trivial measured=true .* skill-markdown-render-proof=\(true\)$/\1/p' <<<"$skill_err")"
   assert_eq "$label switch" "$want_flag" \
     "$(grep -qF -- '--allow-record-trails' "$KENDEX_STUB_CALLS" && echo true || echo false)"
 done <<'SKILL_RECORD_ROWS'
-matching skill Markdown with a trailing record|skill-markdown|record-trails|record-trails|true|class=trivial measured=true cause=documentation-paths lines=1
-skill Markdown with a render byte mismatch|skill-markdown|record-trails|byte-mismatch|true|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
-matching skill Markdown with a setup failure absent from the rows|skill-markdown|record-trails|setup-failure|true|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
-matching skill Markdown on a verifier without the switch|skill-markdown|supported|record-trails|false|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
-matching skill Markdown beside an unrelated README edit|HEAD|record-trails|record-trails|false|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown with a trailing record|skill-markdown|record-trails|record-trails|true|true|class=trivial measured=true cause=documentation-paths lines=1
+matching skill Markdown with a current record|skill-markdown|supported|clean|false|true|class=trivial measured=true cause=documentation-paths lines=1
+skill Markdown with a render byte mismatch|skill-markdown|record-trails|byte-mismatch|true||class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown with a setup failure absent from the rows|skill-markdown|record-trails|setup-failure|true||class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown on a verifier without the switch|skill-markdown|supported|record-trails|false||class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown beside an unrelated README edit|HEAD|record-trails|record-trails|false||class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown and unrelated prose with a current record|HEAD|supported|clean|false||class=trivial measured=true cause=documentation-paths lines=2
 SKILL_RECORD_ROWS
+if [ "${1-}" = --skill-markdown-proof ]; then
+  report change-scope
+  exit
+fi
 
 # A class is never read from an author-writable field. The branch name and the
 # label say render; the diff says otherwise and the diff decides.

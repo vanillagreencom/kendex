@@ -74,6 +74,82 @@ step_field() { # WORKFLOW JOB ID_OR_NAME FIELD: an env expression, step/checkout
   '
 }
 
+focused_cargo_rows() {
+  local dir="$TMP/focused-cargo" test_case declaration_attribute render_name render_body scope status expected diagnostic
+  local render='engine::generated_paths::own_renders::the_committed_renders_are_the_bytes_this_checkout_renders'
+  local declaration='repo_effects::declaration::tests::every_shipped_declaration_reads_with_no_unknown_key'
+  mkdir -p "$dir"
+  step_field "$WORKFLOW" cargo-linux test run >"$dir/step.sh"
+  [ -s "$dir/step.sh" ] || { bad "cargo-linux test step is missing"; return; }
+  cat >"$dir/Cargo.toml" <<'TOML'
+[package]
+name = "kendex-core"
+version = "0.0.0"
+edition = "2021"
+[lib]
+path = "lib.rs"
+[workspace]
+TOML
+  (cd "$dir" && cargo generate-lockfile --offline)
+  for test_case in pass missing ignored fail ordinary; do
+    declaration_attribute="" render_name="${render##*::}" render_body="" scope=skill-markdown
+    expected=0 diagnostic=""
+    case "$test_case" in
+      missing) render_name=renamed_test; expected=1; diagnostic="$render" ;;
+      ignored) declaration_attribute='#[ignore]'; expected=1; diagnostic="$declaration" ;;
+      fail) render_body='panic!("test failure");'; expected=101 ;;
+      ordinary) scope="" ;;
+    esac
+    cat >"$dir/lib.rs" <<RUST
+mod engine {
+    mod generated_paths {
+        mod own_renders {
+            #[test]
+            fn $render_name() { $render_body }
+        }
+    }
+}
+mod repo_effects {
+    mod declaration {
+        mod tests {
+            #[test]
+            $declaration_attribute
+            fn ${declaration##*::}() {}
+        }
+    }
+}
+#[test]
+fn other_library_test() {}
+RUST
+    status=0
+    (cd "$dir" && CRATE=kendex-core CARGO_TEST_TARGETS=--lib CARGO_TEST_SCOPE="$scope" \
+      CARGO_TARGET_DIR="$dir/target" CARGO_NET_OFFLINE=true bash -e -o pipefail step.sh) \
+      >"$dir/$test_case.out" 2>&1 || status=$?
+    check "Linux Cargo test step: $test_case exit" "$expected" "$status"
+    if [ -n "$diagnostic" ]; then
+      check "Linux Cargo test step names the $test_case test" true \
+        "$(grep -qxF "Focused Cargo test did not pass: $diagnostic" "$dir/$test_case.out" && echo true || echo false)"
+    fi
+    case "$test_case" in
+      pass)
+        check "focused Cargo executes both named tests" 2 \
+          "$(grep -xcF -e "test $render ... ok" -e "test $declaration ... ok" "$dir/$test_case.out" || true)"
+        check "focused Cargo leaves out an unrelated library test" false \
+          "$(grep -qxF 'test other_library_test ... ok' "$dir/$test_case.out" && echo true || echo false)" ;;
+      ordinary)
+        check "ordinary Cargo executes an unrelated library test" true \
+          "$(grep -qxF 'test other_library_test ... ok' "$dir/$test_case.out" && echo true || echo false)" ;;
+    esac
+  done
+}
+
+focused_cargo_rows
+if [ "${1-}" = --focused-cargo ]; then
+  printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+
 # Cargo's warning policy runs the workflow step bodies. Compiler errors and
 # denied lints still block; GitHub reads the ::warning annotation for fmt.
 mkdir -p "$TMP/cargo-policy/bin"

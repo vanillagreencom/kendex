@@ -105,6 +105,14 @@ outputs:
       allowlist. false where that line is absent or reads anything else.
       Empty where the step failed; act on the literal true alone.
     value: ${{ steps.classify.outputs.quick }}
+  skill_markdown_render_proof:
+    description: >-
+      true where the classifier's closing measured-trivial record confirms
+      a passing mixed render proof for a range of skill Markdown and its
+      tracked renders. false for other successful classifier results,
+      including an older classifier without the proof. Empty if this step
+      fails before publishing outputs.
+    value: ${{ steps.classify.outputs.skill_markdown_render_proof }}
   docs_only:
     description: >-
       true where the shipped harness-only --mode docs accepts every changed
