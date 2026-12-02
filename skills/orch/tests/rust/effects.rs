@@ -15034,6 +15034,15 @@ fn launch_record_of(cwd: &Path) -> Value {
 /// nothing and the resolver reads the origin.
 const GH_REPO_VIEW: &str = "if [ \"$1 $2\" = 'repo view' ]; then\n  case \"$(git remote get-url origin 2>/dev/null)\" in https://github.com/*) exit 4 ;; esac\n  echo o/r; exit 0\nfi\n";
 
+/// The [`Confined`] world's `gh`, answering the resolver's `gh repo view`
+/// by `repo_view`: its token read takes `GH_TOKEN` first, else the login on
+/// the session bus.
+fn confined_gh(repo_view: &str) -> String {
+    format!(
+        "#!/bin/sh\nif [ \"$1 $2\" = \"auth token\" ]; then\n  if [ -n \"${{GH_TOKEN:-}}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n  if [ -S \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ]; then echo bus-login-token; exit 0; fi\n  echo 'no oauth token found for github.com' >&2; exit 1\nfi\n{repo_view}exit 4\n"
+    )
+}
+
 /// A harness stand-in that writes what the lane reaches into a probe file
 /// in its working directory, then runs `harness`: the display and the bus,
 /// a file made in each of `PROBE_SEATS`' folders, an append to each of
@@ -15086,12 +15095,7 @@ impl Confined {
         assert!(out.status.success(), "the display: {}", stderr(&out));
         let tools = root.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
-        write_executable(
-            &tools.join("gh"),
-            format!(
-                "#!/bin/sh\n# gh's token read: GH_TOKEN first, else the login on the session bus.\nif [ \"$1 $2\" = \"auth token\" ]; then\n  if [ -n \"${{GH_TOKEN:-}}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n  if [ -S \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ]; then echo bus-login-token; exit 0; fi\n  echo 'no oauth token found for github.com' >&2; exit 1\nfi\n{GH_REPO_VIEW}exit 4\n"
-            ),
-        );
+        write_executable(&tools.join("gh"), confined_gh(GH_REPO_VIEW));
         let probe = root.join("probe").join("claude");
         std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
         write_executable(&probe, probe_script(&stub("stub-confirm")));
@@ -16592,30 +16596,42 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
 /// its checkout's repository, with the bus it would read the operator's
 /// login over hidden and the folder of every repository's token out of
 /// reach. The lane's mail folder holds no copy of a login: the launch
-/// removes the one an earlier launch left and writes none. A lane whose own
-/// worktree configuration names another enrolled repository for its
-/// checkout's origin gets that repository's token no more than its own:
+/// removes the one an earlier launch left and writes none. The repository
+/// is the one `gh` names for the fleet's checkout, a rename of the one its
+/// origin names, and a lane's checkout sharing that origin launches. A lane
+/// whose own worktree configuration names another enrolled repository for
+/// its checkout's origin gets that repository's token no more than its own:
 /// the launch refuses, naming both.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() {
+    const RENAMED: &str = "o/renamed";
     let world = Confined::new();
-    let mail = world.runner.state_dir().join("tmp/lane-mail/KEN-G");
+    let tools = world.runner.tools.clone().unwrap();
+    write_executable(
+        &tools.join("gh"),
+        confined_gh(&format!(
+            "if [ \"$1 $2\" = 'repo view' ]; then echo {RENAMED}; exit 0; fi\n"
+        )),
+    );
+    plant_fleet_token(&world.dir.path().join("rt"), RENAMED);
+    let lane = world.linked_worktree("ken-g");
+    let mail = lane.join("tmp/lane-mail/KEN-G");
     std::fs::create_dir_all(&mail).unwrap();
     std::fs::write(mail.join("gh-token"), "bus-login-token\n").unwrap();
     world.probe_env(
         "PROBE_RUN",
         "[ -e \"$XDG_RUNTIME_DIR/fleet-worker\" ] && echo tokens=visible || echo tokens=hidden",
     );
-    let report = world.launch(&launch_request("KEN-G", world.runner.state_dir()));
+    let report = world.launch(&launch_request("KEN-G", &lane));
     assert_eq!(
         report["intent"]["observation"]["gh_token"], "handed",
         "{report}"
     );
-    let probe = world.probe("KEN-G", 1);
+    let probe = world.probe_in(&lane, "KEN-G", 1);
     assert!(probe.contains("bus=hidden"), "{probe}");
     assert!(probe.contains("tokens=hidden"), "{probe}");
-    assert!(probe.contains("gh=fleet-o-r\n"), "{probe}");
+    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
     assert!(!mail.join("gh-token").exists(), "the earlier copy is gone");
     for entry in std::fs::read_dir(&mail).unwrap() {
         let path = entry.unwrap().path();
@@ -16648,7 +16664,7 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     assert_eq!(observation["cause"], "repo-unresolved", "{report}");
     assert_eq!(observation["detail"], "checkout-names-another", "{report}");
-    assert_eq!(observation["repo"], FIXTURE_REPO, "{report}");
+    assert_eq!(observation["repo"], RENAMED, "{report}");
     assert_eq!(observation["checkout_repo"], FLEET_REPO, "{report}");
     assert_eq!(world.server.panes().len(), panes, "no window opened");
 }
