@@ -528,50 +528,57 @@ mod push {
             &repo.main,
             &["remote", "set-url", "origin", "../origin.git"],
         );
-        git(
-            &repo.wt,
-            &[
-                "config",
-                "--worktree",
-                "remote.origin.pushurl",
-                alternate.to_str().unwrap(),
-            ],
-        );
-
         let id = marked_round(&repo, &repo.head());
         let head = commit(&repo.wt, "feature", "round fix\n", "apply the round's fix");
         checkpoint_receipt(&repo, &id, &head);
         let reference = format!("refs/heads/recovery/ken-1-review-{id}");
-        let attempt = repo.wt.join("tmp/attempt.json");
-        let refused = program(worktree_cli())
-            .arg("push")
-            .arg(&repo.wt)
-            .args(["--checkpoint-ref", &reference, &head, "--record-attempt"])
-            .arg(&attempt)
-            .env("PATH", tool_path(&[&repo.root.join("bin")]))
-            .current_dir(&repo.wt)
-            .output()
-            .unwrap();
-        assert!(
-            refusal(&refused).starts_with(&format!("worktree-push-target-mismatch: {reference}"))
-        );
-        let stopped: Value = serde_json::from_slice(&fs::read(&attempt).unwrap()).unwrap();
-        assert_eq!(stopped["phase"], "preparing");
-        assert!(!stopped.as_object().unwrap().contains_key("repositories"));
-        for destination in [&origin, &alternate] {
-            assert!(
-                git(
-                    &repo.main,
-                    &["ls-remote", destination.to_str().unwrap(), &reference]
-                )
-                .is_empty()
-            );
+        let push_urls = ["remote", "get-url", "--push", "--all", "origin"];
+        let common_url = git(&repo.main, &push_urls);
+        let alternate_url = alternate.to_str().unwrap();
+        for (setting, value, url, key) in [
+            (
+                "remote.origin.pushurl",
+                alternate_url,
+                alternate_url,
+                "worktree-push-target-mismatch",
+            ),
+            (
+                "remote.origin.vcs",
+                "kendex-fixture-transport",
+                common_url.as_str(),
+                "worktree-push-checkpoint-transport-untrusted",
+            ),
+        ] {
+            git(&repo.wt, &["config", "--worktree", setting, value]);
+            assert_eq!(git(&repo.wt, &push_urls), url, "{setting}");
+            let attempt = repo.wt.join(format!("tmp/attempt-{setting}.json"));
+            let refused = program(worktree_cli())
+                .arg("push")
+                .arg(&repo.wt)
+                .args(["--checkpoint-ref", &reference, &head, "--record-attempt"])
+                .arg(&attempt)
+                .env("PATH", tool_path(&[&repo.root.join("bin")]))
+                .current_dir(&repo.wt)
+                .output()
+                .unwrap();
+            let line = refusal(&refused);
+            assert!(line.starts_with(&format!("{key}: {reference}")), "{line}");
+            let stopped: Value = serde_json::from_slice(&fs::read(&attempt).unwrap()).unwrap();
+            assert_eq!(stopped["phase"], "preparing");
+            assert!(!stopped.as_object().unwrap().contains_key("repositories"));
+            for destination in [&origin, &alternate] {
+                assert!(
+                    git(
+                        &repo.main,
+                        &["ls-remote", destination.to_str().unwrap(), &reference]
+                    )
+                    .is_empty(),
+                    "{setting} published to {}",
+                    destination.display(),
+                );
+            }
+            git(&repo.wt, &["config", "--worktree", "--unset", setting]);
         }
-
-        git(
-            &repo.wt,
-            &["config", "--worktree", "--unset", "remote.origin.pushurl"],
-        );
         let pushed = result(&repo.op(json!({
             "op": "record-push", "mode": "checkpoint", "worktree": repo.wt,
             "round": {"id": id, "head": head},

@@ -1636,6 +1636,39 @@ physical_push_urls() { # URLS
   done <<<"$1"
 }
 
+checkpoint_transport_config() { # CHECKOUT
+  local status=0
+  # These settings select the network route or its peer independently of
+  # the effective URL. Hash Git's NUL-delimited values without printing them.
+  git -C "$1" config --includes --null --get-regexp \
+    '^(core\.(gitproxy|sshcommand)|ssh\.variant|remote\.origin\.proxy|http\.(.*\.)?(proxy|curloptresolve|followredirects|sslverify|sslcainfo|sslcapath|pinnedpubkey|extraheader))$' ||
+    status=$?
+  [[ "$status" == 0 || "$status" == 1 ]]
+}
+
+checkpoint_transport_matches() { # WT REF
+  local status=0 trusted="" effective=""
+  # Unlike an origin URL, the remote's helper and receive-pack overrides
+  # have no counterpart in push-read-trusted's direct endpoint transport.
+  # https://github.com/git/git/blob/v2.56.1/transport.c
+  git -C "$1" config --includes --get-regexp '^remote\.origin\.(vcs|receivepack)$' >/dev/null ||
+    status=$?
+  if [[ "$status" == 0 ]]; then
+    worktree_message push-checkpoint-transport-untrusted "$2" "Origin configures a custom transport helper or receive-pack command." >&2
+    return 1
+  fi
+  if [[ "$status" != 1 ]] ||
+     ! trusted="$(checkpoint_transport_config "$PROJECT_ROOT" | git hash-object --stdin)" ||
+     ! effective="$(checkpoint_transport_config "$1" | git hash-object --stdin)"; then
+    worktree_message push-checkpoint-transport-unread "$2" "Could not read both checkouts' Git transport settings." >&2
+    return 1
+  fi
+  if [[ "$trusted" != "$effective" ]]; then
+    worktree_message push-checkpoint-transport-untrusted "$2" "The item checkout's Git transport settings differ from the common checkout's trusted settings." >&2
+    return 1
+  fi
+}
+
 checkpoint_push_urls() { # WT REF
   local wt="" trusted="" effective="" trusted_physical="" effective_physical=""
   if ! wt="$(canonical_existing_dir "$1")" ||
@@ -1648,12 +1681,16 @@ checkpoint_push_urls() { # WT REF
   # physical paths, then record the spelling push-read-trusted expects.
   if [[ "$trusted" != "$effective" ]]; then
     if ! trusted_physical="$(physical_push_urls "$trusted")" ||
-       ! effective_physical="$(physical_push_urls "$effective")" ||
-       [[ "$trusted_physical" != "$effective_physical" ]]; then
+       ! effective_physical="$(physical_push_urls "$effective")"; then
+      worktree_message push-checkpoint-destination-unread "$2" "Could not resolve a local origin push path." >&2
+      return 1
+    fi
+    if [[ "$trusted_physical" != "$effective_physical" ]]; then
       worktree_message push-target-mismatch "$2" "The item checkout's origin push destinations differ from the common checkout's trusted origin." >&2
       return 1
     fi
   fi
+  checkpoint_transport_matches "$wt" "$2" || return 1
   printf '%s\n' "$trusted"
 }
 
