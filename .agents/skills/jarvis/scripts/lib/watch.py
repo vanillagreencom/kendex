@@ -579,24 +579,6 @@ def mailbox_events(bash, root, box, after=0):
     return header, [json.loads(row) for row in lines[1:] if row]
 
 
-def mailbox_receipt_drain(bash, root, position):
-    for after in (position.get("count", 0), 0):
-        lines = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", str(after),
-                         "--receipts"], root, operation="mailbox-receipts").split("\n")
-        header = mailbox_header(lines[0])
-        if header is None:
-            raise Failure("mailbox-read", "protocol", "drain-header-unread", "drain-header-unread")
-        count, first = header
-        # The offset can hide damage in a replaced or truncated box. Check
-        # the header from this drain's snapshot before accepting its receipts.
-        if after and (count < after or first != position.get("first")):
-            continue
-        _, cursor, lane_count, directives = mailbox_receipts(lines)
-        if cursor is None:
-            raise Failure("mailbox-read", "protocol", "receipts-missed", "receipts-missed")
-        return {"count": count, "first": first}, cursor, lane_count, directives
-
-
 def mailbox_peer_asks(bash, home):
     # lane-mail peer ask records the same ID in the sender's outbox and the
     # recipient's inbox. A peer answer names that ID in re.
@@ -817,16 +799,13 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
                     root_events.append((root, block) if peer_ref is None else (root, block, peer_ref))
             if len(boxes) > 1 or home_read:
-                # --after is a to-overseer position. The to-lane receipts stay complete.
-                position = next_root.get("to-overseer", {}) if len(boxes) > 1 else prior.get("receipts_after", {})
-                header, cursor_read, lane_count, directives = mailbox_receipt_drain(bash, root, position)
-                if len(boxes) == 1:
-                    next_root["receipts_after"] = header
-                else:
-                    next_root.pop("receipts_after", None)
-                unread = [row for row in directives if row[2] is not None and row[0] > cursor_read]
+                receipts = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", "0", "--receipts"], root, operation="mailbox-receipts").split("\n")
+                _, cursor_read, lane_count, listed = mailbox_receipts(receipts)
+                if cursor_read is None:
+                    raise Failure("mailbox-read", "protocol", "receipts-missed", "receipts-missed")
+                unread = [row for row in listed if row[2] is not None and row[0] > cursor_read]
                 if home_read:
-                    lines = {row[1]: row[0] for row in directives}
+                    lines = {row[1]: row[0] for row in listed}
                     drained = [batch for batch in batches if lines.get(batch, cursor_read + 1) <= cursor_read]
                     if drained:
                         next_root["drained"] = drained[-1]

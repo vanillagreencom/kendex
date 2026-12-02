@@ -19,7 +19,7 @@ import tempfile
 import time
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 from fixtures.runtime_cache import AGENT_RUNTIME_CACHE
 from mail_world import KENDEX, control_account, entry, listing, make_project, materialize_project
@@ -832,49 +832,54 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                     pending = watch._poll(Inline(), pending, seconds)
                 return calls.read_text().splitlines()[len(before):]
 
-            initial = poll(0)
-            self.assertIn(f"{self.peer} drain --item overseer --after 1 --receipts", initial)
-            self.assertIn(f"{self.home} drain --item overseer --after 0 --receipts", initial)
+            def assert_acquired(seconds):
+                drains = [command for command in poll(seconds) if command.endswith(" --receipts")]
+                with self.subTest(poll=seconds):
+                    self.assertCountEqual(drains, [f"{root} drain --item overseer --after 0 --receipts"
+                                                   for root in (self.peer, self.home)])
+
+            assert_acquired(0)
             for seconds in (1, 2):
                 self.assertEqual(poll(seconds), [])
 
             self.mail(self.peer, "notice", "after the first poll", "--to", "owner")
-            changed = poll(3)
-            self.assertIn(f"{self.peer} drain --item overseer --after 2 --receipts", changed)
-            self.assertIn(f"{self.home} drain --item overseer --after 1 --receipts", changed)
+            assert_acquired(3)
             self.assertEqual(poll(4), [])
             self.assertIn("\nafter the first poll\n", watch.log.read_text())
 
             self.owner_note("new input for the home inbox")
-            self.assertIn(f"{self.home} drain --item overseer --after 1 --receipts", poll(6))
+            assert_acquired(6)
             receipt = self.command([*ack, "2"])
             self.assertEqual(receipt.returncode, 0, receipt.stderr)
             self.assertEqual(cursor_file.stat().st_size, baseline.st_size)
             self.assertNotEqual(cursor_file.stat().st_mtime_ns, baseline.st_mtime_ns)
-            self.assertIn(f"{self.home} drain --item overseer --after 1 --receipts", poll(7))
+            assert_acquired(7)
             for seconds in (8, 9, 16):
                 self.assertEqual(poll(seconds), [])
-            self.assertIn(f"{self.peer} drain --item overseer --after 2 --receipts", poll(17))
+            assert_acquired(17)
 
     def test_watch_loop_reads_python_clock_and_sleeps_until_idle_deadline(self):
         args = ["watch.py", "loop", "--home", str(self.home), "--bash", BASH]
         env = self.env | {"JARVIS_LOG_DIR": self.settings["JARVIS_LOG_DIR"]}
+        clock = Mock(spec=time)
+        clock.time.return_value = 1800000000.75
+        clock.monotonic.return_value = 9.75
+        clock.sleep.side_effect = StopIteration
+
         def idle_poll(watch, passes, pending, now):
             watch.next_local_mail = 10
 
         cwd = Path.cwd()
         try:
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", args), \
-                    patch.object(self.module.time, "time", return_value=1800000000.75), \
-                    patch.object(self.module.time, "monotonic", return_value=9.75), \
-                    patch.object(self.module.Watch, "_poll", autospec=True, side_effect=idle_poll) as poll, \
-                    patch.object(self.module.time, "sleep", side_effect=StopIteration) as sleep:
+                    patch.object(self.module, "time", clock), \
+                    patch.object(self.module.Watch, "_poll", autospec=True, side_effect=idle_poll) as poll:
                 with self.assertRaises(StopIteration):
                     self.module.main()
         finally:
             os.chdir(cwd)
         self.assertEqual(poll.call_args.args[-1], 1800000000)
-        sleep.assert_called_once_with(0.25)
+        clock.sleep.assert_called_once_with(0.25)
 
     def test_answered_overseer_notes_leave_the_unread_count(self):
         oldest = self.mail(self.peer, "send", "first note", "--directive")
@@ -1200,29 +1205,6 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         self.assertIn("next owner event", output)
         for box in ("to-lane", "to-overseer"):
             self.assertGreater(recovered[str(self.peer)][box]["count"], prior[str(self.peer)][box]["count"])
-
-    def test_unlisted_home_revalidates_receipts_after_outbox_restore(self):
-        self.registry.write_text(listing(self.peer))
-        for text in ("first notice", "second notice", "third notice"):
-            self.mail(self.home, "notice", text, "--to", "owner")
-        _, prior = self.read_pass()
-        box = self.home / "tmp/lane-mail/overseer/to-overseer.jsonl"
-        first, second, third = box.read_bytes().splitlines(keepends=True)
-        # Legacy lane-mail closed a killed writer's partial envelope with a bare newline.
-        damaged = b'{"id":"interrupted","kind":"notice"\n'
-        for name, restored, line in (("same count, new first ID", damaged + second + third, 1),
-                                      ("smaller count, same first ID", first + damaged, 2)):
-            with self.subTest(restore=name):
-                box.write_bytes(restored)
-                output, failed = self.read_pass(prior)
-                saved = prior[str(self.home)]
-                record = failed[str(self.home)]
-                self.assertIn("EVENT root-unreachable", output)
-                self.assertEqual(record["cause"]["key"][0], "mailbox-receipts")
-                self.assertEqual(record["cause"]["detail"].splitlines()[0],
-                                 f"lane-mail: envelope-invalid path={box} line={line}")
-                self.assertEqual(record["receipts_after"], saved["receipts_after"])
-                self.assertEqual(record["to-lane"], saved["to-lane"])
 
     def test_owner_notice_marks_follow_the_sessions_drain(self):
         """to-overseer.seen takes only a count a delivered pass read, once the home's drain passes its batch."""
