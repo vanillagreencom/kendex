@@ -41,7 +41,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_runtime::process::{self, Identity};
+use agent_runtime::process::{self, CommandLine, Identity};
 use agent_runtime::reading::Reading;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -594,7 +594,6 @@ pub(crate) enum SinglePassMiss {
     Shell,
     Cursor,
     LogIdentity,
-    ScriptUnreadable,
     RecipeMismatch,
 }
 
@@ -607,7 +606,6 @@ impl SinglePassMiss {
             Self::Shell => "shell",
             Self::Cursor => "cursor",
             Self::LogIdentity => "log-identity",
-            Self::ScriptUnreadable => "script-unreadable",
             Self::RecipeMismatch => "recipe-mismatch",
         }
     }
@@ -624,24 +622,67 @@ impl Follow {
         &self,
         body: &str,
     ) -> std::result::Result<SinglePass, String> {
+        // The detached duty has no hook session tree. Its host-wide
+        // inventory contributes readable argv, and the strict matcher
+        // still reports an unreadable file for a matching candidate.
+        let own = std::process::id();
+        let lines = process::command_lines().map_err(|error| error.cause.to_owned())?;
+        let candidates = lines.into_iter().filter_map(|(pid, words)| {
+            (pid != own).then_some((pid, CommandLine::Arguments(words)))
+        });
+        self.single_pass_in(body, candidates)
+    }
+
+    pub(crate) fn single_pass_in(
+        &self,
+        body: &str,
+        lines: impl IntoIterator<Item = (u32, CommandLine)>,
+    ) -> std::result::Result<SinglePass, String> {
         let Some(pattern) = &self.pattern else {
             return Ok(SinglePass::Unarmed(SinglePassMiss::NoWaiterPattern));
         };
         let mut best_miss = SinglePassMiss::NoWaiterArgv;
-        let running =
-            running_matching(
-                |line| match single_pass_start(pattern, &self.log, body, line) {
-                    Ok(start) => Some(start),
-                    Err(miss) => {
-                        best_miss = best_miss.max(miss);
-                        None
-                    }
-                },
-            )?;
-        Ok(match running {
-            Some(start) => SinglePass::Running(start),
-            None => SinglePass::Unarmed(best_miss),
-        })
+        let running = scan_waiters(lines, |line| {
+            match single_pass_start(pattern, &self.log, body, line) {
+                Ok(start) => Ok(Some(start)),
+                Err(CandidateError::Miss(miss)) => {
+                    best_miss = best_miss.max(miss);
+                    Ok(None)
+                }
+                Err(CandidateError::Unreadable(cause)) => Err(cause),
+            }
+        })?;
+        Ok(running.map_or(SinglePass::Unarmed(best_miss), SinglePass::Running))
+    }
+}
+
+/// One readable match establishes a wake. The check needs a whole reading
+/// before it can say no eligible waiter runs.
+fn scan_waiters(
+    lines: impl IntoIterator<Item = (u32, CommandLine)>,
+    mut inspect: impl FnMut(&str) -> std::result::Result<Option<u64>, String>,
+) -> std::result::Result<Option<u64>, String> {
+    let mut unreadable = None;
+    let mut running: Option<u64> = None;
+    for (pid, line) in lines {
+        let observed = match line {
+            CommandLine::Arguments(words) => inspect(&words.join(" ")),
+            CommandLine::Empty => Err(format!("process {pid} has no readable arguments")),
+            CommandLine::Unreadable(error) => Err(format!("read process {pid} arguments: {error}")),
+        };
+        match observed {
+            Ok(Some(start)) => {
+                running = Some(running.map_or(start, |previous| previous.min(start)))
+            }
+            Ok(None) => {}
+            Err(cause) => {
+                unreadable.get_or_insert(cause);
+            }
+        }
+    }
+    match (running, unreadable) {
+        (None, Some(cause)) => Err(cause),
+        (observed, _) => Ok(observed),
     }
 }
 
@@ -679,12 +720,23 @@ pub(crate) fn single_pass_recipe(path: &Path) -> agent_runtime::Result<String> {
         })
 }
 
+enum CandidateError {
+    Miss(SinglePassMiss),
+    Unreadable(String),
+}
+
+impl From<SinglePassMiss> for CandidateError {
+    fn from(miss: SinglePassMiss) -> Self {
+        Self::Miss(miss)
+    }
+}
+
 fn single_pass_start(
     pattern: &Regex,
     claimed_log: &Path,
     body: &str,
     line: &str,
-) -> std::result::Result<u64, SinglePassMiss> {
+) -> std::result::Result<u64, CandidateError> {
     use SinglePassMiss::*;
 
     let (shell, args) = line.split_once(' ').ok_or(NoWaiterArgv)?;
@@ -700,7 +752,7 @@ fn single_pass_start(
         .and_then(|rest| rest.strip_prefix(' '))
         .ok_or(ScriptPath)?;
     if Path::new(shell).file_name().and_then(|name| name.to_str()) != Some("sh") {
-        return Err(Shell);
+        return Err(Shell.into());
     }
     let cursor = args
         .strip_prefix(log)
@@ -708,29 +760,44 @@ fn single_pass_start(
         .and_then(|word| word.parse::<u64>().ok())
         .filter(|n| *n > 0)
         .ok_or(Cursor)?;
-    if !same_file(Path::new(log), claimed_log) {
-        return Err(LogIdentity);
+    let identity = |path: &Path| {
+        file_identity(path).map_err(|error| {
+            CandidateError::Unreadable(format!("read {}: {error}", path.display()))
+        })
+    };
+    if identity(Path::new(log))? != identity(claimed_log)? {
+        return Err(LogIdentity.into());
     }
     // The optional final newline is the only permitted difference from the
     // published script. Read one extra byte to detect longer replacements.
     let limit = body.len() as u64 + 2;
-    let meta = std::fs::metadata(&script).map_err(|_| ScriptUnreadable)?;
+    let unreadable = |error: std::io::Error| {
+        CandidateError::Unreadable(format!("read {}: {error}", script.display()))
+    };
+    let meta = std::fs::metadata(&script).map_err(unreadable)?;
     if !meta.is_file() {
-        return Err(ScriptUnreadable);
+        return Err(CandidateError::Unreadable(format!(
+            "read {}: script is not a regular file",
+            script.display()
+        )));
     }
     if meta.len() >= limit {
-        return Err(RecipeMismatch);
+        return Err(RecipeMismatch.into());
     }
     let mut actual = Vec::new();
     std::fs::File::open(&script)
-        .map_err(|_| ScriptUnreadable)?
+        .map_err(unreadable)?
         .take(limit)
         .read_to_end(&mut actual)
-        .map_err(|_| ScriptUnreadable)?;
+        .map_err(unreadable)?;
     if actual.strip_suffix(b"\n").unwrap_or(&actual) != body.as_bytes() {
-        return Err(RecipeMismatch);
+        return Err(RecipeMismatch.into());
     }
     Ok(cursor)
+}
+
+fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
 }
 
 /// The waiter of a live claim working in `cwd`: `follow.sh` on the
@@ -739,15 +806,7 @@ fn single_pass_start(
 /// own `log`, linked there first.
 pub(crate) fn waiter(cwd: &Path, origin: &str, log: &Path) -> Follow {
     if origin != "succession" {
-        let pattern = format!(
-            "follow[.]sh {}/tmp/waiter[.][^/]*/watch[.]log",
-            regex::escape(&cwd.display().to_string())
-        );
-        return Follow {
-            pattern: Regex::new(&pattern).ok(),
-            start: FOLLOW.to_owned(),
-            log: log.to_path_buf(),
-        };
+        return pass_waiter(cwd, origin, log);
     }
     let alternatives: Vec<String> = std::fs::read_dir(cwd.join("tmp"))
         .into_iter()
@@ -773,12 +832,27 @@ pub(crate) fn waiter(cwd: &Path, origin: &str, log: &Path) -> Follow {
     }
 }
 
+/// The waiter pattern before resolving its log link. The strict Copilot
+/// matcher resolves each candidate's link and can report a failed read.
+pub(crate) fn pass_waiter(cwd: &Path, origin: &str, log: &Path) -> Follow {
+    let pattern = format!(
+        "follow[.]sh {}/tmp/waiter[.][^/]*/watch[.]log",
+        regex::escape(&cwd.display().to_string())
+    );
+    Follow {
+        pattern: Regex::new(&pattern).ok(),
+        start: if origin == "succession" {
+            linked_start(log)
+        } else {
+            FOLLOW.to_owned()
+        },
+        log: log.to_path_buf(),
+    }
+}
+
 /// Whether `a` and `b` name one file, links followed.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
+    file_identity(a).is_ok_and(|a| file_identity(b).is_ok_and(|b| a == b))
 }
 
 /// The start line of the waiter a process other than this one runs, by a
@@ -788,14 +862,23 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 /// is the cause. A follow given no number hands the session no line, so it
 /// says nothing of what was consumed and reads as line 1.
 pub(crate) fn running(pattern: &Regex) -> std::result::Result<Option<u64>, String> {
-    running_matching(|line| {
-        let matched = pattern.find(line)?;
-        let start = line[matched.end()..]
-            .split_whitespace()
-            .next()
-            .and_then(|word| word.parse().ok());
-        Some(start.unwrap_or(1))
-    })
+    running_matching(|line| matched_start(pattern, line))
+}
+
+pub(crate) fn running_in(
+    pattern: &Regex,
+    lines: impl IntoIterator<Item = (u32, CommandLine)>,
+) -> std::result::Result<Option<u64>, String> {
+    scan_waiters(lines, |line| Ok(matched_start(pattern, line)))
+}
+
+fn matched_start(pattern: &Regex, line: &str) -> Option<u64> {
+    let matched = pattern.find(line)?;
+    let start = line[matched.end()..]
+        .split_whitespace()
+        .next()
+        .and_then(|word| word.parse().ok());
+    Some(start.unwrap_or(1))
 }
 
 fn running_matching(
@@ -813,6 +896,31 @@ fn running_matching(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_waiter_requires_readable_candidate_arguments() {
+        let pattern = Regex::new("[f]leet-ops/scripts/vm-wake").unwrap();
+        let unreadable = || {
+            (
+                7,
+                CommandLine::Unreadable(std::io::Error::from(ErrorKind::PermissionDenied)),
+            )
+        };
+        let unrelated = || (8, CommandLine::Arguments(vec!["sleep".to_owned()]));
+        let waiter = || {
+            (
+                9,
+                CommandLine::Arguments(vec![
+                    "bash".to_owned(),
+                    "skills/fleet-ops/scripts/vm-wake".to_owned(),
+                ]),
+            )
+        };
+        assert_eq!(running_in(&pattern, [unrelated()]), Ok(None));
+        assert!(running_in(&pattern, [unreadable(), unrelated()]).is_err());
+        assert!(running_in(&pattern, [(7, CommandLine::Empty)]).is_err());
+        assert_eq!(running_in(&pattern, [unreadable(), waiter()]), Ok(Some(1)));
+    }
 
     /// The record is read whole: a record naming another state file or no
     /// pid is no claim, and a record of this state naming a pid with no

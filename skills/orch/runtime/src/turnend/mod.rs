@@ -226,7 +226,7 @@ struct Turn {
     notice: Option<Box<controller::Notice>>,
     /// The wake check's notice, said on stderr where it was found and
     /// carried into a later refusal's text.
-    wake: Option<String>,
+    wake: Option<wake::Notice>,
     /// The settings load's notices, said once each after the answer's own
     /// lines, so a harness reads the keyed line first.
     skipped: Vec<String>,
@@ -274,8 +274,19 @@ impl Turn {
         }
     }
 
-    /// The answer with the settings load's notices after its own stderr.
+    /// Encode the final hook answer after the judges finish using it.
     fn finish(&self, mut answer: Answer) -> Answer {
+        if answer.code == 0
+            && answer.stdout.is_empty()
+            && self.harness == Harness::Copilot
+            && self.arm == Some(Arm::Stop)
+            && self.wake.as_ref().is_some_and(|notice| notice.unjudged)
+        {
+            // Stop status 2 surfaces stderr. A neutral JSON object keeps
+            // the generated wrapper from supplying its empty-output denial.
+            answer.stdout = "{}\n".to_owned();
+            answer.code = 2;
+        }
         for line in &self.skipped {
             answer.stderr.push_str(line);
             answer.stderr.push('\n');
@@ -309,7 +320,7 @@ impl Turn {
         // The wake's notice already stands on stderr; a harness that reads
         // the refusal from stdout is handed it there too.
         let shaped = match &self.wake {
-            Some(wake) => format!("{text}\n{wake}"),
+            Some(wake) => format!("{text}\n{}", wake.text),
             None => text.clone(),
         };
         let (stdout, code) = answer::refusal(self.harness, self.arm.as_ref(), &shaped);

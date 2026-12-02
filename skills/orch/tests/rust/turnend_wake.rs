@@ -42,6 +42,303 @@ fn turn_end(
     world.turn(&world.checkout, harness, &[], &payload.to_string(), env)
 }
 
+fn copilot_turn(
+    world: &TurnWorld,
+    env: &[(String, String)],
+    waiter: Option<HookWaiter<'_>>,
+) -> TurnOut {
+    let command = hook_in_harness(&world.root, "copilot", isolated(), waiter, None);
+    let payload = json!({ "sessionId": SESSION });
+    world.turn_with(
+        command,
+        &world.checkout,
+        "copilot",
+        &[],
+        &payload.to_string(),
+        env,
+    )
+}
+
+/// Exercise the command GitHub loads from the registered agentStop entry.
+/// The fixture launcher forwards directly to this build of the real runtime.
+fn registered_stop(
+    world: &TurnWorld,
+    env: &[(String, String)],
+    harness: &str,
+    waiter: Option<HookWaiter<'_>>,
+) -> TurnOut {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let hooks = world.checkout.join(".github/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let config = fs::read_to_string(source.join(".github/hooks/lane-mail-check.json")).unwrap();
+    fs::write(hooks.join("lane-mail-check.json"), &config).unwrap();
+    fs::copy(
+        source.join(".github/hooks/lane-mail-check.sh"),
+        hooks.join("lane-mail-check.sh"),
+    )
+    .unwrap();
+    let skills = world.checkout.join(".agents/skills");
+    let launcher = skills.join("orch/scripts/orch-runtime");
+    let reader = skills.join("mailbox/scripts/lane-mail");
+    fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    fs::create_dir_all(reader.parent().unwrap()).unwrap();
+    if !reader.exists() {
+        std::os::unix::fs::symlink(lane_mail().canonicalize().unwrap(), reader).unwrap();
+    }
+    let binary = agent_runtime::launch::shell_quote(binary().to_str().unwrap());
+    write_executable(
+        &launcher,
+        format!(
+            "#!/bin/bash\n# orch-runtime: hook-entry-no-build\nexec {binary} --no-private-env \"$@\"\n"
+        ),
+    );
+    let config: Value = serde_json::from_str(&config).unwrap();
+    let mut registered = program("/bin/bash");
+    registered.args([
+        "-c",
+        config["hooks"]["agentStop"][0]["bash"].as_str().unwrap(),
+    ]);
+    let command = hook_in_harness(&world.root, harness, registered, waiter, None);
+    let payload = json!({ "sessionId": SESSION });
+    world.run_hook(command, &world.checkout, &payload.to_string(), env)
+}
+
+const WATCH_GUIDE: &str = include_str!("../../references/watch-delivery.md");
+
+fn install_watch_guide(cwd: &Path) {
+    let guide = cwd.join(".agents/skills/orch/references/watch-delivery.md");
+    fs::create_dir_all(guide.parent().unwrap()).unwrap();
+    fs::write(guide, WATCH_GUIDE).unwrap();
+}
+
+#[test]
+fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
+    let documented = WATCH_GUIDE
+        .split_once("\n## Single passes\n")
+        .unwrap()
+        .1
+        .split_once("\n```sh\n")
+        .unwrap()
+        .1
+        .split_once("\n```\n")
+        .unwrap()
+        .0;
+    let world = TurnWorld::new();
+    let (env, account) = copilot_on(&world, PANE);
+    world.plant_fleet(world.controller(PANE, "copilot", &account, SESSION));
+    let watch = Owned::sleep();
+    let cwd = live_claim(&world, &watch);
+    install_watch_guide(&cwd);
+    let claimed_log = world.fleet_path().with_file_name("oversee-watch.log");
+    let other_log = world.root.join("other.log");
+    for log in [&claimed_log, &other_log] {
+        fs::write(log, "").unwrap();
+    }
+    let documented_newline = format!("{documented}\n");
+    let cases = [
+        ("absent", None, &claimed_log, Some("no-waiter-argv")),
+        (
+            "continuous",
+            Some("while :; do sleep 1; done\n"),
+            &claimed_log,
+            Some("recipe-mismatch"),
+        ),
+        (
+            "other-log",
+            Some(documented),
+            &other_log,
+            Some("log-identity"),
+        ),
+        (
+            "claimed-log",
+            Some(documented_newline.as_str()),
+            &claimed_log,
+            None,
+        ),
+        ("no-final-newline", Some(documented), &claimed_log, None),
+        (
+            "foreign-session",
+            Some(documented),
+            &claimed_log,
+            Some("no-waiter-argv"),
+        ),
+    ];
+    for (case, body, log, miss) in cases {
+        let dir = cwd.join("tmp").join(format!("waiter.{case}"));
+        let script = dir.join("follow.sh");
+        let linked = dir.join("watch.log");
+        let log_arg = linked.to_str().unwrap();
+        if let Some(body) = body {
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(log, &linked).unwrap();
+            fs::write(&script, body).unwrap();
+        }
+        let mut foreign = (case == "foreign-session").then(|| {
+            Owned(
+                program("sh")
+                    .arg(&script)
+                    .args([log_arg, "2320"])
+                    .spawn()
+                    .unwrap(),
+            )
+        });
+        let attached = (body.is_some() && foreign.is_none()).then_some(HookWaiter::Follow {
+            script: &script,
+            log: &linked,
+            cursor: 2320,
+        });
+        let out = copilot_turn(&world, &env, attached);
+        assert_eq!(out.code, 0, "{case}: {}", out.stderr);
+        let keys = out.keyed();
+        let wake: Vec<_> = keys
+            .into_iter()
+            .filter(|key| key.starts_with("wake"))
+            .collect();
+        if let Some(miss) = miss {
+            assert_eq!(
+                wake,
+                ["wake=unarmed", &format!("wake-single-pass={miss}")],
+                "{case}: {}",
+                out.stderr
+            );
+        } else {
+            assert!(wake.is_empty(), "{case}: {}", out.stderr);
+        }
+        if let Some(foreign) = foreign.as_mut() {
+            assert!(foreign.0.try_wait().unwrap().is_none());
+        }
+    }
+    let out = registered_stop(&world, &env, "claude", None);
+    let wake: Vec<_> = out
+        .keyed()
+        .into_iter()
+        .filter(|key| key.starts_with("wake"))
+        .collect();
+    assert_eq!(out.code, 2, "{}", out.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.stdout).unwrap(),
+        json!({})
+    );
+    assert_eq!(wake.len(), 1, "{}", out.stderr);
+    assert!(wake[0].starts_with("wake-process="), "{}", out.stderr);
+    assert!(out.stderr.contains("hook-session-unseen"), "{}", out.stderr);
+
+    #[cfg(target_os = "linux")]
+    {
+        let fifo = world.root.join("empty-argv-stdin");
+        let out = registered_stop(&world, &env, "copilot", Some(HookWaiter::EmptyArgv(&fifo)));
+        assert_eq!(out.code, 2, "{}", out.stderr);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out.stdout).unwrap(),
+            json!({})
+        );
+        let wake: Vec<_> = out
+            .keyed()
+            .into_iter()
+            .filter(|key| key.starts_with("wake"))
+            .collect();
+        assert_eq!(
+            wake,
+            [format!("wake-process={}", cwd.display())],
+            "{}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("has no readable arguments"),
+            "{}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
+    let world = TurnWorld::new();
+    let (mut env, account) = copilot_on(&world, PANE);
+    let mut controller = world.controller(PANE, "copilot", &account, SESSION);
+    controller["seat"] = json!("jarvis");
+    world.plant_fleet(controller);
+    let vm_wake = Path::new("skills/fleet-ops/scripts/vm-wake");
+    let start = "skills/fleet-ops/scripts/vm-wake through this harness's delivery mechanism: step 7 of skills/fleet-ops/workflows/loop.md § Start";
+    let script = world.checkout.join(vm_wake);
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(script, "printf ready\nwhile :; do sleep 1; done\n").unwrap();
+    env.extend([
+        (
+            "ORCH_WAKE_PROCESS".to_owned(),
+            "[f]leet-ops/scripts/vm-wake".to_owned(),
+        ),
+        ("ORCH_WAKE_START".to_owned(), start.to_owned()),
+    ]);
+
+    let assert_armed = |armed: TurnOut| {
+        assert_eq!(armed.code, 0, "{}", armed.stderr);
+        assert!(
+            !armed.keyed().iter().any(|key| key.starts_with("wake")),
+            "{}",
+            armed.stderr
+        );
+    };
+    assert_armed(copilot_turn(&world, &env, Some(HookWaiter::Bash(vm_wake))));
+    let absent = copilot_turn(&world, &env, None);
+    assert_eq!(absent.code, 0, "{}", absent.stderr);
+    assert!(
+        absent.keyed().contains(&"wake=unarmed"),
+        "{}",
+        absent.stderr
+    );
+    assert!(absent.stderr.contains(start), "{}", absent.stderr);
+
+    let unseen = registered_stop(&world, &env, "claude", None);
+    assert_eq!(unseen.code, 2, "{}", unseen.stderr);
+    let wake: Vec<_> = unseen
+        .keyed()
+        .into_iter()
+        .filter(|key| key.starts_with("wake"))
+        .collect();
+    assert_eq!(
+        wake,
+        ["wake-process=[f]leet-ops/scripts/vm-wake"],
+        "{}",
+        unseen.stderr
+    );
+    assert!(
+        unseen.stderr.contains("hook-session-unseen"),
+        "{}",
+        unseen.stderr
+    );
+
+    let service = world.root.join("standing-wake");
+    let ready = world.root.join("standing-ready");
+    fs::write(&service, "printf ready > \"$1\"\nread -r line\n").unwrap();
+    let server = Server::start(&world.root, "standing");
+    let quote = |path: &Path| agent_runtime::launch::shell_quote(path.to_str().unwrap());
+    server.open_window(
+        "watch",
+        &world.checkout,
+        &format!("exec sh {} {}", quote(&service), quote(&ready)),
+    );
+    await_ready(&ready);
+    let mut service_env = env.clone();
+    service_env
+        .iter_mut()
+        .find(|(key, _)| key == "ORCH_WAKE_PROCESS")
+        .unwrap()
+        .1 = format!("sh {} ", regex::escape(service.to_str().unwrap()));
+    assert_armed(copilot_turn(&world, &service_env, None));
+
+    let watch = Owned::sleep();
+    let cwd = live_claim(&world, &watch);
+    install_watch_guide(&cwd);
+    let unarmed = copilot_turn(&world, &env, Some(HookWaiter::Bash(vm_wake)));
+    assert_eq!(unarmed.code, 0, "{}", unarmed.stderr);
+    assert!(
+        unarmed.keyed().contains(&"wake=unarmed"),
+        "{}",
+        unarmed.stderr
+    );
+}
+
 /// The home's own wake setting: Jarvis's watch loop for the world's
 /// checkout and the command that starts it.
 fn wake_setting(world: &TurnWorld) -> Vec<(String, String)> {
@@ -433,7 +730,7 @@ fn each_wake_gap_is_reported_under_its_key() {
         json!({ "session_id": SESSION }).to_string(),
     )
     .unwrap();
-    let out = turn_end(&world, "copilot", &env, false);
+    let out = registered_stop(&world, &env, "copilot", None);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let answer: Value = serde_json::from_str(&out.stdout).unwrap();
     let reason = answer["reason"].as_str().unwrap();
@@ -444,6 +741,35 @@ fn each_wake_gap_is_reported_under_its_key() {
     assert!(
         reason.starts_with("lane-mail-check: compacted=auto\n") && reason.contains(&key),
         "{reason}"
+    );
+}
+
+#[test]
+fn copilot_jarvis_warns_after_an_unjudged_mark_passes() {
+    let world = TurnWorld::new();
+    let (mut env, account) = copilot_on(&world, PANE);
+    let mut controller = world.controller(PANE, "copilot", &account, SESSION);
+    controller["seat"] = json!("jarvis");
+    world.plant_fleet(controller);
+    env.extend([
+        ("ORCH_WAKE_PROCESS".to_owned(), "watch-loop".to_owned()),
+        ("ORCH_HANDOFF_CONTEXT_PCT".to_owned(), "most".to_owned()),
+    ]);
+
+    let out = registered_stop(&world, &env, "copilot", None);
+    assert_eq!(out.code, 2, "{}", out.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.stdout).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        out.keyed(),
+        [
+            "wake-setting=ORCH_WAKE_START",
+            "setting-range=ORCH_HANDOFF_CONTEXT_PCT=most"
+        ],
+        "{}",
+        out.stderr,
     );
 }
 

@@ -80,10 +80,9 @@ cargo_rows() {
   check "orch SKILL.md names in prompts reach no runtime target" '[]' "$(field rust_targets <<<"$selected")"
   selected="$(SELECT_EVENT=merge_group selection trivial true $'skills/orch/references/watch-delivery.md\n.agents/skills/orch/references/watch-delivery.md')"
   orch_targets="$(cargo metadata --no-deps --format-version 1 --locked --manifest-path "$ROOT/skills/orch/runtime/Cargo.toml" |
-    jq -ce '[.packages[].targets[] | if .kind == ["lib"] then "orch/lib"
-      elif .kind == ["test"] then "orch/\(.name)" else empty end] | sort')"
+    jq -ce '[.packages[].targets[] | select(.kind == ["test"]) | "orch/\(.name)"] | sort')"
   reached="$(field rust_targets <<<"$selected" | jq -c 'sort')"
-  check "orch watch delivery reference reaches the orch runtime library and tests" "$orch_targets" "$reached"
+  check "orch watch delivery reference reaches the integration test roster" "$orch_targets" "$reached"
 
   selected="$(SELECT_CARGO_MATRIX=true SELECT_EVENT=merge_group selection small false "$marker")"
   check "the shared lane fixture keeps the CLI library in a narrowed matrix" true \

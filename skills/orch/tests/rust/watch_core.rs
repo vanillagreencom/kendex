@@ -3557,7 +3557,7 @@ fn place_as(cache: &Path, key: &str) -> PathBuf {
 #[test]
 fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_recovery() {
     use std::io::Write as _;
-    use std::os::unix::{fs::symlink, process::CommandExt as _};
+    use std::os::unix::fs::symlink;
 
     let world = TurnWorld::new();
     let session = "copilot-overseer";
@@ -3615,20 +3615,24 @@ fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_re
     // The watch can write startup events without satisfying the pass.
     let cursor = 100_000;
 
-    struct RunningFollow {
-        identity: Identity,
-        _child: Owned,
-    }
-    impl Drop for RunningFollow {
-        fn drop(&mut self) {
-            let _ = agent_runtime::process::stop_group(&self.identity, Duration::ZERO);
-        }
-    }
-
     struct DetachedWatch(PathBuf);
     impl Drop for DetachedWatch {
         fn drop(&mut self) {
             let _ = agent_runtime::effects::job::stop_recorded(&self.0);
+        }
+    }
+
+    struct GatedHook(Option<Owned>);
+    impl Drop for GatedHook {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.as_mut() {
+                // The harness sees EOF and runs its waiter cleanup trap.
+                drop(child.0.stdin.take());
+                let deadline = Instant::now() + secs(5);
+                while matches!(child.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
         }
     }
 
@@ -3646,23 +3650,29 @@ fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_re
             let linked_log = reader.join("watch.log");
             std::fs::write(&script_path, script).unwrap();
             symlink(log, &linked_log).unwrap();
-            let follow = Owned(
-                program("sh")
-                    .arg(script_path)
-                    .arg(linked_log)
-                    .arg(cursor.to_string())
-                    .process_group(0)
-                    .stdout(Stdio::null())
-                    .spawn()
-                    .unwrap(),
-            );
-            let _follow = RunningFollow {
-                identity: Identity {
-                    pid: follow.pid(),
-                    start: follow.start(),
-                },
-                _child: follow,
-            };
+            let ready = reader.join("ready");
+            let mut hook = command();
+            hook.args(["turn-end", "--hook-dir"])
+                .arg(world.hooks("copilot"));
+            let mut gated = GatedHook(Some(Owned(
+                hook_in_harness(
+                    &world.root,
+                    "copilot",
+                    hook,
+                    Some(HookWaiter::Follow {
+                        script: &script_path,
+                        log: &linked_log,
+                        cursor,
+                    }),
+                    Some(&ready),
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            )));
+            await_ready(&ready);
 
             let _watch = DetachedWatch(paths.dir.join("oversee-watch.runner"));
             let out = bounded_output(
@@ -3703,17 +3713,10 @@ fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_re
                 .expect("a live watch claim");
             assert_eq!(Path::new(&claim.script), cached);
 
-            let mut turn = Owned(
-                command()
-                    .args(["turn-end", "--hook-dir"])
-                    .arg(world.hooks("copilot"))
-                    .stdin(Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            );
+            let mut turn = gated.0.take().unwrap();
             write!(
                 turn.0.stdin.take().unwrap(),
-                "{}",
+                "go\n{}",
                 json!({"sessionId": session, "timestamp": 1})
             )
             .unwrap();
@@ -3734,10 +3737,16 @@ fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_re
                 .filter_map(|line| line.strip_prefix("lane-mail-check: wake-"))
                 .collect();
             assert_eq!(wake_notes, turn_note.as_slice(), "{name}: {turn_err}");
-            assert!(turn.status.success(), "{name}: {turn_err}");
+            assert_eq!(
+                turn.status.code(),
+                Some(if error.is_some() { 2 } else { 0 }),
+                "{name}: {turn_err}"
+            );
             let blocked = turn_note.is_some() && error.is_none();
             if blocked {
                 assert_eq!(reply(&turn)["decision"], "block", "{name}: {turn_err}");
+            } else if error.is_some() {
+                assert_eq!(reply(&turn), json!({}), "{name}: {turn_err}");
             } else {
                 assert!(turn.stdout.is_empty(), "{name}: unexpected turn-end reply");
             }
@@ -3749,12 +3758,11 @@ fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_re
                 error.is_some(),
                 "{name}: {watch_err}"
             );
-            if let Some(operation) = error {
-                let cause = format!("{operation} on {}:", guide.display());
+            if let Some(cause) = error {
                 assert!(
                     watch_lines
                         .next()
-                        .is_some_and(|line| line.starts_with(&cause)),
+                        .is_some_and(|line| line.starts_with(cause)),
                     "{name}: {watch_err}"
                 );
             }
@@ -3785,6 +3793,14 @@ fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_re
         Some("single-pass=log-identity"),
         None,
     );
+    let process_note = format!("process={}", world.checkout.display());
+    check(
+        "unreadable-log",
+        &updated,
+        &world.root.join("absent-log"),
+        Some(&process_note),
+        Some("process-table read:"),
+    );
     let recipe_note = format!("recipe={}", guide.display());
     std::fs::remove_file(&guide).unwrap();
     check(
@@ -3792,7 +3808,7 @@ fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_re
         &updated,
         &paths.log,
         Some(&recipe_note),
-        Some("read"),
+        Some(&format!("read on {}:", guide.display())),
     );
     std::fs::write(&guide, "# Watch delivery\n\n## Single passes\n").unwrap();
     check(
@@ -3800,7 +3816,7 @@ fn a_cached_runtime_uses_the_updated_copilot_pass_at_turn_end_and_in_detached_re
         &updated,
         &paths.log,
         Some(&recipe_note),
-        Some("parse"),
+        Some(&format!("parse on {}:", guide.display())),
     );
 }
 

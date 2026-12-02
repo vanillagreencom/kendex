@@ -95,7 +95,11 @@ Copilot CLI runs § Single passes as its standing follow:
 
 ## Single passes
 
-Use single passes on a harness that wakes only when a background command exits. Each pass reads new log lines and starts no watch. Copilot's turn-end check requires the single-pass script below. A continuous follow does not count: the check reports `lane-mail-check: wake=unarmed` and points here. Stop the old follow before switching forms; start with a fresh reader directory and the same next unhandled line.
+Use single passes on a harness that wakes only when a background command exits. Each pass reads new log lines and starts no watch. With a live watch claim, Copilot's turn end requires the script below in the process tree of the CLI that ran its hook. Invoke it with `sh`, a `watch.log` linked to the claimed log and a positive line number. The watch uses that cursor to recover delivery after the pass ends.
+
+A readable check with no valid single pass reports `lane-mail-check: wake=unarmed`. Stop a continuous follow before switching forms. Use a fresh reader directory and the same next unhandled line. If the check cannot read the relevant process evidence, it reports `lane-mail-check: wake-process=…` and continues the turn-end checks. Copilot surfaces the gap as a nonblocking warning on an otherwise passing turn.
+
+Without a live watch claim, Copilot checks the home settings for a waiter in its own process tree or a standing service outside the harness process trees. On macOS, that standing service must have the hook's effective user ID. On other harnesses the check matches the home pattern across the host process table. Use a pattern specific to the home for a standing service, such as one that includes its absolute directory. A readable check with no match prints the configured start instruction. When neither a claim nor home settings cover the session, the turn end has no wake to check.
 
 Use the reader directory, link and cursor of § Reader directory, and save this follow as `[RUN_DIR]/follow.sh`:
 

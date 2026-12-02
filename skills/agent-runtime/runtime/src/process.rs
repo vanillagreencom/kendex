@@ -70,7 +70,7 @@ pub(crate) const USER_HZ: u64 = 100;
 /// The fields of one `/proc/<pid>/stat` line this crate reads: the command
 /// name inside the parentheses, then, counted after them, the state (field
 /// 3), the parent pid (4), the process group (5), the foreground process
-/// group of the controlling terminal (8, `-1` without one), the CPU times in
+/// group of the controlling terminal (8, `-1` without one), the task flags (9), the CPU times in
 /// clock ticks (14 to 17: user and system, then those of the children it
 /// reaped), the start in clock ticks since boot (22) and the resident set in
 /// pages (24).
@@ -82,6 +82,7 @@ struct Stat {
     ppid: u32,
     pgrp: u32,
     tpgid: i64,
+    kernel_thread: bool,
     /// `None` where a CPU field is no whole number: only the tree reader
     /// needs them, so a line it cannot sum still answers every other read.
     cpu_ticks: Option<u64>,
@@ -100,6 +101,10 @@ fn parse_stat(stat: &str) -> Option<Stat> {
     let ppid = fields.get(1)?.parse().ok()?;
     let pgrp = fields.get(2)?.parse().ok()?;
     let tpgid = fields.get(5)?.parse().ok()?;
+    // Linux exports task->flags as field 9 in fs/proc/array.c.
+    // PF_KTHREAD is defined in include/linux/sched.h.
+    const PF_KTHREAD: u32 = 0x0020_0000;
+    let kernel_thread = fields.get(6)?.parse::<u32>().ok()? & PF_KTHREAD != 0;
     let start = fields.get(19)?;
     let cpu_ticks = fields
         .get(11..15)?
@@ -112,6 +117,7 @@ fn parse_stat(stat: &str) -> Option<Stat> {
         ppid,
         pgrp,
         tpgid,
+        kernel_thread,
         cpu_ticks,
         start: format!("ticks:{start}"),
         rss_pages,
@@ -909,34 +915,169 @@ pub fn command_lines() -> std::result::Result<Vec<(u32, Vec<String>)>, Unreadabl
 
 /// One command-line snapshot with the per-PID outcomes used by the watch
 /// retention inventory. Linux reads cmdline once per PID from the live
-/// process table. Elsewhere, `ps` reports a whole-call error or PID/args rows
+/// process table. Elsewhere, `ps` reports a whole-call error or PID/UID/args rows
 /// split on whitespace. A PID omitted from the snapshot has no reading.
 pub fn command_line_readings() -> std::result::Result<Vec<(u32, CommandLine)>, Unreadable> {
     #[cfg(target_os = "linux")]
     {
-        Ok(table()?
-            .into_iter()
-            .map(|row| {
-                let path = format!("/proc/{}/cmdline", row.pid);
-                (row.pid, read_proc_command_line(Path::new(&path)))
-            })
-            .collect())
+        Ok(proc_command_lines(table()?.into_iter().map(|row| row.pid)).collect())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let output =
-            ps("ps-commands", &["-A", "-ww", "-o", "pid=", "-o", "args="]).map_err(|_| {
-                Unreadable {
-                    cause: "ps-unavailable",
-                }
-            })?;
-        if !output.status.success() {
-            return Err(Unreadable {
-                cause: status_cause(output.status),
-            });
-        }
-        Ok(ps_command_lines(&String::from_utf8_lossy(&output.stdout)))
+        Ok(ps_command_snapshot()?
+            .into_iter()
+            .map(|(pid, row)| (pid, row.line))
+            .collect())
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ps_command_snapshot() -> std::result::Result<Vec<(u32, PsCommandLine)>, Unreadable> {
+    let output = ps(
+        "ps-commands",
+        &["-A", "-ww", "-o", "pid=", "-o", "uid=", "-o", "args="],
+    )
+    .map_err(|_| Unreadable {
+        cause: "ps-unavailable",
+    })?;
+    if !output.status.success() {
+        return Err(Unreadable {
+            cause: status_cause(output.status),
+        });
+    }
+    Ok(ps_command_lines(
+        &String::from_utf8_lossy(&output.stdout),
+        cfg!(target_os = "macos"),
+    ))
+}
+
+/// Which processes can wake a hook's session.
+#[derive(Clone, Copy)]
+pub enum HookWaiters {
+    Attached,
+    AttachedOrService,
+}
+
+#[derive(Clone, Copy)]
+enum WaiterSource {
+    Attached,
+    Standalone,
+}
+
+/// The command lines of the hook's eligible waiters. A Copilot attached
+/// shell call belongs to the CLI that runs both the command and this hook.
+/// A configured service can also run outside any harness's process tree.
+/// Failure to find that CLI leaves the scope unknown, even with a readable
+/// process table.
+pub fn hook_command_lines(
+    harness: crate::harness::Harness,
+    waiters: HookWaiters,
+) -> std::result::Result<Vec<(u32, CommandLine)>, Unreadable> {
+    let rows = table()?;
+    let by_pid: HashMap<_, _> = rows.iter().map(|row| (row.pid, row)).collect();
+    let own = std::process::id();
+    let root = nearest_session(&by_pid, own)
+        .filter(|row| harness.owns_process(&row.name))
+        .ok_or(Unreadable {
+            cause: "hook-session-unseen",
+        })?;
+    let pids = rows
+        .iter()
+        .filter(|row| row.pid != own && !is_harness(&row.name))
+        .filter_map(|row| match nearest_session(&by_pid, row.pid) {
+            Some(found) => (found.pid == root.pid).then_some((row.pid, WaiterSource::Attached)),
+            None if matches!(waiters, HookWaiters::AttachedOrService) => {
+                Some((row.pid, WaiterSource::Standalone))
+            }
+            None => None,
+        });
+    #[cfg(target_os = "linux")]
+    let lines = proc_command_lines(pids.map(|(pid, _)| pid));
+    #[cfg(not(target_os = "linux"))]
+    let lines = ps_hook_candidates(ps_command_snapshot()?, own, pids, cfg!(target_os = "macos"));
+    // The process table and argv reads can straddle a child's exit.
+    // A process confirmed gone or a kernel thread cannot supply argv.
+    Ok(lines
+        .filter(|(pid, line)| {
+            matches!(line, CommandLine::Arguments(_)) || may_supply_arguments(*pid)
+        })
+        .collect())
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn ps_hook_candidates(
+    snapshot: Vec<(u32, PsCommandLine)>,
+    own: u32,
+    candidates: impl Iterator<Item = (u32, WaiterSource)>,
+    apple: bool,
+) -> impl Iterator<Item = (u32, CommandLine)> {
+    let mut by_pid: HashMap<_, _> = snapshot.into_iter().collect();
+    let own_uid = by_pid.get(&own).and_then(|row| row.uid);
+    candidates.filter_map(move |(pid, source)| {
+        let Some(row) = by_pid.remove(&pid) else {
+            return Some((
+                pid,
+                CommandLine::Unreadable(std::io::ErrorKind::NotFound.into()),
+            ));
+        };
+        if apple && matches!(source, WaiterSource::Standalone) {
+            // The home's service runs under the same effective user as
+            // the hook. Apple's ps uid field reports e_ucred.cr_uid.
+            match own_uid.zip(row.uid) {
+                Some((own, candidate)) if own != candidate => return None,
+                Some(_) => {}
+                None => {
+                    return Some((
+                        pid,
+                        CommandLine::Unreadable(std::io::Error::other(
+                            "ps did not report the effective user",
+                        )),
+                    ));
+                }
+            }
+        }
+        Some((pid, row.line))
+    })
+}
+
+fn may_supply_arguments(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match stat_of(pid) {
+            Reading::Live(stat) => !stat.kernel_thread,
+            Reading::Gone => false,
+            Reading::Unreadable { .. } => true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        !matches!(identity(pid), Reading::Gone)
+    }
+}
+
+fn nearest_session<'a>(by_pid: &HashMap<u32, &'a Row>, mut pid: u32) -> Option<&'a Row> {
+    for _ in 0..by_pid.len() {
+        let parent = by_pid.get(&by_pid.get(&pid)?.ppid)?;
+        if is_harness(&parent.name) {
+            return Some(parent);
+        }
+        pid = parent.pid;
+    }
+    None
+}
+
+fn is_harness(name: &str) -> bool {
+    crate::harness::Harness::ALL
+        .iter()
+        .any(|harness| harness.owns_process(name))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_command_lines(pids: impl Iterator<Item = u32>) -> impl Iterator<Item = (u32, CommandLine)> {
+    pids.map(|pid| {
+        let path = format!("/proc/{pid}/cmdline");
+        (pid, read_proc_command_line(Path::new(&path)))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -954,14 +1095,38 @@ fn read_proc_command_line(path: &Path) -> CommandLine {
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
-fn ps_command_lines(text: &str) -> Vec<(u32, CommandLine)> {
+struct PsCommandLine {
+    uid: Option<u32>,
+    line: CommandLine,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn ps_command_lines(text: &str, apple: bool) -> Vec<(u32, PsCommandLine)> {
     text.lines()
         .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let pid = words.next()?.parse().ok()?;
+            let row = line.trim();
+            let (pid, args) = row.split_once(char::is_whitespace).unwrap_or((row, ""));
+            let pid = pid.parse().ok()?;
+            let fields = args.trim_start();
+            let (uid, args) = fields
+                .split_once(char::is_whitespace)
+                .unwrap_or((fields, ""));
+            let args = args.trim_start();
+            // Apple's ps print.c getproclline returns only (p_comm) when
+            // the KERN_PROCARGS2 read fails or yields no usable arguments.
+            let reading = if apple && args.starts_with('(') && args.ends_with(')') {
+                CommandLine::Unreadable(std::io::Error::other(
+                    "ps returned a command name without argv",
+                ))
+            } else {
+                CommandLine::from_words(args.split_whitespace().map(str::to_owned).collect())
+            };
             Some((
                 pid,
-                CommandLine::from_words(words.map(str::to_owned).collect()),
+                PsCommandLine {
+                    uid: uid.parse().ok(),
+                    line: reading,
+                },
             ))
         })
         .collect()
@@ -1990,13 +2155,71 @@ mod tests {
 
     #[test]
     fn ps_command_readings_keep_pid_only_rows() {
-        let mut rows = ps_command_lines("  41 orch-runtime watch run\n  42\n").into_iter();
+        let mut rows = ps_command_lines(
+            "  41 501 orch-runtime watch run\n  42 501\n  43 501 (sh)\n  44 501 sh /path/(reader)\n",
+            true,
+        )
+        .into_iter()
+        .map(|(pid, row)| (pid, row.line));
         assert!(matches!(
             rows.next(),
             Some((41, CommandLine::Arguments(words))) if words == ["orch-runtime", "watch", "run"]
         ));
         assert!(matches!(rows.next(), Some((42, CommandLine::Empty))));
+        assert!(matches!(
+            rows.next(),
+            Some((43, CommandLine::Unreadable(_)))
+        ));
+        assert!(
+            matches!(rows.next(), Some((44, CommandLine::Arguments(words))) if words == ["sh", "/path/(reader)"])
+        );
         assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn apple_hook_waiters_exclude_foreign_standalone_rows_before_reading_argv() {
+        use WaiterSource::{Attached, Standalone};
+
+        let rows = "60 501 orch-runtime turn-end\n1 0 (launchd)\n61 501 sleep 60\n62 501 (sh)\n63 0 (bash)\n64 501 bash watch-loop\n65 ? bash watch-loop\n";
+        let absence = ps_hook_candidates(
+            ps_command_lines(rows, true),
+            60,
+            [(1, Standalone), (61, Standalone)].into_iter(),
+            true,
+        )
+        .collect::<Vec<_>>();
+        assert!(
+            matches!(absence.as_slice(), [(61, CommandLine::Arguments(words))] if words == &["sleep", "60"])
+        );
+
+        let mut eligible = ps_hook_candidates(
+            ps_command_lines(rows, true),
+            60,
+            [
+                (62, Standalone),
+                (63, Attached),
+                (64, Standalone),
+                (65, Standalone),
+            ]
+            .into_iter(),
+            true,
+        );
+        assert!(matches!(
+            eligible.next(),
+            Some((62, CommandLine::Unreadable(_)))
+        ));
+        assert!(matches!(
+            eligible.next(),
+            Some((63, CommandLine::Unreadable(_)))
+        ));
+        assert!(
+            matches!(eligible.next(), Some((64, CommandLine::Arguments(words))) if words == ["bash", "watch-loop"])
+        );
+        assert!(matches!(
+            eligible.next(),
+            Some((65, CommandLine::Unreadable(_)))
+        ));
+        assert!(eligible.next().is_none());
     }
 
     /// The parent resumes from a spawn once the child's new image replaces

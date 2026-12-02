@@ -1709,7 +1709,7 @@ impl Wake {
         if held.cwd.is_empty() || !matches!(claim::read_live(&held), Reading::Live(_)) {
             return Ok(());
         }
-        let follow = claim::waiter(Path::new(&held.cwd), &held.origin, &paths.log);
+        let cwd = Path::new(&held.cwd);
         let fleet = load_fleet(&self.fleet)?;
         let harness = fleet
             .as_ref()
@@ -1717,7 +1717,13 @@ impl Wake {
             .and_then(|overseer| overseer.extra.get("harness"))
             .and_then(Value::as_str)
             .and_then(Harness::parse);
-        let running = if harness == Some(Harness::Copilot) {
+        let copilot = harness == Some(Harness::Copilot);
+        let follow = if copilot {
+            claim::pass_waiter(cwd, &held.origin, &paths.log)
+        } else {
+            claim::waiter(cwd, &held.origin, &paths.log)
+        };
+        let running = if copilot {
             let guide = claim::single_pass_recipe_path(&self.settings.roots.project);
             let body = claim::single_pass_recipe(&guide)?;
             follow.running_single_pass(&body).map(|pass| match pass {
