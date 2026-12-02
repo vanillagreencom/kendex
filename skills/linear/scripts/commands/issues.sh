@@ -417,6 +417,9 @@ Complete Options:
                          and the text of each retired box.
                          Writes each Evidence: line with the tick and state.
                          Also repairs evidence on selected already-ticked boxes.
+  --expected-description-file <path>
+                         Refuse when the description read for the checklist
+                         differs from the exact file contents.
   --record-evidence-only  Record explicitly numbered met boxes and their
                          evidence, leaving the issue state and other boxes
                          as they are. Requires an evidence-file line for
@@ -3706,7 +3709,7 @@ complete_issue() {
         return $?
     fi
 
-    local usage="issues.sh complete <issue-id> [--summary <text> | --summary-file <path>] [--done-when-met <all|N[,N...]>] [--done-when-waived <N[,N...]>] [--done-when-superseded <N[,N...]>] [--done-when-failed <N[,N...]>] [--evidence-file <path>] [--post-merge-at <UTC>] [--record-evidence-only] [--synced-description]"
+    local usage="issues.sh complete <issue-id> [--summary <text> | --summary-file <path>] [--done-when-met <all|N[,N...]>] [--done-when-waived <N[,N...]>] [--done-when-superseded <N[,N...]>] [--done-when-failed <N[,N...]>] [--evidence-file <path>] [--expected-description-file <path>] [--post-merge-at <UTC>] [--record-evidence-only] [--synced-description]"
     local synced_description="false"
     local summary=""
     local summary_file=""
@@ -3715,7 +3718,7 @@ complete_issue() {
     local done_when_superseded=""
     local done_when_failed=""
     local post_merge_at=""
-    local evidence_file="" record_evidence_only=false
+    local evidence_file="" expected_description_file="" record_evidence_only=false
     local output_format=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -3737,6 +3740,11 @@ complete_issue() {
         --record-evidence-only)
             record_evidence_only=true
             shift
+            ;;
+        --expected-description-file)
+            linear_require_option_value "$@" || return 1
+            expected_description_file="$2"
+            shift 2
             ;;
         --evidence-file)
             linear_require_option_value "$@" || return 1
@@ -3906,6 +3914,17 @@ complete_issue() {
     issue_result=$(get_issue "$issue_id" --format=raw) || return 1
     # The sentinel keeps a trailing newline the substitution would strip.
     description=$(jq -r '(.issue.description // "") + "."' <<<"$issue_result") || return 1
+    if [ -n "$expected_description_file" ]; then
+        local expected
+        if ! expected=$(cat -- "$expected_description_file" && printf .); then
+            jq -cn '{error: "done-when-description-snapshot-unread"}' >&2
+            return 1
+        fi
+        if [[ "$expected" != "$description" ]]; then
+            jq -cn '{error: "done-when-description-changed"}' >&2
+            return 1
+        fi
+    fi
     tick=$(done_when_parse "${description%.}" "${met_json:-[]}" "$post_merge_at" "$evidence_json" "$retire_json") || return 1
     # An explicit selection cannot authorize completion without a recognized
     # box: callers also file noncanonical Done-when headings in Linear.

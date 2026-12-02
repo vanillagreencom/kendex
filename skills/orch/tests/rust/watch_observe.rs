@@ -6038,6 +6038,38 @@ impl HostedWorld {
         std::fs::write(self.bin.join("gh.json"), answers.to_string()).unwrap();
     }
 
+    /// The real close's default tracker path, with the Linear CLI's
+    /// Verifying read and the comment reply for a row that needs one.
+    fn plant_linear(&self, items: &[&str], description: &str, comment: Option<Value>) -> PathBuf {
+        let dir = self
+            .scripts
+            .parent()
+            .unwrap()
+            .join("project/.agents/skills/linear/scripts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(
+            fixtures().join("linear-fixture/linear.sh"),
+            dir.join("linear.sh"),
+        )
+        .unwrap();
+        let state = json!({"type": "started", "name": "Verifying"});
+        let nodes: Vec<_> = items
+            .iter()
+            .map(|item| json!({"identifier": item, "description": description, "state": state}))
+            .collect();
+        std::fs::write(
+            dir.join("linear.json"),
+            json!({
+                "issues bulk-get": {"body": {"issues": {"nodes": nodes}}},
+                "graphql BoxItem": {"body": {"issue": {"description": description, "state": state}}},
+                "comments create": comment
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
     fn log(&self, name: &str) -> Vec<String> {
         std::fs::read_to_string(self.scripts.join(name))
             .unwrap_or_default()
@@ -7015,6 +7047,7 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
     world.plant_gh(Value::Object(
         [7, 9, 10].into_iter().map(timeline).collect(),
     ));
+    world.plant_linear(&items, "", None);
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
     for (item, key) in [
@@ -7128,26 +7161,12 @@ fn a_finished_hosted_close_reports_evidence_when_its_tracker_comment_is_unknown(
             "author_association": "NONE", "user": null
         }}
     }));
-    let tracker = dir
-        .path()
-        .join("project/.agents/skills/linear/scripts/linear.sh");
-    let tracker_dir = tracker.parent().unwrap();
-    std::fs::create_dir_all(tracker_dir).unwrap();
-    std::os::unix::fs::symlink(fixtures().join("linear-fixture/linear.sh"), &tracker).unwrap();
     let description = "## Done when\n\n- [ ] branch proof\n";
-    let issue_state = json!({"type": "started", "name": "Verifying"});
-    std::fs::write(
-        tracker_dir.join("linear.json"),
-        json!({
-            "issues bulk-get": {"body": {"issues": {"nodes": [
-                {"identifier": item, "description": description, "state": issue_state}
-            ]}}},
-            "graphql BoxItem": {"body": {"issue": {"description": description, "state": issue_state}}},
-            "comments create": {"exit": 1, "stderr": "linear-http: write=unconfirmed"}
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let tracker_dir = world.plant_linear(
+        &[item],
+        description,
+        Some(json!({"exit": 1, "stderr": "linear-http: write=unconfirmed"})),
+    );
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
     driver.baseline.apply(Change::Set {
@@ -7641,6 +7660,7 @@ fn a_finished_hosted_close_uses_the_latest_eligible_merge() {
         "graphql number=7 cursor=": pull_seven_timeline(),
         "graphql number=8 cursor=": earlier,
     }));
+    world.plant_linear(&["KEN-1"], "", None);
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
     let latest = clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
@@ -8282,6 +8302,7 @@ fn a_finished_hosted_close_the_tracker_hold_deferred_is_retried_while_its_line_s
     fleet.set_lanes(vec![one]);
     let state = fleet.read();
     world.plant_gh(json!({"graphql number=7 cursor=": pull_seven_timeline()}));
+    world.plant_linear(&["KEN-1"], "", None);
     lane_driver!(server, fleet, readers, driver);
     driver.now = clock::epoch_secs("2026-09-20T11:30:00Z").unwrap();
     driver.scripts = world.scripts.clone();

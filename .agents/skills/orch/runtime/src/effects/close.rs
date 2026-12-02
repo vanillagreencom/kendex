@@ -599,8 +599,17 @@ struct Landing {
 
 /// The close repairs branch evidence for a completed item or a lane ended
 /// on its merge. A named PR also supplies the source for other ended lanes.
+/// Only the running route can fall back to a recorded cycle.
 /// Only an observed absent sandbox establishes the sandbox-gone cause.
-fn boxes_cause(ground: &Ground, named_pr: bool, host_absent: bool) -> Option<(boxes::Cause, bool)> {
+fn boxes_cause(
+    ground: &Ground,
+    named_pr: bool,
+    legacy_running: bool,
+    host_absent: bool,
+) -> Option<(boxes::Cause, bool)> {
+    if !(named_pr || legacy_running) {
+        return None;
+    }
     let done = match ground {
         Ground::Terminal(Terminal {
             verdict: state::TerminalVerdict::Completed,
@@ -882,7 +891,7 @@ impl Close<'_> {
         };
         let acts = !matches!(judged, LaneState::Exited) && self.hosted();
         let host_absent = acts && self.refuse_ask_unless_gone(&mut notes)?;
-        let landing = self.landing(&ground, host_absent)?;
+        let landing = self.landing(&ground, host_absent, true)?;
         // A sandbox gone asks no provider stop. An ended item's asks the
         // provider nothing more; an open item's keeps its ground, the
         // provider's close answering its sandbox absent and the item's files
@@ -904,7 +913,7 @@ impl Close<'_> {
 
     /// The close on `ground` with the landing its delivery names recorded.
     fn close_on(&self, ground: Ground, host_absent: bool) -> Result<Closed> {
-        let landing = self.landing(&ground, host_absent)?;
+        let landing = self.landing(&ground, host_absent, false)?;
         self.persist(ground, landing)
     }
 
@@ -917,7 +926,7 @@ impl Close<'_> {
     /// the recorder refuses, or a completion that failed, holds the close
     /// unless the request's disposal gives that part up. Missing evidence
     /// from a named delivery is reported with the close.
-    fn landing(&self, ground: &Ground, host_absent: bool) -> Result<Landing> {
+    fn landing(&self, ground: &Ground, host_absent: bool, legacy_running: bool) -> Result<Landing> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
         let (mut record, mut open) = (false, false);
@@ -952,7 +961,7 @@ impl Close<'_> {
         }
         let mut refresh_primary = false;
         let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
-        if let Some((cause, done)) = boxes_cause(ground, named_pr, host_absent)
+        if let Some((cause, done)) = boxes_cause(ground, named_pr, legacy_running, host_absent)
             && let Some((key, completion)) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();

@@ -381,6 +381,28 @@ enum Outcome {
     },
 }
 
+fn manual_matching(
+    merged: &Merged<'_>,
+    open: &[u64],
+    published: &BTreeMap<u64, String>,
+    reason: &str,
+) -> Outcome {
+    let numbers = box_list(&published.keys().copied().collect::<Vec<_>>());
+    let open = box_list(open);
+    Outcome::Unevidenced {
+        ticked: None,
+        note: format!("boxes-unticked cause=evidence-{reason} boxes={open} manual-match={numbers}"),
+        comment: format!(
+            "## Done-when evidence needs manual matching\n\n\
+             The close could not verify checklist numbering against {}#{} (`{reason}`).\n\n\
+             - Numbered proofs to match manually: {numbers}\n\
+             - Boxes missing proof at the checklist read: {open}\n\n\
+             A box without evidence may already be checked.\n",
+            merged.repo, merged.pr
+        ),
+    }
+}
+
 fn settle(
     settings: &Settings,
     gh: &Path,
@@ -449,6 +471,12 @@ fn settle(
         Evidence::Invalid => ("evidence-invalid", BTreeMap::new()),
         Evidence::Lines(lines) => ("evidence-partial", lines),
     };
+    if merged.explicit
+        && !lines.is_empty()
+        && let Err(reason) = numbering(settings, item, &pull, merged_at, &description)
+    {
+        return Some(manual_matching(merged, &open, &lines, reason));
+    }
     let (with, without): (Vec<u64>, Vec<u64>) = open.iter().partition(|b| lines.contains_key(b));
     let gap = |ticked| {
         let action = if !merged.explicit {
@@ -478,30 +506,6 @@ fn settle(
     let partial = !without.is_empty();
     if partial && (!merged.explicit || with.is_empty()) {
         return gap(None);
-    }
-    if merged.explicit
-        && !with.is_empty()
-        && let Err(reason) = numbering(settings, item, &pull, merged_at, &description)
-    {
-        return Some(Outcome::Unevidenced {
-            ticked: None,
-            note: format!(
-                "boxes-unticked cause=evidence-{reason} boxes={} manual-match={}",
-                box_list(&open),
-                box_list(&with)
-            ),
-            comment: format!(
-                "## Done-when evidence needs manual matching\n\n\
-                 The close could not verify checklist numbering against {}#{} (`{reason}`).\n\n\
-                 - Numbered proofs to match manually: {}\n\
-                 - Boxes still missing proof: {}\n\
-                 A box without evidence may already be checked.\n",
-                merged.repo,
-                merged.pr,
-                box_list(&with),
-                box_list(&open)
-            ),
-        });
     }
     let run = match RunDir::create(&settings.state_dir) {
         Ok(run) => run,
@@ -542,6 +546,18 @@ fn settle(
             "--evidence-file".to_owned(),
             file.display().to_string(),
         ]);
+        if merged.explicit {
+            let snapshot = run.dir.join("description");
+            if let Err(e) = run.write(&snapshot, &description) {
+                return unsettled(&format!(
+                    "boxes-unticked cause=description-snapshot-unwritten error={e}"
+                ));
+            }
+            args.extend([
+                "--expected-description-file".to_owned(),
+                snapshot.display().to_string(),
+            ]);
+        }
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match run_linear(settings, "complete", &args) {
@@ -559,6 +575,11 @@ fn settle(
         }
         Ok(out) => {
             let stderr = host::stderr_text(&out);
+            if merged.explicit
+                && diagnostic(&stderr, |key| key == "done-when-description-changed").is_some()
+            {
+                return Some(manual_matching(merged, &open, &lines, "description-edited"));
+            }
             match SupersessionRetry::of(&stderr, out.status.code()) {
                 Some(retry) => Some(Outcome::Supersession(retry)),
                 None => Some(Outcome::Unsettled {
@@ -679,6 +700,11 @@ fn completion_note(stderr: &str, code: Option<i32>) -> String {
     )
 }
 
+#[derive(Deserialize)]
+struct CommentReceipt {
+    success: bool,
+}
+
 /// The one comment on the item: `posted`, `failed`, or `unknown` where the
 /// call started and gave no answer or the package reads the write as one
 /// Linear may have applied.
@@ -693,7 +719,13 @@ fn post_comment(settings: &Settings, run: &RunDir, item: &str, text: &str) -> &'
         "comment",
         &["comments", "create", item, "--body-file", &file],
     ) {
-        Ok(out) if out.status.success() => "posted",
+        Ok(out) if out.status.success() => {
+            match serde_json::from_slice::<CommentReceipt>(&out.stdout) {
+                Ok(CommentReceipt { success: true }) => "posted",
+                Ok(CommentReceipt { success: false }) => "failed",
+                Err(_) => "unknown",
+            }
+        }
         Ok(out)
             if host::stderr_text(&out)
                 .lines()
