@@ -789,6 +789,8 @@ class OwnerAsksContract(unittest.TestCase):
                 ("jarvis/scripts/lib/owner_asks.py", 'self.answer(route, reply["text"], None, delivery)',
                  'self.answer(route, reply["text"], None, str(uuid.uuid4()))',
                  "PublicOwnerAsks.test_presented_reply_recovers_at_both_delivery_boundaries", None),
+                ("jarvis/scripts/lib/owner_asks.py", 'IN("projection", "clarification")', 'IN("clarification")',
+                 "PublicOwnerAsks.test_presented_delivery_reads_only_the_sources_with_pending_work", "(scenario='open')"),
                 # A host shell left running after the bootstrap, which reads
                 # the owner's text that follows the command as script.
                 ("jarvis/scripts/lib/watch.py", 'command = ("exec python3 -I -c "', 'command = ("python3 -I -c "',
@@ -1688,8 +1690,16 @@ sys.exit(result.returncode)
         drop.touch()
         result, failure = self.run_cli("deliver")
         self.assertEqual((result.returncode, len(failure["undelivered"])), (1, 1), result.stderr)
-        result, recovered = self.run_cli("deliver")
-        self.assertEqual((result.returncode, len(recovered["delivered"]), recovered["undelivered"]), (0, 1, []), result.stderr)
+
+        def registry_timeout(sources, target):
+            # A remote project-list timeout spends the remaining pass budget.
+            # The SSH fixture still serves the saved mailbox and its send receipt.
+            sources.session.deadline = 0
+            raise owner_asks.source_failure("project-list", target.key, subprocess.TimeoutExpired("kendex project list", 0))
+
+        with patch.object(owner_asks.Sources, "registered", registry_timeout):
+            code, recovered, diagnostics = self.observe_delivery()
+        self.assertEqual((code, len(recovered["delivered"]), recovered["undelivered"]), (0, 1, []), diagnostics)
         result, again = self.run_cli("deliver")
         self.assertEqual((result.returncode, again["delivered"]), (0, []), result.stderr)
         answers = [row for row in self.box(origin, "to-lane") if row["kind"] == "answer"]
@@ -1698,12 +1708,11 @@ sys.exit(result.returncode)
         self.assertEqual((answer["re"], answer["sender"], answer["delivery_id"], answer["text"], answer["owner_question"]["text"]),
                          (ask, "owner", "C123:1.000002", "Only the first one.", question))
 
-    def closed_presentation(self, *, stable):
-        origin = make_project(self.root / "origin")
+    def owner_presentation(self, *, stable, name="origin", presenter="jarvis-" + "a" * 64):
+        origin = make_project(self.root / name)
         self.register(self.registry, self.home, origin)
         ask = self.mail(origin, "ask", "Which option?", "--to", "owner", "--options", "a,b", "--reserved")
         original, = self.box(origin, "to-overseer")
-        presenter = "jarvis-" + "a" * 64
         self.command([LANE_MAIL, "present", "--item", "overseer", "--id", ask, "--presenter", presenter],
                      origin).check_returncode()
         route = {"destination": "local", "root": str(origin), "ask": ask}
@@ -1711,8 +1720,140 @@ sys.exit(result.returncode)
             route["origin"] = original["origin"]
         self.mail(self.home, "present", json.dumps({"route": route, "question": original}),
                   "--id", presenter, "--presenter", presenter)
+        return origin, ask, presenter
+
+    def closed_presentation(self, *, stable):
+        origin, ask, presenter = self.owner_presentation(stable=stable)
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], origin).check_returncode()
         return origin, ask, presenter
+
+    def test_presented_delivery_reads_only_the_sources_with_pending_work(self):
+        origin, ask, presenter = self.owner_presentation(stable=True)
+        other, other_ask, other_presenter = self.owner_presentation(stable=True, name="other", presenter="jarvis-" + "b" * 64)
+        unrelated = make_project(self.root / "unrelated")
+        self.register(self.registry, self.home, origin, other, unrelated)
+        parent = self.root / "parent"
+        parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": "Which option?",
+                                      "envelope": presenter}))
+        original = next(row for row in self.box(other, "to-overseer") if row["id"] == other_ask)
+        issue_id, issue_url = "projected-issue", "https://linear.app/fixture/issue/FIX-1"
+        # lane-mail's owner_projection_receipt appends this after the presentation.
+        projection = {"id": other_ask + "-projection", "kind": "owner-projection", "at": original["at"],
+                      "re": other_ask, "text": "", "origin": original["origin"],
+                      "projection": {"key": issue_id, "binding": {"key": issue_id, "issue_id": issue_id,
+                                                                  "url": issue_url}, "cause": None}}
+        with (other / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
+            stream.write(json.dumps(projection) + "\n")
+
+        destination = origin
+        for scenario in ("open", "saved", "moved", "settled"):
+            delivery = None
+            if scenario == "open":
+                expected = [str(origin), str(other)]
+            elif scenario == "saved":
+                delivery = "C123:1.000002"
+                expected = [str(origin), str(other)]
+            elif scenario == "moved":
+                destination = self.root / "moved"
+                origin.rename(destination)
+                make_project(origin)
+                self.register(self.registry, self.home, origin, other, unrelated, destination)
+                delivery = "C123:1.000003"
+                expected = [str(origin), str(other), str(unrelated), str(destination)]
+            else:
+                for repo, ask_id in ((destination, ask), (other, other_ask)):
+                    self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask_id], repo).check_returncode()
+                result, closed = self.run_cli("deliver")
+                self.assertEqual((result.returncode, len(closed["followups"])), (0, 2), result.stderr)
+                expected = []
+            reply = self.queue_presented_reply(parent, delivery) if delivery else None
+            with self.subTest(scenario=scenario), self.record_mailbox_reads() as reads:
+                code, result, diagnostics = self.observe_delivery()
+                self.assertEqual((code, result["delivered"], result["undelivered"]),
+                                 (0, [reply] if reply else [], []), diagnostics)
+                self.assertEqual(reads, expected)
+                if scenario == "open":
+                    self.assertEqual(len(result["followups"]), 1)
+                    followup_id, = result["followups"]
+                    followup, = [row for row in self.box(self.home, "to-overseer") if row["id"] == followup_id]
+                    self.assertEqual((followup["ref"], followup["owner_followup"], followup["text"]),
+                                     (other_presenter, "issue", f"[Ask issue]({issue_url})"))
+                if reply:
+                    answer, = [row for row in self.box(destination, "to-lane") if row.get("delivery_id") == delivery]
+                    self.assertEqual(answer["re"], ask)
+
+    def test_presented_delivery_resolves_linked_roots_and_preserves_legacy_paths(self):
+        stable, stable_ask, stable_notice = self.owner_presentation(stable=True)
+        legacy, legacy_ask, legacy_notice = self.owner_presentation(stable=False, name="legacy", presenter="jarvis-" + "b" * 64)
+        aliases, parents = [], []
+        for root, notice in ((stable, stable_notice), (legacy, legacy_notice)):
+            linked = self.root / (root.name + "-linked")
+            self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit",
+                          "--allow-empty", "-m", "fixture"], root).check_returncode()
+            self.command(["git", "worktree", "add", "-q", "-b", "linked", linked], root).check_returncode()
+            aliases.append(entry(linked, main=root))
+            parent = self.root / (root.name + "-parent")
+            parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": "Which option?",
+                                          "envelope": notice}))
+            parents.append(parent)
+        unrelated = make_project(self.root / "unrelated")
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.ssh("#!/bin/sh\nexit 255\n")
+        stable_reply, legacy_reply = (stable, stable_ask, parents[0]), (legacy, legacy_ask, parents[1])
+        cases = (("linked", aliases, (stable_reply, legacy_reply), 2),
+                 ("deregistered", aliases[:1], (legacy_reply,), 4))
+        for scenario, registry, replies, first_stamp in cases:
+            with self.subTest(scenario=scenario), self.record_mailbox_reads() as reads:
+                self.registry.write_text(listing(self.home, unrelated, *registry))
+                ids = [self.queue_presented_reply(parent, f"C123:1.00000{number}")
+                       for number, (_, _, parent) in enumerate(replies, first_stamp)]
+                code, result, diagnostics = self.observe_delivery()
+                self.assertEqual((code, result["delivered"], result["undelivered"]), (0, ids, []), diagnostics)
+                self.assertEqual(reads, [str(stable), str(legacy)])
+                for root, ask, _ in replies:
+                    self.assertEqual(self.box(root, "to-lane")[-1]["re"], ask)
+
+    def test_presented_delivery_attempts_an_unavailable_fallback_once(self):
+        first, _, first_notice = self.owner_presentation(stable=True)
+        second, _, second_notice = self.owner_presentation(stable=True, name="second", presenter="jarvis-" + "b" * 64)
+        self.register(self.registry, self.home, first, second)
+        for root in (first, second):
+            (root / "tmp/lane-mail/overseer/to-overseer.jsonl").write_text("")
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.ssh("#!/bin/sh\nexit 255\n")
+        collect = owner_asks.Sources.collect
+        attempts = []
+
+        def count_fallback(sources, *args, **kwargs):
+            attempts.append(True)
+            return collect(sources, *args, **kwargs)
+
+        with patch.object(owner_asks.Sources, "collect", count_fallback):
+            code, result, diagnostics = self.observe_delivery()
+        self.assertEqual((code, [row["id"] for row in result["undelivered"]]), (1, [first_notice, second_notice]), diagnostics)
+        self.assertEqual(attempts, [True])
+
+    def queue_presented_reply(self, parent, delivery, text="Choose a."):
+        return self.mail(self.home, "send", text, "--directive", "--delivery-id", delivery,
+                         "--thread-ts", "1.000001", "--parent", str(parent))
+
+    @contextmanager
+    def record_mailbox_reads(self):
+        grouped_read, mailbox_call = owner_asks.Sources.mailboxes, owner_asks.Sources.mailbox
+        reads = []
+
+        def record_group(sources, target, roots, **kwargs):
+            records = grouped_read(sources, target, roots, **kwargs)
+            reads.extend(record["root"] for record in records if record["root"] != str(self.home))
+            return records
+
+        def record_events(sources, target, root, verb, *args, **kwargs):
+            if root != str(self.home) and verb == "events":
+                reads.append(root)
+            return mailbox_call(sources, target, root, verb, *args, **kwargs)
+
+        with patch.object(owner_asks.Sources, "mailboxes", record_group), patch.object(owner_asks.Sources, "mailbox", record_events):
+            yield reads
 
     def delivery_with_expired_budget(self, read, expire_after):
         original = getattr(owner_asks.Sources, read)
@@ -1723,10 +1864,14 @@ sys.exit(result.returncode)
                 sources.session.deadline = 0
             return proof
 
+        with patch.object(owner_asks.Sources, read, expire):
+            return self.observe_delivery()
+
+    def observe_delivery(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         args = argparse.Namespace(action="deliver", home=str(self.home))
         with patch.dict(os.environ, dict(self.env, JARVIS_BASH=BASH), clear=True), \
-                patch.object(owner_asks.Sources, read, expire), redirect_stdout(stdout), redirect_stderr(stderr):
+                redirect_stdout(stdout), redirect_stderr(stderr):
             code = owner_asks.main(args, Session, Refusal)
         diagnostics = [json.loads(line.split("=", 1)[1]) for line in stderr.getvalue().splitlines()
                        if line.startswith("jarvis-session: owner-asks-failure=")]
@@ -1738,15 +1883,11 @@ sys.exit(result.returncode)
         parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": "Which option?",
                                       "envelope": presenter}))
 
-        def queue_reply(key, text):
-            return self.mail(self.home, "send", text, "--directive", "--delivery-id", key,
-                             "--thread-ts", "1.000001", "--parent", str(parent))
-
-        def repeat():
-            return self.delivery_with_expired_budget("collect", lambda **kwargs: kwargs.get("include_closes"))
+        def repeat(read="located"):
+            return self.delivery_with_expired_budget(read, lambda *args, **kwargs: kwargs.get("include_closes"))
 
         key = "C123:1.000002"
-        reply = queue_reply(key, "Choose a.")
+        reply = self.queue_presented_reply(parent, key)
         # Both the first unsent resolution and the real queued reply remain
         # pending when the grouped origin read consumes the pass's budget.
         for attempt in range(2):
@@ -1768,28 +1909,44 @@ sys.exit(result.returncode)
         self.assertEqual((answer["re"], answer["delivery_id"], answer["ask_status"], answer["text"]),
                          (ask, key, "closed", "Choose a."))
 
-        # A prior compactor can have kept the close while removing the ask.
-        box = origin / "tmp/lane-mail/overseer"
+        # A moved mailbox can retain just the close and be registered through
+        # a linked checkout at the path the original presentation saved.
+        self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit",
+                      "--allow-empty", "-m", "fixture"], origin).check_returncode()
+        moved = self.root / "moved"
+        origin.rename(moved)
+        self.command(["git", "worktree", "add", "-q", "-b", "linked", origin], moved).check_returncode()
+        alias = entry(origin, main=moved)
+        self.registry.write_text(listing(self.home, alias))
+        box = moved / "tmp/lane-mail/overseer"
         (box / "to-overseer.jsonl").write_text("")
-        compacted_reply = queue_reply("C123:1.000003", "One more detail.")
-        code, repeated, diagnostics = repeat()
+        compacted_reply = self.queue_presented_reply(parent, "C123:1.000003", "One more detail.")
+        code, repeated, diagnostics = repeat("collect")
         self.assertEqual((code, repeated["delivered"], repeated["followups"], repeated["undelivered"]),
                          (0, [], [], []), diagnostics)
         record, = diagnostics
         self.assertEqual((record["key"], record["presentation"], record["reply"]),
                          (["owner-asks-deliver", "closed", "original-ask-missing"], presenter, compacted_reply))
+        other, other_ask, other_notice = self.owner_presentation(stable=True, name="other", presenter="jarvis-" + "b" * 64)
+        self.registry.write_text(listing(self.home, alias, other))
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", other_ask], other).check_returncode()
+        code, same_pass, diagnostics = self.observe_delivery()
+        self.assertEqual((code, same_pass["delivered"], same_pass["undelivered"]), (0, [], []), diagnostics)
+        self.assertEqual(len(same_pass["followups"]), 1)
+        followup_id, = same_pass["followups"]
+        followup, = [row for row in self.box(self.home, "to-overseer") if row["id"] == followup_id]
+        self.assertEqual((followup["ref"], followup["owner_followup"]), (other_notice, "resolution"))
         self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"],
                          [reply])
         # Absence at the saved route proves no closure.
         (box / "to-lane.jsonl").write_text("")
-        code, unread, diagnostics = repeat()
+        code, unread, diagnostics = repeat("collect")
         self.assertEqual((code, [row["id"] for row in unread["undelivered"]]), (1, [presenter]), diagnostics)
 
     def test_legacy_close_stays_settled_when_resolution_write_reaches_deadline(self):
         origin, _, presenter = self.closed_presentation(stable=False)
-        code, result, diagnostics = self.delivery_with_expired_budget("mailbox",
-            lambda target, root, verb, args=(), **kwargs:
-                root == str(origin) and verb == "events" and args == ["--box", "to-lane"])
+        code, result, diagnostics = self.delivery_with_expired_budget("located",
+            lambda target, root, **kwargs: root == str(origin) and kwargs.get("include_closes"))
         self.assertEqual((code, result["followups"], result["undelivered"]), (0, [], []), diagnostics)
         self.assertEqual([(row.get("followup"), row["presentation"]) for row in diagnostics],
                          [("resolution", presenter)])
