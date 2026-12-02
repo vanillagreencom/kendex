@@ -383,6 +383,15 @@ fn a_repeated_request_reads_the_job_as_owner_live_and_a_lost_brief_keeps_the_run
 }
 
 fn observed_claude(work: &Path, original: &Path, mode: Option<&str>) -> std::path::PathBuf {
+    observed_claude_session(work, original, mode, None)
+}
+
+fn observed_claude_session(
+    work: &Path,
+    original: &Path,
+    mode: Option<&str>,
+    reported_session: Option<&str>,
+) -> std::path::PathBuf {
     let hooks = work.join(".claude/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     let stub = work.join("claude");
@@ -406,8 +415,9 @@ event() {{
 }}
 event SessionStart ",\"source\":\"$start\"" row SessionStart
 mode='{}'
+mode_session='{}'
 if [ -n "$mode" ]; then
-    event Stop ",\"agent_type\":\"controller\",\"permission_mode\":\"$mode\"" stop
+    session="${{mode_session:-$session}}" event Stop ",\"agent_type\":\"controller\",\"permission_mode\":\"$mode\"" stop
 fi
 # Keep the fixture's normal brief and answer. Its next input can simulate
 # /resume in Claude's same process before the person runs register again.
@@ -429,6 +439,7 @@ source '{}' "$@"
             binary().display(),
             hooks.display(),
             mode.unwrap_or_default(),
+            reported_session.unwrap_or_default(),
             original.display(),
         ),
     );
@@ -437,13 +448,27 @@ source '{}' "$@"
 
 #[test]
 fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
+    publish_observed_claude(None);
+}
+
+#[test]
+fn a_confirmed_successor_refuses_a_permission_report_for_another_conversation() {
+    publish_observed_claude(Some("other-conversation"));
+}
+
+fn publish_observed_claude(reported_session: Option<&str>) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
     runner.init_fleet();
     let box_dir = runner.state_dir().join(agent_runtime::rows::OVERSEER_DIR);
     std::fs::create_dir_all(&box_dir).unwrap();
-    runner.stub = observed_claude(runner.state_dir(), &runner.stub, Some("plan"));
+    runner.stub = observed_claude_session(
+        runner.state_dir(),
+        &runner.stub,
+        Some("plan"),
+        reported_session,
+    );
     let predecessor = Owned::sleep();
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
     let mut fleet = runner.fleet();
@@ -481,6 +506,25 @@ fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
     // number.
     assert_eq!(overseer["harness_pid"], server.pane_pid(&pane));
     assert!(overseer["pending"].is_null(), "pending dropped on publish");
+    let bound_session = intent["phase"]["session_id"].as_str().unwrap();
+    assert_eq!(overseer["session_id"], bound_session);
+    if let Some(reported_session) = reported_session {
+        let rows = rows_file(&runner, &server, &pane);
+        let snapshot = runner
+            .state_dir()
+            .join("tmp/agent-runtime/permissions")
+            .join(rows.file_stem().unwrap())
+            .with_extension("json");
+        let report: Value = serde_json::from_slice(&std::fs::read(snapshot).unwrap()).unwrap();
+        assert_ne!(reported_session, bound_session);
+        assert_eq!(report["identity"]["pid"], overseer["harness_pid"]);
+        assert_eq!(report["identity"]["start"], overseer["harness_start"]);
+        assert_eq!(report["session_id"], reported_session);
+        assert_eq!(report["mode"], "plan");
+        assert_eq!(overseer["permission"], Value::Null);
+        assert_eq!(overseer["permission_unread"], "permission-session-mismatch");
+        return;
+    }
     assert_eq!(
         overseer["permission"],
         "native",
@@ -8467,6 +8511,29 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
         stderr(launched.op())
     );
     let overseer = runner.fleet()["controller"].clone();
+    let mut fleet = runner.fleet();
+    let intents = fleet["intents"].clone();
+    fleet["controller"]["permission"] = Value::Null;
+    fleet["controller"]["permission_unread"] = json!("permission-observation-absent");
+    runner.write_fleet(&fleet);
+    let (held, check) = model_switch(&runner, &launch.env, &account, &work, &overseer);
+    assert_eq!(check["outcome"], "switched", "{check}");
+    assert_eq!(check["recovery_started"], false, "{check}");
+    assert_eq!(runner.fleet()["intents"], intents, "no transfer was asked");
+    let response: Value = serde_json::from_slice(&held.stdout).unwrap();
+    let context = response["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("permission-unread"), "{context}");
+    assert!(
+        context.contains("permission-observation-absent"),
+        "{context}"
+    );
+    let mut fleet = runner.fleet();
+    let current = fleet["controller"].as_object_mut().unwrap();
+    current.remove("permission_unread");
+    current.insert("permission".to_owned(), overseer["permission"].clone());
+    runner.write_fleet(&fleet);
     let (out, check) = model_switch(&runner, &launch.env, &account, &work, &overseer);
     assert_eq!(
         check["outcome"],
@@ -11873,7 +11940,7 @@ fn marks_caller(world: &MarksWorld) -> agent_runtime::controller::views::Caller 
         model: Some("opus".to_owned()),
         effort: None,
         cwd: Some(world.path().display().to_string()),
-        permission: None,
+        permission: Default::default(),
         extra_args: Vec::new(),
         handoff: None,
         identity: Some(agent_runtime::process::Identity {
@@ -13603,7 +13670,7 @@ fn walled_successor(runner: &Runner, entry: &str, account: &Path) -> Value {
         kept: false,
         kept_unmeasured: false,
     };
-    serde_json::to_value(Caller::of(&record).successor_of(&chosen)).unwrap()
+    serde_json::to_value(Caller::of(&record).successor_of(&chosen).unwrap()).unwrap()
 }
 
 /// A walled controller of `caller` on the account `spent` under `home`,
@@ -14091,11 +14158,8 @@ fn watch_reach(runner: &Runner, work: &Path) -> Vec<String> {
     ]
 }
 
-/// The real `watch run` on the runner's fleet state, its interval one
-/// second, until its overseer duty's transfer settles; the watch stopped
-/// and the settled intent returned. The watch is held [`Owned`], so a row
-/// that fails before the stop kills it before its world is removed.
-fn watched_transfer(runner: &Runner) -> Value {
+/// The private watcher for the controller's test fleet.
+fn transfer_watch(runner: &Runner) -> std::process::Command {
     let work = runner.state_dir();
     let state = work.join(agent_runtime::record::FLEET_FILE_NAME);
     let mut watch = isolated();
@@ -14108,6 +14172,17 @@ fn watched_transfer(runner: &Runner) -> Value {
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(work.join("watch.err")).unwrap());
     runner.apply_env(&mut watch);
+    watch
+}
+
+/// The real `watch run` on the runner's fleet state, its interval one
+/// second, until its overseer duty's transfer settles; the watch stopped
+/// and the settled intent returned. The watch is held [`Owned`], so a row
+/// that fails before the stop kills it before its world is removed.
+fn watched_transfer(runner: &Runner) -> Value {
+    let work = runner.state_dir();
+    let state = work.join(agent_runtime::record::FLEET_FILE_NAME);
+    let mut watch = transfer_watch(runner);
     let mut watch = Owned(watch.spawn().expect("watch run"));
     let deadline = Instant::now() + SETTLE;
     while runner.fleet()["intents"].as_array().is_none_or(|intents| {
@@ -14135,6 +14210,15 @@ fn watched_transfer(runner: &Runner) -> Value {
 
 #[test]
 fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesses() {
+    auth_walled_controller(false);
+}
+
+#[test]
+fn the_watch_reports_unread_permission_on_an_auth_wall_before_choosing_a_replacement() {
+    auth_walled_controller(true);
+}
+
+fn auth_walled_controller(unread: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
@@ -14175,10 +14259,48 @@ fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesse
     record["server_start"] = json!(server.start);
     record["account"] = json!(planted(&runner, "eclaude"));
     record["home"] = json!(planted(&runner, "eclaude"));
-    record["permission"] = json!("bypass");
+    if unread {
+        record["permission"] = Value::Null;
+        record["permission_unread"] = json!("permission-observation-absent");
+    } else {
+        record["permission"] = json!("bypass");
+    }
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
+    if unread {
+        let state = runner
+            .state_dir()
+            .join(agent_runtime::record::FLEET_FILE_NAME);
+        let mut watch = Owned(transfer_watch(&runner).spawn().expect("watch run"));
+        let diagnostics =
+            || std::fs::read_to_string(runner.state_dir().join("watch.err")).unwrap_or_default();
+        let read_refusal = |text: &str| {
+            text.lines().any(|line| {
+                line.contains("successor-unread cause=permission-unread")
+                    && line.contains("cause=permission-observation-absent")
+            })
+        };
+        let deadline = Instant::now() + SETTLE;
+        while !read_refusal(&diagnostics()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let notes = diagnostics();
+        stop_live_watch(&runner, &state);
+        let _ = watch.0.wait();
+        assert!(read_refusal(&notes), "{notes}");
+        assert!(!notes.contains("transfer-refused"), "{notes}");
+        let paths = orch_runtime::watch::claim::Paths::of(&state).unwrap();
+        let log = std::fs::read_to_string(paths.log).unwrap();
+        assert!(
+            runner.fleet()["intents"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+        assert!(live(pid), "the watch left the recorded process standing");
+        assert!(!log.contains("overseer-auth-wall"), "{log}");
+        return;
+    }
     let intent = watched_transfer(&runner);
     assert_eq!(intent["cause"], "walled", "{intent}");
     let paths = orch_runtime::watch::claim::Paths::of(
@@ -14210,6 +14332,7 @@ fn a_controller_started_on_its_own_handoff_is_recovered_dead_onto_a_brief_naming
     let mut runner = suite_runner(&server, "stub-confirm");
     runner.init_fleet();
     let work = runner.state_dir().to_path_buf();
+    runner.stub = observed_claude(&work, &runner.stub, Some("bypassPermissions"));
     let (bin, env) = watch_world(&work);
     runner.tools = Some(bin);
     runner.env.extend(env);

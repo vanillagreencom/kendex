@@ -13,6 +13,7 @@ use crate::controller::{
     record_home_mode, record_permission_unread,
 };
 use crate::error::{Error, Result};
+use crate::harness::Harness;
 use crate::journal::{self, intents};
 use crate::record::{self, Document, Locking};
 use crate::settings::Judged;
@@ -21,6 +22,21 @@ pub(super) enum PermissionUpdate {
     Keep,
     Known,
     Unread(&'static str),
+}
+
+impl PermissionUpdate {
+    fn apply(self, record: &mut Document) {
+        match self {
+            Self::Keep if record.contains_key(PERMISSION_UNREAD) => {
+                record::set(record, "permission", Value::Null);
+            }
+            Self::Keep => {}
+            Self::Known => {
+                record::delete(record, PERMISSION_UNREAD);
+            }
+            Self::Unread(cause) => record_permission_unread(record, cause),
+        }
+    }
 }
 
 /// Apply an adoption: the one transition of the read-then-record
@@ -43,20 +59,7 @@ pub(super) fn apply_adoption(
         path: path.to_path_buf(),
     })?;
     let mut doc = read_doc.clone();
-    let adopted = adopt_controller(path, &mut doc, r, read.evidence())?;
-    let controller = record::object_mut(path, &mut doc, MEMBER)?;
-    match permission {
-        PermissionUpdate::Keep if controller.contains_key(PERMISSION_UNREAD) => {
-            record::set(controller, "permission", Value::Null);
-        }
-        PermissionUpdate::Keep => {}
-        PermissionUpdate::Known => {
-            record::delete(controller, PERMISSION_UNREAD);
-        }
-        PermissionUpdate::Unread(cause) => {
-            record_permission_unread(controller, cause);
-        }
-    }
+    let adopted = adopt_controller(path, &mut doc, r, read.evidence(), permission)?;
     let adopted_record: Option<Overseer> = record::field(path, &doc, MEMBER)?;
     if let Some(account) = adopted_record
         .as_ref()
@@ -92,6 +95,7 @@ fn adopt_controller(
     doc: &mut Document,
     r: &AdoptController,
     read: &AdoptionRead,
+    permission: PermissionUpdate,
 ) -> Result<ControllerAdopted> {
     let intents = intents(path, doc)?;
     if let Some(intent) = intents.iter().find(|i| i.open() && i.op.on_controller()) {
@@ -102,6 +106,25 @@ fn adopt_controller(
         });
     }
     let current: Option<Overseer> = record::field(path, doc, MEMBER)?;
+    // A pane is reused. Its prior missing report belongs to the Claude
+    // process the record identified before this adoption changes it.
+    let same_session = read.same
+        && r.harness == Harness::Claude.name()
+        && current.as_ref().is_some_and(|prior| {
+            prior.extra.get("harness").and_then(Value::as_str) == Some(Harness::Claude.name())
+                && super::predecessor_identity(prior)
+                    .is_some_and(|identity| identity == read.identity)
+                && r.session_id
+                    .as_ref()
+                    .zip(prior.session_id.as_ref())
+                    .is_none_or(|(new, old)| new == old)
+        });
+    let permission = match permission {
+        PermissionUpdate::Keep if !same_session => PermissionUpdate::Known,
+        update @ (PermissionUpdate::Keep
+        | PermissionUpdate::Known
+        | PermissionUpdate::Unread(_)) => update,
+    };
     let prior_generation = current.as_ref().and_then(|o| o.generation).unwrap_or(0);
     let home = match &read.home {
         Some(kept) => Some(kept.home.display().to_string()),
@@ -135,6 +158,7 @@ fn adopt_controller(
         for (key, value) in adopted_posture(path, r)? {
             record::set(record, key, value);
         }
+        permission.apply(record);
         for key in ["pending", "exit", "off"] {
             record::delete(record, key);
         }
@@ -182,6 +206,11 @@ fn adopt_controller(
     if let Some(implicit) = home_mode {
         record["home_implicit"] = json!(implicit);
     }
+    permission.apply(
+        record
+            .as_object_mut()
+            .expect("the adopted controller object"),
+    );
     record::set(doc, MEMBER, record);
     Ok(ControllerAdopted {
         generation,
@@ -222,6 +251,70 @@ mod tests {
         match serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap() {
             Value::Object(map) => map,
             other => panic!("not an object: {other}"),
+        }
+    }
+
+    #[test]
+    fn unread_permission_belongs_to_the_adopted_claude_process() {
+        let mut fleet: Document = serde_json::from_str(super::super::testing::FLEET).unwrap();
+        let previous = fleet.get_mut(MEMBER).unwrap().as_object_mut().unwrap();
+        previous.insert("harness".into(), json!("claude"));
+        previous.insert("harness_pid".into(), json!(5151));
+        previous.insert("harness_start".into(), json!("ticks:5151"));
+        record_permission_unread(previous, "permission-observation-absent");
+
+        let prior_session = fleet[MEMBER]["session_id"].as_str().unwrap();
+        for (harness, start, session, keep) in [
+            ("claude", "ticks:5151", prior_session, true),
+            ("claude", "ticks:5152", prior_session, false),
+            ("claude", "ticks:5151", "another-conversation", false),
+            ("codex", "ticks:5151", prior_session, false),
+        ] {
+            let mut doc = fleet.clone();
+            let request = AdoptController {
+                pane: "%7".into(),
+                socket: None,
+                harness: harness.into(),
+                session_id: Some(session.into()),
+                account: None,
+                home: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                session_rows: None,
+                permission: Some(crate::launch::Permission::Native),
+                extra_args: None,
+            };
+            let read = AdoptionRead {
+                home: None,
+                identity: Identity {
+                    pid: 5151,
+                    start: start.into(),
+                },
+                server: 41020,
+                server_start: 1_769_590_000,
+                socket: "/tmp/tmux-1000/default".into(),
+                window: "@3".into(),
+                same: true,
+            };
+            let adopted = adopt_controller(
+                Path::new(record::FLEET_FILE_NAME),
+                &mut doc,
+                &request,
+                &read,
+                PermissionUpdate::Keep,
+            )
+            .unwrap();
+            assert!(adopted.healed);
+            let after = &doc[MEMBER];
+            assert_eq!(after["harness"], harness);
+            if keep {
+                assert_eq!(after["permission"], Value::Null);
+                assert_eq!(after[PERMISSION_UNREAD], "permission-observation-absent");
+            } else {
+                assert_eq!(after["permission"], "native");
+                assert!(after.get(PERMISSION_UNREAD).is_none());
+            }
         }
     }
 

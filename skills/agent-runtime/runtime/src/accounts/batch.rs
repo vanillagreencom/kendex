@@ -729,7 +729,7 @@ mod tests {
     #[test]
     fn a_walled_overseer_walk_never_takes_a_provider_ended_plan_on_usage_429() {
         use super::super::walk::{Ground, Hosted, WalkAnswer, walk};
-        use crate::controller::successor::{Leaving, recovery_walk};
+        use crate::controller::successor::{Leaving, stop_walk};
         use crate::controller::views::Caller;
 
         let root = tempfile::tempdir().unwrap();
@@ -758,7 +758,9 @@ mod tests {
             model: Some("opus".to_owned()),
             ..Caller::default()
         };
-        let req = recovery_walk(&caller, Harness::Claude, Leaving::Account);
+        let req = stop_walk(&caller, Harness::Claude, Leaving::Account)
+            .unwrap()
+            .unwrap();
         let local = AccountRow::parse(
             &json!({"alias":"4claude","config_dir":dir,"harness":"claude","measured_through":"local",
                     "status":"rate_limited","refused_endpoint":"usage","verdict":"unmeasured"}),

@@ -593,7 +593,7 @@ pub fn request_transfer(
             fields: changed,
         });
     }
-    super::views::require_permission(record)?;
+    super::views::PermissionReading::read(record).for_launch()?;
     record::set(record, "pending", value(path, &r.successor)?);
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
     intent.original_pending = Some(standing).filter(|v| !v.is_null());

@@ -59,7 +59,7 @@ pub struct Caller {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub cwd: Option<String>,
-    pub permission: Option<Permission>,
+    pub permission: PermissionReading,
     pub extra_args: Vec<String>,
     /// The handoff the controller's brief named, kept by its successor.
     pub handoff: Option<String>,
@@ -75,7 +75,7 @@ impl Caller {
             model: text(record.raw.get("model")),
             effort: text(record.raw.get("effort")),
             cwd: text(record.raw.get("cwd")),
-            permission: permission(record.raw.get("permission")),
+            permission: record.permission(),
             extra_args: record
                 .raw
                 .get("extra_args")
@@ -176,9 +176,10 @@ impl Caller {
     /// account is not its home (a Pi seat). An account the walk admitted
     /// with its model's window unread carries `scope: unread` to the launch,
     /// and one it took with nothing measuring it `scope: unmeasured`.
-    pub fn successor_of(&self, chosen: &walk::Chosen) -> Pending {
+    pub fn successor_of(&self, chosen: &walk::Chosen) -> Result<Pending> {
+        let permission = self.permission.for_launch()?;
         let same = self.harness == Some(chosen.harness);
-        Pending {
+        Ok(Pending {
             harness: Some(chosen.harness.name().to_owned()),
             account: chosen.account.clone(),
             home: self
@@ -193,7 +194,7 @@ impl Caller {
             resume: None,
             resume_file: None,
             permission: if same {
-                self.permission
+                permission
             } else {
                 chosen.cross_permission
             },
@@ -210,7 +211,7 @@ impl Caller {
                 .filter(|scope| matches!(scope.as_str(), Some("unread" | "unmeasured")))
                 .map(|scope| serde_json::Map::from_iter([("scope".to_owned(), scope.clone())]))
                 .unwrap_or_default(),
-        }
+        })
     }
 }
 
@@ -419,26 +420,61 @@ pub fn text(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// A member's permission posture; `None` where it names none a launch reads.
-pub fn permission(value: Option<&Value>) -> Option<Permission> {
-    value.and_then(|p| serde_json::from_value(p.clone()).ok())
+/// The recorded posture, an older record's empty field, or a live mode
+/// report that could not be read. Only the first two can supply a launch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PermissionReading {
+    Known(Permission),
+    #[default]
+    LegacyEmpty,
+    Unread {
+        pane: String,
+        cause: String,
+    },
 }
 
-/// An old record can omit permission. An explicit unread observation is a
-/// different case and must not take the old record's launch default.
-pub(super) fn require_permission(record: &serde_json::Map<String, Value>) -> Result<()> {
-    if let Some(unread) = record.get(super::PERMISSION_UNREAD) {
-        let cause = unread
-            .as_str()
-            .filter(|cause| !cause.is_empty())
-            .unwrap_or("permission-cause-invalid");
-        let pane = record.get("pane").and_then(Value::as_str).unwrap_or("");
-        return Err(Error::refused(
-            "permission-unread",
-            &[("pane", pane), ("cause", cause)],
-        ));
+impl From<Option<Permission>> for PermissionReading {
+    fn from(permission: Option<Permission>) -> Self {
+        permission.map_or(Self::LegacyEmpty, Self::Known)
     }
-    Ok(())
+}
+
+impl PermissionReading {
+    pub(crate) fn read(record: &serde_json::Map<String, Value>) -> Self {
+        let unread = |cause: &str| Self::Unread {
+            pane: record
+                .get("pane")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            cause: cause.to_owned(),
+        };
+        if let Some(marker) = record.get(super::PERMISSION_UNREAD) {
+            return unread(
+                marker
+                    .as_str()
+                    .filter(|cause| !cause.is_empty())
+                    .unwrap_or("permission-cause-invalid"),
+            );
+        }
+        match record.get("permission") {
+            None | Some(Value::Null) => Self::LegacyEmpty,
+            Some(value) => serde_json::from_value(value.clone())
+                .map_or_else(|_| unread("permission-record-unparsed"), Self::Known),
+        }
+    }
+
+    /// Legacy records leave a launch free to use its configured default.
+    pub fn for_launch(&self) -> Result<Option<Permission>> {
+        match self {
+            Self::Known(permission) => Ok(Some(*permission)),
+            Self::LegacyEmpty => Ok(None),
+            Self::Unread { pane, cause } => Err(Error::refused(
+                "permission-unread",
+                &[("pane", pane), ("cause", cause)],
+            )),
+        }
+    }
 }
 
 impl Record {
@@ -474,6 +510,10 @@ impl Record {
         })
     }
 
+    pub fn permission(&self) -> PermissionReading {
+        PermissionReading::read(&self.raw)
+    }
+
     pub fn pane_key(&self) -> String {
         format!("{} {}", self.server, self.pane)
     }
@@ -484,18 +524,25 @@ impl Record {
     /// root kept where its account is not its home. The dead session's
     /// handoff is what its successor reads, so no held successor resumes the
     /// dead session.
-    pub fn held_successor(&self) -> Option<Pending> {
-        if let Some(pending) = &self.pending {
-            return Some(pending.clone());
-        }
-        self.own_successor()
+    pub fn held_successor(&self) -> Result<Option<Pending>> {
+        let caller = Caller::of(self);
+        let permission = caller.permission.for_launch()?;
+        Ok(self
+            .pending
+            .clone()
+            .or_else(|| self.own_launch(caller, permission)))
     }
 
     /// This record's own launch fields as a fresh session's: the same
     /// harness, account, model, effort, directory, posture and handoff, on
     /// the home its launch prepares.
-    pub fn own_successor(&self) -> Option<Pending> {
+    pub fn own_successor(&self) -> Result<Option<Pending>> {
         let caller = Caller::of(self);
+        let permission = caller.permission.for_launch()?;
+        Ok(self.own_launch(caller, permission))
+    }
+
+    fn own_launch(&self, caller: Caller, permission: Option<Permission>) -> Option<Pending> {
         let harness = caller.harness?;
         Some(Pending {
             harness: Some(harness.name().to_owned()),
@@ -510,7 +557,7 @@ impl Record {
             class: text(self.raw.get("class")),
             resume: None,
             resume_file: None,
-            permission: caller.permission,
+            permission,
             extra_args: caller.extra_args,
             handoff: caller.handoff,
             extra: serde_json::Map::new(),

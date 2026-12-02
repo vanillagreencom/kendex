@@ -55,14 +55,14 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
 /// The controller's own harness and recorded words. The harness ties its
 /// numeric preference entries to their CLI and its native arguments to
 /// same-harness successors.
-pub fn source(caller: &Caller, harness: Harness) -> Source {
-    Source {
+fn source(caller: &Caller, harness: Harness) -> Result<Source> {
+    Ok(Source {
         harness,
-        flags: match caller.permission {
+        flags: match caller.permission.for_launch()? {
             Some(Permission::Bypass) => None,
             Some(Permission::Native) | None => Some(caller.extra_args.clone()),
         },
-    }
+    })
 }
 
 /// The walk a succession the `mark` sent takes for `caller` on `harness`.
@@ -87,6 +87,7 @@ fn walk_request(
     mark: MarkKind,
     now: u64,
 ) -> Result<WalkRequest> {
+    let source = source(caller, harness)?;
     let (state, reached) = match mark {
         MarkKind::Headroom | MarkKind::Rate => (None, None),
         MarkKind::Context | MarkKind::Memory => {
@@ -101,17 +102,16 @@ fn walk_request(
     let mut entry = caller.walk_entry(harness);
     entry.keep = state == Some(AccountState::HasRoom)
         && matches!(mark, MarkKind::Context | MarkKind::Memory);
-    Ok(match mark {
+    let plan = match mark {
         MarkKind::Headroom | MarkKind::Rate => recovery_walk(caller, harness, Leaving::Account),
-        MarkKind::Context => departing(
-            caller,
-            harness,
-            Some(entry),
-            Vec::new(),
-            (!choosing.controller.preference_set).then(String::new),
-        ),
-        MarkKind::Memory => departing(caller, harness, Some(entry), Vec::new(), None),
-    })
+        MarkKind::Context | MarkKind::Memory => RecoveryWalk {
+            caller: Some(entry),
+            exclude: Vec::new(),
+            preference: (mark == MarkKind::Context && !choosing.controller.preference_set)
+                .then(String::new),
+        },
+    };
+    Ok(plan.request(source))
 }
 
 /// What a succession leaves behind: the stopped session's account, at a
@@ -127,6 +127,30 @@ pub enum Leaving<'a> {
     },
 }
 
+/// The entries left in a recovery walk. The lane watch also uses its
+/// provider preference filter before forming its own lane request.
+pub struct RecoveryWalk {
+    pub preference: Option<String>,
+    caller: Option<crate::accounts::walk::Caller>,
+    exclude: Vec<String>,
+}
+
+impl RecoveryWalk {
+    fn request(self, source: Source) -> WalkRequest {
+        WalkRequest {
+            scope: Scope::Overseer,
+            preference: self.preference,
+            lane: None,
+            exclude: self.exclude,
+            max_pct: None,
+            min_headroom_pct: None,
+            source: Some(source),
+            caller: self.caller,
+            keep_unmeasured: true,
+        }
+    }
+}
+
 /// The walk a succession that leaves `leaving` takes for `caller` on
 /// `harness`. Leaving the account, the account is left out of every pick
 /// and the caller's own entry is walked last, never kept. Leaving the
@@ -134,15 +158,13 @@ pub enum Leaving<'a> {
 /// are walked. A preference the grammar refuses is walked as
 /// written, so the walk refuses it by its own rule. Either walk takes one
 /// account nothing measured where none has room.
-pub fn recovery_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> WalkRequest {
+pub fn recovery_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> RecoveryWalk {
     match leaving {
-        Leaving::Account => departing(
-            caller,
-            harness,
-            Some(caller.walk_entry(harness)),
-            caller.account.iter().cloned().collect(),
-            None,
-        ),
+        Leaving::Account => RecoveryWalk {
+            caller: Some(caller.walk_entry(harness)),
+            exclude: caller.account.iter().cloned().collect(),
+            preference: None,
+        },
         Leaving::Provider { preference } => {
             let own = provider(harness, caller.model.as_deref().unwrap_or_default());
             let kept = match Preference::parse(preference, Scope::Overseer) {
@@ -159,7 +181,11 @@ pub fn recovery_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> Wal
                     .join(","),
                 Err(_) => preference.to_owned(),
             };
-            departing(caller, harness, None, Vec::new(), Some(kept))
+            RecoveryWalk {
+                caller: None,
+                exclude: Vec::new(),
+                preference: Some(kept),
+            }
         }
     }
 }
@@ -169,11 +195,16 @@ pub fn recovery_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> Wal
 /// account: a stop's move retires the stopped session as walled, which
 /// spends that account (`transition::check_cause` refuses a walled
 /// transfer naming none), so nothing moves it.
-pub fn stop_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> Option<WalkRequest> {
-    caller
+pub fn stop_walk(
+    caller: &Caller,
+    harness: Harness,
+    leaving: Leaving,
+) -> Result<Option<WalkRequest>> {
+    let source = source(caller, harness)?;
+    Ok(caller
         .account
         .as_ref()
-        .map(|_| recovery_walk(caller, harness, leaving))
+        .map(|_| recovery_walk(caller, harness, leaving).request(source)))
 }
 
 /// The company whose service a session on `harness` running `model` sends
@@ -199,29 +230,6 @@ pub(super) fn provider(harness: Harness, model: &str) -> Option<&str> {
     })
 }
 
-/// An overseer succession's walk: the caller's source posture, the
-/// `entry` walked last, the accounts `exclude` names left out, over
-/// `preference` in place of the setting's.
-fn departing(
-    caller: &Caller,
-    harness: Harness,
-    entry: Option<crate::accounts::walk::Caller>,
-    exclude: Vec<String>,
-    preference: Option<String>,
-) -> WalkRequest {
-    WalkRequest {
-        scope: Scope::Overseer,
-        preference,
-        lane: None,
-        exclude,
-        max_pct: None,
-        min_headroom_pct: None,
-        source: Some(source(caller, harness)),
-        caller: entry,
-        keep_unmeasured: true,
-    }
-}
-
 /// The walk and the pick the choice judges on, its opener's: the walk over
 /// the entries the request names, each on the host it names, and the pick
 /// over the accounts of one host (`None` this machine's).
@@ -242,7 +250,6 @@ struct Recorded {
 fn recorded(path: &Path, pane: &str) -> Result<Recorded> {
     let record = controller_record(path)?
         .ok_or_else(|| refused("record-missing", &[("path", &path.display().to_string())]))?;
-    super::views::require_permission(&record.raw)?;
     let caller = Caller::of(&record);
     let harness = caller
         .harness
@@ -308,7 +315,9 @@ pub fn successor(
             exclude: Vec::new(),
             max_pct: None,
             min_headroom_pct: None,
-            source: recorded.map(|recorded| source(&recorded.caller, recorded.harness)),
+            source: recorded
+                .map(|recorded| source(&recorded.caller, recorded.harness))
+                .transpose()?,
             caller: None,
             keep_unmeasured: false,
         },
@@ -350,7 +359,7 @@ fn opened(
     let mut pending = recorded.map_or_else(
         || Caller::default().successor_of(chosen),
         |recorded| recorded.caller.successor_of(chosen),
-    );
+    )?;
     posture(&mut pending, choosing.launch)?;
     pending.cwd.get_or_insert_with(|| cwd.display().to_string());
     pending.handoff = handoff
@@ -471,11 +480,14 @@ pub fn stopped(
     let may_move = choosing.controller.succession.get()? == Succession::On;
     let request = leaving
         .filter(|_| may_move)
-        .and_then(|leaving| stop_walk(&recorded.caller, recorded.harness, leaving));
+        .map(|leaving| stop_walk(&recorded.caller, recorded.harness, leaving))
+        .transpose()
+        .map(Option::flatten);
     let Ground { walk, pick } = ground;
     let found = match request {
-        Some(request) => Some(walk(&held(path, request, now)?)),
-        None => None,
+        Ok(Some(request)) => Some(walk(&held(path, request, now)?)),
+        Err(refusal) => Some(Err(refusal)),
+        Ok(None) => None,
     };
     let (walked, walk_refused) = match found {
         Some(Ok(walked)) => (Some(walked), None),
@@ -607,9 +619,8 @@ pub fn recovery(launch: &LaunchSettings, path: &Path, predecessor: &str) -> Resu
         .flatten()
         .and_then(|overseer| Record::read(Some(&overseer)))
         .ok_or_else(missing)?;
-    super::views::require_permission(&record.raw)?;
     let mut successor = record
-        .own_successor()
+        .own_successor()?
         .ok_or_else(|| refused("harness-unnamed", &[("pane", predecessor)]))?;
     posture(&mut successor, launch)?;
     let mut expected = record.expected();
@@ -638,9 +649,8 @@ pub fn resumed(launch: &LaunchSettings, path: &Path) -> Result<Value> {
     let doc = record::read_document(path)?.ok_or_else(missing)?;
     let overseer = record::field::<Overseer>(path, &doc, MEMBER)?.ok_or_else(missing)?;
     let record = Record::read(Some(&overseer)).ok_or_else(missing)?;
-    super::views::require_permission(&record.raw)?;
     let mut successor = record
-        .own_successor()
+        .own_successor()?
         .ok_or_else(|| refused("harness-unnamed", &[("pane", &record.pane)]))?;
     posture(&mut successor, launch)?;
     let id = overseer
@@ -985,7 +995,8 @@ mod tests {
         ];
         for (case, caller, leaving, walked, exclude, entry) in rows {
             let harness = caller.harness.unwrap();
-            let request = recovery_walk(&caller, harness, leaving);
+            let request =
+                recovery_walk(&caller, harness, leaving).request(source(&caller, harness).unwrap());
             assert_eq!(request.preference.as_deref(), walked, "{case}");
             assert_eq!(request.exclude, exclude, "{case}");
             assert_eq!(

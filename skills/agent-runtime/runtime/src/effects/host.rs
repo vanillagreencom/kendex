@@ -2374,8 +2374,10 @@ fn adopted_posture(
 ) -> Option<(Permission, Vec<String>)> {
     let recorded_process = || {
         same && recorded.is_some_and(|recorded| {
-            views::permission(recorded.extra.get("permission")).is_some()
-                && predecessor_identity(recorded).is_some_and(|prior| prior == *identity)
+            matches!(
+                views::PermissionReading::read(&recorded.extra),
+                views::PermissionReading::Known(_)
+            ) && predecessor_identity(recorded).is_some_and(|prior| prior == *identity)
         })
     };
     match (stated, unnamed) {

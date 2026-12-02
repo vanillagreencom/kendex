@@ -487,24 +487,54 @@ fn a_hand_started_claude_session_registers_its_running_bypass_and_can_choose_cop
         });
         std::fs::write(&observation, report.to_string()).unwrap();
     };
-    let successor = || {
-        world
-            .runtime()
+    let command = || {
+        let mut command = world.runtime();
+        command
             .args(["controller", "successor", "--record"])
-            .arg(&record)
+            .arg(&record);
+        command
+    };
+    let successor = || {
+        let mut command = command();
+        command
             .arg("--cwd")
             .arg(&cwd)
-            .args(["--predecessor", &pane])
-            .output()
-            .unwrap()
+            .args(["--predecessor", &pane]);
+        command
     };
     let (missing, _) = register();
-    let refused = successor();
+    let mut fleet: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    fleet[agent_runtime::controller::MEMBER]["session_id"] = json!(id);
+    std::fs::write(&record, fleet.to_string()).unwrap();
+    let refused = [
+        successor().output().unwrap(),
+        successor().arg("--recover").output().unwrap(),
+        command().arg("--resume").output().unwrap(),
+    ];
+    let provider_retry = successor()
+        .env("AGENT_RUNTIME_CONTROLLER_SUCCESSION", "off")
+        .args(["--stop", "provider"])
+        .output()
+        .unwrap();
+    let last = now();
+    let since = last - agent_runtime::stop::PROVIDER_PATIENCE.as_secs() - 1;
+    let provider_move = successor()
+        .env("AGENT_RUNTIME_CONTROLLER_SUCCESSION", "on")
+        .args([
+            "--stop",
+            "provider",
+            "--since",
+            &since.to_string(),
+            "--last",
+            &last.to_string(),
+        ])
+        .output()
+        .unwrap();
     report_bypass(&missing, &missing["harness_start"]);
     let (observed, _) = register();
     assert_eq!(observed["permission"], json!("bypass"));
     assert!(observed.get("permission_unread").is_none());
-    let picked = successor();
+    let picked = successor().output().unwrap();
     assert!(picked.status.success(), "{picked:?}");
     let reply: Value = serde_json::from_slice(&picked.stdout).unwrap();
     assert_eq!(
@@ -519,15 +549,34 @@ fn a_hand_started_claude_session_registers_its_running_bypass_and_can_choose_cop
         missing["permission_unread"],
         "permission-observation-absent"
     );
-    assert!(!refused.status.success(), "{refused:?}");
-    let refusal: Value = serde_json::from_slice(&refused.stdout).unwrap();
-    assert_eq!(refusal["refusal"]["key"], "permission-unread");
-    assert!(
-        refusal["refusal"]["fields"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(["cause", "permission-observation-absent"]))
-    );
+    let check_refusal = |refusal: &Value| {
+        assert_eq!(refusal["key"], "permission-unread", "{refusal}");
+        assert!(
+            refusal["fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(["cause", "permission-observation-absent"])),
+            "{refusal}"
+        );
+    };
+    for output in refused {
+        assert!(!output.status.success(), "{output:?}");
+        let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        check_refusal(&refusal["refusal"]);
+    }
+    for (output, move_due) in [(provider_retry, false), (provider_move, true)] {
+        assert!(output.status.success(), "{output:?}");
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = &answer["result"];
+        assert_eq!(result["action"]["action"], "resume", "{result}");
+        assert_eq!(result["walk"], Value::Null, "{result}");
+        assert_eq!(result["successor"], Value::Null, "{result}");
+        if move_due {
+            check_refusal(&result["walk_refused"]);
+        } else {
+            assert!(result.get("walk_refused").is_none(), "{result}");
+        }
+    }
 
     report_bypass(&observed, &json!("ticks:0"));
     let (stale, _) = register();
