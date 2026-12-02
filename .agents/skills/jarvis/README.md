@@ -120,10 +120,11 @@ Run `kendex refresh` in your Jarvis home. With a satellite, update Jarvis main f
 
 `kendex refresh` updates package files on disk and restarts no unit. It preserves your instructions, own skills, memory and handoffs. Opening the home in VGS only checks the installed package and starting files. VGS Setup offers an explicit **Update** action when a package update is available there.
 
-After the refresh, restart the processes that load the package at startup:
+After a watch loop starts once with automatic replacement, it checks for compatible updates at the start of each pass. It switches after any in-flight controller recovery finishes and keeps its event log and batch state. The loop records `EVENT watch-replaced` with the old and new code keys.
 
-- For the [satellite watch service](references/control-host-events.md#satellite) installed for this home, run `systemctl --user restart jarvis-watch.service`. If the shipped service template changed, rerun `.agents/skills/jarvis/scripts/watch-loop install --home .` from the same environment you use for forwarding. The installer writes the unit, reloads systemd and restarts the service.
-- For a session-owned watch loop, stop and start it from the same home through [Control-host events](workflows/session.md#control-host-events). Keep its event log and batch state.
+The first refresh that installs automatic replacement requires one start with the new code. If an older loop is still running, use `systemctl --user restart jarvis-watch.service` for the satellite service or follow [Control-host events](workflows/session.md#control-host-events) to stop and start a session-owned watch.
+
+- If the [satellite watch service](references/control-host-events.md#satellite) template changed, rerun `.agents/skills/jarvis/scripts/watch-loop install --home .` from the same environment you use for forwarding. The installer writes the unit, reloads systemd and restarts the service.
 - For a [1Password broker](references/accounts-and-secrets.md#1password-broker) that runs this home's `op-broker`, wait for its clients to finish. For a user service, run `systemctl --user restart` with the broker's unit name. For a manually started broker, stop it and start it again with its existing settings. Check for `state=ready` before sending requests.
 
 ## Uninstall
