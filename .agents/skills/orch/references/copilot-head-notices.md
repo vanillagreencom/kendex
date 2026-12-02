@@ -126,7 +126,7 @@ An `awaiting-stale` line means no approval reached the head within the quiet per
 - A head a `copilot-declined-unchanged` notice names takes that notice's rule instead.
 
 1. When the owning lane's own review of that head passed with no open blocker, read the pull request's current head and author through `gh api repos/[OWNER/REPO]/pulls/[N]`. Require `.head.sha` to match the reviewed head and read `.user.login`. A failed read or moved head stays unapproved and takes its normal review route.
-   - Read the configured `ORCH_OVERSEER_REVIEW_LOGIN` from the trusted consumer checkout with `orch-env`. Compare the complete login from `.user.login`, including the app's `[bot]` suffix. If the author is that login, keep the PR open. Once `github.sh check-review-replies [N]` passes, use [communication-modes.md § Item asks](communication-modes.md#item-asks) to ask the repository owner for an independent eligible reviewer to approve the reviewed head in GitHub. Name the PR and full SHA and reuse an open ask for that head. Close it when GitHub reports approval on that head. A later head takes its own review and approval.
+   - Read the configured `ORCH_OVERSEER_REVIEW_LOGIN` from the trusted consumer checkout with `orch-env`. Compare the complete login from `.user.login`, including the app's `[bot]` suffix. If the author is that login, keep the PR open and take [§ Independent approval tasks](#independent-approval-tasks).
    - When the configured app is independent of the author, approve the head with `approve-head`, `hold_copilot` `true`.
    - The base's rules count the app's approval like Copilot's, and no ruleset or setting changes.
    - On an app approval, send the Jarvis session, while one runs, one notice naming the pull request and the head.
@@ -141,6 +141,26 @@ An `awaiting-stale` line means no approval reached the head within the quiet per
      - When the head's workflow state tier is `micro`, the lane ran no internal review. Approve nothing, and direct the lane to take [micro.md § Escape](../workflows/micro.md#escape) through `/orch small [ISSUE_ID]`, with one internal review round before the fallback approval.
      - The overseer reviews nothing itself on this branch.
    - Any other answer: direct the lane on what its review left open.
+
+## Independent approval tasks
+
+Before asking, complete the reconciliation below for this PR even when it has no task yet. When the PR is open at the reviewed head, GitHub still requires approval and `github.sh check-review-replies [N]` passes, ask the repository owner for an independent eligible reviewer to approve that head in GitHub. Follow [communication-modes.md § Item asks](communication-modes.md#item-asks). Name the PR and full SHA, and pass `--source-ref "independent-approval [OWNER/REPO]#[N] head=[SHA]"` with the item task. Reuse an open task with the same reference. A moved head goes through its own review before a new task is sent.
+
+**Reconcile.** Read `lane-mail pending --item overseer --to owner`. Select task rows whose `source_ref` has the form above. For a PR or task event, select the named PR or ask ID. On a heartbeat, take every matching row. Read each selected PR once, directly by number:
+
+```bash
+gh pr view [N] --repo [OWNER/REPO] --json state,headRefOid,reviewDecision
+```
+
+| Live GitHub result | Task action |
+|---|---|
+| `CLOSED` or `MERGED` | Close the task and report the terminal state. |
+| `OPEN` on a different head | Close the superseded task and name the new head. |
+| `OPEN` on the task's head with `reviewDecision` `APPROVED` | Close the task as approved. |
+| `OPEN` on the task's head with any other decision | Keep the task open. |
+| Unreadable mailbox or PR result | Report the read failure and keep the affected tasks open. |
+
+Close by the resolve-and-notice route in [oversee-events.md § Outside contributions](oversee-events.md#outside-contributions), with the applicable result as the reason. If resolution fails, report it and finish that close before sending a task for the new head. An owner reply, elapsed deadline or missing attention line supplies no GitHub result. GitHub still enforces approval and thread resolution.
 
 ## Use 1 rows
 
