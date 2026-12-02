@@ -957,23 +957,36 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
 
     def test_running_watch_loads_refreshed_code_and_keeps_state(self):
         source = self.scripts / "lib/watch.py"
+        launcher = self.scripts / "watch-loop"
         original = source.read_text()
-        poll = "                    pending = watch._poll(passes, pending, int(time.time()))"
-        self.assertEqual(original.count(poll), 1)
-        self.executable("ssh", "#!/bin/sh\nexit 255\n")
+        original_launcher = launcher.read_text()
+        poll = re.search(r"(?m)^( +)pending = watch\._poll\(passes, pending, int\(time.time\(\)\)\)", original)
+        exec_call = re.search(r"(?m)^( +)os\.execve\(args\.bash, command, env\)$", original)
+        self.assertIsNotNone(poll)
+        self.executable("ssh", '#!/bin/sh\nif [ -n "$SSH_HOLD" ]; then\n'
+                        '  printf "%s\\n" "$PPID" >> "$SSH_HOLD.entered"\n'
+                        '  while [ ! -f "$SSH_HOLD.release" ]; do sleep 0.05; done\n'
+                        'fi\nexit 255\n')
         notify = self.root / "ready"
         self.executable("systemd-notify", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$READY_FILE"\n')
 
         def observe_pass(version):
-            probe = f'                    print(f"pass-{version} {{os.getpid()}}", file=sys.stderr, flush=True)\n'
+            prefix = poll[1]
+            probe = prefix + 'active_key = locals().get("key", "unknown")\n'
+            probe += prefix + f'print(f"pass-{version} {{os.getpid()}} {{active_key}}", file=sys.stderr, flush=True)\n'
             if version == "before":
-                probe += ('                    if not getattr(watch, "_fixture_ready", False):\n'
-                          '                        watch._fixture_ready = True\n'
-                          '                        sys.stdin.readline()\n')
-            return original.replace(poll, probe + poll)
+                probe += prefix + 'sys.stdin.readline()\n'
+            instrumented = original[:poll.start()] + probe + original[poll.start():]
+            if version == "before" and exec_call is not None:
+                prefix = exec_call[1]
+                instrumented = instrumented.replace(exec_call[0],
+                    prefix + 'print("replacement-ready", file=sys.stderr, flush=True)\n'
+                    + prefix + 'sys.stdin.readline()\n' + exec_call[0])
+            return instrumented
 
         for service in (False, True):
             with self.subTest(service=service):
+                launcher.write_text(original_launcher)
                 notify.unlink(missing_ok=True)
                 self.settings.update(JARVIS_LOG_DIR=str(self.root / f"log-{service}"),
                                      JARVIS_MAIN_HOST="main.example:/isolated-home", JARVIS_WAKE_SETTLE_SECS="86400")
@@ -985,8 +998,13 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 updated = observe_pass("after").replace('if __name__ == "__main__":\n',
                     'if __name__ == "__main__":\n'
                     '    print(f"replacement-start {os.getpid()}", file=sys.stderr, flush=True)\n'
-                    '    sys.stdin.readline()\n')
-                env = self.env | self.settings | {"READY_FILE": str(notify)}
+                    '    sys.stdin.readline()\n'
+                    '    real_clock = time.time\n'
+                    '    time.time = lambda: real_clock() + 86400 * Path(os.environ["DUE_FILE"]).exists()\n')
+                due = self.root / "advance-clock"
+                ssh_hold = self.root / "ssh-hold"
+                env = dict(self.env, **self.settings, READY_FILE=str(notify), DUE_FILE=str(due),
+                           SSH_HOLD=str(ssh_hold) if service else "")
                 env.update({f"XDG_{kind}_HOME": str(self.root / kind.lower())
                             for kind in ("CONFIG", "DATA", "STATE", "CACHE")})
                 command = [BASH, self.scripts / "watch-loop", "--home", "."]
@@ -994,43 +1012,69 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                     command.append("--satellite")
                     env["NOTIFY_SOCKET"] = str(self.root / "notify.sock")
                 with subprocess.Popen(command, cwd=self.home, env=env, stdin=subprocess.PIPE,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       bufsize=0, start_new_session=True) as child:
                     observed = []
 
-                    def wait_for(prefix, *, unexpected=None):
-                        end = monotonic() + 6
-                        while select.select([child.stderr], [], [], max(0, end - monotonic()))[0]:
+                    def wait_for(prefix, *, stream=child.stderr, unexpected=None):
+                        end = monotonic() + 12
+                        while select.select([stream], [], [], max(0, end - monotonic()))[0]:
                             if monotonic() >= end:
                                 break
-                            line = child.stderr.readline().decode().strip()
+                            line = stream.readline().decode().strip()
                             self.assertTrue(line, observed)
                             observed.append(line)
                             self.assertNotEqual(line, unexpected, observed)
                             if line.startswith(prefix):
-                                return line.removeprefix(prefix)
+                                return line[len(prefix):]
                         self.fail(f"timed out waiting for {prefix!r}: {observed}")
 
                     try:
-                        pid = wait_for("pass-before ")
+                        old_pass = wait_for("pass-before ")
+                        pid, old_key = old_pass.split()
                         replacement = source.with_suffix(".refreshed")
                         replacement.write_text(updated)
                         replacement.replace(source)
+                        # write_tree creates a file at its installed path before writing it.
+                        launcher.write_text("")
                         child.stdin.write(b"\n")
-                        self.assertEqual(wait_for("replacement-start ", unexpected=f"pass-before {pid}"), pid)
+                        self.assertEqual(wait_for("pass-before "), old_pass)
+                        # A complete pre-handoff launcher accepts only ordinary starts.
+                        launcher.write_text('#!/usr/bin/env bash\n'
+                                            'python3 -B "${BASH_SOURCE[0]%/*}/lib/watch.py" loop --bash "$BASH" "$@"\n')
+                        child.stdin.write(b"\n")
+                        self.assertEqual(wait_for("pass-before "), old_pass)
+                        if service:
+                            entered = ssh_hold.with_suffix(".entered")
+                            end = monotonic() + 10
+                            while not entered.exists() and monotonic() < end:
+                                time.sleep(0.05)
+                            self.assertTrue(entered.exists(), "the old Forwarder did not enter SSH")
+                        launcher.write_text(original_launcher)
+                        child.stdin.write(b"\n")
+                        wait_for("replacement-ready", unexpected=f"pass-before {old_pass}")
+                        # A second publish can replace both paths after the exec is prepared.
+                        launcher.write_text("")
+                        source.write_text("")
+                        child.stdin.write(b"\n")
+                        self.assertEqual(wait_for("replacement-start "), pid)
+                        launcher.write_text(original_launcher)
+                        source.write_text(updated)
                         # At this barrier the replaced interpreter has yet to open its state.
                         with (watch.directory / "watch.lock").open("a") as contender, \
                                 self.assertRaises(BlockingIOError):
                             fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         child.stdin.write(b"\n")
-                        self.assertEqual(wait_for("pass-after "), pid)
-                        self.assertEqual(wait_for("pass-after "), pid)
-                        self.assertEqual(observed.count(f"pass-before {pid}"), 1, observed)
+                        new_pass = wait_for("pass-after ")
+                        new_pid, new_key = new_pass.split()
+                        self.assertEqual(new_pid, pid)
+                        self.assertEqual(wait_for("pass-after "), new_pass)
                         events = [line for line in observed if line.startswith("EVENT watch-replaced ")]
                         self.assertEqual(len(events), 1, observed)
                         fields = re.fullmatch(r"EVENT watch-replaced from=([0-9a-f]+) to=([0-9a-f]+)", events[0])
                         self.assertIsNotNone(fields, events)
-                        self.assertNotEqual(*fields.groups())
+                        self.assertNotEqual(new_key, old_key)
+                        self.assertEqual(fields.groups(), (old_key, new_key))
                         self.assertTrue(watch.log.read_bytes().startswith(saved_log))
                         recovered = json.loads(watch.path.read_text())
                         for field in ("generation", "due"):
@@ -1038,12 +1082,51 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                         self.assertTrue(all(span in recovered["spans"] for span in saved_state["spans"]))
                         if service:
                             self.assertEqual(notify.read_text().splitlines(), ["--ready"])
+                            due.touch()
+                            wait_for("watch-loop: batch=", stream=child.stdout)
+                            self.assertTrue(any("waiting on a batch before refresh" in entry["text"]
+                                                for entry in self.inbox()))
+                            self.assertEqual(len(entered.read_text().splitlines()), 1)
+                            ssh_hold.with_suffix(".release").touch()
+                            wait_for("watch-loop: forward=unreachable ")
                     finally:
                         try:
                             os.killpg(child.pid, signal.SIGTERM)
                         except ProcessLookupError:
                             pass
                         child.communicate(timeout=10)
+
+    def test_replacement_waits_for_controller_fallback_receipt(self):
+        at = 1800000000
+        ended = {"state": "stopped", "reason": "ended", "harness": "claude", "account": "/accounts/a",
+                 "controller": {"session_id": "s1", "pane": "%3", "server_start": at}}
+        refused = dict(ended, state="blocked", reason="sign-in-required")
+        successor = dict(ended, state="running", reason="new-requested", account="/accounts/b",
+                         controller={**ended["controller"], "session_id": "s2"})
+        with patch.dict(os.environ, self.env, clear=True):
+            watch = self.watch()
+            watch.accept_exited(ended, at)
+            self.append(watch, "EVENT fixture\na batch due while the fallback is held\n")
+            watch.batch(at)
+            resume, succeed = Future(), Future()
+            resume.set_result(refused)
+            watch.exited_pending = ("restart", resume)
+            passes = Mock()
+            passes.submit.return_value = succeed
+
+            with patch.object(watch, "session", return_value=successor):
+                watch._poll(passes, None, at + 1, closing=True)
+            passes.submit.assert_called_once_with(watch.restart, watch.state["exited"])
+            self.assertTrue(watch.recovery_pending())
+            watch._poll(passes, None, at + 30, closing=True)
+            self.assertTrue(any("a batch due while the fallback is held" in entry["text"] for entry in self.inbox()))
+            succeed.set_result(successor)
+            completion = at + 400
+            watch._poll(passes, None, completion, closing=True)
+            self.assertFalse(watch.recovery_pending())
+            self.assertEqual(watch.state["exited"]["ran_at"], completion)
+            successor_exit = dict(successor, state="stopped", reason="ended")
+            self.assertIsNone(watch.accept_exited(successor_exit, completion + 1))
 
     def test_answered_overseer_notes_leave_the_unread_count(self):
         oldest = self.mail(self.peer, "send", "first note", "--directive")
@@ -4383,8 +4466,8 @@ with open(sys.argv[1], "ab") as out:
                 # A satellite reads no other root.
                 ("test_satellite_is_no_fleet_contact", None, satellite, "listed = project_roots()"),
                 # The control host's presence pass runs as JARVIS_CONTROL_USER.
-                ("test_control_user_passes", None, 'subprocess.Popen(host_args(destination, "bash -s"),',
-                 'subprocess.Popen(["ssh", destination.host, "bash -s"],'),
+                ("test_control_user_passes", None, 'watch_child(host_args(destination, "bash -s"),',
+                 'watch_child(["ssh", destination.host, "bash -s"],'),
                 # The local hold's interpreter imports from the home it runs in.
                 ("test_hold_paths_and_failed_renewal_reset", "isolated interpreter", '[sys.executable, "-I", "-B", "-c"',
                  '[sys.executable, "-B", "-c"'),

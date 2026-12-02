@@ -3,6 +3,7 @@ import argparse
 import base64
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import datetime
 import fcntl
 import hashlib
@@ -13,18 +14,25 @@ import re
 import selectors
 import shlex
 from string import Template
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
 LIB = Path(__file__).resolve().parent
 WATCH_LAUNCHER = LIB.parent / "watch-loop"
 WATCH_EXEC = "_JARVIS_WATCH_EXEC"
+# Package refresh writes each file from its beginning. A matching footer
+# requires the whole executable and the handoff format it knows to open.
+WATCH_HANDOFF = b"# jarvis-watch-handoff-v1"
 # Other package helpers run as fresh commands on each use. The config read
 # supplies settings held for the life of this interpreter.
 WATCH_SOURCES = (LIB / "watch.py", WATCH_LAUNCHER, LIB / "jarvis-env.sh")
+WatchCode = namedtuple("WatchCode", "key launcher source config_key settings")
+WATCH_WORKER = threading.local()
 CAP = 60 * 1024
 # This loop's own batch directives carry this delivery-key prefix.
 BATCH_KEY = "jarvis-"
@@ -274,11 +282,39 @@ def child_failure(operation, result):
                    keyed[1] if keyed else result.returncode, detail)
 
 
+@contextmanager
+def watch_child(args, *, timeout=60, **options):
+    worker = getattr(WATCH_WORKER, "owner", None)
+    if worker is None:
+        with subprocess.Popen(args, **options) as process:
+            yield process
+        return
+    with worker.lock:
+        process = subprocess.Popen(args, **options)
+        # Finishing a read after exec must not discard its timeout or leave
+        # its process unreaped. Recovery commands use the ordinary receipt path.
+        worker.children[process] = (time.monotonic() + (60 if timeout is None else timeout),
+                                    WATCH_WORKER.duty)
+    try:
+        with process:
+            yield process
+    finally:
+        with worker.lock:
+            del worker.children[process]
+
+
 def run(args, cwd=None, data=None, operation=None, timeout=60, *, env=None):
     try:
-        return subprocess.run(list(map(str, args)), cwd=cwd, input=data,
-                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=timeout, env=env)
+        with watch_child(list(map(str, args)), cwd=cwd, stdin=None if data is None else subprocess.PIPE,
+                         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         timeout=timeout, env=env) as process:
+            try:
+                output, errors = process.communicate(data, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+            return subprocess.CompletedProcess(process.args, process.returncode, output, errors)
     except (OSError, subprocess.SubprocessError) as error:
         raise failure(operation or Path(args[0]).name, error) from error
 
@@ -668,12 +704,111 @@ def file_stamp(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def watch_key(source=None):
+def watch_sources(source=None):
+    return tuple(source if source is not None and path == WATCH_SOURCES[0] else path.read_bytes()
+                 for path in WATCH_SOURCES)
+
+
+def watch_key(sources):
     key = hashlib.sha256()
-    for path in WATCH_SOURCES:
-        content = source if source is not None and path == WATCH_SOURCES[0] else path.read_bytes()
+    for content in sources:
         key.update(hashlib.sha256(content).digest())
     return key.hexdigest()
+
+
+def watch_stamps():
+    return tuple(file_stamp(path) for path in WATCH_SOURCES)
+
+
+class WatchHandoffUnavailable(RuntimeError):
+    """The installed executable bytes do not support the held watch's handoff."""
+
+
+def replacement_code(key, config_key, stamps, args, home, settings):
+    sources = watch_sources()
+    candidate = watch_key(sources)
+    if candidate == key:
+        return None
+    source, launcher, config_source = sources
+    if not all(content.rstrip().endswith(b"\n" + WATCH_HANDOFF) for content in (source, launcher)):
+        raise WatchHandoffUnavailable("installed code cannot inherit this watch")
+    if not config_source:
+        raise RuntimeError("watch files are being installed")
+    # Use the interpreter's own parser, including on Python 3.8.
+    compile(source, str(WATCH_SOURCES[0]), "exec")
+    new_config_key = hashlib.sha256(config_source).hexdigest()
+    if new_config_key != config_key:
+        settings = config(args.bash, home)
+        validate_watch_settings(settings, home, args.satellite)
+    if watch_stamps() != stamps:
+        raise RuntimeError("watch files are being installed")
+    return WatchCode(candidate, launcher, source, new_config_key, settings)
+
+
+class WatchPasses(ThreadPoolExecutor):
+    """Keep subprocess ownership across exec for passes whose observations can be repeated."""
+
+    def __init__(self, watch, retired):
+        super().__init__(max_workers=2 * len(watch.destinations) + 4)
+        self.effects = (watch.succeed, watch.recover_provider, watch.restart)
+        self.retired = {pid: (deadline, duty) for pid, deadline, duty in retired}
+        self.children = {}
+        self.lock = threading.Lock()
+
+    def submit(self, work, *args, **kwargs):
+        if work in self.effects:
+            return super().submit(work, *args, **kwargs)
+        return super().submit(self.observe, work, args, kwargs)
+
+    def observe(self, work, args, kwargs):
+        WATCH_WORKER.owner = self
+        WATCH_WORKER.duty = work.__name__
+        try:
+            return work(*args, **kwargs)
+        finally:
+            del WATCH_WORKER.owner
+            del WATCH_WORKER.duty
+
+    def reap(self):
+        now = time.monotonic()
+        for pid, (deadline, _) in tuple(self.retired.items()):
+            try:
+                ended, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                ended = pid
+            if ended:
+                del self.retired[pid]
+            elif now >= deadline:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        return any(duty == "forward" for _, duty in self.retired.values())
+
+    def replace(self, code, key, args, home, directory, lock):
+        # Capture each child still held by this process while concurrent
+        # readers cannot spawn another. Their command owners keep durable
+        # receipts. Fresh workers can repeat the observations on next use.
+        with self.lock, tempfile.TemporaryFile() as payload:
+            children = dict(self.retired)
+            children.update((child.pid, info) for child, info in self.children.items())
+            snapshot = dict(previous=key, key=code.key, config_key=code.config_key, lock=lock.fileno(),
+                            settings=dict(code.settings, JARVIS_LOG_DIR=str(directory.absolute())),
+                            children=[(pid, *info) for pid, info in children.items()])
+            payload.write(json.dumps(snapshot).encode() + b"\n" + code.source)
+            payload.seek(0)
+            env = os.environ.copy()
+            env[WATCH_EXEC] = str(payload.fileno())
+            command = [args.bash, "-c", os.fsdecode(code.launcher), str(WATCH_LAUNCHER),
+                       sys.executable, "--home", str(home)]
+            if args.satellite:
+                command.append("--satellite")
+            os.set_inheritable(payload.fileno(), True)
+            os.set_inheritable(lock.fileno(), True)
+            try:
+                os.execve(args.bash, command, env)
+            finally:
+                os.set_inheritable(lock.fileno(), False)
 
 
 def same_controller(controller):
@@ -1105,6 +1240,7 @@ class Watch:
         self.next_relay = 0
         self.satellite = role(settings).kind != "main"
         self.forward_pending = None
+        self.forward_inherited = False
         self.next_forward = 0
         # The mailbox send waits FORWARD_EVERY_SECS while no session is
         # registered to read it; a restarted loop tries at once.
@@ -2034,10 +2170,9 @@ class Watch:
             return presence_roots(permitted)
         # Each host operation requests current local permission. The host
         # supplies the touch timestamp before its final permission request.
-        with tempfile.TemporaryFile(mode="w+") as errors:
-            process = subprocess.Popen(host_args(destination, "bash -s"),
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-                                       text=True, bufsize=1)
+        with tempfile.TemporaryFile(mode="w+") as errors, \
+                watch_child(host_args(destination, "bash -s"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=errors, text=True, bufsize=1) as process:
             try:
                 process.stdin.write(remote_watch_command(["--presence"]))
                 process.stdin.flush()
@@ -2445,11 +2580,7 @@ class Watch:
                     self.stopped_wall = exited[2]
                 self.release(now)
             if memory is not None:
-                if closing:
-                    # A refused resume already committed its fallback route.
-                    self.accept_restart(self.restart(dict(memory)), now)
-                else:
-                    self.exited_pending = ("restart", passes.submit(self.restart, dict(memory)))
+                self.exited_pending = ("restart", passes.submit(self.restart, dict(memory)))
         if not closing and self.wall_pending is None and now >= self.next_wall:
             self.next_wall = now + 30
             self.wall_pending = ("read", passes.submit(self.wall))
@@ -2472,7 +2603,7 @@ class Watch:
             if self.forward_pending is None:
                 if self.forward_ready_due is not None:
                     self.next_forward = min(self.next_forward, self.forward_ready_due)
-            if not closing and self.forward_pending is None and now >= self.next_forward:
+            if not closing and not self.forward_inherited and self.forward_pending is None and now >= self.next_forward:
                 # This pass covers already-ingested deliveries. Later cursors
                 # retain their earliest deadline while the worker runs.
                 self.forward_ready_due = None
@@ -2506,9 +2637,11 @@ class Watch:
                 self.next_presence[side] = now + 120
                 self.presence_pending[side] = passes.submit(self.presence, side)
         if closing:
-            if pending is not None:
-                self.accept(pending.result())
-            return None
+            if pending is not None and pending.done():
+                self.tick(now, pending.result())
+                return None
+            self.batch(now)
+            return pending
         if pending is None or pending.done():
             self.tick(now, pending.result() if pending is not None else [])
             if self.local_mail_scan is not None:
@@ -2525,6 +2658,9 @@ class Watch:
         else:
             self.batch(now)
         return pending
+
+    def recovery_pending(self):
+        return any(work is not None and work[0] != "read" for work in (self.wall_pending, self.exited_pending))
 
     def failed_pass(self, side, cause, *, controller=None):
         side = self.destination_key(side)
@@ -2618,6 +2754,16 @@ def install(bash, home, settings, print_only):
     print("watch-loop: installed=" + str(target))
 
 
+def validate_watch_settings(settings, home, satellite, installing=False):
+    if (installing or satellite) and role(settings).kind != "satellite":
+        raise Failure("watch-loop", "refusal", "satellite-required", str(home))
+    if not installing:
+        for field, cause in (("JARVIS_WAKE_SETTLE_SECS", "settle-invalid"),
+                             ("JARVIS_VOICE_REMIND_SECS", "voice-remind-invalid")):
+            if not re.fullmatch(r"0|[1-9][0-9]*", settings[field]):
+                raise RuntimeError(cause)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("loop", "pass", "install"))
@@ -2640,7 +2786,8 @@ def main():
     if args.print and args.mode != "install":
         parser.error("--print requires install mode")
     initial_passes = [path.absolute() for path in args.initial_pass] if args.initial_pass else None
-    home = home_root(args.home)
+    resume = globals().get("_WATCH_RESUME")
+    home = Path(args.home) if resume is not None else home_root(args.home)
     if args.mode == "pass":
         if args.presence:
             def permitted():
@@ -2663,25 +2810,12 @@ def main():
                     raise Failure("mail-pass", "refusal", "destination-required", "--remote-home requires --side ssh:ALIAS")
                 print(mail_pass(args.bash, home, args.side, cursor, marks=marks), end="")
     else:
-        inherited = None
-        resume = os.environ.pop(WATCH_EXEC, None)
-        if resume is not None:
-            fd, previous_key, log_dir = resume.split(":", 2)
-            inherited = int(fd)
-            os.set_inheritable(inherited, False)
-        key = watch_key(globals().get("_WATCH_SOURCE")) if args.mode == "loop" and initial_passes is None else None
-        settings = config(args.bash, home)
-        if (args.mode == "install" or args.satellite) and role(settings).kind != "satellite":
-            raise Failure("watch-loop", "refusal", "satellite-required", str(home))
+        inherited = resume["lock"] if resume is not None else None
+        settings = resume["settings"] if resume is not None else config(args.bash, home)
+        validate_watch_settings(settings, home, args.satellite, args.mode == "install")
         if args.mode == "install":
             return install(args.bash, home, settings, args.print)
-        if not re.fullmatch(r"0|[1-9][0-9]*", settings["JARVIS_WAKE_SETTLE_SECS"]):
-            raise RuntimeError("settle-invalid")
-        if not re.fullmatch(r"0|[1-9][0-9]*", settings["JARVIS_VOICE_REMIND_SECS"]):
-            raise RuntimeError("voice-remind-invalid")
         os.chdir(home)
-        if inherited is not None:
-            settings["JARVIS_LOG_DIR"] = log_dir
         # A second launch can reach the same log through a repeated session
         # start. Hold the OS lock for this loop's whole lifetime.
         directory = Path(os.path.expanduser(settings["JARVIS_LOG_DIR"]))
@@ -2695,40 +2829,48 @@ def main():
             watch = Watch(home, args.bash, settings, initial_passes)
             if initial_passes is not None:
                 return
-            if inherited is not None and previous_key != key:
-                print(event("watch-replaced", **{"from": previous_key, "to": key}),
+            if resume is not None:
+                key, config_key = resume["key"], resume["config_key"]
+                print(event("watch-replaced", **{"from": resume["previous"], "to": key}),
                       end="", file=sys.stderr, flush=True)
+            else:
+                sources = watch_sources(globals().get("_WATCH_SOURCE"))
+                key, config_key = watch_key(sources), hashlib.sha256(sources[-1]).hexdigest()
             if inherited is None and args.satellite and "NOTIFY_SOCKET" in os.environ:
                 checked(["systemd-notify", "--ready"], operation="watch-ready")
             # Slow SSH and mailbox reads cannot extend an already-started
             # settle. Only this thread appends results or commits batch state.
-            with ThreadPoolExecutor(max_workers=2 * len(watch.destinations) + 4) as passes:
+            with WatchPasses(watch, resume["children"] if resume is not None else ()) as passes:
                 pending = None
                 stamps = None
+                candidate = None
                 while True:
+                    watch.forward_inherited = passes.reap()
                     try:
-                        installed = tuple(file_stamp(path) for path in WATCH_SOURCES)
+                        installed = watch_stamps()
                         if installed != stamps:
-                            if watch_key() != key:
-                                break
+                            candidate = replacement_code(key, config_key, installed, args, home, settings)
                             stamps = installed
                         watch.outcomes.pop("watch-code", None)
-                    except OSError as error:
+                    except (OSError, RuntimeError, SyntaxError) as error:
+                        candidate = None
+                        if isinstance(error, WatchHandoffUnavailable):
+                            stamps = installed
                         watch.reported("watch-code", str(error), "watch-code-unread cause=" + str(error))
-                    pending = watch._poll(passes, pending, int(time.time()))
+                    if candidate is None:
+                        pending = watch._poll(passes, pending, int(time.time()))
+                    else:
+                        pending = watch._poll(passes, pending, int(time.time()), closing=True)
+                        if not watch.recovery_pending():
+                            try:
+                                passes.replace(candidate, key, args, home, directory, lock)
+                            except OSError as error:
+                                watch.reported("watch-replace", str(error), "watch-replace-failed cause=" + str(error))
+                                candidate = None
                     delay = 1
-                    if pending is None:
+                    if candidate is None and pending is None:
                         delay = min(delay, max(0, watch.next_local_mail - time.monotonic()))
                     time.sleep(delay)
-            # Done workers can hold receipts for effects they already made.
-            # Commit those receipts before the next interpreter opens state.
-            watch._poll(passes, pending, int(time.time()), closing=True)
-            os.set_inheritable(lock.fileno(), True)
-            env = os.environ | {WATCH_EXEC: f"{lock.fileno()}:{key}:{directory.absolute()}"}
-            command = [args.bash, str(WATCH_LAUNCHER), "--home", str(home)]
-            if args.satellite:
-                command.append("--satellite")
-            os.execve(args.bash, command, env)
 
 
 if __name__ == "__main__":
@@ -2737,3 +2879,5 @@ if __name__ == "__main__":
     except (OSError, ValueError, RuntimeError, DestinationRefusal, subprocess.SubprocessError) as error:
         print("jarvis: failure=" + json.dumps(failure("pass", error).record), file=sys.stderr)
         sys.exit(1)
+
+# jarvis-watch-handoff-v1
