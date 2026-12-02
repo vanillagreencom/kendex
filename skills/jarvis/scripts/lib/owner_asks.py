@@ -134,6 +134,12 @@ for root in "$@"; do
   common="${common%.}"
   common="${common%$'\n'}"
   jq -cn --arg root "$root" --arg mailbox "$common" '{registered: $root, mailbox: $mailbox}'
+  if [ -n "${selected_root:-}" ] && [ "$common" != "$selected_root" ]; then
+    continue
+  fi
+  for skipped in ${skip_roots[@]+"${skip_roots[@]}"}; do
+    [ "$skipped" != "$common" ] || continue 2
+  done
   for known in ${seen[@]+"${seen[@]}"}; do
     [ "$known" != "$common" ] || continue 2
   done
@@ -527,7 +533,7 @@ class Sources:
             raise source_failure("project-list", target.key, error) from error
         return roots
 
-    def mailboxes(self, target, roots, *, include_closes=False):
+    def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, skip_roots=()):
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
@@ -542,7 +548,9 @@ class Sources:
             now_ns = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
             deadline_ns = now_ns + int(max(0, self.remaining() - LOCAL_LOCK_MARGIN) * 1_000_000_000)
             clock = "absolute"
-        script = ("include_closes=true\n" if include_closes else "include_closes=false\n") + script
+        closes = "true" if include_closes else "false"
+        script = (f"include_closes={closes}\nselected_root={shlex.quote(selected_root or '')}\n"
+                  f"skip_roots=({shlex.join(skip_roots)})\n" + script)
         result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
                            shell_args=["-c", script, "owner-asks"], mailbox_read=True)
         try:
@@ -551,7 +559,9 @@ class Sources:
             reads = [record for record in records if "registered" not in record]
             if [answer["registered"] for answer in answers] != roots:
                 raise ValueError("mailbox-roots")
-            mailboxes = dict.fromkeys(answer["mailbox"] for answer in answers if answer["mailbox"] is not None)
+            mailboxes = dict.fromkeys(answer["mailbox"] for answer in answers if answer["mailbox"] is not None
+                                      and (selected_root is None or answer["mailbox"] == selected_root)
+                                      and answer["mailbox"] not in skip_roots)
             if [read["root"] for read in reads] != list(mailboxes):
                 raise ValueError("mailbox-reads")
             own = next((answer["mailbox"] for answer in answers if answer["registered"] == self.session.home), None)
@@ -575,10 +585,11 @@ class Sources:
             roots.append(self.session.home)
         return roots
 
-    def destination(self, target, *, include_closes=False):
+    def destination(self, target, *, include_closes=False, skip_roots=()):
         """Every overseer mailbox the destination's registered roots hold, read."""
         return [self.shaped(target, record, record["own"])
-                for record in self.mailboxes(target, self.read_roots(target), include_closes=include_closes)]
+                for record in self.mailboxes(target, self.read_roots(target), include_closes=include_closes,
+                                             skip_roots=skip_roots)]
 
     def shaped(self, target, record, own):
         mailbox = {"destination": target.key, "root": record["root"],
@@ -590,13 +601,14 @@ class Sources:
             mailbox["relay_threads"] = self.home_threads(mailbox["outward"])
         return mailbox
 
-    def located(self, target, root, *, include_closes=False, search_aliases=True):
-        """The mailbox record ROOT names on TARGET, or None where no registration
-        holds it. A registered ROOT is read alone. A caller with an origin
-        identity can omit the alias search and fall back across destinations."""
-        roots = self.read_roots(target)
-        candidates = [root] if root in roots else roots if search_aliases else []
-        return next((record for record in self.mailboxes(target, candidates, include_closes=include_closes)
+    def located(self, target, root, *, include_closes=False, saved_legacy_path=False):
+        """Read only ROOT's payload. A linked registration can name the canonical
+        ROOT. A legacy notice's saved path remains its identity after deregistration."""
+        roots = [root] if saved_legacy_path else self.read_roots(target)
+        candidates = [root] if root in roots else roots
+        selected_root = None if root in roots else root
+        return next((record for record in self.mailboxes(target, candidates, include_closes=include_closes,
+                                                        selected_root=selected_root)
                      if root == record["root"] or root in record["aliases"]), None)
 
     def reread(self, mailbox):
@@ -618,10 +630,12 @@ class Sources:
                 diagnostic(error, "owner-asks-presentation-threads")
         return {}
 
-    def collect(self, requests=(), *, include_closes=False):
+    def collect(self, requests=(), *, include_closes=False, skip_roots_by_destination=None):
         targets = watch.destinations(self.settings)
+        skip_roots_by_destination = skip_roots_by_destination or {}
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            reads = [pool.submit(self.destination, target, include_closes=include_closes) for target in targets]
+            reads = [pool.submit(self.destination, target, include_closes=include_closes,
+                                 skip_roots=skip_roots_by_destination.get(target.key, ())) for target in targets]
             mailboxes = [mailbox for read in reads for mailbox in read.result()]
         return {"mailboxes": mailboxes}
 
@@ -810,12 +824,10 @@ class Sources:
             if (notice in originals and reply["kind"] == "directive" and reply.get("from") == "owner"
                     and parent.get("author") == "bot" and reply.get("delivery_id") and not reply.get("owner_delivered")):
                 replies.append((notice, reply))
-        if replies:
-            pending = {notice: originals[notice] for notice, _ in replies}
-        else:
-            settled = {row["ref"] for row in outgoing if row.get("owner_followup") == "resolution"}
-            pending = {key: presentation for key, presentation in originals.items()
-                       if key not in settled and PRESENTATION_ID.fullmatch(key)}
+        queued = {notice for notice, _ in replies}
+        settled = {row["ref"] for row in outgoing if row.get("owner_followup") == "resolution"}
+        pending = {key: presentation for key, presentation in originals.items()
+                   if key in queued or (key not in settled and PRESENTATION_ID.fullmatch(key))}
         notices, undelivered = self.presented_routes(pending)
         delivered = []
         for notice, reply in replies:
@@ -830,8 +842,9 @@ class Sources:
                            destination=route["destination"] + ":" + route["root"])
                 continue
             route = dict(presentation["route"], presenter=presentation["presenter"])
+            delivery = reply["delivery_id"]
             try:
-                if not self.answer(route, reply["text"], None, reply["delivery_id"]):
+                if not self.answer(route, reply["text"], None, delivery):
                     raise Unavailable("The original ask is unavailable.")
                 self.mailbox(local, home, "present", ["--id", reply["id"], "--owner-delivered"])
                 delivered.append(reply["id"])
@@ -847,52 +860,81 @@ class Sources:
                 "followups": outcomes, "bindings": bindings}
 
     def presented_routes(self, notices):
-        resolved, unread, saved = {}, [], {}
-        fallback = None
+        groups, saved, missing, observed, unread = {}, {}, {}, {}, []
         for notice, presentation in notices.items():
             route = presentation["route"]
-            destination, root = route["destination"], route["root"]
-            place = (destination, root)
-            origin = route.get("origin")
-            ask_id = route["ask"]
-
-            try:
-                if place not in saved:
-                    target = self.declared(destination)
-                    record = None if target is None else self.located(target, root, include_closes=True,
-                                                                      search_aliases=False)
-                    saved[place] = None if record is None else presentation_mailbox(
-                        destination, record, self.events(record["outward"]))
-                mailbox = saved[place]
-                ask = presentation_ask(mailbox, presentation) if mailbox else None
-                close = mailbox["closes"].get(ask_id) if mailbox else None
-                if ask is None and origin:
-                    if fallback is None:
-                        fallback = [presentation_mailbox(record["destination"], record, record["outward"])
-                                    for record in self.collect(include_closes=True)["mailboxes"]]
-                    matches = [(candidate, presentation_ask(candidate, presentation)) for candidate in fallback]
-                    matches = [(candidate, original) for candidate, original in matches if original is not None]
-                    if len(matches) == 1:
-                        mailbox, ask = matches[0]
-                        close = mailbox["closes"].get(ask_id)
-                    elif matches:
-                        close = None
-                    elif mailbox is None:
-                        # The registry can reach a saved common root through
-                        # a worktree even after the ask itself was compacted.
-                        mailbox = next((candidate for candidate in fallback
-                                        if (candidate["destination"], candidate["root"]) == place), None)
-                        close = mailbox["closes"].get(ask_id) if mailbox else None
-                if ask is None and not close:
-                    unread.append({"id": notice, "cause": "The original owner mailbox could not be uniquely located."})
+            place = (route["destination"], route["root"])
+            groups.setdefault(place, []).append((notice, presentation))
+        for (destination, root), group in groups.items():
+            target = self.declared(destination)
+            mailbox, error = self.read_presentation_mailbox(target, root)
+            if mailbox is not None:
+                saved[destination, mailbox["root"]] = mailbox
+            legacy_mailbox, legacy_error = mailbox, error
+            if mailbox is None and any(not presentation["route"].get("origin") for _, presentation in group):
+                # A registration failure spends no payload read. Legacy notices
+                # can still use the mailbox they proved when presented.
+                if error is None or (error.diagnostic or {}).get("key", [])[:1] == ["project-list"]:
+                    legacy_mailbox, legacy_error = self.read_presentation_mailbox(target, root, saved_legacy_path=True)
+            for notice, presentation in group:
+                stable = bool(presentation["route"].get("origin"))
+                evidence, failure = (mailbox, error) if stable else (legacy_mailbox, legacy_error)
+                if failure is not None:
+                    diagnostic(failure, "owner-asks-origin", presentation=notice, destination=destination + ":" + root)
+                    unread.append({"id": notice, "cause": str(failure)})
                     continue
-                if mailbox:
-                    route = dict(route, destination=mailbox["destination"], root=mailbox["root"])
-                resolved[notice] = (dict(presentation, route=route), ask, close)
+                ask = presentation_ask(evidence, presentation) if evidence else None
+                if ask is None and stable:
+                    missing[notice] = (destination, root)
+                observed[notice] = (evidence, ask)
+
+        if missing:
+            skip_roots = {}
+            for destination, root in saved:
+                skip_roots.setdefault(destination, []).append(root)
+            try:
+                fallback = self.collect(include_closes=True, skip_roots_by_destination=skip_roots)["mailboxes"]
             except Unavailable as error:
-                diagnostic(error, "owner-asks-origin", presentation=notice, destination=destination + ":" + root)
-                unread.append({"id": notice, "cause": str(error)})
+                diagnostic(error, "owner-asks-origin")
+                for notice in missing:
+                    unread.append({"id": notice, "cause": str(error)})
+                    del observed[notice]
+            else:
+                for record in fallback:
+                    destination = record["destination"]
+                    saved[destination, record["root"]] = presentation_mailbox(destination, record, record["outward"])
+                for notice, place in missing.items():
+                    matches = [(candidate, presentation_ask(candidate, notices[notice])) for candidate in saved.values()]
+                    matches = [(candidate, ask) for candidate, ask in matches if ask is not None]
+                    if len(matches) == 1:
+                        observed[notice] = matches[0]
+                    elif matches:
+                        observed[notice] = (None, None)
+                    else:
+                        observed[notice] = (saved.get(place), None)
+
+        resolved = {}
+        for notice, (mailbox, ask) in observed.items():
+            presentation = notices[notice]
+            route = presentation["route"]
+            close = mailbox["closes"].get(route["ask"]) if mailbox else None
+            if ask is None and not close:
+                unread.append({"id": notice, "cause": "The original owner mailbox could not be uniquely located."})
+                continue
+            route = dict(route, destination=mailbox["destination"], root=mailbox["root"])
+            resolved[notice] = (dict(presentation, route=route), ask, close)
         return resolved, unread
+
+    def read_presentation_mailbox(self, target, root, *, saved_legacy_path=False):
+        if target is None:
+            return None, None
+        try:
+            record = self.located(target, root, include_closes=True, saved_legacy_path=saved_legacy_path)
+            if record is None:
+                return None, None
+            return presentation_mailbox(target.key, record, self.events(record["outward"])), None
+        except Unavailable as error:
+            return None, error
 
     def presented_outcomes(self, local, home, notices, outgoing):
         sent = {row["id"] for row in outgoing}
