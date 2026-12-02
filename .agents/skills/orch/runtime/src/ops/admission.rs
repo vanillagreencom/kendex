@@ -5,6 +5,8 @@
 //! paths over the range the request names and the paths the request adds,
 //! and every holder of a shared path judged by its lane's liveness through
 //! the occupancy identity reads, never by its status word.
+//! A first writing launch also admits Rust test companions of those paths
+//! wherever no holder or append-only scope covers them.
 //!
 //! | Holder's lane reads (`occupancy::lane_charge`) | Judgement |
 //! |---|---|
@@ -625,7 +627,8 @@ impl<'r> Admission<'r> {
 /// What the judge answers when it admits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Judged {
-    /// The paths the lane holds: its sources', none for a read-only lane.
+    /// The paths the lane holds, including available test companions on a
+    /// first writing launch. A read-only lane holds none.
     pub touched: Vec<String>,
     /// The sources' paths the tier classifies, whatever the lane writes.
     pub classified: Vec<String>,
@@ -1299,6 +1302,24 @@ fn shared(a: PathSet, b: PathSet, scope: &[String]) -> Vec<String> {
     files.into_iter().collect()
 }
 
+fn rust_test_companions(paths: &[String], scope: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|path| path.strip_suffix(".rs"))
+        .filter(|stem| !stem.ends_with("_tests"))
+        .flat_map(|stem| [format!("{stem}_tests.rs"), format!("{stem}_tests/")])
+        .filter(|test| {
+            !paths.iter().any(|path| covers(path, test))
+                && !scope.iter().any(|append_only| meets(append_only, test))
+        })
+        .collect()
+}
+
+fn omit_held_companions(companions: &mut Vec<String>, held: PathSet) {
+    companions
+        .retain(|path| shared(PathSet::included(std::slice::from_ref(path)), held, &[]).is_empty());
+}
+
 /// Whether a holder record belongs to the request's repository: both name
 /// the same one, case apart, or neither names one, the fleet's own.
 fn same_repo(lane: &Lane, repo: Option<&str>) -> bool {
@@ -1890,6 +1911,13 @@ pub(super) fn judge(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    // An inferred path may be held without changing the launch's explicit
+    // overlap judgement. Keep it out of the candidate that can tie a join.
+    let mut companions = if matches!(a.launch, Launch::First(_)) {
+        rust_test_companions(&touched, &in_scope)
+    } else {
+        Vec::new()
+    };
     let mut join = None;
     if let Some((index, blockers)) = blocked {
         let holder = &lanes[index];
@@ -1950,6 +1978,7 @@ pub(super) fn judge(
                 PathSet::included(&read)
             }
         };
+        omit_held_companions(&mut companions, held);
         let paths = shared(candidate, held, &in_scope);
         let Some(file) = paths.first() else {
             continue;
@@ -2065,10 +2094,9 @@ pub(super) fn judge(
                         read: "files",
                         cause,
                     })?;
-                    if let Some(file) = shared(candidate, PathSet::included(&files), &in_scope)
-                        .into_iter()
-                        .next()
-                    {
+                    let held = PathSet::included(&files);
+                    omit_held_companions(&mut companions, held);
+                    if let Some(file) = shared(candidate, held, &in_scope).into_iter().next() {
                         return Err(Error::LaunchOverlap {
                             item: a.item.to_owned(),
                             file,
@@ -2083,7 +2111,11 @@ pub(super) fn judge(
         join_checkout(path, a.item, checkout, &lanes[join.holder], intents)?;
     }
     Ok(Judged {
-        touched,
+        touched: if companions.is_empty() {
+            touched
+        } else {
+            union(&touched, &companions)
+        },
         classified,
         in_scope,
         join,

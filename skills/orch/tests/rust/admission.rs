@@ -1580,6 +1580,84 @@ fn a_holder_owning_an_open_pull_request_is_in_its_review_and_never_joined() {
 }
 
 #[test]
+fn a_first_rust_launch_admits_only_available_test_companions() {
+    let rows = [
+        (
+            "free",
+            &[][..],
+            &[][..],
+            &[][..],
+            json!(["src/new.rs", "src/new_tests.rs", "src/new_tests/"]),
+        ),
+        (
+            "held file",
+            &["src/new_tests.rs"][..],
+            &[][..],
+            &[][..],
+            json!(["src/new.rs", "src/new_tests/"]),
+        ),
+        (
+            "held descendant",
+            &["src/new_tests/cases.rs"][..],
+            &[][..],
+            &[][..],
+            json!(["src/new.rs", "src/new_tests.rs"]),
+        ),
+        (
+            "released directory",
+            &["src/"][..],
+            &["src/new.rs", "src/new_tests"][..],
+            &[][..],
+            json!(["src/new.rs", "src/new_tests/"]),
+        ),
+        (
+            "append-only companion",
+            &[][..],
+            &[][..],
+            &["src/new_tests.rs"][..],
+            json!(["src/new.rs", "src/new_tests/"]),
+        ),
+    ];
+    let harness = Owned::sleep();
+    for (name, held, released, scope, expected) in rows {
+        let fleet = Fleet::new();
+        fleet.init_fleet();
+        fleet.item("KEN-N", "`src/new.rs`", 0, &[]);
+        if !held.is_empty() {
+            let mut lane = holder("KEN-H", "running", Some(&harness), Some(held));
+            lane["touched_excluded"] = json!(released);
+            fleet.write_lanes(vec![lane]);
+        }
+        let mut request = launch("KEN-N", &fleet.checkout("n", None));
+        request["in_scope"] = json!(scope);
+        let out = fleet.op(&request);
+        assert_eq!(reply(&out)["ok"], true, "{name}: {}", stderr(&out));
+        assert_eq!(fleet.lane("KEN-N")["touched"], expected, "{name}");
+    }
+}
+
+#[test]
+fn an_unowned_pull_holds_an_inferred_test_directory_without_refusing_launch() {
+    let mut fleet = Fleet::new();
+    fleet.init_fleet();
+    fleet.item("KEN-N", "`src/new.rs`", 0, &[]);
+    fleet.gh_api(&gh_map(&[fake_pull(
+        8,
+        "other-work",
+        &["src/new_tests/cases.rs"],
+    )]));
+    let mut request = launch("KEN-N", &fleet.checkout("n", None));
+    request["repo"] = json!("o/r");
+
+    let out = fleet.op(&request);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert_eq!(
+        fleet.lane("KEN-N")["touched"],
+        json!(["src/new.rs", "src/new_tests.rs"])
+    );
+}
+
+#[test]
 fn an_unowned_open_pull_request_holds_paths_against_a_first_launch() {
     let mut fleet = Fleet::new();
     fleet.init_fleet();
@@ -3384,7 +3462,10 @@ fn a_review_lane_keyed_on_a_pull_request_number_is_admitted_on_its_body() {
     );
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
     let lane = fleet.lane("issue-12");
-    assert_eq!(lane["touched"], json!(["src/a.rs"]));
+    assert_eq!(
+        lane["touched"],
+        json!(["src/a.rs", "src/a_tests.rs", "src/a_tests/"])
+    );
     let reads: Vec<String> = fleet
         .gh_log()
         .into_iter()
