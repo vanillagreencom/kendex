@@ -157,6 +157,9 @@ pub type ForegroundRead<'a> = &'a dyn Fn(u32, Option<Harness>, Option<&Identity>
 /// directory and id.
 pub type SessionFailureRead<'a> =
     &'a dyn Fn(Harness, &Path, &Path, &str) -> Reading<Option<session::Failure>>;
+
+/// The latest lead Copilot prompt before the observed Stop, in epoch milliseconds.
+pub type CopilotTurnRead<'a> = &'a dyn Fn(&Path, &str, u64) -> Reading<u64>;
 /// The windows of a session on the server at the socket the controller
 /// record names, else the one the fleet's reach names, with the server's
 /// pid.
@@ -231,6 +234,7 @@ pub struct Readers<'a> {
     /// record read through `session::last_failure`, the one reading of a
     /// failed turn those harnesses write no hook row for.
     pub session_failure: SessionFailureRead<'a>,
+    pub copilot_turn_start: CopilotTurnRead<'a>,
     /// Whether a lane's status file stands.
     pub status_file: &'a dyn Fn(&Path) -> Reading<()>,
     /// The windows of the fleet session; `Gone` for no such session.
@@ -313,6 +317,9 @@ impl Readers<'static> {
             start_epoch: &observe::start_epoch,
             rows: &rows::last_row,
             session_failure: &session_failure,
+            copilot_turn_start: &|home, id, stop_ms| {
+                session::copilot_turn_start_before(home, id, stop_ms)
+            },
             status_file: &status_file,
             windows: &windows,
             receipts: &receipts_in,

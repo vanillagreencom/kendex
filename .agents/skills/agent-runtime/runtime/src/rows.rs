@@ -700,8 +700,22 @@ fn put(row: &mut Map<String, Value>, key: &str, value: Option<&str>) {
 /// except over a standing StopFailure, which it lifts carrying the turn's
 /// last message.
 pub fn write_session(file: &Path, row: &SessionRow, wait: Wait) -> Result<(), Unwritten> {
+    write_session_with_time(file, row, None, wait)
+}
+
+/// Append a row with its optional native event time in epoch milliseconds.
+/// The existing `at` still dates the row's write in seconds.
+pub fn write_session_with_time(
+    file: &Path,
+    row: &SessionRow,
+    at_ms: Option<u64>,
+    wait: Wait,
+) -> Result<(), Unwritten> {
     let mut line = Map::new();
     line.insert("at".to_owned(), Value::from(row.at));
+    if let Some(at_ms) = at_ms {
+        line.insert("at_ms".to_owned(), Value::from(at_ms));
+    }
     line.insert("event".to_owned(), Value::from(row.event));
     line.insert("harness".to_owned(), Value::from(row.harness));
     let fields = &row.fields;

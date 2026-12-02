@@ -464,6 +464,7 @@ macro_rules! lane_driver {
                 start_epoch: &observe::start_epoch,
                 rows: &lane_rows,
                 session_failure: &no_session_record,
+                copilot_turn_start: Readers::kernel().copilot_turn_start,
                 status_file: &status_file,
                 windows: &windows_read,
                 receipts: &lanes::receipts_in,
@@ -2666,6 +2667,7 @@ macro_rules! overseer_driver {
                 start_epoch: &observe::start_epoch,
                 rows: &lane_rows,
                 session_failure: &no_session_record,
+                copilot_turn_start: Readers::kernel().copilot_turn_start,
                 status_file: &status_file,
                 windows: &windows_read,
                 receipts: &lanes::receipts_in,
@@ -5185,7 +5187,6 @@ fn a_copilot_context_reading_stays_current_until_a_later_prompt_finishes() {
         format!("id: s1\ncwd: {}\n", root.display()),
     )
     .unwrap();
-    let events = session.join("events.jsonl");
     let mut controller = overseer_at(&server, &pane, &window_of(&server, &pane), &root);
     controller["harness"] = json!("copilot");
     controller["account"] = json!(root.join("account"));
@@ -5198,61 +5199,117 @@ fn a_copilot_context_reading_stays_current_until_a_later_prompt_finishes() {
 
     let record = root.join("context.json");
     let at = 1_800_000_000 - 4000;
-    std::fs::write(
-        &record,
-        json!({
-            "harness": "copilot", "session_id": "s1", "tokens": 100, "window": 1_000_000,
-            "pane_key": format!("{} {pane}", server.pid), "at": clock::iso_utc(at)
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let native = |event: &str, at: u64, data: Value| {
+    let second = at * 1000;
+    let native = |event: &str, at_ms: u64, data: Value| {
         json!({
             "type": event,
-            "timestamp": clock::iso_utc(at).replace('Z', ".500Z"),
+            "timestamp": jiff::Timestamp::from_millisecond(at_ms.try_into().unwrap()).unwrap().to_string(),
             "data": data,
         })
     };
-    let stop =
-        |at: u64| json!({"event": "Stop", "harness": "copilot", "session_id": "s1", "at": at});
-    let stops = [
-        json!({"event": "SessionStart", "harness": "copilot", "session_id": "s1", "at": at - 120}),
-        stop(at + 3),
-        stop(at + 31),
-    ];
-    let prompt = |at, content, delivery| {
+    let prompt = |at_ms, delivery| {
         native(
             "user.message",
-            at,
-            json!({"content": content, "delivery": delivery}),
+            at_ms,
+            json!({"content": "Check the watch.", "delivery": delivery}),
         )
     };
-    let mut subagent = prompt(at + 1, "Check a detail.", "idle");
+    let mut subagent = prompt(second + 75, "idle");
     subagent["agentId"] = json!("subagent-1");
     let history = [
-        prompt(at - 60, "Check the watch.", "idle"),
+        prompt(second - 60_000, "idle"),
         subagent,
-        prompt(at + 1, "Check the mark too.", "steering"),
+        prompt(second + 80, "steering"),
         // A later model call in the same interaction is part of the same prompt.
-        native("assistant.turn_start", at + 1, json!({"turnId": "1"})),
-        native("assistant.turn_end", at + 2, json!({"turnId": "1"})),
-        // This prompt opens in the same second as the preceding Stop.
-        prompt(at + 3, "Check again.", "queued"),
-        native("assistant.turn_start", at + 11, json!({"turnId": "2"})),
-        native("assistant.turn_end", at + 30, json!({"turnId": "2"})),
+        native("assistant.turn_start", second + 90, json!({"turnId": "1"})),
+        native("assistant.turn_end", second + 100, json!({"turnId": "1"})),
+        // The measured CLI delivered a lead prompt 40 ms before its Stop.
+        prompt(second + 127, "queued"),
     ];
+    let older_prompt = prompt(second + 2127, "idle");
+    let next_prompt = prompt(second + 4000, "idle");
+    let tool_output =
+        json!({"type": "tool.execution_complete", "data": {"output": "x".repeat(65_537)}});
+    let session_failure = |harness, dir: &Path, cwd: &Path, id: &str| {
+        assert_eq!(dir, home);
+        (Readers::kernel().session_failure)(harness, dir, cwd, id)
+    };
     overseer_driver!(server, fleet, below, no_walk, readers, transfers, driver);
-    driver.context_record = Some(record);
+    driver.readers.session_failure = &session_failure;
+    driver.context_record = Some(record.clone());
     let state = fleet.read();
 
-    for (label, events_count, stop_count, expected) in [
-        ("quiet after its own Stop", 5, 2, None),
-        ("a later prompt still working", 7, 2, None),
-        ("a later prompt finished", 8, 3, Some(4480)),
+    for (label, events, stop_ms, reading_precise, stop_precise, expected) in [
+        (
+            "quiet after its own Stop",
+            &history[..5],
+            second + 110,
+            true,
+            true,
+            false,
+        ),
+        (
+            "prompt after the observed Stop",
+            &history[..],
+            second + 110,
+            true,
+            true,
+            false,
+        ),
+        (
+            "later prompt and Stop in the reading's second",
+            &history[..],
+            second + 167,
+            true,
+            true,
+            true,
+        ),
+        (
+            "seconds-only reading",
+            &history[..],
+            second + 167,
+            false,
+            true,
+            false,
+        ),
+        (
+            "seconds-only Stop",
+            &history[..],
+            second + 167,
+            true,
+            false,
+            false,
+        ),
+        (
+            "legacy bounds with a prompt before the tail",
+            &[older_prompt, tool_output, next_prompt][..],
+            second + 3000,
+            false,
+            false,
+            true,
+        ),
     ] {
-        session_rows(&events, &history[..events_count]);
-        session_rows(&rows, &stops[..stop_count]);
+        let mut stop = json!({"event": "Stop", "harness": "copilot", "session_id": "s1", "at": stop_ms / 1000});
+        if stop_precise {
+            stop["at_ms"] = json!(stop_ms);
+        }
+        let mut reading = json!({
+            "harness": "copilot", "session_id": "s1", "tokens": 100, "window": 1_000_000,
+            "pane_key": format!("{} {pane}", server.pid), "at": clock::iso_utc(at)
+        });
+        if reading_precise {
+            reading["at_ms"] = json!(second + 25);
+        }
+        std::fs::write(&record, reading.to_string()).unwrap();
+        session_rows(&session.join("events.jsonl"), events);
+        session_rows(
+            &rows,
+            &[
+                json!({"event": "SessionStart", "harness": "copilot", "session_id": "s1", "at": at - 120}),
+                stop,
+            ],
+        );
+        let age = driver.now - at;
         let produced = driver.pass(&state);
         let stale = produced.events.iter().find_map(|event| match event {
             Event::OverseerContextStale { age, .. } => Some(*age),
@@ -5263,7 +5320,7 @@ fn a_copilot_context_reading_stays_current_until_a_later_prompt_finishes() {
             Verdict::Live,
             "{label}"
         );
-        assert_eq!(stale, expected, "{label}");
+        assert_eq!(stale, expected.then_some(age), "{label}");
     }
 }
 

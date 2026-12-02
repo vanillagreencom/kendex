@@ -122,10 +122,23 @@ impl Written<'_> {
             },
         };
         let file = rows::session_file(&dir, self.key.server, &self.key.pane);
-        if let Err(e) = rows::write_session(&file, &row, rows::WAIT) {
+        let at_ms = (turn.harness == Harness::Copilot && event == "Stop")
+            .then(|| copilot_stop_time(payload))
+            .flatten();
+        if let Err(e) = rows::write_session_with_time(&file, &row, at_ms, rows::WAIT) {
             turn.note(&unwritten, &e.to_string());
         }
     }
+}
+
+/// The CLI sends epoch milliseconds for `agentStop` and an ISO timestamp
+/// in the VS Code-compatible `Stop` payload. Older payloads omit it.
+fn copilot_stop_time(payload: &Payload) -> Option<u64> {
+    let timestamp = payload.field("timestamp")?;
+    timestamp.as_u64().or_else(|| {
+        let stamp = timestamp.as_str()?.parse::<jiff::Timestamp>().ok()?;
+        u64::try_from(stamp.as_millisecond()).ok()
+    })
 }
 
 /// The lane's events follow the answer: a held Stop keeps the turn open,
@@ -363,6 +376,25 @@ mod tests {
         unnamed.session(&mut quiet, &lane(None), &payload, Ok(true));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), rows_before);
         assert_eq!(keyed(&quiet), std::slice::from_ref(&unwritten));
+
+        let stop = Written {
+            event: "Stop",
+            at: 5,
+            ..written
+        };
+        let mut stopped = turn(Harness::Copilot, Arm::Stop);
+        for input in [
+            br#"{"sessionId":"c1","timestamp":4167}"#.as_slice(),
+            br#"{"hook_event_name":"Stop","session_id":"c1","timestamp":"1970-01-01T00:00:04.167Z"}"#.as_slice(),
+        ] {
+            let payload = Payload::decode(input, false).unwrap_or_else(|_| panic!("the Stop decodes"));
+            stop.session(&mut stopped, &lane(None), &payload, Ok(true));
+            let text = std::fs::read_to_string(&file).unwrap();
+            let row: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(row["event"], "Stop");
+            assert_eq!(row["at"], 5);
+            assert_eq!(row["at_ms"], 4167);
+        }
 
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&dir).unwrap();
