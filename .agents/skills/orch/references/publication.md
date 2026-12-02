@@ -105,7 +105,7 @@ The arm records its merge decision by [merge-attempt.md § Record the merge deci
 
 Read when a CI verdict on a pull request's head is `status=complete` with `verdict=fail`.
 
-Rerun a transient runner failure, such as a lost runner or a dependency install that timed out, once per head before any fix round. `[HEAD]` is the verdict's `result.head`.
+Use the caller's publication binding. Set `PUBLICATION_PR_FILE` to the report of [Read the publication pull request](../workflows/merge-pr.md#read-the-publication-pull-request) and `MERGE_ROOT` to the common checkout. Rerun a transient runner failure, such as a lost runner or a dependency install that timed out, once per head before any fix round. `[HEAD]` is the verdict's `result.head`.
 
 1. Read the recorded rerun:
 
@@ -118,7 +118,16 @@ Rerun a transient runner failure, such as a lost runner or a dependency install 
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-pr-progress","step":"ci-rerun","head":"[HEAD]"}'
-   env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh ci-rerun [PR_NUMBER] --required-only
+   ```
+
+   ```bash
+   (
+     set -eu
+     repository=$(jq -er '.repository' "$PUBLICATION_PR_FILE")
+     number=$(jq -er '.number' "$PUBLICATION_PR_FILE")
+     env -u GITHUB_REPOSITORY GH_HOST="${repository%%/*}" GH_REPO="${repository#*/}" \
+       "$MERGE_ROOT/.agents/skills/github/scripts/github.sh" -C "$MERGE_ROOT" ci-rerun "$number" --required-only --repo "${repository#*/}"
+   )
    ```
 
 4. On a `rerun run=[RUN_ID]` line, record the run on the item:

@@ -13,7 +13,7 @@
 # review.
 # The queue wait's own `armed_blocked` verdict is queue_watch.rs's to prove;
 # this suite starts at the reread that verdict routes to.
-# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md, skills/orch/workflows/merge-pr-restack.md
+# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md, skills/orch/workflows/merge-pr-restack.md, skills/orch/references/publication.md
 # The documents' fences run github's pr-merge, and the closed route's push
 # runs the worktree package's push; the suite names neither file itself.
 set -euo pipefail
@@ -65,8 +65,32 @@ case "$*" in
     jq -cn --arg head "$PR_HEAD" --arg state "${FIXTURE_STATE:-CLOSED}" --argjson fork "${FIXTURE_FORK:-false}" \
       '{number:42,url:"https://github.test/o/r/pull/42",id:"PR_42",state:$state,headRefName:"issue-1",headRefOid:$head,isCrossRepository:$fork,autoMergeRequest:null}' ;;
   "pr view 42 --repo github.test/o/r --json id,headRefName,headRefOid,state")
+    if [[ "${READINESS_FAILURE:-}" == identity ]]; then
+      printf 'HTTP 502 identity fixture\n' >&2
+      exit 1
+    fi
     jq -cn --arg head "$PR_HEAD" --arg node "${READINESS_NODE:-PR_42}" --arg state "${FIXTURE_STATE:-CLOSED}" \
       '{id:$node,headRefName:"issue-1",headRefOid:$head,state:$state}' ;;
+  "pr view 42 --repo o/r --json baseRefName --jq .baseRefName")
+    [[ "$GH_HOST/$GH_REPO" == github.test/o/r ]]
+    printf 'main\n' ;;
+  'api repos/o/r/rules/branches/main --paginate '*)
+    [[ "$GH_HOST/$GH_REPO" == github.test/o/r ]]
+    printf 'ctx:CI\n' ;;
+  'api repos/o/r/branches/main')
+    [[ "$GH_HOST/$GH_REPO" == github.test/o/r ]]
+    printf '{"protection":{"enabled":true}}\n' ;;
+  'pr checks 42 --repo o/r --json name,state,bucket,link,startedAt,workflow')
+    [[ "$GH_HOST/$GH_REPO" == github.test/o/r ]]
+    printf '[{"name":"CI","state":"FAILURE","bucket":"fail","link":"https://github.test/o/r/actions/runs/314/job/4","startedAt":"2026-01-01T00:00:00Z","workflow":"CI"}]\n' ;;
+  'run view 314 --repo o/r --log-failed')
+    [[ "$GH_HOST/$GH_REPO" == github.test/o/r ]]
+    printf 'network timeout\n' ;;
+  'run rerun 314 --repo o/r --failed')
+    printf 'rerun %s/%s %s\n' "$GH_HOST" "$GH_REPO" "$*" >> "$GH_FIXTURE/trace"
+    [[ "$GH_HOST/$GH_REPO" == github.test/o/r ]] ;;
+  'auth status'|'auth status '*)
+    exit 0 ;;
   "pr view 42 --repo o/r --json headRefOid,baseRefName,state")
     [[ "$GH_HOST" == github.test ]]
     jq -cn --arg head "$PR_HEAD" '{headRefOid:$head,baseRefName:"main",state:"CLOSED"}' ;;
@@ -116,6 +140,23 @@ case "$*" in
 esac
 SH
 chmod +x "$TMP_ROOT/bin/gh"
+REAL_GIT="$(command -v git)"
+export REAL_GIT
+cat > "$TMP_ROOT/bin/git" <<'SH'
+#!/usr/bin/env bash
+set -eu
+if [[ "${FIXTURE_PUSH:-0}" == 1 ]]; then
+  case " $* " in
+    *' push '*)
+      printf 'push\n' >> "$GH_FIXTURE/push-attempts"
+      exit 0 ;;
+    *' ls-remote '*)
+      [[ " $* " == *' --get-url '* ]] || exit 0 ;;
+  esac
+fi
+exec "$REAL_GIT" "$@"
+SH
+chmod +x "$TMP_ROOT/bin/git"
 FIXTURE_PATH="$TMP_ROOT/bin:$PATH"
 
 # lane — a main checkout, its origin, and the lane's linked worktree:
@@ -230,6 +271,18 @@ OUT="$(FIXTURE_STATE=OPEN CLEAR_READY_STOP=1 READINESS_FAILURE=lifecycle run_in 
   || fixture_failed unreadable-readiness
 assert_eq "$(jq -r '[.readable, .state, .issues[0]] | join(" ")' <<<"$OUT") $(state_of "$WT" /post_pr_stop | jq -r .name)" \
   'false OPEN gh_error: HTTP 502 lifecycle fixture preserved-stop' 'an unreadable check retains its cause and the standing stop'
+OUT="$(FIXTURE_STATE=CLOSED CLEAR_READY_STOP=1 READINESS_FAILURE=identity run_in "$WT" "$READINESS" 2>/dev/null)" \
+  || fixture_failed unreadable-readiness-identity
+assert_eq "$(jq -r '[.readable, .identity_readable, .state, .issues[-1]] | join(" ")' <<<"$OUT") $(state_of "$WT" /post_pr_stop | jq -r .name)" \
+  'false false UNKNOWN publication-identity-read-failed: HTTP 502 identity fixture preserved-stop' \
+  'a failed identity re-read returns the safe stop route with the prior stop intact'
+
+echo '=== a transient CI rerun uses the shared publication binding ==='
+PUBLICATION_DOC="$REPO_ROOT/skills/orch/references/publication.md"
+RERUN_CI="$(fence "$PUBLICATION_DOC" 'ci-rerun "$number"')" || fixture_failed rerun-fence
+OUT="$(run_in "$WT" "$RERUN_CI")" || fixture_failed rerun
+assert_eq "$(awk '/^rerun/ {print $2, $5}' "$TMP_ROOT/trace")" \
+  "$REPOSITORY 314" 'the shared rerun selects the bound repository and failed run'
 
 echo '=== a detached worktree unarms only the confirmed PR ==='
 UNARM="$(fence "$RESTACK_DOC" 'read_arm()')" || fixture_failed unarm-fence
@@ -294,6 +347,8 @@ git -C "$WT" checkout -q "$ITEM"
 echo '=== restack checks the worktree the CLI will actually change ==='
 FRESHNESS_DOC="$REPO_ROOT/skills/orch/workflows/dev-fix.md"
 RESTACK_TARGET="$(fence "$FRESHNESS_DOC" 'restack-publication-worktree-mismatch')" || fixture_failed restack-target-fence
+OUT="$(ISSUE_ID="$ITEM" WORKTREE_PATH="$WT" run_in "$MAIN" "$RESTACK_TARGET")" || fixture_failed restack-matching-target
+assert_eq "$OUT" "$WT" 'restack admits the matching path and publication branch'
 git -C "$WT" checkout -q --detach
 git -C "$WRONG" checkout -q "$ITEM"
 git -C "$WT" checkout -q issue-1-retry
@@ -303,19 +358,59 @@ assert_eq "$rc $OUT" '1 ' 'the issue path on a different branch cannot restack t
 git -C "$WT" checkout -q --detach
 git -C "$WRONG" checkout -q issue-1-retry
 git -C "$WT" checkout -q "$ITEM"
+git -C "$WT" checkout -qb issue-1-temporary
+rc=0
+OUT="$(ISSUE_ID="$ITEM" WORKTREE_PATH="$WT" run_in "$MAIN" "$RESTACK_TARGET" 2>/dev/null)" || rc=$?
+assert_eq "$rc $OUT" '1 ' 'restack refuses the correct path with a different branch'
+git -C "$WT" checkout -q "$ITEM"
 
 echo '=== publication checks effective push routing ==='
-PUSH_TARGET="$(fence "$MERGE_DOC" 'publication-push-target-unconfirmed')" || fixture_failed push-target-fence
+PUSH_TARGET="$(fence "$MERGE_DOC" 'worktree" push-destination')" || fixture_failed push-target-fence
 rewritten="url.file://$TMP_ROOT/lane/origin.git.insteadOf"
 git -C "$WT" config --unset-all "$rewritten"
 OUT="$(PUSH_CHECKOUT="$WT" run_in "$WT" "$PUSH_TARGET")" || fixture_failed push-target
 assert_eq "$(jq -r '[.ref, .repositories[0]] | join(" ")' <<<"$OUT")" \
   "refs/heads/$ITEM https://$REPOSITORY.git" 'the expected receipt names the exact origin destination and ref'
+git -C "$WT" remote set-url --push origin https://fixture-user:fixture-secret@github.test/o/r.git
+OUT="$(PUSH_CHECKOUT="$WT" run_in "$WT" "$PUSH_TARGET")" || fixture_failed credential-free-push-target
+assert_eq "$(jq -r '.repositories[]' <<<"$OUT")" "https://$REPOSITORY.git" \
+  'the worktree report removes URL user information'
+PUSH_REPORT="$WT/tmp/push-destination.json"
+PUSH_RECEIPT="$WT/tmp/push-receipt.json"
+printf '%s\n' "$OUT" > "$PUSH_REPORT"
+PUBLISH='
+  "$WORKTREE_CLI" push "$PUSH_CHECKOUT" --no-rebase \
+    --publication-target "$PUSH_REPORT" --record-attempt "$PUSH_RECEIPT"
+'
+FIXTURE_PUSH=1 PUSH_CHECKOUT="$WT" PUSH_REPORT="$PUSH_REPORT" PUSH_RECEIPT="$PUSH_RECEIPT" \
+  run_in "$WT" "$PUBLISH" >/dev/null || fixture_failed guarded-push
+assert_eq "$(jq -r '[.phase, .ref, .repositories[0]] | join(" ")' "$PUSH_RECEIPT")" \
+  "sending refs/heads/$ITEM https://$REPOSITORY.git" 'the transport attempt uses the same credential-free destination as preflight'
 git -C "$WT" remote set-url --push origin https://alternate.test/alternate/r.git
 rc=0
 OUT="$(PUSH_CHECKOUT="$WT" run_in "$WT" "$PUSH_TARGET" 2>/dev/null)" || rc=$?
 assert_eq "$rc $OUT" '1 ' 'a different origin push URL is refused'
+rc=0
+FIXTURE_PUSH=1 PUSH_CHECKOUT="$WT" PUSH_REPORT="$PUSH_REPORT" PUSH_RECEIPT="$PUSH_RECEIPT" \
+  run_in "$WT" "$PUBLISH" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc $(jq -r '.phase' "$PUSH_RECEIPT") $(awk 'END {print NR}' "$TMP_ROOT/push-attempts")" \
+  '1 preparing 1' 'a changed destination fails before a second send'
 git -C "$WT" config --unset-all remote.origin.pushurl
+PUBLIC_GITHUB_BINDING="$WT/tmp/public-github.json"
+jq '.repository = "github.com/o/r"' "$BINDING" > "$PUBLIC_GITHUB_BINDING"
+git -C "$WT" remote set-url origin https://github.com/o/r.git
+git -C "$WT" remote set-url --push origin git@github.com:o/r.git
+OUT="$(PUSH_CHECKOUT="$WT" BINDING_OVERRIDE="$PUBLIC_GITHUB_BINDING" KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never \
+  run_in "$WT" "$PUSH_TARGET")" || fixture_failed same-repo-different-protocol
+assert_eq "$(jq -r '.repositories[]' <<<"$OUT")" 'git@github.com:o/r.git' \
+  'SSH push with HTTPS fetch keeps the same publication repository'
+git -C "$WT" config --unset-all remote.origin.pushurl
+git -C "$WT" remote set-url origin git@github.com:o/r.git
+OUT="$(PUSH_CHECKOUT="$WT" BINDING_OVERRIDE="$PUBLIC_GITHUB_BINDING" KENDEX_GITHUB_GIT_HTTPS_FALLBACK=always \
+  run_in "$WT" "$PUSH_TARGET")" || fixture_failed auth-wrapper-destination
+assert_eq "$(jq -r '.repositories[]' <<<"$OUT")" 'https://github.com/o/r.git' \
+  'the report includes the effective HTTPS rewrite selected by the auth wrapper'
+git -C "$WT" remote set-url origin "https://$REPOSITORY.git"
 git -C "$WT" config "$rewritten" "https://$REPOSITORY.git"
 
 COMPARE="$(fence "$CI_DOC" 'encoded_base=')" || fixture_failed compare-fence

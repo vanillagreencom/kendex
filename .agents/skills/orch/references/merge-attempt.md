@@ -4,7 +4,7 @@ Read when [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 
 
 ## Direct attempt
 
-Every entry waits on the PR's CI before the attempt. Before the wait, use [Read publication readiness](../workflows/merge-pr.md#read-publication-readiness) on the bound PR. A confirmed close takes merge-pr.md § 7. An unreadable check uses § 3.2's unarm hand-back. Keep the standing stop during this read.
+Every entry waits on the PR's CI before the attempt. Before the wait, use [Read publication readiness](../workflows/merge-pr.md#read-publication-readiness) on the bound PR. A confirmed close takes merge-pr.md § 7. Keep the standing stop during this read. With confirmed identity, a transient check failure goes on to the bounded CI wait below. An unreadable identity re-read or a non-transient unreadable check takes merge-pr.md § 3.2's unarm hand-back.
 
 The JSON's `mergeable` routes first:
 
@@ -32,23 +32,7 @@ The lane owns this wait on the approved head. Read its completion file:
   - Otherwise add one to `[CI_PENDING_COUNT]`. While it is below `[CI_PENDING_LIMIT]=3`, relaunch through Waiter launch.
   - At the limit, record `merge-ci-pending-limit`, gate `ci`, with the head, the pending checks and the wait logs. Then unarm by merge-contracts.md § Stop routes and hand back.
   - Never attempt the merge on that pending bound.
-- `status=complete` with `verdict=fail`: rerun a transient runner failure once per head before the attempt. [publication.md § One rerun per head](publication.md#one-rerun-per-head) reads and records it, with `[ISSUE_ID]` being `[STATE_KEY]`.
-
-**One rerun per head.** Where the item's recorded `ci_rerun.head` is not the verdict's `result.head` (`[HEAD]`), record the rerun, then request it:
-
-```bash
-[MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-pr-progress","step":"ci-rerun","head":"[HEAD]"}'
-```
-
-```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-rerun [PR_NUMBER] --required-only
-```
-
-On `rerun run=[RUN_ID]`, record the run. Then relaunch the wait through Waiter launch after the wait's interval between calls, never at once.
-
-```bash
-[MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-pr-progress","step":"ci-rerun-run","head":"[HEAD]","run":[RUN_ID]}'
-```
+- `status=complete` with `verdict=fail`: rerun a transient runner failure once per head through [publication.md § One rerun per head](publication.md#one-rerun-per-head). Pass `[STATE_KEY]` as `[ISSUE_ID]` and the bound publication file. A confirmed rerun relaunches the existing wait.
 
 Every other result takes the attempt, a `no-rerun` line and the command's exit `1` included. `--expected-head` refuses a moved head:
 

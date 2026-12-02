@@ -360,7 +360,7 @@ A PR that [submit-pr.md](submit-pr.md) § 2 step 5 armed at creation stays armed
 
 The caller supplies `[STATE_KEY]` and `[STOP_DIR]`, the folder its own stop route renders into.
 
-Run step 1 above on the bound PR.
+Run step 1 above on the bound PR. Where readiness could not re-read the PR identity, first use the [publication refresh](merge-pr.md#read-the-publication-pull-request) to confirm the same repository, number, node and branch. If the refresh fails, take the overseer hand-back below without a GitHub mutation or stop comment.
 
 - Exit 0 permits the caller's stop.
 - Exit 1 retries step 1 once because the PR remains armed or queued.
