@@ -8,7 +8,7 @@
 
 **Research**: [KEN-3774](https://linear.app/vanillagreen/issue/KEN-3774), [measured findings](https://uploads.linear.app/09589536-0763-447e-a0ed-6d9bf346d4cc/c9d06561-4387-464a-ad51-ffcaff2e59cb/dc460b31-e659-4b53-be3e-d5472d765adf), [KEN-6111](https://linear.app/vanillagreen/issue/KEN-6111)
 
-**Decision**: Keep public Skill Tests on standard GitHub runners. [D026](D026-macos-native-contracts.md) governs macOS test eligibility and [D027](D027-merge-queue-proves-every-change.md) governs merge-group proof. Give each measured test job two to three times its longest passing sample under [D038](D038-time-limits-guard-hangs.md) so a hung job cannot hold the merge queue indefinitely. Use [D030](D030-skill-test-bound-warnings.md) warnings to investigate long runs.
+**Decision**: Keep public Skill Tests on standard GitHub runners. [D026](D026-macos-native-contracts.md) governs macOS test eligibility and [D027](D027-merge-queue-proves-every-change.md) governs merge-group proof. [D038](D038-time-limits-guard-hangs.md) governs the hard limits that keep hung jobs from holding the merge queue. Use [D030](D030-skill-test-bound-warnings.md) warnings to investigate long runs.
 
 **Why**: Shared shell changes need native macOS proof even without Mac-specific paths. Public standard compute is free. A slow healthy run can still finish and supply that proof when its job guard has headroom.
 
