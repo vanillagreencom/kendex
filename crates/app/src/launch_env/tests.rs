@@ -4,10 +4,10 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::*;
-use crate::test_util::{exact_test, rooted};
+use crate::test_util::rooted;
 
 /// A Wayland session with nothing set — the shape every case varies.
 fn wayland() -> Session<'static> {
@@ -376,51 +376,35 @@ fn a_shell_that(body: &str, tmp: &tempfile::TempDir) -> PathBuf {
 /// at the limit and `PATH` stays the one launchd gave.
 #[test]
 fn a_login_shell_that_never_answers_is_stopped_at_the_limit() {
-    const CHILD: &str = "KENDEX_TEST_LOGIN_SHELL_DEADLINE_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        use std::process::{Command, Stdio};
-        let name = exact_test(
-            module_path!(),
-            "a_login_shell_that_never_answers_is_stopped_at_the_limit",
-        );
-        let mut child = Command::new(std::env::current_exe().expect("test executable"))
-            .args(["--exact", &name])
-            .env(CHILD, "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start login shell deadline test");
-        // A parent hang guard waits for the completion event. The supplied
-        // subsecond timeout can finish under load while a 60-second fallback
-        // or a missing timeout cannot let the guarded fixture finish.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                observation => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("login shell deadline test did not finish: {observation:?}");
-                }
-            }
-        }
-        let output = child.wait_with_output().expect("read deadline test result");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
     let tmp = tempfile::tempdir().expect("fixture root");
-    let shell = a_shell_that("sleep 120", &tmp);
+    let shell = a_shell_that(
+        r#"while [ ! -f "${0%/*}/release" ]; do sleep 1; done"#,
+        &tmp,
+    );
+    let release = rooted(&tmp).join("release");
     let limit = Duration::from_millis(400);
 
-    assert_eq!(ask_login_shell(&shell, limit), Asked::TimedOut);
+    // If the caller misses its completion event, release the fixture. The
+    // test process keeps its scratch and Hardened keeps ownership of the
+    // shell until the real call returns, including on guard expiry.
+    let (answer, released) = std::thread::scope(|scope| {
+        let (completed, completion) = std::sync::mpsc::channel();
+        let guard = scope.spawn(move || {
+            if completion.recv_timeout(Duration::from_secs(30)).is_ok() {
+                return false;
+            }
+            std::fs::write(release, b"").expect("release the held login shell");
+            true
+        });
+        let answer = ask_login_shell(&shell, limit);
+        let _ = completed.send(());
+        (answer, guard.join().expect("join the login shell guard"))
+    });
+    assert!(
+        !released,
+        "login shell deadline test did not finish before the fixture was released"
+    );
+    assert_eq!(answer, Asked::TimedOut);
     // And a shell that did not answer leaves the plan empty, so the
     // relaunch never happens and launchd's PATH stands.
     assert!(
