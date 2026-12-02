@@ -5,6 +5,7 @@
 # real kendex, an isolated HOME and a local catalog.
 # Inputs: skills/github/, skills/github-repository-settings/scripts/,
 # skills/github-repository-settings/SKILL.md, skills/github-repository-settings/schemas/renders.md,
+# skills/github-repository-settings/schemas/repo-toml.md,
 # skills/review-gate/scripts/lib/settings.sh, skills/review-gate/scripts/lib/diagnostics.sh.
 set -euo pipefail
 REAL_KENDEX=""

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Inputs: skills/github-repository-settings/scripts/, skills/github-repository-settings/SKILL.md,
-# skills/github-repository-settings/schemas/renders.md.
+# skills/github-repository-settings/schemas/renders.md, skills/github-repository-settings/schemas/repo-toml.md.
 # Pins for scripts/pre-commit, the chain as the installed shim runs it:
 # which copy of each sibling gate runs (the committing work tree's first,
 # then the install's own, which may sit in another checkout since linked
