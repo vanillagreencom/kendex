@@ -270,23 +270,7 @@ Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or p
 - Route exactly once through [review-pr.md § Bounded Re-Review](review-pr.md#bounded-re-review) before the push.
 - Keep the cut in a commit whose parent holds everything it deletes.
 
-**Before every push**, resolve the publication repository from the common checkout by [merge-pr.md § Publication repository](merge-pr.md#publication-repository). Set `PUBLICATION_REPOSITORY` to that repository and `PUBLICATION_BRANCH` to the checkout's branch, or the recorded item branch during a detached restack. If this invocation already holds a binding, refresh that binding. Otherwise look for an open PR from the same repository and branch:
-
-```bash
-(
-  set -e
-  candidates=$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr list --repo "$PUBLICATION_REPOSITORY" \
-    --state open --head "$PUBLICATION_BRANCH" --json number,headRefName,isCrossRepository)
-  jq -ce --arg branch "$PUBLICATION_BRANCH" '
-    map(select(.headRefName == $branch and .isCrossRepository == false)) |
-    if length == 0 then {status:"no_pr",number:null}
-    elif length == 1 then .[0]
-    else error("publication-pr-ambiguous")
-    end
-  ' <<<"$candidates"
-)
-```
-
+**Before every push**, resolve the publication repository from the common checkout by [merge-pr.md § Publication repository](merge-pr.md#publication-repository). Set `PUBLICATION_REPOSITORY` to that repository and `PUBLICATION_BRANCH` to the checkout's branch, or the recorded item branch during a detached restack. If this invocation already holds a binding, refresh that binding. Otherwise take [Find the publication by branch](merge-pr.md#find-the-publication-by-branch).
 A failed lookup hands back. When a PR is found, take [Read the publication pull request](merge-pr.md#read-the-publication-pull-request) for its exact number. Require the same repository, non-fork branch and open PR. Read its `armed` field. Keep the binding for every existing-PR send and refresh it after a confirmed push. A failed read of an already-bound PR takes [Publication refresh before triage](#publication-refresh-before-triage)'s hand-back.
 
 - While workflow state `pr_order` reads `open-first` or `push-first`, an armed pull request was armed before its internal review returned. Unarm it first by [merge-pr-restack.md](merge-pr-restack.md) step 1. Its hand-back pushes nothing and returns to the caller.
@@ -298,7 +282,7 @@ A failed lookup hands back. When a PR is found, take [Read the publication pull 
    - Apply this section's quick-change triage rule before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 2 step 1 push` with managed context, including `publication_pr_file` and its bound number.
    - Its fix round commits on top of the internal review's, and its `record-push` request (that workflow's § 6.1) carries both.
    - It resolves its own fix SHAs through `.rebase_map` before its replies cite them.
-   - The triage returns to the push request below, never to the start of this step.
+   - The triage returns to the push request below. If it pushed, adopt its returned `publication_pr_file` after matching its confirmed receipt to the same PR, ref and pushed commit. Build the request below from that replacement. A failed refresh takes the existing hand-back with the last confirmed binding.
 
    Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json`. For an existing PR, use the [bound branch request](merge-pr.md#publication-push-destination) with `PUSH_ARGS=["--set-upstream"]`. Before a PR exists, write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--set-upstream"]}`. Run the request:
 
@@ -328,7 +312,7 @@ A failed lookup hands back. When a PR is found, take [Read the publication pull 
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-pr-progress","step":"order","order":"open-first-pushed"}'
    ```
 
-   **Published-head route.** Run [copilot-head-route.md § Copilot head route](../references/copilot-head-route.md#copilot-head-route) from its current-head Copilot wait.
+   **Published-head route.** Take this route only with a numbered publication binding. With `no_pr`, go to steps 2–4 and bind the created PR first. Run [copilot-head-route.md § Copilot head route](../references/copilot-head-route.md#copilot-head-route) from its current-head Copilot wait.
 
    - Keep `[REVIEW_READ]` for its **Head moved** route.
    - Keep its body checks, its policy and refusal handling, and its **Head unmoved** notice for a completed review on the unchanged head.
@@ -357,6 +341,8 @@ A failed lookup hands back. When a PR is found, take [Read the publication pull 
    ```bash
    env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-edit-body "$PR_NUM" --body-file "$BODY_FILE"
    ```
+
+   After creation, read the returned PR number by [Read the publication pull request](merge-pr.md#read-the-publication-pull-request). Require the trusted repository, the pushed branch, `fork: false`, an open PR and the confirmed pushed commit. Keep its file as `publication_pr_file`. For a first submission, take step 1's **Published-head route** now, except on either push-first path. An initial `push-first` draft returns its binding to the caller that owns the first-head ready transition. A `push-first-returned` pass takes **Push-first ready head** below. A steps 1–4 caller receives this binding and the confirmed pushed commit before it resumes.
 
    **Push-first ready head.** With `pr_order` reading `push-first-returned`:
 
@@ -452,7 +438,7 @@ env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]"
 
 - On `.unresolved_count == 0`, go to § 3.2.
 - Otherwise apply [§ 2's quick-change triage rule](#2-push-and-submit) before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 3 tail` with managed context, including `publication_pr_file`. That workflow records its own results (its § 8) and counts its own pass (its § 6.3). Write neither here.
-- If the triage pushed commits, [refresh validation](#refresh-validation-after-a-push).
+- If the triage pushed commits, adopt its returned binding before you [refresh validation](#refresh-validation-after-a-push).
 
 Do not wait for a bot's re-review round.
 
@@ -574,7 +560,7 @@ The gate reads only GitHub-native review state, from any reviewer, human or bot.
    .agents/skills/orch/scripts/orch-runtime state head-budget reset --item [ISSUE_ID] --kind review-wait
    ```
 
-   **Triage pass**: `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 4 step 1` with managed context. It applies the external cap to its own fix pushes. The Restart check bounds this step.
+   **Triage pass**: `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 4 step 1` with managed context and `publication_pr_file`. Adopt its returned binding after a confirmed push. It applies the external cap to its own fix pushes. The Restart check bounds this step.
 
    **Restart check.** Every automatic path that would restart the wait passes the item's review-wait budget first. Read the pull request's head immediately before each take, so that a triage push restarts the count:
 
@@ -767,7 +753,7 @@ Take [publication.md § One rerun per head](../references/publication.md#one-rer
 
 **Run Workflow**: `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → § 5.1 tail` with context `worktree`, `lifecycle: "managed"`, `issue_id` and `publication_pr_file`. Ci-fix pushes, re-confirms the § 4 gate at the new head, and only then re-verifies CI. It reads the gate at the new head through the review call, whose `mode` is the item's recorded one.
 
-- After a confirmed push by ci-fix, [refresh validation](#refresh-validation-after-a-push) before accepting its § 4 result or routing its CI reply.
+- After a confirmed push by ci-fix, adopt its returned binding and [refresh validation](#refresh-validation-after-a-push) before accepting its § 4 result or routing its CI reply.
 - Record that mode as `GATE_MODE`, and its gate re-confirmation as the § 4 result. An unblocked `off` has no re-confirmation to record.
 - A returned `comments`, `changes_requested`, `copilot-error` or `blocked` routes through the § 4 step 1 table first. It re-enters § 5 once the approval gate is met.
 - Apply § 5's head check to the returned CI reply before routing it through that section's table.
@@ -799,7 +785,7 @@ env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]"
 On `unresolved_count > 0`:
 
 1. Run one triage pass: `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 6.1 gate 3`, managed, with `publication_pr_file`. The same `REVIEW_MAX_EXTERNAL_ROUNDS` cap on `pr_comment_review.iterations` bounds it.
-2. If that pass pushed commits, [refresh validation](#refresh-validation-after-a-push), re-confirm the § 4 gate through its Restart check with a short [review wait](../references/gates.md#the-review-call) at the new head, then run § 5 again.
+2. If that pass pushed commits, adopt its returned binding, [refresh validation](#refresh-validation-after-a-push), re-confirm the § 4 gate through its Restart check with a short [review wait](../references/gates.md#the-review-call) at the new head, then run § 5 again.
    - Skip the wait when `GATE_MODE` is `off`.
    - Write the call's request file as § 4 does, with `[MARK_READY]` `false`.
    - Run it with the shorter period, and route each reply by § 4 step 1's table:
@@ -824,7 +810,7 @@ env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]"
 
 - On exit `1`, rewrite the replies by gate 3 of [publication.md § Merge gates](../references/publication.md#merge-gates).
 - Send every `suppressed-entry` through the body-finding route of [copilot-head-route.md § Body findings](../references/copilot-head-route.md#body-findings) with managed context.
-  - Complete its triage pass and [review-pr-comments.md](review-pr-comments.md) §§ 7.2-8, then return here with the current head and whether the pass pushed.
+  - Complete its triage pass and [review-pr-comments.md](review-pr-comments.md) §§ 7.2-8, then return here with the current head, whether the pass pushed and its binding.
   - If it pushed commits, re-confirm the gates as the thread pass above does.
 - Run the command once more. A second exit `1` records `review-replies-unmet`.
 - On exit `2`, report its first stderr line. The gate is unmet.
@@ -899,6 +885,6 @@ On a pull request § 2 step 5 armed, [merge-pr.md](merge-pr.md) keeps only the q
 
 ## 7. Return
 
-**Managed**: return to the parent workflow's next section with the § 6.1 gate results: `MERGE_READY`, the § 4 gate mode and status, the unresolved thread count and the § 5 CI verdict. **Standalone**: return `.post_pr_stop` where one stands; otherwise the session is complete.
+**Managed**: return to the parent workflow's next section with the § 6.1 gate results: `MERGE_READY`, the § 4 gate mode and status, the unresolved thread count, the § 5 CI verdict and the current `publication_pr_file`. **Standalone**: return `.post_pr_stop` where one stands; otherwise the session is complete.
 
 A managed lane's caller owns retirement after a review cap. A standalone lane that the review-cap ruling retires follows [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement) with `[ISSUE_ID]` and `[WORKTREE_PATH]` before its final return.

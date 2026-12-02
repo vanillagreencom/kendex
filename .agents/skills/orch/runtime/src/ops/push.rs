@@ -1589,6 +1589,20 @@ fn observed_refs(
                 "base-destination-mismatch"
             }));
         }
+        if send.publication.is_some() {
+            for line in stderr.lines() {
+                if line.starts_with("worktree-push-publication-transport-refused: ")
+                    || line.starts_with("worktree-push-publication-transport-untrusted: ")
+                {
+                    return Err(unsettled("publication-transport-refused"));
+                }
+                if line.starts_with("worktree-push-publication-endpoint-unread: ")
+                    || line.starts_with("worktree-push-publication-transport-unread: ")
+                {
+                    return Err(unsettled("publication-endpoint-unread"));
+                }
+            }
+        }
         return Err(unsettled("remote-unreadable"));
     }
     if let Some(repository) = &send.publication {

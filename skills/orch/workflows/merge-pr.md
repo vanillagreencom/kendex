@@ -78,6 +78,33 @@ Save the JSON under the starting checkout's `tmp/` as `[PUBLICATION_PR_FILE]` wi
 
 **Publication callers.** Submit, standalone CI fix and standalone stop callers take § Publication repository from the trusted common checkout and use this read. When the caller owns a work branch, require `fork: false` and compare `branch` with its checked-out branch. In a detached worktree use the branch from `orch-runtime state get --item [STATE_KEY] /branch`. A caller without a PR number first reads it with `gh pr view "$branch" --repo "$PUBLICATION_REPOSITORY" --json number --jq .number`, using the same branch and repository. Require the bound head when an already-approved head is supplied. Report a mismatch or failed read and stop before any mutation or stop comment.
 
+### Find the publication by branch
+
+With no carried binding, set `PUBLICATION_REPOSITORY` from [Publication repository](#publication-repository) and `PUBLICATION_BRANCH` to the work branch. Read its same-repository PRs:
+
+```bash
+(
+  set -e
+  candidates=$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr list --repo "$PUBLICATION_REPOSITORY" \
+    --state all --limit 100 --head "$PUBLICATION_BRANCH" --json number,headRefName,isCrossRepository,state)
+  jq -ce --arg branch "$PUBLICATION_BRANCH" '
+    if type != "array" or length >= 100 or any(.[]; (.number | type) != "number"
+         or (.headRefName | type) != "string" or (.isCrossRepository | type) != "boolean"
+         or (.state | IN("OPEN", "CLOSED", "MERGED") | not))
+    then error("publication-pr-incomplete") else . end |
+    map(select(.headRefName == $branch and .isCrossRepository == false)) |
+    map(select(.state == "OPEN")) as $open |
+    (if ($open | length) > 0 then $open else . end) |
+    if length == 0 then {status:"no_pr",number:null}
+    elif length == 1 then .[0]
+    else error("publication-pr-ambiguous")
+    end
+  ' <<<"$candidates"
+)
+```
+
+Take [Read the publication pull request](#read-the-publication-pull-request) on the returned number. Require the same branch and `fork: false`. An unreadable or ambiguous lookup stops publication. Only `no_pr` permits the ordinary branch send.
+
 ### Publication push destination
 
 Set `MERGE_ROOT`, `PUBLICATION_PR_FILE` and `PUSH_CHECKOUT` from the caller. CI recovery runs this check before editing or delegating:
@@ -93,7 +120,7 @@ Set `MERGE_ROOT`, `PUBLICATION_PR_FILE` and `PUSH_CHECKOUT` from the caller. CI 
 
 A refusal hands back. This check writes nothing. The push repeats it before transport and pins the effective service for the send.
 
-For each branch send to an existing publication PR, set `PUSH_CHECKOUT` to the item worktree. Set `PUSH_PRESERVE=true` for closed-PR preservation alone, and `PUSH_ARGS` to the caller's JSON array of push options. Write the request with this command and save its output to the caller's request file:
+For each branch send to an existing publication PR, set `PUSH_CHECKOUT` to the item worktree. Set `PUSH_PRESERVE=true` for branch preservation, and `PUSH_ARGS` to the caller's JSON array of push options. Write the request with this command and save its output to the caller's request file:
 
 ```bash
 jq -ce --arg worktree "$PUSH_CHECKOUT" --argjson preserve "${PUSH_PRESERVE:-false}" --argjson args "${PUSH_ARGS:-[]}" '
@@ -167,7 +194,7 @@ Run [Read the publication pull request](#read-the-publication-pull-request) inde
       ownership=own
       issue=$LANE_ITEM
     fi
-  else
+  elif jq -e '.fork == false' "$PUBLICATION_PR_FILE" >/dev/null; then
     issue=$("$MERGE_ROOT/.agents/skills/github/scripts/github.sh" pr-issue --branch-name "$pr_branch")
   fi
   jq -c --arg ownership "$ownership" --arg issue "$issue" '
@@ -176,7 +203,7 @@ Run [Read the publication pull request](#read-the-publication-pull-request) inde
 )
 ```
 
-Bind `[PR_BRANCH]`, `[PR_OWNERSHIP]`, `[ISSUE]` and `[STATE_KEY]` from this reply. Read failures stop before any state write. A foreign PR in a lane has PR-scoped state. A confined lane hands it back before any state write or unarm.
+Bind `[PR_BRANCH]`, `[PR_OWNERSHIP]`, `[ISSUE]` and `[STATE_KEY]` from this reply. Read failures stop before any state write. A fork has PR-scoped state in every invocation. A foreign PR in a lane also has PR-scoped state. A confined lane hands it back before any state write or unarm.
 
 Before entering § 7 for a `CLOSED` result, bind the stop's state path below. Preserve any earlier stop until the closed route succeeds. § 4 reuses this issue and branch.
 

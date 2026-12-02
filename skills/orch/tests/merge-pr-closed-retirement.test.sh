@@ -13,7 +13,7 @@
 # review.
 # The queue wait's own `armed_blocked` verdict is queue_watch.rs's to prove;
 # this suite starts at the reread that verdict routes to.
-# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md, skills/orch/workflows/merge-pr-restack.md, skills/orch/references/publication.md
+# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md, skills/orch/workflows/merge-pr-restack.md, skills/orch/references/publication.md, skills/orch/workflows/review-pr-comments.md, skills/orch/workflows/micro.md, skills/orch/references/merge-contracts.md
 # The documents' fences run github's pr-merge, and the closed route's push
 # runs the worktree package's push; the suite names neither file itself.
 set -euo pipefail
@@ -61,6 +61,12 @@ case "$*" in
     printf 'attempt %s/%s %s\n' "${GH_HOST:-}" "${GH_REPO:-}" "$*" >> "$GH_FIXTURE/attempts" ;;
 esac
 case "$*" in
+  'pr list --repo github.test/o/r --state all --limit 100 --head issue-1 --json number,headRefName,isCrossRepository,state')
+    if [[ "${LOOKUP_STATE:-}" == "" ]]; then
+      printf '[]\n'
+    else
+      jq -cn --arg state "$LOOKUP_STATE" '[{number:42,headRefName:"issue-1",isCrossRepository:false,state:$state}]'
+    fi ;;
   "pr view 42 --repo github.test/o/r --json number,url,id,state,headRefName,headRefOid,isCrossRepository,autoMergeRequest")
     if [[ "${REFRESH_FAILURE:-}" == 1 ]]; then
       printf 'HTTP 502 publication refresh fixture\n' >&2
@@ -149,6 +155,9 @@ export REAL_GIT
 cat > "$TMP_ROOT/bin/git" <<'SH'
 #!/usr/bin/env bash
 set -eu
+if [[ "${FIXTURE_UNREAD_PUSH_SETTINGS:-0}" == 1 && " $* " == *' remote get-url --push --all origin '* ]]; then
+  exit 128
+fi
 if [[ -n "${GH_FIXTURE:-}" ]]; then
   args=("$@")
   for ((i=0; i<$#; i++)); do
@@ -227,10 +236,10 @@ lane() {
 run_in() {
   (cd "$1" && env -u ORCH_PR_ORDER PATH="$FIXTURE_PATH" \
     GH_HOST=alternate.test GH_REPO=alternate/r GITHUB_REPOSITORY=other/r \
-    GH_FIXTURE="$TMP_ROOT" PR_HEAD="${LIVE_PR_HEAD:-$PR_HEAD}" MERGE_ROOT="$MAIN" STATE_KEY="$ITEM" \
+    GH_FIXTURE="$TMP_ROOT" PR_HEAD="${LIVE_PR_HEAD:-$PR_HEAD}" MERGE_ROOT="$MAIN" STATE_KEY="${FIXTURE_STATE_KEY:-$ITEM}" \
     PUBLICATION_REPOSITORY="$REPOSITORY" PUBLICATION_NUMBER="$PR" \
     PUBLICATION_PR_FILE="${BINDING_OVERRIDE:-$BINDING}" PUBLICATION_CHECKOUT="$WT" \
-    LANE_ITEM="$ITEM" LANE_CHECKOUT="$WT" REMAINING=merge ITEM_DIR="$WT/tmp" \
+    LANE_ITEM="${FIXTURE_LANE_ITEM-$ITEM}" LANE_CHECKOUT="$WT" REMAINING=merge ITEM_DIR="$WT/tmp" \
     PRESERVE_REQUEST="$WT/tmp/preserve.json" WORKTREE_CLI="$WORKTREE_CLI" "$BASH" -c "set -u; $2")
 }
 
@@ -285,13 +294,20 @@ test_transport() {
   assert_contains "$(cat "$TMP_ROOT/peer.err")" 'worktree-push-publication-target-unconfirmed:' 'the same hostname on a different port fails the publication guard'
   assert_eq "$rc $(wc -l < "$TMP_ROOT/push-attempts" | tr -d ' ')" '1 0' 'an unproved service receives no push'
   git -C "$WT" config --unset-all remote.origin.pushurl
+  local remote="$TMP_ROOT/lane/origin.git" remote_only
+  remote_only="$(git -C "$remote" -c user.name=t -c user.email=t@example.com commit-tree "$PR_HEAD^{tree}" -p "$PR_HEAD" -m remote-only)"
+  git -C "$remote" update-ref "refs/heads/$ITEM" "$remote_only"
+  rc=0
+  FIXTURE_PUSH=1 LIVE_PR_HEAD="$remote_only" run_in "$WT" "$bound_push" >/dev/null 2>"$TMP_ROOT/ancestry.err" || rc=$?
+  assert_eq "$rc $(wc -l < "$TMP_ROOT/push-attempts" | tr -d ' ')" '1 0' 'unavailable branch history refuses before sending'
+  assert_file_contains "$TMP_ROOT/ancestry.err" 'worktree-push-publication-ancestry-unread:' 'unavailable branch history has a distinct diagnosis'
   git -C "$WT" config --unset-all push.followTags
   git -C "$WT" tag -d publication-fixture >/dev/null
   git -C "$TMP_ROOT/lane/origin.git" update-ref "refs/heads/$ITEM" "$PR_HEAD"
 }
 
 test_lost_publication() {
-  local request command binding reply retry rc=0 received
+  local request command binding reply retry rc=0 received remote="$TMP_ROOT/lane/origin.git"
   binding="$WT/tmp/cross-transport.json"
   request="$WT/tmp/cross-transport-push.json"
   retry="$WT/tmp/cross-transport-retry.json"
@@ -310,11 +326,36 @@ test_lost_publication() {
   assert_file_contains "$TMP_ROOT/push-attempts" ' -- ssh://git@ssh.github.com:443/' 'the actual send uses the GitHub SSH endpoint on port 443'
   jq -ce --arg worktree "$WT" '.result.attempt | {op:"record-push",mode:"retry",worktree:$worktree,attempt_id:.id,ref}' \
     <<<"$reply" > "$retry" || fixture_failed cross-transport-retry
+  git -C "$MAIN" remote set-url origin git@github.com:o/r.git
+  git -C "$MAIN" config core.sshCommand 'ssh -oBatchMode=yes'
+  rc=0
+  reply="$(REQUEST="$retry" KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never run_in "$MAIN"     '.agents/skills/orch/scripts/orch-runtime op --item "$STATE_KEY" --request "$REQUEST"')" || rc=$?
+  assert_eq "$rc $(jq -r '.result.attempt.cause' <<<"$reply")" '75 publication-transport-refused'     'same-repository SSH policy refusal remains unresolved with its transport cause'
+  git -C "$MAIN" config --unset-all core.sshCommand
+  git -C "$MAIN" remote set-url origin https://github.com/o/r.git
+  rc=0
+  reply="$(REQUEST="$retry" FIXTURE_UNREAD_PUSH_SETTINGS=1 run_in "$MAIN"     '.agents/skills/orch/scripts/orch-runtime op --item "$STATE_KEY" --request "$REQUEST"')" || rc=$?
+  assert_eq "$rc $(jq -r '.result.attempt.cause' <<<"$reply")" '75 publication-endpoint-unread'     'a failed effective endpoint read holds recovery with its read cause'
+  git -C "$MAIN" update-ref "refs/remotes/origin/$ITEM" "$HEAD_SHA"
+  git -C "$remote" update-ref refs/heads/other-publication "$HEAD_SHA"
+  git -C "$remote" update-ref "refs/heads/$ITEM" "$PR_HEAD"
+  rc=0
+  reply="$(REQUEST="$retry" run_in "$MAIN" '.agents/skills/orch/scripts/orch-runtime op --item "$STATE_KEY" --request "$REQUEST"')" || rc=$?
+  assert_eq "$rc $(jq -r '.result.attempt | [.outcome,.cause] | join(" ")' <<<"$reply")"     '75 unresolved remote-moved' 'a local tracking ref and a different remote branch cannot settle the moved publication'
+  git -C "$remote" update-ref "refs/heads/$ITEM" "$HEAD_SHA"
   reply="$(REQUEST="$retry" run_in "$MAIN" '.agents/skills/orch/scripts/orch-runtime op --item "$STATE_KEY" --request "$REQUEST"')" ||
     fixture_failed cross-transport-recovery
   assert_eq "$(jq -r '.result.attempt | [.outcome,.publication,.ref,.commit] | join(" ")' <<<"$reply")" \
     "confirmed github.com/o/r refs/heads/$ITEM $HEAD_SHA" 'the common HTTPS route settles the same SSH attempt'
   assert_file_contains "$TMP_ROOT/ref-reads" ' -- https://github.com/o/r.git/kendex-worktree-push-' 'recovery reads through the common HTTPS endpoint'
+  jq --arg head "$HEAD_SHA" '.head = $head' "$binding" > "$binding.next"
+  PUSH_CHECKOUT="$WT" PUSH_ARGS='["--no-rebase","--set-upstream"]' BINDING_OVERRIDE="$binding.next" \
+    run_in "$WT" "$command" > "$request" || fixture_failed managed-submit-request
+  rc=0
+  reply="$(REQUEST="$request" FIXTURE_PUSH=1 KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never run_in "$WT" \
+    '.agents/skills/orch/scripts/orch-runtime op --item "$STATE_KEY" --request "$REQUEST"')" || rc=$?
+  assert_eq "$rc $(jq -r '.result.attempt.outcome' <<<"$reply")" '0 confirmed' \
+    'submit sends the already published head using the binding returned by managed triage'
   git -C "$WT" config --worktree --unset-all remote.origin.pushurl
   git -C "$MAIN" remote set-url origin "https://$REPOSITORY.git"
   git -C "$TMP_ROOT/lane/origin.git" update-ref "refs/heads/$ITEM" "$PR_HEAD"
@@ -333,6 +374,11 @@ test_submit_refresh() {
   : > "$TMP_ROOT/attempts"
   BINDING_OVERRIDE="$prior" REFRESH_FAILURE=1 FIXTURE_STATE=OPEN PUBLICATION_REFRESH=1 \
     run_in "$WT" "$pr_read" >"$refresh" 2>"$TMP_ROOT/refresh.err" || rc=$?
+  local clear
+  clear="$(fence "$REPO_ROOT/skills/orch/workflows/review-pr-comments.md" 'TRIAGE_DRY_RUN:-0')" || fixture_failed managed-clear-fence
+  TRIAGE_LIFECYCLE=managed ISSUE_ID="$ITEM" run_in "$WT" "$clear" || fixture_failed managed-clear
+  assert_eq "$(state_of "$WT" /post_pr_stop | jq -r .name)" preserved-stop \
+    'managed triage leaves the stop for its parent publication refresh'
   assert_eq "$rc" '1' 'submit publication refresh fails with HTTP 502'
   assert_file_contains "$TMP_ROOT/refresh.err" 'HTTP 502 publication refresh fixture' 'submit receives the refresh diagnostic'
   rc=0
@@ -369,6 +415,10 @@ OUT="$(BINDING_OVERRIDE="$FORK_BINDING" GH_ISSUE_PATTERN='issue-[0-9]+' run_in "
 assert_eq "$(jq -r '[.ownership, .state_key] | join(" ")' <<<"$OUT")" \
   'foreign pr-42' 'a same-branch fork does not get the lane item key'
 
+OUT="$(FIXTURE_LANE_ITEM= BINDING_OVERRIDE="$FORK_BINDING" GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$OWNERSHIP")" || fixture_failed standalone-fork-read
+assert_eq "$(jq -r '[.ownership, .state_key] | join(" ")' <<<"$OUT")"   'foreign pr-42' 'standalone and batch fork candidates use a PR-scoped key'
+FORK_STATE_KEY="$(jq -er '.state_key' <<<"$OUT")"
+
 echo '=== readiness keeps the same repository and preserves the standing stop ==='
 READINESS="$(fence "$MERGE_DOC" 'publication-readiness-unconfirmed')" || fixture_failed readiness-fence
 "$RUNTIME" --state-dir "$MAIN/tmp" state post-pr-stop record --item "$ITEM" --name preserved-stop \
@@ -391,6 +441,51 @@ OUT="$(FIXTURE_STATE=CLOSED CLEAR_READY_STOP=1 READINESS_FAILURE=identity run_in
 assert_eq "$(jq -r '[.readable, .identity_readable, .state, .issues[-1]] | join(" ")' <<<"$OUT") $(state_of "$WT" /post_pr_stop | jq -r .name)" \
   'false false UNKNOWN publication-identity-read-failed: HTTP 502 identity fixture preserved-stop' \
   'a failed identity re-read returns the safe stop route with the prior stop intact'
+
+echo '=== standalone state and first-publication routes use the bound branch ==='
+"$RUNTIME" --state-dir "$MAIN/tmp" state init --item "$FORK_STATE_KEY" --branch "$ITEM" >/dev/null || fixture_failed fork-state
+FIXTURE_STATE_KEY="$FORK_STATE_KEY" BINDING_OVERRIDE="$FORK_BINDING" FIXTURE_STATE=OPEN CLEAR_READY_STOP=1 \
+  run_in "$WT" "$READINESS" >/dev/null 2>&1 || fixture_failed fork-readiness-state
+assert_eq "$(state_of "$WT" /post_pr_stop | jq -r .name)" preserved-stop \
+  'standalone fork readiness leaves the owning lane stop intact'
+FORK_STOP="$(fence "$REPO_ROOT/skills/orch/references/merge-contracts.md" 'post-pr-stop record --item [STATE_KEY]')" || fixture_failed fork-stop-fence
+FORK_STOP="${FORK_STOP//\[STATE_KEY\]/\$STATE_KEY}"
+FORK_STOP="${FORK_STOP//\[STOP_NAME\]/pr-closed-unmerged}"
+FORK_STOP="${FORK_STOP//\[GATE\]/merge}"
+FORK_STOP="${FORK_STOP//\[REMAINING\]/\$REMAINING}"
+FORK_STOP="${FORK_STOP//\[ITEM_DIR\]/\$ITEM_DIR}"
+FIXTURE_STATE_KEY="$FORK_STATE_KEY" BINDING_OVERRIDE="$FORK_BINDING"   run_in "$WT" "$FORK_STOP" >/dev/null || fixture_failed fork-stop
+FORK_STOP_NAME="$("$RUNTIME" --state-dir "$MAIN/tmp" state get --item "$FORK_STATE_KEY" /post_pr_stop/name | jq -er '.result.value')"
+assert_eq "$FORK_STOP_NAME $(state_of "$WT" /post_pr_stop | jq -r .name)" 'pr-closed-unmerged preserved-stop'   'a closed batch fork records its own stop and keeps the owning lane stop'
+TRIAGE_DOC="$REPO_ROOT/skills/orch/workflows/review-pr-comments.md"
+TRIAGE_TARGET="$(fence "$TRIAGE_DOC" triage-publication-checkout-mismatch)" || fixture_failed triage-target-fence
+OTHER_WT="$TMP_ROOT/lane/other"
+git -C "$MAIN" worktree add -q -b issue-2 "$OTHER_WT" HEAD
+OTHER_BINDING="$WT/tmp/other-pr.json"
+jq '.branch="issue-2" | .ref="refs/heads/issue-2"' "$BINDING" > "$OTHER_BINDING"
+OUT="$(BINDING_OVERRIDE="$OTHER_BINDING" GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$TRIAGE_TARGET")" || fixture_failed triage-target
+assert_eq "$(jq -r '[.issue_id,.branch,.worktree] | join(" ")' <<<"$OUT")" "issue-2 issue-2 $OTHER_WT" \
+  'standalone triage takes the selected PR branch even when invoked in another worktree'
+"$RUNTIME" --state-dir "$MAIN/tmp" state init --item issue-2 --branch "$ITEM" >/dev/null || fixture_failed wrong-item-state
+rc=0
+BINDING_OVERRIDE="$OTHER_BINDING" GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$TRIAGE_TARGET" \
+  >/dev/null 2>"$TMP_ROOT/triage-state.err" || rc=$?
+assert_eq "$rc" 1 'a mismatched state branch refuses before triage can mutate the item'
+assert_file_contains "$TMP_ROOT/triage-state.err" 'triage-publication-state-mismatch' 'triage identifies the mismatched state'
+DISCOVERY="$(fence "$MERGE_DOC" 'publication-pr-incomplete')" || fixture_failed discovery-fence
+OUT="$(PUBLICATION_BRANCH="$ITEM" run_in "$WT" "$DISCOVERY")" || fixture_failed first-submit-lookup
+assert_eq "$(jq -r .status <<<"$OUT")" no_pr 'first submit can establish no earlier publication'
+OUT="$(LOOKUP_STATE=CLOSED PUBLICATION_BRANCH="$ITEM" run_in "$WT" "$DISCOVERY")" || fixture_failed closed-lookup
+assert_eq "$(jq -r '.number' <<<"$OUT")" "$PR" 'a closed PR still binds the handoff or retirement send'
+MICRO_REF="$(fence "$REPO_ROOT/skills/orch/workflows/micro.md" 'local_head=$(git -C "$MERGE_ROOT"')" || fixture_failed micro-ref-fence
+micro_binding="$WT/tmp/micro-publication.json"
+jq --arg head "$HEAD_SHA" '.head=$head' "$BINDING" > "$micro_binding"
+rc=0
+BINDING_OVERRIDE="$micro_binding" WT_PATH="$MAIN" PUSHED_HEAD="$HEAD_SHA" run_in "$MAIN" "$MICRO_REF" || rc=$?
+assert_eq "$rc" 0 'directed micro proves its work ref with main restored to the base'
+rc=0
+BINDING_OVERRIDE="$micro_binding" WT_PATH="$MAIN" PUSHED_HEAD="$PR_HEAD" run_in "$MAIN" "$MICRO_REF" || rc=$?
+assert_eq "$rc" 1 'directed micro refuses a binding for a different published commit'
 
 echo '=== a transient CI rerun uses the shared publication binding ==='
 PUBLICATION_DOC="$REPO_ROOT/skills/orch/references/publication.md"
@@ -562,8 +657,14 @@ OUT="$(GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$lookup")" || fixture_faile
 assert_eq "$OUT" 'issue-1' 'review reads the lowercase GitHub issue key'
 
 lookup="$(fence "$CI_DOC" 'pr-issue --branch-name')" || fixture_failed ci-lookup-fence
-OUT="$(PR_BRANCH=issue-1 GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$lookup")" || fixture_failed ci-lookup
+OUT="$(GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$lookup")" || fixture_failed ci-lookup
 assert_eq "$OUT" 'issue-1' 'standalone CI extracts the issue from the bound branch'
+rc=0
+BINDING_OVERRIDE="$FORK_BINDING" GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$lookup" \
+  >/dev/null 2>"$TMP_ROOT/ci-fork.err" || rc=$?
+assert_eq "$rc" 1 'a fork cannot select a standalone CI recovery item'
+assert_file_contains "$TMP_ROOT/ci-fork.err" 'ci-fix: publication-fork-refused' 'CI refuses the fork before resolving a worktree'
+
 
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"

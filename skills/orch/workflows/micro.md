@@ -213,6 +213,8 @@ Closes [ISSUE_REF]
 
 For a new micro pull request, override the title format in submit-pr.md § 2 step 4 and pass `--title "[PR_TITLE]"`. Follow the PR title guidance in the repository instructions and guides from § 2, including any PR guide they name. If they give no separate title guidance, use the commit's subject. Keep step 4's tracker ID rule. If the title guidance uses `[ISSUE_TITLE]`, take it from the § 1 read or the directive's first line.
 
+Keep the `publication_pr_file` and confirmed commit returned by submit § 2 step 4.
+
 **Main checkout only.** Return to the base branch after publication:
 
 ```bash
@@ -223,7 +225,25 @@ git -C [MAIN_REPO_ROOT] checkout [BASE_BRANCH]
 
 For a proved quick change whose pull request the overseer app authors, use Copilot's approval on the current head. The request comes from review-gate's references/adoption.md § Central Copilot request workflow. Skip the overseer's [fallback approval](../references/copilot-head-notices.md#fallback-approval) and follow the repository's existing merge route below.
 
-Take [Publication repository](merge-pr.md#publication-repository) and [Read the publication pull request](merge-pr.md#read-the-publication-pull-request) with `[WT_PATH]` as the publication checkout. Require the work branch and head. In a lane, pass its item and starting worktree through [Bind per-PR ownership](merge-pr.md#bind-per-pr-ownership). Carry its resulting `[STATE_KEY]`, `[PR_OWNERSHIP]` and `[LANE_CHECKOUT]` into merge. Follow that section's foreign PR rule. Outside a lane, use the caller's state key and `[PR_OWNERSHIP]=foreign`.
+Refresh submit's numbered binding with [Read the publication pull request](merge-pr.md#read-the-publication-pull-request). Require its bound work ref and confirmed commit. Set `PUBLICATION_PR_FILE`, `PUSHED_HEAD` from submit or a subsequent confirmed fix, and `WT_PATH` and `MERGE_ROOT` to the checkout and common root:
+
+```bash
+(
+  set -e
+  ref=$(jq -er 'select(.fork == false) | .ref' "$PUBLICATION_PR_FILE")
+  branch=$(jq -er '.branch' "$PUBLICATION_PR_FILE")
+  head=$(jq -er '.head' "$PUBLICATION_PR_FILE")
+  if [ "$WT_PATH" = "$MERGE_ROOT" ]; then
+    local_head=$(git -C "$MERGE_ROOT" rev-parse --verify "${ref}^{commit}")
+  else
+    [ "$(git -C "$WT_PATH" symbolic-ref --quiet --short HEAD)" = "$branch" ]
+    local_head=$(git -C "$WT_PATH" rev-parse --verify HEAD)
+  fi
+  [ "$head" = "$PUSHED_HEAD" ] && [ "$local_head" = "$head" ]
+)
+```
+
+A refusal takes the directive escape before any arm. The linked-worktree path still requires its checked-out branch. In a lane, pass its item and starting worktree through [Bind per-PR ownership](merge-pr.md#bind-per-pr-ownership). Carry its resulting `[STATE_KEY]`, `[PR_OWNERSHIP]` and `[LANE_CHECKOUT]` into merge. Follow that section's foreign PR rule. Outside a lane, use the caller's state key and `[PR_OWNERSHIP]=foreign`.
 
 `[WORKTREE_PATH]` is `[WT_PATH]` and `[ALREADY_MERGED]` is unset.
 

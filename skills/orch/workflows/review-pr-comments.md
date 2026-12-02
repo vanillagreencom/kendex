@@ -17,7 +17,7 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 - `pr_number`.
 - `publication_pr_file` when the caller has already bound the PR.
 
-**Publication binding.** Reuse the caller's binding or take [Read the publication pull request](merge-pr.md#read-the-publication-pull-request) from the triage worktree. Use its host, slug and number for every GitHub call, including nested reads, replies and summary posting. Compare the checkout's branch with the binding before editing or delegating. A failed identity read holds the pass before the continuing-action clear.
+**Publication binding.** Reuse the caller's binding or take [Read the publication pull request](merge-pr.md#read-the-publication-pull-request) from the trusted common checkout for the explicit PR number. A branch argument takes [Find the publication by branch](merge-pr.md#find-the-publication-by-branch). Use the binding's host, slug and number for every GitHub call. Resolve the standalone checkout below before a state write, and confirm the checkout against the binding before edits or delegation.
 
 **Decision mode.** Resolve it once for this workflow:
 
@@ -27,14 +27,44 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 
 **Standalone init**, under `lifecycle: "self"`:
 
-1. Take `PR_NUMBER` from the publication binding.
-2. Take `ISSUE_ID` from `git-context issue-from-branch .` when the branch carries an issue id.
-   - Otherwise `ISSUE_ID` is `pr-[PR_NUMBER]`, the repository-local key [ci-fix.md](ci-fix.md) § 1 and [merge-pr.md](merge-pr.md) § 3 use.
-   - A branch with no issue id is ordinary, not a stop.
-3. Except under `--dry-run`, when `orch-runtime state exists --item [ISSUE_ID]` reports false:
-   1. Resolve `WT_PATH`.
-   2. Read the branch with `git-context branch`.
-   3. Run `orch-runtime state init --item [ISSUE_ID] --worktree [WT_PATH] --branch [BRANCH]`.
+Take the PR number and branch from the publication binding. A fork cannot select an item key. Resolve the standalone target from the non-fork binding before any state write. Set `MERGE_ROOT` and `PUBLICATION_PR_FILE`:
+
+```bash
+(
+  set -e
+  branch=$(jq -er 'select(.fork == false) | .branch' "$PUBLICATION_PR_FILE")
+  number=$(jq -er '.number' "$PUBLICATION_PR_FILE")
+  issue=$("$MERGE_ROOT/.agents/skills/github/scripts/github.sh" pr-issue --branch-name "$branch")
+  context="$MERGE_ROOT/.agents/skills/orch/scripts/git-context"
+  candidate=$("$context" lane-worktree "" "$branch" "$MERGE_ROOT")
+  if [ -z "$candidate" ]; then
+    candidate=$MERGE_ROOT
+  fi
+  if [ "$("$context" branch "$candidate")" != "$branch" ]; then
+    printf 'triage-publication-checkout-mismatch\n' >&2
+    exit 1
+  fi
+  issue="${issue:-pr-$number}"
+  runtime="$MERGE_ROOT/.agents/skills/orch/scripts/orch-runtime"
+  state_answer=$("$runtime" state exists --item "$issue")
+  exists=$(jq -c '.result.exists' <<<"$state_answer")
+  if [ "$exists" = true ]; then
+    record=$("$runtime" state get --item "$issue")
+    if ! jq -e --arg branch "$branch" --arg worktree "$candidate" '
+      .result.value | .branch == $branch and ((.worktree // $worktree) == $worktree)
+    ' >/dev/null <<<"$record"; then
+      printf 'triage-publication-state-mismatch\n' >&2
+      exit 1
+    fi
+  elif [ "$exists" != false ]; then
+    exit 1
+  fi
+  jq -cn --arg issue "$issue" --arg branch "$branch" --arg worktree "$candidate" \
+    --argjson exists "$exists" '{issue_id:$issue, branch:$branch, worktree:$worktree, exists:$exists}'
+)
+```
+
+A refusal holds before a state write. Bind `ISSUE_ID`, `BRANCH` and `WT_PATH` from this reply. The check confirms any existing record’s branch and worktree. If its reply reports `exists: false`, initialize it with `orch-runtime state init --item [ISSUE_ID] --worktree [WT_PATH] --branch [BRANCH]` unless this is a dry run.
 
 **Dry run.** Under `--dry-run`, write no state. Once the key resolves, run `orch-runtime state exists --item [ISSUE_ID]` once, and carry its answer into §§ 3-5:
 
@@ -43,10 +73,12 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
   1. Report `unavailable: workflow state absent`.
   2. Skip the recurrence lookup. History stays unknown, never empty or zero.
 
-**Continuing action.** A standalone triage pass clears a standing stop once the key and publication identity are confirmed and state exists. A managed submit owns this clear through its publication refresh. A dry run writes no state:
+**Continuing action.** A standalone triage pass clears a standing stop once the key and publication identity are confirmed and state exists. A managed caller keeps control of its stop. Set `TRIAGE_LIFECYCLE`, `ISSUE_ID` and `MERGE_ROOT` from the caller, and set `TRIAGE_DRY_RUN=1` for a dry run.
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime state post-pr-stop clear --item [ISSUE_ID]
+if [ "$TRIAGE_LIFECYCLE" = self ] && [ "${TRIAGE_DRY_RUN:-0}" != 1 ]; then
+  "$MERGE_ROOT/.agents/skills/orch/scripts/orch-runtime" state post-pr-stop clear --item "$ISSUE_ID"
+fi
 ```
 
 **GitHub read failures.** On a `gh` or `github.sh` failure:
@@ -477,11 +509,11 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    - With `pr_order` `open-first-returned` or `push-first-returned`, the guarded push can rebase and reconcile the early review's commits. Verify the resulting checkout head, branch ref and confirmed destination. Resolve each fix SHA through the recorded rebase map before citing it. A map that ends in `dropped` puts no SHA in the reply and puts `dropped:[COMMIT_SHA]` in the entry.
    - With any other `pr_order`, use `--no-rebase` and require confirmation of the exact fix commit, branch ref and checked destination.
    - Use [merge-pr-restack.md](merge-pr-restack.md) step 3's observation route for a lost reply, with the same receipt match.
-3. After the confirmed push, refresh the publication PR again. Require the same repository, number, node and branch and the confirmed pushed commit. Hand back a failed or mismatching read before any `Fixed in` reply.
+3. After the confirmed push, refresh the publication PR again. Require the same repository, number, node and branch and the confirmed pushed commit. Keep the confirmed push receipt and refreshed binding together. Hand back a failed or mismatching read before any `Fixed in` reply or caller advance. Give a managed submit the last confirmed binding for its failed-refresh hand-back.
 
 4. After § 6.3 finds no new thread and §§ 7-8 finish:
    - an armed standalone triage enters [merge-pr.md](merge-pr.md) at its entry point;
-   - an armed managed triage returns the recorded `autoMergeRequest` with its § 8 result, so the caller's merge stage owns the lifecycle.
+   - an armed managed triage returns its `armed` field with its § 8 result, so the caller's merge stage owns the lifecycle.
 
 **The description matches the head.** At the end of a round, the pull request body describes the commits on the head, and names every issue § 6.2 filed this round. Nothing else regenerates it after the first round.
 
@@ -627,10 +659,10 @@ Under `ask`, when this step awaits a choice: awaiting your response to ask quest
 
 </output_format>
 
-- When § 6.1 took the same-part `at-cap` route and no other finding is outstanding, or under `auto-recommended`, log `Continue`, clear any stop, and go to § 8 with no question.
+- When § 6.1 took the same-part `at-cap` route and no other finding is outstanding, or under `auto-recommended`, log `Continue`, apply **Continuing action** above, and go to § 8 with no question.
 - `ask` stops here. A managed run returns the pending choice to its caller instead of continuing.
 - A request to fix a skipped item delegates that one item through § 6.1, pushes, and returns here.
-- A confirmation clears any stop and goes to § 8.
+- A confirmation applies **Continuing action** above and goes to § 8.
 
 **Standalone only.** When the triage fixed anything or created issues:
 
@@ -668,5 +700,5 @@ An issue id is not finding text, and stays inline:
 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-comment-ledger","entry":"issue","id":"[CREATED_ISSUE_ID]","origin":"triage"}'
 ```
 
-- **Managed**: return to the parent workflow's next section, with the recorded `autoMergeRequest` where § 6.1 pushed.
+- **Managed**: return to the parent workflow's next section. Where § 6.1 pushed, return `publication_pr_file`, its `armed` field and the matching confirmed push receipt. The caller replaces its prior binding before it sends, verifies or merges again. A pass that pushed nothing keeps the caller's binding.
 - **Standalone**: return `.post_pr_stop` when present. Otherwise the triage session is complete.

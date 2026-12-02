@@ -94,7 +94,7 @@ env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]"
   - The pass runs that workflow's §§ 5-6: Recurrence before the cap, the fix set, verification and the cause records included. That workflow's § 6.3 posts the body replies and counts the pass once.
   - After that workflow's § 6.3, restart this route from its Copilot wait, review call, reviews read and route selection, the body check included. A pushed head's body findings take their own pass, with that head as their source.
   - Keep the handled body items with their source-reviewed heads for the skip decision and the notices.
-  - Complete that workflow's § 8 before returning to the caller with the current head and whether the pass pushed.
+  - Complete that workflow's § 8 before returning to the caller with the current head and whether the pass pushed. Include the replacement publication binding and matching receipt after a confirmed push.
   - Discard every route selected before the pass.
 - Exit `1` with any other rule's line: rewrite the replies by gate 3 of [publication.md § Merge gates](publication.md#merge-gates).
 - Exit `2` reached no verdict. Report its first stderr line and send nothing.

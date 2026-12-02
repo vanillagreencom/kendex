@@ -1667,19 +1667,61 @@ push_urls() ( # WT REMOTE
 
 # Resolve just one authenticated GitHub service from the common and item
 # checkouts. The auth wrapper can rewrite SSH to HTTPS before this read.
-resolve_publication_endpoint() { # CHECKOUT REPOSITORY
-  local route actual
-  PUBLICATION_URL="$(push_urls "$1" origin)" &&
-    [[ "$PUBLICATION_URL" != *$'\n'* ]] &&
-    route="$(kendex_github_url_candidate "$PUBLICATION_URL" publication)" || return 1
-  read -r actual PUBLICATION_SSH_HOST PUBLICATION_SSH_PORT <<<"$route"
-  (shopt -s nocasematch; [[ "$actual" == "$2" ]]) || return 1
-  if [[ -n "$PUBLICATION_SSH_HOST" ]]; then
-    [[ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}${GIT_SSH_VARIANT:-}" ]] || return 1
-    local rc=0
-    git -C "$1" config --includes --get-regexp '^(core\.sshcommand|ssh\.variant)$' >/dev/null || rc=$?
-    [[ "$rc" == 1 ]] || return 1
+resolve_publication_endpoint() { # CHECKOUT REPOSITORY REF
+  local route actual status=0
+  if ! PUBLICATION_URL="$(push_urls "$1" origin)"; then
+    publication_endpoint_unread "$3"
+    return 1
   fi
+  if [[ "$PUBLICATION_URL" == *$'\n'* ]]; then
+    publication_transport_refused "$3"
+    return 1
+  fi
+  route="$(kendex_github_url_candidate "$PUBLICATION_URL" publication 2>/dev/null)" || status=$?
+  case "$status" in
+    0) ;;
+    1) publication_transport_refused "$3"; return 1 ;;
+    *) publication_endpoint_unread "$3"; return 1 ;;
+  esac
+  read -r actual PUBLICATION_SSH_HOST PUBLICATION_SSH_PORT <<<"$route"
+  publication_repository_matches "$actual" "$2" "$3" || return 1
+  if [[ -n "$PUBLICATION_SSH_HOST" ]]; then
+    if [[ -n "${GIT_SSH_COMMAND:-}${GIT_SSH:-}${GIT_SSH_VARIANT:-}" ]]; then
+      publication_transport_refused "$3"
+      return 1
+    fi
+    git -C "$1" config --includes --get-regexp '^(core\.sshcommand|ssh\.variant)$' >/dev/null 2>&1 || status=$?
+    case "$status" in
+      1) ;;
+      0) publication_transport_refused "$3"; return 1 ;;
+      *) publication_endpoint_unread "$3"; return 1 ;;
+    esac
+  fi
+}
+
+publication_endpoint_unread() { # REF
+  worktree_message push-publication-endpoint-unread "$1" "Could not read origin's publication endpoint or transport settings." >&2
+}
+
+publication_transport_refused() { # REF
+  worktree_message push-publication-transport-refused "$1" "Origin's push destination or SSH settings do not permit a pinned GitHub transport." >&2
+}
+
+publication_repository_matches() { # OBSERVED EXPECTED REF
+  (shopt -s nocasematch; [[ "$1" == "$2" ]]) && return 0
+  worktree_message push-target-mismatch "$3" "The observed origin repository differs from the bound publication." >&2
+  return 1
+}
+
+publication_common_endpoint() { # REF REPOSITORY
+  local configured
+  if ! configured="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>/dev/null)"; then
+    publication_endpoint_unread "$1"
+    return 1
+  fi
+  publication_repository_matches "$configured" "$2" "$1" &&
+    trusted_push_transport_matches "$PROJECT_ROOT" "$1" publication &&
+    resolve_publication_endpoint "$PROJECT_ROOT" "$2" "$1"
 }
 
 # Keep the GitHub credential router and hooks. The exact alias wins over
@@ -1714,14 +1756,12 @@ publication_endpoint_oid() { # CHECKOUT REF
 }
 
 publication_checkout() { # LINKED-CHECKOUT REF REPOSITORY
-  local current configured
+  local current
   current="$(git -C "$1" symbolic-ref --quiet HEAD)" &&
     [[ "$current" == "$2" ]] &&
-    configured="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured)" &&
-    (shopt -s nocasematch; [[ "$configured" == "$3" ]]) &&
+    publication_common_endpoint "$2" "$3" &&
     trusted_push_transport_matches "$1" "$2" publication &&
-    resolve_publication_endpoint "$PROJECT_ROOT" "$3" &&
-    resolve_publication_endpoint "$1" "$3"
+    resolve_publication_endpoint "$1" "$3" "$2"
 }
 
 publication_refusal() {
@@ -5710,11 +5750,7 @@ case "${1:-}" in
     if [[ "$1" == push-destination ]]; then
       publication_checkout "$2" "$3" "$4" || publication_refusal "$3" || exit 1
     else
-      configured="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured)" &&
-        (shopt -s nocasematch; [[ "$configured" == "$4" ]]) &&
-        trusted_push_transport_matches "$PROJECT_ROOT" "$3" publication &&
-        resolve_publication_endpoint "$PROJECT_ROOT" "$4" ||
-        { worktree_message push-target-mismatch "$3" "The common origin does not prove the recorded publication repository." >&2; exit 1; }
+      publication_common_endpoint "$3" "$4" || exit 1
       oid="$(publication_endpoint_oid "$PROJECT_ROOT" "$3")" || exit 1
       jq -cn --arg oid "$oid" --arg ref "$3" --arg repo "$4" '{version:1, oid:$oid, ref:$ref, publication:$repo}'
     fi
@@ -6178,9 +6214,18 @@ case "${1:-}" in
       if [[ -n "${PUSH_LEASE[0]-}" ]]; then
         [[ "$LEASE_EXPECTED_OID" == "$publication_tip" ]] ||
           { worktree_message push-publication-head-moved "$SEND_REF" "The recorded lease differs from the pinned branch." >&2; exit 1; }
-      elif [[ -n "$publication_tip" ]] && ! git_stored_history -C "$WT_PATH" merge-base --is-ancestor "$publication_tip" "$SEND_HEAD"; then
-        worktree_message push-publication-non-fast-forward "$SEND_REF" "The branch requires an authorized rewrite before publication." >&2
-        exit 1
+      elif [[ -n "$publication_tip" ]]; then
+        ancestry_exit=0
+        git_stored_history -C "$WT_PATH" merge-base --is-ancestor "$publication_tip" "$SEND_HEAD" || ancestry_exit=$?
+        case "$ancestry_exit" in
+          0) ;;
+          1)
+            worktree_message push-publication-non-fast-forward "$SEND_REF" "The branch requires an authorized rewrite before publication." >&2
+            exit 1 ;;
+          *)
+            worktree_message push-publication-ancestry-unread "$SEND_REF" "Read the branch history before deciding whether a rewrite is needed." >&2
+            exit 1 ;;
+        esac
       fi
       PUSH_LEASE=("--force-with-lease=$SEND_REF:$publication_tip")
     elif [[ "$PUSH_PRESERVE_HEAD" == true ]]; then

@@ -177,7 +177,7 @@ Read when a head is about to re-enter the merge queue after a red merge-group ru
    - For a queue ejection, the failing run is the merge-group run (event `merge_group`), not necessarily the PR-head run.
    - Find it through the ejection's `failed_checks[].url`, which names each failed check's run, or through `gh run list --repo [MERGE_REPO_HOST]/[MERGE_REPO_SLUG] --event merge_group --limit 10`.
    - Point ci-fix at that run.
-2. Take the publication binding that CI fix confirmed at its pushed head. Re-confirm the gate at the head about to be re-armed, under the gate mode ci-fix returned. Skip this step under the `off` gate mode.
+2. Adopt the returned `publication_pr_file` only where the confirmed CI fix receipt matches its repository, ref and head. Re-confirm the gate at the head about to be re-armed, under the gate mode ci-fix returned. Skip this step under the `off` gate mode.
    - Write the request of merge-pr.md § 3's review call.
    - Run it as the review wait, with the shorter period:
 

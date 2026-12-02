@@ -411,7 +411,7 @@ After the workflow confirms successful item close-out and sends any final notice
 
 ### Preserve the branch before retirement
 
-When a ruling ends the lane's work without a landing, bind `[ITEM_KEY]` and `[WORKTREE_PATH]` to the lane's item and own worktree. From that worktree, preserve the item branch:
+When a ruling ends the lane's work without a landing, bind `[ITEM_KEY]` and `[WORKTREE_PATH]` to the lane's item and own worktree. For pull-request delivery, refresh the caller's publication binding. Without one, take [Find the publication by branch](../workflows/merge-pr.md#find-the-publication-by-branch). For an existing PR, use the [bound branch request](../workflows/merge-pr.md#publication-push-destination) with `PUSH_PRESERVE=true`. Require its confirmed repository, ref and preserved commit before retirement. An unread binding hands back. Base delivery and a confirmed `no_pr` use the ordinary preservation command below from the item worktree:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime op --item [ITEM_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[WORKTREE_PATH]"}'

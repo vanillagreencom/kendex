@@ -32,11 +32,18 @@ Output: [Lane Output](../references/skill-rules.md#lane-output).
 
 </output_format>
 
-**Standalone state.** Extract the issue key from the bound `PR_BRANCH`. Use `pr-[PR_NUMBER]` for state when the branch has no issue key:
+**Standalone state.** Take this check before choosing an item key, initializing state or creating an issue worktree. Set `PUBLICATION_PR_FILE` to the binding:
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-issue --branch-name "$PR_BRANCH"
+(
+  set -e
+  PR_BRANCH=$(jq -er 'select(.fork == false) | .branch' "$PUBLICATION_PR_FILE") ||
+    { printf 'ci-fix: publication-fork-refused\n' >&2; exit 1; }
+  .agents/skills/github/scripts/github.sh pr-issue --branch-name "$PR_BRANCH"
+)
 ```
+
+Use `pr-[PR_NUMBER]` when a confirmed non-fork branch has no issue key.
 
 Read state with `orch-runtime state exists --item [STATE_KEY]`. Only where `exists` reads `false`, create it with `orch-runtime state init --item "$STATE_KEY" --branch "$PR_BRANCH"`.
 
@@ -234,7 +241,7 @@ Report findings for a user decision.
 On every repository, confirm the review gate at the new head **before** waiting on CI:
 
 1. Bind `[REVIEW_BASE_CHECKOUT]` per [Gate-mode routing](../references/gates.md#gate-mode-routing).
-2. Refresh the publication binding after the confirmed fix push. Require the same repository, number, node and branch and the pushed head. Write [the review call](../references/gates.md#the-review-call)'s request file from `[WORKTREE_PATH]` with that repository and `[MARK_READY]` `false`.
+2. Refresh the publication binding after the confirmed fix push. Require the same repository, number, node and branch and the pushed head. Preserve this binding and receipt even on the managed unmet-gate returns below. A failed refresh hands back the last confirmed binding and the diagnostic without advancing. Write [the review call](../references/gates.md#the-review-call)'s request file from `[WORKTREE_PATH]` with that repository and `[MARK_READY]` `false`.
 3. Run the exact-head confirmation with the shorter review period:
 
 ```bash
@@ -362,4 +369,4 @@ The reply's `verdict`:
 
 ## 6. Return
 
-**Managed**: return to the parent workflow's next section with the `GATE_MODE` § 5.1 read at the new head. The caller uses that mode from here. **Standalone**: return `.post_pr_stop` where one stands; otherwise the CI-fix session is complete.
+**Managed**: return to the parent workflow's next section with the `GATE_MODE` § 5.1 read at the new head. Return the refreshed `publication_pr_file` and confirmed push receipt with it. The caller adopts that binding before routing the gate or CI on the new head. **Standalone**: return `.post_pr_stop` where one stands; otherwise the CI-fix session is complete.
