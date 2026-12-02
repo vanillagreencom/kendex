@@ -20,6 +20,7 @@ use crate::reading::Reading;
 use crate::session;
 use serde_json::{Value, json};
 
+use super::adoption::PermissionUpdate;
 use super::obligations::{Discharge, PaneEnd, PaneRef, ProcessEnd, Standing};
 use super::prepare::Kept;
 use super::{
@@ -1747,14 +1748,13 @@ pub enum Delivery {
 /// reads live, or its pane stands on the proven server holding anything
 /// but shells with no identity recorded; one it cannot read refuses
 /// `overseer-unreadable`; one nothing
-/// resolves refuses `predecessor-unproven`. A request naming neither the
-/// permission nor its words records the posture that harness was launched
+/// resolves refuses `predecessor-unproven`. For harnesses other than Claude,
+/// a request naming neither permission nor its words records the launch posture
 /// under ([`launched_posture`]), keeping the recorded one where those words
 /// cannot be read on the process the record names ([`adopted_posture`]);
 /// one naming either records the pair it states ([`stated_posture`]). A
-/// Claude adoption records the config dir that process runs on and whether
-/// it names it ([`adopted_home`]), with a `home-unread` notice where nothing
-/// read for that process gives its mode. The one
+/// Claude adoption records its live hook's permission for the bound process
+/// and conversation, and reads that process's config dir ([`adopted_home`]). The one
 /// read-then-record operation of the fleet: no intent, so no
 /// handle, and nothing it reads is an obligation.
 pub fn adopt_controller(
@@ -1776,17 +1776,55 @@ enum Unnamed {
     Kept,
 }
 
+struct Registration<'a> {
+    identity: &'a Identity,
+    home: Option<Kept>,
+    root: &'a Path,
+    session_id: Option<String>,
+}
+
+fn adoption_permission(
+    r: &AdoptController,
+    server: u32,
+    identity: &Identity,
+    registered: Option<&Registration<'_>>,
+) -> std::result::Result<crate::rows::ObservedPermission, &'static str> {
+    if let Some(read) = registered {
+        return crate::rows::claude_permission(
+            read.root,
+            server,
+            &r.pane,
+            identity,
+            read.session_id.as_deref(),
+        );
+    }
+    let cwd = match &r.cwd {
+        Some(cwd) => PathBuf::from(cwd),
+        None => std::fs::read_link(format!("/proc/{}/cwd", identity.pid))
+            .or_else(|_| std::env::current_dir())
+            .map_err(|_| "permission-cwd-unread")?,
+    };
+    let roots = crate::settings::roots(&cwd).map_err(|error| error.key())?;
+    crate::rows::claude_permission(
+        &roots.common,
+        server,
+        &r.pane,
+        identity,
+        r.session_id.as_deref(),
+    )
+}
+
 /// [`adopt_controller`] on `confirmed`, the server a caller already read at
 /// the request's socket through the program of the pid its record names, so
 /// the adoption reaches the server that read did; `None` reads the server at
-/// the socket afresh. `registered` is the Claude home a registration read
-/// for the process in the pane ([`vouched_home`]).
+/// the socket afresh. A registration brings the process it read and its
+/// Claude home ([`vouched_home`]).
 fn adopt_on(
     path: &Path,
     r: &AdoptController,
     confirmed: Option<host::Server>,
     unnamed: Unnamed,
-    registered: Option<Kept>,
+    registered: Option<Registration<'_>>,
     settings: &EngineSettings,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
@@ -1823,6 +1861,12 @@ fn adopt_on(
             });
         }
     };
+    if registered
+        .as_ref()
+        .is_some_and(|read| *read.identity != identity)
+    {
+        return Err(Error::refused("pane-harness-changed", &[("pane", &r.pane)]));
+    }
     let same = overseer
         .as_ref()
         .is_some_and(|o| names_pane(o, server.pid, server.start, &r.pane));
@@ -1860,31 +1904,49 @@ fn adopt_on(
             },
         }
     }
-    let posture = adopted_posture(
-        stated_posture(harness, r),
-        unnamed,
-        || launched_posture(harness, identity.pid),
-        same,
-        overseer.as_ref(),
-        &identity,
-    );
-    let adopted;
-    let r = match posture {
-        Some((permission, words)) => {
-            adopted = AdoptController {
-                permission: Some(permission),
-                extra_args: Some(words),
-                ..r.clone()
-            };
-            &adopted
+    let mut request = r.clone();
+    let permission = if harness == Harness::Claude {
+        match adoption_permission(r, server.pid, &identity, registered.as_ref()) {
+            Ok(report) => {
+                request.session_id = Some(report.session_id);
+                let (posture, words) = report
+                    .mode
+                    .posture(request.extra_args.take().unwrap_or_default());
+                request.permission = Some(posture);
+                request.extra_args = Some(words);
+                PermissionUpdate::Known
+            }
+            Err(cause) => {
+                request.permission = None;
+                request.extra_args.get_or_insert_with(Vec::new);
+                PermissionUpdate::Unread(cause)
+            }
         }
-        None => r,
+    } else {
+        if let Some((posture, words)) = adopted_posture(
+            stated_posture(harness, r),
+            unnamed,
+            || launched_posture(harness, identity.pid),
+            same,
+            overseer.as_ref(),
+            &identity,
+        ) {
+            request.permission = Some(posture);
+            request.extra_args = Some(words);
+        }
+        PermissionUpdate::Known
     };
     let (home, home_unread) = match harness {
         Harness::Claude => adopted_home(
             r.home.as_deref().or(r.account.as_deref()),
             claude_home_of(&identity),
-            vouched_home(registered, overseer.as_ref(), same, unnamed, &identity),
+            vouched_home(
+                registered.and_then(|read| read.home),
+                overseer.as_ref(),
+                same,
+                unnamed,
+                &identity,
+            ),
         ),
         Harness::Codex | Harness::Copilot | Harness::Pi => (None, None),
     };
@@ -1899,8 +1961,20 @@ fn adopt_on(
             same,
         },
     };
-    let mut adopted =
-        super::adoption::apply_adoption(path, r, &read, &settings.account_state, locking)?;
+    let mut adopted = super::adoption::apply_adoption(
+        path,
+        &request,
+        &read,
+        permission,
+        &settings.account_state,
+        locking,
+    )?;
+    if let PermissionUpdate::Unread(cause) = permission {
+        adopted.notices.push(format!(
+            "permission-unread session={} cause={cause}",
+            r.pane
+        ));
+    }
     if let Some(cause) = home_unread {
         adopted
             .notices
@@ -2072,9 +2146,9 @@ pub fn heal_controller(
     if bound || off || open {
         return Ok(None);
     }
-    if Harness::parse(&harness_word).is_none() {
+    let Some(harness) = Harness::parse(&harness_word) else {
         return Ok(None);
-    }
+    };
     let socket = controller_socket(&overseer, named)?;
     let server = match overseer.extra.get("server").and_then(pid_value) {
         Some(pid) => host::recorded_server(&socket, pid)?,
@@ -2096,9 +2170,12 @@ pub fn heal_controller(
         effort: word("effort"),
         cwd: word("cwd"),
         session_rows: word("session_rows").map(PathBuf::from),
-        // The heal names no posture: the same pane keeps the recorded one.
+        // Preserve the recorded launch options while refreshing Claude's mode.
         permission: None,
-        extra_args: None,
+        extra_args: (harness == Harness::Claude)
+            .then(|| overseer.extra.get("extra_args"))
+            .flatten()
+            .and_then(|words| serde_json::from_value(words.clone()).ok()),
     };
     adopt_on(
         path,
@@ -2350,8 +2427,10 @@ fn adopted_posture(
 ) -> Option<(Permission, Vec<String>)> {
     let recorded_process = || {
         same && recorded.is_some_and(|recorded| {
-            views::permission(recorded.extra.get("permission")).is_some()
-                && predecessor_identity(recorded).is_some_and(|prior| prior == *identity)
+            matches!(
+                views::PermissionReading::read(&recorded.extra),
+                views::PermissionReading::Known(_)
+            ) && predecessor_identity(recorded).is_some_and(|prior| prior == *identity)
         })
     };
     match (stated, unnamed) {
@@ -2376,8 +2455,9 @@ fn adopted_posture(
 /// effort its argument words spell, the row's model first
 /// (`launch-unread` where that process cannot be read, the row and the
 /// caller's own environment standing in); `account` ahead of every reading.
-/// Then the one adoption, which reads the permission posture and writes the
-/// rows file as the record's `session_rows`. Answers the reply with the harness it registered.
+/// Claude's running permission mode comes from the hook observation of the
+/// process holding the pane. The adoption writes the rows file as
+/// the record's `session_rows`.
 pub fn register_controller(
     path: &Path,
     account: Option<&str>,
@@ -2392,8 +2472,9 @@ pub fn register_controller(
     }
     let socket = caller_socket()?;
     let server = host::server(&socket)?;
+    let server_pid = server.pid;
     let fields = pane_read(&server, &pane)?;
-    let rows = crate::rows::session_file(&root.join(crate::rows::OVERSEER_DIR), server.pid, &pane);
+    let rows = crate::rows::session_file(&root.join(crate::rows::OVERSEER_DIR), server_pid, &pane);
     let given = account.map(str::to_owned);
     let mut notices = Vec::new();
     // A start row is the harness's own statement only where it names the
@@ -2404,13 +2485,14 @@ pub fn register_controller(
             account,
             model,
             cwd: Some(cwd),
+            session_id,
             ..
-        }) => Ok((harness, account, model, cwd)),
+        }) => Ok((harness, account, model, cwd, session_id)),
         Reading::Live(_) | Reading::Gone => Err("no-start-row"),
         Reading::Unreadable { .. } => Err("unreadable"),
     };
-    let (harness, identity, row_account, row_model, cwd) = match stated {
-        Ok((row_harness, row_account, row_model, row_cwd)) => {
+    let (harness, identity, row_account, row_model, cwd, row_session) = match stated {
+        Ok((row_harness, row_account, row_model, row_cwd, row_session)) => {
             let harness = Harness::named(&row_harness)?;
             let identity =
                 harness_in_pane(settings, harness, &pane, fields.pid)?.map_err(|reading| {
@@ -2419,7 +2501,14 @@ pub fn register_controller(
                         reading: reading_word(&reading),
                     }
                 })?;
-            (harness, identity, row_account, row_model, row_cwd)
+            (
+                harness,
+                identity,
+                row_account,
+                row_model,
+                row_cwd,
+                row_session,
+            )
         }
         Err(cause) => {
             notices.push(format!("identity-fallback session={pane} cause={cause}"));
@@ -2427,7 +2516,14 @@ pub fn register_controller(
             let cwd = std::fs::read_link(format!("/proc/{}/cwd", identity.pid))
                 .or_else(|_| std::env::current_dir())
                 .map_err(|e| Error::io("cwd", Path::new("."), e))?;
-            (harness, identity, None, None, cwd.display().to_string())
+            (
+                harness,
+                identity,
+                None,
+                None,
+                cwd.display().to_string(),
+                None,
+            )
         }
     };
     // The process's own environment and words where the host keeps them;
@@ -2501,21 +2597,27 @@ pub fn register_controller(
         permission: None,
         extra_args: None,
     };
-    let adopted = adopt_on(
+    let mut adopted = adopt_on(
         path,
         &request,
-        None,
+        Some(server),
         Unnamed::Launched,
-        registered,
+        Some(Registration {
+            identity: &identity,
+            home: registered,
+            root,
+            session_id: row_session,
+        }),
         settings,
         locking,
     )?;
+    notices.append(&mut adopted.notices);
     Ok((
         json!({
             "adopted": adopted,
             "pane": pane,
             "window": fields.pane.window,
-            "server": server.pid,
+            "server": server_pid,
             "account": account,
             "notices": notices,
         }),

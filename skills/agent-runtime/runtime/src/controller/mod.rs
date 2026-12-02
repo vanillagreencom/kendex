@@ -255,11 +255,10 @@ pub struct AdoptController {
     /// the watch judges the controller's death and wall from.
     #[serde(default)]
     pub session_rows: Option<PathBuf>,
-    /// The permission posture the session runs under and its own permission
-    /// words, which the next succession launches with. Either one alone
-    /// states the other: words spell their posture, a posture carries no
-    /// words. Both left out, the adoption reads them off the session's own
-    /// launch.
+    /// The session's posture and launch words. Claude's live hook report
+    /// supplies its posture and replaces any permission words. For other
+    /// harnesses, either field can state the posture and leaving both out
+    /// reads the session's own launch.
     #[serde(default)]
     pub permission: Option<Permission>,
     #[serde(default)]
@@ -294,6 +293,14 @@ pub struct ControllerAdopted {
     /// What the adoption could not read, each a keyed line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
+}
+
+pub(crate) const PERMISSION_UNREAD: &str = "permission_unread";
+
+/// The live permission is unknown even if the opening command requested one.
+pub(crate) fn record_permission_unread(record: &mut crate::record::Document, cause: &str) {
+    crate::record::set(record, "permission", serde_json::Value::Null);
+    crate::record::set(record, PERMISSION_UNREAD, cause);
 }
 
 /// Write a Claude home's mode beside it: `true` its implicit default, `false`

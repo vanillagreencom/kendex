@@ -308,6 +308,47 @@ pub fn start_model_recovery(
         Place::Item => object_at(path, doc, parent)?,
         Place::Controller | Place::Lane(_) => entry_mut(path, doc, parent)?,
     };
+    if place == &Place::Controller {
+        super::views::PermissionReading::read(holder).for_launch()?;
+    }
     object_at(path, holder, last)?.insert("recovery_started".to_owned(), Value::Bool(true));
     Ok(json!({"place": place.word(), "session": session, "started_now": started_now}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unread_controller_does_not_spend_its_model_recovery_attempt() {
+        let path = Path::new(record::FLEET_FILE_NAME);
+        let mut value = json!({
+            "controller": {
+                "pane": "%7",
+                "permission": null,
+                "permission_unread": "permission-observation-absent",
+                "model_check": {"outcome": "switched", "session_id": "here", "recovery_started": false}
+            }
+        });
+        let doc = value.as_object_mut().unwrap();
+        let before = doc.clone();
+        let error = start_model_recovery(path, doc, &Place::Controller, "here").unwrap_err();
+        let Error::Refused { key, fields } = error else {
+            panic!("{error}")
+        };
+        assert_eq!(key, "permission-unread");
+        assert!(fields.contains(&(
+            "cause".to_owned(),
+            "permission-observation-absent".to_owned()
+        )));
+        assert_eq!(*doc, before);
+
+        let controller = doc.get_mut(MEMBER).unwrap().as_object_mut().unwrap();
+        controller.remove(super::super::PERMISSION_UNREAD);
+        controller.insert("permission".into(), json!("native"));
+        assert_eq!(
+            start_model_recovery(path, doc, &Place::Controller, "here").unwrap()["started_now"],
+            true
+        );
+    }
 }

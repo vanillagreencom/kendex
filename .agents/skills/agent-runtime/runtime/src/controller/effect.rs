@@ -2453,12 +2453,31 @@ fn publish(
             .map(|e| e.key().to_owned()),
         Err(_) => Some("pane-not-standing".to_owned()),
     };
-    let observation = json!({
+    let mut observation = json!({
         "retired": true,
         "retired_by": by,
         "predecessor_window": window_word,
         "note": "successor-confirmed",
     });
+    if successor.harness == Harness::Claude {
+        let permission = session_id
+            .as_deref()
+            .ok_or("permission-session-unbound")
+            .and_then(|id| {
+                let roots = crate::settings::roots(&successor.cwd).map_err(|error| error.key())?;
+                crate::rows::claude_permission(
+                    &roots.common,
+                    pane.server.pid,
+                    &pane.id,
+                    identity.identity(),
+                    Some(id),
+                )
+            });
+        match permission {
+            Ok(report) => observation["claude_permission"] = json!(report.mode),
+            Err(cause) => observation[super::PERMISSION_UNREAD] = json!(cause),
+        }
+    }
     let record = operation.record_path().to_path_buf();
     match operation.publish(Published::Successor, opened, &identity, observation)? {
         Ok(mut outcome) => {

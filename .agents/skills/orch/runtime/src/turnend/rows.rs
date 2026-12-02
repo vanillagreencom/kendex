@@ -6,9 +6,11 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_runtime::rows::{self, Fields, LaneRow, SessionRow, TurnEvent, Unwritten};
+use agent_runtime::rows::{
+    self, Fields, LaneRow, PermissionEvent, SessionRow, TurnEvent, Unwritten,
+};
 use serde_json::Value;
 
 use super::answer::{Harness, Said};
@@ -17,6 +19,69 @@ use super::marks::harness_word;
 use super::payload::{Caller, Payload};
 use super::role::Key;
 use super::{Arm, Flow, Turn, Vars};
+
+/// Capture Claude's current mode before the ordinary hook judgement. A
+/// runner may report its first turn while the old controller is still
+/// recorded, and a held Stop supplies a mode without completing the turn.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the Claude pane row owner records the hook's live permission observation using agent-runtime's identity and lock"
+)]
+pub(super) fn permission_observation(
+    turn: &mut Turn,
+    arm: &Arm,
+    lane: &Lane,
+    payload: &Payload,
+    at: SystemTime,
+) {
+    if lane.item.is_some() || payload.caller == Caller::Subagent || payload.session.is_empty() {
+        return;
+    }
+    let mode = || {
+        payload
+            .field("permission_mode")
+            .filter(|mode| !mode.is_null())
+    };
+    let event = match arm {
+        Arm::Row { event } if event == "SessionEnd" => PermissionEvent::End,
+        Arm::Row { event } if event == "SessionStart" => mode()
+            .map_or(PermissionEvent::Start, |mode| {
+                PermissionEvent::Report(mode.clone())
+            }),
+        Arm::Halt | Arm::Prompt | Arm::Stop => {
+            let Some(mode) = mode() else {
+                return;
+            };
+            PermissionEvent::Report(mode.clone())
+        }
+        _ => return,
+    };
+    let Some(key) = turn.role.key.as_ref() else {
+        return;
+    };
+    let Ok(at) = at.duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let Ok(at) = u64::try_from(at.as_nanos()) else {
+        return;
+    };
+    let server = agent_runtime::host::Server {
+        pid: key.server,
+        start: key.start,
+        socket: key.socket.clone(),
+    };
+    if let Err(error) = rows::record_claude_permission(
+        &server,
+        &key.pane,
+        common_root(lane),
+        &payload.session,
+        event,
+        at,
+        rows::WAIT,
+    ) {
+        turn.note(&Said::RowsUnwritten(lane.root.clone()), &error.to_string());
+    }
+}
 
 /// A session with no lane item writes its own event row into the overseer
 /// mailbox directory of its checkout, keyed by its pane: the row arm under
@@ -221,13 +286,15 @@ fn turn_event<'a>(turn: &Turn, payload: &'a Payload, held: bool) -> Option<TurnE
 /// `tmp/lane-mail/overseer` at its main checkout, the directory above a
 /// common git directory named `.git`, else at the root itself.
 fn overseer_box(lane: &Lane) -> PathBuf {
-    let main = lane
-        .common
+    common_root(lane).join(rows::OVERSEER_DIR)
+}
+
+fn common_root(lane: &Lane) -> &Path {
+    lane.common
         .as_deref()
         .filter(|common| common.file_name().is_some_and(|name| name == ".git"))
         .and_then(Path::parent)
-        .unwrap_or(&lane.root);
-    main.join("tmp").join("lane-mail").join("overseer")
+        .unwrap_or(&lane.root)
 }
 
 /// The account a session of `harness` runs on, read from this process's

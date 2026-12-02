@@ -9,12 +9,30 @@ use serde_json::{Value, json};
 use super::Recorded;
 use crate::accounts::wall::canon;
 use crate::controller::{
-    AdoptController, AdoptionRead, ControllerAdopted, MEMBER, Overseer, record_home_mode,
+    AdoptController, AdoptionRead, ControllerAdopted, MEMBER, Overseer, PERMISSION_UNREAD,
+    record_home_mode, record_permission_unread,
 };
 use crate::error::{Error, Result};
 use crate::journal::{self, intents};
 use crate::record::{self, Document, Locking};
 use crate::settings::Judged;
+
+#[derive(Clone, Copy)]
+pub(super) enum PermissionUpdate {
+    Known,
+    Unread(&'static str),
+}
+
+impl PermissionUpdate {
+    fn apply(self, record: &mut Document) {
+        match self {
+            Self::Known => {
+                record::delete(record, PERMISSION_UNREAD);
+            }
+            Self::Unread(cause) => record_permission_unread(record, cause),
+        }
+    }
+}
 
 /// Apply an adoption: the one transition of the read-then-record
 /// `adopt-controller`, on the identity the effects read in the pane. The
@@ -27,6 +45,7 @@ pub(super) fn apply_adoption(
     path: &Path,
     r: &AdoptController,
     read: &Recorded<AdoptionRead>,
+    permission: PermissionUpdate,
     account_state: &Judged<PathBuf>,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
@@ -35,7 +54,7 @@ pub(super) fn apply_adoption(
         path: path.to_path_buf(),
     })?;
     let mut doc = read_doc.clone();
-    let adopted = adopt_controller(path, &mut doc, r, read.evidence())?;
+    let adopted = adopt_controller(path, &mut doc, r, read.evidence(), permission)?;
     let adopted_record: Option<Overseer> = record::field(path, &doc, MEMBER)?;
     if let Some(account) = adopted_record
         .as_ref()
@@ -71,6 +90,7 @@ fn adopt_controller(
     doc: &mut Document,
     r: &AdoptController,
     read: &AdoptionRead,
+    permission: PermissionUpdate,
 ) -> Result<ControllerAdopted> {
     let intents = intents(path, doc)?;
     if let Some(intent) = intents.iter().find(|i| i.open() && i.op.on_controller()) {
@@ -114,6 +134,7 @@ fn adopt_controller(
         for (key, value) in adopted_posture(path, r)? {
             record::set(record, key, value);
         }
+        permission.apply(record);
         for key in ["pending", "exit", "off"] {
             record::delete(record, key);
         }
@@ -161,6 +182,11 @@ fn adopt_controller(
     if let Some(implicit) = home_mode {
         record["home_implicit"] = json!(implicit);
     }
+    permission.apply(
+        record
+            .as_object_mut()
+            .expect("the adopted controller object"),
+    );
     record::set(doc, MEMBER, record);
     Ok(ControllerAdopted {
         generation,
@@ -246,9 +272,16 @@ mod tests {
         });
         let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
         assert!(
-            apply_adoption(&path, &request, &read, &seats, LOCK)
-                .unwrap()
-                .healed
+            apply_adoption(
+                &path,
+                &request,
+                &read,
+                PermissionUpdate::Known,
+                &seats,
+                LOCK
+            )
+            .unwrap()
+            .healed
         );
         assert_eq!(object(&path)[MEMBER]["unproved"], json!([mark("/a/y")]));
     }
@@ -301,7 +334,15 @@ mod tests {
         );
         fs::write(&path, &healed_from).unwrap();
         let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
-        let a = apply_adoption(&path, &request, &read(true), &seats, LOCK).unwrap();
+        let a = apply_adoption(
+            &path,
+            &request,
+            &read(true),
+            PermissionUpdate::Known,
+            &seats,
+            LOCK,
+        )
+        .unwrap();
         assert!(a.healed);
         assert_eq!(a.generation, 3);
         // The adopted controller's seat is on the account its record names,
@@ -340,14 +381,30 @@ mod tests {
             model: None,
             ..request.clone()
         };
-        apply_adoption(&path, &bare, &read(true), &seats, LOCK).unwrap();
+        apply_adoption(
+            &path,
+            &bare,
+            &read(true),
+            PermissionUpdate::Known,
+            &seats,
+            LOCK,
+        )
+        .unwrap();
         let after = object(&path)[MEMBER].clone();
         assert_eq!(after["model"], json!("claude-opus-5-5"), "kept");
         assert_eq!(after["session_id"], Value::Null, "cleared");
         // Replace: another session's record goes, the new one is written
         // at the next generation with the request's identity.
         fs::write(&path, super::super::testing::FLEET).unwrap();
-        let a = apply_adoption(&path, &request, &read(false), &seats, LOCK).unwrap();
+        let a = apply_adoption(
+            &path,
+            &request,
+            &read(false),
+            PermissionUpdate::Known,
+            &seats,
+            LOCK,
+        )
+        .unwrap();
         assert!(!a.healed);
         assert_eq!(a.generation, 4);
         let after = object(&path)[MEMBER].clone();
@@ -381,7 +438,15 @@ mod tests {
             "outcome": "not-started"
         }]);
         fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
-        let err = apply_adoption(&path, &request, &read(false), &seats, LOCK).unwrap_err();
+        let err = apply_adoption(
+            &path,
+            &request,
+            &read(false),
+            PermissionUpdate::Known,
+            &seats,
+            LOCK,
+        )
+        .unwrap_err();
         assert_eq!(err.key(), "intent-open");
     }
 }

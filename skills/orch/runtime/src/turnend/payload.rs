@@ -152,6 +152,20 @@ impl Payload {
         self.value.get(name)
     }
 
+    /// Claude assigns agent_type to named main sessions as well as subagents.
+    /// https://code.claude.com/docs/en/hooks#common-input-fields
+    pub(super) fn claude_caller(&self) -> Caller {
+        let event = self.field("hook_event_name").and_then(Value::as_str);
+        let agent_id = self.field("agent_id").and_then(Value::as_str);
+        if matches!(event, Some("SubagentStart" | "SubagentStop"))
+            || agent_id.is_some_and(|id| !id.is_empty())
+        {
+            Caller::Subagent
+        } else {
+            Caller::Lead
+        }
+    }
+
     /// The command the call about to run carries, where each harness
     /// carries it: `tool_input.command`, or Copilot's `toolArgs.command`,
     /// whose `toolArgs` arrives as an object or as one JSON-encoded string.

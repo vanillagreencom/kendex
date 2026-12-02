@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::successor::provider;
 use super::{
-    MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
-    SUCCESSOR_BINDING_KEYS, SUCCESSOR_IDENTITY_KEYS, TransferCause,
+    MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PERMISSION_UNREAD, PREDECESSOR_SESSION_KEYS, Pending,
+    SUCCESSOR_BINDING_KEYS, SUCCESSOR_IDENTITY_KEYS, TransferCause, record_permission_unread,
 };
 use crate::accounts::wall::canon;
 use crate::error::{Error, Result};
@@ -593,6 +593,7 @@ pub fn request_transfer(
             fields: changed,
         });
     }
+    super::views::PermissionReading::read(record).for_launch()?;
     record::set(record, "pending", value(path, &r.successor)?);
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
     intent.original_pending = Some(standing).filter(|v| !v.is_null());
@@ -799,6 +800,25 @@ fn mark_unproved(record: &mut Document, observation: Option<&Value>, at: &str) {
     }
 }
 
+fn observed_claude_permission(
+    outcome: &RecordOutcome,
+) -> std::result::Result<crate::harness::ClaudePermission, &str> {
+    let observation = outcome.observation.as_ref();
+    if let Some(unread) = observation.and_then(|o| o.get(PERMISSION_UNREAD)) {
+        return Err(unread
+            .as_str()
+            .filter(|cause| !cause.is_empty())
+            .unwrap_or("permission-cause-invalid"));
+    }
+    if outcome.session_id.as_deref().is_none_or(str::is_empty) {
+        return Err("permission-session-unbound");
+    }
+    let mode = observation
+        .and_then(|o| o.get("claude_permission"))
+        .ok_or("permission-observation-absent")?;
+    serde_json::from_value(mode.clone()).map_err(|_| "permission-mode-unparsed")
+}
+
 /// The succession arms of `record-outcome`. `confirmed` publishes the
 /// pending successor; `failed` before retirement restores the pending the
 /// request overwrote; `unconfirmed` after retirement keeps the waiting
@@ -869,11 +889,26 @@ fn record_transfer_outcome(
             if let Some(watch) = &r.watch {
                 record::set(record, "watch", value(path, watch)?);
             }
-            // The class and the posture the successor launched under, its
-            // permission and its own words, and the `scope` of an account
-            // admitted with its model's window unread or nothing measuring
-            // it, where the pending names them: the next succession carries
-            // that posture, and a session inherits none of another's.
+            // Claude's confirmation reports the mode of the bound
+            // session or why it could not read that mode.
+            let mut pending = pending;
+            let permission_unread = if claude {
+                match observed_claude_permission(r) {
+                    Ok(mode) => {
+                        let words = pending
+                            .remove("extra_args")
+                            .and_then(|words| serde_json::from_value(words).ok())
+                            .unwrap_or_default();
+                        let (permission, words) = mode.posture(words);
+                        pending.insert("permission".to_owned(), json!(permission));
+                        pending.insert("extra_args".to_owned(), json!(words));
+                        None
+                    }
+                    Err(cause) => Some(cause),
+                }
+            } else {
+                None
+            };
             for key in ["class", "permission", "extra_args", "scope"] {
                 match pending.get(key).filter(|v| !v.is_null()) {
                     Some(value) => record::set(record, key, value.clone()),
@@ -881,6 +916,11 @@ fn record_transfer_outcome(
                         record::delete(record, key);
                     }
                 }
+            }
+            if let Some(cause) = permission_unread {
+                record_permission_unread(record, cause);
+            } else {
+                record::delete(record, PERMISSION_UNREAD);
             }
             record::set(record, "generation", generation + 1);
             // The controller record compares the server as a string;
@@ -1177,6 +1217,23 @@ mod tests {
 
     use super::super::testing::*;
     use super::*;
+
+    #[test]
+    fn request_transfer_leaves_the_record_untouched_when_permission_is_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let record = FLEET.replacen(
+            "\"pane\": \"%7\"",
+            "\"pane\": \"%7\", \"permission\": null, \"permission_unread\": \"permission-row-unparsed\"",
+            1,
+        );
+        fs::write(&path, &record).unwrap();
+
+        let error = run(&path, &transfer(expected())).unwrap_err();
+        assert_eq!(error.key(), "permission-unread");
+        assert!(error.to_string().contains("permission-row-unparsed"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), record);
+    }
 
     /// The compare-and-swap judges the recorded identity set, and a standing
     /// `pending` the requester names is overwritten and kept for restore.

@@ -387,13 +387,14 @@ fn judge(
     event: Option<&str>,
     stdin: &mut dyn Read,
 ) -> Flow {
+    let observed_at = (turn.harness == Harness::Claude).then(wall_now);
     let mut arm = Arm::parse(arm, event).map_err(|word| turn.refuse(Said::Arm(word), ""))?;
     turn.arm = Some(arm.clone());
     let mut bytes = Vec::new();
     if let Err(e) = stdin.read_to_end(&mut bytes) {
         return Err(turn.refuse(Said::PayloadUnreadable, &e.to_string()));
     }
-    let payload = Payload::decode(&bytes, arm == Arm::Usage)
+    let mut payload = Payload::decode(&bytes, arm == Arm::Usage)
         .map_err(|invalid| turn.refuse(Said::PayloadInvalid, &invalid.0))?;
     if payload.model_switch && arm == Arm::Stop {
         arm = Arm::ModelSwitch;
@@ -403,6 +404,9 @@ fn judge(
     // mailbox for a Copilot payload.
     if payload.copilot_call && turn.harness != Harness::Copilot {
         return Err(turn.pass());
+    }
+    if turn.harness == Harness::Claude {
+        payload.caller = payload.claude_caller();
     }
     turn.caller = caller(turn, &arm, vars, &payload);
     let continued = arm == Arm::Stop && payload.active;
@@ -437,7 +441,7 @@ fn judge(
         };
         return Err(turn.said(answer));
     }
-    let mut result = judged(turn, vars, &arm, &lane, &payload, continued);
+    let mut result = judged(turn, vars, &arm, &lane, &payload, continued, observed_at);
     let held = result.as_ref().err().is_some_and(Answer::holds_stop);
     rows::lane_row(turn, vars, &lane, &payload, held)?;
     if let Err(answer) = &mut result {
@@ -507,6 +511,7 @@ fn judged(
     lane: &Lane,
     payload: &Payload,
     continued: bool,
+    observed_at: Option<SystemTime>,
 ) -> Flow {
     // A call in a launched lane that is not its lead moves nothing of the
     // lane's: a halt refuses it as it refuses a subagent, and every other
@@ -528,6 +533,9 @@ fn judged(
         }
     }
     role::session_pane(turn, vars, lane, payload)?;
+    if let Some(at) = observed_at {
+        rows::permission_observation(turn, arm, lane, payload, at);
+    }
     if let Arm::Row { .. } = arm {
         if lane.item.is_none() {
             rows::session_row(turn, vars, lane, payload)?;

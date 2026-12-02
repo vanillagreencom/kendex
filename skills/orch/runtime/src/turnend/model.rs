@@ -981,12 +981,6 @@ impl Switch<'_> {
         env: &Env,
     ) -> Flow {
         let fleet = self.fleet();
-        let started = controller::rewrite(&fleet, Locking::FLOCK, |doc| {
-            rule::start_model_recovery(&fleet, doc, &Place::Controller, self.session)
-        });
-        if let Err(e) = started {
-            return self.unavailable(turn, "recovery-unstarted", &e.to_string());
-        }
         let pane = entry
             .get("pane")
             .and_then(Value::as_str)
@@ -995,6 +989,12 @@ impl Switch<'_> {
             Ok(answer) => answer,
             Err(e) => return self.unavailable(turn, "recovery-unstarted", &e.to_string()),
         };
+        let started = controller::rewrite(&fleet, Locking::FLOCK, |doc| {
+            rule::start_model_recovery(&fleet, doc, &Place::Controller, self.session)
+        });
+        if let Err(e) = started {
+            return self.unavailable(turn, "recovery-unstarted", &e.to_string());
+        }
         let Some(snapshot) = answer["successor"]["handoff"].as_str() else {
             let cause = "the successor names no handoff";
             return self.unavailable(turn, "recovery-unstarted", cause);

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::host;
+use crate::launch::Permission;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +33,119 @@ pub enum Harness {
 pub enum PermissionMeaning {
     FullBypass,
     Narrower,
+}
+
+const CLAUDE_PERMISSION_MODE: &str = "--permission-mode";
+const CLAUDE_SKIP_PERMISSIONS: &str = "--dangerously-skip-permissions";
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ClaudePermission {
+    AcceptEdits,
+    Auto,
+    Bypass,
+    Default,
+    DontAsk,
+    Plan,
+}
+
+impl ClaudePermission {
+    const MODES: [(Self, &'static str); 6] = [
+        (Self::AcceptEdits, "acceptEdits"),
+        (Self::Auto, "auto"),
+        (Self::Bypass, "bypassPermissions"),
+        (Self::Default, "default"),
+        (Self::DontAsk, "dontAsk"),
+        (Self::Plan, "plan"),
+    ];
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        if value == "manual" {
+            return Some(Self::Default);
+        }
+        Self::MODES
+            .into_iter()
+            .find_map(|(mode, word)| (word == value).then_some(mode))
+    }
+
+    fn meaning(self) -> PermissionMeaning {
+        if self == Self::Bypass {
+            PermissionMeaning::FullBypass
+        } else {
+            PermissionMeaning::Narrower
+        }
+    }
+
+    fn argument(words: &[String]) -> Option<PermissionArgument> {
+        let word = words.first()?.as_str();
+        if word == CLAUDE_SKIP_PERMISSIONS {
+            return Some(PermissionArgument::known(1, PermissionMeaning::FullBypass));
+        }
+        let (flag, attached) = word.split_once('=').unwrap_or((word, ""));
+        if flag != CLAUDE_PERMISSION_MODE {
+            return None;
+        }
+        let (len, value) = if word == flag {
+            words
+                .get(1)
+                .filter(|value| !value.starts_with('-'))
+                .map_or((1, ""), |value| (2, value.as_str()))
+        } else {
+            (1, attached)
+        };
+        Some(PermissionArgument {
+            len,
+            meaning: Self::parse(value).map(Self::meaning),
+        })
+    }
+
+    /// Replace only Claude's permission arguments. An observed native mode
+    /// needs its own word to override the next account's default.
+    pub(crate) fn posture(self, words: Vec<String>) -> (Permission, Vec<String>) {
+        let permission = if self == Self::Bypass {
+            Permission::Bypass
+        } else {
+            Permission::Native
+        };
+        let mut kept = Vec::new();
+        if permission == Permission::Native {
+            let (_, mode) = Self::MODES
+                .into_iter()
+                .find(|(mode, _)| *mode == self)
+                .expect("the mode's native spelling");
+            kept.push(format!("{CLAUDE_PERMISSION_MODE}={mode}"));
+        }
+        let mut words = words.into_iter();
+        while let Some(word) = words.as_slice().first() {
+            if word == "--" {
+                kept.extend(words);
+                break;
+            }
+            if let Some(argument) = Self::argument(words.as_slice()) {
+                for _ in 0..argument.len {
+                    words.next();
+                }
+            } else {
+                kept.extend(words.next());
+            }
+        }
+        (permission, kept)
+    }
+}
+
+/// One permission argument, including a known flag with an unrecognized value.
+pub(crate) struct PermissionArgument {
+    pub(crate) len: usize,
+    pub(crate) meaning: Option<PermissionMeaning>,
+}
+
+impl PermissionArgument {
+    fn known(len: usize, meaning: PermissionMeaning) -> Self {
+        Self {
+            len,
+            meaning: Some(meaning),
+        }
+    }
 }
 
 /// What a confined session may write under its harness's home.
@@ -331,83 +445,96 @@ impl Harness {
         }
     }
 
-    /// The full-bypass permission words a launch writes: the first
-    /// full-bypass spelling of [`Harness::permission_spellings`]. Pi has no
-    /// permission word: its native posture asks nothing.
+    /// The canonical full-bypass permission words a launch writes. Pi
+    /// has no permission word because its native posture asks nothing.
     pub fn bypass_words(self) -> Vec<&'static str> {
         self.permission_spellings()
-            .into_iter()
+            .iter()
             .find(|(_, meaning)| *meaning == PermissionMeaning::FullBypass)
-            .map(|(spelling, _)| spelling)
+            .map(|(spelling, _)| *spelling)
             .into_iter()
             .collect()
     }
 
-    /// Every permission spelling an unattended launch of this harness
-    /// accepts, with its meaning; the first full-bypass spelling is the one
-    /// a launch writes. A `FLAG=VALUE` spelling also matches the two-word
-    /// `FLAG VALUE` form. The builder adds its own permission word only
-    /// where none of these stands, and a `native` posture carrying a
-    /// full-bypass spelling is a mismatch.
-    pub fn permission_spellings(self) -> Vec<(&'static str, PermissionMeaning)> {
+    /// The launch policy chooses the first full-bypass spelling. Claude's
+    /// explicit mode values are read separately from that choice.
+    fn permission_spellings(self) -> &'static [(&'static str, PermissionMeaning)] {
         use PermissionMeaning::{FullBypass, Narrower};
         match self {
-            Harness::Claude => vec![
-                ("--dangerously-skip-permissions", FullBypass),
-                ("--permission-mode=bypassPermissions", FullBypass),
-                ("--permission-mode=dontAsk", Narrower),
-            ],
-            Harness::Codex => vec![
+            Harness::Claude => &[(CLAUDE_SKIP_PERMISSIONS, FullBypass)],
+            Harness::Codex => &[
                 ("--dangerously-bypass-approvals-and-sandbox", FullBypass),
                 ("--approve-for-me", Narrower),
                 ("--ask-for-approval=never", Narrower),
                 ("-a=never", Narrower),
             ],
-            Harness::Copilot => vec![
+            Harness::Copilot => &[
                 ("--allow-all", FullBypass),
                 ("--yolo", FullBypass),
                 ("--allow-all-tools", Narrower),
             ],
-            Harness::Pi => Vec::new(),
+            Harness::Pi => &[],
         }
     }
 
-    /// The first permission word `words` carry for this harness, with its
-    /// meaning: a plain spelling, or a `FLAG=VALUE` spelling given as the two
-    /// words `FLAG VALUE`. `None` where no permission word stands.
-    pub fn permission_word_in(self, words: &[String]) -> Option<(String, PermissionMeaning)> {
-        let spellings = self.permission_spellings();
-        words.iter().enumerate().find_map(|(i, word)| {
-            spellings.iter().find_map(|(spelling, meaning)| {
-                if word == spelling {
-                    return Some(((*spelling).to_owned(), *meaning));
+    /// The permission argument at the front of `words`, without scanning
+    /// past unrelated arguments.
+    pub(crate) fn permission_argument(self, words: &[String]) -> Option<PermissionArgument> {
+        if self == Self::Claude {
+            return ClaudePermission::argument(words);
+        }
+        let word = words.first()?.as_str();
+        let mut unknown = false;
+        for &(spelling, meaning) in self.permission_spellings() {
+            if word == spelling {
+                return Some(PermissionArgument::known(1, meaning));
+            }
+            if let Some((flag, value)) = spelling.split_once('=') {
+                if word == flag && words.get(1).is_some_and(|word| word == value) {
+                    return Some(PermissionArgument::known(2, meaning));
                 }
-                let (flag, value) = spelling.split_once('=')?;
-                (word == flag && words.get(i + 1).map(String::as_str) == Some(value))
-                    .then(|| (format!("{flag} {value}"), *meaning))
-            })
+                unknown |=
+                    word == flag || word.split_once('=').is_some_and(|(name, _)| name == flag);
+            }
+        }
+        unknown.then_some(PermissionArgument {
+            len: 1,
+            meaning: None,
         })
     }
 
-    /// The first word of `words` that spells this harness's full bypass, in
-    /// either the plain or the two-word `FLAG VALUE` form. Every word is
-    /// read, so a narrower permission word before a full-bypass one does not
-    /// hide it.
-    pub fn bypass_word_in(self, words: &[String]) -> Option<String> {
-        let spellings = self.permission_spellings();
-        words.iter().enumerate().find_map(|(i, word)| {
-            spellings
-                .iter()
-                .filter(|(_, meaning)| *meaning == PermissionMeaning::FullBypass)
-                .find_map(|(spelling, _)| {
-                    if word == spelling {
-                        return Some((*spelling).to_owned());
+    fn read_permission_words(
+        self,
+        mut words: &[String],
+    ) -> impl Iterator<Item = (&[String], PermissionMeaning)> {
+        std::iter::from_fn(move || {
+            while words.first().is_some_and(|word| word != "--") {
+                if let Some(argument) = self.permission_argument(words) {
+                    let (spelling, rest) = words.split_at(argument.len);
+                    words = rest;
+                    if let Some(meaning) = argument.meaning {
+                        return Some((spelling, meaning));
                     }
-                    let (flag, value) = spelling.split_once('=')?;
-                    (word == flag && words.get(i + 1).map(String::as_str) == Some(value))
-                        .then(|| format!("{flag} {value}"))
-                })
+                } else {
+                    words = &words[1..];
+                }
+            }
+            None
         })
+    }
+
+    /// The first recognized permission argument and its original spelling.
+    pub fn permission_word_in(self, words: &[String]) -> Option<(String, PermissionMeaning)> {
+        self.read_permission_words(words)
+            .next()
+            .map(|(words, meaning)| (words.join(" "), meaning))
+    }
+
+    /// The first full-bypass argument, even where a narrower word precedes it.
+    pub fn bypass_word_in(self, words: &[String]) -> Option<String> {
+        self.read_permission_words(words)
+            .find(|(_, meaning)| *meaning == PermissionMeaning::FullBypass)
+            .map(|(words, _)| words.join(" "))
     }
 
     /// The settings words every unattended launch carries.
@@ -1304,6 +1431,52 @@ mod tests {
             Harness::Claude.permission_word_in(&words(&["--model", "opus"])),
             None
         );
+    }
+
+    #[test]
+    fn claude_readback_and_replay_use_the_same_native_permission_words() {
+        let args = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let claude = Harness::Claude;
+        for (argv, word) in [
+            (&["--permission-mode=plan"][..], "--permission-mode=plan"),
+            (&["--permission-mode", "plan"][..], "--permission-mode plan"),
+        ] {
+            assert_eq!(
+                claude.permission_word_in(&args(argv)),
+                Some((word.to_owned(), PermissionMeaning::Narrower))
+            );
+            assert!(!crate::launch::full_bypass(
+                claude,
+                Permission::Bypass,
+                &args(argv)
+            ));
+        }
+        let (permission, words) = ClaudePermission::Plan.posture(args(&[
+            "--dangerously-skip-permissions",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-mode=new-mode",
+            "--permission-mode",
+            "--chrome",
+            "--",
+            "--permission-mode=bypassPermissions",
+        ]));
+        assert_eq!(permission, Permission::Native);
+        assert_eq!(
+            words,
+            args(&[
+                "--permission-mode=plan",
+                "--chrome",
+                "--",
+                "--permission-mode=bypassPermissions",
+            ])
+        );
+        assert_eq!(claude.bypass_word_in(&words), None);
     }
 
     #[test]
