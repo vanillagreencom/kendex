@@ -25,7 +25,9 @@ for (const { name, messages } of [
 				assert.equal(bridge.query.activeQuery, child.query, "the continuation owns the active child");
 				const started = performance.now();
 				bridge.abort();
-				await collecting;
+				const teardown = bridge.query.abortedQueryTeardown;
+				assert.ok(teardown, "abort records the query teardown completion");
+				await Promise.all([collecting, teardown]);
 				assert.equal(bridge.query.activeQuery, null, "abort releases the continuation query");
 				const elapsed = performance.now() - started;
 				t.diagnostic(`abort-to-ended-stream-and-released-query-ms=${elapsed.toFixed(3)}`);

@@ -41,7 +41,7 @@
 #      and a name no suite file in the battery answers to refuses the run
 #      before any suite starts
 #  10. the bounds — one table, a row for each rule run-all.sh's header states
-#      for RUN_ALL_SUITE_SECS and RUN_ALL_DEADLINE_EPOCH, each with the
+#      for the suite guard and RUN_ALL_DEADLINE_EPOCH, each with the
 #      control that plants a defect in that rule alone; and a bound that is
 #      not a number refuses
 #  11. budget warnings: passing suite and job reports retain exit 0,
@@ -594,11 +594,16 @@ bound_battery() { # DIR KIND
   local name
   battery "$1"
   case "$2" in
-    suite-clock)
+    suite-clock|suite-elapsed)
       # Advance only at suite launch. Release each suite after the runner
       # checks its bound, so host scheduling cannot decide the control.
       mutate_file "$1/run-all.sh" 'started=$SECONDS' $'unset SECONDS\nSECONDS=0\nstarted=$SECONDS'
       mutate_file "$1/run-all.sh" '      SLOT_START[k]=$SECONDS' $'      SECONDS=$((next * 10))\n      SLOT_START[k]=$SECONDS'
+      if [ "$2" = suite-elapsed ]; then
+        # Advance each held suite beyond the short mark before release.
+        mutate_file "$1/run-all.sh" '    base="${SLOT[k]}"' \
+          $'    base="${SLOT[k]}"\n    if [ -n "$base" ]; then SECONDS=$((SLOT_START[k] + 2)); fi'
+      fi
       mutate_file "$1/run-all.sh" '    if [ -n "$base" ] && ! kill -0 "${SLOT_PID[k]}" 2>/dev/null; then' \
         $'    if [ -n "$base" ]; then\n      touch "$TEST_DIR/$base.release"\n      wait "${SLOT_PID[k]}"\n    fi\n    if [ -n "$base" ] && ! kill -0 "${SLOT_PID[k]}" 2>/dev/null; then'
       for name in c1 c2 c3; do
@@ -675,7 +680,9 @@ bound_outcome() { # DIR
 GATE='{ [ -z "$DEADLINE" ] || [ "$SECONDS" -lt "$DEADLINE" ]; }'
 edit_of() { # NAME
   case "$1" in
-    suite-from-run) EDIT=('SLOT_DUE[k]=$((SECONDS + SUITE_SECS))' 'SLOT_DUE[k]=$((started + SUITE_SECS))') ;;
+    suite-from-run) EDIT=('SLOT_DUE[k]=$((SECONDS + SUITE_HANG_SECS))' 'SLOT_DUE[k]=$((started + SUITE_HANG_SECS))') ;;
+    hang-from-warning) EDIT=('SUITE_HANG_SECS="${RUN_ALL_SUITE_HANG_SECS-$SUITE_SECS}"' 'SUITE_HANG_SECS="$SUITE_SECS"') ;;
+    warning-from-hang) EDIT=('budget_warning "$1" "$3" "$SUITE_SECS"' 'budget_warning "$1" "$3" "$SUITE_HANG_SECS"') ;;
     deadline-from-suite) EDIT=('SLOT_DUE[k]=$DEADLINE' 'SLOT_DUE[k]=$((SECONDS + DEADLINE - started))' "$GATE" '{ :; }') ;;
     deadline-always) EDIT=('if [ -n "$DEADLINE" ] && { [ -z "${SLOT_DUE[k]}" ] || [ "$DEADLINE" -le "${SLOT_DUE[k]}" ]; }; then' 'if [ -n "$DEADLINE" ]; then') ;;
     local-default) EDIT=('SUITE_SECS="${RUN_ALL_SUITE_SECS:-}"' 'SUITE_SECS="${RUN_ALL_SUITE_SECS:-1}"') ;;
@@ -707,6 +714,9 @@ edit_of() { # NAME
 # seconds.
 # RULE|BATTERY|SETTINGS|OUTCOME|CONTROL|CONTROL OUTCOME
 BOUND_ROWS='the suite bound counts from the suite own start, so a suite that starts late keeps its whole bound|suite-clock|RUN_ALL_SUITE_SECS=15|rc=0 red= stops= child=never-started mark=|suite-from-run|rc=1 red=c3 stops=c3:suite-timeout:seconds=15:none child=never-started mark=
+a passing suite can cross its warning mark before its hang guard|suite-elapsed|RUN_ALL_SUITE_SECS=1 RUN_ALL_SUITE_HANG_SECS=15|rc=0 red= stops= child=never-started mark= warnings=c1:2:1 c2:2:1 c3:2:1|hang-from-warning|rc=1 red=c1 c2 c3 stops=c1:suite-timeout:seconds=1:none c2:suite-timeout:seconds=1:none c3:suite-timeout:seconds=1:none child=never-started mark= warnings=
+passing suite warnings use the advisory mark rather than the hang guard|suite-elapsed|RUN_ALL_SUITE_SECS=1 RUN_ALL_SUITE_HANG_SECS=15|rc=0 red= stops= child=never-started mark= warnings=c1:2:1 c2:2:1 c3:2:1|warning-from-hang|rc=0 red= stops= child=never-started mark= warnings=
+the override stops a hung suite at its own limit|suite-elapsed|RUN_ALL_SUITE_SECS=15 RUN_ALL_SUITE_HANG_SECS=1|rc=1 red=c1 c2 c3 stops=c1:suite-timeout:seconds=1:none c2:suite-timeout:seconds=1:none c3:suite-timeout:seconds=1:none child=never-started mark= warnings=|hang-from-warning|rc=0 red= stops= child=never-started mark= warnings=
 the deadline counts from the run start, so a suite that starts late gets only the time left|suite-clock|RUN_ALL_DEADLINE_EPOCH=+15|rc=1 red=c3 stops=c3:run-deadline:started=yes:none child=never-started mark=|deadline-from-suite|rc=0 red= stops= child=never-started mark=
 a suite still running at the deadline is stopped|suite-clock|RUN_ALL_DEADLINE_EPOCH=+15|rc=1 red=c3 stops=c3:run-deadline:started=yes:none child=never-started mark=|stop-skipped|rc=0 red= stops= child=never-started mark=
 with neither bound set, as on a local run, no suite is stopped|clock||rc=0 red= stops= child=never-started mark=|local-default|rc=1 red=c1 c2 c3 stops=c1:suite-timeout:seconds=1:none c2:suite-timeout:seconds=1:none c3:suite-timeout:seconds=1:none child=never-started mark=
@@ -754,6 +764,19 @@ while IFS='|' read -r rule kind settings want edit control_want; do
         RUN_ALL_JOB_SECS=900 "RUN_ALL_JOB_STARTED_EPOCH=$(date +%s)" \
         GITHUB_RUN_ID=202 GITHUB_RUN_ATTEMPT=2 RUNNER_OS=macOS RUN_ALL_SHARD=orch-state
       got="$(bound_outcome "$B")"
+      if [ "$kind" = suite-elapsed ]; then
+        warnings="$(awk '
+          /^::warning::run-all-budget / {
+            for (i = 1; i <= NF; i++) {
+              if ($i ~ /^suite=/) suite = substr($i, 7)
+              if ($i ~ /^seconds=/) seconds = substr($i, 9)
+              if ($i ~ /^bound=/) bound = substr($i, 7)
+            }
+            if (suite != "job") print suite ":" seconds ":" bound
+          }
+        ' <<<"$OUT" | sort | paste -sd ' ' -)"
+        got="$got warnings=$warnings"
+      fi
       red_warnings="$(awk '
         $1 ~ /^suite=/ && $4 != "fail=0" { red[$1] = 1 }
         /^::warning::run-all-budget / {

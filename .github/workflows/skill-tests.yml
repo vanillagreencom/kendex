@@ -665,7 +665,9 @@ jobs:
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     # REVISIT(D038): Backstop a wedged setup, test runner or cleanup.
-    # The slowest passing leg sampled for KEN-6151 took 1739 s.
+    # KEN-6151 records current-layout shell samples from merge group
+    # 46808950799 (Linux 1155 s, macOS 1106 s) and night 46616832764
+    # (native macOS 911 s). The earlier layout reached 1739 s.
     timeout-minutes: &skill-suite-hang-minutes 90
     # change-scope's change-scope suite skips its real-kendex rows where no
     # kendex is on PATH, and this turns that skip into a failure. It is set

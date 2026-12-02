@@ -8,7 +8,7 @@
 
 **Research**: [KEN-6151](https://linear.app/vanillagreen/issue/KEN-6151) records Jarvis decision 1796170312 and the passing CI timing samples.
 
-**Supersedes**: [D024](D024-skill-tests-time-budgets.md) for hard time limits only.
+**Supersedes**: [D024](D024-skill-tests-time-budgets.md), [D026](D026-macos-native-contracts.md) and [D030](D030-skill-test-bound-warnings.md) for hard time limits only.
 
 **Decision**: A hard CI or test time limit guards a hung operation or a missing event. Bind the limit to the operation or event and give job-level hang guards headroom above the slowest observed passing samples. Keep the work under test and use [D030](D030-skill-test-bound-warnings.md) for Skill Tests timing warnings.
 

@@ -4,10 +4,10 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
-use crate::test_util::rooted;
+use crate::test_util::{exact_test, rooted};
 
 /// A Wayland session with nothing set — the shape every case varies.
 fn wayland() -> Session<'static> {
@@ -376,6 +376,46 @@ fn a_shell_that(body: &str, tmp: &tempfile::TempDir) -> PathBuf {
 /// at the limit and `PATH` stays the one launchd gave.
 #[test]
 fn a_login_shell_that_never_answers_is_stopped_at_the_limit() {
+    const CHILD: &str = "KENDEX_TEST_LOGIN_SHELL_DEADLINE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        use std::process::{Command, Stdio};
+        let name = exact_test(
+            module_path!(),
+            "a_login_shell_that_never_answers_is_stopped_at_the_limit",
+        );
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", &name])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start login shell deadline test");
+        // A parent hang guard waits for the completion event. The supplied
+        // subsecond timeout can finish under load while a 60-second fallback
+        // or a missing timeout cannot let the guarded fixture finish.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                observation => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("login shell deadline test did not finish: {observation:?}");
+                }
+            }
+        }
+        let output = child.wait_with_output().expect("read deadline test result");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let tmp = tempfile::tempdir().expect("fixture root");
     let shell = a_shell_that("sleep 120", &tmp);
     let limit = Duration::from_millis(400);

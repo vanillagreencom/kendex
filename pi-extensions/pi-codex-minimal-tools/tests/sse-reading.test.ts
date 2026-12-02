@@ -28,18 +28,39 @@ function chunkedSseResponse(events: readonly unknown[], chunkBytes: number, sepa
 	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
-async function elapsedMs(run: () => Promise<void>): Promise<number> {
+async function scanWork(run: () => Promise<void>): Promise<{ milliseconds: number; delimiterCharacters: number }> {
+	const indexOf = String.prototype.indexOf;
+	let delimiterCharacters = 0;
+	String.prototype.indexOf = function (this: string, needle: string, from = 0) {
+		// The old decoder searched the retained frame for its blank line on
+		// every chunk. Charge the part of the frame offered to each search.
+		const match = indexOf.call(this, needle, from);
+		if (needle === "\n\n") {
+			const text = String(this);
+			if (text.startsWith("data:")) {
+				delimiterCharacters += match === -1 ? text.length - from : match - from + needle.length;
+			}
+		}
+		return match;
+	};
 	const start = performance.now();
-	await run();
-	return performance.now() - start;
+	try {
+		await run();
+		return { milliseconds: performance.now() - start, delimiterCharacters };
+	} finally {
+		String.prototype.indexOf = indexOf;
+	}
 }
 
 /** Report fine- and coarse-chunk wall time while checking the same event in both cases. */
 async function measureChunkReads(t: TestContext, read: (chunkBytes: number) => Promise<void>): Promise<void> {
 	await read(COARSE_CHUNK);
-	const coarse = await elapsedMs(() => read(COARSE_CHUNK));
-	const fine = await elapsedMs(() => read(FINE_CHUNK));
-	t.diagnostic(`a ${EVENT_CHARS}-character event took ${fine.toFixed(0)} ms in 1 KB chunks against ${coarse.toFixed(0)} ms in 256 KB chunks`);
+	const coarse = await scanWork(() => read(COARSE_CHUNK));
+	const fine = await scanWork(() => read(FINE_CHUNK));
+	t.diagnostic(`SSE event work for ${EVENT_CHARS} characters: ${JSON.stringify({ fine, coarse })}`);
+	// Allow whole-frame framing and the test's smaller companion events.
+	// Repeated searches across a growing 2 MiB frame exceed this cap.
+	assert.ok(fine.delimiterCharacters <= 4 * EVENT_CHARS, `blank-line searches examined ${fine.delimiterCharacters} characters`);
 }
 
 const largeText = "x".repeat(EVENT_CHARS);
