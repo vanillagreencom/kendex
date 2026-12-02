@@ -256,6 +256,10 @@ def ownership_lock(row):
             # After a failed step that step's refusal stays the cause.
             notice("ownership-lock-failed", target=row["target"], clone=row["clone"], exit=code)
         if decides:
+            if ready and code:
+                # Every step ran, so the call may have acted: exit as ssh does
+                # for a lost connection, which the runtime reads as such.
+                raise SystemExit(255)
             if code:
                 raise SystemExit(code if code > 0 else 1)
             sys.stdout.buffer.write(session.output)
