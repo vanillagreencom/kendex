@@ -6,6 +6,27 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 ## [Unreleased]
 
+## [1.26.0] - 2026-12-02
+
+### Added
+
+- `kendex project settings set KEY VALUE` writes one setting a package installed in the project declares into its `kendex.settings.toml`, and changes nothing else there. It refuses a key no package declares, a credential, a value a declaration's `# values:` line leaves out, a value the loaders would refuse, and a project whose private env file the shared loader refuses. It answers in JSON with the value written and the value the project's files now hand the package scripts, naming the file it comes from.
+
+### Changed
+
+- The github-repository-settings package now carries the review-file renderer beside the GitHub settings report. The bot-instructions package keeps rendering your review files, and while no review mode is set, github-repository-settings renders and checks through an installed bot-instructions package. The bot-instructions package retires after every consumer has declared the successor and chosen a mode.
+
+  You do: Before bot-instructions retires, add or keep `[skills.github-repository-settings]` and set `GITHUB_STANDARD_BOT_REVIEW` under `[env]` in `kendex.settings.toml` in the same change, using `on` for GitHub bot files or `off` for local review.
+
+### Fixed
+
+- `kendex check` and refresh plans stop warning about settings that installed package templates omit.
+- The `kendex check` terminal report summarizes items waiting for the next refresh in one line. Use `--verbose` to see the individual items.
+- Keep third-party agent names and labels when they match a retired name from the official Kendex catalog.
+- Consumer refresh pull requests use a merge method allowed by the repository’s GitHub settings.
+- `kendex verify` passes an installation whose render already matches its changed source, and fails only the install record for it. With `--base` and `--at-record`, a record whose entries are unchanged from the base revision and trail only such renders is reported in the `record-trails` state, which still fails the run.
+- Pi delegation keeps targeting a legacy agent that refresh preserves and switches to the current name when the old agent is removed or renamed locally.
+
 ## [1.25.0] - 2026-11-28
 
 ### Added
@@ -3208,7 +3229,8 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 Releases before 1.0.0 (the vstack-era numbering up to 5.0.1) are not listed here; their history is in git.
 
-[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.25.0..HEAD
+[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.26.0..HEAD
+[1.26.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.26.0
 [1.25.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.25.0
 [1.24.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.24.0
 [1.23.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.23.0
