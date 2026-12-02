@@ -627,7 +627,7 @@ fn report_fleet(overseer: Option<Value>) -> Value {
 const REPORT_BODY: [&str; 4] = [
     "  first-commit KEN-13 launched=2026-09-20T00:00:00Z first_commit=2026-09-20T00:01:00Z secs=60 tier=small",
     "  first-commit KEN-4 launched=2026-09-20T00:00:00Z first_commit=2026-09-20T00:10:00Z secs=600 tier=-",
-    "  first-commit KEN-2 launched=2026-09-20T00:00:00Z first_commit=unread secs=- tier=-",
+    "  first-commit KEN-2 launched=2026-09-20T00:00:00Z first_commit=\"The GitHub timing read failed\" secs=- tier=-",
     "  first-commit KEN-1 launched=2026-09-21T00:00:00Z first_commit=none secs=- tier=-",
 ];
 
@@ -4019,7 +4019,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     assert_eq!(report::due(&ctx, morning + 60, None).unwrap(), None);
     let body = sent["body"].as_str().unwrap();
     assert!(body.contains(
-        "Issues created: unread; source: Linear, all teams; window: 2026-10-01T06:00:00Z"
+        "Issues created: The Linear request failed; source: Linear, all teams; window: 2026-10-01T06:00:00Z"
     ));
     assert_eq!(
         std::fs::read_to_string(sent["path"].as_str().unwrap()).unwrap(),
@@ -5030,7 +5030,7 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
     let issue = |id: &str, at: &str, parent: Option<&str>, relations: Value, inverse: Value| {
         json!({
             "id":format!("uuid-{id}"),"identifier":id,"title":format!("Fixture {id}"),
-            "description":"Fixture text","state":{"name":"Todo","type":"unstarted"},
+            "description":"> **Story:** Readers can find related work.\n\n> **Why this matters:** It saves a second search.","state":{"name":"Todo","type":"unstarted"},
             "assignee":null,"project":null,"projectMilestone":null,"cycle":null,
             "parent":parent.map(|p| json!({"id":format!("uuid-{p}"),"identifier":p,"title":"Fixture text"})),
             "labels":connection(json!([])),"priority":2,"estimate":1,"sortOrder":-1.0,
@@ -5121,11 +5121,11 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
         section(&body, "Linked issues created"),
         concat!(
             r"- **[\[KEN-31\]](https://linear.app/fixture/KEN-31)** Fixture KEN-31; links KEN-1 (parent).",
-            "\n",
+            "\n  - Why: It saves a second search.\n",
             r"- **[\[FLT-32\]](https://linear.app/fixture/FLT-32)** Fixture FLT-32; links KEN-2 (blocks).",
-            "\n",
+            "\n  - Why: It saves a second search.\n",
             r"- **[\[KEN-33\]](https://linear.app/fixture/KEN-33)** Fixture KEN-33; links KEN-2 (blocked by), KEN-1 (related).",
-            "\n"
+            "\n  - Why: It saves a second search.\n"
         ),
         "{body}"
     );
@@ -5164,28 +5164,33 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
         ),
         "one request per page, each the one accepted form: {requests:?}"
     );
-    // A tracker answering 5xx, and a missing tracker CLI: every count and
-    // the linked section read unread and the report still renders.
+    // A tracker answering 5xx and a missing CLI explain different gaps.
     plant(500);
-    let unread = |body: &str| {
+    let missing_counts = |body: &str, reason: &str| {
         for name in ["created", "verified", "cancelled"] {
             assert!(
                 body.contains(&format!(
-                    "- Issues {name}: unread; source: Linear, all teams; {window}"
+                    "- Issues {name}: {reason}; source: Linear, all teams; {window}"
                 )),
                 "{name}\n{body}"
             );
         }
         let linked = section(body, "Linked issues created");
         assert!(
-            linked.starts_with(&format!("- Unread; source: Linear, all teams; {window}"))
+            linked.starts_with(&format!("- {reason}; source: Linear, all teams; {window}"))
                 && linked.lines().count() == 1,
             "{body}"
         );
     };
-    unread(&render_body(&world, &linear, &[]));
+    missing_counts(
+        &render_body(&world, &linear, &[]),
+        "The Linear request failed",
+    );
     std::fs::rename(&linear, tracker.join("linear.moved")).unwrap();
-    unread(&render_body(&world, &linear, &[]));
+    missing_counts(
+        &render_body(&world, &linear, &[]),
+        "The Linear reader is unavailable",
+    );
 }
 
 /// The verb's process runs no tracker duty, so its render reads the
@@ -5319,6 +5324,36 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             "merge",
         ),
     ]);
+    // The tracker forms behind the three fallbacks in the owner's report.
+    let regressions = [
+        (
+            "KEN-6133",
+            r##"Symptom: on host home (vgshell's overseer), two automatic overseer transfers to a Copilot successor opened a window that stayed up and ended `successor-not-ready`, state `unjudged`, cause `no-marker`. Latest: intent request-transfer:overseer:43:1796113537904284554-7446 at 08:25 UTC on 2026-12-01 (reported by Jarvis, note 1796113768). The old controller kept the mailbox, so the hand-over never happened."##,
+            "The old controller kept the mailbox, so the hand-over never happened",
+        ),
+        (
+            "KEN-6121",
+            r##"> **Story:** On `home` at 05:19Z on 2026-12-01, the VGS Jarvis console's Needs you tab showed "Your asks are unavailable. The ask list could not be read", and Refresh failed the same way. `jarvis-session owner-asks list --home ~/dev/jarvis --view active` on `home` failed too: its read of the control VM's mailbox over ssh (`ssh admin@vg-control ... sudo -n -H -u overseer -- bash -l -c 'cd && bash -s'`) reached its deadline, while `ssh admin@vg-control echo ok` answered. At 05:13Z the same asks rendered on jarvis-mbp. After this change, the owner's open questions show in his console on `home`, and a read that cannot finish names the step that ran out of time.
+
+> **Why this matters:** The owner cannot see or answer his open questions from VGS on `home`. VGS-2791's check had to move to 2026-12-02 because of it."##,
+            "a read that cannot finish names the step that ran out of time",
+        ),
+        (
+            "KEN-6117",
+            r##"> **Story:** Today an overseer whose account reaches its headroom mark stops and asks for a start by hand when the successor walk finds no other account, even when the binding window resets minutes later. Between 04:53Z and 05:01Z on 2026-12-01, the overseers of fleet, kendex, hyprtrade, hyprtrade-io, vgshell and vsys, all on 9claude, stopped at the five-hour mark; the window reset at 05:00Z, and their panes stayed alive with context room. After this change, an overseer at the mark with no successor reads the binding window's reset time: when the reset is near and its own context has room, it stops starting work, waits for the reset and continues in the same session; it asks for a start by hand only when the reset is far or its context is full.
+
+> **Why this matters:** Running workers had no overseer for about ten minutes, and without Jarvis's note each repository would have stayed stopped until a person started it again."##,
+            "Running workers had no overseer for about ten minutes, and without Jarvis's note each repository would have stayed stopped until a person started it again",
+        ),
+    ];
+    ctx.shared
+        .lock()
+        .unwrap()
+        .tracker
+        .as_mut()
+        .unwrap()
+        .verifying
+        .extend(regressions.map(|(id, opening, _)| check(id, opening, "merge")));
     use tracker::OpenHold;
     ctx.shared
         .lock()
@@ -5449,7 +5484,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     };
     let created = json!([{
         "id": "KEN-4", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-4",
-        "description": "> **Story:** Readers can find their saved settings.",
+        "description": "> **Story:** Readers can find their saved settings.\n\n> **Why this matters:** They can get back to work\n> without setting up the app again. It improves onboarding too.",
         "created_at": "2026-10-01T08:00:00Z",
         "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
         "blocked_by_launch": ["KEN-9"], "completed_at": "", "canceled_at": ""
@@ -5528,8 +5563,24 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         .split_once("\nActive workers:")
         .unwrap()
         .0;
+    for (id, _, outcome) in regressions {
+        assert!(
+            verifying.contains(&format!(
+                "- {id} {outcome} _(the change has been integrated and final checks are pending)_"
+            )),
+            "{id}: {verifying}"
+        );
+    }
     let progress = section(&plain, "In progress");
     let blocked = section(&plain, "Blocked");
+    let created_lines = section(&plain, "Linked issues created");
+    assert!(
+        created_lines.contains(concat!(
+            "- [KEN-4](https://linear.app/test/issue/KEN-4) Readers can find their saved settings _(opened since the last report and relates to current work)_.\n",
+            "  - Why: They can get back to work without setting up the app again.\n",
+        )),
+        "{created_lines}"
+    );
     let check_line = |section: &str, words: &str| {
         assert!(
             section.lines().any(|line| line.contains(words)),
@@ -5711,7 +5762,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     assert_eq!(
         batches,
         [
-            "issues bulk-get CC-3 KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
+            "issues bulk-get CC-3 KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-6117 KEN-6121 KEN-6133 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
         ]
     );
 

@@ -283,7 +283,10 @@ fn hold(baseline: &super::Baseline, intents: &[Intent], item: &str) -> Option<Cl
                 CloseHold {
                     technical: format!(
                         "close refused ({})",
-                        refusal.map_or("unread", |(_, cause)| cause)
+                        refusal.map_or(
+                            "the recorded refusal has no readable details",
+                            |(_, cause)| cause
+                        )
                     ),
                     reason: if refusal.is_some() {
                         "paused because closing the finished work failed"
@@ -301,20 +304,20 @@ fn hold(baseline: &super::Baseline, intents: &[Intent], item: &str) -> Option<Cl
     else {
         return None;
     };
-    let seen = |key: &str| {
+    let seen = |key: &str, missing: &str| {
         intent
             .observation
             .as_ref()
             .and_then(|o| o.get(key))
             .and_then(Value::as_str)
-            .unwrap_or("unread")
+            .unwrap_or(missing)
             .to_owned()
     };
     Some(CloseHold {
         technical: format!(
             "close unconfirmed (host_close={} cause={})",
-            seen("host_close"),
-            seen("cause")
+            seen("host_close", "the host has not reported closure"),
+            seen("cause", "no reason has been recorded")
         ),
         reason: "waiting for confirmation that the finished work has closed",
         blocked: false,
@@ -476,16 +479,15 @@ struct Closed {
 /// The issues one `issues list` filter bounds from the window's start
 /// (`floor` names it, `select` the selection) across every team, kept where
 /// `stamp` dates them in `[since, now)`: one whole list with no team filter,
-/// so a count is never one team's or one page's. `None` is a read that
-/// failed or did not parse; the cell prints unread and the cause goes to
-/// stderr under `figure`.
+/// so a count is never one team's or one page's. The report gets a plain
+/// cause for a failed read, and stderr keeps the diagnostic under `figure`.
 fn dated<T: serde::de::DeserializeOwned>(
     ctx: &Context,
     (figure, floor, select): (&str, &str, &str),
     stamp: fn(&T) -> &str,
     since: u64,
     now: u64,
-) -> Option<Vec<T>> {
+) -> std::result::Result<Vec<T>, &'static str> {
     let from = clock::iso_utc(since);
     let read = escapes::command(
         &ctx.settings.roots.project,
@@ -503,33 +505,31 @@ fn dated<T: serde::de::DeserializeOwned>(
         120,
     )
     .map_err(|failure| match failure {
-        escapes::Failure::NotStarted => "no-linear-cli",
-        escapes::Failure::TimedOut => "linear-timed-out",
-        escapes::Failure::Failed => "linear-failed",
+        escapes::Failure::NotStarted => ("no-linear-cli", "The Linear reader is unavailable"),
+        escapes::Failure::TimedOut => ("linear-timed-out", "Linear took too long to respond"),
+        escapes::Failure::Failed => ("linear-failed", "The Linear request failed"),
     })
     .and_then(|text| {
-        let rows: Vec<T> = serde_json::from_str(&text).map_err(|_| "unparsed")?;
+        let unparsed = ("unparsed", "The Linear results could not be read");
+        let rows: Vec<T> = serde_json::from_str(&text).map_err(|_| unparsed)?;
         let mut kept = Vec::new();
         for row in rows {
-            let at = escapes::epoch(stamp(&row)).map_err(|_| "unparsed")?;
+            let at = escapes::epoch(stamp(&row)).map_err(|_| unparsed)?;
             if at >= since && at < now {
                 kept.push(row);
             }
         }
         Ok(kept)
     });
-    match read {
-        Ok(rows) => Some(rows),
-        Err(cause) => {
-            let _ = writeln!(std::io::stderr(), "report-{figure}-unread cause={cause}");
-            None
-        }
-    }
+    read.map_err(|(key, cause)| {
+        let _ = writeln!(std::io::stderr(), "report-{figure}-unread cause={key}");
+        cause
+    })
 }
 
 /// The issues created in the window, with the fields the linked section
 /// reads.
-fn created(ctx: &Context, since: u64, now: u64) -> Option<Vec<Created>> {
+fn created(ctx: &Context, since: u64, now: u64) -> std::result::Result<Vec<Created>, &'static str> {
     dated(
         ctx,
         ("created", "--created-since", "full"),
@@ -778,7 +778,7 @@ fn span_line(github: &Path, lane: &Value, default_repo: Option<&str>) -> String 
         Ok(None) => ("none".to_owned(), None),
         Err(cause) => {
             let _ = writeln!(std::io::stderr(), "report-span-unread item={item} {cause}");
-            ("unread".to_owned(), None)
+            ("\"The GitHub timing read failed\"".to_owned(), None)
         }
     };
     let tier = field(lane, "tier").unwrap_or("-");
@@ -818,7 +818,17 @@ fn story(description: &str) -> Option<StoryOutcome> {
         lines.next();
     }
     let first = lines.by_ref().find(|line| !line.trim().is_empty())?;
-    let first = first.strip_prefix("> **Story:**")?;
+    let Some(first) = first.strip_prefix("> **Story:**") else {
+        return why(description).or_else(|| {
+            // Older Linear descriptions begin with a Symptom paragraph.
+            let symptom = first.strip_prefix("Symptom:")?;
+            let paragraph = std::iter::once(symptom)
+                .chain(lines.take_while(|line| !line.trim().is_empty()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            plain_sentence(&paragraph, true)
+        });
+    };
     let mut opening = vec![first];
     while let Some(line) = lines.next_if(|line| line.starts_with('>')) {
         opening.push(&line[1..]);
@@ -827,18 +837,18 @@ fn story(description: &str) -> Option<StoryOutcome> {
     let sentences: Vec<_> = opening.split(". ").collect();
     let first = sentences.first()?.trim();
     if first.is_empty() {
-        return None;
+        return why(description);
     }
-    let changes = sentences.iter().filter_map(|text| {
+    let changes = sentences.iter().copied().filter_map(|text| {
         ["After this change", "After the change"]
             .into_iter()
             .find_map(|cue| text.strip_prefix(cue))
             .and_then(|after| after.strip_prefix(", ").or_else(|| after.strip_prefix(' ')))
-            .or_else(|| text.starts_with("The new route ").then_some(*text))
+            .or_else(|| text.starts_with("The new route ").then_some(text))
     });
     let purposes = sentences.iter().rev().filter(|text| text.contains(", so "));
     let mut unavailable = None;
-    for candidate in changes.chain(purposes.copied()).chain([first]) {
+    for candidate in changes.clone().chain(purposes.copied()).chain([first]) {
         let mut text = candidate.to_owned();
         // Keep the antecedent the author supplied when the outcome uses a
         // substitute noun or a pronoun for it.
@@ -865,7 +875,40 @@ fn story(description: &str) -> Option<StoryOutcome> {
             }
         }
     }
-    unavailable
+    // A change sentence can join an operational detail and a self-contained
+    // benefit. Keep the latter when the author supplies both.
+    changes
+        .filter_map(|sentence| sentence.split_once(", and ").map(|(_, benefit)| benefit))
+        .find_map(plain_phrase)
+        .or_else(|| why(description))
+        .or(unavailable)
+}
+
+fn why(description: &str) -> Option<StoryOutcome> {
+    let mut opening = description
+        .lines()
+        .take_while(|line| !line.starts_with("## "));
+    let first = opening.find_map(|line| line.strip_prefix("> **Why this matters:**"))?;
+    let block = std::iter::once(first)
+        .chain(opening.map_while(|line| line.strip_prefix('>')))
+        .collect::<Vec<_>>()
+        .join(" ");
+    plain_sentence(&block, false)
+}
+
+fn plain_sentence(paragraph: &str, last: bool) -> Option<StoryOutcome> {
+    let paragraph = cell(paragraph);
+    if last {
+        paragraph.rsplit(". ").find_map(plain_phrase)
+    } else {
+        paragraph.split(". ").find_map(plain_phrase)
+    }
+}
+
+fn plain_phrase(text: &str) -> Option<StoryOutcome> {
+    let outcome = story_phrase(text.trim_end_matches('.'));
+    outcome.plain().filter(|text| !text.is_empty())?;
+    Some(outcome)
 }
 
 fn story_phrase(text: &str) -> StoryOutcome {
@@ -1443,7 +1486,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         ("Issues verified", verified.as_ref().map(Vec::len)),
         ("Issues cancelled", cancelled.as_ref().map(Vec::len)),
     ] {
-        let count = count.map_or("unread".to_owned(), |n| n.to_string());
+        let count = count.map_or_else(|cause| (*cause).to_owned(), |n| n.to_string());
         out.push_str(&if technical {
             format!("- {name}: {count}; source: Linear, all teams; window: {window_text}.\n")
         } else {
@@ -1688,7 +1731,13 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                     .map(|item| IssueRef::GitHub(item.repo.to_ascii_lowercase(), item.number)),
             )
             .collect();
-        report_issues(ctx, items, created.as_deref(), tracker.as_ref().ok(), now)
+        report_issues(
+            ctx,
+            items,
+            created.as_deref().ok(),
+            tracker.as_ref().ok(),
+            now,
+        )
     };
     let facts = |item: &str| issue_ref(item).and_then(|key| issues.get(&key));
     let plain_key = |key: &IssueRef, status: &str| item_line(&key.label(), issues.get(key), status);
@@ -2458,15 +2507,18 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     }
     out.push_str("\n```\nLinked issues created\n```\n\n");
     if linked_created.is_empty() {
-        let reading = if created.is_some() { "None" } else { "Unread" };
+        let reading = match &created {
+            Ok(_) => "None",
+            Err(cause) => cause,
+        };
         if technical {
             out.push_str(&format!(
                 "- {reading}; source: Linear, all teams; window: {window_text}.\n"
             ));
-        } else if created.is_some() {
+        } else if created.is_ok() {
             out.push_str("- No related items opened since the last report.\n");
         } else {
-            out.push_str("- The list of new related items is unavailable.\n");
+            out.push_str(&format!("- {reading}.\n"));
         }
     }
     for (issue, line) in linked_created {
@@ -2478,6 +2530,12 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 "opened since the last report and relates to current work",
             )
         });
+        let reason = issue.description.as_deref().and_then(why);
+        let reason = reason
+            .as_ref()
+            .and_then(StoryOutcome::plain)
+            .unwrap_or("The issue gives no plain reason");
+        out.push_str(&format!("  - Why: {reason}.\n"));
     }
     out.push_str("\n```\nWaiting on you\n```\n\n");
     let reach = crate::effects::fleet_reach(&ctx.settings)?;
