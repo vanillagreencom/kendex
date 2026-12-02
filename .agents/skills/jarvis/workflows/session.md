@@ -90,6 +90,7 @@ Use `.agents/skills/jarvis/scripts/jarvis-section FILE 'Heading text'` to read a
      - Retain the reply's `record`, `RUN.runner`, in the handoff.
      - Exit 75 may have started the loop: keep `RUN.runner` and launch no second loop.
      - Pi's installed mailbox wake delivers the directive. Copilot's installed hooks deliver at their native checkpoints; this producer supplies no idle extension.
+   - On Codex, automatic event delivery through a session-owned watch loop is unsupported. Codex starts no turn from background command output. Record the automatic event source as unavailable. Read pending mail manually with `.agents/skills/mailbox/scripts/lane-mail inbox --item overseer` from HOME.
 
 To stop a session-owned loop:
 
