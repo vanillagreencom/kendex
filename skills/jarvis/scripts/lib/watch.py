@@ -579,6 +579,24 @@ def mailbox_events(bash, root, box, after=0):
     return header, [json.loads(row) for row in lines[1:] if row]
 
 
+def mailbox_receipt_drain(bash, root, position):
+    for after in (position.get("count", 0), 0):
+        lines = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", str(after),
+                         "--receipts"], root, operation="mailbox-receipts").split("\n")
+        header = mailbox_header(lines[0])
+        if header is None:
+            raise Failure("mailbox-read", "protocol", "drain-header-unread", "drain-header-unread")
+        count, first = header
+        # The offset can hide damage in a replaced or truncated box. Check
+        # the header from this drain's snapshot before accepting its receipts.
+        if after and (count < after or first != position.get("first")):
+            continue
+        _, cursor, lane_count, directives = mailbox_receipts(lines)
+        if cursor is None:
+            raise Failure("mailbox-read", "protocol", "receipts-missed", "receipts-missed")
+        return {"count": count, "first": first}, cursor, lane_count, directives
+
+
 def mailbox_peer_asks(bash, home):
     # lane-mail peer ask records the same ID in the sender's outbox and the
     # recipient's inbox. A peer answer names that ID in re.
@@ -653,13 +671,16 @@ def mailbox_readers(bash, roots):
 
 
 def mailbox_stamp(common):
+    # Running lane-mail events --box and drain --receipts each poll starts
+    # Bash and jq for each mailbox, which contributes to the idle CPU cost.
+    # Stats only schedule earlier reads. The periodic lane-mail pass remains
+    # authoritative for mailbox contents, receipts and read errors.
     stamp = []
     for name in ("to-lane.jsonl", "to-overseer.jsonl", "to-lane.cursor"):
         try:
             stat = (common / "tmp/lane-mail/overseer" / name).stat()
             stamp.append((stat.st_size, stat.st_mtime_ns))
         except OSError:
-            # The periodic read owns error reporting and retries.
             stamp.append(None)
     return tuple(stamp)
 
@@ -797,17 +818,10 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     root_events.append((root, block) if peer_ref is None else (root, block, peer_ref))
             if len(boxes) > 1 or home_read:
                 # --after is a to-overseer position. The to-lane receipts stay complete.
-                after = next_root.get("to-overseer", {}).get("count", 0) if len(boxes) > 1 else prior.get("receipts_after", 0)
-                receipts = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", str(after),
-                                    "--receipts"], root, operation="mailbox-receipts").split("\n")
-                _, cursor_read, lane_count, directives = mailbox_receipts(receipts)
-                if cursor_read is None:
-                    raise Failure("mailbox-read", "protocol", "receipts-missed", "receipts-missed")
+                position = next_root.get("to-overseer", {}) if len(boxes) > 1 else prior.get("receipts_after", {})
+                header, cursor_read, lane_count, directives = mailbox_receipt_drain(bash, root, position)
                 if len(boxes) == 1:
-                    header = mailbox_header(receipts[0])
-                    if header is None:
-                        raise Failure("mailbox-read", "protocol", "drain-header-unread", "drain-header-unread")
-                    next_root["receipts_after"] = header[0]
+                    next_root["receipts_after"] = header
                 else:
                     next_root.pop("receipts_after", None)
                 unread = [row for row in directives if row[2] is not None and row[0] > cursor_read]
@@ -2467,7 +2481,10 @@ def main():
                 pending = None
                 while True:
                     pending = watch._poll(passes, pending, int(time.time()))
-                    time.sleep(1)
+                    delay = 1
+                    if pending is None:
+                        delay = min(delay, max(0, watch.next_local_mail - time.monotonic()))
+                    time.sleep(delay)
 
 
 if __name__ == "__main__":
