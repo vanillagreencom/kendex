@@ -80,8 +80,8 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 /// How long the probe's trial run may take before it reads as refused.
 const TRIAL: Duration = Duration::from_secs(30);
 
-/// What a worker's launch may reach. Every path is absolute; the rest of
-/// the tree stays readable and unwritable.
+/// What a worker's launch may reach. Every path is absolute; outside the
+/// grants the tree is read-only, with private host directories masked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grants {
     /// Folders the lane writes: its worktree, its mailbox, its own state.
@@ -352,7 +352,17 @@ pub fn linux_words(grants: &Grants) -> Vec<Word> {
         }
         pair(&mut words, "--bind-try", Path::new(X11_SOCKETS));
     }
-    for name in ["TMUX", "TMUX_PANE"] {
+    // Mask host credentials after the grants so a bind of a parent folder
+    // cannot cover one of these mounts.
+    if let Some(home) = std::env::home_dir().filter(|path| path.is_absolute()) {
+        for relative in [".ssh", ".config/fleet", ".fleet"] {
+            let path = home.join(relative);
+            if path.is_dir() {
+                words.extend([plain("--tmpfs"), plain(&path.display().to_string())]);
+            }
+        }
+    }
+    for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
         words.extend([plain("--unsetenv"), plain(name)]);
     }
     words.push(plain("--"));
@@ -484,6 +494,71 @@ mod tests {
         assert_eq!(
             serde_json::to_value(answer(Host::Linux, Harness::Copilot)).unwrap(),
             serde_json::json!({"state": "unconfined", "cause": "token-on-session-bus"})
+        );
+    }
+
+    #[test]
+    fn confined_words_mask_host_credentials_and_unset_the_ssh_agent() {
+        const SOCKET: &str = "/synthetic/ssh-agent.sock";
+        const SOCKET_VAR: &str = "SSH_AUTH_SOCK";
+        if std::env::var_os(SOCKET_VAR).as_deref() == Some(OsStr::new(SOCKET)) {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let dirs = [".ssh", ".config/fleet", ".fleet"].map(|dir| home.join(dir));
+            for present in [false, true] {
+                if present {
+                    for path in &dirs {
+                        std::fs::create_dir_all(path).unwrap();
+                    }
+                }
+                let Confinement::Confined { wrapper } =
+                    confinement(Host::Linux, Harness::Claude, &grants("/work/tree")).unwrap()
+                else {
+                    panic!("expected Linux confinement");
+                };
+                for path in &dirs {
+                    let mount = [plain("--tmpfs"), plain(path.to_str().unwrap())];
+                    assert_eq!(
+                        wrapper.words.windows(2).any(|pair| pair == mount),
+                        present,
+                        "{path:?}"
+                    );
+                }
+                let unset = [plain("--unsetenv"), plain(SOCKET_VAR)];
+                assert!(wrapper.words.windows(2).any(|pair| pair == unset));
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let xdg = home.join("xdg");
+        let output = crate::host::run_tagged_alone(
+            "confine-test",
+            "test",
+            &std::env::current_exe().unwrap(),
+            "confinement-words",
+            &[
+                "--exact",
+                "confine::tests::confined_words_mask_host_credentials_and_unset_the_ssh_agent",
+            ],
+            crate::host::Place {
+                cwd: None,
+                env: &[
+                    ("HOME", home.as_os_str()),
+                    ("XDG_CONFIG_HOME", xdg.as_os_str()),
+                    ("XDG_CACHE_HOME", xdg.as_os_str()),
+                    ("XDG_DATA_HOME", xdg.as_os_str()),
+                    ("XDG_STATE_HOME", xdg.as_os_str()),
+                    (SOCKET_VAR, OsStr::new(SOCKET)),
+                ],
+            },
+            TRIAL,
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 
