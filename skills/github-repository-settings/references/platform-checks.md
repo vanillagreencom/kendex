@@ -55,7 +55,7 @@ review-gate now requires github-repository-settings. In an installation containi
 
 | Consumer refresh state | What the run does |
 | --- | --- |
-| This package is selected and review files are configured | Renders in the committed `GITHUB_STANDARD_BOT_REVIEW` mode. If the mode is unset, refresh stops with `refresh-error=bot-instructions-render`. |
+| This package is selected and review files are configured | Renders in the committed `GITHUB_STANDARD_BOT_REVIEW` mode. If the mode is unset, refresh renders the standalone bot-instructions package's full output where that package is installed beside this one, and otherwise stops with `refresh-error=bot-instructions-render`. |
 | A retained bot-instructions installation is selected and review files are configured | Renders the predecessor's full output. Choose `on` when migrating to this package to keep that output. |
 | No `[bot-instructions]` table and no marked review files | Logs `refresh-render=skipped package=bot-instructions cause=unconfigured` and continues, including a dependency-only installation with no mode set. |
 

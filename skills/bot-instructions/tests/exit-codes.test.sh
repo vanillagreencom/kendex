@@ -35,7 +35,7 @@ bi_world() {
         rm -rf -- "${BI_SPEC:?}"
         mkdir -p "$BI_SPEC/schemas"
         printf -- '# no doctrine here\n' > "$BI_SPEC/SKILL.md"
-        cp "$BI_ROOT/skills/github-repository-settings/schemas/renders.md" "$BI_SPEC/schemas/renders.md"
+        cp "$BI_ROOT/skills/bot-instructions/schemas/renders.md" "$BI_SPEC/schemas/renders.md"
         ;;
       *) printf 'unknown world word: %s\n' "$word" >&2; return 1 ;;
     esac
@@ -56,7 +56,7 @@ JSON output on a writing verb refuses before any read|rendered|render --json|2|u
 # whose paths this case knows. One record, one line, key and value.
 repo="$(bi_rendered_repo exit-record)" || exit 1
 bi_remove_git "$repo" || exit 1
-record="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+record="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main check --repo "$repo" ) 2>&1 >/dev/null || : )"
 first="$(printf '%s\n' "$record" | sed -n '1p')"
 if [ "$first" = "bot-instructions: source=$(bi_real "$repo")" ]; then
@@ -97,9 +97,9 @@ spec_dir="$BI_TMP/spec-value-empty"
 rm -rf -- "${spec_dir:?}"
 mkdir -p "$spec_dir/schemas"
 printf -- '# no doctrine\n' > "$spec_dir/SKILL.md"
-cp "$BI_ROOT/skills/github-repository-settings/schemas/renders.md" "$spec_dir/schemas/renders.md"
+cp "$BI_ROOT/skills/bot-instructions/schemas/renders.md" "$spec_dir/schemas/renders.md"
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main check --repo "$spec_repo" --spec "$spec_dir" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'the spec record names the spec root, not the repository' \
@@ -107,7 +107,7 @@ exact 'the spec record names the spec root, not the repository' \
 
 # usage: argparse exits before the handlers, so its own record is asserted.
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main bogus ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'an unknown verb refuses with the usage record naming it' \
@@ -115,7 +115,7 @@ exact 'an unknown verb refuses with the usage record naming it' \
 
 # usage: the flag-misuse branch, whose value is the flag.
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main render --staged --repo "$spec_repo" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'flag misuse refuses with the usage record naming the flag' \
@@ -125,7 +125,7 @@ exact 'flag misuse refuses with the usage record naming the flag' \
 drift_repo="$(bi_rendered_repo exit-findings-count)" || exit 1
 printf '\nstale\n' >> "$drift_repo/.github/copilot-instructions.md"
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main check --repo "$drift_repo" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'the findings record carries the count and exits 1' \
@@ -134,7 +134,7 @@ exact 'the findings record carries the count and exits 1' \
 # The parser names the arguments it was given, not the process's first one:
 # a bad flag after a good verb must not point at the verb.
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main check --bogus ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'the usage record names the arguments the parse was given' \
@@ -147,9 +147,9 @@ badspec="$BI_TMP/spec-not-utf8"
 rm -rf -- "${badspec:?}"
 mkdir -p "$badspec/schemas"
 printf 'metadata\xff\xfe\n' > "$badspec/SKILL.md"
-cp "$BI_ROOT/skills/github-repository-settings/schemas/renders.md" "$badspec/schemas/renders.md"
+cp "$BI_ROOT/skills/bot-instructions/schemas/renders.md" "$badspec/schemas/renders.md"
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main check --repo "$badspec_repo" --spec "$badspec" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'a spec copy that will not decode names the spec copy, not the repository' \
@@ -157,7 +157,7 @@ exact 'a spec copy that will not decode names the spec copy, not the repository'
 
 # The other flag refusal, which only a prose assertion covered.
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main check --dry-run --repo "$spec_repo" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'the other flag refusal names its own flag' \
@@ -165,7 +165,7 @@ exact 'the other flag refusal names its own flag' \
 
 # Discovery's listing flag on a writing verb refuses before the verb runs.
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main adopt --discover --repo "$spec_repo" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'adopt --discover refuses with the usage record naming the flag' \
@@ -181,9 +181,9 @@ mkdir -p "$badblock/schemas"
 # inside the block, so the refusal never sees it. This one stays in the body.
 printf -- '## Doctrine\n\n### one\n\ntext\n\n#### a heading inside the block\n' \
   > "$badblock/SKILL.md"
-cp "$BI_ROOT/skills/github-repository-settings/schemas/renders.md" "$badblock/schemas/renders.md"
+cp "$BI_ROOT/skills/bot-instructions/schemas/renders.md" "$badblock/schemas/renders.md"
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main check --repo "$spec_repo" --spec "$badblock" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'a doctrine content refusal names the spec copy under the input key' \
@@ -194,7 +194,7 @@ exact 'a doctrine content refusal names the spec copy under the input key' \
 owned_repo="$(bi_rendered_repo exit-owned-region)" || exit 1
 printf 'the repo wrote this itself\n' > "$owned_repo/.github/copilot-instructions.md"
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main render --repo "$owned_repo" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'a file the repo owns refuses the render under the render key' \
@@ -202,7 +202,7 @@ exact 'a file the repo owns refuses the render under the render key' \
 
 # The launcher's two runtime refusals, which no case reached before. Each runs
 # the launcher with a PATH that produces the condition.
-launcher="$BI_ROOT/skills/github-repository-settings/scripts/bot-instructions"
+launcher="$BI_ROOT/skills/bot-instructions/scripts/bot-instructions"
 emptybin="$BI_TMP/no-python-bin"
 rm -rf -- "${emptybin:?}"
 mkdir -p "$emptybin"
@@ -234,7 +234,7 @@ exact 'an interpreter without tomllib refuses naming the version it found' \
 # raising something outside the package's error family reaches the last
 # handler, and the traceback still prints.
 repo="$(bi_rendered_repo exit-crash)" || exit 1
-crash_out="$(cd "$BI_ROOT/skills/github-repository-settings/scripts" && python3 - "$repo" <<'PY' 2>&1
+crash_out="$(cd "$BI_ROOT/skills/bot-instructions/scripts" && python3 - "$repo" <<'PY' 2>&1
 import sys
 sys.path.insert(0, ".")
 from lib import cli, tree
@@ -271,7 +271,7 @@ for pair in "zero:0" "two:2"; do
   snapshot="${pair%%:*}"
   want="${pair##*:}"
   status=0
-  out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+  out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
     && python3 -m lib.main region-bounds --input "$bounds_dir/$snapshot.md" ) 2>&1 >/dev/null )" || status=$?
   bi_record "$out"
   exact "a snapshot with $want owned headings refuses under the region-input key" \
@@ -281,7 +281,7 @@ done
 # An input the verb cannot read: the host wrote the copy, so this is the
 # tool's own failure and not a violation in anyone's tree.
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main region-bounds --input "$bounds_dir/absent.md" ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'an unreadable region input refuses under the region-input key' \
@@ -290,7 +290,7 @@ exact 'an unreadable region input refuses under the region-input key' \
 # The verb without its one required argument. Argparse owns this record, so
 # its value is the arguments the parse was given.
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main region-bounds ) 2>&1 >/dev/null )" || status=$?
 bi_record "$out"
 exact 'region-bounds without --input refuses under the usage key' \
@@ -299,7 +299,7 @@ exact 'region-bounds without --input refuses under the usage key' \
 # and exits 0, so the three refusals above are a deviation from a working
 # verb rather than a verb that never answers.
 status=0
-out="$( ( cd "$BI_ROOT/skills/github-repository-settings/scripts" \
+out="$( ( cd "$BI_ROOT/skills/bot-instructions/scripts" \
   && python3 -m lib.main region-bounds --input "$bounds_dir/one.md" ) 2>/dev/null )" || status=$?
 tab="$(printf '\t')"
 if [ "$status" -eq 0 ] && [ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ] \

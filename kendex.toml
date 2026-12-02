@@ -47,6 +47,9 @@ skills = [
   "review-gate",
   "harness-ci",
   "change-scope",
+  # Kept until the bot-instructions retirement (KEN-2362 proposal c28ea5bc),
+  # so installs that hold it through this bundle keep rendering.
+  "bot-instructions",
   "github-repository-settings",
   "second-opinion",
   "code-quality",

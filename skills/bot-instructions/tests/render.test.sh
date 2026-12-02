@@ -63,7 +63,7 @@ Second repository rule.
 TOML
 bi_must_adopt --repo "$appended" || exit 1
 bi_must render --repo "$appended" || exit 1
-if python3 -B - "$BI_ROOT/skills/github-repository-settings" "$appended" <<'PY'; then
+if python3 -B - "$BI_ROOT/skills/bot-instructions" "$appended" <<'PY'; then
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1] + "/scripts")
@@ -101,7 +101,7 @@ done
 # though the canonical TOML declares none of them. The expected set is read
 # off the spec copy, floored at one and required to hold `docs-architecture`, so an
 # emptied section fails as a broken fixture rather than passing as no work.
-if python3 -B - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PY'; then
+if python3 -B - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PY'; then
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1] + "/scripts")
@@ -137,7 +137,7 @@ A repo's own plan rules.
 """
 TOML
 if bi_must render --repo "$override"; then
-  if python3 -B - "$BI_ROOT/skills/github-repository-settings" "$override" <<'PY'; then
+  if python3 -B - "$BI_ROOT/skills/bot-instructions" "$override" <<'PY'; then
 from pathlib import Path
 import sys
 
@@ -295,7 +295,7 @@ git -C "$repo" checkout -- kendex.toml
 # an operator names are resolved once at startup.
 link="$BI_TMP/spec-link"
 rm -f "$link"
-ln -s "$BI_ROOT/skills/github-repository-settings" "$link"
+ln -s "$BI_ROOT/skills/bot-instructions" "$link"
 expect_green "--spec through a symlink to the package resolves" \
   check --repo "$repo" --spec "$link"
 repo_link="$BI_TMP/repo-link"
@@ -311,7 +311,7 @@ expect_green "--repo through a symlink to the repository resolves" check --repo 
 # because a shell cannot land a write inside another process's write phase on
 # demand.
 window="$(bi_rendered_repo write-window)" || exit 1
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$window" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$window" <<'PROBE'; then
 import os, sys
 PKG, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))
@@ -426,7 +426,7 @@ SURFACE
 } > "$fenced/kendex.toml"
 bi_must_adopt --repo "$fenced" || exit 1
 bi_must render --repo "$fenced" || exit 1
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$fenced" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$fenced" <<'PROBE'; then
 import os, sys
 PKG, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))
@@ -477,7 +477,7 @@ fi
 # The region ends at a setext heading's TEXT, not its underline. A terminator
 # that reads only `#` headings runs the owned span through the repo's own
 # section, and the splice then deletes it.
-if python3 - "$BI_ROOT/skills/github-repository-settings" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" <<'PROBE'; then
 import sys
 sys.path.insert(0, sys.argv[1] + "/scripts")
 from lib import render
@@ -564,7 +564,7 @@ fi
 # input list's one repo-derived member, and drives `cli.main` so it asserts on
 # what the run PRINTS: the refusal has to reach the operator attributed to the
 # validator that owns the injected source, not to `kendex.toml`.
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PROBE'; then
 import contextlib, io, os, sys
 PKG, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))
@@ -621,7 +621,7 @@ git -C "$repo" add -A >/dev/null 2>&1
 # one and the count would prove nothing.
 bi_must render --repo "$repo" || exit 1
 bi_commit "$repo"
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PROBE'; then
 import contextlib, io, os, sys
 PKG, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))
@@ -660,7 +660,7 @@ for f in .coderabbit.yaml .pr_agent.toml best_practices.md REVIEW.md; do
   printf 'the repo wrote this\n' > "$repo/$f"
 done
 git -C "$repo" add -A >/dev/null 2>&1
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PROBE'; then
 import os, sys
 PKG, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))

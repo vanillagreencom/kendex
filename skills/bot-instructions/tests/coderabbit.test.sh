@@ -106,7 +106,7 @@ PY
 bi_run render --repo "$repo"
 if [ "$bi_status" -ne 0 ]; then
   bad 'a schema object with no defaults beneath it blocks nothing' "$bi_out"
-elif python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PROBE'; then
+elif python3 - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PROBE'; then
 import os, sys
 sys.path.insert(0, os.path.join(sys.argv[1], "scripts"))
 from lib import run, tree
@@ -146,7 +146,7 @@ PY
 bi_run render --repo "$repo"
 if [ "$bi_status" -ne 0 ]; then
   bad 'an object default merges with the values its properties walk produces' "$bi_out"
-elif python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PROBE'; then
+elif python3 - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PROBE'; then
 import os, sys
 sys.path.insert(0, os.path.join(sys.argv[1], "scripts"))
 from lib import run, tree
@@ -184,7 +184,7 @@ PY
 bi_run render --repo "$repo"
 if [ "$bi_status" -ne 0 ]; then
   bad 'an object with its own default and defaultless children renders that default' "$bi_out"
-elif python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PROBE'; then
+elif python3 - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PROBE'; then
 import os, sys
 sys.path.insert(0, os.path.join(sys.argv[1], "scripts"))
 from lib import run, tree

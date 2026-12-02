@@ -118,8 +118,10 @@ Options: --repo PATH, --dry-run, --discover, --json, --help
 region-bounds forwards --input PATH to the shared library without repository settings.
 The bot-instructions library owns render, preview and check semantics.
 Exit codes: 0 clean or review mode unset, 1 findings, 2 could not complete.
-When review mode is unset, check exits 0 with empty stdout.
-Its first stderr line is github-repository-settings: not-adopted=unset.
+When review mode is unset and an installed bot-instructions package stands
+beside this one, render, setup-install and check run its full output.
+Otherwise check exits 0 with empty stdout, and its first stderr line is
+github-repository-settings: not-adopted=unset.
 A completed check --json emits a report even when it verifies zero whole files.
 EOF
 }
@@ -189,15 +191,25 @@ if [ "$staged" = true ]; then
   rg_settings_index_sources "$staged_settings" || exit 2
 fi
 review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
+# A consumer that has not chosen a mode keeps the standalone package's full
+# output while that package stands beside this one. Its retirement (KEN-2362
+# proposal c28ea5bc) removes this route together with the package.
+standalone="$script_dir/../../bot-instructions/scripts/bot-instructions"
 case "$verb:$review" in
   *:off) mode=(--output local) ;;
   *:on) mode=(--output full) ;;
-  check:)
-    printf '%s\n' 'github-repository-settings: not-adopted=unset' \
-      'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
-    exit 0
+  render:|setup-install:|check:)
+    if [ -x "$standalone" ]; then
+      library=$standalone
+      mode=()
+    elif [ "$verb" = check ]; then
+      printf '%s\n' 'github-repository-settings: not-adopted=unset' \
+        'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
+      exit 0
+    else
+      mode=(--require-output-mode)
+    fi
     ;;
-  render:|setup-install:) mode=(--require-output-mode) ;;
   *) fail setting GITHUB_STANDARD_BOT_REVIEW 'Choose off or on.' ;;
 esac
 # Core uses this installer for setup, ordinary render and one-run refresh.
@@ -209,5 +221,5 @@ if [ "$verb" = adopt ] && [ "$preview" = false ]; then
   [ "$status" -le 1 ] || exit "$status"
 fi
 status=0
-"$library" "${args[@]}" --repo "$PWD" "${mode[@]}" || status=$?
+"$library" "${args[@]}" --repo "$PWD" ${mode[@]+"${mode[@]}"} || status=$?
 exit "$status"

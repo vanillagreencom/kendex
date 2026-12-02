@@ -132,8 +132,8 @@ assert_class() { # LABEL EXPECTED ARGS...
 
 # An installed package layout under ROOT: change-scope's scripts and
 # references and harness-ci's scripts, copied, so a script standing there
-# resolves the same siblings the shipped one does. The sibling github-repository-settings
-# package is linked only where a case asks (`github-repository-settings`): the render
+# resolves the same siblings the shipped one does. The sibling bot-instructions
+# package is linked only where a case asks (`bot-instructions`): the render
 # proof hands it to the verifier. A case that needs a mutant writes its own
 # body over a path under the layout this prints.
 plant_layout() { # ROOT [bot-instructions] -> prints ROOT
@@ -141,9 +141,8 @@ plant_layout() { # ROOT [bot-instructions] -> prints ROOT
   cp -R "$CHANGE_SCOPE_PACKAGE/scripts" "$1/change-scope/scripts"
   cp -R "$CHANGE_SCOPE_PACKAGE/references" "$1/change-scope/references"
   cp -R "$HARNESS_CI_PACKAGE/scripts" "$1/harness-ci/scripts"
-  # Copy-free fixture for the released standalone checker route.
   [ "${2:-}" != bot-instructions ] ||
-    ln -s "$(cd "$BOT_INSTRUCTIONS_PACKAGE" && pwd)" "$1/bot-instructions"
+    ln -s "$(cd "$CHANGE_SCOPE_PACKAGE/../bot-instructions" && pwd)" "$1/bot-instructions"
   chmod +x "$1/change-scope/scripts/"* "$1/harness-ci/scripts/"*
   printf '%s' "$1"
 }

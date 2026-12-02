@@ -218,7 +218,7 @@ fi
 # Driven at the function, because no verb can call it wrongly and a caller
 # error is what this clause is about.
 repo="$(bi_new_repo adopt-replace-modes)"
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PROBE'; then
 import os, sys
 PKG, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))
@@ -247,7 +247,7 @@ fi
 # before it. Same process for the retry, because the temp name carries the pid
 # and a fresh process would not collide.
 repo="$(bi_rendered_repo write-failure)" || exit 1
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$repo" <<'PROBE'; then
 import os, sys
 PKG, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))

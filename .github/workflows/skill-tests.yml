@@ -355,7 +355,7 @@ jobs:
   # This repository is the package's source, so the candidate's own checker
   # judges the candidate's renders: a change to the renderer or the derivation
   # is judged by itself. The trusted default-branch checker is the consumer
-  # rule (../../skills/github-repository-settings/SKILL.md § A pull request changing its own review); here it
+  # rule (../../skills/bot-instructions/SKILL.md § A pull request changing its own review); here it
   # would report drift by construction on every such change. Code review covers the
   # checker; GitHub requires a current-head approval and resolved threads.
   bot-instructions:
@@ -431,7 +431,7 @@ jobs:
           echo "::notice title=secrets scan::$((SECONDS - start)) seconds, gitleaks install included"
           exit "$status"
       - id: bot-instructions-check
-        run: candidate/skills/github-repository-settings/scripts/bot-instructions check --repo candidate --spec candidate/skills/github-repository-settings
+        run: candidate/skills/bot-instructions/scripts/bot-instructions check --repo candidate --spec candidate/skills/bot-instructions
       # Independent branches can allocate the same decision ID. Check the
       # base branch's current tip, including after another branch lands while
       # this change waits in the queue.
@@ -1445,7 +1445,7 @@ jobs:
       # is tools/bash32-lint's NO_SCAN entry), so under Bash 3 its suites
       # cannot pass. The native eligibility owner excludes the reviewed
       # Bash 4 suites while retaining the runtime contract and unknown work.
-      - name: linear, review renderer and preflight suites
+      - name: linear, bot-instructions and preflight suites
         if: matrix.shard == 'linear'
         run: |
           set -u
@@ -1453,15 +1453,13 @@ jobs:
           linear=()
           bot=()
           preflight=()
-          kept="$(tools/ci-job-set --suite-list "$@" skills/github-repository-settings/tests/*.sh skills/preflight/tests/*.sh)"
+          kept="$(tools/ci-job-set --suite-list "$@" skills/bot-instructions/tests/*.sh skills/preflight/tests/*.sh)"
           for t in $kept; do
             case "$t" in skills/linear/tests/must-fail-controls.sh) continue ;; esac
             base="${t##*/}"
             case "$t" in
               skills/linear/*) linear+=("=${base%.sh}") ;;
-              skills/github-repository-settings/*)
-                owner="$(tools/ci-job-set --suite-shards "$t")" || exit 1
-                [ "$owner" != linear ] || bot+=("=${base%.sh}") ;;
+              skills/bot-instructions/*) bot+=("=${base%.sh}") ;;
               skills/preflight/*) preflight+=("=${base%.sh}") ;;
             esac
           done
@@ -1471,7 +1469,7 @@ jobs:
           # These parent deadlines distinguish bounded reads and matching from hangs.
           bash skills/orch/tests/run-all.sh \
             --battery skills/linear/tests --alone mutation-isolation.test --alone interrupt.test \
-            --battery skills/github-repository-settings/tests --alone fsutil.test --alone globs.test \
+            --battery skills/bot-instructions/tests --alone fsutil.test --alone globs.test \
             --battery skills/preflight/tests ${linear[@]+"${linear[@]}"} ${bot[@]+"${bot[@]}"} ${preflight[@]+"${preflight[@]}"} || fail=1
           exit "$fail"
       # ---- shard: linear-controls: the linear control battery, which the
@@ -1718,16 +1716,8 @@ jobs:
               review-gate) needle="skills/$x/tests/*.test.sh" ;;
               github | slack | mailbox | orch) needle="--battery skills/$x/tests" ;;
               jarvis) [ -n "${RUN_ALL_NATIVE_CONTRACTS:-}" ] || needle="skills/$x/tests/*.sh" ;;
-              commit-guards | linear | preflight | worktree)
+              commit-guards | linear | bot-instructions | preflight | worktree)
                 needle="skills/$x/tests/*.sh" ;;
-              github-repository-settings)
-                unclaimed=()
-                for t in "${suites[@]}"; do
-                  owner="$(tools/ci-job-set --suite-shards "$t")" || exit 1
-                  [ "$owner" != rest ] || unclaimed+=("$t")
-                done
-                [ "${#unclaimed[@]}" -gt 0 ] || continue
-                suites=("${unclaimed[@]}") ;;
               *) needle="" ;;
             esac
             if [ -n "$needle" ]; then

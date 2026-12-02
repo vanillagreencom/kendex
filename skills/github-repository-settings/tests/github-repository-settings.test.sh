@@ -331,6 +331,47 @@ def settings(root):
             assert snapshot(broken) == before
 
 
+def standalone(root):
+    # Expected bytes and reports come from executing the standalone package
+    # directly, independent of the wrapper's routing.
+    for verb, review in (("render", None), ("render", ""), ("setup-install", None)):
+        sample = fixture(f"{root.name}-{verb}-{review}")
+        shutil.copytree(skills / "bot-instructions", sample / "catalog/bot-instructions",
+                        ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        legacy = sample / "catalog/bot-instructions/scripts/bot-instructions"
+
+        def direct(*args):
+            return subprocess.run([str(legacy), *args, "--repo", str(sample)],
+                                  cwd=scratch, env=environment, text=True, capture_output=True)
+
+        result = invoke(sample, verb, setting=review)
+        assert result.returncode == 0, (verb, review, result)
+        assert (sample / ".github/copilot-instructions.md").is_file(), (verb, review)
+        produced = snapshot(sample)
+        again = direct("render")
+        assert again.returncode == 0 and snapshot(sample) == produced, (verb, review, again)
+        subprocess.run(["git", "-C", str(sample), "add", "-A"], env=environment, check=True)
+        for stale in (False, True):
+            if stale:
+                copilot = sample / ".github/copilot-instructions.md"
+                copilot.write_bytes(copilot.read_bytes() + b"\nHand edit.\n")
+                subprocess.run(["git", "-C", str(sample), "add", "-A"], env=environment, check=True)
+            for args in ((), ("--staged",)):
+                result = invoke(sample, "check", "--json", *args, setting=review)
+                expected = direct("check", "--json", *args)
+                assert result.returncode == expected.returncode == (1 if stale else 0), (args, result, expected)
+                assert result.stdout == expected.stdout, (args, result, expected)
+        before = snapshot(sample)
+        result = invoke(sample, "adopt", "--dry-run", setting=review)
+        assert result.returncode == 2 and "setting=GITHUB_STANDARD_BOT_REVIEW\n" in result.stderr, result
+        assert snapshot(sample) == before
+        (sample / ".git/kendex/armed/github-repository-settings/-record").unlink()
+        before = snapshot(sample)
+        result = invoke(sample, "render", setting=review)
+        assert result.returncode == 2 and "not-set-up=github-repository-settings" in result.stderr, result
+        assert snapshot(sample) == before
+
+
 def write_boundary(root):
     record = root / ".git/kendex/armed/github-repository-settings/-record"
     record.unlink()
@@ -668,8 +709,10 @@ macroscope = false
     assert before.count(b"## Other rules") == 1
     agents.write_bytes(before.replace(b"## Other rules", b"Marked personal edit.\n\n## Other rules"))
     before_failure = review_files()
-    # An absent choice must refuse before any installer write, independently
-    # of core's later recovery rendering.
+    # An invalid choice must refuse before any installer write, independently
+    # of core's later recovery rendering. An absent one renders through the
+    # standalone package installed beside this one.
+    (root / "kendex.settings.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "invalid"\n')
     refused = subprocess.run([bash, str(catalog / "github-repository-settings/scripts/github-repository-settings"),
                               "setup-install", "--repo", str(root)],
                              env=env, capture_output=True, text=True)
@@ -695,7 +738,7 @@ contracts = {"arming-states": arming_states,
              "automatic-render": automatic_render, "region-bounds": region_bounds,
              "core-cleanup": core_cleanup, "write-boundary": write_boundary, "retirement": retirement, "preview": preview, "symlink": symlink, "selection": selection,
              "equality": equality, "checking": checking, "adoption": adoption,
-             "staged": staged, "settings": settings}
+             "staged": staged, "settings": settings, "standalone": standalone}
 completed = 0
 for name, contract in contracts.items():
     contract(fixture(name))

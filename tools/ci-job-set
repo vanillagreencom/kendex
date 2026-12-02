@@ -325,7 +325,7 @@ fi
 
 # --suite-kendex OS PATH [ORCH_SHARD] reports checkout or none for one suite.
 # The shared suite runner supplies orch's owning shard from shard_of.
-# --suite-shards PATH prints the shards that run the suite, on one
+# --suite-shards PATH prints the shards that run one suite's package, on one
 # line, space-separated, and an empty line where no shard runs it. tools/guard's
 # scoped selection reads it to keep seeding the suites CI does not run.
 suite_path="" suite_os="" suite_shard="" suite_query=""
@@ -653,7 +653,7 @@ runtime_publish() {
 # selected. Status 1 is a suite list that could not be read or a run-all.sh
 # that could not place orch's suites.
 suite_map() {
-  local suites suite rows orch os runner placed package shard
+  local suites suite orch os runner placed package shard
   suites="$(universe)" || return 1
   orch="$(printf '%s\n' "$suites" | awk '/^skills\/orch\/tests\//')" || return 1
   for os in Linux macOS; do
@@ -663,16 +663,21 @@ suite_map() {
     placed="$(orch_placement "$os" "$orch")" || return 1
     printf '%s\n' "$placed" | awk -v runner="$runner" 'NF == 2 { print runner "\t" $1 "\t" $2 }' || return 1
   done
-  rows="$(awk "$PACKAGE_AWK" <<<"$suites")" || return 1
-  while IFS=' ' read -r package suite; do
+  while IFS= read -r suite; do
     case "$suite" in "" | skills/orch/tests/*) continue ;; esac
+    case "$suite" in
+      skills/*) package="${suite#skills/}"; package="skills/${package%%/*}" ;;
+      *) package="${suite%%/*}" ;;
+    esac
     want=" "
-    want_package "$package" "$suite"
+    suite_path=$suite
+    want_package "$package"
     for shard in $want; do
       printf 'ubuntu-latest\t%s\t%s\n' "$shard" "$suite"
       case " $MACOS_SHARDS " in *" $shard "*) printf 'macos-latest\t%s\t%s\n' "$shard" "$suite" ;; esac
     done
-  done <<<"$rows"
+  done <<<"$suites"
+  suite_path=""
 }
 
 # The push range's start, in PREVIOUS_PUSH: the nearest first-parent
@@ -1509,7 +1514,9 @@ reads() { # DOCS
 # The one mapping from a tracked file to the package a shard runs it in:
 # `skills/<name>` for its scripts/ and tests/, `refresh`, `tools`, `hooks`,
 # and `pi-extensions/pi-claude-bridge` or `pi-extensions` for a Pi package;
-# a skill's tests/rust/ file is no shell suite's. Print `<package> <path>`.
+# a skill's tests/rust/ file is no shell suite's. mode=path prints each file
+# that has one, mode=package its `<package> <how>`, <how> `suite` under a
+# tests/ directory or in a Pi package and `script` elsewhere.
 PACKAGE_AWK='
   /^skills\/[^\/]+\/(scripts|tests)\// { split($0, part, "/"); package = "skills/" part[2] }
   /^refresh\// { package = "refresh" }
@@ -1519,7 +1526,8 @@ PACKAGE_AWK='
   /^pi-extensions\/pi-claude-bridge\// { package = "pi-extensions/pi-claude-bridge" }
   /^skills\/[^\/]+\/tests\/rust\// { package = "" }
   package == "" { next }
-  { print package " " $0; package = "" }
+  mode == "path" { print; package = ""; next }
+  { print package " " (($0 ~ /\/tests\// || package ~ /^pi-extensions/) ? "suite" : "script"); package = "" }
 '
 
 # The shards the changed paths select, gathered into `want` as a
@@ -1539,13 +1547,8 @@ want_shard() { # SHARD...
 # every skill's suites no other step claims, so a skill named here by no arm
 # is its. tools/tests/orch-shard-partition.test.sh holds this table to those
 # steps, suite by suite.
-want_package() { # PACKAGE SUITE [reach]
-  local suite="$2" candidate
-  # Reach keeps the existing package-wide selection unless the merged review
-  # package needs an individual suite to distinguish linear from rest.
-  if [ "${3:-}" = reach ] && [ "$1" != skills/github-repository-settings ]; then
-    suite=''
-  fi
+want_package() { # PACKAGE
+  local suite
   case "$1" in
     skills/orch)
       # shellcheck disable=SC2086 # the list is a word list
@@ -1553,19 +1556,11 @@ want_package() { # PACKAGE SUITE [reach]
       else want_shard $ORCH_SHARDS; fi ;;
     skills/github) want_shard rest ;;
     skills/review-gate | refresh)
-      if [ -n "$suite" ]; then want_shard "${1#skills/}"
+      if [ -n "$suite_path" ]; then want_shard "${1#skills/}"
       else want_shard review-gate refresh; fi ;;
     skills/commit-guards) want_shard guards-commit guards-commit-tail guards-hooks guards-hooks-tail ;;
     skills/linear) want_shard linear linear-controls ;;
-    skills/preflight) want_shard linear ;;
-    skills/github-repository-settings)
-      # Keep the settings suites with the existing checkout-kendex build.
-      # The renderer battery uses Python and stays on linear.
-      case "$suite" in
-        */github-repository-settings.test.sh | */validate-standard.test.sh) want_shard rest ;;
-        "") want_shard linear rest ;;
-        *) want_shard linear ;;
-      esac ;;
+    skills/bot-instructions | skills/preflight) want_shard linear ;;
     skills/worktree) want_shard worktree worktree-restack ;;
     # macOS runs no `jarvis` leg: `rest` keeps the family there, less the
     # session and succession suites `guards-hooks` and `guards-tools` run and
@@ -1575,9 +1570,9 @@ want_package() { # PACKAGE SUITE [reach]
     skills/mailbox) want_shard mailbox ;;
     skills/deep-research)
       want_shard node
-      for candidate in ${suite:-skills/deep-research/tests/*.sh}; do
-        case "$candidate" in *.sh) ;; *) continue ;; esac
-        [ ! -f "$candidate" ] || { want_shard rest; break; }
+      for suite in ${suite_path:-skills/deep-research/tests/*.sh}; do
+        case "$suite" in *.sh) ;; *) continue ;; esac
+        [ ! -f "$suite" ] || { want_shard rest; break; }
       done ;;
     skills/*) want_shard rest ;;
     tools) want_shard guards-tools guards-tools-tail ;;
@@ -1589,9 +1584,9 @@ want_package() { # PACKAGE SUITE [reach]
 
 if [ -n "$suite_path" ]; then
   package=""
-  package="$(awk "$PACKAGE_AWK" <<<"$suite_path")" ||
+  package="$(printf '%s\n' "$suite_path" | awk -v mode=package "$PACKAGE_AWK")" ||
     die suite-package-unread "the suite path could not be mapped to its package"
-  [ -z "$package" ] || want_package "${package%% *}" "$suite_path"
+  [ -z "$package" ] || want_package "${package% *}"
   if [ "$suite_query" = shards ]; then
     want=${want# }
     printf '%s\n' "${want% }"
@@ -1774,11 +1769,10 @@ project() {
   done
   # One mapping over every other suite: PACKAGE_AWK prints a line for each
   # suite that has a package, in order.
-  packages="$(awk "$PACKAGE_AWK" <<<"$other")" ||
+  packages="$(printf '%s' "$other" | awk -v mode=package "$PACKAGE_AWK")" ||
     die suite-package-unread "the reached suites could not be mapped to their packages"
-  while read -r package suite; do
-    case "$suite" in */) suite='' ;; esac
-    [ -z "$package" ] || want_package "$package" "$suite" reach
+  while read -r package _; do
+    [ -z "$package" ] || want_package "$package"
   done <<<"$packages"
   [ -n "$orch" ] || return 0
   for os in Linux macOS; do
@@ -1817,7 +1811,7 @@ kept_replacements() { # KEPT
 # those a shard selected whole runs. The two lists are separated by a blank.
 # DOCS is select_row's docs verdict.
 select_shards() { # BUILD(true|false) DOCS(true|false)
-  local build="$1" docs="$2" path list="" shard kept="$REACH_SUITES" whole="" suite need="" orch_map="" orch package suite_shards os skipped suites rows replacements
+  local build="$1" docs="$2" path list="" shard kept="$REACH_SUITES" whole="" suite need="" orch_map="" orch package suite_shards os skipped suites replacements
   local everything="$ALL_SHARDS"
   # The rest of .github/ selects every shard for its workflow inputs; its
   # Markdown is no suite's input the reach misses.
@@ -1881,8 +1875,7 @@ $replacements"
       done ;;
   esac
   skipped=""
-  rows="$(awk "$PACKAGE_AWK" <<<"$suites")" || return 1
-  while IFS=' ' read -r package suite; do
+  while IFS= read -r suite; do
     [ -n "$suite" ] || continue
     case $'\n'"$kept"$'\n' in *$'\n'"$suite"$'\n'*) continue ;; esac
     if [ -n "$need" ]; then
@@ -1890,8 +1883,12 @@ $replacements"
         skills/orch/tests/*)
           suite_shards=" $(printf '%s' "$orch_map" | awk -v suite="$suite" '$2 == suite { printf "%s ", $1 }')" || return 1 ;;
         *)
+          case "$suite" in
+            skills/*) package="${suite#skills/}"; package="skills/${package%%/*}" ;;
+            *) package="${suite%%/*}" ;;
+          esac
           want=" "
-          want_package "$package" "$suite" reach
+          want_package "$package"
           suite_shards=$want ;;
       esac
       for shard in $need; do
@@ -1899,7 +1896,7 @@ $replacements"
       done
     fi
     skipped="$skipped,\"$suite\""
-  done <<<"$rows"
+  done <<<"$suites"
   printf '[%s] [%s]' "${list#,}" "${skipped#,}"
 }
 

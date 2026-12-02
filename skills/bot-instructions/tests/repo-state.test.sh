@@ -153,7 +153,7 @@ expect_red drift 'a quoted marker below the canonical position confers no owners
   check --repo "$repo"
 expect_message "run \`adopt\` to take it over" \
   'and render refuses to replace such a file' \
-  render --repo "$repo" --spec "$BI_ROOT/skills/github-repository-settings"
+  render --repo "$repo" --spec "$BI_ROOT/skills/bot-instructions"
 
 # --- drift ------------------------------------------------------------------
 repo="$(bi_rendered_repo drift-edit)" || exit 1
@@ -164,7 +164,7 @@ repo="$(bi_rendered_repo drift-edit)" || exit 1
 printf '\n# hand edit\n' >> "$repo/.pr_agent.toml"
 expect_red drift 'a hand edit to a generated file' check --repo "$repo"
 
-remedy="  remedy: run \`$BI_ROOT/skills/github-repository-settings/scripts/bot-instructions render\`, then stage every file it changes"
+remedy="  remedy: run \`$BI_ROOT/skills/bot-instructions/scripts/bot-instructions render\`, then stage every file it changes"
 after_drift=false
 while IFS= read -r line; do
   if [ "$after_drift" = true ]; then
@@ -278,12 +278,12 @@ quoted() {
   body="${body//@TOKEN@/$(python3 -c 'import sys
 sys.path.insert(0, sys.argv[1] + "/scripts")
 from lib.constants import MARKER_TOKEN
-print(MARKER_TOKEN)' "$BI_ROOT/skills/github-repository-settings")}"
+print(MARKER_TOKEN)' "$BI_ROOT/skills/bot-instructions")}"
   printf '%s' "$body" > "$repo/$path"
   printf '%s' "$body" > "$BI_TMP/quoted-$1.expected"
   git -C "$repo" add -A >/dev/null 2>&1
   expect_message "run \`adopt\` to take it over" "$label" \
-    render --repo "$repo" --spec "$BI_ROOT/skills/github-repository-settings"
+    render --repo "$repo" --spec "$BI_ROOT/skills/bot-instructions"
   # `cmp`, not `$(cat ...)`: command substitution strips trailing newlines
   # from both sides, and the bytes are the whole point here.
   if cmp -s "$repo/$path" "$BI_TMP/quoted-$1.expected"; then
@@ -385,7 +385,7 @@ expect_red orphan 'a hash-marked render copied to an html-comment path is an orp
 if [ "$(id -u)" -eq 0 ]; then
   bad 'an unreadable scanned tree raises rather than reading as empty' \
     'run as root: a mode-000 directory is readable, so this probe cannot run'
-elif python3 - "$BI_ROOT/skills/github-repository-settings" "$BI_TMP" <<'PROBE'; then
+elif python3 - "$BI_ROOT/skills/bot-instructions" "$BI_TMP" <<'PROBE'; then
 import os, sys, tempfile
 sys.path.insert(0, sys.argv[1] + "/scripts")
 from lib import fsutil

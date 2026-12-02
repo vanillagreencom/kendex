@@ -7,7 +7,7 @@
 export MSYS=winsymlinks:nativestrict
 
 repo="$(bi_new_repo output-mode)" || exit 1
-if python3 -B - "$BI_ROOT/skills/github-repository-settings" "$repo" "$BI_TMP" <<'PY'
+if python3 -B - "$BI_ROOT/skills/bot-instructions" "$repo" "$BI_TMP" <<'PY'
 import json
 import re
 import shlex
@@ -290,8 +290,8 @@ for name, file, old, new, contract in (
      "return Doctrine(blocks, routing, positions, surfaces, skill_rel)",
      'return Doctrine(blocks, routing, positions, surfaces, skill_rel.removesuffix(".disabled"))', "filename"),
     ("index-filename-mutant", "scripts/lib/cli.py",
-     "if staged:\n        inside = os.path.relpath(spec_root, repo)",
-     "if False and staged:\n        inside = os.path.relpath(spec_root, repo)", "filename"),
+     "if staged and inside.split(os.sep)[0] != os.pardir:",
+     "if False and staged and inside.split(os.sep)[0] != os.pardir:", "filename"),
     ("parent-mutant", "scripts/lib/cli.py",
      "candidate = os.path.join(os.path.realpath(os.path.dirname(candidate)), os.path.basename(candidate))",
      "candidate = os.path.abspath(candidate)", "parent"),

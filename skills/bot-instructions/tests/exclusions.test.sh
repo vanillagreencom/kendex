@@ -351,7 +351,7 @@ expect_red exclusion-consistency \
   'a harness subdirectory name outside the glob dialect' render --dry-run --repo "$repo"
 
 # The engine writes a mixed inventory when it adopts a workflow template.
-if env PYTHONDONTWRITEBYTECODE=1 python3 - "$BI_ROOT/skills/github-repository-settings/scripts" <<'PYTEST'
+if env PYTHONDONTWRITEBYTECODE=1 python3 - "$BI_ROOT/skills/bot-instructions/scripts" <<'PYTEST'
 import json
 import sys
 from pathlib import Path

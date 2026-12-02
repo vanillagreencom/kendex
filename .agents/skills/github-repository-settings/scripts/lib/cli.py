@@ -79,7 +79,8 @@ def parser():
         "--spec",
         default=None,
         help="a copy of this package to read doctrine and the routing table from. "
-             "Defaults to the running copy.",
+             "Defaults to the running copy. In CI, point the trusted default-branch "
+             "checkout at the pull request's tree with this.",
     )
     p.add_argument(
         "--staged",

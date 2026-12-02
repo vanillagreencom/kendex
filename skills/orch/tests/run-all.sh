@@ -230,8 +230,8 @@ ALONE+=(
   hooks/tests/lane-mail-usage.test                      # the pending-reading row's real hook wait
   skills/linear/tests/mutation-isolation.test           # a fixture's short cap
   skills/linear/tests/interrupt.test                    # a real signal window
-  skills/github-repository-settings/tests/fsutil.test             # parent deadlines on bounded reads
-  skills/github-repository-settings/tests/globs.test              # parent deadlines on matching
+  skills/bot-instructions/tests/fsutil.test             # parent deadlines on bounded reads
+  skills/bot-instructions/tests/globs.test              # parent deadlines on matching
   skills/worktree/tests/worktree_session_guard_lifecycle # the held mutex before the outer timeout
   skills/slack/tests/mailbox.test
   skills/slack/tests/reload.test

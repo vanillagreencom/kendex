@@ -55,7 +55,7 @@ vector() {
   git -C "$work" ls-files -- ":(glob)$pattern" >/dev/null 2>&1 || refused=1
   mine="$(python3 - "$work" "$pattern" <<'PY'
 import subprocess, sys, os
-sys.path.insert(0, os.path.join(os.environ["BI_ROOT"], "skills/github-repository-settings/scripts"))
+sys.path.insert(0, os.path.join(os.environ["BI_ROOT"], "skills/bot-instructions/scripts"))
 from lib import globs
 work, pattern = sys.argv[1], sys.argv[2]
 tracked = subprocess.run(["git", "-C", work, "ls-files", "-z"], capture_output=True)
@@ -122,7 +122,7 @@ before=$((BI_PASS + BI_FAIL))
 for bad_pattern in '{a,ab}/**' '@(a|ab)/**' 'a,b' 'a#b' 'a!b' 'a"b'; do
   if python3 -c "
 import sys, os
-sys.path.insert(0, os.path.join(os.environ['BI_ROOT'], 'skills/github-repository-settings/scripts'))
+sys.path.insert(0, os.path.join(os.environ['BI_ROOT'], 'skills/bot-instructions/scripts'))
 from lib import globs
 from lib.errors import InputError
 try:
@@ -143,7 +143,7 @@ floor "$before" 'the refused-pattern table'
 # clause that runs this once per tracked path. Consecutive runs collapse to
 # one, which is a rewrite of the pattern and not of its meaning, so this is
 # two assertions — the results are unchanged, and the cost is bounded.
-if python3 - "$BI_ROOT/skills/github-repository-settings" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" <<'PROBE'; then
 import os, sys
 sys.path.insert(0, os.path.join(sys.argv[1], "scripts"))
 from lib import globs

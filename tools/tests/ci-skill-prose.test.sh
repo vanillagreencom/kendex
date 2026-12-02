@@ -33,7 +33,7 @@ checkout_rows() {
     check "merge group skipped checkout suites for $path" "$checkout" "$(checkout_suites_skipped <<<"$skips")"
   done <<'ROWS'
 ui/src/index.css|kendex-cli|4
-skills/github-repository-settings/tests/fixtures/canonical.toml|kendex-core|4
+skills/bot-instructions/tests/fixtures/canonical.toml|kendex-core|4
 crates/core/src/author/assets/mit.txt||0
 ROWS
 }

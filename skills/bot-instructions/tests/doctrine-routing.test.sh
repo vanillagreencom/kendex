@@ -10,7 +10,7 @@
 . "$(dirname "$0")/lib/harness.sh"
 
 repo="$(bi_rendered_repo routing)" || exit 1
-PKG="$BI_ROOT/skills/github-repository-settings"
+PKG="$BI_ROOT/skills/bot-instructions"
 
 # A spec copy is `SKILL.md` plus `schemas/renders.md`, and one flag names both
 # because the table's rows name the blocks the other file defines.
@@ -202,7 +202,7 @@ open(p, "w").write(s.replace(anchor, "### scope\n\n#1917 is a pull request.\n\nR
 PY
 expect_green 'a doctrine block carrying a #<digits> line renders' \
   render --dry-run --repo "$repo" --spec "$spec"
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$spec" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$spec" <<'PROBE'; then
 import os, sys
 PKG, SPEC = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))
@@ -232,7 +232,7 @@ open(p, "w").write(s.replace(anchor, "### scope\n\n##\u00a0not a heading.\n\nRai
 PY
 expect_green 'a doctrine block carrying ## before a no-break space renders' \
   render --dry-run --repo "$repo" --spec "$spec"
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$spec" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$spec" <<'PROBE'; then
 import os, sys
 PKG, SPEC = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))
@@ -303,7 +303,7 @@ open(p, "w").write(changed)
 PLANT
 bi_must_adopt --repo "$fenced" --spec "$wrapped_spec" || exit 1
 bi_must render --repo "$fenced" --spec "$wrapped_spec" || exit 1
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$fenced" "$wrapped_spec" <<'PROBE'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$fenced" "$wrapped_spec" <<'PROBE'; then
 import os, sys
 PKG, repo, SPEC = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, os.path.join(PKG, "scripts"))
@@ -373,7 +373,7 @@ fi
 # block with no paragraph, or a file that cannot be read fails as a fixture
 # before any row is counted.
 repo="$(bi_rendered_repo doctrine-pointed)" || exit 1
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" > "$BI_TMP/pointed-rows" <<'PY'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$repo" > "$BI_TMP/pointed-rows" <<'PY'; then
 import os, sys
 PKG, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(PKG, "scripts"))

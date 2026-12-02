@@ -71,10 +71,8 @@ skills/orch/scripts/resolve-base-branch|$BOTH
 skills/orch/SKILL.md|$LINUX
 .github/AGENTS.md skills/orch/scripts/resolve-base-branch|$BOTH
 crates/core/src/lib.rs|$BOTH
-skills/github-repository-settings/tests/render.test.sh|$BOTH
-skills/github-repository-settings/tests/github-repository-settings.test.sh|$BOTH
 ROWS
-[ "$leg_rows" -ge 4 ] || { echo "the legs table read $leg_rows rows" >&2; exit 1; }
+[ "$leg_rows" -eq 4 ] || { echo "the legs table read $leg_rows rows" >&2; exit 1; }
 # Event parity: a copy that plants the macOS legs on the merge group alone is
 # refused by the --event-parity call on either event. A call without the flag
 # derives its one event alone, so the same copy answers it.
@@ -458,7 +456,7 @@ main_checkout_rows() {
     row_spawn main_checkout_row "$path" "$expected" "$skipped"
   done <<ROWS
 ui/src/index.css|[]|4
-skills/github-repository-settings/tests/render.test.sh|[]|4
+skills/bot-instructions/tests/fixtures/canonical.toml|[]|4
 $CHECKOUT_TEMPLATE|["refresh","orch-rest","rest","jarvis"]|0
 ROWS
 }

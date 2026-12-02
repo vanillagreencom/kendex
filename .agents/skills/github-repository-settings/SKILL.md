@@ -62,12 +62,12 @@ Render and check review files using the shared doctrine below and the repository
 
 ## Setup
 
-1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW` in the `[env]` table of `kendex.settings.toml` at the repository root. `off` selects the library's local output, and `on` selects its full output and the bots the manifest enables. Adoption and rendering configured review files require an explicit mode. An unconfigured repository with no marked review files can refresh without a mode.
+1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW` in the `[env]` table of `kendex.settings.toml` at the repository root. `off` selects the library's local output, and `on` selects its full output and the bots the manifest enables. Adoption requires an explicit mode. Without one, rendering configured review files runs the standalone `bot-instructions` package's full render where that package is installed beside this one, and refuses otherwise. An unconfigured repository with no marked review files can refresh without a mode.
 2. Use Set up on this package's desktop page, or run the `kendex add` or `kendex apply` that installs this package with `--allow-repo-effects`, with kendex 1.25.0 or later.
 
 - Local output requires the manifest's `codex` flag and an installed copy of this package inside the checkout.
 - The [settings example](kendex.settings.toml.example) declares the setting.
-- When `GITHUB_STANDARD_BOT_REVIEW` is empty or absent, `check` reports not adopted and exits 0 without a comparison report. A completed comparison can report an empty set of whole files.
+- When `GITHUB_STANDARD_BOT_REVIEW` is empty or absent, `check` and `check --staged` run the standalone `bot-instructions` package's full check where that package is installed beside this one. Otherwise `check` reports not adopted and exits 0 without a comparison report. A completed comparison can report an empty set of whole files.
 - This package installs no hosted CI.
 - Core selects one owner and never falls back from an unarmed new owner, with one exception. If this package is installed only as another package's dependency, an installed bot-instructions stays the owner until this package's setup runs here or in the main checkout.
 
@@ -93,7 +93,7 @@ Render and check review files using the shared doctrine below and the repository
 - The renderer reads the manifest and doctrine, validates the output and replaces only marked files or regions. Run `adopt` to take over hand-written content.
 - Output behavior and ownership markers are in [schemas/renders.md](schemas/renders.md). Exit codes and refusal records are in [schemas/validators.md](schemas/validators.md).
 - In the source catalog, compare the canonical full render with `scripts/bot-instructions check --repo <checkout> --spec <package>`. For an installed project, the wrapper's `check` selects the configured output mode.
-- Use the installed wrapper's `check` or `check --staged` to compare the merged package's selected outputs. Released trusted ownership proof still covers the standalone `bot-instructions` installation. Changes to marked review files without that proof take standard CI.
+- Use the installed wrapper's `check` or `check --staged` to compare the merged package's selected outputs. Released trusted ownership proof still covers the standalone `bot-instructions` installation.
 
 ## What reads what
 

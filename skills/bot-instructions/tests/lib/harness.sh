@@ -14,8 +14,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export PYTHONDONTWRITEBYTECODE=1
 
 BI_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
-BI="$BI_ROOT/skills/github-repository-settings/scripts/bot-instructions"
-BI_FIXTURES="$BI_ROOT/skills/github-repository-settings/tests/fixtures"
+BI="$BI_ROOT/skills/bot-instructions/scripts/bot-instructions"
+BI_FIXTURES="$BI_ROOT/skills/bot-instructions/tests/fixtures"
 BI_PASS=0
 BI_FAIL=0
 # errexit around the one assignment whose failure would leave a variable empty
@@ -181,8 +181,8 @@ bi_mutant() { # NAME FILE OLD NEW
   copy="$BI_TMP/mutant-$1"
   rm -rf -- "${copy:?}"
   mkdir -p "$copy"
-  cp -R "$BI_ROOT/skills/github-repository-settings/SKILL.md" "$BI_ROOT/skills/github-repository-settings/schemas" \
-    "$BI_ROOT/skills/github-repository-settings/scripts" "$copy/" || return 1
+  cp -R "$BI_ROOT/skills/bot-instructions/SKILL.md" "$BI_ROOT/skills/bot-instructions/schemas" \
+    "$BI_ROOT/skills/bot-instructions/scripts" "$copy/" || return 1
   python3 - "$copy/$2" "$3" "$4" <<'PY' || return 1
 import sys
 from pathlib import Path
@@ -487,7 +487,7 @@ bi_control() {
 
 # A repo that vendors the spec copy inside itself, which is the consumer shape
 # and the only one where `--staged` can read the spec copy from the index.
-BI_VENDORED_SPEC=".agents/skills/github-repository-settings"
+BI_VENDORED_SPEC=".agents/skills/bot-instructions"
 # `$2` is where inside the repo the spec copy is vendored, for the controls
 # that turn on whether a path is inside; it defaults to the installed one.
 bi_vendored_repo() {
@@ -495,8 +495,8 @@ bi_vendored_repo() {
   repo="$(bi_rendered_repo "$1")" || return 1
   at="${2:-$BI_VENDORED_SPEC}"
   mkdir -p "$repo/$at/schemas"
-  cp "$BI_ROOT/skills/github-repository-settings/SKILL.md" "$repo/$at/SKILL.md"
-  cp "$BI_ROOT/skills/github-repository-settings/schemas/renders.md" "$repo/$at/schemas/renders.md"
+  cp "$BI_ROOT/skills/bot-instructions/SKILL.md" "$repo/$at/SKILL.md"
+  cp "$BI_ROOT/skills/bot-instructions/schemas/renders.md" "$repo/$at/schemas/renders.md"
   bi_must render --repo "$repo" --spec "$repo/$at" || return 1
   bi_commit "$repo"
   printf '%s\n' "$repo"

@@ -14,7 +14,7 @@ current_read="$(bi_mutant fsutil-current-read scripts/lib/fsutil.py \
 blocking_open="$(bi_mutant fsutil-blocking-open scripts/lib/fsutil.py \
   'os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)' 'os.O_RDONLY')" || exit 1
 
-if python3 - "$BI_ROOT/skills/github-repository-settings" "$repo" "$current_read" "$blocking_open" <<'PY'; then
+if python3 - "$BI_ROOT/skills/bot-instructions" "$repo" "$current_read" "$blocking_open" <<'PY'; then
 import os
 from pathlib import Path
 import subprocess

@@ -188,8 +188,8 @@ expect_red drift 'and the same edit staged is what the outputs are stale against
 
 outside="$(bi_rendered_repo staged-outside)" || exit 1
 mkdir -p "$BI_TMP/outside-spec/schemas"
-cp "$BI_ROOT/skills/github-repository-settings/SKILL.md" "$BI_TMP/outside-spec/SKILL.md"
-cp "$BI_ROOT/skills/github-repository-settings/schemas/renders.md" \
+cp "$BI_ROOT/skills/bot-instructions/SKILL.md" "$BI_TMP/outside-spec/SKILL.md"
+cp "$BI_ROOT/skills/bot-instructions/schemas/renders.md" \
    "$BI_TMP/outside-spec/schemas/renders.md"
 bi_must render --repo "$outside" --spec "$BI_TMP/outside-spec" || exit 1
 bi_commit "$outside"

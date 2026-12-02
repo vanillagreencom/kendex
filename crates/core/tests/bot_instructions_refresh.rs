@@ -218,8 +218,7 @@ fn enabled_fixture_with_arming(armed: bool) -> Fixture {
 #[allow(clippy::unwrap_used)]
 fn enabled_fixture_at(armed: bool, harness: HarnessId, package_rel: &str) -> Fixture {
     let canonical = fs::read_to_string(
-        test_util::checkout_root()
-            .join("skills/github-repository-settings/tests/fixtures/canonical.toml"),
+        test_util::checkout_root().join("skills/bot-instructions/tests/fixtures/canonical.toml"),
     )
     .unwrap();
     let fixture = fixture_at(&canonical, armed, harness, package_rel);
@@ -234,7 +233,7 @@ fn enabled_fixture_at(armed: bool, harness: HarnessId, package_rel: &str) -> Fix
     }
     fs::copy(
         test_util::checkout_root()
-            .join("skills/github-repository-settings/tests/fixtures/coderabbit-schema.json"),
+            .join("skills/bot-instructions/tests/fixtures/coderabbit-schema.json"),
         fixture
             .root
             .join(".bot-instructions/coderabbit-schema.json"),
