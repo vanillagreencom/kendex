@@ -1,0 +1,1 @@
+- `kendex verify --allow-record-trails` accepts older install record hashes for entries unchanged from the base revision whose renders already match their sources. Use it with `--json --base REV --at-record` to keep the typed `record-trails` evidence and all other verification checks.

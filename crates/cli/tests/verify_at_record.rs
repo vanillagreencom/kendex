@@ -12,6 +12,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use kendex_core::attest::{Document, State};
 use kendex_core::drift::report::Remedy;
@@ -588,16 +589,27 @@ fn at_record_weighs_an_unapplied_revision_edit_at_the_declared_revision() {
 }
 
 /// The skill `path_world` installs, as its source first reads.
-const DEV_SKILL: &str = "---\nname: dev\ndescription: develop\n---\n# Dev\n";
+const DEV_SKILL: &str = "---\nname: dev\ndescription: develop\nrepo-effects:\n  summary: Writes a marker file in this checkout.\n  writes:\n    - .dev-armed\n  installer: scripts/arm\n  checker: scripts/check\n---\n# Dev\n";
+const DEV_ARMED: &str = ".dev-armed";
 
 /// A project that installs one skill from a path source, as a source
 /// catalog's checkout installs its own: the source has no commit to hold
-/// it at, so `--at-record` reads it as it stands.
+/// it at, so `--at-record` reads it as it stands. The skill also arms a
+/// repository effect whose check can fail independently of the JSON rows.
+#[allow(clippy::unwrap_used)]
 fn path_world() -> World {
     let world = catalog_world();
     let own = world.home.join("own");
     write(&own.join("kendex.toml"), "is_source_catalog = true\n");
     write(&own.join("skills/dev/SKILL.md"), DEV_SKILL);
+    for (name, body) in [
+        ("arm", format!(": > {DEV_ARMED}")),
+        ("check", format!("test -f {DEV_ARMED}")),
+    ] {
+        let script = own.join("skills/dev/scripts").join(name);
+        write(&script, &format!("#!/bin/sh\n{body}\n"));
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     write(
         &world.project.join("kendex.toml"),
         &format!(
@@ -605,8 +617,13 @@ fn path_world() -> World {
             crate::test_util::source_path(&own),
         ),
     );
-    let output = kendex(&world.home, &world.project, &["apply", "-y", "--leave"]);
+    let output = kendex(
+        &world.home,
+        &world.project,
+        &["apply", "-y", "--leave", "--allow-repo-effects"],
+    );
     assert!(output.status.success(), "{}", said(&output));
+    assert!(world.project.join(DEV_ARMED).is_file(), "{}", said(&output));
     commit(&world.project, "installed");
     git(&world.project, &["tag", INSTALLED]);
     world
@@ -616,10 +633,9 @@ fn path_world() -> World {
 /// together keeps the install record as the base revision holds it, for
 /// the record is written after the merge. Under `--base` and
 /// `--at-record` the installation is in sync and passes, and the record
-/// row says it trails its source, which still fails the run. Any byte of
-/// the render that is not what the source renders now keeps the
-/// installation failing, and a source hash the branch planted in its own
-/// record, under a render in sync, fails the record as before.
+/// row says it trails its source. Only the opt-in can accept it. A render
+/// byte mismatch, a planted hash and a lapsed repository effect each
+/// keep the run failing under the opt-in.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_record_that_trails_a_render_in_sync_is_said_apart_from_a_failure() {
@@ -627,6 +643,8 @@ fn a_record_that_trails_a_render_in_sync_is_said_apart_from_a_failure() {
     enum Branch {
         /// The source moved and the render with it; the record is the base's.
         RenderMoved,
+        /// As `RenderMoved`, with the setup failing outside the JSON rows.
+        SetupLapsed,
         /// The source moved and the render did not.
         RenderLeftBehind,
         /// As `RenderMoved`, then one byte added to the render.
@@ -637,36 +655,47 @@ fn a_record_that_trails_a_render_in_sync_is_said_apart_from_a_failure() {
     let world = path_world();
     let source = world.home.join("own/skills/dev/SKILL.md");
     let render = world.project.join(".claude/skills/dev/SKILL.md");
-    for (label, branch, installation, record) in [
+    for (label, branch, installation, record, accepted) in [
         (
             "the render moved with its source",
             Branch::RenderMoved,
             State::Ok,
             State::RecordTrails,
+            true,
+        ),
+        (
+            "the render moved and the repository setup lapsed",
+            Branch::SetupLapsed,
+            State::Ok,
+            State::RecordTrails,
+            false,
         ),
         (
             "the render left behind its source",
             Branch::RenderLeftBehind,
             State::Failed,
             State::Failed,
+            false,
         ),
         (
             "a byte of the moved render edited",
             Branch::RenderEdited,
             State::Failed,
             State::Ok,
+            false,
         ),
         (
             "a source hash planted in the record",
             Branch::HashPlanted,
             State::Ok,
             State::Failed,
+            false,
         ),
     ] {
         git(&world.project, &["reset", "-q", "--hard", INSTALLED]);
         write(&source, DEV_SKILL);
         match branch {
-            Branch::RenderMoved | Branch::RenderEdited => {
+            Branch::RenderMoved | Branch::SetupLapsed | Branch::RenderEdited => {
                 write(&source, &format!("{DEV_SKILL}\nA paragraph added later.\n"));
                 let output = kendex(&world.home, &world.project, &["apply", "-y", "--leave"]);
                 assert!(output.status.success(), "{label}: {}", said(&output));
@@ -674,6 +703,9 @@ fn a_record_that_trails_a_render_in_sync_is_said_apart_from_a_failure() {
                 if matches!(branch, Branch::RenderEdited) {
                     let moved = fs::read_to_string(&render).unwrap();
                     write(&render, &format!("{moved}!"));
+                }
+                if matches!(branch, Branch::SetupLapsed) {
+                    fs::remove_file(world.project.join(DEV_ARMED)).unwrap();
                 }
             }
             Branch::RenderLeftBehind => {
@@ -694,7 +726,7 @@ fn a_record_that_trails_a_render_in_sync_is_said_apart_from_a_failure() {
             }
         }
         let (output, document) = at_record(&world, Some(INSTALLED));
-        assert!(!output.status.success(), "{label}: {}", said(&output));
+        assert_eq!(output.status.code(), Some(1), "{label}: {}", said(&output));
         assert!(!document.clean, "{label}: {document:?}");
         let skill = row(&document, "skill", "dev", Some(HarnessId::Claude)).unwrap();
         assert_eq!(skill.state, installation, "{label}: {skill:?}");
@@ -707,5 +739,27 @@ fn a_record_that_trails_a_render_in_sync_is_said_apart_from_a_failure() {
                 "{label}"
             );
         }
+        let (output, allowed) = verify_output(kendex(
+            &world.home,
+            &world.project,
+            &[
+                "verify",
+                "--scope",
+                "project",
+                "--json",
+                "--base",
+                INSTALLED,
+                "--at-record",
+                "--allow-record-trails",
+            ],
+        ));
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!accepted)),
+            "{label}: {}",
+            said(&output)
+        );
+        assert_eq!(allowed.clean, accepted, "{label}: {allowed:?}");
+        assert_eq!(allowed.rows, document.rows, "{label}");
     }
 }
