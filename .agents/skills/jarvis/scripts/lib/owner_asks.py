@@ -969,10 +969,11 @@ class Sources:
                             diagnostic(error, "owner-asks-origin")
                             lookup_error = str(error)
                         else:
-                            candidates = lookup_saved | {
+                            candidates = lookup_saved.copy()
+                            candidates.update({
                                 (record["destination"], record["root"]): presentation_mailbox(record["destination"], record, record["outward"])
                                 for record in records
-                            }
+                            })
                     else:
                         observed, unread = self.presentation_readings(read.result(), saved, missing)
                     if missing and lookup is None:
