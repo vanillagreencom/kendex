@@ -4058,6 +4058,8 @@ exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
                 case.setUp()
                 path, head = case.preservation_host(unreadable_merge=merged_status == 2, legacy=legacy)
                 clone = Path(case.row["clone"])
+                if legacy:
+                    case.git(path, "config", "--worktree", "user.name", "Fixture worker")
                 if merged_status == 0:
                     case.git(case.source, "fetch", str(path), "HEAD")
                     case.git(case.source, "merge", "--ff-only", "FETCH_HEAD")
@@ -4095,6 +4097,23 @@ exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
         path, head = self.preservation_host(legacy=True)
         self.assert_preservation_refused(path, head, b"cause=remote-unreadable", SSH_TEST_PRESERVE_READ_REFUSED="1")
         self.assertEqual(self.git(self.source, "rev-parse", "--verify", "refs/heads/test-1").strip(), head.encode())
+
+    def test_legacy_close_refuses_unproved_origin_before_sending(self):
+        path, head = self.preservation_host(legacy=True)
+        alternate = self.root / "alternate.git"
+        self.git(self.root, "init", "-q", "--bare", str(alternate))
+        for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
+            self.git(alternate, "config", key, value)
+        for config, value in (
+            ("remote.origin.pushurl", str(alternate)),
+            ("remote.origin.receivepack", "kendex-fixture-receive-pack"),
+        ):
+            with self.subTest(config=config):
+                self.git(path, "config", "--worktree", config, value)
+                self.assert_preservation_refused(path, head, b"worktree-preserve-host-upgrade:")
+                self.git(path, "config", "--worktree", "--unset", config)
+                for origin in (alternate, self.source):
+                    self.assertEqual(self.git(origin, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1"), b"")
 
     def test_close_preservation_keeps_the_lane_and_names_the_refusal(self):
         path, head = self.preservation_host()

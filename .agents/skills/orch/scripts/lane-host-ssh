@@ -594,6 +594,36 @@ def legacy_preserve_branch(row, path, item):
     return remote(row, r'''set -euo pipefail
 cd -- "$1"
 worktree=.agents/skills/worktree/scripts/worktree
+git_transport_config() {
+  local entry
+  git -C "$1" config --includes --null --list | while IFS= read -r -d '' entry; do
+    case "${entry%%$'\n'*}" in
+      # The worktree setup writes these locally. They cannot select a transport.
+      user.name|user.email|user.signingkey|gpg.format|commit.gpgsign|kendex-worktree.checkoutmode|kendex-restack.*) ;;
+      remote.origin.vcs|remote.origin.receivepack|core.sshcommand|core.gitproxy) return 1 ;;
+      *) printf '%s\0' "$entry" ;;
+    esac
+  done | git hash-object --stdin
+}
+legacy_origin_is_trusted() {
+  local common_urls item_urls url common_config item_config
+  [[ -z "${GIT_DIR:-}${GIT_COMMON_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}${GIT_CONFIG:-}${GIT_CONFIG_PARAMETERS:-}" ]] || return 1
+  [[ "${GIT_CONFIG_COUNT:-0}" == 0 ]] || return 1
+  [[ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}${GIT_PROXY_COMMAND:-}" ]] || return 1
+  common_urls=$(git -C "$1" remote get-url --push --all origin && printf .) || return 1
+  item_urls=$(git -C "$2" remote get-url --push --all origin && printf .) || return 1
+  [[ "$common_urls" == "$item_urls" ]] || return 1
+  url="${common_urls%$'\n'.}"
+  [[ -n "$url" && "$url" != *$'\n'* ]] || return 1
+  # A legacy receipt cannot bind a relative path to the owning checkout.
+  case "$url" in
+    /*|file:///*|file://localhost/*|ssh://*|https://*|http://*|git://*) ;;
+    *::*|*://*) return 1 ;;
+    *) [[ "$url" =~ ^([a-zA-Z0-9._-]+@)?[a-zA-Z0-9._-]+:.+$ ]] || return 1 ;;
+  esac
+  common_config=$(git_transport_config "$1") && item_config=$(git_transport_config "$2") &&
+    [[ "$common_config" == "$item_config" ]]
+}
 if [[ ! -e "$2" && ! -L "$2" ]]; then
   printf 'preserved=absent\n'
   printf 'worktree-preserve-disposition: absent\n' >&2
@@ -605,6 +635,10 @@ else
   status=$?
   if [[ "$status" != 1 && "$status" != 2 ]]; then
     printf 'worktree-preserve-merge-check-failed: item=%s exit=%s\n' "$3" "$status" >&2
+    exit 1
+  fi
+  if ! legacy_origin_is_trusted "$1" "$2" 2>/dev/null; then
+    printf 'worktree-preserve-host-upgrade: item=%s cause=origin-unproved fix=refresh the hosted worktree render and retry close\n' "$3" >&2
     exit 1
   fi
   disposition=pushed

@@ -1620,23 +1620,21 @@ push_urls() ( # WT REMOTE
     fi
     # In Git's scp-like syntax the colon comes before the first slash.
     if [[ "$url" != /* && "${url%%/*}" != *:* ]]; then
-      url="$1/$url"
+      if [[ "$url" == '~'* ]]; then
+        # Let Git apply its pathname rules before binding the URL to the receipt.
+        # https://git-scm.com/docs/git-config (--type=path)
+        url="$(git -C "$1" -c "kendex.push-path=$url" config --type=path --get kendex.push-path)" || return 1
+        [[ "$url" == /* ]] || return 1
+      else
+        url="$1/$url"
+      fi
     fi
     printf '%s\n' "$url"
   done <<<"$urls"
 )
 
-local_push_git_dir() { # CHECKOUT URL
-  local path="$2" diagnostic="" suffix candidate resolved
-  if [[ "$path" == file://* ]]; then
-    # Git's URL parser decodes file URLs, including an optional authority.
-    # --diag-url returns before transport: git/git connect.c and builtin/fetch-pack.c.
-    diagnostic="$(GIT_ALLOW_PROTOCOL=file git -C "$1" fetch-pack --diag-url "$path" && printf .)" || return 1
-    [[ "$diagnostic" == *$'\n'Diag:\ protocol=file$'\n'*$'\n'Diag:\ path=*$'\n'. ]] || return 1
-    path="${diagnostic#*$'\n'Diag: path=}"
-    path="${path%$'\n'.}"
-    [[ "$path" == /* && "$path" != *$'\n'* ]] || return 1
-  fi
+local_push_git_dir() { # CHECKOUT PATH
+  local path="$2" suffix candidate resolved
   while [[ "$path" != / && "$path" == */ ]]; do path="${path%/}"; done
   # receive-pack's enter_repo in git/git setup.c tries these suffixes in
   # order. A regular file at the first match must resolve as a Git file.
@@ -1656,14 +1654,18 @@ push_destination_identities() { # CHECKOUT URLS REF
   while IFS= read -r url; do
     case "$url" in
       /*|file://*)
-        directory="$(local_push_git_dir "$1" "$url")" || return 1
         # Use Git's actual endpoint read before sending. No matching ref is
         # an ordinary answer. The file-only protocol forbids network probes.
         GIT_ALLOW_PROTOCOL=file push_endpoint_oid "$1" "$url" "$3" >/dev/null 2>&1 || return 1
-        printf 'git-dir:%s\n' "$directory"
         ;;
-      *) printf 'url:%s\n' "$url" ;;
     esac
+    if [[ "$url" == /* ]]; then
+      directory="$(local_push_git_dir "$1" "$url")" || return 1
+      printf 'git-dir:%s\n' "$directory"
+    else
+      # File URLs keep their configured spelling. ls-remote owns Git's URI parsing.
+      printf 'url:%s\n' "$url"
+    fi
   done <<<"$2"
 }
 

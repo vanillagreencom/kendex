@@ -2857,6 +2857,38 @@ mod push {
     }
 
     #[test]
+    fn preserving_a_branch_keeps_git_home_relative_origin_resolution() {
+        let mut repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        repo.record(json!({}));
+        for (key, path) in [
+            ("HOME", repo.root.clone()),
+            ("XDG_CONFIG_HOME", repo.root.join("xdg-config")),
+            ("XDG_DATA_HOME", repo.root.join("xdg-data")),
+            ("XDG_STATE_HOME", repo.root.join("xdg-state")),
+            ("XDG_CACHE_HOME", repo.root.join("xdg-cache")),
+        ] {
+            repo.env
+                .push((key.into(), path.into_os_string().into_string().unwrap()));
+        }
+        let origin = repo.root.join("origin.git");
+        git(&repo.main, &["remote", "set-url", "origin", "~/origin.git"]);
+        let head = repo.head();
+        let published = repo.op(json!({
+            "op": "record-push", "mode": "branch", "worktree": repo.wt, "preserve": true,
+        }));
+        assert_eq!(exit(&published), Some(0), "{:?}", published);
+        let receipt = result(&published);
+        assert_eq!(receipt["head"], head);
+        assert_eq!(receipt["attempt"]["repositories"], json!([origin]));
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/ken-1"]), head);
+
+        let checked = result(&repo.retry(&receipt["attempt"]["id"], &[]));
+        assert_eq!(checked["attempt"]["outcome"], "confirmed", "{checked}");
+        assert_eq!(checked["attempt"]["commit"], head);
+    }
+
+    #[test]
     fn preserving_a_branch_returns_its_exact_origin_head_without_tracking() {
         let repo = Repo::new("KEN-1", "");
         repo.link_agents();
