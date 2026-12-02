@@ -1116,6 +1116,15 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             # to-overseer mail stays out of the pass.
             check_unlisted(watch)
 
+    def record_archive(self, archived, operation, decision, *, index=True):
+        command = self.scripts / "progress-log"
+        result = self.command([command, "--handoff", archived, "--operation", operation, "--result", "checked",
+                               "--decision", decision, "--state-change", "none"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        if index:
+            result = self.command([command, "--archived", archived])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_an_open_voice_request_is_reminded_each_period(self):
         # A voice request a progress notice leaves open is reminded each
         # period until its final reply; a plain owner note beside it once.
@@ -1159,18 +1168,11 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             archived.parent.mkdir(parents=True)
             archived.write_text("## Progress log\n\n")
 
-            def record_archive(operation, decision):
-                command = self.scripts / "progress-log"
-                for args in (("--handoff", archived, "--operation", operation, "--result", "checked",
-                              "--decision", decision, "--state-change", "none"), ("--archived", archived)):
-                    result = self.command([command, *args])
-                    self.assertEqual(result.returncode, 0, result.stderr)
-
-            record_archive("Earlier work", "finished")
             watch = started()
             self.clock(0)
             voice = self.owner_note("voice-request: caller=owner operation=op-1\nBook the flight.")
             plain = self.owner_note("plain ask")
+            self.record_archive(archived, "Earlier work", "finished")
             self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", voice, "--progress")
             watch.accept(self.acquire_all(watch, 0))
             base = int(self.module.instant(self.inbox()[0]["at"]).timestamp())
@@ -1193,11 +1195,13 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             check(720, True, [voice])
             self.assertEqual(saved(), ([voice, plain], [voice]))
             # A writer can cover the request in an archived handoff without
-            # touching either mailbox, the active handoff, or the archive directory.
+            # touching either mailbox, the active handoff, or the archive index.
             archived_before = archive.stat().st_mtime_ns
+            index_before = (archive / "INDEX.md").stat().st_mtime_ns
             self.bin.joinpath("date").unlink()
-            record_archive("Handled " + voice, "no reply")
+            self.record_archive(archived, "Handled " + voice, "no reply", index=False)
             self.assertEqual(archive.stat().st_mtime_ns, archived_before)
+            self.assertEqual((archive / "INDEX.md").stat().st_mtime_ns, index_before)
             self.assertFalse((self.home / "state/handoff.md").exists())
             check(840, True, [])
             self.assertEqual(saved(), ([plain], []))
@@ -1219,6 +1223,58 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 for row in ((offset - 1, False, []), (offset, True, reminded)):
                     check(*row)
             self.assertEqual(len(windows.read_text().splitlines()) - checks, 4)
+
+    def test_restored_nested_archive_retires_an_open_voice_request(self):
+        self.settings.update(JARVIS_VOICE_REMIND_SECS="120", JARVIS_WAKE_SETTLE_SECS="86400")
+        voice = self.owner_note("voice-request: caller=owner operation=op-1\nBook the flight.")
+        base = int(self.module.instant(self.inbox()[0]["at"]).timestamp())
+        archive = self.home / "state/archive"
+        index = archive / "INDEX.md"
+        archived = archive / "2026/previous.md"
+        archived.parent.mkdir(parents=True)
+        archived.write_text("## Progress log\n\n")
+        self.record_archive(archived, "Handled " + voice, "no reply")
+        for args in (("add", "--", archived, index),
+                     ("-c", "user.name=Watch Test", "-c", "user.email=watch@example.test",
+                      "commit", "-m", "Archive fixture")):
+            result = self.command(["git", *args])
+            self.assertEqual(result.returncode, 0, result.stderr)
+        archived.unlink()
+
+        class Inline:
+            def submit(self, work, *args):
+                result = Future()
+                if work.__name__ == "unanswered":
+                    result.set_result(work(*args))
+                return result
+
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            watch.accept(self.acquire_all(watch, base))
+            pending = Future()
+            executor = Inline()
+
+            def poll(age):
+                now = base + age
+                with patch.object(self.module, "epoch", return_value=now):
+                    watch._poll(executor, pending, now)
+                    watch._poll(executor, pending, now)
+
+            notice = "EVENT owner-unanswered id=" + voice + " "
+            poll(0)
+            self.assertEqual([row["id"] for row in watch.state["unanswered"]["pending"]], [voice])
+            with patch.object(self.module.os, "scandir", wraps=os.scandir) as scans:
+                poll(120)
+            scans.assert_not_called()
+            self.assertEqual(watch.log.read_text().count(notice), 1)
+
+            before = (archive.stat().st_mtime_ns, index.read_bytes())
+            result = self.command(["git", "restore", "--source", "HEAD", "--worktree", "--", archived])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((archive.stat().st_mtime_ns, index.read_bytes()), before)
+            poll(240)
+            self.assertEqual(watch.state["unanswered"]["pending"], [])
+            self.assertEqual(watch.log.read_text().count(notice), 1)
 
     def test_owner_unread_is_the_inbox_receipt(self):
         # The page keys on owner-unread; a read row only reminds the session.

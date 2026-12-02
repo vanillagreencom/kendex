@@ -1073,6 +1073,8 @@ class Watch:
         self.unanswered_inputs = None
         self.unanswered_rows = None
         self.next_coverage = 0
+        self.archive_directories = {}
+        self.archive_files = ()
         self.report_pending = None
         self.next_report = 0
         self.relay_pending = None
@@ -2272,18 +2274,38 @@ class Watch:
                                     [(str(self.home), block) for block in blocks]))
         self.save()
 
+    def archive_coverage_stamp(self):
+        # owner-unanswered selects and reads the progress records. Stamping
+        # known paths keeps that scan off the idle reminder cadence. A Git
+        # restore can change a nested directory, and progress-log can edit
+        # a file in place, without updating the archive index.
+        held = self.archive_directories
+        if not held or any(file_stamp(path) != stamp for path, stamp in held.items()):
+            pending = [self.home / "state/archive"]
+            directories, files = {}, []
+            while pending:
+                directory = pending.pop()
+                # Sample before listing so a later write wakes the next read.
+                directories[directory] = file_stamp(directory)
+                if directories[directory] is None:
+                    continue
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                        else:
+                            files.append(Path(entry.path))
+            self.archive_directories, self.archive_files = directories, tuple(files)
+        return self.archive_directories, tuple(file_stamp(path) for path in self.archive_files)
+
     def owner_coverage_inputs(self, waiting):
         check = self.local_mail_checks.get(self.home)
         common = check.common if check is not None else self.home
         box = common / "tmp/lane-mail/overseer"
         try:
-            # owner-unanswered owns archive selection and coverage. Stamp the
-            # directory and progress-log --archived's index to see archive
-            # updates without traversing the archive on each voice reminder.
-            archive = self.home / "state/archive"
             return (tuple(row["id"] for row in waiting), file_stamp(box / "to-lane.jsonl"),
                     file_stamp(box / "to-overseer.jsonl"), file_stamp(self.home / "state/handoff.md"),
-                    file_stamp(archive), file_stamp(archive / "INDEX.md"))
+                    self.archive_coverage_stamp())
         except OSError:
             return None
 
