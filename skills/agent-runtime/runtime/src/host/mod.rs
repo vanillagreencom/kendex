@@ -507,11 +507,53 @@ pub fn start_detached(
     place: Place,
     stderr: Option<std::fs::File>,
 ) -> Result<Detached> {
-    let caller = Caller {
-        program,
-        operation,
-        tag: Some(tag),
-    };
+    spawn_detached(
+        Caller {
+            program,
+            operation,
+            tag: Some(tag),
+        },
+        executable,
+        args,
+        place,
+        stderr,
+        DetachedGroup::Independent,
+    )
+}
+
+/// The recorded job's group is created by `setsid`, which must enter the
+/// new session without forking so the child PID is the record's leader.
+pub(crate) fn start_recorded_session(
+    args: &[&str],
+    stderr: Option<std::fs::File>,
+) -> Result<Detached> {
+    spawn_detached(
+        Caller {
+            program: "setsid",
+            operation: "launch",
+            tag: Some("job"),
+        },
+        Path::new("setsid"),
+        args,
+        Place::default(),
+        stderr,
+        DetachedGroup::RecordedSession,
+    )
+}
+
+enum DetachedGroup {
+    Independent,
+    RecordedSession,
+}
+
+fn spawn_detached(
+    caller: Caller,
+    executable: &Path,
+    args: &[&str],
+    place: Place,
+    stderr: Option<std::fs::File>,
+    group: DetachedGroup,
+) -> Result<Detached> {
     if let Some(cwd) = place.cwd {
         enterable(cwd).map_err(|failed| failed.into_error(caller))?;
     }
@@ -523,7 +565,10 @@ pub fn start_detached(
     for (name, value) in place.env {
         command.env(name, value);
     }
-    command.env_remove(TIMED_GROUP);
+    match group {
+        DetachedGroup::Independent => command.env_remove(TIMED_GROUP),
+        DetachedGroup::RecordedSession => command.env(TIMED_GROUP, RECORDED_SESSION),
+    };
     command.stdin(Stdio::null()).stdout(Stdio::null());
     command.stderr(match stderr {
         Some(file) => Stdio::from(file),
@@ -582,9 +627,9 @@ fn lead_group(command: &mut Command) {
     std::os::unix::process::CommandExt::process_group(command, 0);
 }
 
-// Reserved for timed groups started here. External environment overrides
-// cannot give a child permission to inherit this scope.
+// Reserved for groups owned by a timed call or a recorded job.
 const TIMED_GROUP: &str = "KENDEX_HOST_TIMED_GROUP";
+const RECORDED_SESSION: &str = "recorded-session";
 
 #[allow(
     unsafe_code,
@@ -592,14 +637,20 @@ const TIMED_GROUP: &str = "KENDEX_HOST_TIMED_GROUP";
 )]
 fn inherited_timed_group() -> Option<libc::pid_t> {
     let marker = std::env::var(TIMED_GROUP).ok()?;
-    let (kind, pid) = marker.split_once(':')?;
-    let pid = pid.parse::<libc::pid_t>().ok()?;
     // SAFETY: Both functions read kernel process metadata with no pointer
     // arguments or caller-owned state and are thread-safe.
     let (group, parent) = unsafe { (libc::getpgrp(), libc::getppid()) };
     if group <= 1 {
         return None;
     }
+    if marker == RECORDED_SESSION {
+        // SAFETY: getsid(0) reads the current process's session. It has
+        // no pointer arguments or caller-owned state and is thread-safe.
+        let session = unsafe { libc::getsid(0) };
+        return (session == group && group as u32 == std::process::id()).then_some(group);
+    }
+    let (kind, pid) = marker.split_once(':')?;
+    let pid = pid.parse::<libc::pid_t>().ok()?;
     match kind {
         // The explicit launcher knows its own PID before spawning, and
         // the newly isolated child leads the group after exec.
