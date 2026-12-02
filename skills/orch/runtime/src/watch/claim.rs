@@ -576,6 +576,102 @@ const FOLLOW: &str = "sh \"[RUN_DIR]/follow.sh\" \"[RUN_DIR]/watch.log\" [NEXT_L
 pub(crate) struct Follow {
     pub(crate) pattern: Option<Regex>,
     pub(crate) start: String,
+    log: PathBuf,
+}
+
+impl Follow {
+    pub(crate) fn linked_start(&self) -> String {
+        linked_start(&self.log)
+    }
+
+    /// Copilot needs the documented pass on this log, not just a shell
+    /// following a log under the same working directory.
+    pub(crate) fn running_single_pass(&self) -> std::result::Result<Option<u64>, String> {
+        let Some(pattern) = &self.pattern else {
+            return Ok(None);
+        };
+        let body = single_pass_recipe()?;
+        running_matching(|line| single_pass_start(pattern, &self.log, &body, line))
+    }
+}
+
+fn linked_start(log: &Path) -> String {
+    format!(
+        "Link [RUN_DIR]/watch.log to {}, then {FOLLOW}",
+        log.display()
+    )
+}
+
+const WATCH_DELIVERY: &str = "references/watch-delivery.md";
+
+pub(crate) fn single_pass_recipe() -> std::result::Result<String, String> {
+    // The installed reference can change without a new runtime cache key.
+    // Direct binaries, including Cargo's, have no launching install.
+    let guide = match std::env::var("ORCH_RUNTIME_WRAPPER")
+        .ok()
+        .and_then(|origin| {
+            let (pid, wrapper) = origin.split_once(':')?;
+            let path = Path::new(wrapper);
+            if pid.parse::<u32>().ok()? != std::process::id()
+                || !path.is_absolute()
+                || path.file_name()? != "orch-runtime"
+            {
+                return None;
+            }
+            Some(path.parent()?.parent()?.join(WATCH_DELIVERY))
+        }) {
+        Some(path) => {
+            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?
+        }
+        None => include_str!("../../../references/watch-delivery.md").to_owned(),
+    };
+    let guide = guide.replace("\r\n", "\n");
+    let section = guide
+        .split_once("\n## Single passes\n")
+        .and_then(|(_, rest)| rest.split("\n## ").next());
+    section
+        .and_then(|section| section.split_once("\n```sh\n"))
+        .and_then(|(_, fenced)| fenced.split_once("\n```\n"))
+        .map(|(body, _)| body.to_owned())
+        .ok_or_else(|| format!("no shell recipe in § Single passes of {WATCH_DELIVERY}"))
+}
+
+fn single_pass_start(pattern: &Regex, claimed_log: &Path, body: &str, line: &str) -> Option<u64> {
+    let (shell, args) = line.split_once(' ')?;
+    if Path::new(shell).file_name()?.to_str()? != "sh" {
+        return None;
+    }
+    let log = pattern
+        .find(args)?
+        .as_str()
+        .strip_prefix("follow.sh ")?
+        .trim_end();
+    let script = Path::new(log).with_file_name("follow.sh");
+    let cursor = args
+        .strip_prefix(script.to_str()?)?
+        .strip_prefix(' ')?
+        .strip_prefix(log)?
+        .strip_prefix(' ')?
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)?;
+    if !same_file(Path::new(log), claimed_log) {
+        return None;
+    }
+    // The optional final newline is the only permitted difference from the
+    // published script. Read one extra byte to detect longer replacements.
+    let limit = body.len() as u64 + 2;
+    let meta = std::fs::metadata(&script).ok()?;
+    if !meta.is_file() || meta.len() >= limit {
+        return None;
+    }
+    let mut actual = String::new();
+    std::fs::File::open(&script)
+        .ok()?
+        .take(limit)
+        .read_to_string(&mut actual)
+        .ok()?;
+    (actual.strip_suffix('\n').unwrap_or(&actual) == body).then_some(cursor)
 }
 
 /// The waiter of a live claim working in `cwd`: `follow.sh` on the
@@ -591,6 +687,7 @@ pub(crate) fn waiter(cwd: &Path, origin: &str, log: &Path) -> Follow {
         return Follow {
             pattern: Regex::new(&pattern).ok(),
             start: FOLLOW.to_owned(),
+            log: log.to_path_buf(),
         };
     }
     let alternatives: Vec<String> = std::fs::read_dir(cwd.join("tmp"))
@@ -612,10 +709,8 @@ pub(crate) fn waiter(cwd: &Path, origin: &str, log: &Path) -> Follow {
         .flatten();
     Follow {
         pattern,
-        start: format!(
-            "Link [RUN_DIR]/watch.log to {}, then {FOLLOW}",
-            log.display()
-        ),
+        start: linked_start(log),
+        log: log.to_path_buf(),
     }
 }
 
@@ -634,20 +729,25 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 /// is the cause. A follow given no number hands the session no line, so it
 /// says nothing of what was consumed and reads as line 1.
 pub(crate) fn running(pattern: &Regex) -> std::result::Result<Option<u64>, String> {
+    running_matching(|line| {
+        let matched = pattern.find(line)?;
+        let start = line[matched.end()..]
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.parse().ok());
+        Some(start.unwrap_or(1))
+    })
+}
+
+fn running_matching(
+    start: impl Fn(&str) -> Option<u64>,
+) -> std::result::Result<Option<u64>, String> {
     let own = std::process::id();
-    let lines = agent_runtime::process::command_lines().map_err(|e| e.cause.to_owned())?;
+    let lines = process::command_lines().map_err(|e| e.cause.to_owned())?;
     Ok(lines
         .iter()
         .filter(|(pid, _)| *pid != own)
-        .filter_map(|(_, words)| {
-            let line = words.join(" ");
-            let matched = pattern.find(&line)?;
-            let start = line[matched.end()..]
-                .split_whitespace()
-                .next()
-                .and_then(|word| word.parse().ok());
-            Some(start.unwrap_or(1))
-        })
+        .filter_map(|(_, words)| start(&words.join(" ")))
         .min())
 }
 

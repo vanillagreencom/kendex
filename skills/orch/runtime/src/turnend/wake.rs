@@ -12,9 +12,8 @@
 //! printed, never run. What it cannot judge is said under its own key and
 //! the turn goes on to its other checks.
 
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::path::Path;
 
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
@@ -33,33 +32,13 @@ use crate::watch::claim;
 const PROCESS_KEY: &str = "ORCH_WAKE_PROCESS";
 const START_KEY: &str = "ORCH_WAKE_START";
 
-const SINGLE_PASS_HELP: &str = "Stop any continuous follow. Save the single-pass follow from skills/orch/references/watch-delivery.md § Single passes in a fresh reader directory, then run it as an attached async shell call:";
+const SINGLE_PASS_HELP: &str = "Stop any continuous follow. Save the script from § Single passes in the installed orch skill's references/watch-delivery.md as follow.sh in a fresh reader directory, then run it as an attached async shell call:";
 
-// The documented pass exits as soon as it delivers new lines. A matching
-// process name alone cannot distinguish it from the repeat-watch pipeline.
-// Keep this in sync with § Single passes; the wake test runs that example.
-const SINGLE_PASS: &str = r#"n=$2
-remaining=6300
-while :; do
-  lines="$(
-    sed -n "${n},\$p" "$1" | while IFS= read -r line; do
-      printf '%s: %s\n' "$n" "$line"; n=$((n + 1))
-    done
-  )" || exit 2
-  if [ -n "$lines" ]; then printf '%s\n' "$lines"; exit 0; fi
-  [ "$remaining" -gt 0 ] || exit 0
-  sleep 1 || exit 2
-  remaining=$((remaining - 1))
-done"#;
-
-/// What wakes the controller: the processes `pattern` matches, `None`
-/// where nothing can, and the command that starts one. `follow` marks the
-/// live claim's waiter, whose wake depends on its form and the harness;
-/// the home's own wake process types into the session on every harness.
-struct Wake {
-    pattern: Option<Regex>,
-    start: String,
-    follow: bool,
+/// A watch's wake depends on the follow and the harness. A home's own
+/// wake process types into the session on every harness.
+enum Wake {
+    Watch(claim::Follow),
+    Home { pattern: Regex, start: String },
 }
 
 /// A gap in the check: its key, the input it names and the cause.
@@ -89,28 +68,30 @@ pub(super) fn check(
         }
     };
     let harness = Harness::parse(marks::harness_word(turn.harness));
-    let single_pass = wake.follow && harness == Some(Harness::Copilot);
-    let start = if single_pass {
-        format!("{SINGLE_PASS_HELP}\n{}", wake.start)
-    } else {
-        wake.start
+    let (pattern, start, woken) = match &wake {
+        Wake::Watch(follow) if harness == Some(Harness::Copilot) => (
+            follow.pattern.as_ref(),
+            Cow::Owned(format!("{SINGLE_PASS_HELP}\n{}", follow.linked_start())),
+            true,
+        ),
+        Wake::Watch(follow) => (
+            follow.pattern.as_ref(),
+            Cow::Borrowed(follow.start.as_str()),
+            harness.is_none_or(Harness::starts_turn_on_output),
+        ),
+        Wake::Home { pattern, start } => (Some(pattern), Cow::Borrowed(start.as_str()), true),
     };
-    let Some(pattern) = &wake.pattern else {
+    let Some(pattern) = pattern else {
         return held(turn, payload, Said::WakeUnarmed, &start);
     };
-    // An install naming no harness keeps the answer every harness had.
-    let woken = harness.is_none_or(Harness::starts_turn_on_output);
-    let running = if single_pass {
-        running_single_pass(pattern)
-    } else {
-        claim::running(pattern).map(|line| line.is_some())
+    let running = match &wake {
+        Wake::Watch(follow) if harness == Some(Harness::Copilot) => follow.running_single_pass(),
+        Wake::Watch(_) | Wake::Home { .. } => claim::running(pattern),
     };
     match running {
-        Ok(true) if wake.follow && !single_pass && !woken => {
-            held(turn, payload, Said::WakeUnwatched, &start)
-        }
-        Ok(true) => Ok(()),
-        Ok(false) => held(turn, payload, Said::WakeUnarmed, &start),
+        Ok(Some(_)) if !woken => held(turn, payload, Said::WakeUnwatched, &start),
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => held(turn, payload, Said::WakeUnarmed, &start),
         Err(cause) => {
             let gap = Said::WakeUnjudged {
                 gap: "wake-process",
@@ -120,52 +101,6 @@ pub(super) fn check(
             Ok(())
         }
     }
-}
-
-/// Recognize a running `sh` invocation of the documented pass on the
-/// claim's log. Match the same waiter paths as `claim::running` so a
-/// succession's stale reader cannot satisfy this check.
-fn running_single_pass(pattern: &Regex) -> Result<bool, String> {
-    let own = std::process::id();
-    let lines = agent_runtime::process::command_lines().map_err(|e| e.cause.to_owned())?;
-    Ok(lines
-        .iter()
-        .filter(|(pid, _)| *pid != own)
-        .any(|(_, words)| {
-            single_pass_script(pattern, &words.join(" ")).is_some_and(|script| {
-                // Never read a non-regular file or more than the example with
-                // its optional final newline plus one byte to detect extra text.
-                let limit = SINGLE_PASS.len() as u64 + 2;
-                if !fs::metadata(&script).is_ok_and(|meta| meta.is_file() && meta.len() < limit) {
-                    return false;
-                }
-                let mut body = String::new();
-                File::open(&script)
-                    .and_then(|file| file.take(limit).read_to_string(&mut body))
-                    .is_ok()
-                    && body.strip_suffix('\n').unwrap_or(&body) == SINGLE_PASS
-            })
-        }))
-}
-
-fn single_pass_script(pattern: &Regex, line: &str) -> Option<PathBuf> {
-    let (shell, args) = line.split_once(' ')?;
-    if Path::new(shell).file_name()?.to_str()? != "sh" {
-        return None;
-    }
-    let log = pattern
-        .find(args)?
-        .as_str()
-        .strip_prefix("follow.sh ")?
-        .trim_end();
-    let script = Path::new(log).with_file_name("follow.sh");
-    let cursor = args
-        .strip_prefix(script.to_str()?)?
-        .strip_prefix(' ')?
-        .strip_prefix(log)?
-        .strip_prefix(' ')?;
-    cursor.parse::<u64>().ok().filter(|n| *n > 0)?;
-    Some(script)
 }
 
 /// Nothing can wake the controller, for the reason `said` names: a
@@ -197,13 +132,8 @@ fn wake(lane: &Lane, vars: &Vars, fleet: &Path) -> Result<Option<Wake>, Gap> {
                         let cause = "the live watch claim names no cwd".to_owned();
                         return Err(record(&paths.pid, cause));
                     }
-                    let claim::Follow { pattern, start } =
-                        claim::waiter(Path::new(&held.cwd), &held.origin, &paths.log);
-                    return Ok(Some(Wake {
-                        pattern,
-                        start,
-                        follow: true,
-                    }));
+                    let follow = claim::waiter(Path::new(&held.cwd), &held.origin, &paths.log);
+                    return Ok(Some(Wake::Watch(follow)));
                 }
                 Reading::Gone => {}
                 Reading::Unreadable { cause } => return Err(record(&paths.pid, cause.to_owned())),
@@ -230,10 +160,9 @@ fn wake(lane: &Lane, vars: &Vars, fleet: &Path) -> Result<Option<Wake>, Gap> {
     };
     let pattern =
         Regex::new(process).map_err(|e| ("wake-process", process.to_owned(), e.to_string()))?;
-    Ok(Some(Wake {
-        pattern: Some(pattern),
+    Ok(Some(Wake::Home {
+        pattern,
         start: start.to_owned(),
-        follow: false,
     }))
 }
 
@@ -246,6 +175,7 @@ mod tests {
     use super::*;
     use crate::turnend::answer::Harness as HookHarness;
     use agent_runtime::process::{self, Identity};
+    use std::fs;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
@@ -282,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn copilot_needs_a_single_pass_not_a_running_repeat_watch() {
+    fn copilot_needs_a_single_pass_on_the_claims_log() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         let fleet = root.join("fleet.json");
@@ -309,41 +239,52 @@ mod tests {
             item: None,
         };
         let vars = Vars::read(false);
-        let mut turn = Turn::new(HookHarness::Copilot, root.join(".github/hooks"));
         let payload = Payload::decode(br#"{"sessionId":"overseer"}"#, false)
             .unwrap_or_else(|invalid| panic!("{}", invalid.0));
 
-        let reader = root.join("tmp/waiter.repeat");
-        fs::create_dir_all(&reader).unwrap();
+        let other = root.join("other-fleet");
+        fs::create_dir(&other).unwrap();
+        let other_paths = claim::Paths::of(&other.join("fleet.json")).unwrap();
         fs::write(&paths.log, "").unwrap();
-        std::os::unix::fs::symlink(&paths.log, reader.join("watch.log")).unwrap();
-        let repeat = FollowProcess::start(
-            &reader,
-            "tail -n +1 -F \"$1\" | while read -r line; do :; done\n",
-        );
-        let refusal = check(&mut turn, &vars, &lane, &payload, &fleet)
-            .expect_err("Copilot cannot wake on output from a continuous follow");
-        assert!(
-            refusal
-                .stderr
-                .lines()
-                .any(|line| line == "lane-mail-check: wake=unarmed")
-        );
-        drop(repeat);
-
-        let passes = include_str!("../../../references/watch-delivery.md")
-            .split_once("## Single passes\n")
-            .unwrap()
-            .1;
-        let example = passes
-            .split_once("```sh\n")
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0;
-        let _pass = FollowProcess::start(&reader, example);
-        let mut turn = Turn::new(HookHarness::Copilot, root.join(".github/hooks"));
-        assert!(check(&mut turn, &vars, &lane, &payload, &fleet).is_ok());
+        fs::write(&other_paths.log, "").unwrap();
+        let example = claim::single_pass_recipe().unwrap();
+        let cases = [
+            (
+                "continuous",
+                "tail -n +1 -F \"$1\" | while read -r line; do :; done\n",
+                &paths.log,
+                false,
+            ),
+            ("other-log", &example, &other_paths.log, false),
+            ("claimed-log", &example, &paths.log, true),
+        ];
+        for (case, body, log, armed) in cases {
+            let reader = root.join("tmp").join(format!("waiter.{case}"));
+            fs::create_dir_all(&reader).unwrap();
+            std::os::unix::fs::symlink(log, reader.join("watch.log")).unwrap();
+            let _reader = FollowProcess::start(&reader, body);
+            let mut turn = Turn::new(HookHarness::Copilot, root.join(".github/hooks"));
+            let result = check(&mut turn, &vars, &lane, &payload, &fleet);
+            if armed {
+                assert!(result.is_ok(), "{case}: expected an armed wake");
+            } else {
+                let refusal = result.expect_err(case);
+                assert!(
+                    refusal
+                        .stderr
+                        .lines()
+                        .any(|line| line == "lane-mail-check: wake=unarmed"),
+                    "{case}: {}",
+                    refusal.stderr
+                );
+                assert!(
+                    refusal.stderr.contains(
+                        "§ Single passes in the installed orch skill's references/watch-delivery.md"
+                    ),
+                    "{case}: {}",
+                    refusal.stderr
+                );
+            }
+        }
     }
 }
