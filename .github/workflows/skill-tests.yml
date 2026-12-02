@@ -666,11 +666,48 @@ jobs:
         shard: &skill-suite-shards ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.shards || '["refresh", "orch-state", "orch-rest", "guards-scans", "guards-commit", "guards-commit-tail", "guards-hooks", "guards-hooks-tail", "guards-tools", "guards-tools-tail", "linear", "linear-controls", "worktree", "worktree-restack", "rest", "jarvis", "slack", "mailbox", "node", "pi-claude-bridge"]') }}
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    # REVISIT(D038): Backstop a wedged setup, test runner or cleanup.
-    # KEN-6151 records current-layout shell samples from merge group
-    # 46808950799 (Linux 1155 s, macOS 1106 s) and night 46616832764
-    # (native macOS 911 s). The earlier layout reached 1739 s.
-    timeout-minutes: &skill-suite-hang-minutes 90
+    # REVISIT(D038): Backstop a hung setup, test runner or cleanup. The
+    # KEN-6111 samples give each existing shard two to three times its
+    # slowest passing job. An unsampled shard keeps the 90-minute guard.
+    timeout-minutes: &skill-suite-hang-minutes >-
+      ${{ fromJSON('{
+        "ubuntu-latest": {
+          "guards-commit": 8,
+          "guards-commit-tail": 3,
+          "guards-hooks": 11,
+          "guards-hooks-tail": 6,
+          "guards-scans": 5,
+          "guards-tools": 41,
+          "guards-tools-tail": 16,
+          "jarvis": 45,
+          "linear": 16,
+          "linear-controls": 24,
+          "mailbox": 15,
+          "node": 18,
+          "orch-rest": 14,
+          "orch-state": 20,
+          "pi-claude-bridge": 5,
+          "refresh": 15,
+          "rest": 47,
+          "slack": 46,
+          "worktree": 20,
+          "worktree-restack": 5
+        },
+        "macos-latest": {
+          "guards-commit": 3,
+          "guards-hooks": 31,
+          "guards-hooks-tail": 6,
+          "guards-tools": 51,
+          "linear": 5,
+          "mailbox": 6,
+          "orch-rest": 13,
+          "orch-state": 41,
+          "refresh": 6,
+          "rest": 54,
+          "slack": 29,
+          "worktree": 17
+        }
+      }')[matrix.os][matrix.shard] || 90 }}
     # change-scope's change-scope suite skips its real-kendex rows where no
     # kendex is on PATH, and this turns that skip into a failure. It is set
     # for the whole job rather than beside the install step below, so the
@@ -696,13 +733,18 @@ jobs:
       SKIPPED_SUITES: ${{ needs.changes.result == 'success' && (matrix.os == 'macos-latest' && needs.changes.outputs.skipped_suites_macos || needs.changes.outputs.skipped_suites) || '[]' }}
     steps: &skill-suite-steps
       # The shard conditions assign suite execution and runner setup that file reach cannot infer.
-      # Keep the D030 warning marks even though a slow leg can finish.
-      # A suite that does not return gets an hour starting at its own launch.
+      # A D030 warning can appear before the job guard expires. The suite
+      # runner's one-hour guard starts at suite launch, and the outer job
+      # guard can expire first.
       - name: Set suite hang guard and warning marks
         env:
           WARNING_MINUTES: ${{ matrix.os == 'macos-latest' && 35 || (matrix.shard == 'rest' || matrix.shard == 'slack' || matrix.shard == 'jarvis' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-tools') && 30 || 15 }}
+          JOB_HANG_MINUTES: *skill-suite-hang-minutes
         run: |
           started="$(date +%s)"
+          if [ "$JOB_HANG_MINUTES" -lt "$WARNING_MINUTES" ]; then
+            WARNING_MINUTES=$JOB_HANG_MINUTES
+          fi
           echo "RUN_ALL_JOB_STARTED_EPOCH=$started" >>"$GITHUB_ENV"
           echo "RUN_ALL_JOB_SECS=$((WARNING_MINUTES * 60))" >>"$GITHUB_ENV"
           echo "RUN_ALL_SUITE_SECS=$((WARNING_MINUTES * 60))" >>"$GITHUB_ENV"
@@ -1870,7 +1912,7 @@ jobs:
         working-directory: pi-extensions/pi-claude-bridge
         run: git diff --exit-code -- bundle/
 
-      - name: Report final job budget
+      - name: Warn about long job runtime
         if: success()
         run: bash skills/orch/tests/run-all.sh --report-job
 
@@ -1894,9 +1936,10 @@ jobs:
     runs-on: ubuntu-latest
     # Independent Linux runners avoid competing for the orch-rest suite
     # pool. Both jobs are required whenever the selector keeps Rust work.
-    # Same hang backstop as the shell legs. The slowest passing Rust leg
-    # sampled for KEN-6151 took 989 s.
-    timeout-minutes: *skill-suite-hang-minutes
+    # KEN-6111: the priority and remaining jobs reached 799 s and 1017 s
+    # respectively in passing sample jobs from run 46926372147.
+    timeout-minutes: >-
+      ${{ fromJSON('{"priority": 34, "remaining": 43}')[matrix.part] || 90 }}
     env:
       RUN_ALL_REVIEW_SECS: '300'
       RUN_ALL_MARGIN_PERCENT: '125'
@@ -2225,6 +2268,8 @@ jobs:
           - os: macos-latest
             shard: jarvis
     runs-on: ${{ matrix.os }}
+    # KEN-6111: each guard fits both the full-roster and queue caller's
+    # passing samples. Both callers use the same runner and suite steps.
     timeout-minutes: *skill-suite-hang-minutes
     env: *skill-suite-env
     steps: *skill-suite-steps

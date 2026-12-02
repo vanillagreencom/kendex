@@ -94,9 +94,10 @@
 # once in its last successful shared suite step, after all batteries finish.
 # A battery total emits no job warning. Warnings keep the passing exit status:
 #
-#   ::warning::run-all-budget run=<id> attempt=<n> os=<name> shard=<name> suite=<name|job> seconds=<n> bound=<n> review=<n> margin-percent=<n>
+#   ::warning::run-all-budget run=<id> attempt=<n> os=<name> shard=<name> suite=<name|job> seconds=<n> bound=<n> review=<n> margin-percent=<n> action=investigate-cause
 #
-# A warning means seconds times margin-percent exceed 100 times the bound.
+# A warning asks the reader to investigate why the runtime grew. It appears
+# when seconds times margin-percent exceed 100 times the warning mark.
 # The review field stays in the annotation the orch watch consumes; it
 # does not trigger a warning. Job seconds count from the
 # caller's job-start epoch. Nonempty RUN_ALL_REVIEW_SECS enables warnings.
@@ -124,8 +125,8 @@
 #
 # A suite the deadline left unstarted is red as well, under an empty output
 # with `run-all.sh: run-deadline suite=<name> started=no` and
-# `last line: none`. A hang therefore fails the run under the suite's name
-# before the job's ceiling cancels the run with no name.
+# `last line: none`. If the job's guard expires first, the suite start and
+# completion lines show which suites were still running when it expired.
 #
 # The `<tree> tests:` verdict line follows the total. With one battery,
 # <tree> is the battery directory's parent, `orch` with no --battery.
@@ -314,7 +315,7 @@ budget_warning() { # SUITE SECONDS CAP
   [ -n "$REVIEW_SECS" ] || return 0
   # REVISIT(D030): review-only warnings return only with a separate action.
   if [ "$(( $2 * RUN_ALL_MARGIN_PERCENT ))" -gt "$(( $3 * 100 ))" ]; then
-    printf '::warning::run-all-budget run=%s attempt=%s os=%s shard=%s suite=%s seconds=%s bound=%s review=%s margin-percent=%s\n' \
+    printf '::warning::run-all-budget run=%s attempt=%s os=%s shard=%s suite=%s seconds=%s bound=%s review=%s margin-percent=%s action=investigate-cause\n' \
       "${GITHUB_RUN_ID:-unknown}" "${GITHUB_RUN_ATTEMPT:-unknown}" "${RUNNER_OS:-unknown}" \
       "${RUN_ALL_SHARD:-$BATTERY}" "$1" "$2" "$3" "$REVIEW_SECS" "$RUN_ALL_MARGIN_PERCENT"
   fi
