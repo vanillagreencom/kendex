@@ -4,17 +4,17 @@ Read before removing or replacing files kendex wrote, or changing the trash or i
 
 ## The approach
 
-Every removed or replaced installation moves to the trash under `<data>/kendex/trash`, through one writer, `move_to_trash` in `crates/core/src/trash.rs`, under a name that opens with the moment it moved. A pass at the end of every writing verb brings the trash within two bounds, age and size, and never takes what that verb itself moved. `kendex trash` lists and empties by hand.
+Move a removed or replaced installation through one writer, [`move_to_trash`](../../crates/core/src/trash.rs). Keep recovery available after a write. The retention pass limits age and size while preserving the entries the current invocation moved.
 
 ## Why
 
-A person who removes a package, or whose package kendex replaced, can get the bytes back without kendex having to be right about what they wanted. A bound is what keeps a host that replaces Pi extensions daily from filling with `node_modules` trees. The bounds and the unbounded mirrors are [D004](../decisions/D004-trash-retention.md); measuring each entry once is [D005](../decisions/D005-trash-size-record.md).
+Trash lets a person recover a removed or replaced package. Retention keeps repeated replacements from filling the host disk. The bounds and the unbounded mirrors are [D004](../decisions/D004-trash-retention.md); measuring each entry once is [D005](../decisions/D005-trash-size-record.md).
 
 ## Rules
 
 - Do move through `move_to_trash`; a second writer is a removal nobody can undo, and a name without the stamp is not kendex's and is neither listed nor removed.
 - Do run the pass only at the end of a completed `apply`, `refresh`, `remove` or `update-pi`, and the desktop's equivalent after its plan is on disk; a plan-only run and every other verb leave the trash alone.
-- Do keep every entry the invocation wrote, then every entry within `KENDEX_TRASH_KEEP_DAYS` while the running total stays within `KENDEX_TRASH_KEEP_MB`, newest first; the entry that crosses the size bound goes with everything older. The defaults are the constants in `crates/core/src/trash.rs`.
+- Do preserve entries the invocation moved. Keep other entries within both retention bounds, newest first. The entry that crosses the size bound goes with everything older. The [trash implementation](../../crates/core/src/trash.rs) owns the settings and defaults.
 - Do measure an entry once in its lifetime, in `sizes.json` inside the trash; `kendex trash list` measures fresh because it is the person's own request.
 - Do ask before `kendex trash empty` with no age, or an age of zero, removes anything, and with no terminal refuse naming `--yes`. With an age, remove only the entries past it, oldest first, so a removal that stops leaves the newest entries and the verb exits nonzero naming the count and the cause. Neither takes what the invocation wrote.
 - Do fail the pass closed: a bound that is not a count, a trash or record that will not read, or an entry that will not measure or remove stops it with what is left intact, reported as a warning, never as a failure of the verb.
@@ -22,7 +22,7 @@ A person who removes a package, or whose package kendex replaced, can get the by
 
 ## The canonical example
 
-`crates/cli/src/commands/engine_common.rs::tidy_trash` applies the retention pass after a writing verb. A new removal uses `crates/core/src/trash.rs::move_to_trash` and closes on that same pass.
+Use [`move_to_trash`](../../crates/core/src/trash.rs) for a new removal. The [trash tests](../../crates/core/src/trash/tests.rs) check ownership and retention.
 
 ## Revisit when
 
