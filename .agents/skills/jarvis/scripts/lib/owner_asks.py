@@ -353,10 +353,13 @@ def timed_mailbox_read(argv, data, operation, timeout):
         return result
 
 
-def diagnostic(error, operation):
+def diagnostic(error, operation, **context):
     record = error.diagnostic if isinstance(error, Unavailable) else watch.failure(operation, error).record
     if record is None:
-        return
+        if not context:
+            return
+        record = watch.failure(operation, error).record
+    record = {**context, **record}
     # Dependency diagnostics can quote private-file values. Redact inherited
     # credentials and the shared shipped value patterns before any emission.
     try:
@@ -801,28 +804,37 @@ class Sources:
         originals = {row["id"]: row["presentation"] for row in outgoing
                      if row["kind"] == "notice" and (row.get("presentation") or {}).get("route")}
         notices, closes, undelivered = self.presented_routes(originals)
-        delivered = []
+        delivered, reply_failures = [], []
         for reply in incoming:
             parent = reply.get("parent") or {}
-            presentation = notices.get(parent.get("envelope"))
+            notice = parent.get("envelope")
             delivery = reply.get("delivery_id")
             if (reply["kind"] != "directive" or reply.get("from") != "owner" or parent.get("author") != "bot"
-                    or not presentation or not delivery or reply.get("owner_delivered")):
+                    or not delivery or reply.get("owner_delivered")):
+                continue
+            presentation = notices.get(notice)
+            if presentation is None:
+                if notice in closes:
+                    route = originals[notice]["route"]
+                    diagnostic(watch.Failure("owner-asks-deliver", "closed", "original-ask-missing",
+                                             "The closed original ask is absent from the mailbox."),
+                               "owner-asks-deliver", presentation=notice, reply=reply["id"],
+                               destination=route["destination"] + ":" + route["root"])
                 continue
             route = dict(presentation["route"], presenter=presentation["presenter"])
             try:
                 if not self.answer(route, reply["text"], None, delivery):
-                    # An absent ask alone cannot settle a reply. Older mailbox
-                    # compaction can leave its close after removing the ask.
-                    if parent["envelope"] in closes or self.original_close(route):
-                        continue
                     raise Unavailable("The original ask is unavailable.")
                 self.mailbox(local, home, "present", ["--id", reply["id"], "--owner-delivered"])
                 delivered.append(reply["id"])
             except Unavailable as error:
-                diagnostic(error, "owner-asks-deliver")
-                undelivered.append({"id": reply["id"], "cause": str(error)})
-        outcomes, bindings, failures = self.presented_outcomes(local, home, notices, closes, outgoing)
+                diagnostic(error, "owner-asks-deliver", presentation=notice, reply=reply["id"],
+                           destination=route["destination"] + ":" + route["root"])
+                reply_failures.append((notice, {"id": reply["id"], "cause": str(error)}))
+        outcomes, bindings, failures, settled = self.presented_outcomes(local, home, notices, closes, outgoing)
+        # A proved close quiets the pass warning. The queued reply still needs
+        # an origin receipt before the home can record it as delivered.
+        undelivered.extend(failure for notice, failure in reply_failures if notice not in settled)
         return {"v": 1, "kind": "deliveries", "delivered": delivered, "undelivered": undelivered + failures,
                 "followups": outcomes, "bindings": bindings}
 
@@ -865,12 +877,9 @@ class Sources:
             resolved[notice] = dict(presentation, route=dict(route, destination=destination, root=root))
         return resolved, closes, unread
 
-    def original_close(self, route):
-        result = self.mailbox(self.target(route["destination"]), route["root"], "events", ["--box", "to-lane"])
-        return close_events(self.events(result.stdout)["rows"]).get(route["ask"])
-
     def presented_outcomes(self, local, home, notices, closes, outgoing):
         sent = {row["id"] for row in outgoing}
+        settled = set(closes)
         confirmed, bindings, unconfirmed = [], [], []
 
         def follow_up(key, outcomes):
@@ -886,8 +895,10 @@ class Sources:
                         raise Unavailable("The home mailbox did not confirm the follow-up.")
                     confirmed.append(followup_id)
                 except (Unavailable, ValueError, KeyError) as error:
-                    diagnostic(error, "owner-asks-followups")
-                    unconfirmed.append({"id": key, "cause": str(error)})
+                    diagnostic(error, "owner-asks-followups", presentation=key, followup=kind,
+                               destination="local:" + home)
+                    if kind != "resolution":
+                        unconfirmed.append({"id": key, "cause": str(error)})
 
         # The grouped origin read already proved these closes. A second
         # origin read could spend the rest of the pass proving them again.
@@ -916,6 +927,7 @@ class Sources:
                 ask = asks.get(presentation["route"]["ask"])
                 close = closed.get(presentation["route"]["ask"])
                 if close:
+                    settled.add(key)
                     follow_up(key, presentation_outcomes(ask, close, presentation))
                     continue
                 if ask is None:
@@ -935,7 +947,7 @@ class Sources:
                         diagnostic(error, "owner-asks-bindings")
                         unconfirmed.append({"id": key, "cause": str(error)})
                 follow_up(key, presentation_outcomes(ask, None, presentation))
-        return confirmed, bindings, unconfirmed
+        return confirmed, bindings, unconfirmed, settled
 
     def reply(self, route, body, key, retry):
         # KEY is the comment's own id, Linear's CommentCreateInput.id ("The
