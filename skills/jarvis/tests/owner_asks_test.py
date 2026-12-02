@@ -1296,6 +1296,32 @@ os.execvp(argv[0], argv)
         result, recovered = self.run_cli(view="snoozed")
         self.assertEqual((result.returncode, [row["id"] for row in recovered["rows"]]), (0, [remote_row["id"]]), result.stderr)
 
+    def test_recovered_route_uses_exact_destination_and_the_latest_readable_rows(self):
+        local = self.mail(self.home, "ask", "Local question", "--to", "owner", "--options", "a,b", "--reserved")
+        remote, _ = self.remote_origin("remote")
+        ask = self.mail(remote, "ask", "Remote question", "--to", "owner", "--options", "a,b", "--reserved")
+        ssh = (self.bin / "ssh").read_text()
+        kendex = (self.bin / "kendex").read_text()
+        for closed, expected in ((False, "accepted"), (True, "refused")):
+            with self.subTest(closed=closed):
+                self.executable("kendex", kendex)
+                result, full = self.run_cli()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                remote_row, = [row for row in full["rows"] if row["what"] == "Remote question"]
+                if closed:
+                    self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", local], self.home).check_returncode()
+                self.executable("ssh", "#!/bin/sh\nexit 255\n")
+                with patch.dict(self.env, {"FIXTURE_TOKEN": "fixture"}):
+                    result, partial = self.run_cli()
+                self.assertEqual((result.returncode, partial["activeCount"]), (0, int(not closed)), result.stderr)
+                self.assertIn('"destination":"ssh:[redacted]"', result.stderr)
+                self.executable("ssh", ssh)
+                self.executable("kendex", "#!/bin/sh\nexit 1\n")
+                result, receipt = self.act_cli("reply", remote_row, f"recovered-{closed}", text="Choose a.")
+                self.assertEqual((result.returncode, receipt.get("kind")), (0, expected), result.stderr)
+        answer, = [row for row in self.box(remote, "to-lane") if row["kind"] == "answer"]
+        self.assertEqual(answer["re"], ask)
+
     def test_plain_ssh_marks_package_start_before_bash_initializes(self):
         startup = self.root / "bash-env"
         startup.write_text("exit 87\n")
@@ -1786,9 +1812,19 @@ sys.exit(result.returncode)
 
     def test_presented_delivery_continues_after_an_origin_read_times_out(self):
         remote, _, failed_notice = self.owner_presentation(stable=True, destination="ssh:fixture")
-        local, ask, good_notice = self.owner_presentation(stable=True, name="other", presenter="jarvis-" + "b" * 64)
-        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
-        self.ssh('#!/bin/sh\n[ "$2" = "kendex project list --json" ] || exit 96\nexec sleep 30\n')
+        healthy, ask, good_notice = self.owner_presentation(stable=True, name="other", presenter="jarvis-" + "b" * 64,
+                                                            destination="ssh:healthy")
+        registry = self.root / "healthy-registry"
+        self.register(registry, healthy)
+        self.env["HEALTHY_REGISTRY"] = str(registry)
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture healthy"\n')
+        self.ssh('#!/bin/sh\n'
+                 'if [ "$1" = fixture ]; then exec sleep 30; fi\n'
+                 '[ "$1" = healthy ] || exit 96\n'
+                 'case "$2" in\n'
+                 '  "kendex project list --json") exec cat "$HEALTHY_REGISTRY" ;;\n'
+                 '  "bash -s") sleep 2.5 ;;\n'
+                 'esac\nexec bash -c "$2"\n')
         replies = []
         for index, notice in enumerate((failed_notice, good_notice), start=2):
             parent = self.root / f"parent-{index}"
@@ -1803,7 +1839,7 @@ sys.exit(result.returncode)
                    if line.startswith("jarvis-session: owner-asks-failure=")]
         self.assertEqual((record["destination"], record["key"][:2], record["presentation"]),
                          ("ssh:fixture", ["project-list", "timeout"], failed_notice))
-        answer, = [entry for entry in self.box(local, "to-lane") if entry["kind"] == "answer"]
+        answer, = [entry for entry in self.box(healthy, "to-lane") if entry["kind"] == "answer"]
         self.assertEqual((answer["re"], answer["delivery_id"]), (ask, "C123:1.000003"))
         self.assertFalse(any(entry["kind"] == "answer" for entry in self.box(remote, "to-lane")))
 
@@ -2166,6 +2202,33 @@ sys.exit(result.returncode)
         pending = self.command([LANE_MAIL, "pending", "--item", "overseer", "--to", "owner"], origin)
         self.assertEqual((pending.returncode, json.loads(pending.stdout)["id"]), (0, ask), pending.stderr)
 
+        question = "Another remote question"
+        self.mail(origin, "ask", question, "--to", "owner", "--options", "a,b", "--reserved")
+        git_cause = "fatal: detected dubious ownership in repository"
+        self.registry.write_text(listing(entry(self.home, "git-unclassified", cause=git_cause)))
+        for action, field in (("list", "what"), ("render", "question")):
+            with self.subTest(action=action):
+                self.elapse_window()
+                result, partial = self.run_cli(action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(partial["activeCount"], 2)
+                self.assertCountEqual([row[field] for row in partial["rows"]], [question, "Passed on: which archive should we use?"])
+                record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                           if line.startswith("jarvis-session: owner-asks-failure=")]
+                self.assertEqual((record["destination"], record["key"]),
+                                 ("local", ["project-list", "registration-unreadable", "git-unclassified"]))
+                self.assertIn(git_cause, record["detail"])
+
+        with self.held_mailbox(self.home), patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "4"}):
+            result, partial = self.run_cli()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            row, = partial["rows"]
+            self.assertEqual(row["what"], question)
+            self.assertFalse(row["actions"]["done"]["allowed"])
+            result, receipt = self.act_cli("done", row, "home-unread")
+            self.assertEqual((result.returncode, receipt.get("kind")), (0, "refused"), result.stderr)
+        self.assertFalse(any(row["kind"] == "answer" for row in self.box(origin, "to-lane")))
+
     def test_stopped_session_retains_delegated_ask_and_thread(self):
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home, origin)
@@ -2445,11 +2508,14 @@ def render_fixture(home, mode_file):
             return owner_asks.main(args, Session, Refusal)
 
     now = owner_asks.instant("2026-11-02T03:00:00Z")
-    source = CanonicalFixture(home, 1 if mode == "near-limit" else 64)
+    source = CanonicalFixture(home, 1 if mode in ("near-limit", "partial") else 64)
     if mode == "near-limit":
         ask = source.data["mailboxes"][0]["asks"][0]
         ask["text"] = "Near-limit " + "x" * 3695 + " end."
         ask.pop("projection")
+    elif mode == "partial":
+        source.data["failedDestinations"] = ["ssh:fixture"]
+        source.data["readFailures"] = [{"destination": "ssh:fixture", "key": ["project-list", "timeout", "None"]}]
     else:
         for number, request in enumerate(source.data["mailboxes"][0]["asks"]):
             length = 4200 if number == 63 else 800

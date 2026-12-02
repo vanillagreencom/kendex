@@ -38,6 +38,8 @@ A successful page contains `v`, `homeId`, `revision`, `observedAt`, `activeCount
 
 On a request without a cursor, the main reads each destination in full unless its last collection is less than `COLLECTION_SECONDS`, 60 seconds, old. If a destination fails or reaches its deadline, the rows and counts cover the destinations that answered. `list` and `render` report each unread destination, step and cause in an `owner-asks-failure` record on stderr. Continuation pages reuse the saved rows, revision, counts and source diagnostics. When every destination fails or a single row exceeds the page limit, the command returns a cause without counts.
 
+If the local destination fails, the main tries to read its own mailbox separately. An open home copy suppresses its original. When the main cannot read its own mailbox, its last confirmed open copies still suppress their originals and remote actions wait until the home can confirm its copy state.
+
 A change outside the owner's console can appear on the next complete read.
 
 - A request that waits on the home's lock while a collection runs takes that collection.
@@ -52,7 +54,7 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Slack rendering
 
-`render` walks the active and set-aside pages at one revision. It prints the reading time, counts and whole rows with the request preview, age, asker, conversation link and the status of the requested reply. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. When the page walk cannot complete, the object carries only `cause`. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their counts.
+`render` walks the active and set-aside pages at one revision. It prints the reading time, counts and whole rows with the request preview, age, asker, conversation link and the status of the requested reply. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A partial reading adds a bounded `unread` array of destination, step and cause summaries. When the page walk cannot complete, the object carries only `cause`. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their counts.
 
 ## Reply and Done
 
