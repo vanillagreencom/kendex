@@ -4009,6 +4009,61 @@ fi'''))
                              b'"worktree-record"\n')
         self.assertFalse(worktree.exists())
 
+    def test_close_preserves_the_exact_tip_or_reports_the_checkout_absent(self):
+        for merged_status in (0, 1, 2, None):
+            with self.subTest(merged_status=merged_status):
+                case = type(self)()
+                self.addCleanup(case.doCleanups)
+                case.setUp()
+                case.copy_tree(PACKAGE.parent / "github/scripts/lib",
+                               case.source / ".agents/skills/github/scripts/lib", dirs_exist_ok=True)
+                case.real_worktree_source(".env.local .agents")
+                if merged_status == 2:
+                    # The merged check and the push both read HEAD. Fail the
+                    # check's read and leave the actual preservation push native.
+                    tools = case.root / "merge-check-tools"
+                    tools.mkdir()
+                    case.executable(tools / "git", '''#!/bin/bash
+if [[ "$*" == "-C $MERGE_CHECKOUT rev-parse --verify HEAD" ]]; then exit 1; fi
+exec "$REAL_GIT" "$@"
+''')
+                    worktree = case.source / ".agents/skills/worktree/scripts/worktree"
+                    worktree.rename(worktree.with_name("worktree-real"))
+                    case.executable(worktree, f'''#!/bin/bash
+if [[ "$1" == merged ]]; then
+  export MERGE_CHECKOUT="$3" PATH={shlex.quote(str(tools))}:"$PATH"
+fi
+exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
+''')
+                    case.git(case.source, "add", "--", ".agents/skills/worktree/scripts")
+                    case.git(case.source, "commit", "-qm", "plant an unreadable merge-check HEAD")
+                case.env.pop("ORCH_ARCHIVE_ROOT")
+                made = case.create()
+                self.assertEqual(made.returncode, 0, made.stderr)
+                path = Path(case.fields(made.stdout)["path"])
+                clone = Path(case.row["clone"])
+                head = case.commit_in_tree(path, "preserved", "the lane's exact tip\n")
+                if merged_status == 0:
+                    case.git(case.source, "fetch", str(path), "HEAD")
+                    case.git(case.source, "merge", "--ff-only", "FETCH_HEAD")
+                if merged_status is None:
+                    case.git(clone, "worktree", "remove", str(path))
+                if merged_status is not None:
+                    merged = subprocess.run([str(clone / ".agents/skills/worktree/scripts/worktree"),
+                                             "merged", "--checkout", str(path)], cwd=clone, env=case.env,
+                                            capture_output=True)
+                    self.assertEqual(merged.returncode, merged_status, merged.stderr)
+                closed = case.call("close", "--item", "TEST-1", "--preserve-branch")
+                self.assertEqual(closed.returncode, 0, closed.stderr)
+                tip = "absent" if merged_status is None else head
+                self.assertEqual(closed.stdout, f"preserved={tip}\n".encode())
+                self.assertFalse(path.exists())
+                self.assertFalse((clone / ".git/lane-host-item").exists())
+                self.assertEqual(case.git(clone, "branch", "--list", "test-1").strip(),
+                                 b"" if merged_status == 0 else b"test-1")
+                remote = case.git(case.source, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1")
+                self.assertEqual(remote.strip(), head.encode() if merged_status in (1, 2) else b"")
+
     def archive_root_contract(self, expected, **env):
         self.assertEqual(self.create().returncode, 0)
         worktree = Path(self.row["clone"] + "-worktree")

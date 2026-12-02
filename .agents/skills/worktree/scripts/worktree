@@ -1677,18 +1677,17 @@ checkpoint_push_urls() { # WT REF
     worktree_message push-checkpoint-destination-unread "$2" "Could not resolve origin's push destinations in both checkouts." >&2
     return 1
   fi
-  # Relative Git URLs are rooted in the checkout Git runs from. Compare
-  # physical paths, then record the spelling push-read-trusted expects.
-  if [[ "$trusted" != "$effective" ]]; then
-    if ! trusted_physical="$(physical_push_urls "$trusted")" ||
-       ! effective_physical="$(physical_push_urls "$effective")"; then
-      worktree_message push-checkpoint-destination-unread "$2" "Could not resolve a local origin push path." >&2
-      return 1
-    fi
-    if [[ "$trusted_physical" != "$effective_physical" ]]; then
-      worktree_message push-target-mismatch "$2" "The item checkout's origin push destinations differ from the common checkout's trusted origin." >&2
-      return 1
-    fi
+  # A missing local origin must fail before the attempt enters sending,
+  # even when both URLs name the same path. Keep the trusted spelling for
+  # push-read-trusted after comparing the physical destinations.
+  if ! trusted_physical="$(physical_push_urls "$trusted")" ||
+     ! effective_physical="$(physical_push_urls "$effective")"; then
+    worktree_message push-checkpoint-destination-unread "$2" "Could not resolve a local origin push path." >&2
+    return 1
+  fi
+  if [[ "$trusted_physical" != "$effective_physical" ]]; then
+    worktree_message push-target-mismatch "$2" "The item checkout's origin push destinations differ from the common checkout's trusted origin." >&2
+    return 1
   fi
   checkpoint_transport_matches "$wt" "$2" || return 1
   printf '%s\n' "$trusted"
@@ -5449,6 +5448,57 @@ case "${1:-}" in
     esac
     ;;
 
+  preserve-branch)
+    if [[ ( $# -ne 5 && $# -ne 6 ) || "${2:-}" != --checkout || "${3:-}" != /* ||
+          "${4:-}" != --item || ( $# -eq 6 && "$6" != --report-disposition ) ]]; then
+      worktree_message preserve-arguments "${3:-missing}" "Error: use worktree preserve-branch --checkout /path --item ID [--report-disposition]." >&2
+      exit 1
+    fi
+    validate_issue_id "$5" || exit 1
+    PRESERVE_TIP=absent
+    PRESERVE_DISPOSITION=absent
+    if [[ -e "$3" || -L "$3" ]]; then
+      require_non_main_project_worktree "$3" "preserve its branch" || exit 1
+      cd -- "$PROJECT_ROOT"
+      PRESERVE_DISPOSITION=merged
+      PRESERVE_MERGED_RC=0
+      PRESERVE_TIP="$("$SCRIPT_DIR/worktree" merged --checkout "$3")" || PRESERVE_MERGED_RC=$?
+      case "$PRESERVE_MERGED_RC" in
+        0) ;;
+        1|2)
+          PRESERVE_DISPOSITION=pushed
+          PRESERVE_RUNTIME="$SCRIPT_DIR/../../orch/scripts/orch-runtime"
+          if [[ ! -x "$PRESERVE_RUNTIME" ]]; then
+            worktree_message preserve-runtime-missing "$5" "Error: install orch to publish this checkout's branch." >&2
+            exit 1
+          fi
+          if ! PRESERVE_REQUEST="$(jq -cn --arg worktree "$3" '{op:"record-push",mode:"branch",preserve:true,worktree:$worktree}')"; then
+            worktree_message preserve-request-failed "$5" "Error: could not prepare the branch preservation request." >&2
+            exit 1
+          fi
+          if ! PRESERVE_REPLY="$(ORCH_STATE_DIR="$3/tmp" "$PRESERVE_RUNTIME" op --item "$5" --request-json "$PRESERVE_REQUEST")"; then
+            [[ -z "$PRESERVE_REPLY" ]] || printf '%s\n' "$PRESERVE_REPLY" >&2
+            worktree_message preserve-push-failed "$5" "Error: repair the branch push and retry preservation." >&2
+            exit 1
+          fi
+          PRESERVE_TIP="$(jq -er 'select(.ok == true) | .result.head | strings' <<<"$PRESERVE_REPLY")" || PRESERVE_TIP=""
+          ;;
+        *)
+          worktree_message preserve-merge-check-failed "$5" "Error: the merged check exited $PRESERVE_MERGED_RC." >&2
+          exit 1
+          ;;
+      esac
+      if [[ ! "$PRESERVE_TIP" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+        worktree_message preserve-receipt-invalid "$5" "Error: branch preservation did not return a commit ID." >&2
+        exit 1
+      fi
+    fi
+    if [[ "${6:-}" == --report-disposition ]]; then
+      worktree_message preserve-disposition "$PRESERVE_DISPOSITION" >&2
+    fi
+    printf 'preserved=%s\n' "$PRESERVE_TIP"
+    ;;
+
   release-branches)
     if [[ $# -ne 2 ]]; then
       worktree_message release-branches-arguments "$#" "Error: release-branches takes one issue ID" >&2
@@ -6169,7 +6219,7 @@ case "${1:-}" in
     ;;
 
   *)
-    worktree_message command-unknown "${1:-}" "Usage: $0 create|restack|list|remove|cleanup [--stale]|path|exists|merged|release-branches|check|push|fix-links|repair-links|codex-setup|codex-branch|codex-cleanup|claude-setup|claude-cleanup [ID|/path] [options]" >&2
+    worktree_message command-unknown "${1:-}" "Usage: $0 create|restack|list|remove|cleanup [--stale]|path|exists|merged|preserve-branch|release-branches|check|push|fix-links|repair-links|codex-setup|codex-branch|codex-cleanup|claude-setup|claude-cleanup [ID|/path] [options]" >&2
     echo "Run: $0 --help" >&2
     exit 1
     ;;

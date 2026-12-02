@@ -503,8 +503,9 @@ mod push {
         );
     }
 
-    #[test]
-    fn review_checkpoint_refuses_a_worktree_origin_override_before_sending() {
+    // A checkout-relative origin resolves to the same repository from these
+    // siblings, even though Git runs from a different directory in each.
+    fn checkpoint_repo_with_sibling_worktree() -> Repo {
         let mut repo = Repo::new("KEN-1", "");
         let sibling = repo.root.join("ken-1");
         git(
@@ -518,6 +519,69 @@ mod push {
         );
         repo.wt = sibling;
         repo.record(json!({}));
+        repo
+    }
+
+    #[test]
+    fn review_checkpoint_recovers_from_an_unavailable_local_origin() {
+        for relative in [false, true] {
+            let repo = checkpoint_repo_with_sibling_worktree();
+            let origin = repo.root.join("origin.git");
+            let parked = repo.root.join("origin-offline.git");
+            let url = if relative {
+                "../origin.git"
+            } else {
+                origin.to_str().unwrap()
+            };
+            git(&repo.main, &["remote", "set-url", "origin", url]);
+            let push_urls = ["remote", "get-url", "--push", "--all", "origin"];
+            assert_eq!(git(&repo.main, &push_urls), url);
+            assert_eq!(git(&repo.wt, &push_urls), url);
+            let id = marked_round(&repo, &repo.head());
+            let head = commit(&repo.wt, "feature", "round fix\n", "apply the round's fix");
+            checkpoint_receipt(&repo, &id, &head);
+            let branch = format!("recovery/ken-1-review-{id}");
+            let request = json!({
+                "op": "record-push", "mode": "checkpoint", "worktree": repo.wt,
+                "round": {"id": id, "head": head},
+            });
+
+            fs::rename(&origin, &parked).unwrap();
+            let failed = repo.op(request.clone());
+            assert_eq!(exit(&failed), Some(1), "{url}: {}", stderr(&failed));
+            let failed = result(&failed);
+            assert_eq!(
+                failed["attempt"]["outcome"], "not-landed",
+                "{url}: {failed}"
+            );
+            assert!(
+                failed["push"]["stderr"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .any(|line| line
+                        == format!(
+                            "worktree-push-checkpoint-destination-unread: refs/heads/{branch}"
+                        )),
+                "{url}: {failed}"
+            );
+            assert!(repo.read()["push_attempt"].get("send").is_none(), "{url}");
+
+            fs::rename(&parked, &origin).unwrap();
+            assert_eq!(repo.remote(&branch), "", "{url}");
+            let published = result(&repo.op(request));
+            assert_eq!(
+                published["attempt"]["outcome"], "confirmed",
+                "{url}: {published}"
+            );
+            assert_ne!(published["attempt"]["id"], failed["attempt"]["id"], "{url}");
+            assert_eq!(repo.remote(&branch), head, "{url}");
+        }
+    }
+
+    #[test]
+    fn review_checkpoint_refuses_a_worktree_origin_override_before_sending() {
+        let repo = checkpoint_repo_with_sibling_worktree();
         let origin = repo.root.join("origin.git");
         let alternate = repo.root.join("alternate.git");
         git(
