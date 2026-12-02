@@ -865,9 +865,12 @@ export async function writeLauncher(
 
 	const invocation = getPiInvocation(args);
 	const command = [invocation.command, ...invocation.args].map(shellQuote).join(" ");
+	// tmux starts the pane outside the lane process's environment. Carry the lane's state directory across that boundary.
+	const orchStateDir = process.env.ORCH_STATE_DIR;
 	const script = `#!/usr/bin/env bash
 set -euo pipefail
 cd ${shellQuote(cwd)}
+${orchStateDir !== undefined ? `export ORCH_STATE_DIR=${shellQuote(orchStateDir)}` : ""}
 export ${PI_SUBAGENT_DEPTH_ENV}=${invocation.childDepth}
 ${invocation.childEntryOverride ? `export ${PI_SUBAGENT_ENTRY_ENV}=${shellQuote(invocation.childEntryOverride)}` : `unset ${PI_SUBAGENT_ENTRY_ENV}`}
 export PI_SUBAGENT_CHILD_AGENT=${shellQuote(agent.name)}

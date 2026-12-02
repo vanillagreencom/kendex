@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 3.5.2
+
+- Pi pane agents inherit their lane's `ORCH_STATE_DIR`. Agents in linked worktrees can write hand-over receipts to the lane's workflow state without passing `--state-dir`.
+
 ### 3.5.1
 
 - When the startup `pi-bridge` lookup finishes after a later lookup that found a different bridge, the later bridge stays approved. Commands to that bridge no longer fail with "Command origin is not a fixed probe or the resolved pi-bridge".
