@@ -2050,9 +2050,10 @@ done
         &fixtures().join("tmux-hold"),
     );
     await_hold(&mut child, &mark, "capture-pane");
+    // Keep the detached launch worker held after killing its caller. If it
+    // resumed, it could confirm the launch before reconciliation records it.
     child.kill().unwrap();
     child.wait().unwrap();
-    release_hold(&fifo, secs(10), || launcher.fleet().to_string());
     let opening = launcher.fleet();
     assert_eq!(opening["lanes"][0]["status"], "preparing");
     let phase = &opening["intents"].as_array().unwrap().last().unwrap()["phase"];
@@ -2061,6 +2062,7 @@ done
     assert_eq!(phase["session_rows_at_launch"], 1);
     let confirmed = launcher.reconcile_one();
     assert_eq!(confirmed["intent"]["outcome"], "confirmed", "{confirmed}");
+    assert_eq!(confirmed["recorded_now"], true, "{confirmed}");
     let lane = &confirmed["lane"];
     assert_eq!(lane["mail_root"], json!(host.worktree()));
     assert_eq!(lane["mail_root_confirmed"], true);
