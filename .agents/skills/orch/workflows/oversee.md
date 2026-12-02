@@ -390,6 +390,7 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
    - A `successor-not-signed-in` holds its account the same way only when its cause is `auth-wall`: the successor's first turn met a login wall. A refusal before any window opened holds nothing, since the walk already passes over an account holding no sign-in.
    - A `successor-not-signed-in`: sign in the account it names, or exclude it, then request the transfer again.
    - A `successor-asking`: its `step` names the first-run question on the successor's screen, `folder-trust` or `bypass-consent`. Answer that step in the account's config dir before requesting the transfer again; each request before then opens the same question. A dialog no step names fails `successor-not-ready` with the screen it read.
+   - `fallback` names why the runtime consulted the screen at the pre-brief gate. That gate can refuse the successor with its brief still unsent.
    - The successor follows the watch under [takeover § 2](oversee-takeover.md#watch-reader) and starts no second watch.
 
 7. Handle a refusal by its key:

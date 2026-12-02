@@ -1083,15 +1083,60 @@ fn a_transfer_judges_the_successor_by_the_walks_sign_in_answer() {
 fn a_successor_running_another_account_than_its_launch_named_is_refused_before_retirement() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    let runner = suite_runner(&server, "stub-rehomed");
+    let mut runner = suite_runner(&server, "stub-rehomed");
     runner.init_fleet();
+    gated_readiness(&mut runner);
+    let capture = dir.path().join("capture");
+    let capturing = dir.path().join("capturing");
+    let rehome = dir.path().join("rehome");
+    mkfifo(&capture);
+    mkfifo(&rehome);
+    let wrapper = dir.path().join("claude");
+    write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/bash\nif [ \"${{1:-}}\" != --version ]; then\n  exec 9<>'{}'\n  read -r -t 40 -u 9 _ || exit 124\n  exec 9<&-\nfi\nexec '{}' \"$@\"\n",
+            rehome.display(),
+            stub("stub-rehomed").display(),
+        ),
+    );
+    runner.stub = wrapper;
+    let tools = dir.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    write_executable(
+        &tools.join("tmux"),
+        format!(
+            "#!/bin/bash\n[ ! -e \"$TMUX_HOLD_MARK\" ] || unset TMUX_HOLD_FIFO\nexec '{}' \"$@\"\n",
+            fixtures().join("tmux-hold/tmux").display(),
+        ),
+    );
+    runner.tools = Some(tools);
+    runner.env.extend([
+        ("TMUX_HOLD_VERB".to_owned(), "capture-pane".to_owned()),
+        ("TMUX_HOLD_FIFO".to_owned(), capture.display().to_string()),
+        ("TMUX_HOLD_MARK".to_owned(), capturing.display().to_string()),
+    ]);
     let predecessor = Owned::sleep();
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
     runner.transfer_started(&transfer_request(&server, runner.state_dir()));
+    // The gate saw the wrapper on the named seat before asking to see an
+    // idle composer. Rehome by exec while the capture is held.
+    wait_until(
+        "capture reached after the initial account read",
+        SETTLE,
+        || capturing.exists(),
+    );
+    let pane = runner_pane(&server);
+    release_hold(&rehome, SETTLE, || format!("wrapper in {pane}"));
+    await_drawn(&server, &pane, "? for shortcuts");
+    release_hold(&capture, SETTLE, || format!("capture of {pane}"));
     let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
     assert_eq!(intent["outcome"], "failed", "{intent}");
     let account = runner.state_dir().display().to_string();
-    assert_eq!(intent["observation"]["note"], "successor-wrong-account");
+    assert_eq!(
+        intent["observation"]["note"], "successor-wrong-account",
+        "{intent}"
+    );
     assert_eq!(intent["observation"]["account"], account.as_str());
     assert_eq!(
         intent["observation"]["found"],
@@ -4409,7 +4454,23 @@ fn a_crash_before_the_retired_write_never_publishes_over_an_unread_window() {
     runner.env.push(("TMUX_REAL".to_owned(), which_tmux()));
     runner
         .env
-        .push(("TMUX_FAIL_VERB".to_owned(), "kill-window".to_owned()));
+        .push(("TMUX_FAIL_VERB".to_owned(), "capture-pane".to_owned()));
+    let unread = runner.reconcile_one();
+    assert_eq!(unread["intent"]["outcome"], "unconfirmed", "{unread}");
+    assert_eq!(
+        unread["intent"]["observation"]["note"], "pane-unobservable",
+        "{unread}"
+    );
+    assert_eq!(
+        unread["intent"]["observation"]["cause"], "capture-failed",
+        "{unread}"
+    );
+    assert_eq!(
+        runner.fleet()["controller"]["generation"],
+        3,
+        "nothing published"
+    );
+    runner.env.last_mut().unwrap().1 = "kill-window".to_owned();
     let report = runner.reconcile_one();
     assert_eq!(
         report["intent"]["outcome"], "unconfirmed",
@@ -7776,6 +7837,7 @@ fn a_launchers_brief_outlives_it_for_the_reconcile_that_delivers_a_held_start() 
         "held before delivery: {held}"
     );
     assert_eq!(held["observation"]["note"], "session-unbound", "{held}");
+    assert_eq!(held["observation"]["fallback"], "no-start-record", "{held}");
     let fleet = runner.fleet();
     let intents = fleet["intents"].as_array().unwrap();
     assert_eq!(intents.len(), 1, "{fleet}");
@@ -7834,6 +7896,10 @@ fn a_launchers_brief_outlives_it_for_the_reconcile_that_delivers_a_held_start() 
     ));
     let report = runner.reconcile_one();
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["fallback"], "no-start-record",
+        "{report}"
+    );
     let fleet = runner.fleet();
     assert_eq!(fleet["intents"].as_array().unwrap().len(), 1, "{fleet}");
     let overseer = &fleet["controller"];
@@ -12542,6 +12608,7 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
     assert_eq!(intent["outcome"], "failed", "{intent}");
     let observation = &intent["observation"];
     assert_eq!(observation["note"], "successor-not-ready", "{intent}");
+    assert_eq!(observation["fallback"], "no-start-record", "{intent}");
     assert_eq!(
         observation["state"],
         json!({"state": "unjudged", "cause": "no-marker"}),
@@ -12560,6 +12627,151 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
         "the stub's last row: {intent}"
     );
     assert!(live(predecessor.pid()), "abandoned before retirement");
+}
+
+fn pi_transfer(with_rows_dir: bool) -> (Value, Value, tempfile::TempDir, Owned) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    if with_rows_dir {
+        std::fs::create_dir_all(runner.state_dir().join("tmp/lane-mail/overseer")).unwrap();
+    }
+    let seat = dir.path().join("seat");
+    let pi_home = dir.path().join("pi-home");
+    plant_credential(&seat);
+    pi_root_marked(&pi_home);
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let mut pi = pending(runner.state_dir());
+    pi["harness"] = json!("pi");
+    pi["home"] = json!(pi_home.display().to_string());
+    pi["account"] = json!(seat.display().to_string());
+    pi["model"] = json!("pi-claude/claude-fable-5-1");
+    pi["permission"] = json!("native");
+    pi["extra_args"] = json!([]);
+    let mut fleet = runner.fleet();
+    fleet["controller"]["pending"] = pi.clone();
+    runner.write_fleet(&fleet);
+    let mut request = transfer_request(&server, runner.state_dir());
+    request["expected"]["pending"] = pi.clone();
+    request["successor"] = pi;
+    let binaries = format!(
+        "claude={},pi={}",
+        stub("stub-confirm").display(),
+        fixtures().join("stub-unknown-screen/pi").display()
+    );
+    runner.transfer_started_env(&request, &[("AGENT_RUNTIME_HARNESS_BINARIES", &binaries)]);
+    let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
+    (intent, runner.fleet(), dir, predecessor)
+}
+
+#[test]
+fn ken6137_a_pi_successor_whose_screen_no_rule_knows_reads_ready_by_its_start_row() {
+    let (intent, fleet, _dir, predecessor) = pi_transfer(true);
+    assert_eq!(intent["outcome"], "confirmed", "{intent}");
+    assert!(intent["observation"]["fallback"].is_null(), "{intent}");
+    assert_eq!(
+        intent["observation"]["paste_screen"]["state"]["state"], "unjudged",
+        "{intent}"
+    );
+    assert_eq!(
+        fleet["controller"]["session_id"], "0199c003-0000-7000-8000-000000000001",
+        "the session id from the Pi stub's start row: {fleet}"
+    );
+    assert!(!live(predecessor.pid()), "the predecessor is retired");
+}
+
+#[test]
+fn ken6137_a_pi_successor_with_no_rows_dir_takes_the_screen_fallback() {
+    let (intent, _fleet, _dir, predecessor) = pi_transfer(false);
+    let observation = &intent["observation"];
+    assert_eq!(intent["outcome"], "failed", "{intent}");
+    assert_eq!(observation["note"], "successor-not-ready", "{intent}");
+    assert_eq!(
+        observation["fallback"], "start-rows-unavailable",
+        "{intent}"
+    );
+    assert_eq!(observation["state"]["state"], "unjudged", "{intent}");
+    assert!(live(predecessor.pid()), "the predecessor keeps running");
+}
+
+#[test]
+fn ken6137_a_pi_reconcile_checks_the_billed_seat_before_delivering() {
+    for same_seat in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = suite_runner(&server, "stub-confirm");
+        runner.verify = Some(2);
+        runner.init_fleet();
+        let root = runner.state_dir();
+        let home = root.join("pi-home");
+        let seat = root.join("seat");
+        let other = root.join("other-seat");
+        for path in [&home, &seat, &other, &root.join("tmp/lane-mail/overseer")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let program = fixtures().join("stub-unknown-screen/pi");
+        let prior = server.open_kept_dead("predecessor", root);
+        let since = now_ms();
+        let billed = if same_seat { &seat } else { &other };
+        let pane = server.open_window(
+            "successor",
+            root,
+            &format!(
+                "exec env PI_CODING_AGENT_DIR='{}' CLAUDE_CONFIG_DIR='{}' '{}'",
+                home.display(),
+                billed.display(),
+                program.display(),
+            ),
+        );
+        let identity = await_named(&server, &pane, "pi");
+        let brief = root.join("brief");
+        std::fs::write(&brief, "HANDOFF\n").unwrap();
+        let mut opened = phase("window-opened", &server, &pane, since, Some(&brief));
+        opened["home"] = json!(home);
+        let mut fleet = runner.fleet();
+        fleet["controller"] = record_on(&server, root, &prior, None);
+        let mut proposed = pending(root);
+        proposed["harness"] = json!("pi");
+        proposed["model"] = json!("pi-claude/claude-fable-5-1");
+        proposed["home"] = json!(home);
+        proposed["account"] = json!(seat);
+        fleet["controller"]["pending"] = proposed;
+        let mut intent = transfer_intent(Some(opened), None);
+        intent["cause"] = json!("dead");
+        intent["obligations"] = json!({
+            "standing": [
+                {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
+                {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
+            ],
+            "discharged": [{"obligation": {"kind": "receipt"}, "by": "receipt-read", "role": "runner"}],
+        });
+        fleet["intents"] = json!([intent]);
+        runner.write_fleet(&fleet);
+        runner.env.push((
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("pi={}", program.display()),
+        ));
+        let report = runner.reconcile_one();
+        let observation = &report["intent"]["observation"];
+        if same_seat {
+            assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+            assert_eq!(
+                observation["paste_screen"]["state"]["state"], "unjudged",
+                "{report}"
+            );
+            assert_eq!(runner.fleet()["controller"]["account"], json!(seat));
+        } else {
+            assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+            assert_eq!(observation["note"], "successor-wrong-account", "{report}");
+            assert_eq!(observation["found"], json!(other), "{report}");
+            assert!(
+                !home.join("sessions").exists(),
+                "the stub received no brief"
+            );
+        }
+    }
 }
 
 /// A successor whose harness stands on a dialog at the end of the launch's

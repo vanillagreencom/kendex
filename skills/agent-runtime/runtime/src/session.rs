@@ -1090,9 +1090,34 @@ fn user_text(harness: Harness, row: &Value) -> Option<String> {
             if kind != Some("message") || message.get("role")?.as_str()? != "user" {
                 return None;
             }
-            text_parts(message.get("content")?)
+            text_parts(message.get("content")?).map(|text| pi_user_text(&text))
         }
     }
+}
+
+/// The text a Pi user row records, as typed. Pi 1.7.0 expands a typed
+/// `/skill:<name> <args>` before it persists the turn
+/// (`dist/core/agent-session.js`, `_expandSkillCommand`): the skill's block,
+/// `<skill name="<name>" location="<file>">` through `</skill>`, then a
+/// blank line and the trimmed arguments where any were typed. That record
+/// reads back as the command; any other text is kept as written.
+fn pi_user_text(text: &str) -> String {
+    let skill = || {
+        let name = text.strip_prefix("<skill name=\"")?.split_once('"')?.0;
+        if name.is_empty() || name.contains('\n') {
+            return None;
+        }
+        let (block, args) = text.rsplit_once("\n</skill>")?;
+        if !block.contains("\">\nReferences are relative to ") {
+            return None;
+        }
+        if args.is_empty() {
+            return Some(format!("/skill:{name}"));
+        }
+        let args = args.strip_prefix("\n\n")?;
+        Some(format!("/skill:{name} {args}"))
+    };
+    skill().unwrap_or_else(|| text.to_owned())
 }
 
 /// Whether Claude Code marks a `user` row `isMeta`: text it added, such as
@@ -2636,6 +2661,45 @@ mod tests {
             let row = serde_json::json!({"type":"user", "message":{"content":text}});
             assert_eq!(
                 normalize_user_text(&user_text(Harness::Claude, &row).unwrap()),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    /// Pi records a typed `/skill:` command as the skill's expanded block
+    /// with the arguments after it; the row reads back as the command typed,
+    /// so a successor's `/skill:orch` brief matches its own turn. Any other
+    /// text stays as written.
+    #[test]
+    fn a_pi_skill_expansion_reads_as_the_typed_command_only_when_whole() {
+        let brief = "/skill:orch follow .agents/skills/orch/workflows/oversee-takeover.md with the overseer handoff at tmp/handoffs/OVERSEER-HANDOFF.md";
+        let block = "<skill name=\"orch\" location=\"/r/.agents/skills/orch/SKILL.md\">\nReferences are relative to /r/.agents/skills/orch.\n\n# Orch\n\nBody.\n</skill>";
+        let rows = [
+            (
+                "with arguments",
+                format!(
+                    "{block}\n\nfollow .agents/skills/orch/workflows/oversee-takeover.md with the overseer handoff at tmp/handoffs/OVERSEER-HANDOFF.md"
+                ),
+                brief.to_owned(),
+            ),
+            ("no arguments", block.to_owned(), "/skill:orch".to_owned()),
+            ("plain text", brief.to_owned(), brief.to_owned()),
+            (
+                "no skill header",
+                "<skill name=\"orch\">\nBody.\n</skill>".to_owned(),
+                "<skill name=\"orch\">\nBody.\n</skill>".to_owned(),
+            ),
+            (
+                "text after the block with no blank line",
+                format!("{block}\nmore"),
+                format!("{block}\nmore"),
+            ),
+        ];
+        for (name, text, expected) in rows {
+            let row = serde_json::json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": text}]}});
+            assert_eq!(
+                normalize_user_text(&user_text(Harness::Pi, &row).unwrap()),
                 expected,
                 "{name}"
             );

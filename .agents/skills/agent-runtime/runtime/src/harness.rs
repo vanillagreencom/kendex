@@ -266,15 +266,33 @@ impl Harness {
         self.session_id_words("").is_some()
     }
 
+    /// Whether this harness records its session's start before it takes
+    /// typed input: the session-start-row hook's `SessionStart` row, written
+    /// from the harness's own start event, so a brief may be typed once that
+    /// row stands. Measured on Pi 1.7.0, whose row stood with its composer
+    /// drawn and took a paste made at once. Codex CLI 0.172.0 fires its
+    /// SessionStart only at its first prompt, and Copilot CLI 1.0.118 fires
+    /// none before its first prompt, its workspace.yaml standing before its
+    /// composer takes input (a paste made at once was lost). Claude Code's is
+    /// unmeasured, so it is not relied on.
+    pub fn records_start_before_input(self) -> bool {
+        match self {
+            Harness::Pi => true,
+            Harness::Claude | Harness::Codex | Harness::Copilot => false,
+        }
+    }
+
     /// Whether a fresh session of this harness writes its native file only
     /// at its first user turn, so a brief held for its composer is typed
     /// before the session can be bound. Codex CLI 0.169.0 writes no rollout
-    /// before its first turn; Claude Code's file is named by its fixed id,
-    /// and Copilot CLI's workspace.yaml stands as the session opens.
+    /// before its first turn, nor Pi 1.7.0 its session file before its first
+    /// user or assistant message (`dist/core/session-manager.js`,
+    /// `_persist`); Claude Code's file is named by its fixed id, and Copilot
+    /// CLI's workspace.yaml stands as the session opens.
     pub fn session_written_at_first_turn(self) -> bool {
         match self {
-            Harness::Codex => true,
-            Harness::Claude | Harness::Copilot | Harness::Pi => false,
+            Harness::Codex | Harness::Pi => true,
+            Harness::Claude | Harness::Copilot => false,
         }
     }
 
