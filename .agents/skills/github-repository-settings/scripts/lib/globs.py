@@ -111,11 +111,14 @@ def _translate(pattern, where=None):
 
     A trailing `/**` keeps its slash, so `a/**` matches every path under `a`
     and never a tracked file named `a` — which is what `git ls-files --
-    ':(glob)a/**'` answers. The catalog's tests/globs.test.sh
+    ':(glob)a/**'` answers. The standalone bot-instructions package's
+    tests/globs.test.sh
     (https://github.com/vanillagreencom/kendex/blob/main/skills/bot-instructions/tests/globs.test.sh)
-    measures the pair against
-    git's wildmatch, which `renders.md` names as the engine the dialect
-    targets.
+    measures the pair against git's wildmatch, which `renders.md` names as the
+    engine the dialect targets. That suite loads the standalone package's copy
+    of this module. github-repository-settings carries a byte-identical copy,
+    which its suite's `renderer-parity` row holds equal until the standalone
+    package retires (KEN-2362 proposal c28ea5bc).
 
     **A pattern holding no wildcard covers the paths beneath it**, which is
     git's own rule for a pathspec, and the boundary is git's too: `*`, `?` and
