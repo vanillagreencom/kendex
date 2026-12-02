@@ -55,7 +55,7 @@ impl<P> RecordedPane<P> {
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -305,9 +305,8 @@ pub fn run_tagged_in(
     .map_err(|failed| failed.into_error(caller))
 }
 
-/// `run_tagged_in` with the child leading its own process group, which the
-/// bound ends whole: for a program whose own children (a git hook, a
-/// validation it starts) would otherwise outlive a call that gave no answer.
+/// `run_tagged_in` for callers that rely on the child's isolation from
+/// signals to the runtime's process group. All timed runs provide it.
 pub fn run_tagged_in_own_group(
     tag: &'static str,
     program: &'static str,
@@ -317,21 +316,7 @@ pub fn run_tagged_in_own_group(
     place: Place,
     timeout: Duration,
 ) -> Result<Output> {
-    let caller = Caller {
-        program,
-        operation,
-        tag: Some(tag),
-    };
-    start(
-        caller,
-        executable.as_os_str(),
-        args,
-        place,
-        None,
-        true,
-        timeout,
-    )
-    .map_err(|failed| failed.into_error(caller))
+    run_tagged_in(tag, program, executable, operation, args, place, timeout)
 }
 
 /// `run_tagged_in` with `stdin` fed to the child: for a program that takes
@@ -393,7 +378,6 @@ pub fn run_tagged_fed_own_group(
         args,
         place,
         Some((stdin, hold)),
-        true,
         false,
         timeout,
     )
@@ -424,7 +408,6 @@ pub fn run_tagged_alone(
         args,
         place,
         None,
-        false,
         true,
         timeout,
     )
@@ -476,17 +459,21 @@ impl Detached {
 
 impl Drop for Detached {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take()
-            && matches!(child.try_wait(), Ok(None))
-        {
-            // A thread that cannot be started leaves the child a zombie
-            // until this process exits, which is all a reap would end.
-            let _ = std::thread::Builder::new()
-                .name("detached-reap".to_owned())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
+        if let Some(child) = self.child.take() {
+            reap_when_exited(child);
         }
+    }
+}
+
+fn reap_when_exited(mut child: Child) {
+    if matches!(child.try_wait(), Ok(None)) {
+        // A thread that cannot be started leaves the child a zombie
+        // until this process exits, which is all a reap would end.
+        let _ = std::thread::Builder::new()
+            .name("host-reap".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
 }
 
@@ -548,13 +535,15 @@ fn enterable(cwd: &Path) -> std::result::Result<(), Failed> {
 
 /// Start `executable` in `place`, count it, and read its whole answer
 /// within `timeout`; a fed child's stdin closes once its bytes are written.
+/// Every timed child gets a process group, including callers that used
+/// to pass `false` for the group option.
 pub(crate) fn start(
     caller: Caller,
     executable: &OsStr,
     args: &[&str],
     place: Place,
     stdin: Option<&[u8]>,
-    own_group: bool,
+    _own_group: bool,
     timeout: Duration,
 ) -> std::result::Result<Output, Failed> {
     spawn(
@@ -563,7 +552,6 @@ pub(crate) fn start(
         args,
         place,
         stdin.map(|bytes| (bytes, None)),
-        own_group,
         false,
         timeout,
     )
@@ -598,7 +586,6 @@ fn spawn(
     args: &[&str],
     place: Place,
     stdin: Option<(&[u8], Option<Hold>)>,
-    own_group: bool,
     alone: bool,
     timeout: Duration,
 ) -> std::result::Result<Output, Failed> {
@@ -610,9 +597,7 @@ fn spawn(
     if alone {
         command.env_clear();
     }
-    if own_group {
-        lead_group(&mut command);
-    }
+    lead_group(&mut command);
     if let Some(cwd) = place.cwd {
         command.current_dir(cwd);
     }
@@ -657,64 +642,85 @@ fn spawn(
         });
     }
     let started = std::time::Instant::now();
-    // A child leading its own group is ended with the group, so nothing it
-    // started outlives a call that gave no answer.
-    let leader = child.id();
-    let end_group = || {
-        if own_group {
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{leader}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    };
     // A run past its bound names the first line its stderr held by then,
     // such as a wrapper's `setup-building` line for the build it waited on.
-    let no_answer = || {
+    let unanswered = |child: Child| {
         let held = stderr_so_far.lock().map(|b| b.clone()).unwrap_or_default();
         let text = String::from_utf8_lossy(&held);
-        match text.lines().map(str::trim).find(|l| !l.is_empty()) {
-            Some(line) => format!(
-                "no answer within {}s{STDERR_BEGAN}{line}",
-                timeout.as_secs()
-            ),
-            None => format!("no answer within {}s", timeout.as_secs()),
+        let mut cause = format!("no answer within {}s", timeout.as_secs());
+        if let Err(error) = end_group(child) {
+            cause.push_str(&format!("; could not kill its process group: {error}"));
         }
+        if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            cause.push_str(STDERR_BEGAN);
+            cause.push_str(line);
+        }
+        external(cause)
+    };
+
+    // Read both pipes before reaping the leader. An exited but unreaped
+    // leader still reserves its PID, so a pipe held open by a descendant
+    // can time out without risking a signal to a reused group ID.
+    let remaining = || timeout.saturating_sub(started.elapsed());
+    let Ok(stdout) = stdout.recv_timeout(remaining()) else {
+        return Err(unanswered(child));
+    };
+    let Ok(stderr) = stderr.recv_timeout(remaining()) else {
+        return Err(unanswered(child));
     };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if started.elapsed() > timeout {
-                    end_group();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(external(no_answer()));
+                if remaining().is_zero() {
+                    return Err(unanswered(child));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(remaining().min(Duration::from_millis(10)));
             }
             Err(e) => return Err(external(e.to_string())),
         }
     };
-    let remaining = || timeout.saturating_sub(started.elapsed());
-    let unanswered = || {
-        end_group();
-        external(no_answer())
-    };
-    let stdout = stdout
-        .recv_timeout(remaining())
-        .map_err(|_| unanswered())?
-        .map_err(|e| external(e.to_string()))?;
-    let stderr = stderr
-        .recv_timeout(remaining())
-        .map_err(|_| unanswered())?
-        .map_err(|e| external(e.to_string()))?;
     Ok(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.map_err(|e| external(e.to_string()))?,
+        stderr: stderr.map_err(|e| external(e.to_string()))?,
     })
+}
+
+/// End a timed child's group before reaping its leader. Give sudo a chance
+/// to relay TERM to a command the runtime lacks permission to signal.
+#[allow(
+    unsafe_code,
+    reason = "POSIX group signals must fit the timeout cleanup"
+)]
+fn end_group(mut child: Child) -> std::io::Result<()> {
+    let leader = libc::pid_t::try_from(child.id()).expect("Unix child PID fits pid_t");
+    assert!(leader > 1, "timed child leads an isolated process group");
+    let signal = |target, number| {
+        // SAFETY: kill takes only initialized scalars and touches no caller
+        // memory. The target is our unreaped child's PID or its negation,
+        // the group made by process_group(0). Reaping after both calls keeps
+        // either ID from being reused. The call and its errno are thread-safe.
+        if unsafe { libc::kill(target, number) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    if signal(-leader, libc::SIGTERM).is_err() {
+        let _ = signal(leader, libc::SIGTERM);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let killed = signal(-leader, libc::SIGKILL);
+    let _ = child.kill();
+    // Retain ownership of the reap even when the leader is slow to exit,
+    // for example while it is blocked in kernel I/O.
+    reap_when_exited(child);
+    match killed {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(error) => Err(error),
+        Ok(()) => Ok(()),
+    }
 }
 
 /// What releases a held stdin from the output side: the bytes read so far
@@ -1172,50 +1178,111 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
     }
 
     #[test]
+    fn a_default_timeout_ends_the_child_and_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = stub(
+            dir.path(),
+            "u8ac-default-bound",
+            r#"
+sleep 5 &
+printf '%s\n' "$$" "$!" > "$1"
+case "$2" in
+    waiting) wait ;;
+    exited) exit ;;
+    closed) exec >/dev/null 2>&1; wait ;;
+esac
+"#,
+        );
+        let mut survivors = Vec::new();
+        for state in ["waiting", "exited", "closed"] {
+            let pids = dir.path().join(state);
+            let err = run(
+                "u8ac-default-bound",
+                &exe,
+                "bounded",
+                &[pids.to_str().unwrap(), state],
+                Duration::from_millis(500),
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::External { .. }), "{state}: {err:?}");
+            let pids = std::fs::read_to_string(pids).unwrap();
+            let pids: Vec<_> = pids.lines().collect();
+            assert_eq!(
+                pids.len(),
+                2,
+                "{state}: fixture did not start both processes"
+            );
+            for (role, pid) in ["child", "grandchild"].into_iter().zip(pids) {
+                if running_after_cleanup(pid) {
+                    survivors.push((state, role, pid.to_owned()));
+                }
+            }
+        }
+        assert!(
+            survivors.is_empty(),
+            "processes still running: {survivors:?}"
+        );
+    }
+
+    // The child is reaped by the runner. An orphaned grandchild is reaped
+    // elsewhere, so read its state: a zombie has already stopped running.
+    fn running_after_cleanup(pid: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        loop {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            assert!(output.stderr.is_empty(), "{output:?}");
+            let state = state.trim();
+            if state.is_empty() || state.starts_with('Z') {
+                return false;
+            }
+            if std::time::Instant::now() >= deadline {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn a_group_leader_past_its_bound_is_ended_with_what_it_started() {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("grandchild");
         let exe = stub(
             dir.path(),
             "u8ac-group-bound",
-            &format!("sleep 30 &\necho $! > '{}'\nwait\n", pidfile.display()),
+            r#"
+trap 'printf "%s\n" TERM > "$1.term"; exit' TERM
+(trap '' TERM; exec sleep 5) &
+printf '%s\n' "$!" > "$1"
+wait
+"#,
         );
         let err = run_tagged_in_own_group(
             "u8ac-group-bound",
             "u8ac-group-bound",
             &exe,
             "bounded",
-            &[],
+            &[pidfile.to_str().unwrap()],
             Place::default(),
             Duration::from_millis(500),
         )
         .unwrap_err();
         assert!(matches!(err, Error::External { .. }), "{err:?}");
+        assert!(dir.path().join("grandchild.term").is_file());
         let grandchild = std::fs::read_to_string(&pidfile).unwrap();
-        let alive = |pid: &str| {
-            Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        };
-        let mut waited = 0;
-        while alive(&grandchild) && waited < 200 {
-            std::thread::sleep(Duration::from_millis(10));
-            waited += 1;
-        }
         assert!(
-            !alive(&grandchild),
+            !running_after_cleanup(grandchild.trim()),
             "the grandchild outlived its group's bound"
         );
     }
 
-    /// A child started apart leads its own process group, so a signal to
-    /// this process's group does not reach it; an ordinary child shares
-    /// the group.
+    /// Timed children lead their own groups through both the default and
+    /// explicit isolation APIs, so a signal to the runner misses them.
     #[test]
-    fn a_child_started_apart_leads_its_own_process_group() {
+    fn timed_children_lead_their_own_process_groups() {
         let dir = tempfile::tempdir().unwrap();
         let exe = stub(dir.path(), "u8j-group", "echo $$; ps -o pgid= -p $$");
         let read = |out: Output| {
@@ -1225,15 +1292,6 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             let pgid = lines.next().unwrap_or("").trim().to_owned();
             (pid, pgid)
         };
-        let own = String::from_utf8_lossy(
-            &Command::new("ps")
-                .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .trim()
-        .to_owned();
         let (pid, pgid) = read(
             run_tagged_fed_own_group(
                 "u8j-group",
@@ -1249,12 +1307,12 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             .unwrap(),
         );
         assert_eq!(pgid, pid, "a child started apart leads its own group");
-        let (_, shared) = read(
+        let (pid, pgid) = read(
             run_tagged_fed(
                 "u8j-group",
                 "u8j-group",
                 &exe,
-                "shared",
+                "default",
                 &[],
                 Place::default(),
                 b"",
@@ -1262,6 +1320,6 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             )
             .unwrap(),
         );
-        assert_eq!(shared, own, "an ordinary child shares the runtime's group");
+        assert_eq!(pgid, pid, "a default child leads its own group");
     }
 }
