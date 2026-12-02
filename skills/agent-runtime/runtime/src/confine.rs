@@ -10,6 +10,7 @@
 //! grants file says why.
 
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -310,7 +311,7 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
             wrapper: Wrapper {
                 program: WRAPPER.to_owned(),
                 env: linux_env(grants),
-                words: linux_words(grants),
+                words: linux_words_with_masks(grants, checked_credential_masks()?),
                 file: grants.file.clone(),
                 text: serde_json::to_string(grants).expect("grants serialize"),
             },
@@ -322,6 +323,13 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
 /// runtime folder's tmpfs comes before the binds that reach into it, and
 /// the read-only carve-outs after the writable binds they sit inside.
 pub fn linux_words(grants: &Grants) -> Vec<Word> {
+    // Callers that take the words directly still get a mask if inspection
+    // fails. The launch path reports the error before starting bwrap.
+    let masks = credential_masks().filter_map(|(path, mask)| mask.unwrap_or(Some(path)));
+    linux_words_with_masks(grants, masks)
+}
+
+fn linux_words_with_masks(grants: &Grants, masks: impl IntoIterator<Item = PathBuf>) -> Vec<Word> {
     let mut words: Vec<Word> = BASE.iter().map(|w| plain(w)).collect();
     if let Some(dir) = &grants.runtime_dir {
         words.push(plain("--tmpfs"));
@@ -354,19 +362,55 @@ pub fn linux_words(grants: &Grants) -> Vec<Word> {
     }
     // Mask host credentials after the grants so a bind of a parent folder
     // cannot cover one of these mounts.
-    if let Some(home) = std::env::home_dir().filter(|path| path.is_absolute()) {
-        for relative in [".ssh", ".config/fleet", ".fleet"] {
-            let path = home.join(relative);
-            if path.is_dir() {
-                words.extend([plain("--tmpfs"), plain(&path.display().to_string())]);
-            }
-        }
+    for path in masks {
+        words.extend([plain("--tmpfs"), plain(&path.display().to_string())]);
     }
     for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
         words.extend([plain("--unsetenv"), plain(name)]);
     }
     words.push(plain("--"));
     words
+}
+
+fn checked_credential_masks() -> Result<Vec<PathBuf>> {
+    credential_masks()
+        .filter_map(|(_, mask)| mask.transpose())
+        .collect()
+}
+
+fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<PathBuf>>)> {
+    std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .into_iter()
+        .flat_map(|home| {
+            [".ssh", ".config/fleet", ".fleet"].map(move |relative| {
+                let path = home.join(relative);
+                let mask = credential_mask(&path, relative == ".fleet");
+                (path, mask)
+            })
+        })
+}
+
+fn credential_mask(path: &Path, is_fleet: bool) -> Result<Option<PathBuf>> {
+    if !credential_directory(path)? {
+        return Ok(None);
+    }
+    // Fleet control keeps its live shared harness assets under this tree.
+    if is_fleet && credential_directory(&path.join("harness"))? {
+        return Ok(None);
+    }
+    // Bubblewrap needs the backing directory as its mount destination.
+    path.canonicalize()
+        .map(Some)
+        .map_err(|error| Error::io("resolve confinement mask", path, error))
+}
+
+fn credential_directory(path: &Path) -> Result<bool> {
+    match path.metadata() {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::io("inspect confinement mask", path, error)),
+    }
 }
 
 /// The variables the wrapper hands the harness for `grants`, each a shell
@@ -504,27 +548,68 @@ mod tests {
         if std::env::var_os(SOCKET_VAR).as_deref() == Some(OsStr::new(SOCKET)) {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
             let dirs = [".ssh", ".config/fleet", ".fleet"].map(|dir| home.join(dir));
-            for present in [false, true] {
+            let config = home.join(".config");
+            let mut grants = grants("/work/tree");
+            for (present, managed) in [(false, false), (true, false), (true, true)] {
                 if present {
                     for path in &dirs {
                         std::fs::create_dir_all(path).unwrap();
                     }
+                    grants.writable = vec![config.clone()];
+                }
+                if managed {
+                    std::fs::create_dir(home.join(".fleet/harness")).unwrap();
                 }
                 let Confinement::Confined { wrapper } =
-                    confinement(Host::Linux, Harness::Claude, &grants("/work/tree")).unwrap()
+                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
                 else {
                     panic!("expected Linux confinement");
                 };
-                for path in &dirs {
+                let config_bind = present.then(|| {
+                    let path = plain(config.to_str().unwrap());
+                    let bind = [plain("--bind"), path.clone(), path];
+                    wrapper
+                        .words
+                        .windows(3)
+                        .position(|words| words == bind)
+                        .unwrap()
+                });
+                for (path, expected) in dirs.iter().zip([present, present, present && !managed]) {
                     let mount = [plain("--tmpfs"), plain(path.to_str().unwrap())];
-                    assert_eq!(
-                        wrapper.words.windows(2).any(|pair| pair == mount),
-                        present,
-                        "{path:?}"
-                    );
+                    let mask = wrapper.words.windows(2).position(|words| words == mount);
+                    assert_eq!(mask.is_some(), expected, "{path:?}");
+                    if let (Some(bind), Some(mask)) = (config_bind, mask) {
+                        assert!(bind < mask, "{path:?}");
+                    }
                 }
                 let unset = [plain("--unsetenv"), plain(SOCKET_VAR)];
                 assert!(wrapper.words.windows(2).any(|pair| pair == unset));
+            }
+            #[cfg(unix)]
+            {
+                let ssh = &dirs[0];
+                let target = home.join("ssh-storage");
+                std::fs::rename(ssh, &target).unwrap();
+                std::os::unix::fs::symlink(&target, ssh).unwrap();
+                let Confinement::Confined { wrapper } =
+                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
+                else {
+                    panic!("expected Linux confinement");
+                };
+                let mount = |path: &Path| {
+                    let pair = [plain("--tmpfs"), plain(path.to_str().unwrap())];
+                    wrapper.words.windows(2).any(|words| words == pair)
+                };
+                assert!(mount(&target));
+                assert!(!mount(ssh));
+
+                let path = config.join("fleet");
+                std::fs::remove_dir(&path).unwrap();
+                std::os::unix::fs::symlink("fleet", &path).unwrap();
+                let expected = path.metadata().unwrap_err();
+                let error = confinement(Host::Linux, Harness::Claude, &grants).unwrap_err();
+                assert!(matches!(error, Error::Io { path: failed, source, .. }
+                    if failed == path && source.raw_os_error() == expected.raw_os_error()));
             }
             return;
         }
