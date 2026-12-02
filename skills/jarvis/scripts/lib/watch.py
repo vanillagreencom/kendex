@@ -36,6 +36,7 @@ LIVE_SECS = 300
 # asked: its exit, and each failure a Start stores (Session.start_failed).
 DOWN_READINGS = {("stopped", "ended"), ("failed", "launch-failed"), ("blocked", "sign-in-required")}
 NO_CONTROLLER = object()
+StoppedWall = namedtuple("StoppedWall", "fleet fleet_stamp session session_stamp")
 # A machine's role from JARVIS_MAIN_HOST: kind main, satellite or invalid. An
 # invalid value is still a satellite, so a typo never makes a second main.
 Role = namedtuple("Role", "kind dest home")
@@ -663,23 +664,23 @@ def file_stamp(path):
 
 
 def same_controller(controller):
-    # controller status validates the identity and owns the death verdict.
-    # A proc(5) start-time and live-state probe wakes that read without
-    # paying wrapper setup while the Linux process still holds its identity.
+    # controller status owns the death verdict. Match the start forms
+    # from process.rs::still_runs to wake that read without wrapper setup.
     pid, start = controller.get("harness_pid"), controller.get("harness_start")
     if isinstance(pid, str) and re.fullmatch(r"[0-9]{1,10}", pid):
         pid = int(pid)
     if type(pid) is not int or pid <= 0 or not isinstance(start, str):
         return False
+    form, _, began = start.partition(":")
     try:
-        if start.startswith("ticks:"):
+        if form == "ticks":
             fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rsplit(")", 1)[1].split()
-            return fields[0] not in ("Z", "X") and fields[2] != "-1" and start == "ticks:" + fields[19]
-        if start.startswith("lstart:"):
+            return fields[0] not in ("Z", "X") and fields[2] != "-1" and began.strip() == fields[19]
+        if form == "lstart":
             result = checked(["ps", "-p", str(pid), "-o", "stat=", "-o", "lstart="],
                              env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
-            state, began = result.strip().split(maxsplit=1)
-            return state[0] not in ("Z", "X") and start == "lstart:" + began
+            state, *words = result.split()
+            return state[0] not in ("Z", "X") and began.split() == words and bool(words)
     except (OSError, IndexError, ValueError, RuntimeError, subprocess.SubprocessError):
         pass
     return False
@@ -699,8 +700,10 @@ def fleet_is_unstarted(record):
 
 
 def mailbox_stamp(common):
-    # lane-mail owns content, cursor interpretation and read errors. An
-    # unreadable stat is never evidence that those inputs stayed the same.
+    # lane-mail events --box and drain --receipts own envelope and receipt
+    # interpretation. Launching them for every mailbox on each idle fallback
+    # misses the CPU budget. Stamps schedule those reads, and failed stats
+    # never stand for unchanged files.
     box = common / "tmp/lane-mail/overseer"
     try:
         return tuple(file_stamp(box / name) for name in ("to-lane.jsonl", "to-overseer.jsonl", "to-lane.cursor"))
@@ -1090,6 +1093,7 @@ class Watch:
         self.wall_pending = None
         self.next_wall = 0
         self.wall_reading = None
+        self.stopped_wall = None
         # ("read" or "restart", future): the exited controller's status read
         # or its restart, one at a time, so a restart in flight is never judged.
         self.exited_pending = None
@@ -1366,10 +1370,9 @@ class Watch:
         Codex or Copilot record leaves the turn undecided, the pane's judged
         screen adds its `pane` state, and a provider `stop` an idle pane
         draws. Kind is None for a session its rows do not read walled; None
-        with a record that binds no controller; NO_CONTROLLER where no
-        controller or launch is recorded; a Failure where the controller, its rows or
-        its pane were not read: a missing package, or the runtime's refusal
-        of the status, record, verdict or screen read."""
+        with a record that binds no controller; StoppedWall for a freshly
+        confirmed stop; NO_CONTROLLER when no controller needs a status
+        read; Failure when evidence could not be read."""
         try:
             command = [self.bash, LIB / "jarvis-env.sh"]
             record = Path(checked([*command, "fleet-record", self.home], operation="controller-wall").rstrip("\n"))
@@ -1377,13 +1380,20 @@ class Watch:
             prior, self.wall_reading = self.wall_reading, None
             if stamp is None:
                 return NO_CONTROLLER
+            stopped = self.stopped_wall
+            if stopped is not None and (record, stamp) == (stopped.fleet, stopped.fleet_stamp):
+                try:
+                    if file_stamp(stopped.session) == stopped.session_stamp:
+                        return NO_CONTROLLER
+                except OSError:
+                    pass  # The status command owns read errors on this record.
             if prior is not None:
-                old_record, old_stamp, bound, rows_path, rows_stamp, screen, reading = prior
+                old_record, old_stamp, bound, evidence, screen, reading = prior
                 # agent-runtime resolves the session-file and judges the
                 # pane, and orch judges its rows. Use their last resolved
                 # inputs to skip startup when the process and evidence agree.
                 if (record == old_record and stamp == old_stamp and same_controller(bound["controller"])
-                        and file_stamp(rows_path) == rows_stamp
+                        and all(file_stamp(path) == sampled for path, sampled in evidence)
                         and (screen is None or self.pane_screen(bound) == screen)):
                     self.wall_reading = prior
                     return reading
@@ -1394,6 +1404,16 @@ class Watch:
                 error = child_failure("controller-wall", result)
                 return error if error.record["key"][1:] == ["refusal", "dependency"] else None
             bound = json.loads(result.stdout)
+            if bound.get("stopped") is True:
+                # The wall probe only sees the fleet record. The status
+                # owner also reads its private record for new Start/Stop
+                # requests and failures. Sample it before asking for status.
+                try:
+                    session = Path(checked([*command, "session-record", self.home],
+                                           operation="controller-wall").rstrip("\n"))
+                    return StoppedWall(record, stamp, session, file_stamp(session))
+                except (OSError, Failure, subprocess.SubprocessError):
+                    return None  # No reusable evidence. Read status as usual.
             file, harness = bound["rows"], []
             recorded = bound["harness"] in SESSION_RECORDED
             if recorded:
@@ -1411,7 +1431,13 @@ class Watch:
                     return bound["session"], bound["pane"], bound["account"], None, found
                 file, harness = found["file"], ["--harness", bound["harness"]]
             rows_path, screen = Path(file), None
-            rows_stamp = file_stamp(rows_path)
+            paths = [rows_path]
+            if bound["harness"] == "copilot":
+                # agent-runtime session-file resolves workspace.yaml, but
+                # session.rs::last_failure reads its sibling. The first
+                # turn creates it without modifying the workspace file.
+                paths.append(rows_path.with_name("events.jsonl"))
+            evidence = tuple((path, file_stamp(path)) for path in paths)
             verdict = run([self.bash, orch_runtime(), "watch", "wall", "--file", file, *harness],
                           operation="controller-wall")
             if verdict.returncode:
@@ -1431,8 +1457,8 @@ class Watch:
                 screen = self.pane_screen(bound)
                 rows = dict(rows, **self.pane_turn(bound, screen))
             reading = bound["session"], bound["pane"], bound["account"], rows["kind"] if walled else None, rows
-            if not walled and rows.get("stop") is None and rows.get("verdict") in (None, "live"):
-                self.wall_reading = record, stamp, bound, rows_path, rows_stamp, screen, reading
+            if rows.get("verdict") == "wedged" or (rows.get("verdict") in (None, "live") and rows.get("stop") is None):
+                self.wall_reading = record, stamp, bound, evidence, screen, reading
             return reading
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
             return failure("controller-wall", error)
@@ -2251,11 +2277,13 @@ class Watch:
         common = check.common if check is not None else self.home
         box = common / "tmp/lane-mail/overseer"
         try:
-            # owner-unanswered owns coverage. Stamp its live inputs to avoid
-            # rereading both boxes and archived progress on each voice reminder.
-            # The periodic check also sees changes to archived progress files.
+            # owner-unanswered owns archive selection and coverage. Stamp the
+            # directory and progress-log --archived's index to see archive
+            # updates without traversing the archive on each voice reminder.
+            archive = self.home / "state/archive"
             return (tuple(row["id"] for row in waiting), file_stamp(box / "to-lane.jsonl"),
-                    file_stamp(box / "to-overseer.jsonl"), file_stamp(self.home / "state/handoff.md"))
+                    file_stamp(box / "to-overseer.jsonl"), file_stamp(self.home / "state/handoff.md"),
+                    file_stamp(archive), file_stamp(archive / "INDEX.md"))
         except OSError:
             return None
 
@@ -2285,12 +2313,13 @@ class Watch:
             self.next_unanswered = now + min(UNANSWERED_EVERY_SECS,
                                              int(self.settings["JARVIS_VOICE_REMIND_SECS"]) or UNANSWERED_EVERY_SECS)
             inputs = self.owner_coverage_inputs(waiting)
-            if inputs != self.unanswered_inputs or now >= self.next_coverage:
+            if (self.unanswered_rows is not None and inputs is not None
+                    and inputs == self.unanswered_inputs and now < self.next_coverage):
+                self.accept_unanswered(waiting, self.unanswered_rows, now, None)
+            else:
                 self.next_coverage = now + UNANSWERED_EVERY_SECS
                 self.unanswered_inputs = inputs
                 self.unanswered_pending = passes.submit(self.unanswered, list(waiting))
-            elif inputs is not None and self.unanswered_rows is not None:
-                self.accept_unanswered(waiting, self.unanswered_rows, now, None)
         wall = self.wall_pending
         if wall is not None and wall[1].done():
             self.wall_pending = None
@@ -2301,7 +2330,8 @@ class Watch:
             else:
                 reading = wall[1].result()
                 recorded = reading is not NO_CONTROLLER
-                if not recorded:
+                stopped = reading if isinstance(reading, StoppedWall) else None
+                if not recorded or stopped is not None:
                     reading = None
                 self.accept_wedged(reading, now)
                 # A wall read that binds no live controller, or an exit's
@@ -2319,7 +2349,7 @@ class Watch:
                 # before its recovery starts.
                 provider = self.provider_stop(reading)
                 if status:
-                    self.exited_pending = ("read", passes.submit(self.exited))
+                    self.exited_pending = ("read", passes.submit(self.exited), stopped)
                 if kind is not None:
                     usage = []
                     requested = False
@@ -2345,7 +2375,13 @@ class Watch:
         if exited is not None and exited[1].done():
             self.exited_pending = None
             if exited[0] == "read":
-                memory = self.accept_exited(exited[1].result(), now)
+                answer = exited[1].result()
+                memory = self.accept_exited(answer, now)
+                self.stopped_wall = None
+                if (exited[2] is not None and "exited" not in self.state and not isinstance(answer, Failure)
+                        and not answer.get("unread") and (answer.get("state"), answer.get("reason")) in
+                        (("stopped", "stopped"), ("off", "app-off"))):
+                    self.stopped_wall = exited[2]
                 self.release(now)
             else:
                 memory = self.accept_restart(exited[1].result(), now)

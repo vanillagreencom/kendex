@@ -833,10 +833,13 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 return calls.read_text().splitlines()[len(before):]
 
             def assert_acquired(seconds, *roots):
-                drains = [command for command in poll(seconds) if command.endswith(" --receipts")]
+                reads = [(root, command) for line in poll(seconds) for root, _, command in [line.partition(" ")]
+                         if command.startswith(("events ", "drain "))]
+                drains = [root for root, command in reads if command.startswith("drain ")
+                          and command.endswith(" --receipts")]
                 with self.subTest(poll=seconds):
-                    self.assertCountEqual(drains, [f"{root} drain --item overseer --after 0 --receipts"
-                                                   for root in roots])
+                    self.assertCountEqual(drains, map(str, roots))
+                    self.assertEqual({root for root, _ in reads}, set(map(str, roots)))
 
             assert_acquired(0, self.peer, self.home)
             for seconds in (1, 2):
@@ -873,6 +876,20 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             self.assertEqual(poll(39), [])
             self.assertIn("EVENT overseer-unread repo=peer unread=1", watch.log.read_text())
             self.assertEqual(poll(48), [])
+
+            # The registered home's owner page has a separate, earlier deadline.
+            self.registry.write_text(listing(self.home, self.peer, newcomer))
+            self.clock(1000)
+            owner = self.owner_note("Unread owner request")
+            assert_acquired(49, self.home)
+            self.assertEqual(poll(50), [])
+            page = "EVENT owner-unread id=" + owner + " "
+            self.assertNotIn(page, watch.log.read_text())
+            self.clock(1601)
+            assert_acquired(59, self.home)
+            self.assertEqual(poll(60), [])
+            self.assertEqual(watch.log.read_text().count(page), 1)
+            self.assertEqual(poll(69), [])
 
     def test_idle_satellite_starts_no_runtime_wrappers(self):
         main = "main.example:/srv/home"
@@ -1137,6 +1154,19 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 memory = json.loads(watch.path.read_text())["unanswered"]
                 return [row["id"] for row in memory["pending"]], sorted(memory.get("reminded", {}))
 
+            archive = self.home / "state/archive"
+            archived = archive / "2026/earlier.md"
+            archived.parent.mkdir(parents=True)
+            archived.write_text("## Progress log\n\n")
+
+            def record_archive(operation, decision):
+                command = self.scripts / "progress-log"
+                for args in (("--handoff", archived, "--operation", operation, "--result", "checked",
+                              "--decision", decision, "--state-change", "none"), ("--archived", archived)):
+                    result = self.command([command, *args])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+            record_archive("Earlier work", "finished")
             watch = started()
             self.clock(0)
             voice = self.owner_note("voice-request: caller=owner operation=op-1\nBook the flight.")
@@ -1149,14 +1179,26 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                         (239, False, []), (240, False, [voice])):
                 check(*row)
             self.assertEqual(len(windows.read_text().splitlines()), 1)
-            # A restart remembers the last reminder.
+            # After a restart, a refused coverage read leaves the requests
+            # waiting. The next voice check retries before the full interval.
             watch = started()
-            check(240, True, [])
-            check(600, True, [voice, plain])
-            check(720, False, [voice])
+            self.intercept_mail('[ "$1" != events ] || exit 23')
+            try:
+                check(240, True, [])
+                self.assertEqual(saved(), ([voice, plain], [voice]))
+            finally:
+                shutil.copyfile(REPO / "skills/mailbox/scripts/lane-mail", self.mail_command)
+            check(360, True, [voice])
+            check(600, False, [voice, plain])
+            check(720, True, [voice])
             self.assertEqual(saved(), ([voice, plain], [voice]))
-            # A final reply ends the reminders; the plain note still waits.
-            self.mail(self.home, "notice", "booked", "--to", "owner", "--ref", voice)
+            # A writer can cover the request in an archived handoff without
+            # touching either mailbox, the active handoff, or the archive directory.
+            archived_before = archive.stat().st_mtime_ns
+            self.bin.joinpath("date").unlink()
+            record_archive("Handled " + voice, "no reply")
+            self.assertEqual(archive.stat().st_mtime_ns, archived_before)
+            self.assertFalse((self.home / "state/handoff.md").exists())
             check(840, True, [])
             self.assertEqual(saved(), ([plain], []))
             self.mail(self.home, "notice", "answered", "--to", "owner", "--ref", plain)
@@ -2786,7 +2828,8 @@ with open(sys.argv[1], "ab") as out:
                     link.symlink_to(program)
         return directory
 
-    def controller(self, session, account, row, pane="%3", verdict=None, runtime=True, setup=True, harness="claude"):
+    def controller(self, session, account, row, pane="%3", verdict=None, runtime=True, setup=True, harness="claude",
+                   identity=None):
         """The home's live, bound controller SESSION on ACCOUNT in PANE, its
         context stamp a day old: agent-runtime's status read is planted, and
         the real wall verdict judges ROW, an object or a raw line, as the
@@ -2796,7 +2839,7 @@ with open(sys.argv[1], "ab") as out:
         false runs the real wrapper with no binary built on a PATH without
         cargo, whose gh GitHub refuses, where it fetches and builds nothing
         and refuses every command, setup-required, the status read first.
-        HARNESS is the recorded harness, in the home as its directory."""
+        HARNESS is the recorded harness. IDENTITY is the process it reports."""
         directory = self.packages / "agent-runtime"
         if directory.is_symlink():
             directory.unlink()
@@ -2832,13 +2875,25 @@ with open(sys.argv[1], "ab") as out:
             "live": True, "open_intents": [], "server_start": 1790000000,
             "recorded": {"server": 4242, "pane": pane, "session_id": session,
                          "account": account, "harness": harness, "cwd": str(self.home),
-                         "server_socket": "/sock"}}}))
+                         "server_socket": "/sock", **(identity or {})}}}))
         box = self.home / "tmp/lane-mail/overseer"
         box.mkdir(parents=True, exist_ok=True)
         box.joinpath("context.json").write_text(json.dumps(
             {"harness": "claude", "session_id": session, "at": "1970-01-02T00:00:00Z", "pane_key": "4242 " + pane}))
         line = json.dumps({"harness": "claude", "session_id": session, "at": 1, **row}) if isinstance(row, dict) else row
         box.joinpath("session-4242-" + pane[1:] + ".jsonl").write_text(line + "\n")
+        return status
+
+    def live_identity(self, pid):
+        if sys.platform == "linux":
+            # agent-runtime process.rs records the proc(5) starttime.
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            start = "ticks:" + fields[19]
+        else:
+            result = self.command(["env", "LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", pid])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            start = "lstart:" + " ".join(result.stdout.split())
+        return {"harness_pid": str(pid), "harness_start": start}
 
     def session_command(self, answer, code):
         """jarvis-session as the loop runs it: each succeed's arguments logged,
@@ -2912,41 +2967,100 @@ with open(sys.argv[1], "ab") as out:
     def test_live_wall_read_waits_for_new_rows_or_process_exit(self):
         with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as harness:
             try:
-                began = self.command(["env", "LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", harness.pid])
-                self.assertEqual(began.returncode, 0, began.stderr)
-                self.controller("s1", "/accounts/a", {"event": "Stop"})
-                status = self.root / "status.json"
-                reply = json.loads(status.read_text())
-                reply["result"]["recorded"].update(harness_pid=str(harness.pid),
-                                                   harness_start="lstart:" + began.stdout.strip())
-                status.write_text(json.dumps(reply))
-                rows = self.home / "tmp/lane-mail/overseer/session-4242-3.jsonl"
+                native = self.live_identity(harness.pid)
+                padded = dict(native, harness_start="lstart:Fri Dec 4 00:00:00 2026")
                 with patch.dict(os.environ, self.env, clear=True), \
                         patch.object(self.module, "run", wraps=self.module.run) as calls:
-                    watch = self.watch()
-
-                    def read():
+                    def read(watch):
                         calls.reset_mock()
                         result = watch.wall()
                         runtime_calls = [call.args[0] for call in calls.call_args_list
                                          if call.args[0][1:3] == [self.scripts / "lib/jarvis-env.sh", "wall"]]
                         return result, len(runtime_calls)
 
-                    first, started = read()
-                    self.assertEqual(first[:4], ("s1", "4242 %3", "/accounts/a", None))
+                    # ps pads a one-digit day. Runtime status carries the
+                    # canonical, squeezed value from process.rs::recorded_start.
+                    padded_ps = self.executable("ps", "#!/bin/sh\nprintf 'S Fri Dec  4 00:00:00 2026\\n'\n")
+                    self.controller("s1", "/accounts/a", {"event": "Stop"}, identity=padded)
+                    watch = self.watch()
+                    first, started = read(watch)
                     self.assertEqual(started, 1)
-                    self.assertEqual(read(), (first, 0))
+                    self.assertEqual(read(watch), (first, 0))
+                    padded_ps.unlink()
 
-                    rows.write_text(rows.read_text() * 2)
-                    self.assertEqual(read(), (first, 1))
+                    status = self.controller("s1", "/accounts/a", {"event": "Stop"}, identity=native)
+                    watch = self.watch()
+                    self.assertEqual(read(watch), (first, 1))
+                    self.assertEqual(read(watch), (first, 0))
+
+                    self.controller("s1", "/accounts/a", {"event": "StopFailure", "error": "invalid_request",
+                                                         "message": "Prompt is too long"}, identity=native)
+                    wedged, started = read(watch)
+                    self.assertEqual(wedged[4]["verdict"], "wedged")
+                    self.assertEqual(started, 1)
+                    self.assertEqual(read(watch), (wedged, 0))
                     harness.terminate()
                     harness.wait(timeout=10)
+                    reply = json.loads(status.read_text())
                     reply["result"]["live"] = False
                     status.write_text(json.dumps(reply))
-                    self.assertEqual(read(), (None, 1))
+                    self.assertEqual(read(watch), (None, 1))
             finally:
                 if harness.poll() is None:
                     harness.terminate()
+
+    def test_copilot_first_turn_invalidates_workspace_only_wall_read(self):
+        account = self.root / "copilot"
+        workspace = account / "session-state/s1/workspace.yaml"
+        workspace.parent.mkdir(parents=True)
+        workspace.write_text(f"id: s1\ncwd: {self.home}\n")
+        with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as harness:
+            try:
+                self.controller("s1", str(account), {"event": "Stop"}, harness="copilot",
+                                identity=self.live_identity(harness.pid))
+                with patch.dict(os.environ, self.env, clear=True):
+                    watch = self.watch()
+                    self.assertEqual(watch.wall()[4]["reading"], "gone")
+                    events = workspace.with_name("events.jsonl")
+                    events.write_text("\n".join(self.recorded_stop("copilot-quota.jsonl")) + "\n")
+                    self.assertEqual(watch.wall()[3], "usage")
+            finally:
+                harness.terminate()
+
+    def test_settled_stop_waits_for_a_session_record_change(self):
+        status = self.controller("s1", "/accounts/a", {"event": "Stop"})
+        reply = json.loads(status.read_text())
+        reply["result"]["live"] = False
+        recorded = reply["result"]["recorded"]
+        # The confirmed StopController transition sets off for its generation.
+        recorded.update(generation=7, off={"at": "2026-12-02T00:00:00Z", "generation": 7})
+        status.write_text(json.dumps(reply))
+        saved = self.command([REPO / "skills/orch/scripts/orch-runtime", "state", "set", "--fleet",
+                              "/controller", json.dumps(recorded)])
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+
+        def stop(*options):
+            result = self.command([self.scripts / "jarvis-session", "stop", "--home", self.home, *options])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["state"]
+
+        self.assertEqual(stop(), "stopped")
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(self.module, "run", wraps=self.module.run) as calls:
+            watch = self.watch()
+
+            def passes(now):
+                calls.reset_mock()
+                self.exited_passes(watch, now)
+                verbs = [call.args[0][2] for call in calls.call_args_list if call.args[0][1:3] in (
+                         [self.scripts / "lib/jarvis-env.sh", "wall"], [self.scripts / "jarvis-session", "status"])]
+                return verbs
+
+            self.assertEqual(passes(0), ["wall", "status"])
+            self.assertEqual(passes(30), [])
+            self.assertEqual(stop("--origin", "app-off"), "off")
+            self.assertEqual(passes(60), ["wall", "status"])
+            self.assertEqual(passes(90), [])
 
     def test_a_walled_controller_tells_the_owner_once_and_starts_one_succession(self, scenario=None):
         # The failure it stops: a controller whose every turn fails reads only
