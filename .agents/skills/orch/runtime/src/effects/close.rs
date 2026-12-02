@@ -595,6 +595,13 @@ struct Landing {
     notes: Vec<String>,
     comment: Option<(String, String)>,
     box_gap: Option<String>,
+    box_check_delivery: Option<state::BoxDelivery>,
+}
+
+struct BoxCompletion<'a> {
+    item: Option<&'a str>,
+    delivery: Option<state::BoxDelivery>,
+    result: boxes::Completion,
 }
 
 /// The close repairs branch evidence for a completed item or a lane ended
@@ -962,11 +969,18 @@ impl Close<'_> {
         let mut refresh_primary = false;
         let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
         if let Some((cause, done)) = boxes_cause(ground, named_pr, legacy_running, host_absent)
-            && let Some((key, completion)) = self.boxes(cause, done, &mut landing.notes)?
+            && let Some(BoxCompletion {
+                item: key,
+                delivery,
+                result: completion,
+            }) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();
             match completion {
-                boxes::Completion::Settled(note) => landing.notes.extend(note),
+                boxes::Completion::Settled(note) => {
+                    landing.box_check_delivery = delivery;
+                    landing.notes.extend(note);
+                }
                 boxes::Completion::ReportedGap {
                     ticked,
                     note,
@@ -974,6 +988,7 @@ impl Close<'_> {
                 } => {
                     landing.notes.extend(ticked);
                     landing.box_gap = Some(note.clone());
+                    landing.box_check_delivery = delivery;
                     landing.notes.push(note);
                     landing.comment = key.map(str::to_owned).zip(Some(comment));
                     open = disposal.is_some_and(|d| d.of.boxes());
@@ -1038,7 +1053,7 @@ impl Close<'_> {
         cause: boxes::Cause,
         done: bool,
         notes: &mut Vec<String>,
-    ) -> Result<Option<(Option<&str>, boxes::Completion)>> {
+    ) -> Result<Option<BoxCompletion<'_>>> {
         if self.who.tracker != "linear" {
             return Ok(None);
         }
@@ -1062,14 +1077,15 @@ impl Close<'_> {
             }
         };
         let Some(repo) = repo.or_else(|| self.who.repo.clone()) else {
-            return Ok(Some((
-                None,
-                boxes::Completion::Unsettled {
+            return Ok(Some(BoxCompletion {
+                item: None,
+                delivery: None,
+                result: boxes::Completion::Unsettled {
                     note: "boxes-unticked cause=repo-missing".to_owned(),
                     comment: None,
                     may_have_written: false,
                 },
-            )));
+            }));
         };
         let item = match self.read.primary_key() {
             Ok(item) => item,
@@ -1077,14 +1093,15 @@ impl Close<'_> {
                 return Ok(None);
             }
             Err(_) if linear_cli_absent(&self.settings.reads.tracker_cli) => {
-                return Ok(Some((
-                    None,
-                    boxes::Completion::Unsettled {
+                return Ok(Some(BoxCompletion {
+                    item: None,
+                    delivery: None,
+                    result: boxes::Completion::Unsettled {
                         note: "boxes-unticked cause=item-unread".to_owned(),
                         comment: None,
                         may_have_written: false,
                     },
-                )));
+                }));
             }
             Err(error) => return Err(error),
         };
@@ -1093,10 +1110,12 @@ impl Close<'_> {
             pr,
             explicit: self.r.delivery.is_some(),
         };
-        Ok(Some((
-            Some(item),
-            boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done),
-        )))
+        let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
+        Ok(Some(BoxCompletion {
+            item: Some(item),
+            delivery: merged.explicit.then_some(state::BoxDelivery { repo, pr }),
+            result,
+        }))
     }
 
     /// The ground a lane whose work may be over closes on: its item ended
@@ -1507,6 +1526,7 @@ impl Close<'_> {
             notes,
             comment,
             box_gap,
+            box_check_delivery,
         } = landing;
         let request = Request::CloseOwnedResources(CloseOwnedResources {
             item: self.item().to_owned(),
@@ -1520,6 +1540,7 @@ impl Close<'_> {
                 note,
                 comment_at_confirmation: "not-attempted".to_owned(),
             }),
+            box_check_delivery,
         });
         let applied =
             super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;

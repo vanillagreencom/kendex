@@ -4102,6 +4102,11 @@ complete_issue() {
             if [ -n "$evidence_file" ]; then
                 retry+=" --evidence-file $evidence_file"
             fi
+            if [ -n "$expected_description_file" ]; then
+                local quoted_path
+                printf -v quoted_path '%q' "$expected_description_file"
+                retry+=" --expected-description-file $quoted_path"
+            fi
             if [ -n "$post_merge_at" ]; then
                 retry+=" --post-merge-at $post_merge_at"
             fi

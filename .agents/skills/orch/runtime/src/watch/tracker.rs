@@ -2179,6 +2179,7 @@ fn close_one(
         cycle,
         disposed: None,
         box_gap: None,
+        box_check_delivery: None,
     });
     // The close's bounds are judged before its intent persists, as the
     // command's admission judges them.

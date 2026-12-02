@@ -8472,10 +8472,21 @@ fn a_rejected_tracker_comment_does_not_report_posted_on_a_confirmed_close() {
 /// records its outcome. This route keeps the proof gap with the confirmed
 /// intent and fleet log, with the comment explicitly unattempted.
 #[test]
-fn operator_confirmation_retains_the_named_delivery_evidence_gap() {
-    for delivery_on_repeat in [false, true] {
-        let mut fleet =
-            Fleet::boxes_world("Verifying", &done_when(false), "## Summary\nWork landed");
+fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
+    for (delivery_on_repeat, restore_history) in [(false, false), (true, false), (false, true)] {
+        let body = if restore_history {
+            "## Done-when evidence\n1: first proof\n2: second proof\n"
+        } else {
+            "## Summary\nWork landed"
+        };
+        let mut fleet = Fleet::boxes_world("Verifying", &done_when(false), body);
+        let issue_file = fleet.state_dir().join("bin/linear-api.json");
+        let initial_issue = fleet.issue();
+        if restore_history {
+            let mut issue = initial_issue.clone();
+            issue["history_pages"] = json!({"": null});
+            std::fs::write(&issue_file, issue.to_string()).unwrap();
+        }
         fleet.can_preserve_branch();
         fleet.answer("HARNESS_STATE", "exited");
         fleet.answer("CLOSE_STATUS", "1");
@@ -8486,7 +8497,7 @@ fn operator_confirmation_retains_the_named_delivery_evidence_gap() {
         let mut request = bare.clone();
         request["delivery"] = json!({"pr": {"pr": 7}});
         let first = fleet.close(if delivery_on_repeat {
-            bare
+            bare.clone()
         } else {
             request.clone()
         });
@@ -8510,11 +8521,38 @@ fn operator_confirmation_retains_the_named_delivery_evidence_gap() {
         };
         let intent = &held["result"]["effect"]["report"]["intent"];
         assert_eq!(intent["id"], first_intent["id"], "{held}");
+        let note = if restore_history {
+            "boxes-unticked cause=evidence-history-unread boxes=1,2 manual-match=1,2"
+        } else {
+            "boxes-unticked cause=evidence-absent boxes=1,2"
+        };
         let gap = json!({
-            "note": "boxes-unticked cause=evidence-absent boxes=1,2",
+            "note": note,
             "comment_at_confirmation": "not-attempted",
         });
         assert_eq!(intent["box_gap"], gap, "{held}");
+        let confirmed_gap = if restore_history {
+            let unchecked = fleet.close(bare);
+            assert_eq!(unchecked["result"]["word"], "unconfirmed", "{unchecked}");
+            let unchecked_intent = &unchecked["result"]["effect"]["report"]["intent"];
+            assert_eq!(unchecked_intent["id"], intent["id"], "{unchecked}");
+            assert_eq!(unchecked_intent["box_gap"], gap, "{unchecked}");
+            assert!(fleet.sent("issueUpdate").is_empty());
+
+            std::fs::write(&issue_file, initial_issue.to_string()).unwrap();
+            let rechecked = fleet.close(request.clone());
+            assert_eq!(rechecked["result"]["word"], "unconfirmed", "{rechecked}");
+            let renewed = &rechecked["result"]["effect"]["report"]["intent"];
+            assert_eq!(renewed["id"], intent["id"], "{rechecked}");
+            assert_eq!(fleet.sent("issueUpdate").len(), 1);
+            let description = fleet.issue()["description"].as_str().unwrap().to_owned();
+            assert!(description.contains("- [x] first"), "{description}");
+            assert!(description.contains("- [x] second"), "{description}");
+            assert!(renewed["box_gap"].is_null(), "{rechecked}");
+            Value::Null
+        } else {
+            gap
+        };
         let confirmed = reply(&fleet.op(&json!({
             "op": "record-outcome", "intent_id": intent["id"], "outcome": "confirmed",
         })));
@@ -8524,7 +8562,7 @@ fn operator_confirmation_retains_the_named_delivery_evidence_gap() {
         );
         assert_eq!(fleet.lane("KEN-1")["status"], "done");
         assert_eq!(
-            confirmed["result"]["report"]["intent"]["box_gap"], gap,
+            confirmed["result"]["report"]["intent"]["box_gap"], confirmed_gap,
             "{confirmed}"
         );
         let saved = fleet.fleet();
@@ -8534,10 +8572,9 @@ fn operator_confirmation_retains_the_named_delivery_evidence_gap() {
             .iter()
             .find(|row| row["kind"] == "close")
             .unwrap();
-        assert_eq!(row["box_gap"], gap, "{row}");
+        assert_eq!(row["box_gap"], confirmed_gap, "{row}");
         assert_eq!(fleet.close(request)["result"]["word"], "closed");
         assert!(fleet.sent("commentCreate").is_empty());
-        assert!(fleet.sent("issueUpdate").is_empty());
     }
 }
 

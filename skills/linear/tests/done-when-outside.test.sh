@@ -37,7 +37,12 @@ case "$(jq -r '.query' <<<"$payload")" in
   jq -cj '.variables.name as $n | {data:{workflowStates:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:$n,type:(if $n == "Done" then "completed" else "started" end)}]}}}' <<<"$payload" ;;
 *"commentCreate(input:"*) printf '%s' '{"data":{"commentCreate":{"success":true,"comment":{"id":"c-1","body":"ok","createdAt":"2026-11-11T00:00:00Z","updatedAt":"2026-11-11T00:00:00Z","user":{"name":"Test"},"issue":{"identifier":"CC-1","updatedAt":"2026-11-11T00:00:00Z"}}}}}' ;;
 *"issueCreate(input:"*) jq -cj --argjson d "$description" "($started) as \$s | {data:{issueCreate:{success:true,issue:$issue}}}" <<<'null' ;;
-*"issueUpdate(id:"*) jq -cj --argjson d "$description" "(.variables.input.description // \$d) as \$d | {name:(.variables.input.stateId // \"In Review\"),type:\"started\"} as \$s | {data:{issueUpdate:{success:true,issue:$issue}}}" <<<"$payload" ;;
+*"issueUpdate(id:"*)
+  if [ "${REFUSE_UPDATE:-}" = 1 ]; then
+    printf '%s' '{"data":{"issueUpdate":{"success":false}}}'
+  else
+    jq -cj --argjson d "$description" "(.variables.input.description // \$d) as \$d | {name:(.variables.input.stateId // \"In Review\"),type:\"started\"} as \$s | {data:{issueUpdate:{success:true,issue:$issue}}}" <<<"$payload"
+  fi ;;
 *"issue(id:"*) jq -cj --argjson d "$description" "($started) as \$s | {data:{issue:$issue}}" <<<'null' ;;
 *) printf '%s' '{"errors":[{"message":"unexpected query"}]}' ;;
 esac
@@ -47,15 +52,17 @@ chmod +x "$TMP_ROOT/bin/curl"
 
 CURL_LOG="$TMP_ROOT/requests.jsonl"
 STORED="$TMP_ROOT/stored.md"
-run_linear() { # ARG...
+run_in_world() { # BASH_ARG...
   : >"$CURL_LOG"
   RC=0
-  (cd "$TMP_ROOT" && env -u LINEAR_REQUIRE_REACH -u LINEAR_AGENT_LABELS PATH="$TMP_ROOT/bin:$PATH" \
+  (cd "$TMP_ROOT" && env -u LINEAR_REQUIRE_REACH -u LINEAR_AGENT_LABELS \
+    PATH="$TMP_ROOT/bin:$TMP_ROOT/.agents/skills/linear/scripts/commands:$PATH" \
     LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC CURL_LOG="$CURL_LOG" DESCRIPTION_FILE="$STORED" \
-    "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" issues "$@") \
+    "$BASH" "$@") \
     >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || RC=$?
   ERR="$(cat "$TMP_ROOT/err")"
 }
+run_linear() { run_in_world "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" issues "$@"; }
 sent() { jq -s -e --arg op "$1" 'any(.[]; .query | contains($op))' "$CURL_LOG" >/dev/null; }
 
 POST='Post-merge: Read health; Where: service; Why after merge: live service; Deadline: +24h'
@@ -146,6 +153,28 @@ selected|## Done when\n- [ ] branch outcome\n\n## Notes\n- [ ] follow up\n- [x] 
 before-section|- [ ] above\n\n$DONE|--post-merge-at 2026-11-11T00:00:00Z|[1]
 checked|$DONE\n\n## Notes\n- [x] read|--post-merge-at 2026-11-11T00:00:00Z|Done
 ROWS
+
+# The retry after a posted summary must still interpret evidence against the
+# checked description. Replay the CLI's own command with a quoted snapshot path.
+printf '%s\n' '## Done when' '- [ ] branch outcome' >"$STORED"
+snapshot="$TMP_ROOT/branch's description"
+cp "$STORED" "$snapshot"
+REFUSE_UPDATE=1 run_linear complete CC-1 --summary proof --done-when-met 1 \
+  --evidence-file "$TMP_ROOT/proof.txt" --expected-description-file "$snapshot"
+assert_eq "guarded completion returns the refused update" "$RC" 1
+assert "guarded completion posts the summary before refusal" sent commentCreate
+assert "guarded completion reached the refused issue update" sent issueUpdate
+retry="$(jq -r '.error | capture("Rerun '\''(?<command>.+)'\'' without summary flags").command' "$TMP_ROOT/err")"
+run_in_world -c "$retry"
+assert_eq "the guarded retry accepts unchanged criteria" "$RC" 0
+assert "the guarded retry reaches the issue update" sent issueUpdate
+assert_not "the guarded retry has no duplicate summary" sent commentCreate
+
+printf '%s\n' '## Done when' '- [ ] replacement outcome' >"$STORED"
+run_in_world -c "$retry"
+assert_eq "the guarded retry refuses a different description" "$RC" 1
+assert_jq "the guarded retry reports the description change" "$ERR" '.error == "done-when-description-changed"'
+assert_not "the guarded retry never writes to the changed issue" sent issueUpdate
 
 # A started in-PR bundle child passes the pre-merge check only where the
 # post-merge `issues complete` would accept it.

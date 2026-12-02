@@ -442,6 +442,10 @@ pub struct CloseOwnedResources {
     /// The checklist gap to report even if a person confirms the close.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_gap: Option<state::CloseBoxGap>,
+    /// A completed proof check for a named pull request. With no gap, it
+    /// records that the check found no boxes left to report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_check_delivery: Option<state::BoxDelivery>,
 }
 
 impl CloseOwnedResources {
@@ -2271,6 +2275,7 @@ pub(super) fn close_owned_resources(
         cycle: r.cycle.clone(),
         disposed: r.disposed.clone(),
         box_gap: r.box_gap.clone(),
+        box_check_delivery: r.box_check_delivery.clone(),
         ..LaneMembers::default()
     }
     .write(&mut intent.extra)?;
@@ -2281,10 +2286,8 @@ pub(super) fn close_owned_resources(
     })
 }
 
-/// A repeated close's landing on the open close it reconciles: a merge
-/// cycle, checklist gap or disposal the open intent records none of, which the repeat's
-/// request carries (a delivery the first ask named none of), is written on
-/// it, so the close's outcome records it. One the intent records stands.
+/// Attach a missing landing record to the open close. A fresh checklist
+/// check of the same named delivery can also replace or clear its gap.
 fn landing_on_repeat(
     path: &Path,
     doc: &mut Document,
@@ -2294,7 +2297,14 @@ fn landing_on_repeat(
     let mut members = LaneMembers::of(path, intent)?;
     let cycle = members.cycle.is_none() && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
-    let box_gap = members.box_gap.is_none() && r.box_gap.is_some();
+    let same_check = r.box_check_delivery.as_ref().is_some_and(|incoming| {
+        members
+            .box_check_delivery
+            .as_ref()
+            .is_some_and(|held| held.same_pull(incoming))
+    });
+    let box_gap = (members.box_gap.is_none() && r.box_gap.is_some())
+        || (same_check && members.box_gap != r.box_gap);
     if !(cycle || disposed || box_gap) {
         return Ok(());
     }
@@ -2306,6 +2316,7 @@ fn landing_on_repeat(
     }
     if box_gap {
         members.box_gap = r.box_gap.clone();
+        members.box_check_delivery = r.box_check_delivery.clone();
     }
     members.write(&mut intent.extra)?;
     let rows = record::array_mut(path, doc, "intents")?;
@@ -4734,6 +4745,7 @@ mod tests {
             cycle: None,
             disposed: None,
             box_gap: None,
+            box_check_delivery: None,
         });
         let err = run(&path, &keep).unwrap_err();
         assert_eq!(err.key(), "close-kind-differs");
@@ -4781,6 +4793,7 @@ mod tests {
             cycle: None,
             disposed: None,
             box_gap: None,
+            box_check_delivery: None,
         });
         let err = apply_on(&path, &no_landing, &env(), LOCK, &unreadable).unwrap_err();
         assert_eq!(err.key(), "harness-unreadable");
@@ -4801,6 +4814,7 @@ mod tests {
             cycle: None,
             disposed: None,
             box_gap: None,
+            box_check_delivery: None,
         });
         let err = apply_on(&path, &both, &env(), LOCK, &kernel(4)).unwrap_err();
         assert_eq!(err.key(), "close-ground-ambiguous");
@@ -4821,6 +4835,7 @@ mod tests {
             cycle: None,
             disposed: None,
             box_gap: None,
+            box_check_delivery: None,
         });
         let Report::CloseOwnedResources(c) = apply_on(&path, &terminal, &env(), LOCK, &kernel(4))
             .unwrap()
@@ -4894,6 +4909,7 @@ mod tests {
             cycle: None,
             disposed: None,
             box_gap: None,
+            box_check_delivery: None,
         });
         let id = intend(&path, &terminal);
         run(&path, &outcome(&id, Outcome::Confirmed)).unwrap();
@@ -4935,6 +4951,7 @@ mod tests {
                 cycle: None,
                 disposed: None,
                 box_gap: None,
+                box_check_delivery: None,
             })
         };
         let closed = |path: &Path, request: &Request| {
