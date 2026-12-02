@@ -783,6 +783,13 @@ while IFS='|' read -r shard path; do
   claims_file "$wf_prose" "$TMP/claims-prose"
   check "a claim left only in a comment is reclaimed: $path" "" \
     "$(comm -23 "$UNIV" <(sort -u "$TMP/claims-prose"))"
+  if [[ "$path" == skills/commit-guards/tests/md-refs.test.sh ]]; then
+    if owner="$(cd "$PART" && tools/ci-job-set --suite-shards "$path")"; then
+      check "the selector follows the md-refs fallback" guards-hooks "$owner"
+    else
+      bad "the selector could not read the md-refs fallback"
+    fi
+  fi
 done <<'ROWS'
 guards-hooks-tail|hooks/tests/lane-mail-*.test.sh
 guards-hooks-tail|hooks/tests/reviewer-*.test.sh
