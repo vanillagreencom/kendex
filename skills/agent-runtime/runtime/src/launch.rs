@@ -676,7 +676,7 @@ pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
 /// ssh. The tier is [`ContextTier::of_copilot_list`]; a launch on another
 /// harness or naming no model takes [`ContextTier::Native`] with no read.
 /// Refuses what the build refuses.
-fn copilot_context_tier(intent: &LaunchIntent) -> Result<ContextTier> {
+pub fn copilot_context_tier(intent: &LaunchIntent) -> Result<ContextTier> {
     let model = match (intent.harness, intent.model.as_deref()) {
         (Harness::Copilot, Some(model)) if !model.is_empty() => model,
         (Harness::Copilot | Harness::Claude | Harness::Codex | Harness::Pi, _) => {
@@ -1261,14 +1261,13 @@ cat > /dev/null
             i.home = Some(home.clone());
             i.program = Some(program.clone());
             i.model = Some(model.to_owned());
-            i.context_tier = copilot_context_tier(&i).unwrap();
+            let command = build_local(&mut i).unwrap();
             let got = match &i.context_tier {
                 ContextTier::Long => Want::Long,
                 ContextTier::Native => Want::Native,
                 ContextTier::Unread(_) => Want::Unread,
             };
             assert_eq!(got, want, "{model} through {}", program.display());
-            let command = build(&i).unwrap();
             assert_eq!(
                 command.args.windows(2).any(|w| w == COPILOT_LONG_TIER),
                 want == Want::Long,

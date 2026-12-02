@@ -67,6 +67,19 @@ enum Verb {
         #[arg(long)]
         harness: Option<String>,
     },
+    /// Print the context words Fleet's Ncopilot should add for this home and model.
+    ///
+    /// The JSON reply's result.words contains ["--context", "long_context"]
+    /// if both tiers cost the same, or [] otherwise. If Copilot's model list
+    /// cannot be read, exit 1 with copilot_model_list_unavailable and its cause.
+    CopilotContextWords {
+        /// The absolute path to the Copilot home used for sign-in.
+        #[arg(long)]
+        home: PathBuf,
+        /// The Copilot model id.
+        #[arg(long)]
+        model: String,
+    },
     /// Open a tmux window on the named socket and session, start the
     /// harness the intent file describes in it, and write the launch record.
     /// An intent naming its account and no home runs under the home that
@@ -2117,6 +2130,43 @@ fn callers_pane(pane: &host::Pane) -> bool {
     own == pane.id && server == Some(pane.server.pid)
 }
 
+fn copilot_context_words(home: PathBuf, model: String, program: Option<PathBuf>) -> Result<Value> {
+    let intent = LaunchIntent {
+        harness: Harness::Copilot,
+        home: Some(home),
+        account: None,
+        cwd: std::env::current_dir().map_err(|e| Error::io("read", ".", e))?,
+        model: Some(model),
+        effort: None,
+        agent: None,
+        permission: launch::Permission::Native,
+        question_tool: launch::QuestionTool::Off,
+        compaction: launch::Compaction::Native,
+        brief: launch::Brief::None,
+        resume: None,
+        session_id: None,
+        env: Default::default(),
+        env_remove: Vec::new(),
+        compaction_env: None,
+        extra_args: Vec::new(),
+        program,
+        grants: None,
+        claude_sign_in: None,
+        context_tier: launch::ContextTier::Native,
+    };
+    let words: &[&str] = match launch::copilot_context_tier(&intent)? {
+        launch::ContextTier::Long => &harness::COPILOT_LONG_TIER,
+        launch::ContextTier::Native => &[],
+        launch::ContextTier::Unread(cause) => {
+            return Err(Error::refused(
+                launch::COPILOT_MODEL_LIST_UNAVAILABLE,
+                &[("cause", &cause)],
+            ));
+        }
+    };
+    Ok(serde_json::json!({ "words": words }))
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the session command's own launch and exact stop of the one session its record names"
@@ -2145,6 +2195,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             }
             Ok(serde_json::Value::Array(rows))
         }
+        Verb::CopilotContextWords { home, model } => copilot_context_words(home, model, None),
         Verb::Launch {
             intent,
             record: record_path,
@@ -3214,6 +3265,86 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_context_words_report_equal_pricing_higher_pricing_and_an_unread_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let program = home.join("copilot");
+        let fixture = r#"#!/bin/sh
+[ "$*" = "--headless --stdio --no-auto-update" ] || exit 2
+[ "$COPILOT_HOME" = "$(dirname "$0")" ] || exit 3
+IFS= read -r header
+IFS= read -r blank
+length=${header#Content-Length: }
+body=$(head -c "${length%?}")
+case $body in *'"method":"models.list"'*) ;; *) exit 4 ;; esac
+cat "$COPILOT_HOME/models-reply"
+cat > /dev/null
+"#;
+        let output = host::run(
+            "sh",
+            Path::new("sh"),
+            "write-fixture",
+            &[
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "_",
+                fixture,
+                program.to_str().unwrap(),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        let list = serde_json::json!({"result": {"models": [
+            {"id": "claude-opus-5.5", "billing": {"tokenPrices": {
+                "inputPrice": 4, "outputPrice": 20,
+                "longContext": {"inputPrice": 4, "outputPrice": 20}}}},
+            {"id": "gpt-6.2-sol", "billing": {"tokenPrices": {
+                "inputPrice": 2, "outputPrice": 10,
+                "longContext": {"inputPrice": 4, "outputPrice": 15}}}},
+        ]}});
+        let rows = [
+            (
+                list.clone(),
+                "claude-opus-5.5",
+                Some(&["--context", "long_context"][..]),
+            ),
+            (list, "gpt-6.2-sol", Some(&[][..])),
+            (
+                serde_json::json!({"error": {"code": -32000, "message": "not signed in"}}),
+                "claude-opus-5.5",
+                None,
+            ),
+        ];
+        for (mut response, model, expected) in rows {
+            response["jsonrpc"] = serde_json::json!("2.0");
+            response["id"] = serde_json::json!(1);
+            let response = response.to_string();
+            std::fs::write(
+                home.join("models-reply"),
+                format!("Content-Length: {}\r\n\r\n{response}", response.len()),
+            )
+            .unwrap();
+            let result =
+                copilot_context_words(home.clone(), model.to_owned(), Some(program.clone()));
+            match expected {
+                Some(words) => assert_eq!(result.unwrap()["words"], serde_json::json!(words)),
+                None => {
+                    let refusal = protocol::Refusal::from(&result.unwrap_err());
+                    assert_eq!(refusal.key, "copilot_model_list_unavailable");
+                    assert_eq!(
+                        refusal.fields,
+                        [(
+                            "cause".to_owned(),
+                            "models.list answered: not signed in".to_owned()
+                        )]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_first_delivery_follows_the_id_to_the_transcript_its_writer_creates() {
