@@ -87,9 +87,9 @@ use crate::effects::relaunch::{Close as RecordClose, Relaunch as RecordRelaunch}
 use crate::effects::start_brief;
 use crate::mailbox::Refusal;
 use crate::marker;
-use crate::ops::CLOUD_KIND;
 use crate::ops::lane::RecoveryReason;
 use crate::ops::wall::{self, RecordWallPauses, WallObservation, WallReading};
+use crate::ops::{CLOUD_KIND, admit_launch_key};
 use crate::settings::{self, Settings, WallRelaunch, WatchSettings};
 use crate::state::{self, CloseGround, FleetState, Lane, LaneMembers, LaneStatus};
 use agent_runtime::accounts::walk::{self as lane_walk, Chosen, WalkAnswer, WalkRequest, Walked};
@@ -3600,6 +3600,8 @@ pub(crate) fn compose_relaunch(
     if is_reading_lane(&lane.item) {
         return Err("reading-lane".to_owned());
     }
+    let tracker = lane.tracker.as_deref().filter(|value| !value.is_empty());
+    admit_launch_key(&lane.item, tracker).map_err(|error| error.key().to_owned())?;
     if lane.class.is_none()
         || lane
             .class_reason
@@ -3652,13 +3654,16 @@ pub(crate) fn compose_relaunch(
         "refresh": refresh,
         "brief_file": brief.display().to_string(),
     });
-    for (key, value) in [("account", how.account), ("exclude_account", how.exclude)] {
+    for (key, value) in [
+        ("account", how.account),
+        ("exclude_account", how.exclude),
+        ("tracker", tracker),
+    ] {
         if let Some(value) = value {
             request[key] = json!(value);
         }
     }
     for (key, value) in [
-        ("tracker", &lane.tracker),
         ("repo", &lane.repo),
         ("model", &lane.model),
         ("effort", &lane.effort),
