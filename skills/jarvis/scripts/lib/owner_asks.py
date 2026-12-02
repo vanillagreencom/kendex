@@ -53,6 +53,24 @@ READ_PHASES = {"ssh-start": "the SSH session startup", "login-shell": "sudo and 
 READ_PHASE_PREFIX = "owner-asks: phase="
 VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
+PAGE_ROW_FIELDS = {
+    "id": "Stable opaque identity",
+    "revision": "Revision of the containing page",
+    "kind": "jarvis-ask or fleet-approval",
+    "what": "Decision text or task action with any required evidence, shortened for an issue preview when present",
+    "askedBy": "Original author, with id and name",
+    "askedAt": "Original request time",
+    "link": "HTTP conversation link with label and url, or null",
+    "threadRef": "Opaque conversation reference",
+    "state": "open, checking or snoozed",
+    "snoozedUntil": "Snooze time, or null",
+    "actions": "Available actions with allowed and reason for each",
+    # Optional row fields.
+    "askType": "decision or task. Older mailbox asks default to decision",
+    "title": "Request preview title for an ask with a confirmed issue",
+    "summary": "Request preview summary for an ask with a confirmed issue",
+    "statusText": "Clarification, approval instructions or an unconfirmed link",
+}
 # A first page reuses the last complete collection younger than this, so
 # consoles polling an unchanged list share one mailbox read per window.
 COLLECTION_SECONDS = 60
