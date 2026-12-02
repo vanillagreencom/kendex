@@ -797,7 +797,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         output, _ = self.read_pass(cursor)
         self.assertNotIn("EVENT overseer-unread", output)
 
-    def test_local_mail_poll_reads_changes_and_rechecks_idle_mail_at_ten_seconds(self):
+    def test_local_mail_poll_reads_only_the_changed_mailbox(self):
         calls = self.root / "mail.calls"
         self.intercept_mail('printf "%s %s\\n" "$PWD" "$*" >> ' + shlex.quote(str(calls)))
         self.registry.write_text(listing(self.peer))
@@ -810,7 +810,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         cursor_file = self.home / "tmp/lane-mail/overseer/to-lane.cursor"
         os.utime(cursor_file, ns=(1_000_000_000, 1_000_000_000))
         baseline = cursor_file.stat()
-        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "30"
+        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "86400"
 
         class Inline:
             def submit(self, call, *args, **kwargs):
@@ -821,8 +821,8 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
             watch = self.watch()
             # Other duties and batching have independent deadlines.
-            watch.next_wall = watch.next_relay = watch.next_report = watch.next_unanswered = 30
-            watch.next_presence["local"] = 30
+            watch.next_wall = watch.next_relay = watch.next_report = watch.next_unanswered = 10 ** 9
+            watch.next_presence["local"] = 10 ** 9
             pending = None
 
             def poll(seconds):
@@ -832,31 +832,86 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                     pending = watch._poll(Inline(), pending, seconds)
                 return calls.read_text().splitlines()[len(before):]
 
-            def assert_acquired(seconds):
+            def assert_acquired(seconds, *roots):
                 drains = [command for command in poll(seconds) if command.endswith(" --receipts")]
                 with self.subTest(poll=seconds):
                     self.assertCountEqual(drains, [f"{root} drain --item overseer --after 0 --receipts"
-                                                   for root in (self.peer, self.home)])
+                                                   for root in roots])
 
-            assert_acquired(0)
+            assert_acquired(0, self.peer, self.home)
             for seconds in (1, 2):
                 self.assertEqual(poll(seconds), [])
 
             self.mail(self.peer, "notice", "after the first poll", "--to", "owner")
-            assert_acquired(3)
+            assert_acquired(3, self.peer)
             self.assertEqual(poll(4), [])
             self.assertIn("\nafter the first poll\n", watch.log.read_text())
 
             self.owner_note("new input for the home inbox")
-            assert_acquired(6)
+            assert_acquired(6, self.home)
             receipt = self.command([*ack, "2"])
             self.assertEqual(receipt.returncode, 0, receipt.stderr)
             self.assertEqual(cursor_file.stat().st_size, baseline.st_size)
             self.assertNotEqual(cursor_file.stat().st_mtime_ns, baseline.st_mtime_ns)
-            assert_acquired(7)
-            for seconds in (8, 9, 16):
+            assert_acquired(7, self.home)
+            for seconds in (8, 9, 16, 17):
                 self.assertEqual(poll(seconds), [])
-            assert_acquired(17)
+
+            # The fallback discovers a newly registered project even when every
+            # known mailbox is still untouched.
+            newcomer = self.project("newcomer")
+            self.registry.write_text(listing(self.peer, newcomer))
+            assert_acquired(27, newcomer)
+
+            self.clock(0)
+            self.mail(self.peer, "send", "unread directive", "--directive")
+            assert_acquired(28, self.peer)
+            self.assertEqual(poll(29), [])
+            self.assertNotIn("EVENT overseer-unread", watch.log.read_text())
+            self.clock(901)
+            assert_acquired(38, self.peer)
+            self.assertEqual(poll(39), [])
+            self.assertIn("EVENT overseer-unread repo=peer unread=1", watch.log.read_text())
+            self.assertEqual(poll(48), [])
+
+    def test_idle_satellite_starts_no_runtime_wrappers(self):
+        main = "main.example:/srv/home"
+        self.settings["JARVIS_MAIN_HOST"] = main
+        calls = self.root / "runtime.calls"
+        for package in ("agent-runtime", "orch"):
+            copied = self.packages / package
+            copied.unlink()
+            shutil.copytree(REPO / "skills" / package / "scripts", copied / "scripts", symlinks=True)
+            runtime = copied / "scripts" / (package if package == "agent-runtime" else "orch-runtime")
+            runtime.unlink()
+            runtime.write_text('#!/bin/sh\necho "$*" >> ' + shlex.quote(str(calls)) + '\nexit 72\n')
+            runtime.chmod(0o755)
+        probes = self.root / "forward-probes"
+        self.executable("ssh", '#!/bin/sh\nprintf "%s\\n" "$*" >> ' + shlex.quote(str(probes)) +
+                        '\nprintf "count=0 first=\\n"\n')
+
+        class Inline:
+            def submit(self, work, *args, **kwargs):
+                result = Future()
+                result.set_result(work(*args, **kwargs))
+                return result
+
+        home = self.project("satellite")
+        self.home = home
+        (home / "tmp/workflow-state-oversee.json").unlink()
+        with patch.dict(os.environ, self.env | {"JARVIS_MAIN_HOST": main}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            pending = None
+            for second in (0, 1, 10, 11, 30, 31, 60, 61, 62):
+                if second == 30:
+                    initialized = self.command([REPO / "skills/orch/scripts/orch-runtime", "state", "init", "--fleet"])
+                    self.assertEqual(initialized.returncode, 0, initialized.stderr)
+                with patch.object(self.module.time, "monotonic", return_value=second):
+                    pending = watch._poll(Inline(), pending, second)
+            self.assertEqual(sum(" main.example " in line for line in probes.read_text().splitlines()), 2)
+            self.assertEqual(watch.cursors["relay"], {"state": "ok"})
+            self.assertFalse(calls.exists(), calls.read_text() if calls.exists() else "")
 
     def test_watch_loop_reads_python_clock_and_sleeps_until_idle_deadline(self):
         args = ["watch.py", "loop", "--home", str(self.home), "--bash", BASH]
@@ -1053,6 +1108,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         helper.write_text('printf "%s\\n" "$*" >> ' + shlex.quote(str(windows)) +
                           '\nexec "$BASH" "${BASH_SOURCE[0]%/*}/owner-unanswered-real" "$@"\n')
         self.settings["JARVIS_VOICE_REMIND_SECS"] = "120"
+        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "86400"
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
                 ThreadPoolExecutor(max_workers=1) as passes:
             pending = Future()
@@ -1062,52 +1118,49 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 watch.next_presence["local"] = 10 ** 9
                 return watch
 
-            def check(now, submits, reminded):
-                """One _poll at now and, where it starts a check, the poll that accepts it: the ids reminded."""
+            def check(age, submits, reminded):
+                """One poll at age and, where it starts a check, the poll that accepts it."""
+                self.clock(age)
+                now = base + age
                 before = watch.log.read_text() if watch.log.exists() else ""
-                watch._poll(passes, pending, now)
-                submitted = watch.unanswered_pending is not None
-                if submitted:
-                    watch.unanswered_pending.result(timeout=60)
+                with patch.object(self.module, "epoch", return_value=now):
                     watch._poll(passes, pending, now)
+                    submitted = watch.unanswered_pending is not None
+                    if submitted:
+                        watch.unanswered_pending.result(timeout=60)
+                        watch._poll(passes, pending, now)
                 added = watch.log.read_text()[len(before):] if watch.log.exists() else ""
                 self.assertEqual((submitted, re.findall(r"^EVENT owner-unanswered id=(\S+) ", added, re.M)),
-                                 (submits, reminded), now)
+                                 (submits, reminded), age)
 
             def saved():
                 memory = json.loads(watch.path.read_text())["unanswered"]
                 return [row["id"] for row in memory["pending"]], sorted(memory.get("reminded", {}))
 
             watch = started()
+            self.clock(0)
             voice = self.owner_note("voice-request: caller=owner operation=op-1\nBook the flight.")
             plain = self.owner_note("plain ask")
             self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", voice, "--progress")
             watch.accept(self.acquire_all(watch, 0))
-            # A period under the check interval is the next check's time.
-            for row in ((0, True, []), (119, False, [])):
+            base = int(self.module.instant(self.inbox()[0]["at"]).timestamp())
+            # Both asks stay open while two voice reminders reuse the first read.
+            for row in ((0, True, []), (119, False, []), (120, False, [voice]),
+                        (239, False, []), (240, False, [voice])):
                 check(*row)
-            self.clock(120)
-            check(120, True, [voice])
-            self.clock(240)
-            for row in ((239, False, []), (240, True, [voice])):
-                check(*row)
+            self.assertEqual(len(windows.read_text().splitlines()), 1)
             # A restart remembers the last reminder.
             watch = started()
-            self.clock(240)
-            check(0, True, [])
-            self.clock(600)
-            check(120, True, [voice, plain])
-            self.clock(720)
-            check(240, True, [voice])
+            check(240, True, [])
+            check(600, True, [voice, plain])
+            check(720, False, [voice])
             self.assertEqual(saved(), ([voice, plain], [voice]))
             # A final reply ends the reminders; the plain note still waits.
             self.mail(self.home, "notice", "booked", "--to", "owner", "--ref", voice)
-            self.clock(840)
-            check(360, True, [])
+            check(840, True, [])
             self.assertEqual(saved(), ([plain], []))
             self.mail(self.home, "notice", "answered", "--to", "owner", "--ref", plain)
-            self.clock(960)
-            for row in ((480, True, []), (600, False, [])):
+            for row in ((960, True, []), (1080, False, [])):
                 check(*row)
             # With the setting 0 a voice request is reminded once at 600 s,
             # and the check runs every 300 s.
@@ -1117,10 +1170,10 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             second = self.owner_note("voice-request: caller=owner operation=op-2\nRenew the lease.")
             self.mail(self.home, "notice", "renewing", "--to", "owner", "--ref", second, "--progress")
             watch.accept(self.acquire_all(watch, 0))
+            base = int(self.module.instant(next(row["at"] for row in self.inbox() if row["id"] == second)).timestamp())
             checks = len(windows.read_text().splitlines())
             check(0, True, [])
             for offset, reminded in ((300, []), (600, [second]), (900, [])):
-                self.clock(offset)
                 for row in ((offset - 1, False, []), (offset, True, reminded)):
                     check(*row)
             self.assertEqual(len(windows.read_text().splitlines()) - checks, 4)
@@ -2855,6 +2908,45 @@ with open(sys.argv[1], "ab") as out:
                 self.assertEqual(len(self.owner_notice_rows()), 1)
             finally:
                 harness.terminate()
+
+    def test_live_wall_read_waits_for_new_rows_or_process_exit(self):
+        with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as harness:
+            try:
+                began = self.command(["env", "LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", harness.pid])
+                self.assertEqual(began.returncode, 0, began.stderr)
+                self.controller("s1", "/accounts/a", {"event": "Stop"})
+                status = self.root / "status.json"
+                reply = json.loads(status.read_text())
+                reply["result"]["recorded"].update(harness_pid=str(harness.pid),
+                                                   harness_start="lstart:" + began.stdout.strip())
+                status.write_text(json.dumps(reply))
+                rows = self.home / "tmp/lane-mail/overseer/session-4242-3.jsonl"
+                with patch.dict(os.environ, self.env, clear=True), \
+                        patch.object(self.module, "run", wraps=self.module.run) as calls:
+                    watch = self.watch()
+
+                    def read():
+                        calls.reset_mock()
+                        result = watch.wall()
+                        runtime_calls = [call.args[0] for call in calls.call_args_list
+                                         if call.args[0][1:3] == [self.scripts / "lib/jarvis-env.sh", "wall"]]
+                        return result, len(runtime_calls)
+
+                    first, started = read()
+                    self.assertEqual(first[:4], ("s1", "4242 %3", "/accounts/a", None))
+                    self.assertEqual(started, 1)
+                    self.assertEqual(read(), (first, 0))
+
+                    rows.write_text(rows.read_text() * 2)
+                    self.assertEqual(read(), (first, 1))
+                    harness.terminate()
+                    harness.wait(timeout=10)
+                    reply["result"]["live"] = False
+                    status.write_text(json.dumps(reply))
+                    self.assertEqual(read(), (None, 1))
+            finally:
+                if harness.poll() is None:
+                    harness.terminate()
 
     def test_a_walled_controller_tells_the_owner_once_and_starts_one_succession(self, scenario=None):
         # The failure it stops: a controller whose every turn fails reads only
