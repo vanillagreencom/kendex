@@ -13,15 +13,15 @@
 # settings file that no registry or .gemini glob matches at any depth, the
 # paths beside Markdown that the cheapest class takes.
 # The launch phase consumes CHANGE_CLASS_STANDARD_PATHS when the caller loads it.
-# change_class_path_load CONF reads the narrow-phase lists once. Returns 1
-# on a read failure, with CHANGE_CLASS_PATH_CAUSE; callers must refuse a
-# narrow class. Call it before the narrow or launch phase.
+# change_class_path_load CONF [review] reads the shared path lists. Review
+# classification also loads rule documents. Returns 1 on a read failure,
+# with CHANGE_CLASS_PATH_CAUSE. Call it before before-render or launch.
 # change_class_path_match PATH GLOBS [SCOPE [MODE]] sets PATH_MATCH_HIT on the
 # first match. GLOBS is newline-separated, with bash patterns matching the
 # whole path, or with any-depth the whole path or a suffix after a `/`.
 # The location mode also considers matches below PATH.
 # change_class_list_globs CONF KEYWORD reads the narrow-change list grammar.
-# change_scope_location_load REPO loads the narrow-phase lists and
+# change_scope_location_load REPO loads the shared path lists and
 # CHANGE_CLASS_STANDARD_PATHS from REPO's main checkout, returning 1 with
 # CHANGE_CLASS_CAUSE on an unreadable list or settings file.
 # change_scope_inventory_rendered BASE HEAD REPO STDERR_FILE returns 0 where
@@ -162,10 +162,16 @@ change_class_list_globs() { # CONF KEYWORD
   ' "$1"
 }
 
-change_class_path_load() { # CONF
+change_class_path_load() { # CONF [review]
   CHANGE_CLASS_PATH_CAUSE=narrow-change-list-unreadable
   [ -r "$1" ] || return 1
   CHANGE_CLASS_EXCLUDED="$(change_class_list_globs "$1" path)" || return 1
+  # The product-document declaration reader needs the path exclusions.
+  # Rule documents independently require review.
+  CHANGE_CLASS_RULE_DOCS=""
+  if [ "${2:-}" = review ]; then
+    CHANGE_CLASS_RULE_DOCS="$(change_class_list_globs "$1" rule-doc)" || return 1
+  fi
   CHANGE_CLASS_PATH_CAUSE=""
 }
 
@@ -222,6 +228,11 @@ change_class_path() { # PATH PHASE [file]
     fi
   fi
   if [ "$2" = before-render ] || [ "$2" = launch ]; then
+    if change_class_path_match "$1" "$CHANGE_CLASS_RULE_DOCS" repository "$mode"; then
+      CHANGE_CLASS_PATH=standard
+      CHANGE_CLASS_PATH_CAUSE="rule-document $PATH_MATCH_HIT"
+      return 0
+    fi
     if change_class_path_match "$1" "$CHANGE_CLASS_GEMINI_GLOB" any-depth "$mode"; then
       CHANGE_CLASS_PATH=standard
       CHANGE_CLASS_PATH_CAUSE="configuration-source $PATH_MATCH_HIT"
@@ -236,8 +247,7 @@ change_class_path() { # PATH PHASE [file]
     fi
   fi
   if [ "$2" = narrow ] || [ "$2" = launch ]; then
-    # Markdown at any path takes the cheapest class, so a `path` glob that
-    # names a whole tree, such as tools/*, holds none of its Markdown.
+    # A `path` glob that names a whole tree holds none of its Markdown.
     case "$1" in *.md | *.markdown) return 0 ;; esac
     if change_class_path_match "$1" "$CHANGE_CLASS_EXCLUDED" catalog "$mode"; then
       CHANGE_CLASS_PATH=standard
@@ -259,7 +269,7 @@ change_scope_main_root() { # DIR
 
 change_scope_location_load() { # REPO
   local root
-  if ! change_class_path_load "$CHANGE_SCOPE_LIB_DIR/../../references/narrow-change.conf"; then
+  if ! change_class_path_load "$CHANGE_SCOPE_LIB_DIR/../../references/narrow-change.conf" review; then
     CHANGE_CLASS_CAUSE="$CHANGE_CLASS_PATH_CAUSE"
     return 1
   fi

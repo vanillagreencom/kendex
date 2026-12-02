@@ -15,6 +15,9 @@ The measured class selects package review depth:
   small:                  bot
   standard:               full
 
+Rule documents that change-scope classifies as standard get full review,
+including the check for removed or reworded rules in reviewer/SKILL.md.
+
 --floor CLASS (micro, small or standard) is a class the run already holds,
 as orch-runtime tier --floor gives it: the class above the one a run escaped from.
 Depth follows the wider of the measured class and the floor, ranked by

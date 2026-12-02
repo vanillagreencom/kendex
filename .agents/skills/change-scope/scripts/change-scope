@@ -136,7 +136,7 @@
 #   trivial  a range confined to kendex manifests, JSON settings files and
 #            Markdown files takes this class at any size by default, except a harness
 #            registry file and .gemini/settings.json (below), changed catalog
-#            selection, a changed .kendex-lock.json and a path
+#            selection, a changed .kendex-lock.json, rule documents and paths
 #            HARNESS_CI_STANDARD_PATHS names. A mixed range needs passing
 #            render proof for its inventoried paths before it can be trivial.
 #            When that range contains only skill Markdown sources and their
@@ -198,6 +198,8 @@
 # or python3-failed.
 # .gemini/settings.json at any depth refuses every narrow class, render
 # included, cause=configuration-source: Gemini's shim owns one key of it.
+# Rule documents named by `rule-doc` in references/narrow-change.conf take
+# standard before render proof or size measurement, cause=rule-document.
 # harness-only removes a byte-exact top-level kendex.toml schema step first.
 # A harness's own registry files, at any depth, refuse every narrow class but
 # render, cause=configuration-source, the files it executes as configuration:
@@ -760,6 +762,7 @@ print("changed" if sides[0] != sides[1] else "unchanged")
 ' "$repo" "$1" "$base_rev" "$head_rev" 2>/dev/null
 }
 
+change_class_path_load "$NARROW_CONF" review || answer standard "cause=$CHANGE_CLASS_PATH_CAUSE"
 ! path_class_matches before-render standard ||
   answer standard "cause=$CHANGE_CLASS_PATH_CAUSE" measured
 while IFS= read -r path; do
@@ -1220,7 +1223,6 @@ case "$inventory_change" in
     fi ;;
 esac
 
-change_class_path_load "$NARROW_CONF" || answer standard "cause=$CHANGE_CLASS_PATH_CAUSE"
 if path_class_matches narrow standard; then
   narrow_refusal="$CHANGE_CLASS_PATH_CAUSE"
   # Package outputs outside the engine inventory can still be proved by

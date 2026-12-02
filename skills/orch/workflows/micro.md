@@ -141,6 +141,8 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
    - Judge the sentence as [reviewer/SKILL.md](../../reviewer/SKILL.md) § Ethos judges a claim and a number in prose: a claim no code makes true is false.
    - Fix a false claim in this edit.
 
+   A rule document covered by § Escape condition 3 requires a wider tier even when the diff adds no claim about code. Record the escape in step 4 so the wider tier runs the removed and reworded rules check in `reviewer/SKILL.md`.
+
 4. **Read the changed paths against § Escape condition 3**:
 
    ```bash
@@ -334,8 +336,8 @@ The tier holds only while the item and its change stay inside it. Each condition
 
 1. § 1 read a container, a blocked child or a bundle. This tier implements one item's own Done-when and nothing else.
 2. § 2 step 1's policy read refused, or the policy runs `git-hooks` and the commit chain is not armed or its answer could not be read.
-3. The edit reached a path the shared path rules refuse this tier: a `path` line of [change-scope's narrow-change.conf](../../change-scope/references/narrow-change.conf).
-   - The conf's header states how its lines read. A `path` line a `superseded` line names does not refuse, and no `path` line refuses a `.md` or `.markdown` file.
+3. The edit reached a path the shared path rules refuse this tier. [Change-scope's narrow-change.conf](../../change-scope/references/narrow-change.conf) defines `path` and `rule-doc` lines.
+   - The conf's header states how its lines read. The `rule-doc` lines cover decision records and architecture documents. A `path` line excludes only non-Markdown paths and applies only when no `superseded` line names it.
    - The repository adds its own refusals through `HARNESS_CI_STANDARD_PATHS` in the main checkout's settings. Those refusals floor at `standard`.
    - § 2 step 4 reads the changed paths against this class.
 4. The commit chain refuses the commit over a repository rule. A missing changelog fragment and a rejected commit message are this workflow's own to fix, and are no escape.
