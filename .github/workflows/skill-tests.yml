@@ -14,8 +14,10 @@ name: Skill Tests
 # the job matrices. Change class supplies review policy. Preflight and
 # Markdown always check the merge group's diff. The ci-selection artifact
 # records shell skips and skill runtime targets for the same-head main push.
-# `tools/ci-job-set --event-parity` holds the pull-request selection, which
-# local validation (`tools/guard --full`) reads, equal to the group's. The required
+# `tools/ci-job-set --event-parity` compares the pull-request and merge-group
+# projections with the same classifier inputs. The hosted merge group can
+# also supply a trusted mixed render proof. Local validation
+# (`tools/guard --full`) reads the ordinary file-reader selection. The required
 # checks retain their names. The last job, `CI`, accepts only the skips the
 # selection authorized. Every other job reports into it except the nightly
 # macOS skill suites and the night's fault report. GitHub enforces approval
