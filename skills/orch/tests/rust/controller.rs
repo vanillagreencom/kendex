@@ -386,11 +386,62 @@ fn a_repeated_request_reads_the_job_as_owner_live_and_a_lost_brief_keeps_the_run
 fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    let runner = suite_runner(&server, "stub-confirm");
+    let mut runner = suite_runner(&server, "stub-confirm");
     runner.init_fleet();
+    let work = runner.state_dir();
+    let hooks = work.join(".claude/hooks");
+    let box_dir = work.join(agent_runtime::rows::OVERSEER_DIR);
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::create_dir_all(&box_dir).unwrap();
+    let stub = work.join("claude");
+    write_executable(
+        &stub,
+        format!(
+            r#"#!/bin/bash
+if [ "${{1:-}}" = --version ]; then exec '{}' --version; fi
+session=
+for word in "$@"; do
+    if [ "$session" = next ]; then session="$word"; break; fi
+    if [ "$word" = --session-id ]; then session=next; fi
+done
+event() {{
+    printf '{{"hook_event_name":"%s","session_id":"%s","cwd":"%s"%s}}' "$1" "$session" "$PWD" "$2" |
+        CLAUDE_PROJECT_DIR="$PWD" ORCH_STATE_DIR="$PWD" '{}' --no-private-env turn-end --hook-dir '{}' "${{@:3}}" 2>>"$PWD/hook.err"
+}}
+event SessionStart '' row SessionStart
+event Stop ',"permission_mode":"plan"' stop
+# Keep the fixture's normal brief and answer. Its next input can simulate
+# /resume in Claude's same process before the person runs register again.
+read() {{
+    builtin read "$@" || return
+    if [ "$line" = resume ]; then
+        event SessionEnd ',"reason":"resume"' row SessionEnd
+        session=resumed-session
+        event SessionStart ',"source":"resume"' row SessionStart
+        touch "$PWD/resumed"
+    fi
+}}
+source '{}' "$@"
+"#,
+            runner.stub.display(),
+            binary().display(),
+            hooks.display(),
+            runner.stub.display(),
+        ),
+    );
+    runner.stub = stub;
     let predecessor = Owned::sleep();
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
-    runner.transfer_started(&transfer_request(&server, runner.state_dir()));
+    let mut fleet = runner.fleet();
+    let mut request = transfer_request(&server, runner.state_dir());
+    let mut launch = request["successor"].clone();
+    launch["permission"] = json!("bypass");
+    launch["extra_args"] = json!(["--permission-mode", "bypassPermissions", "--chrome"]);
+    fleet["controller"]["pending"] = launch.clone();
+    runner.write_fleet(&fleet);
+    request["expected"]["pending"] = launch.clone();
+    request["successor"] = launch;
+    runner.transfer_started(&request);
     let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
     assert_eq!(intent["outcome"], "confirmed", "{intent}");
     assert!(!live(predecessor.pid()), "the predecessor was retired");
@@ -410,10 +461,48 @@ fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
     // number.
     assert_eq!(overseer["harness_pid"], server.pane_pid(&pane));
     assert!(overseer["pending"].is_null(), "pending dropped on publish");
+    assert_eq!(
+        overseer["permission"],
+        "native",
+        "the successor's live Stop hook reported plan: {intent}, {:?}",
+        std::fs::read_to_string(runner.state_dir().join("hook.err"))
+    );
+    assert_eq!(
+        overseer["extra_args"],
+        json!(["--permission-mode=plan", "--chrome"])
+    );
+    // The pre-publication Stop reports a mode but cannot complete a turn
+    // on behalf of the controller the fleet still keys to its predecessor.
+    let rows = std::fs::read_to_string(rows_file(&runner, &server, &pane)).unwrap();
+    assert!(
+        !rows
+            .lines()
+            .any(|line| serde_json::from_str::<Value>(line).unwrap()["event"] == "Stop")
+    );
     // The intent recorded every phase on its way.
     assert_eq!(intent["phase"]["phase"], "identity-read");
     assert_eq!(intent["phase"]["pid"], server.pane_pid(&pane));
     assert_eq!(intent["cause"], "live");
+
+    server.send_line(&pane, "resume");
+    wait_until(
+        "the same process emitted its resumed SessionStart",
+        SETTLE,
+        || runner.state_dir().join("resumed").exists(),
+    );
+    let out = register(&runner, &pane, &[], &[]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    let resumed = runner.fleet()["controller"].clone();
+    assert_eq!(resumed["harness_pid"], overseer["harness_pid"]);
+    let observation: Value = serde_json::from_slice(
+        &std::fs::read(rows_file(&runner, &server, &pane).with_extension("permission.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(observation["session_id"], "resumed-session");
+    assert_eq!(observation["mode"], Value::Null);
+    assert_eq!(resumed["permission"], "native");
+    assert_eq!(resumed["extra_args"], json!(["--permission-mode=default"]));
 }
 
 /// The job types the brief into the runner's pane while the predecessor
@@ -3040,12 +3129,28 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     let runner = register_runner(&server);
     let checkout = runner.state_dir();
     install_hook(checkout);
-    let hook = checkout.join(".claude/hooks/session-start-row.sh");
+    let hook_dir = checkout.join(".claude/hooks");
+    let start = hook_dir.join("session-start-row.sh");
     std::fs::copy(
         shipped_scripts().join("../../../hooks/session-start-row.sh"),
-        &hook,
+        &start,
     )
     .unwrap();
+    let hook = hook_dir.join("start-and-pre-tool-use");
+    write_executable(
+        &hook,
+        format!(
+            r#"#!/bin/bash
+set -eu
+payload=$(cat)
+printf '%s' "$payload" | bash '{}'
+printf '{{"hook_event_name":"PreToolUse","session_id":"start-row-1","permission_mode":"bypassPermissions","cwd":"%s","tool_name":"Bash"}}' "$PWD" |
+    bash '{}/lane-mail-check.sh' halt
+"#,
+            start.display(),
+            hook_dir.display()
+        ),
+    );
     let cache = checkout.join("runtime-cache");
     place_built_runtime(&cache);
     std::fs::create_dir_all(checkout.join("tmp/lane-mail/overseer")).unwrap();
@@ -3088,6 +3193,7 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     let record = runner.fleet()["controller"].clone();
     assert_eq!(record["session_rows"], rows.display().to_string());
     assert_eq!(record["model"], "claude-fable-5-1", "{record}");
+    assert_eq!(record["permission"], "bypass", "{record}");
 }
 
 /// A session a person started by hand, with its own model, effort and a

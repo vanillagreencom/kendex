@@ -522,25 +522,14 @@ pub fn wall_age(first_seen: u64, started: &Reading<u64>) -> WallAge {
 /// The epoch second the identity's process started, confirmed live first:
 /// Linux's boot time (`/proc/stat` `btime`) plus the recorded start ticks.
 /// Both are truncated to the second, so the moment is never later than the
-/// true one, and a wall first seen in the same second reads current.
-/// The process reader's `lstart:` spelling is already in UTC.
+/// true one, and a wall first seen in the same second reads current. A host
+/// without the `ticks:` form, or a `/proc/stat` that cannot be read, is
+/// unreadable, never a moment.
 pub fn start_epoch(identity: &Identity) -> Reading<u64> {
     match process::still_runs(identity) {
         Reading::Live(_) => {}
         Reading::Gone => return Reading::Gone,
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
-    }
-    if let Some(start) = identity.start.strip_prefix("lstart:") {
-        let utc = format!("{start} +0000");
-        return jiff::Timestamp::strptime("%a %b %e %T %Y %z", utc)
-            .ok()
-            .and_then(|at| u64::try_from(at.as_second()).ok())
-            .map_or(
-                Reading::Unreadable {
-                    cause: "start-form",
-                },
-                Reading::Live,
-            );
     }
     let Some(ticks) = identity
         .start
@@ -1966,15 +1955,15 @@ claude-opus-5.5 32% ctx 1384.11 AIC
         let Reading::Live(me) = process::identity(pid) else {
             panic!("this process reads live")
         };
-        let Reading::Live(started) = start_epoch(&me) else {
-            panic!("a live start reads as an epoch")
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(started <= now, "{started} <= {now}");
         if me.start.starts_with("ticks:") {
+            let Reading::Live(started) = start_epoch(&me) else {
+                panic!("a live ticks start reads as an epoch")
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert!(started <= now, "{started} <= {now}");
             assert_eq!(
                 start_epoch(&Identity {
                     pid,

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_runtime::rows::{self, Fields, LaneRow, SessionRow, TurnEvent, Unwritten};
 use serde_json::Value;
@@ -17,6 +17,72 @@ use super::marks::harness_word;
 use super::payload::{Caller, Payload};
 use super::role::Key;
 use super::{Arm, Flow, Turn, Vars};
+
+/// Capture Claude's current mode before the ordinary hook judgement. A
+/// runner may report its first turn while the old controller is still
+/// recorded, and a held Stop supplies a mode without completing the turn.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the Claude pane row owner records the hook's live permission observation using agent-runtime's identity and lock"
+)]
+pub(super) fn permission_observation(
+    turn: &mut Turn,
+    arm: &Arm,
+    lane: &Lane,
+    payload: &Payload,
+    at: SystemTime,
+) {
+    if lane.item.is_some() || payload.caller == Caller::Subagent || payload.session.is_empty() {
+        return;
+    }
+    let mode = match arm {
+        Arm::Row { event } if event == "SessionEnd" => Value::Null,
+        Arm::Row { event } if event == "SessionStart" => match payload.field("permission_mode") {
+            Some(mode) => mode.clone(),
+            // A fresh process with no report can still use its launch
+            // words. A resume or clear ends that earlier observation.
+            None if text(payload, "source") == Some("startup") => return,
+            None => Value::Null,
+        },
+        Arm::Halt | Arm::Prompt | Arm::Stop => {
+            let Some(mode) = payload.field("permission_mode") else {
+                return;
+            };
+            mode.clone()
+        }
+        _ => return,
+    };
+    let Some(key) = turn.role.key.as_ref() else {
+        return;
+    };
+    let dir = overseer_box(lane);
+    if !std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    let Ok(at) = at.duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let Ok(at) = u64::try_from(at.as_nanos()) else {
+        return;
+    };
+    let server = agent_runtime::host::Server {
+        pid: key.server,
+        start: key.start,
+        socket: key.socket.clone(),
+    };
+    let file = rows::session_file(&dir, key.server, &key.pane);
+    if let Err(error) = rows::record_claude_permission(
+        &server,
+        &key.pane,
+        &file,
+        &payload.session,
+        mode,
+        at,
+        rows::WAIT,
+    ) {
+        turn.note(&Said::RowsUnwritten(lane.root.clone()), &error.to_string());
+    }
+}
 
 /// A session with no lane item writes its own event row into the overseer
 /// mailbox directory of its checkout, keyed by its pane: the row arm under

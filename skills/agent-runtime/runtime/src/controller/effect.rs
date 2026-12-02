@@ -2461,10 +2461,23 @@ fn publish(
     });
     if successor.harness == Harness::Claude
         && let Some(id) = &session_id
-        && let Some(mode) =
-            crate::session::claude_permission_at(&successor.home, &successor.cwd, id)
     {
-        observation["claude_permission"] = json!(mode);
+        let permission = match crate::settings::roots(&successor.cwd) {
+            Ok(roots) => {
+                let dir = roots.common.join(crate::rows::OVERSEER_DIR);
+                let rows = crate::rows::session_file(&dir, pane.server.pid, &pane.id);
+                crate::rows::claude_permission(&rows, identity.identity(), Some(id))
+            }
+            Err(error) => Reading::Unreadable { cause: error.key() },
+        };
+        match permission {
+            Reading::Live(Some(mode)) => observation["claude_permission"] = json!(mode),
+            Reading::Live(None) | Reading::Gone => {}
+            Reading::Unreadable { cause } => {
+                observation["permission_unread"] = json!(cause);
+                observation["claude_permission"] = json!(crate::rows::ClaudePermission::Default);
+            }
+        }
     }
     let record = operation.record_path().to_path_buf();
     match operation.publish(Published::Successor, opened, &identity, observation)? {

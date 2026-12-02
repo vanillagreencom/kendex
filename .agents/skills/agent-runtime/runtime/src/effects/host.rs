@@ -2383,8 +2383,8 @@ fn adopted_posture(
 /// effort its argument words spell, the row's model first
 /// (`launch-unread` where that process cannot be read, the row and the
 /// caller's own environment standing in); `account` ahead of every reading.
-/// Claude's running permission mode comes from the session's transcript
-/// when a current start row binds it. The adoption writes the rows file as
+/// Claude's running permission mode comes from the hook observation of the
+/// process holding the pane. The adoption writes the rows file as
 /// the record's `session_rows`.
 pub fn register_controller(
     path: &Path,
@@ -2413,14 +2413,13 @@ pub fn register_controller(
             account,
             model,
             cwd: Some(cwd),
-            session_id,
-            at,
-        }) => Ok((harness, account, model, cwd, session_id.zip(at))),
+            ..
+        }) => Ok((harness, account, model, cwd)),
         Reading::Live(_) | Reading::Gone => Err("no-start-row"),
         Reading::Unreadable { .. } => Err("unreadable"),
     };
-    let (harness, identity, row_account, row_model, cwd, row_session) = match stated {
-        Ok((row_harness, row_account, row_model, row_cwd, row_session)) => {
+    let (harness, identity, row_account, row_model, cwd) = match stated {
+        Ok((row_harness, row_account, row_model, row_cwd)) => {
             let harness = Harness::named(&row_harness)?;
             let identity =
                 harness_in_pane(settings, harness, &pane, fields.pid)?.map_err(|reading| {
@@ -2429,14 +2428,7 @@ pub fn register_controller(
                         reading: reading_word(&reading),
                     }
                 })?;
-            (
-                harness,
-                identity,
-                row_account,
-                row_model,
-                row_cwd,
-                row_session,
-            )
+            (harness, identity, row_account, row_model, row_cwd)
         }
         Err(cause) => {
             notices.push(format!("identity-fallback session={pane} cause={cause}"));
@@ -2444,14 +2436,7 @@ pub fn register_controller(
             let cwd = std::fs::read_link(format!("/proc/{}/cwd", identity.pid))
                 .or_else(|_| std::env::current_dir())
                 .map_err(|e| Error::io("cwd", Path::new("."), e))?;
-            (
-                harness,
-                identity,
-                None,
-                None,
-                cwd.display().to_string(),
-                None,
-            )
+            (harness, identity, None, None, cwd.display().to_string())
         }
     };
     // The process's own environment and words where the host keeps them;
@@ -2502,12 +2487,20 @@ pub fn register_controller(
         ),
         Harness::Codex | Harness::Copilot | Harness::Pi => None,
     };
-    let posture = match (registered.as_ref(), row_session) {
-        (Some(home), Some((id, at))) if matches!(observe::start_epoch(&identity), Reading::Live(start) if at >= start) => {
-            session::claude_permission_at(&home.home, Path::new(&cwd), &id)
-                .map(|mode| mode.posture(Vec::new()))
+    let posture = if harness == Harness::Claude {
+        match crate::rows::claude_permission(&rows, &identity, None) {
+            Reading::Live(Some(mode)) => Some(mode.posture(Vec::new())),
+            // The current process changed conversations. Its launch words
+            // and the old controller binding cannot grant the new one.
+            Reading::Live(None) => Some(crate::rows::ClaudePermission::Default.posture(Vec::new())),
+            Reading::Gone => None,
+            Reading::Unreadable { cause } => {
+                notices.push(format!("permission-unread session={pane} cause={cause}"));
+                Some(crate::rows::ClaudePermission::Default.posture(Vec::new()))
+            }
         }
-        _ => None,
+    } else {
+        None
     };
     let home = match harness {
         Harness::Codex => home_var.or_else(|| account.clone()),

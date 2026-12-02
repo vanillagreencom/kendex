@@ -29,10 +29,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::clock::SystemClock;
+use crate::error::Error;
 use crate::harness::Harness;
+use crate::host::{self, Server};
+use crate::launch::Permission;
 use crate::observe::WallKind;
 use crate::process;
 use crate::reading::Reading;
+use crate::record;
 use crate::record::Wait;
 use crate::session::Failure;
 use crate::stop::{self, Kind};
@@ -476,6 +480,186 @@ pub fn session_file(dir: &Path, server: u32, pane: &str) -> PathBuf {
     dir.join(format!("session-{server}-{pane}.jsonl"))
 }
 
+fn permission_file(rows: &Path) -> PathBuf {
+    rows.with_extension("permission.json")
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ClaudePermission {
+    AcceptEdits,
+    Auto,
+    Bypass,
+    Default,
+    DontAsk,
+    Plan,
+}
+
+impl ClaudePermission {
+    fn parse(mode: &str) -> Option<Self> {
+        match mode {
+            "acceptEdits" => Some(Self::AcceptEdits),
+            "auto" => Some(Self::Auto),
+            "bypassPermissions" => Some(Self::Bypass),
+            "default" | "manual" => Some(Self::Default),
+            "dontAsk" => Some(Self::DontAsk),
+            "plan" => Some(Self::Plan),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn posture(self, words: Vec<String>) -> (Permission, Vec<String>) {
+        let mode_flag = Harness::Claude
+            .permission_spellings()
+            .into_iter()
+            .find_map(|(word, _)| word.split_once('=').map(|(flag, _)| flag))
+            .expect("Claude's permission mode is in its spelling table");
+        let mode = match self {
+            Self::AcceptEdits => Some("acceptEdits"),
+            Self::Auto => Some("auto"),
+            Self::Bypass => None,
+            Self::Default => Some("default"),
+            Self::DontAsk => Some("dontAsk"),
+            Self::Plan => Some("plan"),
+        };
+        // The actual native startup mode overrides an account's default.
+        // https://code.claude.com/docs/en/cli-reference
+        let mut kept = mode
+            .map(|mode| format!("{mode_flag}={mode}"))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut words = words.into_iter();
+        while let Some(word) = words.next() {
+            if word == "--" {
+                kept.push(word);
+                kept.extend(words);
+                break;
+            }
+            if word == mode_flag {
+                words.next();
+                continue;
+            }
+            if !word
+                .strip_prefix(mode_flag)
+                .is_some_and(|suffix| suffix.starts_with('='))
+                && Harness::Claude
+                    .permission_word_in(std::slice::from_ref(&word))
+                    .is_none()
+            {
+                kept.push(word);
+            }
+        }
+        (
+            if mode.is_some() {
+                Permission::Native
+            } else {
+                Permission::Bypass
+            },
+            kept,
+        )
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct PermissionSnapshot {
+    identity: process::Identity,
+    session_id: String,
+    observed_at: u64,
+    mode: Value,
+}
+
+/// Read only this process's latest hook observation. A launch also knows
+/// the conversation it bound and must agree with the hook on its id.
+pub(crate) fn claude_permission(
+    rows: &Path,
+    identity: &process::Identity,
+    session_id: Option<&str>,
+) -> Reading<Option<ClaudePermission>> {
+    let unreadable = Reading::Unreadable {
+        cause: "permission-row-unparsed",
+    };
+    read_file(&permission_file(rows), |text| {
+        let Ok(row) = serde_json::from_str::<PermissionSnapshot>(text) else {
+            return unreadable;
+        };
+        if row.identity != *identity || session_id.is_some_and(|id| id != row.session_id) {
+            return Reading::Gone;
+        }
+        if row.session_id.is_empty() {
+            return unreadable;
+        }
+        if row.mode.is_null() {
+            return Reading::Live(None);
+        }
+        row.mode
+            .as_str()
+            .and_then(ClaudePermission::parse)
+            .map_or(unreadable, |mode| Reading::Live(Some(mode)))
+    })
+}
+
+/// Record what a Claude hook reported after proving which pane's terminal
+/// its top-level ancestor holds. The latest observation is separate from
+/// the lifecycle rows so a PreToolUse or a held Stop cannot advance the
+/// watch's evidence of completed turns. A start or end clears the prior
+/// mode for that process and conversation even if it reports no mode.
+pub fn record_claude_permission(
+    server: &Server,
+    pane: &str,
+    rows: &Path,
+    session_id: &str,
+    mode: Value,
+    observed_at: u64,
+    wait: Wait,
+) -> crate::error::Result<()> {
+    let unread = |cause| Error::refused("permission-origin-unread", &[("cause", cause)]);
+    let table = process::table().map_err(|error| unread(error.cause))?;
+    let Some((harness, pane_pid)) = top_level_origin(
+        &table,
+        std::os::unix::process::parent_id(),
+        server.pid,
+        &node_launcher,
+    ) else {
+        return Ok(());
+    };
+    match host::pane_fields(server, pane) {
+        Reading::Live(fields) if fields.pid == pane_pid => {}
+        Reading::Live(_) | Reading::Gone => return Ok(()),
+        Reading::Unreadable { cause } => return Err(unread(cause)),
+    }
+    match process::foreground_group(pane_pid) {
+        Reading::Live(Some(group)) if group == harness.pgrp => {}
+        Reading::Live(_) | Reading::Gone => return Ok(()),
+        Reading::Unreadable { cause } => return Err(unread(cause)),
+    }
+    let identity = match process::identity(harness.pid) {
+        Reading::Live(identity) => identity,
+        Reading::Gone => return Ok(()),
+        Reading::Unreadable { cause } => return Err(unread(cause)),
+    };
+    let path = permission_file(rows);
+    let row = serde_json::json!(PermissionSnapshot {
+        identity,
+        session_id: session_id.to_owned(),
+        observed_at,
+        mode,
+    });
+    record::lock(&path)?.with_wait(&wait.start(), || {
+        match record::read_value(&path) {
+            Ok(Some(prior))
+                if prior["observed_at"]
+                    .as_u64()
+                    .is_some_and(|at| at >= observed_at) =>
+            {
+                return Ok(());
+            }
+            Ok(_) | Err(Error::Json { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        record::replace_atomically(&path, &row)
+    })
+}
+
 /// What a session's harness stated at its start, from its rows file's last
 /// `SessionStart` row, each field absent where the row carries none.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -892,28 +1076,35 @@ pub fn top_level(
     server: u32,
     launcher: &dyn Fn(u32, Harness) -> bool,
 ) -> bool {
+    top_level_origin(rows, from, server, launcher).is_some()
+}
+
+fn top_level_origin<'a>(
+    rows: &'a [process::Row],
+    from: u32,
+    server: u32,
+    launcher: &dyn Fn(u32, Harness) -> bool,
+) -> Option<(&'a process::Row, u32)> {
     let by_pid: HashMap<u32, &process::Row> = rows.iter().map(|row| (row.pid, row)).collect();
     let mut pid = from;
     let mut child: Option<&str> = None;
-    let mut harnesses = 0u32;
+    let mut harness = None;
     for _ in 0..64 {
-        let Some(row) = by_pid.get(&pid).filter(|_| pid > 1) else {
-            return false;
-        };
+        let row = *by_pid.get(&pid).filter(|_| pid > 1)?;
         let launched = child
             .and_then(launched_by_node)
             .is_some_and(|harness| launcher(pid, harness));
         let uncounted = process::is_shell(&row.name) || launched;
-        if !uncounted {
-            harnesses += 1;
+        if !uncounted && harness.replace(row).is_some() {
+            return None;
         }
         if row.ppid == server {
-            return harnesses == 1;
+            return Some((harness?, row.pid));
         }
         child = Some(&row.name);
         pid = row.ppid;
     }
-    false
+    None
 }
 
 /// [`top_level`] for this process's own parent, over one read of the

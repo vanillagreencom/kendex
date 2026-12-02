@@ -45,7 +45,6 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::harness::Harness;
-use crate::launch::Permission;
 use crate::reading::{Reading, Unreadable};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,80 +402,6 @@ struct ClaudePermissionRow<'a> {
     session_id: &'a str,
 }
 
-impl<'a> ClaudePermissionRow<'a> {
-    fn for_session(line: &'a str, id: &str) -> Option<Self> {
-        let row = serde_json::from_str::<Self>(line).ok()?;
-        (row.kind == "permission-mode" && row.session_id == id).then_some(row)
-    }
-
-    fn mode(&self) -> Option<ClaudePermission> {
-        match self.permission_mode {
-            "acceptEdits" => Some(ClaudePermission::AcceptEdits),
-            "auto" => Some(ClaudePermission::Auto),
-            "bypassPermissions" => Some(ClaudePermission::Bypass),
-            "default" | "manual" => Some(ClaudePermission::Default),
-            "dontAsk" => Some(ClaudePermission::DontAsk),
-            "plan" => Some(ClaudePermission::Plan),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum ClaudePermission {
-    AcceptEdits,
-    Auto,
-    Bypass,
-    Default,
-    DontAsk,
-    Plan,
-}
-
-impl ClaudePermission {
-    pub(crate) fn posture(self, words: Vec<String>) -> (Permission, Vec<String>) {
-        // A native mode needs its explicit CLI value to override a new
-        // account's defaultMode. Claude accepts default and its manual alias:
-        // https://code.claude.com/docs/en/cli-reference
-        let native_word = match self {
-            Self::AcceptEdits => Some("--permission-mode=acceptEdits"),
-            Self::Auto => Some("--permission-mode=auto"),
-            Self::Bypass => None,
-            Self::Default => Some("--permission-mode=default"),
-            Self::DontAsk => Some("--permission-mode=dontAsk"),
-            Self::Plan => Some("--permission-mode=plan"),
-        };
-        // Launch words can contradict the mode Claude switched to. Keep
-        // other options while letting the observed mode control the grant.
-        let mut kept = Vec::new();
-        let mut words = words.into_iter();
-        if let Some(word) = native_word {
-            kept.push(word.to_owned());
-        }
-        while let Some(word) = words.next() {
-            match word.as_str() {
-                "--" => {
-                    kept.push(word);
-                    kept.extend(words);
-                    break;
-                }
-                "--permission-mode" => {
-                    words.next();
-                }
-                "--dangerously-skip-permissions" => {}
-                _ if word.starts_with("--permission-mode=") => {}
-                _ => kept.push(word),
-            }
-        }
-        let permission = if native_word.is_some() {
-            Permission::Native
-        } else {
-            Permission::Bypass
-        };
-        (permission, kept)
-    }
-}
-
 /// Claude can persist permissions before the first turn supplies a cwd.
 fn claude_permission_only(file: &Path) -> Result<bool> {
     let Some(id) = file.file_stem().and_then(|id| id.to_str()) else {
@@ -486,52 +411,27 @@ fn claude_permission_only(file: &Path) -> Result<bool> {
     let mut found = false;
     for line in BufReader::new(transcript).lines() {
         let line = line.map_err(|e| Error::io("read", file, e))?;
-        if ClaudePermissionRow::for_session(&line, id)
-            .and_then(|row| row.mode())
-            .is_none()
+        let Ok(row) = serde_json::from_str::<ClaudePermissionRow<'_>>(&line) else {
+            return Ok(false);
+        };
+        if row.kind != "permission-mode"
+            || row.session_id != id
+            || !matches!(
+                row.permission_mode,
+                "acceptEdits"
+                    | "auto"
+                    | "bypassPermissions"
+                    | "default"
+                    | "dontAsk"
+                    | "manual"
+                    | "plan"
+            )
         {
             return Ok(false);
         }
         found = true;
     }
     Ok(found)
-}
-
-/// Read permission evidence by the session's id under its active store.
-pub(crate) fn claude_permission_at(home: &Path, cwd: &Path, id: &str) -> Option<ClaudePermission> {
-    if Path::new(id).file_name().is_none_or(|name| name != id) {
-        return None;
-    }
-    let Reading::Live(file) = fixed_id_file(Harness::Claude, home, cwd, id) else {
-        return None;
-    };
-    claude_permission(&file, cwd, id).ok().flatten()
-}
-
-/// Claude's last permission mode for a bound lead transcript. Claude Code
-/// writes these rows before its first turn and when the session changes mode.
-fn claude_permission(file: &Path, cwd: &Path, id: &str) -> Result<Option<ClaudePermission>> {
-    if file.file_stem().and_then(|name| name.to_str()) != Some(id)
-        || file.components().any(|c| c.as_os_str() == "subagents")
-    {
-        return Ok(None);
-    }
-    match identify(Harness::Claude, file, None, Written::Opened)? {
-        Some(lead) if lead.id == id && same_directory(cwd, &lead.cwd) => {}
-        None if claude_permission_only(file)? => {}
-        Some(_) | None => return Ok(None),
-    }
-    let transcript = fs::File::open(file).map_err(|e| Error::io("open", file, e))?;
-    let mut mode = None;
-    for line in BufReader::new(transcript).lines() {
-        let line = line.map_err(|e| Error::io("read", file, e))?;
-        if line.contains("\"permission-mode\"")
-            && let Some(row) = ClaudePermissionRow::for_session(&line, id)
-        {
-            mode = row.mode();
-        }
-    }
-    Ok(mode)
 }
 
 /// Claude Code encodes the physical cwd in its project directory.

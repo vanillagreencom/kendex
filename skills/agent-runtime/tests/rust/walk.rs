@@ -418,7 +418,7 @@ fn a_hand_started_claude_session_registers_its_running_bypass_and_can_choose_cop
     ]);
     tmux(&["wait-for", "claude-ready"]);
 
-    // Claude's recorded permission-mode row precedes its first turn.
+    // A resumed conversation still contains its previous process's mode.
     let id = "429345ac-12a0-4605-960f-fded4d831d76";
     let transcript = agent_runtime::session::fixed_file(
         agent_runtime::harness::Harness::Claude,
@@ -458,21 +458,44 @@ fn a_hand_started_claude_session_registers_its_running_bypass_and_can_choose_cop
     )
     .unwrap();
     let record = cwd.join(RECORD);
-    let registered = world
-        .runtime()
-        .env("CLAUDE_CONFIG_DIR", &home)
-        .env("TMUX", format!("{},{},0", socket.display(), server.0.pid))
-        .env("TMUX_PANE", &pane)
-        .args(["controller", "adopt", "--record"])
-        .arg(&record)
-        .output()
-        .unwrap();
-    assert!(registered.status.success(), "{registered:?}");
-    let saved: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-    assert_eq!(
-        saved[agent_runtime::controller::MEMBER]["permission"],
-        json!("bypass")
+    let register = || {
+        let out = world
+            .runtime()
+            .env("CLAUDE_CONFIG_DIR", &home)
+            .env("TMUX", format!("{},{},0", socket.display(), server.0.pid))
+            .env("TMUX_PANE", &pane)
+            .args(["controller", "adopt", "--record"])
+            .arg(&record)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (saved[agent_runtime::controller::MEMBER].clone(), reply)
+    };
+    let observation = rows_file.with_extension("permission.json");
+    let report_bypass = |saved: &Value| {
+        let report = json!({
+            "identity": {"pid": saved["harness_pid"], "start": saved["harness_start"]},
+            "session_id": id,
+            "observed_at": 1,
+            "mode": "bypassPermissions",
+        });
+        std::fs::write(&observation, report.to_string()).unwrap();
+    };
+    let (previous, _) = register();
+    report_bypass(&previous);
+    tmux(&["respawn-pane", "-k", "-t", &pane, claude.to_str().unwrap()]);
+    tmux(&["wait-for", "claude-ready"]);
+    let (resumed, _) = register();
+    assert_ne!(
+        (&previous["harness_pid"], &previous["harness_start"]),
+        (&resumed["harness_pid"], &resumed["harness_start"])
     );
+    assert_eq!(resumed["permission"], json!("native"));
+
+    report_bypass(&resumed);
+    assert_eq!(register().0["permission"], json!("bypass"));
     let picked = world
         .runtime()
         .args(["controller", "successor", "--record"])
@@ -490,6 +513,16 @@ fn a_hand_started_claude_session_registers_its_running_bypass_and_can_choose_cop
         "{reply}"
     );
     assert_eq!(reply["result"]["successor"]["permission"], json!("bypass"));
+
+    std::fs::write(&observation, "{").unwrap();
+    let (unread, reply) = register();
+    assert_eq!(unread["permission"], "native");
+    assert_eq!(
+        reply["result"]["notices"],
+        json!([format!(
+            "permission-unread session={pane} cause=permission-row-unparsed"
+        )])
+    );
 }
 
 #[test]

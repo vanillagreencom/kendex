@@ -880,8 +880,7 @@ fn record_transfer_outcome(
                     .as_ref()
                     .and_then(|observation| observation.get("claude_permission"))
                     .and_then(|mode| {
-                        serde_json::from_value::<crate::session::ClaudePermission>(mode.clone())
-                            .ok()
+                        serde_json::from_value::<crate::rows::ClaudePermission>(mode.clone()).ok()
                     })
             {
                 let words = pending
@@ -2745,34 +2744,5 @@ mod tests {
         assert!(after.get("pending").is_none());
         assert_eq!(after["permission"], json!("native"));
         assert_eq!(after["extra_args"], json!(["--thinking", "high"]));
-    }
-
-    #[test]
-    fn a_confirmed_claude_transfer_keeps_the_bound_sessions_permission() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = fleet_file(dir.path());
-        let Request::RequestTransfer(mut transfer) = transfer(expected()) else {
-            unreachable!("transfer builds a request-transfer");
-        };
-        transfer.successor.harness = Some("claude".into());
-        transfer.successor.permission = Some(crate::launch::Permission::Bypass);
-        transfer.successor.extra_args = vec![
-            "--permission-mode".into(),
-            "bypassPermissions".into(),
-            "--chrome".into(),
-        ];
-        let id = intend(&path, &Request::RequestTransfer(transfer));
-        let Request::RecordOutcome(mut confirmed) = outcome(&id, Outcome::Confirmed) else {
-            unreachable!("outcome builds a record-outcome");
-        };
-        confirmed.session_id = Some("successor-id".into());
-        confirmed.observation = Some(json!({"claude_permission": "plan"}));
-        run(&path, &Request::RecordOutcome(confirmed)).unwrap();
-        let after = object(&path)[MEMBER].clone();
-        assert_eq!(after["permission"], json!("native"));
-        assert_eq!(
-            after["extra_args"],
-            json!(["--permission-mode=plan", "--chrome"])
-        );
     }
 }
