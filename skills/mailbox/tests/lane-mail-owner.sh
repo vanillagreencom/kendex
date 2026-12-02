@@ -651,6 +651,28 @@ lm pending --item overseer --to owner --due
 assert_eq "$RC=$(jq -r '.id' <<<"$OUT" | paste -sd, -)" "0=$DUE" "and --due lists the due one"
 rm -f -- "${BOX:?}/to-lane.cursor.lock"
 
+# --- a note the overseer replied to reads read --------------------------------
+# The reply lands on a later line than a note nobody answered, so no cursor
+# count can mark the one read and leave the other unread. A progress notice
+# marks no line read, so a request past the cursor stays listed.
+new_repo replied
+lm send --item overseer --directive --file "$(text d 'Not handled yet.')"
+lm send --item overseer --directive --file "$(text d 'Handled.')"
+read -r OPEN_NOTE ANSWERED_NOTE <<<"$(jq -rs 'map(.id) | join(" ")' < "$BOX/to-lane.jsonl")"
+lm notice --item overseer --to owner --ref "$OPEN_NOTE" --progress --file "$(text n 'Working on it.')"
+assert_eq "$RC" "0" "the progress notice on the first note lands"
+lm notice --item overseer --to owner --ref "$ANSWERED_NOTE" --file "$(text n 'Done.')"
+assert_eq "$RC" "0" "the reply to the second note lands"
+lm inbox --item overseer --peek
+assert_eq "$RC=$(sed 1d <<<"$OUT" | jq -r '.id' | paste -sd, -)" "0=$OPEN_NOTE" \
+  "a peek leaves out the note the overseer answered and keeps the one with only a progress notice"
+lm pending --item overseer
+assert_eq "$RC=$(jq -r '.id' <<<"$OUT" | paste -sd, -)" "0=$OPEN_NOTE" \
+  "pending owes the note with only a progress notice alone"
+lm inbox --item overseer
+assert_eq "$RC=$(jq -r '.id' <<<"$OUT" | paste -sd, -)=$(cat "$BOX/to-lane.cursor")" "0=$OPEN_NOTE=2" \
+  "the read hands over the unanswered note and moves the cursor past both"
+
 # --- the draft ask -------------------------------------------------------------
 draft_file() { # NAME JSON
   printf '%s' "$2" > "$TMP_ROOT/$1.json"

@@ -32,6 +32,7 @@ def damaged_lines($box):
   [range(0; $box.raw | length) as $i | select($box.raw[$i] | mailbox_line_invalid) | $box.numbers[$i]];
 '''
 READ_JQ = OBJECTS_JQ + r'''
+def replied($replies): (.id | type) == "string" and $replies[.id] == true;
 def damaged($box; $after): first(damaged_lines($box)[] | select(. > $after)) // null;
 . as $in
 # A read that would hand a damaged line over, or carry a position past it,
@@ -50,8 +51,13 @@ objects(.lane) as $lane | objects(.over) as $over
 | [$lane[].envelope | select(.kind == "answer") | .re // empty] as $answered
 | [$lane[].envelope | select(owner_response) | .re // empty] as $owner_responses
 | [$lane[].envelope | select(overseer_mail_class == "close") | .re] as $closed
-| (if $in.receipts and $in.item == "overseer" then
-     [$over[].envelope] | mailbox_answers else {} end) as $replies
+# The overseer's own reply to a line it received, a `--ref` notice or a peer
+# answer, is its read of that line, past the cursor too. A lane's box records
+# no such reply. inbox and pending take only a final reply: a `--progress`
+# notice marks no line read, so a request past the cursor stays listed.
+| (if $in.item == "overseer" then [$over[].envelope] else [] end) as $outbound
+| ($outbound | mailbox_answers) as $replies
+| ([$outbound[] | select(.progress != true)] | mailbox_answers) as $finished
 | (if $in.after == "" then 0 else ($in.after | tonumber) end) as $after
 | (if $in.seen > $in.lane.count and $in.lane.count > 0 then $in.lane.count else $in.seen end) as $seen
 | (if $in.verb == "inbox" then
@@ -60,7 +66,7 @@ objects(.lane) as $lane | objects(.over) as $over
     | (if $halt != null and $in.ack != null then [$bound, $halt] | min else $bound end) as $ack
     | {output: (if $in.ack != null then [] else
           (if $in.peek then ["count=\($in.lane.count) first=\($in.lane.first)"] else [] end)
-          + [$lane[] | select(.line > $in.seen) | .envelope | tojson] end),
+          + [$lane[] | select(.line > $in.seen) | .envelope | select(replied($finished) | not) | tojson] end),
        cursor: (if $in.ack != null then
           if $in.seen > $in.lane.count or $ack > $in.seen then $ack else null end
         elif $in.peek then if $in.seen > $in.lane.count then $in.lane.count else null end
@@ -80,9 +86,10 @@ objects(.lane) as $lane | objects(.over) as $over
       + (if $in.receipts then
           ["receipts cursor=\($in.receipt) count=\($in.lane.count) first=\($in.lane.first)"]
           + [$lane[] | .envelope as $e | select($e | mailbox_directive_receipt)
-              | select(.line <= $seen or ($replies[$e.id] | not))
+              | select(.line <= $seen or ($e | replied($replies) | not))
               | "\(.line) \($e.id) \(($e.at | at_epoch) // "")"]
-        elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive") | .envelope | tojson]
+        elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive") | .envelope
+          | select(replied($finished) | not) | tojson]
         else [] end)), cursor: null, lowered: null, clamped: null}
   end) end
 '''
@@ -412,7 +419,8 @@ def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, del
                 # A peek moves no cursor, so a failed touch changes no result.
                 pass
     lane = read_snapshot(9, box / "to-lane.jsonl", files)
-    over = (read_snapshot(8, box / "to-overseer.jsonl", files) if verb != "inbox" else
+    # An overseer inbox reads its outbound box for the replies that count a line read.
+    over = (read_snapshot(8, box / "to-overseer.jsonl", files) if verb != "inbox" or item == "overseer" else
             {"raw": [], "numbers": [], "count": 0, "first": ""})
     receipt = receipt_cursor(box, value, seen, absent, lane["count"], files) if reads_cursor else "0"
     over_seen = read_seen(box) if verb == "drain" and files is None else 0

@@ -103,7 +103,12 @@ on stdout in place of the final read state.
               stderr, so a line written later stays unread; a cursor already
               past the lines present comes down to the count acknowledged.
               A lowering by --peek or --ack prints
-              `lane-mail: cursor-lowered=<count> was=<cursor>` on stderr
+              `lane-mail: cursor-lowered=<count> was=<cursor>` on stderr.
+              For the overseer, an envelope its to-overseer.jsonl records a
+              reply to, a notice --ref without --progress or a peer send
+              --re naming it, is read: no inbox prints it. A --progress
+              notice marks no envelope read, so a request still past
+              to-lane.cursor stays listed for a successor's inbox and pending
   watch --item ITEM [--root ROOT] [--interval S] [--once]
               the lane's standing mailbox monitor, run under its harness's
               background wake. Every --interval, when envelopes `inbox` would
@@ -230,7 +235,8 @@ Overseer side:
               item, what a restarted overseer owes a reply; for `--item
               overseer`, the asks this overseer SENT the owner or a peer that
               nobody has closed or, for a peer ask, answered. Then every to-lane.jsonl directive past
-              to-lane.cursor: sent and not yet read. A peer's inbound ask
+              to-lane.cursor: sent and not yet read, for the overseer one
+              with no final reply, as inbox reads it. A peer's inbound ask
               lands in to-lane.jsonl and is read by `inbox`, so `pending`
               never lists it. A cursor read `drain --receipts` would report
               `missed` is refused `mail-read-failed=<item> cursor=missed`
@@ -3472,7 +3478,8 @@ lm_fast_read() {
       python3 "$SCRIPT_DIR/lib/lane-mail-store.py" read "$READ_BOX" "${READ_ARGS[@]}")" || exit "$?"
   else
     READ_OVER_LOCK="$TO_OVERSEER"
-    [ "$VERB" != inbox ] || READ_OVER_LOCK=/dev/null
+    # An overseer inbox reads its replies; a lane inbox reads its inbound box alone.
+    [ "$VERB:$ITEM" = inbox:overseer ] || [ "$VERB" != inbox ] || READ_OVER_LOCK=/dev/null
     READ_OUT="$(lm_read_pair "$READ_OVER_LOCK" "$TO_LANE" \
       python3 "$SCRIPT_DIR/lib/lane-mail-store.py" read "$READ_BOX" "${READ_ARGS[@]}")" || exit "$?"
   fi

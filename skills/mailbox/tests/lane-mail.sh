@@ -1927,7 +1927,7 @@ assert_eq "$UNWRITABLE_PEEK" "2===3=" \
   "control: a peek whose lowering refuses where it cannot land exits 2, and the hooks refuse every tool call"
 LANE_MAIL_BIN=""
 
-mutant_reader directives-alone 'elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive") | .envelope | tojson]' 'elif $in.directives then [$lane | map(select(.envelope.kind == "directive")) | to_entries[] | select(.key + 1 > $seen) | .value.envelope | tojson]'
+mutant_reader directives-alone 'elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive")' 'elif $in.directives then [$lane | map(select(.envelope.kind == "directive")) | to_entries[] | select(.key + 1 > $seen) | .value'
 answered_lane control_pending_answer
 assert_eq "$PENDING_DIRECTIVE" "" "control: directive lines numbered alone drop an unread directive from pending"
 
@@ -1948,7 +1948,7 @@ new_lane control_inbox_answer
 LANE_MAIL_BIN="$LANE_MAIL" lm notice --item KEN-1 --file "$(text n 'ready: KEN-1')"
 RE_NOTICE="$(jq -r '.id' < "$LANE/tmp/lane-mail/KEN-1/to-overseer.jsonl")"
 LANE_MAIL_BIN="$LANE_MAIL" lm send --item KEN-1 --root "$LANE" --re "$RE_NOTICE" --file "$(text a 'GO.')"
-mutant_reader inbox-drops-answer '+ [$lane[] | select(.line > $in.seen) | .envelope | tojson]' '+ [$lane[] | select(.line > $in.seen and .envelope.kind != "answer") | .envelope | tojson]'
+mutant_reader inbox-drops-answer '+ [$lane[] | select(.line > $in.seen)' '+ [$lane[] | select(.line > $in.seen and .envelope.kind != "answer")'
 lm inbox --item KEN-1
 assert_eq "$RC=$OUT" "0=" \
   "control: excluding answers from inbox loses the answer to a notice"
