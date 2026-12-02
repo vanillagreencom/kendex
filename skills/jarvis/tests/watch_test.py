@@ -4510,7 +4510,7 @@ with open(sys.argv[1], "ab") as out:
 
     def test_instrument_control(self):
         # Each planted defect, in a disposable producer copy, turns its row red.
-        gate = "if self.unanswered_pending is None and waiting and now >= self.next_unanswered:"
+        gate = "if not closing and self.unanswered_pending is None and waiting and now >= self.next_unanswered:"
         report = 'if result and (report_key(result) != (held := self.cursors.get("report", {})).get("event") or 0 < int(self.settings.get("ORCH_REPORT_EVERY_MINUTES") or 0) * 60 <= epoch() - held.get("posted", 0)):'
         keep = 'if row["id"] not in checked_ids or row["id"] in listed]'
         window = '"--since", min(row["at"] for row in waiting)'
