@@ -267,6 +267,73 @@ pub(crate) fn quick_notice_base<'a>(notice: &'a str, pr: u64, head: &str) -> Opt
     notice.strip_prefix(&prefix).filter(|base| head_form(base))
 }
 
+const QUICK_GIT_FENCE: [(&str, &str); 3] = [
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    // Older Git can start a promisor fetch even with the native fence set.
+    ("GIT_ALLOW_PROTOCOL", ""),
+];
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the review gate bounds the installed classifier and its Git descendants as one process group"
+)]
+fn run_quick_classifier(
+    script: &Path,
+    checkout: &Path,
+    args: &[&str],
+    path: &OsStr,
+    deadline: Instant,
+) -> Result<std::process::Output, QuickUnread> {
+    let path = path.to_str().ok_or("classifier-path-encoding")?;
+    let script = script.to_str().ok_or("classifier-path-encoding")?;
+    let scratch = tempfile::Builder::new()
+        .prefix("orch-quick-proof-")
+        .tempdir()
+        .map_err(|e| format!("classifier-scratch-create-{}", e.kind()))?;
+    let tmp = scratch
+        .path()
+        .to_str()
+        .ok_or("classifier-scratch-encoding")?;
+    let path_env = format!("PATH={path}");
+    let scratch_env = format!("TMPDIR={tmp}");
+    let fence = QUICK_GIT_FENCE.map(|(key, value)| format!("{key}={value}"));
+    let command: Vec<_> = ["-i", &path_env, &scratch_env, "CHANGE_SCOPE_QUICK_PROOF=1"]
+        .into_iter()
+        .chain(fence.iter().map(String::as_str))
+        .chain([script])
+        .chain(args.iter().copied())
+        .collect();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("classifier-deadline".into());
+    }
+    // The group bound stops Git and Bash descendants. Bash cannot run its
+    // EXIT trap under forced cancellation, so the caller owns their TMPDIR.
+    let answer = host::run_tagged_in_own_group(
+        "verify-review",
+        "change-scope",
+        Path::new("/usr/bin/env"),
+        "class",
+        &command,
+        host::Place {
+            cwd: Some(checkout),
+            env: &[],
+        },
+        remaining,
+    );
+    scratch
+        .close()
+        .map_err(|e| format!("classifier-scratch-cleanup-{}", e.kind()))?;
+    answer.map_err(|e| {
+        if host::reached_deadline(&e) {
+            "classifier-deadline".into()
+        } else {
+            format!("classifier-{}", e.key()).into()
+        }
+    })
+}
+
 /// The base of a current, proved quick range. `None` is a negative proof
 /// and an error retains the cause without withholding the ordinary request.
 /// The installed producer in the main checkout reads both endpoints as Git
@@ -303,20 +370,19 @@ pub(crate) fn quick(
     {
         return Err("test-merge-range".into());
     }
-    let script = checkout.join(".agents/skills/change-scope/scripts/change-scope");
-    let git_auth = checkout.join(".agents/skills/github/scripts/git-https-auth");
+    // Keep both utility arguments independent of checkout names containing
+    // '=', which env parses as assignments.
+    let script = Path::new("./.agents/skills/change-scope/scripts/change-scope");
+    let git_auth = "./.agents/skills/github/scripts/git-https-auth";
     let repo = checkout.to_string_lossy();
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut range_env = QUICK_GIT_FENCE
+        .map(|(key, value)| (key, OsStr::new(value)))
+        .to_vec();
+    range_env.push(("PATH", path.as_os_str()));
     let place = host::Place {
         cwd: Some(checkout),
-        env: &[
-            ("PATH", &path),
-            ("GIT_NO_REPLACE_OBJECTS", OsStr::new("1")),
-            ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
-            // Older Git can still start a promisor fetch with the native fence set.
-            ("GIT_ALLOW_PROTOCOL", OsStr::new("")),
-            ("CHANGE_SCOPE_QUICK_PROOF", OsStr::new("1")),
-        ],
+        env: &range_env,
     };
     let deadline = Instant::now() + Duration::from_secs(120);
     let remaining = || deadline.saturating_duration_since(Instant::now());
@@ -342,7 +408,6 @@ pub(crate) fn quick(
     let fetch = |ids: &[&str]| {
         // Fetch by object id so a moving pull ref cannot change the range.
         // Keep the checkout, refs and FETCH_HEAD as they stood.
-        let auth = git_auth.to_str().ok_or_else(|| "launch".to_owned())?;
         let remaining = remaining();
         if remaining.is_zero() {
             return Err("deadline".to_owned());
@@ -356,7 +421,7 @@ pub(crate) fn quick(
             "GIT_WORK_TREE",
             "-u",
             "GIT_INDEX_FILE",
-            auth,
+            git_auth,
             "fetch",
             "--quiet",
             "--no-tags",
@@ -406,15 +471,9 @@ pub(crate) fn quick(
         }
     }
     let classify = || {
-        let remaining = remaining();
-        if remaining.is_zero() {
-            return Err("classifier-deadline".into());
-        }
-        let answer = host::run_tagged_alone(
-            "verify-review",
-            "change-scope",
-            &script,
-            "class",
+        let answer = run_quick_classifier(
+            script,
+            checkout,
             &[
                 "--event",
                 "pull_request",
@@ -425,10 +484,9 @@ pub(crate) fn quick(
                 "--repo",
                 &repo,
             ],
-            place,
-            remaining,
-        )
-        .map_err(|e| format!("classifier-{}", e.key()))?;
+            &path,
+            deadline,
+        )?;
         quick_verdict(&answer, &base.sha)
     };
     // Some reads depend on policy and cannot name their inputs until the
@@ -461,6 +519,7 @@ pub(crate) fn quick(
     }
 }
 
+// See change-scope's script header, "Internal orch approval protocol".
 fn quick_verdict(answer: &std::process::Output, base: &str) -> Result<Option<String>, QuickUnread> {
     let log = String::from_utf8_lossy(&answer.stderr);
     if !answer.status.success() {
@@ -866,6 +925,66 @@ pub(crate) fn copilot_reviewed(view: &View) -> bool {
 mod tests {
     use super::*;
     use crate::verify::wire::{Actor, Object};
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "this test exercises the host runner's real deadline with a blocked descendant"
+    )]
+    fn quick_classifier_deadline_stops_descendants_and_removes_scratch() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::os::unix::net::UnixListener;
+
+        use agent_runtime::clock::{Clock, SystemClock};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let socket = fixture.path().join("ready");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // The child reports that it has reached the blocked read. A closed
+        // socket after the deadline proves the descendant stopped.
+        let child = r#"
+import os, socket, sys
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.settimeout(10)
+    peer.connect(sys.argv[1])
+    peer.sendall(os.fsencode(sys.argv[2]) + b"\n")
+    peer.recv(1)
+"#;
+        let answer = run_quick_classifier(
+            Path::new("/bin/sh"),
+            fixture.path(),
+            &[
+                "-c",
+                r#"scratch=$(mktemp -d "$TMPDIR/proof.XXXXXXXXXX") && python3 -I -c "$1" "$2" "$scratch"
+exit $?"#,
+                "quick-classifier-fixture",
+                child,
+                socket.to_str().unwrap(),
+            ],
+            &std::env::var_os("PATH").unwrap(),
+            SystemClock.now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(answer.reason, "classifier-deadline");
+
+        let (peer, _) = listener
+            .accept()
+            .expect("descendant reached the blocked read");
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut peer = BufReader::new(peer);
+        let mut scratch = String::new();
+        assert!(peer.read_line(&mut scratch).unwrap() > 0);
+        let stopped = matches!(peer.read(&mut [0]), Ok(0));
+        let scratch = Path::new(scratch.trim_end()).parent().unwrap();
+        let removed = matches!(
+            std::fs::metadata(scratch),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        drop(peer);
+        assert_eq!((stopped, removed), (true, true));
+    }
 
     fn event(kind: &str, fields: Value) -> TimelineEvent {
         let fields: Object = serde_json::from_value(fields).unwrap();

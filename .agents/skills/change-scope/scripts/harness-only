@@ -328,7 +328,8 @@ fi
 # --outside-output lists them all; the verdict names the first.
 if [ "$classification" = docs ]; then
   declared_available=false
-  work="$(mktemp -d)" || die "cause=mktemp-failed" "could not create a settings directory"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/kendex-harness-docs.XXXXXXXXXX")" ||
+    die "cause=mktemp-failed" "could not create a settings directory"
   [ -d "$work" ] && [ ! -L "$work" ] || die "cause=mktemp-invalid" "settings directory is not a directory"
   work="$(cd -- "$work" && pwd -P)" || die "cause=mktemp-unresolved" "could not resolve the settings directory"
   trap 'rm -rf -- "${work:?}"' EXIT

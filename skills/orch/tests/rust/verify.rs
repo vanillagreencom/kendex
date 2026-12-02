@@ -7508,7 +7508,9 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
     let override_settings = ".kendex/settings.toml";
     let inventory = ".kendex-generated.json";
     for (change, cached, unavailable) in [
-        ("sources", "base", None),
+        ("sources", "policy-cold", None),
+        ("sources", "cold", None),
+        ("veto", "base", None),
         (manifest, "base", None),
         (manifest, "base", Some("manifest-sources-unreadable")),
         (manifest, "cold", None),
@@ -7522,11 +7524,11 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
     ] {
         let available = unavailable.is_none();
         let sources_changed = change == "sources";
-        let ineligible = sources_changed || change == "workflow";
+        let ineligible = sources_changed || matches!(change, "workflow" | "veto");
         let mut gh = Github::review_world();
         let root = fs::canonicalize(gh.dir.path()).unwrap();
         let source = root.join("source");
-        let checkout = root.join("control");
+        let checkout = root.join("control=checkout");
         fs::create_dir(&source).unwrap();
         let git = |repo: &Path, args: &[&str]| {
             let out = support::program("git")
@@ -7582,6 +7584,8 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
                 let mut changed = "[project]\nname = 'consumer'\n[sources]\n".to_owned();
                 if sources_changed {
                     changed.push_str("example = 'https://example.invalid/catalog'\n");
+                }
+                if sources_changed || change == "veto" {
                     fs::write(source.join("README.md"), "After\n").unwrap();
                 }
                 fs::write(source.join(manifest), changed).unwrap();
@@ -7598,6 +7602,9 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
             fs::write(source.join("README.md"), "Trusted base text\n").unwrap();
             git(&source, &["add", "README.md"]);
         }
+        if change == "veto" {
+            policy_settings.push_str("HARNESS_CI_STANDARD_PATHS = 'README.md'\n");
+        }
         fs::write(source.join(override_settings), policy_settings).unwrap();
         git(&source, &["add", override_settings]);
         git(&source, &["commit", "-qm", "advance trusted base"]);
@@ -7612,7 +7619,7 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
             "settings.json" | "README.md" => vec![change],
             "declared" | "workflow" => vec!["README.md"],
             "mixed" => vec![rendered, settings],
-            "sources" => vec![manifest, settings, "README.md"],
+            "sources" | "veto" => vec![manifest, settings, "README.md"],
             _ => vec![manifest, settings],
         };
         let mut required = policy.clone();
@@ -7625,6 +7632,7 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
                 policy.insert(blob(&fork, manifest));
                 policy
             }
+            "policy-cold" => BTreeSet::from([blob(&fork, inventory), blob(&fork, manifest)]),
             "manifest" => BTreeSet::from([
                 blob(&fork, inventory),
                 blob(&fork, manifest),
@@ -7646,19 +7654,23 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
             _ => BTreeSet::new(),
         };
         let ids: BTreeSet<&str> = required.difference(&warm).map(String::as_str).collect();
-        let expected_fetch = if change == "workflow" {
+        let expected_fetch = if matches!(change, "workflow" | "veto") {
             BTreeSet::new()
-        } else if sources_changed || unavailable == Some("manifest-sources-unreadable") {
-            BTreeSet::from([blob(&head, manifest)])
-        } else if unavailable.is_some() && cached != "base" {
+        } else if sources_changed {
             [
                 blob(&fork, inventory),
-                blob(&base, settings),
-                blob(&base, override_settings),
+                blob(&fork, manifest),
+                blob(&head, manifest),
             ]
             .into_iter()
             .filter(|id| !warm.contains(id))
             .collect()
+        } else if unavailable == Some("manifest-sources-unreadable") {
+            BTreeSet::from([blob(&head, manifest)])
+        } else if unavailable == Some("unreadable-base-inventory") {
+            BTreeSet::from([blob(&fork, inventory)])
+        } else if unavailable == Some("base-settings-unreadable") {
+            BTreeSet::from([blob(&base, override_settings)])
         } else {
             ids.iter().map(|id| (*id).to_owned()).collect()
         };
@@ -7830,14 +7842,11 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
         assert!(!checkout.join(".git/FETCH_HEAD").exists());
         let requests = fs::read_to_string(requests).unwrap_or_default();
         let transport = fs::read_to_string(trace).unwrap_or_default();
-        let batches = if change == "workflow" {
-            0
-        } else {
-            match (change, cached, available) {
-                ("kendex.toml", "cold", true) => 3,
-                ("kendex.toml", "base", true) => 2,
-                _ => 1,
-            }
+        let batches = match (change, cached, available) {
+            ("workflow" | "veto", _, _) => 0,
+            ("kendex.toml", "cold", true) => 4,
+            ("kendex.toml", "base", true) | ("sources", "cold", true) => 2,
+            _ => 1,
         };
         assert_eq!(
             requests.lines().count(),

@@ -79,6 +79,14 @@
 # path is a kendex manifest, a JSON settings file or a .md or .markdown
 # file. A caller that skips a review on it acts on the literal true alone: a wiring error prints no such line, and an absent line proves
 # nothing.
+# Internal orch approval protocol: CHANGE_SCOPE_QUICK_PROOF=1 expects pinned
+# pull-request endpoints and Git reads with lazy fetch and transports disabled.
+# A known path or trusted policy exclusion answers measured standard. Inventory,
+# source, policy, size, docs and render reads can refuse a proof. An unmeasured
+# verdict can print one `quick-recovery: absent=ID,ID,...` stderr line before
+# the verdict pair. The IDs are verified absent inputs to the current proof
+# read. Orch may explicitly fetch those IDs and retry the same endpoints.
+# An absent line grants no fetch, and recovery itself grants no approval.
 # The render proof runs `kendex verify --scope
 # project --json` in the head revision's private checkout, with `--base` set to the base-rev:
 # line harness-only printed and `--at-record` beside it, and reads its
@@ -541,7 +549,7 @@ done
 
 [ -n "$event" ] || die "cause=missing-event option=--event" "--event is required"
 
-work="$(mktemp -d 2>/dev/null)" || work=""
+work="$(mktemp -d "${TMPDIR:-/tmp}/kendex-change-scope.XXXXXXXXXX" 2>/dev/null)" || work=""
 [ -n "$work" ] && [ -d "$work" ] ||
   die "cause=scratch-unavailable" "a scratch directory could not be created"
 trap 'rm -rf -- "${work:?}"' EXIT
@@ -554,7 +562,7 @@ if [ "$quick_mode" = 1 ]; then
 fi
 quick_missing=""
 quick_tree=""
-quick_manifest=""
+quick_paths_ready=false
 
 # `measured=` on the class line says which kind of answer this is, and it is
 # the ONE place that distinction is made. Every class but `standard` is earned
@@ -596,31 +604,13 @@ load_branch_growth() {
   [ -r "$SCRIPT_DIR/lib/branch-growth.sh" ] && . "$SCRIPT_DIR/lib/branch-growth.sh"
 }
 
-# Only proof readers supply candidates. A cold policy can authorize its own
-# reads before deciding eligibility, but cannot authorize reading the diff.
+# Each phase supplies only the candidates its own proof read required.
 quick_recovery() (
-  local rev id without_inventory ids="" found="" tree="" range="" revs=()
-  [ "$quick_mode" = 1 ] && quick_paths unresolved-inventory && load_branch_growth || return 0
-  change_class_path_load "$NARROW_CONF" review || return 0
-  without_inventory="$(paths_without_inventory)" || return 0
-  ! path_class_matches before-render standard && ! path_class_matches registry standard &&
-    ! path_class_matches narrow standard "$without_inventory" || return 0
+  local rev id ids="" found="" tree="" revs=()
+  [ "$quick_paths_ready" = true ] && load_branch_growth || return 0
   [ "$harness_verdict" != harness_only=true ] || return 0
-  if base_settings; then
-    [ -z "${HARNESS_CI_TRIVIAL_PATHS:-}" ] || return 0
-    set_globs "${HARNESS_CI_STANDARD_PATHS:-}"
-    ! path_matches any || return 0
-    if [ -n "$quick_manifest" ]; then
-      # The source check failed on this manifest. Record only its missing
-      # endpoints before the size reader can ask for other changed blobs.
-      for rev in "$base_rev" "$head_rev"; do
-        rev_file "$rev" "$quick_manifest" "$work/quick-manifest" || :
-      done
-    fi
-    range="$quick_missing"
-    if [ -n "$quick_tree" ]; then
-      tree="$(branch_growth_missing_objects "$repo" "" "$quick_tree")" || return 0
-    fi
+  if [ -n "$quick_tree" ]; then
+    tree="$(branch_growth_missing_objects "$repo" "" "$quick_tree")" || return 0
   fi
   if [ -s "$CHANGE_SCOPE_PROOF_READS" ]; then
     while IFS=$'\t' read -r rev id; do
@@ -630,7 +620,7 @@ quick_recovery() (
     found="$(branch_growth_missing_objects "$repo" "$ids" "${revs[@]}")" || return 0
   fi
   awk -F, '{ for (i=1; i<=NF; i++) if ($i != "" && !seen[$i]++) { printf "%s%s", sep, $i; sep="," } }' \
-    <<<"$range,$found,$tree"
+    <<<"$quick_missing,$found,$tree"
 )
 
 answer() { # CLASS FIELDS [measured]
@@ -740,10 +730,39 @@ paths_without_inventory() { awk '$0 != ".kendex-generated.json"' <<<"$changed"; 
 unset HARNESS_CI_STANDARD_PATHS
 unset HARNESS_CI_TRIVIAL_SETTINGS HARNESS_CI_TRIVIAL_MAX_LINES
 
+# The trusted base alone declares these exclusions.
+repository_exclusions() {
+  set_globs "${HARNESS_CI_STANDARD_PATHS:-}"
+  ! path_matches any ||
+    answer standard "cause=repository-standard-path $PATH_MATCH_HIT" measured
+  if [ "$quick_mode" = 1 ] && [ -n "${HARNESS_CI_TRIVIAL_PATHS:-}" ]; then
+    answer standard "cause=quick-path-override" measured
+  fi
+}
+
+# A cached policy can veto quick approval. This optional read must never
+# request missing settings before the mandatory inventory and source reads.
+cached_quick_policy() {
+  local CHANGE_SCOPE_PROOF_READS=""
+  base_settings
+}
+
 # The changed paths harness-only read, ahead of every refusal below.
 [ ! -s "$paths_file" ] || changed="$(cat -- "$paths_file")"
-if [ "$quick_mode" = 1 ] && [ -n "$changed" ] && ! quick_paths unresolved-inventory; then
-  answer standard "cause=quick-path-set" measured
+quick_settings_ready=false
+if [ "$quick_mode" = 1 ] && [ -n "$changed" ]; then
+  quick_paths unresolved-inventory || answer standard "cause=quick-path-set" measured
+  change_class_path_load "$NARROW_CONF" review || answer standard "cause=$CHANGE_CLASS_PATH_CAUSE"
+  without_inventory="$(paths_without_inventory)" || answer standard "cause=quick-paths-unreadable"
+  if path_class_matches before-render standard || path_class_matches registry standard ||
+    path_class_matches narrow standard "$without_inventory"; then
+    answer standard "cause=$CHANGE_CLASS_PATH_CAUSE" measured
+  fi
+  quick_paths_ready=true
+  if cached_quick_policy; then
+    repository_exclusions
+    quick_settings_ready=true
+  fi
 fi
 
 # The committed inventory is the file every rule below is judged by: generated
@@ -838,7 +857,11 @@ while IFS= read -r path; do
     0:changed) answer standard "cause=manifest-sources path=$path" measured ;;
     0:unchanged) ;;
     *:manifest-read-failed)
-      quick_manifest="$path"
+      if [ "$quick_mode" = 1 ]; then
+        for rev in "$base_rev" "$head_rev"; do
+          rev_file "$rev" "$path" /dev/null || :
+        done
+      fi
       answer standard "cause=manifest-sources-unreadable path=$path detail=$sources_answer" ;;
     *:python3-absent | *:tomllib-absent | *:manifest-parse-failed)
       answer standard "cause=manifest-sources-unreadable path=$path detail=$sources_answer" ;;
@@ -849,10 +872,9 @@ done <<<"$changed"
 # Repository exclusions add to the shared list and precede every render and
 # size class. The base alone declares them so the change cannot select its
 # own review class, even when generated ownership is proved.
-base_settings || answer standard "$MEASURE_CAUSE"
-set_globs "${HARNESS_CI_STANDARD_PATHS:-}"
-if path_matches any; then
-  answer standard "cause=repository-standard-path $PATH_MATCH_HIT" measured
+if [ "$quick_settings_ready" = false ]; then
+  base_settings || answer standard "$MEASURE_CAUSE"
+  repository_exclusions
 fi
 
 # The render proof weighs the tree at the range's head and no other: the
