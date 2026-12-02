@@ -11,7 +11,9 @@ cat > "$TMP_ROOT/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 args="$*"
+round=false
 if [[ "$args" == *'--input -'* ]]; then
+  round=true
   request="$(cat)"
   args="$request"
   answer="$("${BASH_SOURCE[0]%/*}/gh-response" "$@" <<<"$request")" || exit "$?"
@@ -19,9 +21,13 @@ else
   answer="$("${BASH_SOURCE[0]%/*}/gh-response" "$@")" || exit "$?"
 fi
 if [[ "$args" == *'mergeQueue{'* ]]; then
-  printf '%s\n' "$answer" | jq -c '
+  printf '%s\n' "$answer" | jq -c --argjson round "$round" '
     .data.repository.mergeQueue =
-      (if $ENV.STUB_REPO_QUEUE then $ENV.STUB_REPO_QUEUE | fromjson else null end)'
+      (if $round then
+         if any(.data.repository[]; .reviewThreads.pageInfo.hasNextPage) and $ENV.STUB_INTERMEDIATE_REPO_QUEUE
+         then $ENV.STUB_INTERMEDIATE_REPO_QUEUE
+         else $ENV.STUB_ROUND_REPO_QUEUE // $ENV.STUB_REPO_QUEUE end
+       else $ENV.STUB_REPO_QUEUE end | if . == null then null else fromjson end)'
 else
   printf '%s\n' "$answer"
 fi
@@ -82,6 +88,16 @@ table \
 mutant_watch repository-queue-member 's#elif any($entries.nodes\[\]?; .pullRequest.number == $n) then {member: true}#elif false then {member: true}#' 'elif any($entries.nodes[]?; .pullRequest.number == $n) then {member: true}'
 table "must-fail: ignoring the repository queue loses CI and repeats the false disarm||$QUEUE_RACE;STUB_CI_RAW=$QUEUE_CI_RED|rc=1 kinds=disarmed"
 WATCH_BIN="$LIVE_WATCH"
+
+echo '=== a single pass defers re-arm after reading a queue entry ==='
+QUEUE_PAGED="STUB_OPEN_PRS=$P7U;STUB_THREADS_PAGES=2"
+PR_DEQUEUE="$QUEUE_PAGED;STUB_QUEUED=yes;STUB_ROUND_QUEUED=false"
+table \
+  "the PR queue entry disappears before the last thread page||$PR_DEQUEUE|rc=0 kinds=none" \
+  "the repository queue entry disappears before the last thread page||$QUEUE_PAGED;STUB_REPO_QUEUE=$REPO_QUEUED;STUB_ROUND_REPO_QUEUE=$REPO_EMPTY|rc=0 kinds=none" \
+  "only an intermediate thread page sees the queue entry||$QUEUE_PAGED;STUB_THREADS_PAGES=3;STUB_INTERMEDIATE_REPO_QUEUE=$REPO_QUEUED|rc=0 kinds=none" \
+  "the last page sees the PR merged while its queue entry disappears||$PR_DEQUEUE;STUB_ROUND_STATE=MERGED|rc=0 kinds=none" \
+  "an earlier entry on another base cannot suppress disarm||$PR_DEQUEUE;STUB_ROUND_BASE_REF=release|rc=1 kinds=disarmed"
 
 echo "=== the thread walk is paged, summed and bounded ==="
 # Over 100 threads, a cursor that never advances, or more than 20 advancing

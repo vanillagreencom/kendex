@@ -72,6 +72,9 @@ Attention kinds:
                      --admin is unarmed by design until its lane's direct
                      merge attempt, so for such a PR the line reports that
                      wait, not an eviction.
+                     If an earlier page in the pass saw the same head
+                     queued for the same base, the watcher defers the
+                     alert until the next pass.
   awaiting-stale     reviewDecision REVIEW_REQUIRED and the head has sat
                      unapproved longer than the quiet period
                      (PR_REVIEW_WAIT_SECS, default 900), counted from the
@@ -426,6 +429,20 @@ def stale($p; $commit; $n; $head; $queued):
       end
     end;
 
+def queue_state($p; $repo; $n):
+  if $p.isInMergeQueue == true or ($p.mergeQueueEntry | type) == "object" then {member: true}
+  else $repo.mergeQueue.entries as $entries
+  | if ($repo | has("mergeQueue") | not)
+      or ($repo.mergeQueue != null and
+        (($entries.nodes | type) != "array" or ($entries.pageInfo.hasNextPage | type) != "boolean"
+         or any($entries.nodes[]; (.pullRequest.number | type) != "number")))
+    then {error: "repository queue response malformed"}
+    elif any($entries.nodes[]?; .pullRequest.number == $n) then {member: true}
+    elif $entries.pageInfo.hasNextPage == true
+    then {error: "repository queue is past one page; absence is unconfirmed"}
+    else {member: false} end
+  end;
+
 def reduce_pr($n; $initial; $later; $repository):
   # Thread histories can span concurrent pushes, arms and review updates.
   # Keep the first head for binding, but judge the latest state read beside
@@ -455,18 +472,7 @@ def reduce_pr($n; $initial; $later; $repository):
     # Pushes to a queued branch are rejected, so every attention line on a
     # queued PR carries the dequeue note. A null reviewDecision, which GitHub
     # answers on a base no approval rule targets, is NONE: never an approval.
-    else (if $p.isInMergeQueue or $p.mergeQueueEntry != null then {member: true}
-      else $repo.mergeQueue.entries as $entries
-      | if ($repo | has("mergeQueue") | not)
-          or ($repo.mergeQueue != null and
-            (($entries.nodes | type) != "array" or ($entries.pageInfo.hasNextPage | type) != "boolean"
-             or any($entries.nodes[]; (.pullRequest.number | type) != "number")))
-        then {error: "repository queue response malformed"}
-        elif any($entries.nodes[]?; .pullRequest.number == $n) then {member: true}
-        elif $entries.pageInfo.hasNextPage == true
-        then {error: "repository queue is past one page; absence is unconfirmed"}
-        else {member: false} end
-      end) as $queue
+    else queue_state($p; $repo; $n) as $queue
     | (if $queue.member == true then " (QUEUED: dequeue before pushing)" else "" end) as $queued
     | ($p.reviewDecision // "NONE") as $decision
     | threads($p.reviewThreads; $later) as $t
@@ -509,6 +515,14 @@ def reduce_pr($n; $initial; $later; $repository):
             # Approved, unarmed, unqueued and ready: nothing will merge it.
             elif $decision == "APPROVED" and ($p.isDraft | not) and $p.autoMergeRequest == null and $queue.member != true
             then if $queue.error then [finding($n; $head; "error"; $queue.error)]
+              # A queue entry can disappear while GitHub rebuilds a merge
+              # group or finishes merging. Defer re-arm until a fresh pass
+              # when any earlier page saw this head queued for the same base.
+              elif $last != null and ($p.baseRefName | type) == "string"
+                and any(({p: $initial, repository: $repository}, ($later[:-1][] | select(.status == "ok")));
+                  .p.number == $n and .p.state == "OPEN" and .p.headRefOid == $head and .p.baseRefName == $p.baseRefName
+                  and (try (queue_state(.p; .repository; $n).member == true) catch false))
+              then []
               else [finding($n; $head; "disarmed"; "approved (reviewDecision APPROVED) but auto-merge is not armed and the PR is not queued — nothing will merge this (re-arm)")]
               end
             # Drafts await readiness, not review: the clock skips them.
