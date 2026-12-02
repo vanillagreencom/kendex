@@ -49,7 +49,10 @@ orch_arm_lock_signals() {
 }
 
 file_lock_ms_left() {
-  python3 -I -c 'import sys, time; print(max(0, (int(sys.argv[1]) - time.monotonic_ns()) // 1_000_000))' "$1"
+  # Older macOS Python monotonic_ns() does not share an origin with callers.
+  python3 -I -c 'import sys, time
+now = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+print(max(0, (int(sys.argv[1]) - now) // 1_000_000))' "$1"
 }
 
 # FD is already open on LOCK_FILE at the caller's redirection, which is what
@@ -62,7 +65,11 @@ orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
     printf -v wait_s '%d.%03d' "$((left_ms / 1000))" "$((left_ms % 1000))"
   fi
   if command -v flock >/dev/null 2>&1; then
-    flock -w "$wait_s" "$fd"
+    if [ -n "$deadline" ]; then
+      LC_ALL=C flock -w "$wait_s" "$fd"
+    else
+      flock -w "$wait_s" "$fd"
+    fi
     return
   fi
   [ -n "$deadline" ] || limit=$((wait_s * 10))
@@ -95,11 +102,12 @@ orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
       [ "$left_ms" -gt 0 ] || break
       [ "$left_ms" -le 100 ] || left_ms=100
       printf -v sleep_s '0.%03d' "$left_ms"
+      LC_ALL=C sleep "$sleep_s"
     else
       tries=$((tries + 1))
       [ "$tries" -lt "$limit" ] || break
+      sleep "$sleep_s"
     fi
-    sleep "$sleep_s"
   done
   file_lock_message lock-timeout "$@" >&2
   return 1

@@ -1202,6 +1202,37 @@ os.execvp(argv[0], argv)
                 self.assertEqual([row["what"] for row in rows[login]], ["Remote original"])
                 self.assertEqual(rows[login], rows["sh"])
 
+    @contextmanager
+    def held_mailbox(self, root):
+        path = root / "tmp/lane-mail/overseer/to-overseer.jsonl"
+        if shutil.which("flock", path=self.env["PATH"]):
+            import fcntl
+            with path.open("rb") as locked:
+                fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield
+        else:
+            mutex = Path(str(path) + ".d")
+            mutex.mkdir()
+            try:
+                yield
+            finally:
+                mutex.rmdir()
+
+    def test_local_read_preserves_the_refusal_margin_with_a_process_local_clock(self):
+        self.mail(self.home, "ask", "Local ask", "--to", "owner", "--options", "a,b", "--reserved")
+        target = owner_asks.watch.Destination("local", None, None)
+        env = dict(self.env, JARVIS_BASH=BASH)
+        host_clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
+        with self.held_mailbox(self.home), patch.dict(os.environ, env, clear=True), \
+                patch.object(owner_asks, "time", wraps=time) as clock:
+            session = Session(str(self.home), env=env)
+            # Move only the request clock's origin, not the mailbox's clock or timeout.
+            clock.monotonic.side_effect = lambda: time.clock_gettime_ns(host_clock) / 1_000_000_000 + 60
+            session.deadline = clock.monotonic() + 3
+            with self.assertRaises(owner_asks.Unavailable) as refusal:
+                owner_asks.Sources(session, {}).mailboxes(target, [str(self.home)])
+        self.assertEqual(refusal.exception.diagnostic["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
+
     def test_mailbox_read_names_a_typed_lock_refusal_after_trace_output(self):
         remote = make_project(self.root / "remote")
         registry = self.root / "remote-registry"
@@ -1211,15 +1242,8 @@ os.execvp(argv[0], argv)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
         self.ssh("#!" + sys.executable + "\n" + self.LOGIN_SSH.replace(
             "os.execvp(argv[0], argv)", 'print("SSH startup warning", file=sys.stderr, flush=True)\nos.execvp(argv[0], argv)'))
-        path = remote / "tmp/lane-mail/overseer/to-overseer.jsonl"
-        if shutil.which("flock", path=self.env["PATH"]):
-            import fcntl
-            locked = path.open("rb")
-            self.addCleanup(locked.close)
-            fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        else:
-            Path(str(path) + ".d").mkdir()
-        result, page = self.run_cli()
+        with self.held_mailbox(remote):
+            result, page = self.run_cli()
         self.assertEqual((result.returncode, page["kind"]), (1, "unavailable"))
         record = json.loads(next(line.split("=", 1)[1] for line in result.stderr.splitlines()
                                  if line.startswith("jarvis-session: owner-asks-failure=")))

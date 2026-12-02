@@ -81,7 +81,7 @@ lock_deadline=$2
 if [ "$3" = relative ]; then
   # Host clocks have different origins. Start one local lock deadline for
   # all reads before probing roots, not another deadline for each verb.
-  lock_deadline="$(python3 -I -c 'import sys, time; print(time.monotonic_ns() + int(sys.argv[1]))' "$lock_deadline")"
+  lock_deadline="$(python3 -I -c 'import sys, time; print(time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)) + int(sys.argv[1]))' "$lock_deadline")"
 fi
 shift 3
 . "${mail%/*}/lib/common-root.sh"
@@ -507,13 +507,15 @@ class Sources:
             return []
         if target.host:
             script = read_marker("mailbox-read") + "\n" + MAILBOX_READS
-            lock_time = self.remaining() - REMOTE_LOCK_MARGIN
+            deadline_ns = int(max(0, self.remaining() - REMOTE_LOCK_MARGIN) * 1_000_000_000)
             clock = "relative"
         else:
             script = MAILBOX_READS
-            lock_time = self.session.deadline - LOCAL_LOCK_MARGIN
+            # The session clock can have a process-local origin on macOS.
+            # Give lane-mail an OS-clock deadline without restarting its budget.
+            now_ns = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+            deadline_ns = now_ns + int(max(0, self.remaining() - LOCAL_LOCK_MARGIN) * 1_000_000_000)
             clock = "absolute"
-        deadline_ns = int(max(0, lock_time) * 1_000_000_000)
         result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
                            shell_args=["-c", script, "owner-asks"], mailbox_read=True)
         try:

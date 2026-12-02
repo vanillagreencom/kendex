@@ -522,7 +522,8 @@ Options:
   --box B       events only: to-lane or to-overseer, the one file to read
   --lock-deadline-ns N
                 local pending and read-only events: stop waiting for locks
-                at N, in nanoseconds on this host's monotonic clock
+                at N, in nanoseconds on this host's CLOCK_UPTIME_RAW (macOS)
+                or CLOCK_MONOTONIC (Linux)
   --peek        inbox only: read to-lane.cursor and leave it where it is,
                 unless it stands past the complete lines present
   --ack N       inbox only: the count a --peek printed, acknowledged once its

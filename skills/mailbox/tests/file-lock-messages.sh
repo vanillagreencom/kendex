@@ -42,7 +42,8 @@ import sys
 import time
 
 helper, lock, path = sys.argv[1:]
-deadline = time.monotonic_ns() + 200_000_000
+clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
+deadline = time.clock_gettime_ns(clock) + 200_000_000
 result = subprocess.run(["/bin/bash", "-c", 'source "$1"; orch_take_lock 200 "$2" 30 "$3"',
                          "bash", helper, lock, str(deadline)], env=dict(os.environ, PATH=path),
                         capture_output=True, text=True, timeout=2)
