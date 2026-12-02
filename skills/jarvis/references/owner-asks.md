@@ -34,7 +34,7 @@ Jarvis verifies Slack approval links against the relay's ask or notice, presente
 
 `PAGE_ROW_FIELDS` in `scripts/lib/owner_asks.py` declares all page row fields. The same file sets the encoded byte bounds. A version-1 row may gain optional fields. Readers ignore unknown row fields. A change readers cannot ignore requires a higher `v`.
 
-A successful page contains `v`, `homeId`, `revision`, `observedAt`, canonical `activeCount` and `snoozedCount`, `rows`, `nextCursor` and `complete`. An ask with its own recorded origin uses that origin and the ask ID for its row identity. Older envelopes keep the identity based on destination, root and ask ID. A confirmed ask issue supplies the full request behind the row's title and summary. A trackerless row carries the full request.
+A successful page contains `v`, `homeId`, `revision`, `observedAt`, canonical `activeCount` and `snoozedCount`, `rows`, `nextCursor` and `complete`. An ask with its own recorded origin uses that origin and the ask ID for its row identity. Older envelopes keep the identity based on destination, root and ask ID. A row that previews a confirmed ask issue links to that issue for the full request.
 
 On a request without a cursor, the main reads each destination in full unless its complete collection is less than `COLLECTION_SECONDS`, 60 seconds, old. It computes the counts and public revision from that observation and its action records. Continuation pages reuse the saved rows, revision and counts. An incomplete source read, the command deadline or an oversized row returns a cause without counts.
 

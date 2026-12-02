@@ -209,7 +209,7 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertLessEqual({row["text"] for row in own + other}, shown)
 
     def test_task_preview_and_identity_survive_an_origin_move(self):
-        data = mailbox_projection(str(self.home))
+        self.source.data = data = mailbox_projection(str(self.home))
         mailbox, = data["mailboxes"]
         ask, = mailbox["asks"]
         ask.update(ask_type="task", do="Read the monitor test.", evidence="The current display status.",
@@ -223,7 +223,7 @@ class OwnerAsksContract(unittest.TestCase):
         mailbox.update(destination="ssh:new-host", root="/moved/repo",
                        own=False)
         ask["presentation"] = {"presenter": "slack:C123"}
-        moved, = owner_asks.source_rows(data)[0].values()
+        moved, = self.page()["rows"]
         self.assertEqual(moved["id"], registered["id"])
         self.assertEqual((moved["title"], moved["summary"], moved["askType"]),
                          ("Read the monitor test.", "Required evidence: The current display status.", "task"))

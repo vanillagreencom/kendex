@@ -57,7 +57,7 @@ PAGE_ROW_FIELDS = {
     "id": "Stable opaque identity",
     "revision": "Revision of the containing page",
     "kind": "jarvis-ask or fleet-approval",
-    "what": "Request text, or a preview for an ask with a confirmed issue",
+    "what": "Decision text or task action with any required evidence, shortened for an issue preview when present",
     "askedBy": "Original author, with id and name",
     "askedAt": "Original request time",
     "link": "HTTP conversation link with label and url, or null",
