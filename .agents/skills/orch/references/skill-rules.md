@@ -493,11 +493,12 @@ A non-delegated primary session routes creation through TPM, except `plan-issues
 A verifier the overseer delegates writes its full evidence as one Linear comment on the issue it verified, and writes no report or evidence file for the overseer. It returns exactly one line per requested issue, with no other text, no duplicate and no unrequested issue:
 
 ```text
-[ISSUE] | verdict: [kept|canceled] | Done-when: [ONE_LINE_RESULT] | delta: [EXPECTED_DELTA_LINE_OR_NONE] | project: [PROJECT_NAME_OR_NONE] | agent: [agent:LABEL|none] | location: [BACKTICKED_PATHS_OR_NONE]
+[ISSUE] | verdict: [kept|canceled] | Done-when: [ONE_LINE_RESULT] | delta: [EXPECTED_DELTA_LINE_OR_NONE] | project: [PROJECT_NAME_OR_NONE] | agent: [agent:LABEL|none] | location: [BACKTICKED_PATHS_OR_NONE] | opening: [meets|rewrite COMMENT_ID]
 ```
 
 - Every field is required.
 - Answer question 3 under the project-management skill's `references/filing.md` § Judge the approach in one line on the item in the evidence comment. Include that answer as free text in the return's `Done-when:` field.
+- Judge both opening blocks against rule 6 in the project-management skill's `templates/issue-description-template.md`. Return `opening: meets` when both pass. If either is missing, incomplete or fails rule 6, put the complete plain-words opening under `## Rewritten opening` in the same evidence comment and return `opening: rewrite [COMMENT_ID]` with that comment's ID. Keep a compliant block unchanged in the replacement.
 - For an item judged by the filing bar, `kept` means it clears the bar and `canceled` means it falls below the bar.
 - The Filing record's `Reached by:` line names the behavior the item reaches. If its `Owner:` line names a decision that authorizes the work (the owner's note or ask, or a Jarvis decision), skip the filing bar and return `canceled` only for a duplicate and `kept` otherwise.
 - When the issue team's project inventory is nonempty, name a project from it on every kept row and every row for an item backed by such a decision. With an empty inventory, return `project: none` and skip project validation.

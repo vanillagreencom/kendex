@@ -126,9 +126,10 @@
    - Keep function, variable, test, fixture and command names, code-site counts and engineering jargon out of Story.
    - Name a system by what it does.
    - Put technical details in Requirements, Context or Evidence.
-   - Keep the quoted blocks before every heading, with an unquoted blank line between them and before the first heading.
+   - Keep the opening before the first heading, with an unquoted blank line between the quoted blocks and before that heading.
    - Keep the section order shown above.
    - Requirements constrain the solution without repeating acceptance checks.
+   - Triage applies this rule when it completes an existing opening, under the orch skill's `references/oversee-events.md` § `triage`.
 7. Headers and evidence:
    - Keep each `**Key**:` header at line start, with a blank line between every filing-record field and around every section heading.
    - Each prose header value is one sentence with links.
