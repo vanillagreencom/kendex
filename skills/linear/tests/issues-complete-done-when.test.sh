@@ -26,9 +26,9 @@ git -C "$TMP_ROOT" config maintenance.auto false
 # and fails when UPDATE_FAILS is set. Any other id the issue read names
 # resolves to the source, as Linear resolves a moved issue's historical
 # identifier; SUPERSEDED_TYPE can leave the superseded item open and
-# SUPERSEDED_READ_FAILS can refuse its read. Each request is one jq run, printing the payload as
-# sent and then the answer: every process start counts against the suite's
-# 60 s control cap.
+# SUPERSEDED_READ_FAILS can refuse its read. Each request runs jq once to
+# print the payload and the answer. Each process start uses time under the
+# control runner's hang guard.
 cat >"$TMP_ROOT/bin/curl" <<'SH'
 #!/usr/bin/env bash
 IFS= read -r -d '' config || true
@@ -97,10 +97,10 @@ printf '%s' "${answer#*$'\n'}"
 SH
 chmod +x "$TMP_ROOT/bin/curl"
 
-# No team is configured: the cross-team guard's two reads per call are
-# cross-team-guard.test.sh's subject, and here they cost a third of this
-# suite's time against its 60 s control cap. The guard's inactive notice is
-# dropped, so stderr holds the command's own JSON.
+# No team is configured. cross-team-guard.test.sh covers the guard's two
+# extra reads per call. Skipping those reads here leaves room under the
+# control runner's hang guard. Dropping the inactive notice leaves the
+# command's JSON on stderr.
 run_complete() { # DESCRIPTION_FILE PAYLOAD_LOG ARG...
   local description_file="$1" payload_log="$2" rc=0
   shift 2

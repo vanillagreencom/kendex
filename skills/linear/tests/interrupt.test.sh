@@ -31,10 +31,9 @@ assert_tmpdir TMP
 export CONTROL_TRACE="$TMP/trace"
 : >"$CONTROL_TRACE"
 
-# A suite that writes its pid once it has started, then runs until a signal
-# ends it. The runner's fixed 60-second suite cap would stop it too, and sits
-# past the 10-second deadline below, so the acknowledgement it waits for is the
-# TERM's.
+# A suite that writes its pid once it starts and runs until a signal ends it.
+# The test waits for TERM acknowledgement before the runner's hang guard
+# could stop the suite.
 root="$TMP/skill"
 marks="$TMP/marks"
 mkdir -p "$root/scripts" "$root/tests/controls" "$marks"
