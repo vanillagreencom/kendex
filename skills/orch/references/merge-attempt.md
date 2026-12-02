@@ -64,8 +64,6 @@ env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scrip
 
 Record the decision after each attempt, here or in the arm of submit-pr.md § 2 step 5, before routing its exit.
 
-For a merge-pr lane's exit `1` with the `CLOSED` line named in [§ Exit routing](#exit-routing), go directly to [merge-pr.md § 7 Closed pull request](../workflows/merge-pr.md#closed-pull-request) before unarming or publishing the decision. After § 7 confirms the closed PR, keep the attempt's exit, head and route in the lane status file.
-
 - Keep the attempt's exit, its `--expected-head` value and its `merge-route: admin|queue cause=...` line.
 - A lane ([skill-rules.md § Lane Output](skill-rules.md#lane-output)) stores them in the lane status file under [lane-launch.md § Lane directive](lane-launch.md#lane-directive).
 - A session outside a lane keeps the durable record in the PR body alone and reports failures in that section's output mode.

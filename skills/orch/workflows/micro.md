@@ -225,8 +225,6 @@ For a proved quick change whose pull request the overseer app authors, use Copil
 
 This entry skips [merge-pr.md](merge-pr.md) § 1 and § 3. So bind here what those sections bind once per run and its § 4-7 read. `[MAIN_REPO_ROOT]` is § 1's, `[WORKTREE_PATH]` is `[WT_PATH]`, and `[ALREADY_MERGED]` is unset.
 
-In a lane, give merge-pr `[LANE_ITEM]` from `[ISSUE_ID]` and `[LANE_WORKTREE]` from `[WT_PATH]`. Before the merge checks, run [merge-pr.md § 3's context read](merge-pr.md#read-the-pull-request-context). A failed read or a foreign PR hands back before any merge state write. Keep the lane bindings for § 7.
-
 Read the decision mode:
 
 ```bash

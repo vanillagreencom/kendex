@@ -5,15 +5,13 @@ The contracts that [merge-pr.md](../workflows/merge-pr.md) applies and other wor
 - A bare § names a section of this file.
 - A section of merge-pr.md is named with its file name. A bare step number is a step of merge-pr.md § 5.
 - Every contract keeps merge-pr.md's bindings, among them `[STATE_KEY]`, `[ITEM_DIR]`, `[MAIN_REPO_ROOT]`, `[PREPARED_HEAD]`, `[MERGE_REPO_SLUG]`, `[RECOVERY_COUNT]` and the gate mode.
-- GitHub commands here clear `GH_REPO` and `GITHUB_REPOSITORY` by merge-pr.md § 5's rule, with the closed-lane stop below using its confirmed repository.
+- Every command here that reaches GitHub clears `GH_REPO` and `GITHUB_REPOSITORY`, by merge-pr.md § 5's rule.
 
 ## Stop routes
 
 Read when a merge-pr.md run ends without a merged PR, or when a step says it records a stop.
 
 Before the run ends without a merged PR, unarm that PR. Take [merge-pr-restack.md § Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) for it, with `[STOP_DIR]` being the PR's `[ITEM_DIR]`.
-
-For the lane stop confirmed by [merge-pr.md § 7 Closed pull request](../workflows/merge-pr.md#closed-pull-request), prefix every GitHub read, mutation and comment in this stop, including the unarm and its retry, with `env -u GITHUB_REPOSITORY GH_HOST="[CLOSED_PR_HOST]" GH_REPO="[CLOSED_PR_SLUG]"` in place of any existing selector prefix. Use that slug's owner and name in the unarm's queue query.
 
 The unarm comes first on each of these routes:
 
