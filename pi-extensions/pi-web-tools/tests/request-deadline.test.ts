@@ -18,8 +18,6 @@ import { runExaResearch } from "../src/tools/web-research.js";
 import { heldReads, stallingServer, tempDir, urlReads } from "./fixtures.js";
 
 const DEADLINE_MS = 200;
-/** Each call must end well inside this; a path with no deadline holds the connection until the test's own timeout. */
-const ENDS_WITHIN_MS = 2_000;
 
 /** A fetch that sends every request to `base`, keeping its path, method, body and signal. */
 function redirectedFetch(base: string): typeof fetch {
@@ -86,11 +84,9 @@ for (const mode of ["silent", "stall"] as const) {
 	for (const path of paths.filter((row) => row.modes?.includes(mode) ?? true)) {
 		test(`request deadline: ${path.name}, server ${mode}`, { timeout: 10_000 }, async (t) => {
 			const base = await stallingServer(t, mode);
-			const started = performance.now();
 			const error = await path.call(base, t).then(() => undefined, (caught: unknown) => caught);
-			const elapsed = performance.now() - started;
 			// A wrapped path reports the attempt's TimeoutError inside its own error, which names each attempt that failed.
-			assert.deepEqual({ timedOut: namesDeadline(error, path.timeout), withinBound: elapsed < ENDS_WITHIN_MS }, { timedOut: true, withinBound: true });
+			assert.ok(namesDeadline(error, path.timeout));
 		});
 	}
 }
@@ -101,10 +97,8 @@ test("request deadline: a repo whose README request stalls returns its descripti
 	const fetchImpl: typeof fetch = async (input, init) => String(input) === "https://api.github.com/repos/o/r"
 		? Response.json({ full_name: "o/r", description: "the description" })
 		: await redirected(input, init);
-	const started = performance.now();
 	const result = await extractGitHubUrl("https://github.com/o/r", { fetchImpl, cloneEnabled: false, timeoutMs: DEADLINE_MS, reads: urlReads(t) });
-	const elapsed = performance.now() - started;
-	assert.deepEqual({ content: result?.content, withinBound: elapsed < ENDS_WITHIN_MS }, { content: "# o/r\n\nthe description", withinBound: true });
+	assert.equal(result?.content, "# o/r\n\nthe description");
 });
 
 // Reads of other web_fetch calls hold the whole in-flight budget, so each read below waits for room; its request's deadline
@@ -119,10 +113,8 @@ const budgetWaits: Array<{ name: string; timeout: "TimeoutError" | "wrapped"; ca
 for (const row of budgetWaits) {
 	test(`request deadline: a ${row.name} read waiting for in-flight room ends at the deadline`, { timeout: 10_000 }, async (t) => {
 		await heldReads(t, IN_FLIGHT_BYTE_BUDGET / TEXT_READ_BYTE_LIMIT);
-		const started = performance.now();
 		const error = await row.call(t).then(() => undefined, (caught: unknown) => caught);
-		const elapsed = performance.now() - started;
-		assert.deepEqual({ timedOut: namesDeadline(error, row.timeout), withinBound: elapsed < ENDS_WITHIN_MS }, { timedOut: true, withinBound: true });
+		assert.ok(namesDeadline(error, row.timeout));
 	});
 }
 

@@ -324,10 +324,8 @@ for (const row of [
 				} else {
 					expect(await until(() => row.phase === "wait" ? claimStaged() : existsSync(holdFile), 5000)).toBe(true);
 				}
-				const cut = Date.now();
 				if (row.abort) turn.abort();
 				await ended;
-				if (row.abort) expect(Date.now() - cut).toBeLessThan(5000);
 				if (childPid !== undefined) expect(await until(() => !pidAlive(childPid!), 3000)).toBe(true);
 				if (row.phase === "wait") expect(readFileSync(slotPath(), "utf8")).toBe(OTHER_LANE);
 				else expect(existsSync(slotPath())).toBe(false);

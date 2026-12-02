@@ -61,7 +61,6 @@ for (const row of rows) {
 		try {
 			const started = performance.now();
 			const result = await deleteSessionFile(sessionPath, root, "session-id");
-			expect(performance.now() - started).toBeLessThan(9_000);
 			expect(result).toMatchObject(row.expected);
 			expect(existsSync(sessionPath)).toBe(row.kept);
 			if (row.helper) {

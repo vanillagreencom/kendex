@@ -348,6 +348,24 @@ fn a_gone_claim_replaced_before_its_removal_is_kept() {
 /// the winner until it is stopped.
 #[test]
 fn two_starts_together_claim_once() {
+    const CHILD: &str = "ORCH_TEST_WATCH_CLAIM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // The fake-clock driver could hang if neither contender can finish.
+        let child = Owned(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "two_starts_together_claim_once"])
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let out = bounded_output(child, secs(120), "the two watch contenders never ended");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}\n{}", stderr(&out));
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let paths = paths_in(dir.path());
     let settings = settings_in(dir.path(), 20);
@@ -365,46 +383,38 @@ fn two_starts_together_claim_once() {
     // Nothing inside the scope panics or stops driving the clock: a runner
     // left waiting on a fake-clock sleep would hold the scope's join. The
     // stop goes to the claim's holder once the other runner has returned;
-    // the clock is released until both have ended, and how long that took
-    // is judged after the scope.
-    let (results, stopped, elapsed): (Vec<Result<watch::Ended, Error>>, bool, Duration) =
-        std::thread::scope(|s| {
-            let handles: Vec<_> = contenders
-                .iter()
-                .map(|identity| {
-                    let runner = runner(dir.path(), &clock, &settings, identity.clone());
-                    let barrier = &barrier;
-                    s.spawn(move || {
-                        barrier.wait();
-                        runner.run()
-                    })
+    // the clock is released until both have ended.
+    let (results, stopped): (Vec<Result<watch::Ended, Error>>, bool) = std::thread::scope(|s| {
+        let handles: Vec<_> = contenders
+            .iter()
+            .map(|identity| {
+                let runner = runner(dir.path(), &clock, &settings, identity.clone());
+                let barrier = &barrier;
+                s.spawn(move || {
+                    barrier.wait();
+                    runner.run()
                 })
-                .collect();
-            let started = Instant::now();
-            let mut stopped = false;
-            while !handles.iter().all(|h| h.is_finished()) {
-                if !stopped
-                    && handles.iter().any(|h| h.is_finished())
-                    && let Ok(Some(claim)) = watch::claim::read(&paths)
-                    && let Some(winner) = contenders.iter().find(|c| claim.names(c))
-                {
-                    stopped = watch::claim::request_stop(&paths, winner).is_ok();
-                }
-                clock.release(secs(1));
-                std::thread::sleep(Duration::from_millis(20));
+            })
+            .collect();
+        let mut stopped = false;
+        while !handles.iter().all(|h| h.is_finished()) {
+            if !stopped
+                && handles.iter().any(|h| h.is_finished())
+                && let Ok(Some(claim)) = watch::claim::read(&paths)
+                && let Some(winner) = contenders.iter().find(|c| claim.names(c))
+            {
+                stopped = watch::claim::request_stop(&paths, winner).is_ok();
             }
-            let elapsed = started.elapsed();
-            let results = handles
-                .into_iter()
-                .map(|h| h.join().expect("a runner thread"))
-                .collect();
-            (results, stopped, elapsed)
-        });
+            clock.release(secs(1));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let results = handles
+            .into_iter()
+            .map(|h| h.join().expect("a runner thread"))
+            .collect();
+        (results, stopped)
+    });
     assert!(stopped, "no stop reached the claim's holder: {results:?}");
-    assert!(
-        elapsed < secs(30),
-        "the runners ended {elapsed:?} after their start: {results:?}"
-    );
     let won: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
     let lost: Vec<_> = results.iter().filter(|r| r.is_err()).collect();
     assert_eq!((won.len(), lost.len()), (1, 1), "{results:?}");

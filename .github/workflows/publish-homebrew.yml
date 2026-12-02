@@ -46,7 +46,6 @@ jobs:
       contents: read
     # CI_RUNNER_2V is unset on this public repository, so this is ubuntu-latest.
     runs-on: ${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,7 +65,6 @@ jobs:
     environment: kendex
     # CI_RUNNER_2V is unset on this public repository, so this is ubuntu-latest.
     runs-on: ${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}
-    timeout-minutes: 10
     env:
       TAP: vanillagreencom/homebrew-kendex
     steps:

@@ -35,7 +35,9 @@ SKILL_DIR="$(cd "$TESTS_DIR/.." && pwd)"
 CONTROLS_DIR="$TESTS_DIR/controls"
 # CONTROL_TIMEOUT caps mutation runs only. The unmutated baseline keeps the
 # suite cap, so a fixture that caps a slow mutation does not cap its baseline.
-SUITE_TIMEOUT=60
+# This backstop kills hung suite processes. Passing baselines took up to 57 s
+# on GitHub Actions job 142348549223, so 60 s left too little room for load.
+SUITE_TIMEOUT=300
 MUTATION_TIMEOUT="${CONTROL_TIMEOUT:-$SUITE_TIMEOUT}"
 SUITE_KILL_GRACE=1
 source "$TESTS_DIR/../../orch/tests/lib/suite-process.sh" || exit 2

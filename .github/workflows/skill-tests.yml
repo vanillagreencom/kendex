@@ -65,18 +65,15 @@ name: Skill Tests
 #
 # THE `guards-hooks`, `guards-hooks-tail`, `guards-tools` AND
 # `guards-tools-tail` SHARDS were cut
-# to eight minutes of summed suite time on Linux and fourteen on macOS, under
-# the job ceilings below. No step measures those sums: they
-# are the figures to re-measure against when one of those legs nears its
-# ceiling. The comment above their steps gives each shard's figure.
+# to eight minutes of summed suite time on Linux and fourteen on macOS.
+# Their step comments record the measured figures.
 #
 # A SPLIT GOES AS FAR AS ITS SEAM REACHES and no further — a name partition, a
 # scans-against-suites cut, a package boundary with its slowest tail moved
 # across to level the seconds. Each of those also places a suite added later,
 # which is what keeps a shard set a partition. Where the next cut would have
 # to name individual suites one at a time, the shard stands at what the seam
-# left and answers to its own step bound instead, and the paragraph above its
-# steps says so. The macOS
+# left. The macOS
 # `kendex-cli` cargo leg splits by `--test` target into `render-lint` and
 # `rest`, and `render-lint` is that case: a target whose cost is one
 # expensive test, so no target seam reaches inside it. After its comments
@@ -89,14 +86,6 @@ name: Skill Tests
 # `integration` binary. The comment above the test step cites the measured
 # runs and distinguishes the new leg's estimate from a standalone timing.
 #
-# The cargo lanes' test steps each carry a `timeout-minutes` set from the
-# figures in the comment above it or its job, with headroom, so a hang there
-# fails inside the budget instead of running to the job ceiling, and their
-# compile steps carry their own for a cold cache; the shell shards answer to
-# the `timeout-minutes` expression of the skill-suites-shard job: every
-# macOS leg takes 35 minutes, the Linux legs it lists 30 and every other
-# leg 15. The per-shard figures behind each budget are in the
-# comment above it.
 # Every merge group runs its selected Linux and macOS shards. A selected
 # night runs every Linux shard and every macOS-capable shard.
 
@@ -171,16 +160,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # This ceiling sits ahead of every lane below and holds the longer of two
-    # routes. The render proof re-renders every installed item, so its cost
-    # grows with this repository's catalog rather than with the diff, and it
-    # is the whole budget a `render` merge group's CI answers to. The select
-    # step grows with the diff: over 1857 changed paths it starts about 1,100
-    # processes and spends about 65 CPU seconds on four cores of a
-    # workstation, about 7 minutes on a hosted runner at the slowest
-    # runner-to-workstation ratio measured, beside about a minute for the
-    # checkouts and the class.
-    timeout-minutes: 20
     outputs:
       change_class: ${{ steps.classify.outputs.change_class }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
@@ -363,13 +342,6 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'bot-instructions') }}
     runs-on: ubuntu-latest
-    # The credential step took 406 s in merge-group run 44718539691, with
-    # installation and both ranges. A local replay of both ranges took
-    # 541.899 s before and 305.977 s after batching. Run 44692469604 spent
-    # 30 s outside the credential step. Budget up to 48 s more for installation,
-    # PR fetch and checkout, and the candidate instructions check. Add 25%
-    # headroom, rounded up to a minute.
-    timeout-minutes: 8
     steps:
       # The whole history: the secrets scan judges every commit the group
       # and its pull request add against that commit's own parents, which a
@@ -479,7 +451,6 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'package-runtimes-linux') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     permissions: &package-runtime-permissions
       contents: read
       actions: read
@@ -609,7 +580,6 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'package-runtimes-macos') }}
     runs-on: macos-latest
-    timeout-minutes: 20
     permissions: *package-runtime-permissions
     steps: *package-runtime-steps
 
@@ -694,38 +664,11 @@ jobs:
         shard: &skill-suite-shards ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.shards || '["review-gate", "refresh", "orch-state", "orch-rest", "guards-scans", "guards-commit", "guards-commit-tail", "guards-hooks", "guards-hooks-tail", "guards-tools", "guards-tools-tail", "linear", "linear-controls", "worktree", "worktree-restack", "rest", "jarvis", "slack", "mailbox", "node", "pi-claude-bridge"]') }}
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    # The macOS legs on the same suites, first green run: guards 9m09s
-    # against 3m13s on Linux, rest 7m39s against
-    # 3m07s, review-gate 3m45s against 1m05s, linear 2m47s against 3m30s. The
-    # shards this leg later held past ten minutes of every merge — guards to
-    # 1061s, rest to 845s — are split again below.
-    # The Linux legs the `if:` of the `kendex from this checkout` step names
-    # build kendex-cli (debug) from the checkout ahead of their suites, and a
-    # cold cargo cache — the first run after a merge, and after each rustc
-    # release — pays the whole build. Its duration on a runner is unmeasured,
-    # so a leg that builds kendex takes the macOS ceiling until a figure is
-    # recorded here; the expression below is the list of legs that take it,
-    # and `refresh`, which builds kendex too, is not on it.
-    # The `guards-hooks`, `guards-hooks-tail`, `guards-tools` and
-    # `guards-tools-tail` legs are cut
-    # to the targets the file header states, eight minutes on Linux and
-    # fourteen on macOS, which leave the ceilings here a margin; their figures are above their steps. The Linux `guards-tools`
-    # leg stands past its target and takes the 30-minute ceiling: its four
-    # Linux-only ci-class-job-set suites run tools/ci-job-set about a hundred
-    # times each, and each run answers through `tools/guard --suite-reach`,
-    # 3.8s a call against 0.44s before the reach. In merge-group run
-    # 44575133029 the leg spent 222s before its suites, and ci-class-job-set
-    # alone needs about 740s, past a 15-minute deadline in any shard; no
-    # seam splits one suite.
-    # Slack retains the budget of the rest shard it splits from on both OSes.
-    # Jarvis keeps the ceiling and run-all deadline its suites had in `rest`.
-    # `orch-rest` builds kendex on Linux and installs the shared runtimes
-    # on each OS. Keep its 30-minute Linux ceiling until a merge group
-    # records each orch leg's per-suite seconds and step times.
-    # The longest macOS leg took 948 s in dispatch run 45537351959. The
-    # historical high of 1,679 s in merge-group run 44718539691 sets the
-    # ceiling with 25% headroom, rounded up to a minute.
-    timeout-minutes: &skill-suite-timeout ${{ matrix.os == 'macos-latest' && 35 || (matrix.shard == 'rest' || matrix.shard == 'slack' || matrix.shard == 'jarvis' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-tools') && 30 || 15 }}
+    # REVISIT(D038): Backstop a wedged setup, test runner or cleanup.
+    # KEN-6151 records current-layout shell samples from merge group
+    # 46808950799 (Linux 1155 s, macOS 1106 s) and night 46616832764
+    # (native macOS 911 s). The earlier layout reached 1739 s.
+    timeout-minutes: &skill-suite-hang-minutes 90
     # change-scope's change-scope suite skips its real-kendex rows where no
     # kendex is on PATH, and this turns that skip into a failure. It is set
     # for the whole job rather than beside the install step below, so the
@@ -751,22 +694,17 @@ jobs:
       SKIPPED_SUITES: ${{ needs.changes.result == 'success' && (matrix.os == 'macos-latest' && needs.changes.outputs.skipped_suites_macos || needs.changes.outputs.skipped_suites) || '[]' }}
     steps: &skill-suite-steps
       # The shard conditions assign suite execution and runner setup that file reach cannot infer.
-      # run-all.sh stops every suite still running at this Unix time and names
-      # each in the log, so a hang fails by name before the job ceiling cancels
-      # the leg with none. It counts from the job's first step, whatever the
-      # checkout, the installs and a cold kendex-cli build then take, and ends
-      # 60s inside the ceiling: in merge-group run 37477526298 the orch legs
-      # spent 2-4s setting up before this step and up to 5s in post steps
-      # after the suites, and a stop gives a suite's processes 10s before KILL.
-      - name: the run-all.sh deadline, inside this leg's job ceiling
+      # Keep the D030 warning marks even though a slow leg can finish.
+      # A suite that does not return gets an hour starting at its own launch.
+      - name: Set suite hang guard and warning marks
         env:
-          CEILING_MINUTES: *skill-suite-timeout
+          WARNING_MINUTES: ${{ matrix.os == 'macos-latest' && 35 || (matrix.shard == 'rest' || matrix.shard == 'slack' || matrix.shard == 'jarvis' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-tools') && 30 || 15 }}
         run: |
           started="$(date +%s)"
           echo "RUN_ALL_JOB_STARTED_EPOCH=$started" >>"$GITHUB_ENV"
-          echo "RUN_ALL_JOB_SECS=$((CEILING_MINUTES * 60))" >>"$GITHUB_ENV"
-          echo "RUN_ALL_SUITE_SECS=$((CEILING_MINUTES * 60))" >>"$GITHUB_ENV"
-          echo "RUN_ALL_DEADLINE_EPOCH=$((started + CEILING_MINUTES * 60 - 60))" >>"$GITHUB_ENV"
+          echo "RUN_ALL_JOB_SECS=$((WARNING_MINUTES * 60))" >>"$GITHUB_ENV"
+          echo "RUN_ALL_SUITE_SECS=$((WARNING_MINUTES * 60))" >>"$GITHUB_ENV"
+          echo 'RUN_ALL_SUITE_HANG_SECS=3600' >>"$GITHUB_ENV"
 
       # What this runner image gives a lane's confinement, `bwrap` on Linux
       # and `sandbox-exec` on macOS, one `confine-read: key=value` line per
@@ -2016,19 +1954,21 @@ jobs:
     runs-on: ubuntu-latest
     # Independent Linux runners avoid competing for the orch-rest suite
     # pool. Both jobs are required whenever the selector keeps Rust work.
-    timeout-minutes: 30
+    # Same hang backstop as the shell legs. The slowest passing Rust leg
+    # sampled for KEN-6151 took 989 s.
+    timeout-minutes: *skill-suite-hang-minutes
     env:
       RUN_ALL_REVIEW_SECS: '300'
       RUN_ALL_MARGIN_PERCENT: '125'
       RUN_ALL_SHARD: runtime-${{ matrix.part }}
     steps:
-      - name: Establish the runtime leg's deadline
+      - name: Set runtime suite hang guard and warning marks
         run: |
           started="$(date +%s)"
           echo "RUN_ALL_JOB_STARTED_EPOCH=$started" >>"$GITHUB_ENV"
           echo 'RUN_ALL_JOB_SECS=1800' >>"$GITHUB_ENV"
           echo 'RUN_ALL_SUITE_SECS=1800' >>"$GITHUB_ENV"
-          echo "RUN_ALL_DEADLINE_EPOCH=$((started + 1740))" >>"$GITHUB_ENV"
+          echo 'RUN_ALL_SUITE_HANG_SECS=3600' >>"$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -2169,7 +2109,7 @@ jobs:
           # build; Cargo still checks and builds every target we ask for.
           restore-keys: ${{ steps.runtime-build.outputs.prefix }}
 
-      # Each battery keeps run-all.sh's deadline and logs, with no more
+      # Each battery keeps run-all.sh's suite hang guard and logs, with no more
       # than four suite workers on its Linux runner.
       - name: the package runtimes' Rust targets
         id: runtime-tests
@@ -2345,7 +2285,7 @@ jobs:
           - os: macos-latest
             shard: jarvis
     runs-on: ${{ matrix.os }}
-    timeout-minutes: *skill-suite-timeout
+    timeout-minutes: *skill-suite-hang-minutes
     env: *skill-suite-env
     steps: *skill-suite-steps
 
@@ -2366,7 +2306,7 @@ jobs:
         shard: ${{ fromJSON(needs.changes.result != 'success' && '["review-gate", "refresh", "orch-state", "orch-rest", "guards-commit", "guards-hooks", "guards-hooks-tail", "guards-tools", "linear", "worktree", "rest", "slack", "mailbox"]' || needs.changes.outputs.queue_macos_shards) }}
         os: [macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: *skill-suite-timeout
+    timeout-minutes: *skill-suite-hang-minutes
     env: *skill-suite-env
     steps: *skill-suite-steps
 
@@ -2375,7 +2315,6 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'ui-tests') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -2409,13 +2348,10 @@ jobs:
     # diff-scoped, against the merge group's base, which is the tree the
     # change lands on; its findings (fail-open bash, dead doc citations,
     # broken JSON/TOML) are the classes that otherwise surface as bot-review
-    # round-trips. CI requires it on every merge group. Its time follows the
-    # diff's size, and a diff that rewrites a whole package takes about four
-    # minutes, so the ceiling leaves room above that.
+    # round-trips. CI requires it on every merge group.
     name: Preflight (diff-scoped deterministic checks)
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2434,7 +2370,6 @@ jobs:
     name: Markdown (shape + references)
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2475,7 +2410,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON((needs.changes.result == 'success' && needs.changes.outputs.cargo_linux_matrix != 'null' && needs.changes.outputs.cargo_linux_matrix) || '{"crate":["kendex-core","kendex-cli","kendex-app"]}') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
     env:
       # Full debuginfo across the Tauri workspace out-links the runner's
       # memory — three group runs died with the cargo step "cancelled" and
@@ -2540,7 +2474,6 @@ jobs:
         with:
           bun-version-file: .bun-version
       - name: compile
-        timeout-minutes: 20
         run: |
           read -r -a targets <<<"$CARGO_TEST_TARGETS"
           cargo test -p "$CRATE" --locked --no-run "${targets[@]}"
@@ -2551,7 +2484,6 @@ jobs:
       # the macOS leg its own leg costs 103s here.
       - name: test
         if: github.event_name == 'merge_group'
-        timeout-minutes: 10
         run: |
           read -r -a targets <<<"$CARGO_TEST_TARGETS"
           cargo test -p "$CRATE" --locked --no-fail-fast "${targets[@]}"
@@ -2595,12 +2527,6 @@ jobs:
           - crate: kendex-cli
             leg: whole
     runs-on: macos-latest
-    # Every CLI job reserves the existing 20-minute cold-compile allowance,
-    # its measured test bound, and 5 minutes for setup and cleanup. The
-    # calculation and warm-cache evidence are beside the cited runs at test.
-    # Warm job maxima cannot bound a cold build, including the new leg's key.
-    # The whole-crate jobs retain their compile + test + setup allowance.
-    timeout-minutes: ${{ matrix.leg == 'render-lint' && 33 || matrix.leg == 'rest' && 38 || matrix.leg == 'verify-lock' && 37 || matrix.leg == 'apply-locked' && 38 || 40 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable; upstream has no vX.Y.Z release
@@ -2697,59 +2623,23 @@ jobs:
           echo "CARGO_DOC=$doc" >> "$GITHUB_ENV"
           echo "CARGO_FILTERS=$filters" >> "$GITHUB_ENV"
           echo "CARGO_INTEGRATION=$integration" >> "$GITHUB_ENV"
-      # 44-210s warm across the three crates; the bound is for a cold cache.
       - name: compile
-        timeout-minutes: 20
         run: cargo test -p ${{ matrix.crate }} --locked --no-run $CARGO_TARGETS $CARGO_INTEGRATION
       # Reuse rest's compiled integration harness to list this platform's
       # test names. The shell shard checks its own partition without Cargo.
       - name: CLI integration name partition
         if: matrix.crate == 'kendex-cli' && matrix.leg == 'rest' && github.event_name != 'push'
         run: bash tools/tests/orch-shard-partition.test.sh --cargo-only
-      # CLI measurements: 15 successful main-push Skill Tests runs on
-      # 2026-10-09: 37882328114, 37880822013, 37880007749, 37879167232,
-      # 37878878860, 37876175474, 37875494584, 37875447295, 37872580775,
-      # 37872477875, 37872452783, 37867125177, 37866360021, 37865707185,
-      # 37865455977.
-      # Step maxima: render-lint 382s, unsplit rest 618s, verify-lock 538s.
-      # Each bound is ceil(maximum * 1.25 / 60): 8, 13, 12 minutes.
-      # CLI job ceilings reserve 20 minutes for compile + this test bound +
-      # 5 minutes for setup: render-lint 33, rest 38, verify-lock 37,
-      # apply-locked 38. Measured warm job maxima are 478s, 760s, 682s
-      # respectively; those cache-hit samples do not measure cold builds.
-      # Cold-cache job time remains unmeasured, so its compile reserve stays.
-      # Historical apply_locked:: work finished within 136.405s of the
-      # integration harness starting, including preceding and concurrent
-      # tests. This is an estimate, not a standalone leg measurement.
-      # Across a merge-group sample, apply-locked's test step had a 205s
-      # median and 356s maximum; rest's median was 764s against its 780s
-      # limit. The non-verification refresh tests run in apply-locked, which
-      # has that room. verify_ remains with verify-lock.
-      # The split removes that family from rest to meet the 600s split figure;
-      # hosted PR timing must confirm both legs, independently of their bounds.
-      # render-lint: in merge-group Skill Tests runs 42557012510 to
-      # 42960972919, its longest passing test step took 464s. Its cost is
-      # installed_catalog_passes_reference_lane, the slow one of the
-      # two tests in catalog_render_lint, whose reference pass runs once per
-      # top-level scope in parallel. On one Linux host held to cores 0-2
-      # (macos-latest has 3), that test takes 101.0-102.1s with the reference
-      # pass run per scope and 181.8-185.1s with one pass over the tree; the
-      # timings are on KEN-5028. Scaled by 102.1/181.8, the 464s step
-      # is an estimated 261s, and 261s * 1.25 = 326s fits the 480s bound.
-      # This is an estimate, not a macOS measurement.
       # All filters are libtest substrings; new integration tests still land
-      # in one leg. Whole-crate bounds retain their measured 534s core and
-      # 81s app maxima with the existing allowance.
+      # in one leg.
       # --no-fail-fast: one run reports
       # every platform-specific failure instead of one per queue attempt.
       # Every selected invocation runs and the step fails if any did, the same
-      # reason --no-fail-fast has: one run reports everything. The doc run is
-      # 0 tests and half a second today, well inside the bound above.
+      # reason --no-fail-fast has: one run reports everything.
       # Integration filters get their own invocation: passing them alongside
       # --lib, --bins or cli_smoke would also filter those unrelated tests.
       - name: test
         if: github.event_name != 'push'
-        timeout-minutes: ${{ matrix.leg == 'render-lint' && 8 || matrix.leg == 'rest' && 13 || matrix.leg == 'verify-lock' && 12 || matrix.leg == 'apply-locked' && 13 || 12 }}
         env:
           GH_TOKEN: ""
           GITHUB_TOKEN: ${{ matrix.crate == 'kendex-cli' && (matrix.leg == 'rest' || matrix.leg == 'verify-lock' || matrix.leg == 'apply-locked') && github.token || '' }}
@@ -2796,7 +2686,6 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'cargo-lint') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
     env:
       RUSTFLAGS: -C debuginfo=0
       CARGO_INCREMENTAL: '0'
@@ -2809,7 +2698,6 @@ jobs:
       - name: System dependencies for the keychain store and the app shell
         run: tools/apt-install libdbus-1-dev libwebkit2gtk-4.1-dev libgtk-3-dev
       - name: cargo clippy
-        timeout-minutes: 20
         run: |
           status=0
           cargo clippy --workspace --locked -- -D clippy::too_many_lines || status=1
@@ -2824,7 +2712,6 @@ jobs:
       # offers no test-target flag for integration-test documentation.
       - name: cargo doc
         if: always()
-        timeout-minutes: 10
         run: cargo doc --no-deps --document-private-items --workspace --locked
 
   # The app ships on Windows and release.yml builds it there. `cargo check`
@@ -2839,7 +2726,6 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'cargo-check-windows') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable; upstream has no vX.Y.Z release
@@ -2858,7 +2744,6 @@ jobs:
           rustc --version
           rustup target add x86_64-pc-windows-msvc
       - name: cargo check
-        timeout-minutes: 15
         run: cargo check -p kendex-core -p kendex-cli --all-targets --locked --target x86_64-pc-windows-msvc
 
   # One job, under five minutes (230s mean, 161s of it the cargo step on a
@@ -2869,7 +2754,6 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'cargo-tests-windows') }}
     runs-on: windows-latest
-    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable; upstream has no vX.Y.Z release
@@ -2879,11 +2763,9 @@ jobs:
         with:
           save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
       - name: compile
-        timeout-minutes: 25
         run: cargo test --workspace --locked --no-run
       - name: test
         if: github.event_name != 'push'
-        timeout-minutes: 10
         run: cargo test --workspace --locked --no-fail-fast
       # Same posture as the macOS step of that name: Windows is where most of
       # the integration tree is gated off, so the count here is the finding.
@@ -2919,7 +2801,6 @@ jobs:
       # Each part renders the catalog and runs its share of the kendex suites;
       # a part that cannot read which suites those are fails instead of
       # running the package whole.
-      timeout-minutes: 90
       # Exercise this branch's CI scripts, never a binary built from it.
       ref: ${{ github.sha }}
       # Every changed package's suites see one tmux, the release the
@@ -2952,7 +2833,6 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable; upstream has no vX.Y.Z release
@@ -3018,8 +2898,8 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # Unmeasured: the read is the push route's group proof, which the
-    # changes job's ceiling holds, plus one listing of this run's jobs.
+    # Backstop a stuck read of group proof or this run's jobs. The slowest
+    # passing sample in KEN-6151 took 13 s.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

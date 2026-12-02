@@ -182,7 +182,6 @@ jobs:
     # The main-only environment excludes edited branch and tag workflows.
     environment: kendex
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -408,7 +407,6 @@ jobs:
       RELEASE_TAG: ${{ needs.prepare.outputs.release-tag }}
       SOURCE_COMMIT: ${{ needs.prepare.outputs.source-commit }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     name: ${{ needs.prepare.outputs.mode == 'main' && 'main' || 'publish' }}
     concurrency:
       group: release-publish-${{ github.run_id }}

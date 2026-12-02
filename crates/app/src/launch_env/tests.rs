@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::*;
 use crate::test_util::rooted;
@@ -377,17 +377,40 @@ fn a_shell_that(body: &str, tmp: &tempfile::TempDir) -> PathBuf {
 #[test]
 fn a_login_shell_that_never_answers_is_stopped_at_the_limit() {
     let tmp = tempfile::tempdir().expect("fixture root");
-    let shell = a_shell_that("sleep 120", &tmp);
+    // Cargo can interrupt the test and its watchdog while the shell's own
+    // process group continues. The shell's fallback outlasts the release guard.
+    let shell = a_shell_that(
+        r#"waits_left=60
+while [ "$waits_left" -gt 0 ] && [ ! -f "${0%/*}/release" ]; do
+    sleep 1
+    waits_left=$((waits_left - 1))
+done"#,
+        &tmp,
+    );
+    let release = rooted(&tmp).join("release");
     let limit = Duration::from_millis(400);
 
-    let started = Instant::now();
-    let asked = ask_login_shell(&shell, limit);
-    let waited = started.elapsed();
-
-    assert_eq!(asked, Asked::TimedOut);
-    // Bounded by the limit, not by the sleep. Generous against a loaded
-    // machine; the point is that it is not two minutes.
-    assert!(waited < Duration::from_secs(30), "waited {waited:?}");
+    // If the caller misses its completion event, release the fixture. The
+    // test process keeps its scratch and Hardened keeps ownership of the
+    // shell until the real call returns, including on guard expiry.
+    let (answer, released) = std::thread::scope(|scope| {
+        let (completed, completion) = std::sync::mpsc::channel();
+        let guard = scope.spawn(move || {
+            if completion.recv_timeout(Duration::from_secs(30)).is_ok() {
+                return false;
+            }
+            std::fs::write(release, b"").expect("release the held login shell");
+            true
+        });
+        let answer = ask_login_shell(&shell, limit);
+        let _ = completed.send(());
+        (answer, guard.join().expect("join the login shell guard"))
+    });
+    assert!(
+        !released,
+        "login shell deadline test did not finish before the fixture was released"
+    );
+    assert_eq!(answer, Asked::TimedOut);
     // And a shell that did not answer leaves the plan empty, so the
     // relaunch never happens and launchd's PATH stands.
     assert!(
