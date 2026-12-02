@@ -14,7 +14,7 @@
 //! answer refuses with its cause; nothing past a refusal runs.
 
 use agent_runtime::record::Locking;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -43,7 +43,7 @@ use agent_runtime::observe::WallKind;
 use agent_runtime::stop::reset;
 
 use super::Effected;
-use super::lane_operation::{self, Unread};
+use super::lane_operation::{self, CloseReads, Unread};
 
 /// How the close ended, by the record it left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -505,13 +505,14 @@ pub fn close_lane(
         socket,
         journal_root,
         mail_guard: Cell::new(retry_mail_guard),
+        close_reads: RefCell::new(CloseReads::preflight(&lane, caps)),
     };
     if let Some(target) = done_sandbox {
-        let listed = if cleanup_retry {
-            None
-        } else {
-            let listed = hosted::listing(&scripts, &host)
-                .and_then(|listing| hosted::lane_sandbox(&listing, &lane))
+        if !cleanup_retry {
+            let listed = close
+                .close_reads
+                .borrow_mut()
+                .sandbox(&scripts, &lane)
                 .map_err(|cause| {
                     refused(
                         "host-list-unread",
@@ -521,9 +522,8 @@ pub fn close_lane(
             if listed.is_none() {
                 return Ok(answer(Word::Closed, Some(LaneStatus::Done)));
             }
-            listed
-        };
-        return close.persist(Ground::DoneCleanup(target, listed), Landing::default());
+        }
+        return close.persist(Ground::DoneCleanup(target), Landing::default());
     }
     match caps.stop {
         Some(StopKind::None) => close.cloud(),
@@ -562,6 +562,7 @@ struct Close<'a> {
     socket: Option<PathBuf>,
     journal_root: Option<&'a str>,
     mail_guard: Cell<bool>,
+    close_reads: RefCell<CloseReads>,
 }
 
 /// What the wall's account reading said: the `account=` word of a
@@ -638,7 +639,7 @@ pub(super) const EXIT_POLL: std::time::Duration = std::time::Duration::from_mill
 enum Ground {
     Terminal(Terminal),
     Exited,
-    DoneCleanup(state::DoneSandbox, Option<hosted::ListedSandbox>),
+    DoneCleanup(state::DoneSandbox),
     Ended(&'static str),
     Keep(Option<OwedPark>),
 }
@@ -1391,8 +1392,9 @@ impl Close<'_> {
         } else {
             hosted::read_close_mail(
                 || {
-                    hosted::listing(self.scripts, self.host)
-                        .and_then(|listing| hosted::lane_sandbox(&listing, self.lane))
+                    self.close_reads
+                        .borrow_mut()
+                        .sandbox(self.scripts, self.lane)
                 },
                 read,
             )
@@ -1407,11 +1409,14 @@ impl Close<'_> {
                 notes.push(format!("host-absent mail-status={status}"));
                 Ok(true)
             }
-            Err(Unread::Stopped { .. })
+            Err(stopped @ Unread::Stopped { .. })
                 if self.caps.park == ParkKind::Verb
                     && (journal_root.is_some() || hosted::mail_root(self.lane).is_ok()) =>
             {
                 self.mail_guard.set(true);
+                self.close_reads
+                    .borrow_mut()
+                    .defer_ask(self.lane, journal_root, stopped);
                 Ok(false)
             }
             Err(unread) => Err(self.unread(unread)),
@@ -1599,14 +1604,12 @@ impl Close<'_> {
     fn persist(&self, ground: Ground, landing: Landing) -> Result<Closed> {
         let mut identity = self.r.identity.clone();
         identity.mail_guard = self.mail_guard.get();
-        let mut close_reads = lane_operation::CloseReads::default();
+        let close_reads = self.close_reads.take();
         let (terminal, no_landing, ended) = match ground {
             Ground::Terminal(t) => (Some(t), None, None),
             Ground::Exited => (None, None, None),
-            Ground::DoneCleanup(target, listed) => {
+            Ground::DoneCleanup(target) => {
                 identity.done_sandbox = Some(target);
-                close_reads.caps = Some(Ok(self.caps));
-                close_reads.sandbox = listed.map(|row| Ok(Some(row)));
                 (None, None, None)
             }
             Ground::Ended(source) => (

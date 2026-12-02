@@ -9292,9 +9292,10 @@ fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
         ("closed", true),
         ("start-refused", true),
         ("closed", false),
-        ("stopped-again", true),
         ("ask-unanswered", true),
         ("restore-refused", true),
+        ("guard-mail-unread", true),
+        ("stopped-again", true),
         ("park-unsupported", true),
         ("close-refused", true),
         ("guard-on-repeat", true),
@@ -9306,6 +9307,7 @@ fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
             "ask-unanswered" | "restore-refused" | "guard-on-repeat"
         );
         let stopped_again = case == "stopped-again";
+        let restore_refused = matches!(case, "restore-refused" | "guard-mail-unread");
         let close_refused = matches!(case, "close-refused" | "guard-on-repeat");
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -9347,7 +9349,7 @@ fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
             } else {
                 json!({"stdout": "kept=none\n"})
             },
-            stop: if case == "restore-refused" {
+            stop: if restore_refused {
                 json!({"exit": 1, "stderr": "sandbox-stop-refused item=KEN-H\n"})
             } else {
                 json!({"stdout": "sandbox-stopped item=KEN-H\n"})
@@ -9369,6 +9371,11 @@ fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
         ] {
             answers[mail(file)] = json!({"exit": 2, "after": start, "unmet": unreachable});
         }
+        if case == "guard-mail-unread" {
+            answers["touch --item KEN-H"]["exit"] = json!(1);
+            answers["touch --item KEN-H"]["stderr"] =
+                json!("host-unreachable=KEN-H state=running\n");
+        }
         let ask_id = if ask {
             git_checkout(&world.host_path);
             let id = world.hosted_mail(&["ask", "--item", "KEN-H"]);
@@ -9384,7 +9391,7 @@ fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
         };
         if stopped_again {
             for file in ["to-overseer.jsonl", "to-lane.jsonl"] {
-                answers[format!("{}#4", mail(file))] = json!({
+                answers[format!("{}#3", mail(file))] = json!({
                     "exit": 1,
                     "stderr": "host-unreachable=KEN-H state=stopped\n"
                 });
@@ -9453,11 +9460,25 @@ prior=0
                         .is_none_or(Vec::is_empty)
                 );
             }
-            "restore-refused" => {
+            "restore-refused" | "guard-mail-unread" => {
                 let obs = &answer["result"]["observation"];
                 assert_eq!(answer["result"]["word"], "unconfirmed", "{answer}");
-                assert_eq!(obs["cause"], "ask-unanswered", "{answer}");
-                assert_eq!(obs["ask"], ask_id.unwrap(), "{answer}");
+                if let Some(ask_id) = &ask_id {
+                    assert_eq!(obs["mail_guard_refusal"], "ask-unanswered", "{answer}");
+                    assert_eq!(obs["cause"], "ask-unanswered", "{answer}");
+                    assert_eq!(obs["ask"], *ask_id, "{answer}");
+                } else {
+                    assert_eq!(obs["mail_guard_refusal"], "mail-read-failed", "{answer}");
+                    assert_eq!(obs["mail"], "unread", "{answer}");
+                    assert!(obs["mail_read"].is_null(), "{answer}");
+                    assert!(
+                        obs["mail_detail"].as_str().is_some_and(|detail| {
+                            detail.starts_with("pending: status=")
+                                && detail.contains("host-unreachable")
+                        }),
+                        "{answer}"
+                    );
+                }
                 assert!(
                     obs["mail_power_restore"]
                         .as_str()
@@ -9465,18 +9486,20 @@ prior=0
                         .contains("sandbox-stop-refused"),
                     "{answer}"
                 );
-                let at_start: Value = serde_json::from_slice(
-                    &std::fs::read(world.scripts.join("journal-at-start.json")).unwrap(),
-                )
-                .unwrap();
-                let open = &at_start["intents"][0];
-                assert_eq!(open["op"], "close-resources", "{at_start}");
-                assert_eq!(open["target"], "KEN-H", "{at_start}");
-                assert_ne!(open["outcome"], "confirmed", "{at_start}");
-                assert_eq!(
-                    open["lane_obligations"]["mail_power"], "sandbox-a",
-                    "{at_start}"
-                );
+                if case == "restore-refused" {
+                    let at_start: Value = serde_json::from_slice(
+                        &std::fs::read(world.scripts.join("journal-at-start.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let open = &at_start["intents"][0];
+                    assert_eq!(open["op"], "close-resources", "{at_start}");
+                    assert_eq!(open["target"], "KEN-H", "{at_start}");
+                    assert_ne!(open["outcome"], "confirmed", "{at_start}");
+                    assert_eq!(
+                        open["lane_obligations"]["mail_power"], "sandbox-a",
+                        "{at_start}"
+                    );
+                }
                 assert_eq!(
                     world.runner.fleet()["intents"][0]["lane_obligations"]["mail_power"],
                     "sandbox-a"
@@ -9490,7 +9513,10 @@ prior=0
                 );
             }
             "stopped-again" => {
-                assert_eq!(answer["result"]["word"], "unconfirmed", "{answer}");
+                assert_eq!(
+                    answer["result"]["word"], "unconfirmed",
+                    "{answer}\n{calls:?}"
+                );
                 assert_eq!(
                     answer["result"]["observation"]["mail"], "unread",
                     "{answer}"
@@ -9514,12 +9540,73 @@ prior=0
             case == "closed" || case == "close-refused",
             "{case}: {calls:?}"
         );
-        if ask || close_refused {
+        if ask || close_refused || restore_refused {
             let start_at = calls.iter().position(|verb| verb == start).unwrap();
             let stop_at = calls.iter().position(|verb| verb == stop).unwrap();
             assert!(start_at < stop_at, "{case}: {calls:?}");
         } else {
             assert!(!calls.iter().any(|verb| verb == stop), "{case}: {calls:?}");
+        }
+        if restore_refused {
+            let start_at = calls.iter().position(|verb| verb == start).unwrap();
+            let stop_at = calls.iter().position(|verb| verb == stop).unwrap();
+            // lane-mail lists once to report a failed probe's power state.
+            // Orch lists once more to identify the sandbox it may start.
+            for (verb, count) in [("list", 2), ("capabilities", 1)] {
+                assert_eq!(
+                    calls[..start_at]
+                        .iter()
+                        .filter(|call| call.as_str() == verb)
+                        .count(),
+                    count,
+                    "{case}: {calls:?}"
+                );
+            }
+            assert!(
+                calls[start_at + 1..stop_at].contains(&mail("to-lane.jsonl")),
+                "{case}: {calls:?}"
+            );
+            if ask {
+                assert!(
+                    calls[start_at + 1..stop_at].contains(&mail("to-overseer.jsonl")),
+                    "{case}: {calls:?}"
+                );
+            }
+
+            let original = &answer["result"]["observation"];
+            let reconciled = world.runner.reconcile_one();
+            assert_eq!(
+                reconciled["intent"]["outcome"], "unconfirmed",
+                "{reconciled}"
+            );
+            let observed = &reconciled["intent"]["observation"];
+            assert_eq!(
+                observed["mail_power_restore"],
+                original["mail_power_restore"]
+            );
+
+            answers[stop] = json!({"exit": 1, "stderr": "sandbox-stop-retry-refused item=KEN-H\n"});
+            world.plant_detached("exec true", answers.clone());
+            let retried = reply(&world.runner.op_fleet(&request));
+            assert_eq!(retried["result"]["word"], "unconfirmed", "{retried}");
+            let retry = &retried["result"]["observation"];
+            for key in [
+                "ask",
+                "cause",
+                "mail_guard_refusal",
+                "mail_detail",
+                "mail",
+                "mail_read",
+            ] {
+                assert_eq!(observed[key], original[key], "{key}: {reconciled}");
+                assert_eq!(retry[key], original[key], "{key}: {retried}");
+            }
+            assert!(
+                retry["mail_power_restore"]
+                    .as_str()
+                    .is_some_and(|cause| { cause.contains("sandbox-stop-retry-refused") }),
+                "{retried}"
+            );
         }
         if case == "restore-refused" {
             answers[stop] = json!({"stdout": "sandbox-stopped item=KEN-H\n"});
@@ -9540,7 +9627,7 @@ prior=0
             );
             assert_eq!(
                 calls.iter().filter(|verb| *verb == stop).count(),
-                2,
+                3,
                 "{calls:?}"
             );
         }
@@ -9862,15 +9949,17 @@ fn a_local_close_uses_recorded_exit_over_a_stale_idle_row() {
 #[test]
 fn closing_a_done_reading_lane_retries_its_still_listed_sandbox() {
     let item = "verify-KEN-1-box-2";
-    for (case, read_only, owned, first_refused) in [
-        ("read-only lane without admission", true, true, false),
+    for (case, read_only, owned, first_refused, status_unread) in [
+        ("read-only lane without admission", true, true, false, false),
+        ("post-stop status unread", true, true, false, true),
         (
             "verified legacy writing lane with a held close",
             false,
             true,
             true,
+            false,
         ),
-        ("foreign provider disk", false, false, false),
+        ("foreign provider disk", false, false, false, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -9909,6 +9998,11 @@ fn closing_a_done_reading_lane_retries_its_still_listed_sandbox() {
         answers[&stop] = json!({"stdout": format!("stopped item={item} processes=1\n")});
         answers[&status] =
             json!({"after": stop, "unmet": {"stdout": "running\n"}, "stdout": "exited\n"});
+        if status_unread {
+            answers[&status]["stdout"] = json!("");
+            answers[&status]["exit"] = json!(12);
+            answers[&status]["stderr"] = json!("provider-status-refused fix=inspect-writer\n");
+        }
         answers[&cat] = json!({
             "after": stop,
             "unmet": {"exit": 1, "stderr": "mail-writer-still-running\n"},
@@ -9970,6 +10064,25 @@ fn closing_a_done_reading_lane_retries_its_still_listed_sandbox() {
         assert_eq!(gated["refusal"]["key"], "item-open", "{gated}");
         assert_eq!(world.verbs().len(), before, "{case}");
         let mut answer = ask();
+        if status_unread {
+            let calls = world.verbs();
+            let stop_at = calls.iter().position(|verb| verb == &stop).unwrap();
+            assert!(!calls.contains(&cat), "{calls:?}");
+            assert!(!calls.contains(&close), "{calls:?}");
+            assert!(calls[stop_at + 1..].contains(&status), "{calls:?}");
+            assert_eq!(answer["result"]["word"], "unconfirmed", "{answer}");
+            let observation = &answer["result"]["observation"];
+            assert_eq!(observation["host_stop"], "pane-read-failed", "{answer}");
+            assert_eq!(
+                observation["cause"],
+                format!(
+                    "harness-probe-failed item={item} status exit=12 provider-status-refused fix=inspect-writer"
+                ),
+                "{answer}"
+            );
+            assert_eq!(world.runner.fleet()["lanes"][0], original, "{answer}");
+            continue;
+        }
         if owned {
             let calls = world.verbs();
             let writer_end = calls.iter().position(|verb| verb == &stop).unwrap();
@@ -10194,6 +10307,27 @@ fn a_done_close_retains_mail_and_failures_until_its_provider_absence_is_proved()
                     .count(),
                 1
             );
+        } else {
+            let read = format!("cat --item {item} {}/{outbox}", world.host());
+            answers["list"] = json!({"stdout": running});
+            answers[&read] = json!({"exit": 1, "stderr": "outbox-read-refused fix=inspect-mail\n"});
+            world.plant_detached("exec true", answers.clone());
+            let calls = world.verbs().len();
+            let retry = ask();
+            let found = &retry["result"]["observation"];
+            assert_eq!(retry["result"]["word"], "unconfirmed", "{retry}");
+            assert_eq!(found["mail"], *mail, "{retry}");
+            assert_eq!(found["mail_read"], "unread", "{retry}");
+            assert!(
+                found["cause"].as_str().is_some_and(|cause| {
+                    cause.starts_with("mail-read-failed ")
+                        && cause.contains("drain: status=2 mail-read-failed=")
+                }),
+                "{retry}"
+            );
+            let verbs = world.verbs();
+            assert!(verbs[calls..].contains(&read), "{verbs:?}");
+            assert!(!verbs[calls..].contains(&close), "{verbs:?}");
         }
 
         answers["list"] = json!({"exit": 1, "stderr": "listing-unreadable\n"});
@@ -10215,6 +10349,8 @@ fn a_done_close_retains_mail_and_failures_until_its_provider_absence_is_proved()
                 found["mail_power_restore"], prior["mail_power_restore"],
                 "{unlisted}"
             );
+        } else {
+            assert_eq!(found["mail_read"], "unread", "{unlisted}");
         }
 
         answers["list"] = json!({"stdout": ""});
@@ -12405,6 +12541,7 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
         outcome: &'static str,
         observed: (&'static str, &'static str),
         stops: bool,
+        stop_refusal: Option<&'static str>,
     }
     let rows = [
         Row {
@@ -12416,6 +12553,7 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             outcome: "confirmed",
             observed: ("host_stop", "stopped processes=1"),
             stops: true,
+            stop_refusal: None,
         },
         Row {
             name: "exit unanswered",
@@ -12426,6 +12564,18 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             outcome: "unconfirmed",
             observed: ("host_stop", "exit-timeout"),
             stops: true,
+            stop_refusal: None,
+        },
+        Row {
+            name: "provider refused stop",
+            interrupt: Some(true),
+            exits: false,
+            working: false,
+            ask: false,
+            outcome: "unconfirmed",
+            observed: ("host_stop", "stop-failed"),
+            stops: true,
+            stop_refusal: Some("stop-refused item=KEN-2134 fix=inspect-process-owner"),
         },
         Row {
             name: "ask unanswered",
@@ -12436,6 +12586,7 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             outcome: "failed",
             observed: ("cause", "ask-unanswered"),
             stops: false,
+            stop_refusal: None,
         },
         Row {
             name: "recovery of a working harness",
@@ -12446,6 +12597,7 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             outcome: "failed",
             observed: ("cause", "not-idle"),
             stops: false,
+            stop_refusal: None,
         },
         Row {
             name: "bare close of a live harness",
@@ -12456,6 +12608,7 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             outcome: "failed",
             observed: ("cause", "lane-live"),
             stops: false,
+            stop_refusal: None,
         },
     ];
     for row in rows {
@@ -12533,6 +12686,10 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             answers["capture --item KEN-2134"] =
                 json!({"stdout": "❯ do the thing\n✻ Working… (esc to interrupt)\n"});
         }
+        if let Some(detail) = row.stop_refusal {
+            answers["stop --item KEN-2134 --harness claude"] =
+                json!({"exit": 5, "stderr": format!("{detail}\n")});
+        }
         world.plant_detached("exec true", answers);
 
         let mut request = json!({"op": "close-owned-resources", "item": "KEN-2134"});
@@ -12562,12 +12719,26 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             "{}: the sandbox is the lane's still: {verbs:?}",
             row.name
         );
-        if let Some(stop) = stop {
+        if let Some(stop) = stop.filter(|_| row.stop_refusal.is_none()) {
             assert!(
                 verbs[stop + 1..].iter().any(|v| v == status),
                 "{}: the exit read after the stop: {verbs:?}",
                 row.name
             );
+        }
+        if let Some(detail) = row.stop_refusal {
+            let observation = &report["intent"]["observation"];
+            assert_eq!(observation["status"], "5", "{report}");
+            assert_eq!(observation["detail"], detail, "{report}");
+            let reconciled = world.runner.reconcile_one();
+            assert_eq!(
+                reconciled["intent"]["outcome"], "unconfirmed",
+                "{reconciled}"
+            );
+            let found = &reconciled["intent"]["observation"];
+            for key in ["host_stop", "cause", "status", "detail"] {
+                assert_eq!(found[key], observation[key], "{key}: {reconciled}");
+            }
         }
         let confirmed = row.outcome == "confirmed";
         assert_eq!(

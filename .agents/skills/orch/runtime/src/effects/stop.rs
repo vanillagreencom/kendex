@@ -66,7 +66,7 @@ pub(super) fn stop_effect(
     let intent = read_intent(run.engine.path, intent_id)?;
     let members = LaneMembers::of(run.engine.path, &intent)?;
     if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
-        let mut reads = run.close_reads.clone();
+        let mut reads = run.close_reads.for_lane(&lane);
         if let Some(sandbox) = done_sandbox {
             reads.sandbox = Some(Ok(Some(sandbox)));
         }
@@ -103,6 +103,7 @@ pub(super) fn stop_effect(
     if operation.lane_moved(&lane) {
         return moved_lane(run, operation, close.overseer, close.observed(json!({})));
     }
+    operation.seed_close_reads(run.close_reads.for_lane(&lane));
     if let Err(cause) = operation.restore_mail_power(&lane)? {
         return Ok(close.hold(operation, json!({"mail_power_restore": cause})));
     }
