@@ -194,8 +194,11 @@ done
 before="$(calls)"
 RC=0
 OUT="$(PATH="$NOCARGO" AGENT_RUNTIME_CACHE="$TMP_ROOT/cache-empty" "$WRAPPER" version 2>"$TMP_ROOT/err")" || RC=$?
-assert_eq "$RC|$(cat "$TMP_ROOT/err")|$OUT|$(calls)" "69|agent-runtime: setup-required key=$KEY run=$PKG/scripts/setup||$before" \
-  'wrapper on a computer with no cargo exits 69, names the key and the setup to run, and prints no reply'
+expected_err="$(printf '%s\n' \
+  "agent-runtime: setup-required key=$KEY run=$PKG/scripts/setup" \
+  "agent-runtime-fetch: fetch-unavailable cause=tool-missing tool=gh artifact=agent-runtime-$KEY")"
+assert_eq "$RC|$(cat "$TMP_ROOT/err")|$OUT|$(calls)" "69|$expected_err||$before" \
+  'wrapper with no cargo or gh exits 69, prints both diagnostics in order, and writes no reply or new cargo call'
 if [ ! -e "$TMP_ROOT/cache-empty" ]; then pass 'wrapper with no cargo writes no cache'; else fail 'wrapper with no cargo writes no cache'; fi
 
 # The checkout moves to new runtime sources by a plain fast-forward, as a
