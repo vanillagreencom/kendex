@@ -20,7 +20,7 @@ Route the answer:
 - A count of zero returns to the step that ran this read: merge-pr's § 3.2 or § 5 step 1, the gate wait of [merge-contracts.md § Recovery cycle](merge-contracts.md#recovery-cycle) step 2, or [merge-contracts.md § Late-findings triage](merge-contracts.md#late-findings-triage) step 2.
   - That step is the original caller, never a fresh entry to merge-pr's § 3.3.
   - A read run again from § After the triage keeps the same caller.
-- A nonzero count takes `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → thread-read.md § After the triage` with managed context and the publication PR binding. Under `ORCH_DECISION_MODE=auto-recommended` the triage repeats within `REVIEW_MAX_EXTERNAL_ROUNDS`, then records `review-threads-open`.
+- A nonzero count takes `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → thread-read.md § After the triage` with managed context, passing the bound file as `publication_pr_file`. Under `ORCH_DECISION_MODE=auto-recommended` the triage repeats within `REVIEW_MAX_EXTERNAL_ROUNDS`, then records `review-threads-open`.
 
 ## After the triage
 

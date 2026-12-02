@@ -50,7 +50,7 @@ What the call records and owes under each value is [§ Copilot requests](#copilo
 
 `[ROOT]` is the caller's checkout, the lane's worktree. `[REQUEST_DIR]` is `[ROOT]/tmp`. Merge-pr runs from the main checkout and writes its request into `[ITEM_DIR]`, the item's folder: the parent of the `result.path` that `.agents/skills/orch/scripts/orch-runtime state path --item [STATE_KEY]` prints.
 
-- `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` answers in `[ROOT]`.
+- When the caller supplies a publication binding, take `[OWNER/REPO]` and `[PR_NUMBER]` from it and set `GH_HOST` to its host on the runtime call, including inside a waiter. Otherwise read `[OWNER/REPO]` with `gh repo view --json nameWithOwner --jq .nameWithOwner` in `[ROOT]`.
 - `[STATE_KEY]` is the caller's workflow-state key, `[ISSUE_ID]` in a lane.
 - `[MARK_READY]` is `true` where the step says so, and `false` everywhere else. With `true`, the call marks an open draft ready under either gate mode.
 

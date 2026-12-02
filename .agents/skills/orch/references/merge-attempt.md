@@ -4,11 +4,7 @@ Read when [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 
 
 ## Direct attempt
 
-Every entry waits on the PR's CI before the attempt. Before the wait, read the PR's merge state:
-
-```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check
-```
+Every entry waits on the PR's CI before the attempt. Before the wait, use [Read publication readiness](../workflows/merge-pr.md#read-publication-readiness) on the bound PR. A confirmed close takes merge-pr.md § 7. An unreadable check uses § 3.2's unarm hand-back. Keep the standing stop during this read.
 
 The JSON's `mergeable` routes first:
 

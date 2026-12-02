@@ -32,7 +32,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
      github="$MERGE_ROOT/.agents/skills/github/scripts/github.sh"
 
      read_arm() {
-       local snapshot
+       local snapshot answer
        snapshot=$(env -u GH_REPO -u GITHUB_REPOSITORY gh api graphql --hostname "$host" \
          -f query='query($owner: String!, $repo: String!, $number: Int!) {
            repository(owner: $owner, name: $repo) {
@@ -42,41 +42,46 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
                mergeQueueEntry { position }
              }
            }
-         }' -f owner="${slug%/*}" -f repo="${slug#*/}" -F number="$number") || return 2
-       jq -er --slurpfile binding "$PUBLICATION_PR_FILE" '
+         }' -f owner="${slug%/*}" -f repo="${slug#*/}" -F number="$number") || return 4
+       answer=$(jq -er --slurpfile binding "$PUBLICATION_PR_FILE" '
          $binding[0] as $pr |
-         if ((.errors // []) | length) != 0 then error("publication-arm-unreadable")
-         else .data.repository.pullRequest |
-           if .id != $pr.node or .number != $pr.number or .headRefOid != $pr.head
-             or .headRefName != $pr.branch or ($pr.state == "CLOSED" and .state != "CLOSED")
-           then error("publication-pr-unconfirmed")
-           elif ((has("autoMergeRequest") and has("mergeQueueEntry")) | not)
-           then error("publication-arm-unreadable")
-           elif .autoMergeRequest != null then "automatic"
-           elif .mergeQueueEntry != null then "queued"
-           else "unarmed"
-           end
+         . as $response | .data.repository.pullRequest |
+         if .id == null or .number == null or .headRefName == null or .state == null then "unreadable"
+         elif .id != $pr.node or .number != $pr.number or .headRefName != $pr.branch
+           or ($pr.state == "CLOSED" and .state != "CLOSED") then "unconfirmed"
+         elif ($response.errors // [] | length) != 0 or .headRefOid == null
+           or ((has("autoMergeRequest") and has("mergeQueueEntry")) | not) then "unreadable"
+         elif .headRefOid != $pr.head then "moved"
+         elif .autoMergeRequest != null then "automatic"
+         elif .mergeQueueEntry != null then "queued"
+         else "unarmed"
          end
-       ' <<<"$snapshot" || return 2
+       ' <<<"$snapshot") || return 4
+       case "$answer" in
+         unconfirmed) printf 'publication-pr-unconfirmed\n' >&2; return 2 ;;
+         moved) printf 'publication-head-moved\n' >&2; return 3 ;;
+         unreadable) printf 'publication-arm-unreadable\n' >&2; return 4 ;;
+         *) printf '%s\n' "$answer" ;;
+       esac
      }
 
-     arm=$(read_arm) || exit 2
+     arm=$(read_arm) || exit "$?"
      if [ "$arm" = automatic ]; then
        env -u GITHUB_REPOSITORY GH_HOST="$host" GH_REPO="$slug" \
          "$github" -C "$MERGE_ROOT" merge-queue-mutation disablePullRequestAutoMerge "$node" >&2 || :
-       arm=$(read_arm) || exit 2
+       arm=$(read_arm) || exit "$?"
      fi
      if [ "$arm" = queued ]; then
        env -u GITHUB_REPOSITORY GH_HOST="$host" GH_REPO="$slug" \
          "$github" -C "$MERGE_ROOT" merge-queue-mutation dequeuePullRequest "$node" >&2 || :
-       arm=$(read_arm) || exit 2
+       arm=$(read_arm) || exit "$?"
      fi
      printf '%s\n' "$arm"
      [ "$arm" = unarmed ]
    )
    ```
 
-   Exit 0 confirms the arm and queue entry are gone. Exit 1 confirms the PR is still armed or queued. Exit 2 leaves the identity or arm unreadable. Only exit 0 permits the push.
+   Exit 0 confirms the arm and queue entry are gone. Exit 1 confirms the PR is still armed or queued. Exit 2 refuses the publication identity. Exit 3 finds the same PR on a different head. Exit 4 leaves the arm read unconfirmed. Only exit 0 permits the push.
 
 2. **Restack the branch and validate the restacked head.** Resolve the managed worktree as `[WT_PATH]`:
 
@@ -358,8 +363,10 @@ The caller supplies `[STATE_KEY]` and `[STOP_DIR]`, the folder its own stop rout
 Run step 1 above on the bound PR.
 
 - Exit 0 permits the caller's stop.
-- Exit 2 ends the run with the diagnostic. Preserve the standing stop and send no stop comment.
-- Exit 1 retries step 1 once on the same binding. Only another exit 1 replaces the caller's stop with `disarm-unconfirmed`. End the run there:
+- Exit 1 retries step 1 once because the PR remains armed or queued.
+- Exit 3 or 4 takes the [publication refresh](merge-pr.md#read-the-publication-pull-request). Confirm the same repository, number, node and branch. For a closed stop, also require the refreshed state to remain `CLOSED`. On a confirmed refresh, retry step 1 once on the refreshed head.
+- Exit 2, a failed refresh, or exit 2, 3 or 4 after the retry keeps the standing stop and sends no GitHub mutation or stop comment from this hand-back. Report the diagnostic and use the overseer notice below.
+- When the last read after the retry still confirms the PR is armed or queued (exit 1), replace the caller's stop with `disarm-unconfirmed`. End the run there:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name disarm-unconfirmed --gate merge --remaining "PR #[PR_NUMBER] is still armed or queued: the lane could not disarm it, and GitHub can merge it with no lane watching" --comment-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
@@ -369,7 +376,7 @@ Run step 1 above on the bound PR.
 env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
 ```
 
-In a lane, also tell the overseer. Write a notice naming the PR and the stop to `[STOP_DIR]/disarm-unconfirmed-[STATE_KEY].md` with the harness file-write tool, then send it:
+In a lane, notify the overseer when the run hands back without confirming removal, including when the identity or arm is unreadable. Write a notice naming the bound PR and the final diagnostic or stop to `[STOP_DIR]/disarm-unconfirmed-[STATE_KEY].md` with the harness file-write tool, then send it:
 
 ```bash
 .agents/skills/mailbox/scripts/lane-mail notice --item [STATE_KEY] --file [STOP_DIR]/disarm-unconfirmed-[STATE_KEY].md

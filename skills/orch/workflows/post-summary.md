@@ -8,7 +8,7 @@ Post the session summary and hand off context to downstream issues that need it.
 | `post-summary [ISSUE_ID]` | Post for a specific issue |
 | (from start-worktree or merge-pr) | Managed lifecycle with caller context |
 
-**Caller context** (via `⤵`): `worktree`; `lifecycle`, `"managed"` (return at § 3) or `"self"` (the default); `issue_id`, the workflow-state key: the normalized issue ID, never the bare GitHub issue number; `pr_number`, absent for a direct delivery ([base-publication.md](base-publication.md)).
+**Caller context** (via `⤵`): `worktree`; `lifecycle`, `"managed"` (return at § 3) or `"self"` (the default); `issue_id`, the workflow-state key: the normalized issue ID, never the bare GitHub issue number; `pr_number`, absent for a direct delivery ([base-publication.md](base-publication.md)); `publication_pr_file` when the caller has bound the PR.
 
 **Every path**, before you render the summary:
 
@@ -39,10 +39,10 @@ STATE_READ="$(.agents/skills/orch/scripts/orch-runtime state get --item [ISSUE_I
 
 1. Write the summary with the harness file-write tool to `[WORKTREE_PATH]/tmp/post-summary-[ISSUE_ID]-[TIMESTAMP].md` (`git-context timestamp compact`).
 2. Bind that path as `SUMMARY_FILE`.
-3. With a `pr_number`, post it on the pull request. Bind the `url` the reply prints as `SUMMARY_URL`:
+3. With a `pr_number`, use the caller's publication binding. A caller without one takes [Read the publication pull request](merge-pr.md#read-the-publication-pull-request) from its worktree. Post on its bound host, slug and number. Bind the `url` the reply prints as `SUMMARY_URL`:
 
 ```bash
-.agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file "$SUMMARY_FILE"
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file "$SUMMARY_FILE"
 ```
 
 With no `pr_number`, post no pull-request comment.

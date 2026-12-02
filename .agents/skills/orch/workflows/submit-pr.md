@@ -271,7 +271,7 @@ Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or p
 - Route exactly once through [review-pr.md § Bounded Re-Review](review-pr.md#bounded-re-review) before the push.
 - Keep the cut in a commit whose parent holds everything it deletes.
 
-**Before every push**, read the pull request and whether auto-merge is armed:
+**Before every push**, read the pull request and its arm:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,autoMergeRequest
@@ -285,7 +285,7 @@ Record whether `autoMergeRequest` is set. For a submit-time restack, unarm, arm 
 
 1. **Push.** With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, the first pass after the internal review of the pull request [start-worktree.md](start-worktree.md) § 2.1 opened runs § 3's triage first.
 
-   - Apply this section's quick-change triage rule before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 2 step 1 push` with managed context. `[PR_NUMBER]` is the `number` the `pr view` read above printed.
+   - Apply this section's quick-change triage rule before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 2 step 1 push` with managed context, including `publication_pr_file` and its bound number.
    - Its fix round commits on top of the internal review's, and its `record-push` request (that workflow's § 6.1) carries both.
    - It resolves its own fix SHAs through `.rebase_map` before its replies cite them.
    - The triage returns to the push request below, never to the start of this step.
@@ -636,10 +636,10 @@ After any fix-up push, in order:
 
 ## 5. Verify CI
 
-Read the pull request's merge state before the first call:
+Refresh or confirm the publication PR through [Read the publication pull request](merge-pr.md#read-the-publication-pull-request). Use its repository and number throughout this section, including the waiter, coverage reads and rerun. Read the merge state before the first call:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh pr-merge [PR_NUMBER] --check
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-merge [PR_NUMBER] --check
 ```
 
 Its JSON's `mergeable` routes first:
@@ -651,13 +651,13 @@ The runtime's `verify-pr` operation reads the pull request's current head, base 
 
 - Run it through [Waiter launch](../references/waiter-launch.md), within the lane's CI budget `CI_WAIT_MAX_SECS`.
 - Repeat it while `result.status` is `pending` or `unreadable`, no more often than every 180 seconds.
-- `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` answers from `[WORKTREE_PATH]`:
+- Use the bound publication slug as `[OWNER/REPO]`:
 
 ```bash
 jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
   '{op: "verify-pr", repo: $repo, pr: $pr, required_only: true}' \
   > "[WORKTREE_PATH]/tmp/verify-pr-request-[ISSUE_ID].json"
-.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-pr-request-[ISSUE_ID].json"
+env GH_HOST="[MERGE_REPO_HOST]" .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-pr-request-[ISSUE_ID].json"
 ```
 
 Retain the waiter's JSON reply in `SUBMIT_CI_REPLY`. Before routing a result for a head, require the accepted `SUBMIT_HEAD`. An unreadable result whose pull request read yielded no head takes the unreadable route. Route a `pr-not-open` refusal separately:
@@ -727,10 +727,22 @@ The read-only validation resolver checks whether the current base requires `DEV_
 
 ```bash
 submit_ci_identity() {
-  local view
-  view="$(.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,headRefOid,baseRefName)" || return 1
-  jq -er --argjson number [PR_NUMBER] --arg head "$SUBMIT_HEAD" --arg base "${SUBMIT_CI_BASE:-}" '
+  local view node="" branch="" repo number
+  if [[ -n "${PUBLICATION_PR_FILE:-}" ]]; then
+    repo="$(jq -er '.repository' "$PUBLICATION_PR_FILE")" || return 1
+    number="$(jq -er '.number' "$PUBLICATION_PR_FILE")" || return 1
+    node="$(jq -er '.node' "$PUBLICATION_PR_FILE")" || return 1
+    branch="$(jq -er '.branch' "$PUBLICATION_PR_FILE")" || return 1
+    view="$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr view "$number" --repo "$repo" \
+      --json number,id,state,headRefName,headRefOid,baseRefName)" || return 1
+  else
+    number=[PR_NUMBER]
+    view="$(.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,headRefOid,baseRefName)" || return 1
+  fi
+  jq -er --argjson number "$number" --arg node "$node" --arg branch "$branch" \
+    --arg head "$SUBMIT_HEAD" --arg base "${SUBMIT_CI_BASE:-}" '
     select(.number == $number and .state == "OPEN" and .headRefOid == $head)
+    | select($node == "" or (.id == $node and .headRefName == $branch))
     | .baseRefName | select(type == "string" and length > 0 and ($base == "" or . == $base))
   ' <<<"$view"
 }
@@ -756,7 +768,7 @@ A fallback mode cannot distinguish missing required CI from an unreadable covera
 
 Its reply's `limit` is `MAX_CYCLES`.
 
-Take [publication.md § One rerun per head](../references/publication.md#one-rerun-per-head) first. Its `verify-pr` call is the § 5 call, and its next route is Run Workflow below.
+Take [publication.md § One rerun per head](../references/publication.md#one-rerun-per-head) first. Pass the bound GitHub environment to its rerun and the bound host and slug to the § 5 waiter. Its next route is Run Workflow below.
 
 **Run Workflow**: `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → § 5.1 tail` with context `worktree`, `lifecycle: "managed"`, `issue_id` and `publication_pr_file`. Ci-fix pushes, re-confirms the § 4 gate at the new head, and only then re-verifies CI. It reads the gate at the new head through the review call, whose `mode` is the item's recorded one.
 
@@ -786,19 +798,19 @@ Judge the four gates of [publication.md § Merge gates](../references/publicatio
 **Gate 3**, the final live check:
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
 ```
 
 On `unresolved_count > 0`:
 
-1. Run one triage pass: `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 6.1 gate 3`, managed. The same `REVIEW_MAX_EXTERNAL_ROUNDS` cap on `pr_comment_review.iterations` bounds it.
+1. Run one triage pass: `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 6.1 gate 3`, managed, with `publication_pr_file`. The same `REVIEW_MAX_EXTERNAL_ROUNDS` cap on `pr_comment_review.iterations` bounds it.
 2. If that pass pushed commits, [refresh validation](#refresh-validation-after-a-push), re-confirm the § 4 gate through its Restart check with a short [review wait](../references/gates.md#the-review-call) at the new head, then run § 5 again.
    - Skip the wait when `GATE_MODE` is `off`.
    - Write the call's request file as § 4 does, with `[MARK_READY]` `false`.
    - Run it with the shorter period, and route each reply by § 4 step 1's table:
 
 ```bash
-env PR_REVIEW_WAIT_SECS=300 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-review-request-[ISSUE_ID].json"
+env GH_HOST="[MERGE_REPO_HOST]" PR_REVIEW_WAIT_SECS=300 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-review-request-[ISSUE_ID].json"
 ```
 
 Run the gate 3 command once more. If threads remain, read the external-round cap with `orch-runtime state cap REVIEW_MAX_EXTERNAL_ROUNDS --item [ISSUE_ID]`:
@@ -812,7 +824,7 @@ Run the gate 3 command once more. If threads remain, read the external-round cap
 Then read what the replies say, live:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" check-review-replies [PR_NUMBER]
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" check-review-replies [PR_NUMBER]
 ```
 
 - On exit `1`, rewrite the replies by gate 3 of [publication.md § Merge gates](../references/publication.md#merge-gates).
@@ -834,7 +846,7 @@ On `MERGE_READY = false`, record the unmet gate here, so § 7 returns a named st
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop record-if-empty --item [ISSUE_ID] --name merge-gates-unmet --gate merge --remaining "[UNMET_GATE_AND_REMAINING_WORK]" --comment-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
-.agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
 ```
 
 Post a summary comment when the run made fixes or created issues:
@@ -844,7 +856,7 @@ Post a summary comment when the run made fixes or created issues:
 3. Post it:
 
 ```bash
-.agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file "$SUMMARY_FILE"
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file "$SUMMARY_FILE"
 ```
 
 The tracker item gets no copy.

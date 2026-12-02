@@ -46,31 +46,63 @@ Use this host and slug in every GitHub command on the publication PR. Set `GH_HO
 
 ### Read the publication pull request
 
-Use this read for one PR number at a time. Set `PUBLICATION_REPOSITORY` to the host and slug joined by a slash, and `PUBLICATION_NUMBER` to the candidate number. A refresh takes both from the existing binding.
+Use this read for one PR number at a time. Set `PUBLICATION_REPOSITORY` to the host and slug joined by a slash, and `PUBLICATION_NUMBER` to the candidate number. For a refresh, set `PUBLICATION_REFRESH=1` and pass `PUBLICATION_PR_FILE` as the existing binding. The refresh takes the repository and number from that file.
 
 ```bash
 (
   set -e
+  previous=null
+  if [ "${PUBLICATION_REFRESH:-0}" = 1 ]; then
+    previous=$(jq -ce . "$PUBLICATION_PR_FILE")
+    PUBLICATION_REPOSITORY=$(jq -er '.repository' <<<"$previous")
+    PUBLICATION_NUMBER=$(jq -er '.number' <<<"$previous")
+  fi
   view=$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr view "$PUBLICATION_NUMBER" \
-    --repo "$PUBLICATION_REPOSITORY" --json number,url,id,state,headRefName,headRefOid,isCrossRepository)
-  jq -ce --arg repo "$PUBLICATION_REPOSITORY" --argjson number "$PUBLICATION_NUMBER" '
-    if .number == $number and (.url | type == "string" and
+    --repo "$PUBLICATION_REPOSITORY" --json number,url,id,state,headRefName,headRefOid,isCrossRepository,autoMergeRequest)
+  jq -ce --arg repo "$PUBLICATION_REPOSITORY" --argjson number "$PUBLICATION_NUMBER" --argjson previous "$previous" '
+    if $previous != null and (.id != $previous.node or .headRefName != $previous.branch or .isCrossRepository != $previous.fork)
+    then error("publication-pr-unconfirmed")
+    elif .number == $number and (.url | type == "string" and
         (ascii_downcase == ("https://" + ($repo | ascii_downcase) + "/pull/" + ($number | tostring))))
       and (.id | type == "string" and length > 0)
       and (.state | IN("OPEN", "CLOSED", "MERGED"))
       and (.headRefName | type == "string" and length > 0)
       and (.headRefOid | type == "string" and test("^[0-9a-f]{40}$"))
-      and (.isCrossRepository | type == "boolean")
-    then {repository: $repo, number, node: .id, state, branch: .headRefName, head: .headRefOid, fork: .isCrossRepository}
+      and (.isCrossRepository | type == "boolean") and has("autoMergeRequest")
+    then {repository: $repo, number, node: .id, state, branch: .headRefName, head: .headRefOid, fork: .isCrossRepository, armed: (.autoMergeRequest != null)}
     else error("publication-pr-unconfirmed")
     end
   ' <<<"$view"
 )
 ```
 
-Save the JSON under the starting checkout's `tmp/` as `[PUBLICATION_PR_FILE]` with a distinct path for each PR. Keep its repository, number, node, branch and head together. On refresh, require the same repository, number, node and branch. A moved head returns to readiness. A fresh readiness pass can bind the new head of that same PR.
+Save the JSON under the starting checkout's `tmp/` as `[PUBLICATION_PR_FILE]` with a distinct path for each PR. Keep its repository, number, node, branch and head together. On refresh, require the same repository, number, node and branch. A moved head returns to readiness. A fresh readiness pass can bind the new head of that same PR. The bounded stop retry can also bind a new head for unarm. Save a successful refresh to a new file before replacing the previous binding.
 
 **Publication callers.** Submit, standalone CI fix and standalone stop callers take § Publication repository from their checkout and use this read. When the caller owns a work branch, require `fork: false` and compare `branch` with its checked-out branch. In a detached worktree use the branch from `orch-runtime state get --item [STATE_KEY] /branch`. A caller without a PR number first reads it with `gh pr view "$branch" --repo "$PUBLICATION_REPOSITORY" --json number --jq .number`, using the same branch and repository. Require the bound head when an already-approved head is supplied. Report a mismatch or failed read and stop before any mutation or stop comment.
+
+### Publication push destination
+
+CI recovery uses this check before editing or delegation. Both CI recovery and bound PR triage repeat the check before their guarded push. Set `MERGE_ROOT`, `PUBLICATION_PR_FILE` and `PUSH_CHECKOUT` from the caller. The transport uses the bound origin and an explicit branch ref.
+
+```bash
+(
+  set -eu
+  . "$MERGE_ROOT/.agents/skills/github/scripts/lib/gh-origin.sh"
+  want_repo=$(jq -er 'select(.fork == false) | .repository' "$PUBLICATION_PR_FILE")
+  want_branch=$(jq -er '.branch' "$PUBLICATION_PR_FILE")
+  branch=$(git -C "$PUSH_CHECKOUT" branch --show-current)
+  actual_repo=$(kendex_github_origin_candidate "$PUSH_CHECKOUT" effective)
+  fetch_url=$(git -C "$PUSH_CHECKOUT" remote get-url origin)
+  push_urls=$(git -C "$PUSH_CHECKOUT" remote get-url --push --all origin)
+  if [ "$branch" != "$want_branch" ] || [ "$actual_repo" != "$want_repo" ] || [ "$push_urls" != "$fetch_url" ]; then
+    printf 'publication-push-target-unconfirmed: %s\n' "$PUSH_CHECKOUT" >&2
+    exit 1
+  fi
+  jq -cn --arg ref "refs/heads/$branch" --arg url "$push_urls" '{ref: $ref, repositories: [$url]}'
+)
+```
+
+On exit 0 retain the reply as the expected transport. Run the branch `record-push` request with `BOT_REMOTE_NAME=origin` and the caller's push options. Require the receipt's confirmed commit, ref and repositories to match the intended commit and this reply before continuing. Apply the same match when observing a retry of the recorded attempt. A failed check hands back before transport.
 
 ### List the candidates
 
@@ -114,7 +146,9 @@ env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]"
 
 ## 3. Check Merge Readiness
 
-**Per-PR state.** Run [Read the publication pull request](#read-the-publication-pull-request) independently for each candidate. Set `PUBLICATION_PR_FILE` to its JSON file and `LANE_CHECKOUT` and `LANE_ITEM` to the lane values from § 1. Leave the latter two empty outside a lane.
+### Bind per-PR ownership
+
+Run [Read the publication pull request](#read-the-publication-pull-request) independently for each candidate. Set `PUBLICATION_PR_FILE` to its JSON file and `LANE_CHECKOUT` and `LANE_ITEM` to the lane values from § 1. Leave the latter two empty outside a lane.
 
 ```bash
 (
@@ -210,7 +244,9 @@ fi
    - A refusal or an `unreadable` reply stops this pass.
    - A `blocked` verdict is never a met gate, under either gate mode. Record `review-regression-open`, gate `review`, naming the location its `reason` reads, and hand back.
 
-Use the publication read's head as `[CHECK_HEAD]`. Set `PUBLICATION_PR_FILE`, `MERGE_ROOT` and `STATE_KEY` from the per-PR context.
+### Read publication readiness
+
+Use the publication read's head as `[CHECK_HEAD]`. Set `PUBLICATION_PR_FILE`, `MERGE_ROOT` and `STATE_KEY` from the per-PR context. Set `CLEAR_READY_STOP=1` for the merge readiness pass, including the micro entry. A caller using only the readiness result leaves it unset.
 
 ```bash
 (
@@ -221,23 +257,27 @@ Use the publication read's head as `[CHECK_HEAD]`. Set `PUBLICATION_PR_FILE`, `M
     "$MERGE_ROOT/.agents/skills/github/scripts/github.sh" -C "$MERGE_ROOT" pr-merge "$number" --check)
   current=$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr view "$number" --repo "$repository" \
     --json id,headRefName,headRefOid,state)
-  state=$(jq -er --slurpfile binding "$PUBLICATION_PR_FILE" --argjson check "$check" '
+  check=$(jq -ce --slurpfile binding "$PUBLICATION_PR_FILE" --argjson check "$check" '
     $binding[0] as $pr |
+    def unreadable:
+      any($check.issues[]; test("^(gh_error:|not_found:|ci_fetch_failed:|review_fetch_failed:|review_replies_unread:|unknown: cause=read-failed)"));
     if .id != $pr.node or .headRefName != $pr.branch then error("publication-pr-unconfirmed")
     elif .headRefOid != $pr.head then error("publication-head-moved")
-    elif .state == "CLOSED" then .state
-    elif .state != $check.state then error("publication-readiness-unconfirmed")
-    else .state
+    elif .state == "CLOSED" then $check + {state: .state, readable: true}
+    elif unreadable then $check + {state: .state, readable: false}
+    elif .state != $check.state or (.state | IN("OPEN", "MERGED") | not)
+    then error("publication-readiness-unconfirmed")
+    else $check + {readable: true}
     end
-  ' <<<"$current")
-  if [ "$state" = OPEN ]; then
+  ' <<<"$current") || exit $?
+  if [ "${CLEAR_READY_STOP:-0}" = 1 ] && jq -e '.state == "OPEN" and .readable' >/dev/null <<<"$check"; then
     "$MERGE_ROOT/.agents/skills/orch/scripts/orch-runtime" state post-pr-stop clear --item "$STATE_KEY" >&2
   fi
-  jq -c --arg state "$state" '.state = $state' <<<"$check"
+  printf '%s\n' "$check"
 )
 ```
 
-The result is `CHECK`. A moved head restarts § 3. A failed read or identity mismatch hands back with the preceding stop intact. A confirmed `CLOSED` result goes to § 7.
+The result is `CHECK`. A moved head restarts § 3. A failed identity read hands back with the preceding stop intact. A confirmed `CLOSED` result goes to § 7. An unreadable check keeps its diagnostics in `issues` and preserves the stop. Retry by § 3.1, then use the unreadable hand-back below.
 
 ### 3.1 Resolve Transient Blockers First
 
@@ -248,6 +288,8 @@ Where `CHECK.transient` is `true`, route each issue by its prefix before any use
 - `ci_fetch_failed:` and `ci_unconfigured:` re-check, at most three checks in all. Then continue with the latest `CHECK`.
 
 ### 3.2 Act On The Result
+
+An answer with `readable: false` reports the original `issues`, then hands back through the unarm in [Stop routes](../references/merge-contracts.md#stop-routes). Preserve the standing stop. A pending CI check is a readable blocker and takes the regular CI wait.
 
 `CHECK.state` routes first:
 
@@ -492,7 +534,7 @@ Use the bound publication PR for the GitHub calls below.
 
 2. **Post the merge comment, complete the issue and close a finished container.** **Skip if** `TRACKER=none`, as for a directed change ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)), which has no tracker item to post to or complete.
 
-   Before tracker completion or worktree cleanup, post the merge summary through [post-summary.md § 1](post-summary.md#1-post-the-summary), with this PR's and item's caller context.
+   Before tracker completion or worktree cleanup, post the merge summary through [post-summary.md § 1](post-summary.md#1-post-the-summary), with this PR's and item's caller context, including `publication_pr_file`.
 
    - A direct delivery ([base-publication.md](base-publication.md)) passes no `pr_number`, so the summary goes on the Linear item alone. A direct delivery of a GitHub-tracked item posts no summary.
    - Include the Validation Routes of every actual round and run under [dev-implement.md § 9.1](../../dev/workflows/dev-implement.md#91-completion-summary-file), the fix and restack runs since the previous summary among them.
@@ -644,16 +686,16 @@ Use the bound publication PR for the GitHub calls below.
    ```
 
    ```bash
-   git -C [MAIN_REPO_ROOT] rev-parse "refs/heads/[PR_BRANCH]"
+   git -C "$MERGE_ROOT" rev-parse --verify --end-of-options "refs/heads/$PR_BRANCH"
    ```
 
-   - Equal: run `git -C [MAIN_REPO_ROOT] branch -D "[PR_BRANCH]"`.
+   - Pass `MERGE_ROOT` and `PR_BRANCH` as environment data. On equal tips, run `git -C "$MERGE_ROOT" branch -D -- "$PR_BRANCH"`.
    - Different: the branch carries commits the merge did not take. Keep it, and report it `kept` in § 6's `Branch` row.
    - Never run `git branch -d` here.
 
    For `merge-pr all`, or on the user's request, also sweep the project:
 
-   - Check each local branch with `env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr list --head [BRANCH] --base [BASE_BRANCH] --state all --json number,state,headRefOid,isCrossRepository`.
+   - Pass each local branch as `BRANCH` and the base as `BASE_BRANCH` in the environment. Read with `env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr list --head="$BRANCH" --base="$BASE_BRANCH" --state all --json number,state,headRefOid,isCrossRepository`.
    - Delete without asking only a branch with no worktree whose tip equals the `headRefOid` of one of its **merged**, non-cross-repository PRs. That is the predicate `worktree cleanup` applies. Neither state alone nor a merge into another base passes.
    - Leave every other branch.
    - Ask before you remove a stale worktree or a branch with no PR.

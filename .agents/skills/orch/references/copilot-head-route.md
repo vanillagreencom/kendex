@@ -9,19 +9,21 @@ Read when a workflow waits on Copilot's work on a pull request's current head, o
 
 ## Current-head Copilot wait
 
+Use the caller's publication binding for the draft, Copilot and body reads. Without one, take the publication-caller read in [merge-pr.md](../workflows/merge-pr.md#read-the-publication-pull-request). Use its host, slug and number in each GitHub call and carry the binding to triage and the review call.
+
 The wait holds the calling read while Copilot's work on the head runs. It requests and records nothing, under either gate mode.
 
 - Run it through [Waiter launch](waiter-launch.md).
 - Skip it while the pull request is a draft. This command reads whether it is one:
 
   ```bash
-  env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json isDraft --jq .isDraft
+  env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json isDraft --jq .isDraft
   ```
 
-- `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` answers in `[WORKTREE_PATH]`.
+- Use the bound publication slug as `[OWNER/REPO]`.
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/orch/scripts/orch-runtime copilot-wait --repo [OWNER/REPO] --pr [PR_NUMBER]
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/orch/scripts/orch-runtime copilot-wait --repo [OWNER/REPO] --pr [PR_NUMBER]
 ```
 
 The bound is `ORCH_COPILOT_HOLD_SECS`, counted from the wait's own start.
@@ -64,7 +66,7 @@ The lane answers a body finding before it waits on CI, not at the merge gate.
 The body check is this command:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" check-review-replies [PR_NUMBER]
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" check-review-replies [PR_NUMBER]
 ```
 
 - A `head=` other than `[HEAD_SHA]` restarts this route from its Copilot wait, review call and reviews read.
@@ -85,7 +87,7 @@ After the body check, use the workflow's [routes](../workflows/copilot-head-rout
 Wait on the head through [the review wait](gates.md#the-review-call). Run it so that a silent head ends `timeout`, never `proceeded`:
 
 ```bash
-env PR_REVIEW_ON_TIMEOUT=block .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-review-request-[ISSUE_ID].json"
+env GH_HOST="[MERGE_REPO_HOST]" PR_REVIEW_ON_TIMEOUT=block .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-review-request-[ISSUE_ID].json"
 ```
 
 On a `complete` reply, compare its `head` with `[HEAD_SHA]`.

@@ -15,7 +15,9 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 - `lifecycle`: `"managed"`, which returns at § 8, or `"self"`, the default.
 - `issue_id`: the workflow-state key. It is the normalized issue ID, never the bare GitHub issue number.
 - `pr_number`.
-- `publication_pr_file` when called by merge. Use this binding for every GitHub call in the pass, including the Copilot wait and replies. Set `GH_HOST` and `GH_REPO` from it and clear `GITHUB_REPOSITORY` on each command that reaches GitHub. Require the same PR number and branch before editing or delegating. A failed identity read holds the pass before the continuing-action clear.
+- `publication_pr_file` when the caller has already bound the PR.
+
+**Publication binding.** Reuse the caller's binding or take [Read the publication pull request](merge-pr.md#read-the-publication-pull-request) from the triage worktree. Use its host, slug and number for every GitHub call, including nested reads, replies and summary posting. Compare the checkout's branch with the binding before editing or delegating. A failed identity read holds the pass before the continuing-action clear.
 
 **Decision mode.** Resolve it once for this workflow:
 
@@ -25,7 +27,7 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 
 **Standalone init**, under `lifecycle: "self"`:
 
-1. Take `PR_NUMBER` from `gh pr view --json number -q .number`.
+1. Take `PR_NUMBER` from the publication binding.
 2. Take `ISSUE_ID` from `git-context issue-from-branch .` when the branch carries an issue id.
    - Otherwise `ISSUE_ID` is `pr-[PR_NUMBER]`, the repository-local key [ci-fix.md](ci-fix.md) § 1 and [merge-pr.md](merge-pr.md) § 3 use.
    - A branch with no issue id is ordinary, not a stop.
@@ -61,7 +63,7 @@ Triage what stands on the pull request once Copilot's work on the current head h
 2. Read the pull request without `--actionable`, which drops the outdated threads the Filter below keeps:
 
    ```bash
-   .agents/skills/github/scripts/github.sh pr-data "[PR_NUMBER]"
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-data "[PR_NUMBER]"
    ```
 
 **Baseline for re-runs.**
@@ -69,7 +71,7 @@ Triage what stands on the pull request once Copilot's work on the current head h
 1. Find the prior summary comment this run's GitHub identity posted, whether a person or a GitHub App installation. Find it by the `## Recommendations Processed` heading that [post-summary.md § 1](post-summary.md#1-post-the-summary) keeps in every summary § 7 and submit-pr post:
 
    ```bash
-   .agents/skills/github/scripts/github.sh find-comment [PR_NUMBER] --pattern "Recommendations.*Processed" --self
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh find-comment [PR_NUMBER] --pattern "Recommendations.*Processed" --self
    ```
 
 2. Take its `updated_at` as `SUMMARY_TS`. An answer of `{}` means no prior summary and no `SUMMARY_TS`.
@@ -87,7 +89,7 @@ Triage what stands on the pull request once Copilot's work on the current head h
 **Bot review summaries.** The bot logins are the authors in the data that end in `[bot]`. Fetch each bot's summary comment, one command per bot, with the literal login:
 
 ```bash
-.agents/skills/github/scripts/github.sh find-comment [PR_NUMBER] --author "[BOT_LOGIN]" --review-summary
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh find-comment [PR_NUMBER] --author "[BOT_LOGIN]" --review-summary
 ```
 
 Where no bot has posted yet, continue with the human and inline comments that exist.
@@ -465,10 +467,11 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
 
 **Push.** Push a fix round only once every configured reviewer has reported on the current head. A pass with nothing to push skips this step.
 
-1. Read the pull request, bind its `url` and `headRefName`, and record whether `autoMergeRequest` is armed:
+1. Refresh the bound publication PR through [Read the publication pull request](merge-pr.md#read-the-publication-pull-request). Require the same open node, branch and head that this pass used before choosing a push destination. Keep its `armed` field for step 4.
+2. Take [Publication push destination](merge-pr.md#publication-push-destination) before transport. Write the branch `record-push` request to `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json`. Run it with `BOT_REMOTE_NAME=origin`:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,state,autoMergeRequest
+   env BOT_REMOTE_NAME=origin .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json
    ```
 
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
@@ -533,11 +536,11 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
 **Inline threads.** Write `[REPLY_BODY]` with the harness file tool to `tmp/pr-reply-[THREAD_ID].md`, and bind it as `[BODY_FILE]`. Run each of these per thread:
 
 ```bash
-.agents/skills/github/scripts/github.sh post-reply "[THREAD_ID]" --body-file [BODY_FILE] --pr "[PR_NUMBER]"
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-reply "[THREAD_ID]" --body-file [BODY_FILE] --pr "[PR_NUMBER]"
 ```
 
 ```bash
-.agents/skills/github/scripts/github.sh resolve-thread "[THREAD_ID]"
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh resolve-thread "[THREAD_ID]"
 ```
 
 ```bash
@@ -550,7 +553,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    - Its first line is `Dispositions at [BODY_REVIEW_HEAD]`, the full source-reviewed SHA that [copilot-head-route.md § Body findings](../references/copilot-head-route.md#body-findings) saved in this pass's context.
    - Keep that marker unchanged across any fix push, a rebase included. A reconciled fix SHA belongs in the reply text, and never replaces it.
    - Open each line with the item's original `source_id` (`file:line` or `review:<ID>`), per `check-review-replies --help`.
-2. Write the comment to a file with the harness file tool, and post it with `github.sh post-comment [PR_NUMBER] --body-file [BODY_FILE]`.
+2. Write the comment to a file with the harness file tool. Post it with `github.sh post-comment [PR_NUMBER] --body-file [BODY_FILE]` using the bound GitHub environment.
 3. Record each item with the `reply` entry above, with the item's token as its `source_id`.
 
 PR-level comments and human-only threads stay for § 7.
@@ -573,7 +576,7 @@ PR-level comments and human-only threads stay for § 7.
    ```
 
    ```bash
-   .agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
    ```
 
 4. A thread is new when its `threads[].id` is not in `known`.
@@ -600,7 +603,7 @@ A Copilot thread posted after this read routes as [copilot-head-route.md § Curr
    - A question is not a finding. It takes no disposition, and is never answered `Declined:`.
 3. A skip that contradicts a recorded decision spells its `[REASON]` as `contradicts [DECISION_ID]`. File the issue a `Tracked:` reply names before you post the reply.
 4. Write each reply body with the harness file tool to `tmp/pr-reply-[SOURCE_ID].md`, and bind it as `[BODY_FILE]`.
-   - Use `github.sh post-reply [ID] --body-file [BODY_FILE]` for a thread.
+   - Use `github.sh post-reply [ID] --body-file [BODY_FILE]` with the bound GitHub environment for a thread.
    - Use `github.sh post-comment [PR_NUMBER] --body-file [BODY_FILE]` for a PR-level comment.
    - Number lists `1.` `2.` `3.`, never `#N`.
 5. **Contested bot reviews.** When a domain agent classifies a bot's blocking comment as noise:
@@ -650,7 +653,7 @@ Under `ask`, when this step awaits a choice: awaiting your response to ask quest
 
 **Standalone only.** When the triage fixed anything or created issues:
 
-1. Write the cumulative summary to a file, in the session-summary form of [post-summary.md § 1](post-summary.md#1-post-the-summary), and post it as a PR comment. Items not addressed go under its Skipped subsection, with their reason.
+1. Write the cumulative summary to a file, in the session-summary form of [post-summary.md § 1](post-summary.md#1-post-the-summary), and post it as a PR comment on the bound host, repository and number. Items not addressed go under its Skipped subsection, with their reason.
 2. Post no copy on the tracker item.
 
 ## 8. Update State And Return
