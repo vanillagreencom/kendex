@@ -12542,6 +12542,7 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
     assert_eq!(intent["outcome"], "failed", "{intent}");
     let observation = &intent["observation"];
     assert_eq!(observation["note"], "successor-not-ready", "{intent}");
+    assert_eq!(observation["fallback"], "no-start-record", "{intent}");
     assert_eq!(
         observation["state"],
         json!({"state": "unjudged", "cause": "no-marker"}),
@@ -12560,6 +12561,73 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
         "the stub's last row: {intent}"
     );
     assert!(live(predecessor.pid()), "abandoned before retirement");
+}
+
+fn pi_transfer(with_rows_dir: bool) -> (Value, Value, tempfile::TempDir, Owned) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    if with_rows_dir {
+        std::fs::create_dir_all(runner.state_dir().join("tmp/lane-mail/overseer")).unwrap();
+    }
+    let seat = dir.path().join("seat");
+    let pi_home = dir.path().join("pi-home");
+    plant_credential(&seat);
+    pi_root_marked(&pi_home);
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let mut pi = pending(runner.state_dir());
+    pi["harness"] = json!("pi");
+    pi["home"] = json!(pi_home.display().to_string());
+    pi["account"] = json!(seat.display().to_string());
+    pi["model"] = json!("pi-claude/claude-fable-5-1");
+    pi["permission"] = json!("native");
+    pi["extra_args"] = json!([]);
+    let mut fleet = runner.fleet();
+    fleet["controller"]["pending"] = pi.clone();
+    runner.write_fleet(&fleet);
+    let mut request = transfer_request(&server, runner.state_dir());
+    request["expected"]["pending"] = pi.clone();
+    request["successor"] = pi;
+    let binaries = format!(
+        "claude={},pi={}",
+        stub("stub-confirm").display(),
+        fixtures().join("stub-unknown-screen/pi").display()
+    );
+    runner.transfer_started_env(&request, &[("AGENT_RUNTIME_HARNESS_BINARIES", &binaries)]);
+    let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
+    (intent, runner.fleet(), dir, predecessor)
+}
+
+#[test]
+fn ken6137_a_pi_successor_whose_screen_no_rule_knows_reads_ready_by_its_start_row() {
+    let (intent, fleet, _dir, predecessor) = pi_transfer(true);
+    assert_eq!(intent["outcome"], "confirmed", "{intent}");
+    assert!(intent["observation"]["fallback"].is_null(), "{intent}");
+    assert_eq!(
+        intent["observation"]["paste_screen"]["state"]["state"], "unjudged",
+        "{intent}"
+    );
+    assert_eq!(
+        fleet["controller"]["session_id"], "0199c003-0000-7000-8000-000000000001",
+        "the session id from the Pi stub's start row: {fleet}"
+    );
+    assert!(!live(predecessor.pid()), "the predecessor is retired");
+}
+
+#[test]
+fn ken6137_a_pi_successor_with_no_rows_dir_takes_the_screen_fallback() {
+    let (intent, _fleet, _dir, predecessor) = pi_transfer(false);
+    let observation = &intent["observation"];
+    assert_eq!(intent["outcome"], "failed", "{intent}");
+    assert_eq!(observation["note"], "successor-not-ready", "{intent}");
+    assert_eq!(
+        observation["fallback"], "start-rows-unavailable",
+        "{intent}"
+    );
+    assert_eq!(observation["state"]["state"], "unjudged", "{intent}");
+    assert!(live(predecessor.pid()), "the predecessor keeps running");
 }
 
 /// A successor whose harness stands on a dialog at the end of the launch's

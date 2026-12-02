@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+
+# Pi 1.7.0 emits session_start before it takes input, but only writes its
+# session file at the first message. Mirror the session-start-row hook's
+# pane-specific row and keep the composer unfamiliar to the screen judge.
+id=0199c003-0000-7000-8000-000000000001
+cwd=$(pwd -P)
+dir="$cwd/tmp/lane-mail/overseer"
+if [ -d "$dir" ] && [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ]; then
+  server_and_client=${TMUX%,*}
+  server=${server_and_client##*,}
+  started=$(date +%s)
+  printf '{"at":%s,"event":"SessionStart","harness":"pi","session_id":"%s","source":"startup","account":"%s"}\n' \
+    "$started" "$id" "$PI_CODING_AGENT_DIR" >> "$dir/session-$server-${TMUX_PANE#%}.jsonl"
+fi
+printf '%s\n' '▌ type a message, then press Enter' '▌ stub frame 9.9'
+
+slug="-${cwd//\//-}--"
+stamp=$(date -u +%Y-%m-%dT%H-%M-%S-000Z)
+file="$PI_CODING_AGENT_DIR/sessions/$slug/${stamp}_$id.jsonl"
+while IFS= read -r line; do
+  if [ ! -f "$file" ]; then
+    mkdir -p "${file%/*}"
+    printf '{"type":"session","version":3,"id":"%s","cwd":"%s"}\n' "$id" "$cwd" > "$file"
+  fi
+  escaped="${line//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":"%s"}]}}\n' "$escaped" >> "$file"
+  printf '{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Ready."}]}}\n' >> "$file"
+done
