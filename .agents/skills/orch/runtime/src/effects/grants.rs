@@ -6,13 +6,11 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
-use agent_runtime::host;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
@@ -27,9 +25,21 @@ use crate::state::Lane;
 /// The grants as JSON, the lane's to read.
 const GRANTS_FILE: &str = "grants.json";
 
-/// The `gh` token the launch hands a confined lane, mode 0600, removed at
-/// the close.
+/// The file in a lane's private folder where earlier launches wrote a copy
+/// of the operator's `gh` login: no launch writes it now, and a launch and
+/// the close remove one an earlier launch left.
 pub(crate) const GH_TOKEN_FILE: &str = "gh-token";
+
+/// The folder under the runtime folder where Fleet's renewer keeps each
+/// enrolled repository's one-repository worker token, as
+/// `<owner>/<name>/token`: Fleet's documented local-worker interface (its
+/// accounts architecture page, on an enrolled host's local worker), whose
+/// `cmd_worker_token` in bin/fleet_cli/session.py writes the file at mode
+/// 600 and replaces it atomically at each renewal.
+const FLEET_TOKENS: &str = "fleet-worker";
+
+/// The token file's name in its repository's folder.
+const FLEET_TOKEN_FILE: &str = "token";
 
 /// The Pi session bridge's folder: the lane's own, so its socket is out of
 /// every other lane's reach and the overseer's `pi-bridge` names it.
@@ -76,9 +86,6 @@ const RUNTIME_CACHE_DEFAULT: &str = "agent-runtime";
 const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
 
-/// How long `gh auth token` may take.
-const GH_BOUND: Duration = Duration::from_secs(30);
-
 /// The second-opinion roster where the setting names none: `DEFAULT_MODELS`
 /// in `skills/second-opinion/scripts/second-opinion`, copied because the
 /// runtime cannot read the script's shell variable. The
@@ -102,8 +109,8 @@ pub(crate) fn folder(mail_root: &Path, item: &str) -> PathBuf {
 }
 
 /// What a launch grants, and what it writes before the window so the
-/// grants stand: the token's text (never recorded), the settings files a
-/// carve-out needs and the usage folder the room pick records in.
+/// grants stand: the settings files a carve-out needs and the usage folder
+/// the room pick records in.
 pub(super) struct Granted {
     pub grants: Grants,
     pub answer: Answer,
@@ -139,7 +146,6 @@ pub(super) struct Granted {
     own_caches: Vec<(&'static str, PathBuf)>,
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
-    token: Option<String>,
     pi_bridge: Option<PathBuf>,
 }
 
@@ -557,7 +563,7 @@ fn check_copilot_stores(
 /// cannot write another lane's files. Read-only lanes write only their tmp.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the launch's reads of the paths it grants and of `gh auth token`, before the window; it writes nothing"
+    reason = "the launch's reads of the paths it grants and of the lane's repository token, before the window; it writes nothing, and removes only the token copy an earlier launch left"
 )]
 pub(super) fn of(
     operation: &Operation,
@@ -599,6 +605,13 @@ pub(super) fn of(
             ],
         ));
     }
+    // The removal follows links above the token, so it waits for the tmp
+    // check above and the mailbox's own check to hold it to the lane's
+    // mailbox; it comes before the repository and token lookups, so no
+    // later refusal leaves a copy of the operator's login standing there.
+    crate::marker::mailbox_contained(&root, item)?;
+    let private = folder(&root, item);
+    remove_token(&private.join(GH_TOKEN_FILE))?;
     let mut writable = vec![if lane.read_only {
         own_tmp
     } else {
@@ -677,7 +690,6 @@ pub(super) fn of(
             seats.push((dir, kind));
         }
     }
-    let private = folder(&root, item);
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
     let seat_views = answer == Answer::Confined && harness != Harness::Pi;
@@ -891,8 +903,15 @@ pub(super) fn of(
             .collect(),
         Answer::Unconfined { .. } => Vec::new(),
     };
-    let token = match answer {
-        Answer::Confined => gh_token(),
+    let runtime_dir = env_dir(RUNTIME_DIR_VAR);
+    let gh_token = match answer {
+        Answer::Confined => Some(fleet_token(
+            item,
+            lane,
+            settings,
+            &checkout.root,
+            runtime_dir.as_deref(),
+        )?),
         Answer::Unconfined { .. } => None,
     };
     let read_only = match answer {
@@ -908,12 +927,10 @@ pub(super) fn of(
         seats: seat_paths,
         seat_mounts: views.mounts,
         read_only,
-        runtime_dir: std::env::var_os(RUNTIME_DIR_VAR)
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute()),
+        runtime_dir,
         sockets: Vec::new(),
         desktop,
-        gh_token: token.as_ref().map(|_| private.join(GH_TOKEN_FILE)),
+        gh_token,
         unconfined: linked.then_some(Cause::LinkedSeat),
         file: private.join(GRANTS_FILE),
     };
@@ -932,7 +949,6 @@ pub(super) fn of(
         own_cache,
         own_caches,
         shared_cache,
-        token,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
     })
 }
@@ -1124,23 +1140,93 @@ fn lane_writable(
     Ok(granted)
 }
 
-/// The token the operator's `gh` login answers, `None` where it answers
-/// none: the lane then launches without one, as its record says.
+/// The file holding the one-repository token Fleet's renewer keeps for the
+/// lane's repository ([`crate::repo::of_lane`]) under the runtime folder.
+/// The repository is never read from the lane's checkout `checkout`, whose
+/// git configuration the lane can write. Where the record names none and
+/// that checkout's origin names another GitHub repository than the fleet's
+/// checkout's origin, the launch refuses `repo-unresolved` naming both, so
+/// the lane's own configuration can make its launch refuse but never pick a
+/// token. A recorded repository picks the token alone, compared with no
+/// origin: the record holds GitHub's name for it, which a clone's origin
+/// differs from after a rename or in a fork's clone. The line reads the
+/// file's text as `GH_TOKEN` when it runs, outside the wrapper; inside, the
+/// runtime folder is hidden whole, so the lane holds that one token and
+/// reaches no other repository's file.
+/// Where none stands the launch refuses `lane-gh-token-missing` with its
+/// `cause`, and the lane is never handed the operator's own login in its
+/// place.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the launch's one read of the operator's `gh` token, handed to the lane it confines"
+    reason = "the launch opens the lane's repository token file to prove it stands before the window; it reads none of its text"
 )]
-fn gh_token() -> Option<String> {
-    let out = host::run(
-        "gh",
-        Path::new("gh"),
-        "auth-token",
-        &["auth", "token"],
-        GH_BOUND,
-    )
-    .ok()?;
-    let token = host::stdout_text(&out).trim().to_owned();
-    (out.status.success() && !token.is_empty()).then_some(token)
+fn fleet_token(
+    item: &str,
+    lane: &Lane,
+    settings: &Settings,
+    checkout: &Path,
+    runtime_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let project = &settings.roots.project;
+    let unresolved = |fields: &[(&str, &str)]| refused("repo-unresolved", fields);
+    let recorded = lane.repo.as_deref().filter(|r| !r.is_empty());
+    let repo = crate::repo::of_lane(recorded, project)
+        .map_err(|unread| unresolved(&[("item", item), ("cause", &unread.to_string())]))?;
+    if recorded.is_none() {
+        let resolver = crate::repo::resolver(project);
+        let unread_at = |path: &Path, unread: crate::repo::Unread| {
+            unresolved(&[
+                ("item", item),
+                ("repo", &repo),
+                ("path", &path.display().to_string()),
+                ("cause", "checkout-unread"),
+                ("error", &unread.to_string()),
+            ])
+        };
+        match crate::repo::origin(&resolver, checkout) {
+            Ok(named) => {
+                // The fleet's checkout's origin by the same offline read:
+                // `repo` is `gh repo view`'s answer, which follows a rename
+                // and prefers an upstream remote, so it can differ from an
+                // origin the lane never changed.
+                let expected = match crate::repo::origin(&resolver, project) {
+                    Ok(origin) => Some(origin),
+                    Err(crate::repo::Unread::Unresolved) => None,
+                    Err(unread) => return Err(unread_at(project, unread)),
+                };
+                // GitHub reads a repository's name without case.
+                if !expected.is_some_and(|expected| expected.eq_ignore_ascii_case(&named)) {
+                    return Err(unresolved(&[
+                        ("item", item),
+                        ("repo", &repo),
+                        ("checkout_repo", &named),
+                        ("cause", "checkout-names-another"),
+                    ]));
+                }
+            }
+            Err(crate::repo::Unread::Unresolved) => {}
+            Err(unread) => return Err(unread_at(checkout, unread)),
+        }
+    }
+    let missing = |fields: &[(&str, &str)]| refused("lane-gh-token-missing", fields);
+    let Some(dir) = runtime_dir else {
+        return Err(missing(&[("repo", &repo), ("cause", "no-runtime-dir")]));
+    };
+    let path = dir.join(FLEET_TOKENS).join(&repo).join(FLEET_TOKEN_FILE);
+    let shown = path.display().to_string();
+    let at = |cause: &str| missing(&[("repo", &repo), ("path", &shown), ("cause", cause)]);
+    match std::fs::File::open(&path).and_then(|file| file.metadata()) {
+        Ok(meta) if !meta.is_file() => Err(at("not-a-file")),
+        Ok(meta) if meta.len() == 0 => Err(at("empty")),
+        Ok(_) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(at("absent")),
+        Err(e) => Err(missing(&[
+            ("repo", &repo),
+            ("path", &shown),
+            ("cause", "unreadable"),
+            ("error", &e.to_string()),
+        ])),
+    }
 }
 
 impl Granted {
@@ -1178,12 +1264,8 @@ impl Granted {
             "seats": self.grants.seats,
             "desktop": self.grants.desktop,
         });
-        if self.answer == Answer::Confined {
-            record["gh_token"] = json!(if self.token.is_some() {
-                "handed"
-            } else {
-                "none"
-            });
+        if self.grants.gh_token.is_some() {
+            record["gh_token"] = json!("handed");
         }
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);
@@ -1197,15 +1279,13 @@ impl Granted {
     /// Write what the grants stand on before the window: the usage folder,
     /// the item's own folder, the read-only folders, each absent settings
     /// file, hook registration and per-worktree git configuration in its
-    /// empty form, the lane's own runtime cache and tool caches, and the token
-    /// at mode 0600 in the lane's private folder, which the marker made.
+    /// empty form, and the lane's own runtime cache and tool caches.
     #[allow(
         clippy::disallowed_methods,
-        reason = "the launch writes the files its grants bind before the window opens; the token's file is the lane's own, at mode 0600"
+        reason = "the launch writes the files its grants bind before the window opens"
     )]
     pub fn write(&self) -> Result<()> {
         use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
         let failed = |path: &Path, e: std::io::Error| {
             refused(
                 "grant-write-failed",
@@ -1256,16 +1336,6 @@ impl Granted {
         }
         for (_, dir) in &self.own_caches {
             own_folder(dir)?;
-        }
-        if let (Some(token), Some(path)) = (&self.token, &self.grants.gh_token) {
-            remove_token(path)?;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|e| failed(path, e))?;
-            f.write_all(token.as_bytes()).map_err(|e| failed(path, e))?;
         }
         Ok(())
     }
@@ -1343,11 +1413,12 @@ fn own_runtime_cache(own: &Path, shared: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Remove a lane's token file: at a launch before it writes a fresh one,
-/// and at the close. One that is gone is nothing to do.
+/// Remove the copy of the operator's login an earlier launch left in a
+/// lane's private folder ([`GH_TOKEN_FILE`]): at each launch and at the
+/// close. One that is gone is nothing to do.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the lane's token file is removed by the launch that wrote it and by the lane's close"
+    reason = "a lane's leftover token copy is removed by its next launch and by its close"
 )]
 pub(crate) fn remove_token(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {

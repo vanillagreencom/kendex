@@ -3792,6 +3792,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     let server = Server::start(dir.path(), "fleet");
     let runner = Runner::new(&server, "stub-resume");
     runner.init_fleet();
+    plant_fixture_origin(runner.state_dir());
     let a = dir.path().join("a");
     let b = dir.path().join("b");
     plant_credential(&a);
@@ -6603,6 +6604,13 @@ impl MergedLane {
         git(&repo, &["init", "-q", "-b", "main"]);
         seed_release_repository(&repo);
         runner.init_fleet();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        write_executable(
+            &tools.join("gh"),
+            format!("#!/bin/sh\n{GH_REPO_VIEW}exit 4\n"),
+        );
+        runner.tools = Some(tools);
         let wt = dir.path().join("wt");
         add_fixture_worktree(&repo, &wt);
         let launched = effect_report(&runner.op_fleet(&launch_request("KEN-W", &wt)));
@@ -7412,6 +7420,7 @@ fn cloud_lane(item: &str, runner: &Runner, wt: &Path) -> Value {
     let mut lane = worktree_lane(item, runner, wt);
     lane["host"] = json!("claude-cloud");
     lane["kind"] = json!("claude-cloud");
+    lane["repo"] = json!(FIXTURE_REPO);
     lane
 }
 
@@ -14662,6 +14671,7 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
     let server = Server::start(dir.path(), "fleet");
     let runner = Runner::new(&server, "stub-resume");
     runner.init_fleet();
+    plant_fixture_origin(runner.state_dir());
     let account = dir.path().join("account");
     std::fs::create_dir_all(&account).unwrap();
     plant_credential(&account);
@@ -15018,6 +15028,21 @@ fn launch_record_of(cwd: &Path) -> Value {
     }
 }
 
+/// A `gh` fixture's answer to the repository resolver's `gh repo view` in a
+/// checkout whose origin is a local path, as `gh` answers in a GitHub
+/// checkout of [`FIXTURE_REPO`]; where the origin names GitHub, it answers
+/// nothing and the resolver reads the origin.
+const GH_REPO_VIEW: &str = "if [ \"$1 $2\" = 'repo view' ]; then\n  case \"$(git remote get-url origin 2>/dev/null)\" in https://github.com/*) exit 4 ;; esac\n  echo o/r; exit 0\nfi\n";
+
+/// The [`Confined`] world's `gh`, answering the resolver's `gh repo view`
+/// by `repo_view`: its token read takes `GH_TOKEN` first, else the login on
+/// the session bus.
+fn confined_gh(repo_view: &str) -> String {
+    format!(
+        "#!/bin/sh\nif [ \"$1 $2\" = \"auth token\" ]; then\n  if [ -n \"${{GH_TOKEN:-}}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n  if [ -S \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ]; then echo bus-login-token; exit 0; fi\n  echo 'no oauth token found for github.com' >&2; exit 1\nfi\n{repo_view}exit 4\n"
+    )
+}
+
 /// A harness stand-in that writes what the lane reaches into a probe file
 /// in its working directory, then runs `harness`: the display and the bus,
 /// a file made in each of `PROBE_SEATS`' folders, an append to each of
@@ -15032,8 +15057,9 @@ fn probe_script(harness: &Path) -> String {
 
 /// A launch world for the confinement's rows: the fleet server, a runtime
 /// folder the launch hides (a socket standing for the session bus, a
-/// second private server at `wayland-1` standing for the display), a `gh`
-/// that answers the bus's login, `GH_TOKEN` before it, and a probe harness
+/// second private server at `wayland-1` standing for the display, Fleet's
+/// token for the checkout's repository), a `gh` that answers the bus's
+/// login, `GH_TOKEN` before it, and a probe harness
 /// that writes what it reached into `probe-<item>.txt` in its worktree, or
 /// in the folder `PROBE_OUT` names, then runs the confirming stub. The
 /// world, its state directory with it, stands outside `/tmp`
@@ -15062,16 +15088,14 @@ impl Confined {
         let root = runner.state_dir().to_path_buf();
         let runtime = dir.path().join("rt");
         std::fs::create_dir_all(&runtime).unwrap();
+        plant_fleet_token(&runtime, FIXTURE_REPO);
         let bus = std::os::unix::net::UnixListener::bind(runtime.join("bus")).unwrap();
         let display = runtime.join("wayland-1");
         let out = tmux(&display, &["new-session", "-d", "-s", "display"]);
         assert!(out.status.success(), "the display: {}", stderr(&out));
         let tools = root.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
-        write_executable(
-            &tools.join("gh"),
-            "#!/bin/sh\n# gh's token read: GH_TOKEN first, else the login on the session bus.\nif [ \"$1 $2\" = \"auth token\" ]; then\n  if [ -n \"${GH_TOKEN:-}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n  if [ -S \"${XDG_RUNTIME_DIR:-/none}/bus\" ]; then echo bus-login-token; exit 0; fi\n  echo 'no oauth token found for github.com' >&2; exit 1\nfi\nexit 4\n",
-        );
+        write_executable(&tools.join("gh"), confined_gh(GH_REPO_VIEW));
         let probe = root.join("probe").join("claude");
         std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
         write_executable(&probe, probe_script(&stub("stub-confirm")));
@@ -16244,6 +16268,11 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
             "https://github.com/o/executor.git",
         ],
     );
+    // The executor's fleet installs the github package, whose resolver reads
+    // the lane checkout's origin, and the host keeps only the connected
+    // repository's token: the launch must take the repository it names.
+    github_skill_under(&executor);
+    plant_fleet_token(&world.dir.path().join("rt"), "o/connected");
     let runner = Runner {
         tools: world.runner.tools.clone(),
         env: world.runner.env.clone(),
@@ -16258,7 +16287,8 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     fleet["lanes"] = json!([stopped]);
     runner.write_fleet(&fleet);
 
-    let request = launch_request("KEN-CONNECTED", &wt);
+    let mut request = launch_request("KEN-CONNECTED", &wt);
+    request["repo"] = json!("o/connected");
     let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(report["intent"]["selection"]["relaunch"], true);
@@ -16562,34 +16592,175 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
     assert_eq!(std::fs::read_dir(&host).unwrap().count(), 0);
 }
 
-/// A confined lane's `gh` reads the token the launch handed it, the bus it
-/// would read a login over hidden; the token's file is the lane's alone and
-/// is gone after the close.
+/// A confined lane's `gh` reads the one-repository token Fleet keeps for
+/// its checkout's repository, with the bus it would read the operator's
+/// login over hidden and the folder of every repository's token out of
+/// reach. The lane's mail folder holds no copy of a login: the launch
+/// removes the one an earlier launch left and writes none. The repository
+/// is the one the record names, else the one `gh` names for the fleet's
+/// checkout, a rename of the one its origin names, and a lane's checkout
+/// sharing that origin launches with its token. A lane whose own worktree
+/// configuration names another enrolled repository, as its origin or as
+/// the upstream `gh` prefers, gets that repository's token no more than its
+/// own: the steered origin refuses, naming both, and the upstream launches
+/// with the fleet's repository's token.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_lane_s_gh_reads_the_handed_token_with_the_bus_hidden_and_the_close_removes_its_file() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() {
+    const RENAMED: &str = "o/renamed";
     let world = Confined::new();
-    let report = world.launch(&launch_request("KEN-G", world.runner.state_dir()));
+    let tools = world.runner.tools.clone().unwrap();
+    write_executable(
+        &tools.join("gh"),
+        // `gh repo view` prefers an upstream remote, so its answer depends
+        // on the checkout it runs in.
+        confined_gh(&format!(
+            "if [ \"$1 $2\" = 'repo view' ]; then\n  if u=$(git remote get-url upstream 2>/dev/null); then u=${{u#https://github.com/}}; echo \"${{u%.git}}\"; exit 0; fi\n  echo {RENAMED}; exit 0\nfi\n"
+        )),
+    );
+    plant_fleet_token(&world.dir.path().join("rt"), RENAMED);
+    let lane = world.linked_worktree("ken-g");
+    let mail = lane.join("tmp/lane-mail/KEN-G");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(mail.join("gh-token"), "bus-login-token\n").unwrap();
+    world.probe_env(
+        "PROBE_RUN",
+        "[ -e \"$XDG_RUNTIME_DIR/fleet-worker\" ] && echo tokens=visible || echo tokens=hidden",
+    );
+    let report = world.launch(&launch_request("KEN-G", &lane));
     assert_eq!(
         report["intent"]["observation"]["gh_token"], "handed",
         "{report}"
     );
-    let probe = world.probe("KEN-G", 1);
+    let probe = world.probe_in(&lane, "KEN-G", 1);
     assert!(probe.contains("bus=hidden"), "{probe}");
-    assert!(probe.contains("gh=bus-login-token"), "{probe}");
-    let token = world
-        .runner
-        .state_dir()
-        .join("tmp/lane-mail/KEN-G/gh-token");
-    let mode = std::fs::metadata(&token).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
-    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-G")));
-    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
-    assert!(
-        std::fs::symlink_metadata(&token).is_err(),
-        "the token's file is gone after the close"
+    assert!(probe.contains("tokens=hidden"), "{probe}");
+    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
+    assert!(!mail.join("gh-token").exists(), "the earlier copy is gone");
+    for entry in std::fs::read_dir(&mail).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read(&path).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&text).contains("bus-login-token"),
+            "{} holds the operator's login",
+            path.display()
+        );
+    }
+
+    // The host keeps the other repository's token too, so a launch that
+    // took the checkout's word would confirm rather than refuse.
+    plant_fleet_token(&world.dir.path().join("rt"), FLEET_REPO);
+    let state = world.runner.state_dir();
+    git(state, &["config", "extensions.worktreeConfig", "true"]);
+    let wt = world.linked_worktree("ken-steered");
+    git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            &format!("url.https://github.com/{FLEET_REPO}.git.insteadOf"),
+            &format!("https://github.com/{FIXTURE_REPO}.git"),
+        ],
     );
+    let panes = world.server.panes().len();
+    let report = effect_report(&world.runner.op_fleet(&launch_request("KEN-S", &wt)));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(observation["cause"], "repo-unresolved", "{report}");
+    assert_eq!(observation["detail"], "checkout-names-another", "{report}");
+    assert_eq!(observation["repo"], RENAMED, "{report}");
+    assert_eq!(observation["checkout_repo"], FLEET_REPO, "{report}");
+    assert_eq!(world.server.panes().len(), panes, "no window opened");
+
+    // An upstream remote in the lane's own worktree configuration, origin
+    // untouched: `gh` there names the fleet's repository, whose token stands.
+    let wt = world.linked_worktree("ken-upstream");
+    git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            "remote.upstream.url",
+            &format!("https://github.com/{FLEET_REPO}.git"),
+        ],
+    );
+    world.launch(&launch_request("KEN-P", &wt));
+    let probe = world.probe_in(&wt, "KEN-P", 1);
+    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
+
+    // A recorded repository picks the token whatever the checkout's origin
+    // names: a clone of the renamed repository keeps its old name.
+    let wt = world.linked_worktree("ken-recorded");
+    let mut request = launch_request("KEN-R", &wt);
+    request["repo"] = json!(RENAMED);
+    world.launch(&request);
+    let probe = world.probe_in(&wt, "KEN-R", 1);
+    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
+}
+
+/// A confined launch on a host that keeps no token for the lane's
+/// repository refuses with the cause before any window opens, and hands
+/// the lane nothing in its place: no repository the record or the fleet's
+/// checkout names, the token's file absent, standing empty, or no runtime
+/// folder named to find it in. A copy of the operator's login an earlier
+/// launch left in the lane's mail folder is gone after the refusal.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_launch_with_no_repository_token_refuses_by_cause_and_opens_no_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let runtime = tempfile::tempdir().unwrap();
+    let token = plant_fleet_token(runtime.path(), FIXTURE_REPO);
+    runner.env.push((
+        "XDG_RUNTIME_DIR".to_owned(),
+        runtime.path().display().to_string(),
+    ));
+    for (item, key, cause, repo) in [
+        ("KEN-U", "repo-unresolved", "unresolved", Value::Null),
+        (
+            "KEN-A",
+            "lane-gh-token-missing",
+            "absent",
+            json!(FIXTURE_REPO),
+        ),
+        (
+            "KEN-E",
+            "lane-gh-token-missing",
+            "empty",
+            json!(FIXTURE_REPO),
+        ),
+        (
+            "KEN-N",
+            "lane-gh-token-missing",
+            "no-runtime-dir",
+            json!(FIXTURE_REPO),
+        ),
+    ] {
+        let mail = runner.state_dir().join("tmp/lane-mail").join(item);
+        std::fs::create_dir_all(&mail).unwrap();
+        std::fs::write(mail.join("gh-token"), "bus-login-token\n").unwrap();
+        let request = launch_request(item, runner.state_dir());
+        match cause {
+            "unresolved" => {
+                git(runner.state_dir(), &["remote", "remove", "origin"]);
+            }
+            "absent" => std::fs::remove_file(&token).unwrap(),
+            "empty" => std::fs::write(&token, "").unwrap(),
+            _ => runner
+                .env
+                .push(("XDG_RUNTIME_DIR".to_owned(), String::new())),
+        }
+        let report = effect_report(&runner.op_fleet(&request));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(report["intent"]["outcome"], "failed", "{cause}: {report}");
+        assert_eq!(observation["cause"], key, "{cause}: {report}");
+        assert_eq!(observation["detail"], cause, "{report}");
+        assert_eq!(observation["repo"], repo, "{cause}: {report}");
+        assert_eq!(server.panes().len(), 1, "{cause}: no window opened");
+        assert!(!mail.join("gh-token").exists(), "{cause}: no token copy");
+    }
 }
 
 /// A repository's own tool folder the overseer's `ORCH_LANE_WRITABLE`
@@ -16975,39 +17146,64 @@ fn a_confined_lane_s_job_end_writes_its_notice_in_its_worktree_and_nothing_in_th
     assert!(!state.join("validate").exists(), "{mark}");
 }
 
-/// A worktree whose `tmp` links outside it shares the link's target with
-/// whatever else stands there: a confined launch is refused by name before
-/// any window, naming the link and where it leads.
+/// A worktree whose `tmp`, `lane-mail` or mailbox links outside it shares
+/// the link's target with whatever else stands there: a confined launch is
+/// refused by name before any window, naming the link (and, for `tmp`,
+/// where it leads), and the token-copy removal never reaches through the
+/// link, so a `gh-token` at the destination survives.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_confined_launch_refuses_a_worktree_tmp_that_links_outside_it() {
+fn a_confined_launch_refuses_a_tmp_or_mailbox_that_links_outside_it_and_removes_nothing_there() {
     let world = Confined::new();
-    let wt = world.linked_worktree("ken-l");
-    let shared = world.dir.path().join("shared-tmp");
-    std::fs::create_dir_all(&shared).unwrap();
-    std::os::unix::fs::symlink(&shared, wt.join("tmp")).unwrap();
-    let report = effect_report(&world.runner.op_fleet(&launch_request("KEN-L", &wt)));
-    let observation = &report["intent"]["observation"];
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(observation["cause"], "grant-tmp-linked", "{report}");
-    assert_eq!(
-        observation["path"],
-        std::fs::canonicalize(&wt)
+    for (item, linked, key) in [
+        ("KEN-L", "tmp", "grant-tmp-linked"),
+        ("KEN-M", "tmp/lane-mail", "marker-unsafe"),
+        ("KEN-X", "tmp/lane-mail/KEN-X", "marker-unsafe"),
+    ] {
+        let wt = world.linked_worktree(&item.to_ascii_lowercase());
+        let shared = world.dir.path().join(format!("shared-{item}"));
+        // The destination as the mailbox path reads it through the link.
+        let below = Path::new("tmp/lane-mail")
+            .join(item)
+            .strip_prefix(linked)
             .unwrap()
-            .join("tmp")
-            .display()
-            .to_string(),
-        "{report}"
-    );
-    assert_eq!(
-        observation["target"],
-        std::fs::canonicalize(&shared)
-            .unwrap()
-            .display()
-            .to_string(),
-        "{report}"
-    );
-    assert_eq!(world.server.panes().len(), 1, "no window opened");
+            .to_path_buf();
+        std::fs::create_dir_all(shared.join(&below)).unwrap();
+        let sentinel = shared.join(&below).join("gh-token");
+        std::fs::write(&sentinel, "another-holder\n").unwrap();
+        let link = wt.join(linked);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&shared, &link).unwrap();
+        let report = effect_report(&world.runner.op_fleet(&launch_request(item, &wt)));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(report["intent"]["outcome"], "failed", "{item}: {report}");
+        assert_eq!(observation["cause"], key, "{item}: {report}");
+        assert_eq!(
+            observation["path"],
+            std::fs::canonicalize(&wt)
+                .unwrap()
+                .join(linked)
+                .display()
+                .to_string(),
+            "{item}: {report}"
+        );
+        if key == "grant-tmp-linked" {
+            assert_eq!(
+                observation["target"],
+                std::fs::canonicalize(&shared)
+                    .unwrap()
+                    .display()
+                    .to_string(),
+                "{report}"
+            );
+        }
+        assert_eq!(world.server.panes().len(), 1, "{item}: no window opened");
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "another-holder\n",
+            "{item}: the destination's file survives"
+        );
+    }
 }
 
 /// The worktree's own tmp target holds the backing until its lane closes.

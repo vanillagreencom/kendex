@@ -360,8 +360,48 @@ pub fn isolated() -> Command {
     let cwd = std::env::temp_dir().join("isolated-cwd");
     std::fs::create_dir_all(&cwd).expect("the isolated working directory");
     let mut command = program(binary());
-    command.arg("--no-private-env").current_dir(cwd);
     command
+        .arg("--no-private-env")
+        .current_dir(cwd)
+        .env("XDG_RUNTIME_DIR", isolated_runtime());
+    command
+}
+
+/// The repository a fixture checkout's origin names ([`launch_request`]).
+pub const FIXTURE_REPO: &str = "o/r";
+
+/// The repository a row names as the origin of both the fleet's checkout
+/// and a lane's, a clone of it.
+pub const FLEET_REPO: &str = "o/fleet";
+
+/// The runtime folder every run of the binary names, under the temporary
+/// root, so no launch reads the operator's: an enrolled host's, holding
+/// Fleet's token for [`FIXTURE_REPO`] and [`FLEET_REPO`]. A row that
+/// changes a token names a runtime folder of its own.
+pub fn isolated_runtime() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join("isolated-runtime");
+        for repo in [FIXTURE_REPO, FLEET_REPO] {
+            plant_fleet_token(&dir, repo);
+        }
+        dir
+    })
+    .clone()
+}
+
+/// Fleet's one-repository token for `repo` under the runtime folder
+/// `runtime`, where an enrolled host's renewer writes it
+/// (`fleet-worker/<owner>/<name>/token`), its text `fleet-<repo>` with the
+/// slash a hyphen; written whole ([`publish`]), as rows share the folder.
+pub fn plant_fleet_token(runtime: &Path, repo: &str) -> PathBuf {
+    let dir = runtime.join("fleet-worker").join(repo);
+    std::fs::create_dir_all(&dir).expect("the token's folder");
+    publish(
+        &dir,
+        "token",
+        &format!("fleet-{}\n", repo.replace('/', "-")),
+    )
 }
 
 /// `dir` made a git checkout of its own: a configured archive root is judged
@@ -1233,7 +1273,8 @@ impl Runner {
             .env(
                 "AGENT_RUNTIME_ACCOUNT_STATE_DIR",
                 self.state_dir().join("tmp/oversee-watch"),
-            );
+            )
+            .env("XDG_RUNTIME_DIR", isolated_runtime());
         if let Some(verify) = self.verify {
             command.env(
                 "AGENT_RUNTIME_TMUX_VERIFY_SECS",
@@ -1520,6 +1561,7 @@ pub fn launch_request(item: &str, mail_root: &Path) -> Value {
     let seat = mail_root.join("tmp/fixture-claude-seat");
     if mail_root.is_dir() {
         plant_credential(&seat);
+        plant_fixture_origin(mail_root);
     }
     json!({
         "op": "launch-lane",
@@ -1532,6 +1574,27 @@ pub fn launch_request(item: &str, mail_root: &Path) -> Value {
         "class": CLASS,
         "class_reason": CLASS_REASON,
     })
+}
+
+/// The checkout at `dir` named [`FIXTURE_REPO`] by its origin where it
+/// names none, so a launch into it reads that repository's token; a world
+/// whose checkout names its own origin keeps it.
+pub fn plant_fixture_origin(dir: &Path) {
+    let git = |args: &[&str]| {
+        program("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git")
+    };
+    if git(&["rev-parse", "--git-dir"]).status.success()
+        && !git(&["remote", "get-url", "origin"]).status.success()
+    {
+        let origin = format!("https://github.com/{FIXTURE_REPO}.git");
+        let out = git(&["remote", "add", "origin", &origin]);
+        assert!(out.status.success(), "the fixture origin: {}", stderr(&out));
+    }
 }
 
 /// The class and reason a test's launch states.
