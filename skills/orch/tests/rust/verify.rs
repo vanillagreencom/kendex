@@ -4697,7 +4697,8 @@ impl Github {
                 r#"#!/bin/sh
 [ "$#" -eq 8 ] &&
   [ "$1 $2 $3 $4 $5 $6 $7" = '--event pull_request --base {base} --head {HEAD} --repo' ] &&
-  [ "$0" = "$8/.agents/skills/change-scope/scripts/change-scope" ] || exit 2
+  [ "$0" = './.agents/skills/change-scope/scripts/change-scope' ] &&
+  [ "$8" -ef . ] || exit 2
 printf '%s\n' 'quick-proof: proved={quick}' '{class}' >&2
 "#
             ),
