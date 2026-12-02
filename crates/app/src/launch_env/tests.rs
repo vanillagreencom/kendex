@@ -377,8 +377,14 @@ fn a_shell_that(body: &str, tmp: &tempfile::TempDir) -> PathBuf {
 #[test]
 fn a_login_shell_that_never_answers_is_stopped_at_the_limit() {
     let tmp = tempfile::tempdir().expect("fixture root");
+    // Cargo can interrupt the test and its watchdog while the shell's own
+    // process group continues. The shell's fallback outlasts the release guard.
     let shell = a_shell_that(
-        r#"while [ ! -f "${0%/*}/release" ]; do sleep 1; done"#,
+        r#"waits_left=60
+while [ "$waits_left" -gt 0 ] && [ ! -f "${0%/*}/release" ]; do
+    sleep 1
+    waits_left=$((waits_left - 1))
+done"#,
         &tmp,
     );
     let release = rooted(&tmp).join("release");
