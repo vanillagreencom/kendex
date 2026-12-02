@@ -733,10 +733,10 @@ sibling_in_repo() { # SKILL — its directory on stdout; 1 when absent
 
 setup_notices() {
   local skill dir
-  for skill in doc-limits preflight bot-instructions; do
+  for skill in doc-limits preflight bot-instructions github-repository-settings; do
     gg_path dir sibling_in_repo "$skill" || continue
     [ -x "$dir/scripts/$skill" ] \
-      || warn package-incomplete "$(gg_shown "$dir/scripts/$skill")" "The $skill skill is installed at $(gg_shown "$dir"), but its lane script is missing or not executable, so every commit will name that lane unrun.
+      || warn package-incomplete "$(gg_shown "$dir/scripts/$skill")" "The $skill skill is installed at $(gg_shown "$dir"), but its lane script is missing or not executable, so its check cannot run.
 Reinstall it with kendex refresh; if that does not restore it, report it with kendex report."
   done
   [ -x "$SCRIPT_DIR/commit-guards" ] \

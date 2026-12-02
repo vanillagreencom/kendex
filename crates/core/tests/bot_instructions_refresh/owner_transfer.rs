@@ -69,7 +69,7 @@ fn setup_moves_the_effect_from_a_dependency_only_arrival() {
 
 #[allow(clippy::unwrap_used)]
 fn assert_transfer(fail: bool, dependency_only: bool) {
-    let f = fixture_with_arming("[install]\nharnesses = [\"codex\"]\n", false);
+    let f = blank_fixture("[install]\nharnesses = [\"codex\"]\n");
     let previous = install(&f, OLD, Reason::Requested);
     kendex_core::repo_effects::setup::apply(&f.env, &f.scope, &previous).unwrap();
     let reason = match dependency_only {

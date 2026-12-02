@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 
 use kendex_core::process::Hardened;
 
-const DECLARATION: &str = "---\nname: bot-instructions\ndescription: fixture review rules\nrepo-effects:\n  configured-by: bot-instructions\n  summary: \"Renders the fixture review file in this repository.\"\n  writes:\n    - \".github/copilot-instructions.md\"\n  installer: \"scripts/bot-instructions render\"\n  checker: \"scripts/bot-instructions check\"\n---\nFixture.\n";
+const DECLARATION: &str = "---\nname: github-repository-settings\ndescription: fixture review rules\nrepo-effects:\n  configured-by: bot-instructions\n  summary: \"Renders the fixture review file in this repository.\"\n  writes:\n    - \".github/copilot-instructions.md\"\n  installer: \"scripts/github-repository-settings setup-install\"\n  checker: \"scripts/github-repository-settings check\"\n---\nFixture.\n";
 
 /// Writes the review file and says so on stdout, as the package's render does.
 const RENDERS: &str = "#!/bin/sh\nmkdir -p .github\necho rules >.github/copilot-instructions.md\necho 'wrote .github/copilot-instructions.md'\n";
@@ -59,11 +59,11 @@ fn installed(home: &Path, launcher: &str) -> PathBuf {
     let project = home.join("dev/app");
     write(
         &project.join("kendex.toml"),
-        "schema = 8\n\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\n[sources.cat]\npath = \"catalog\"\n\n[skills.bot-instructions]\nsource = \"cat\"\n",
+        "schema = 8\n\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\n[sources.cat]\npath = \"catalog\"\n\n[skills.github-repository-settings]\nsource = \"cat\"\n",
     );
-    let package = project.join("catalog/skills/bot-instructions");
+    let package = project.join("catalog/skills/github-repository-settings");
     write(&package.join("SKILL.md"), DECLARATION);
-    let script = package.join("scripts/bot-instructions");
+    let script = package.join("scripts/github-repository-settings");
     write(&script, launcher);
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     git(&project, &["init", "-q", "-b", "main"]);
@@ -84,7 +84,7 @@ fn armed(project: &Path) -> bool {
     let repo = kendex_core::guard::Repo::at(project).unwrap();
     kendex_core::repo_effects::armed::recorded(
         kendex_core::repo_effects::armed::record_dir(&repo, false),
-        "bot-instructions",
+        "github-repository-settings",
     )
     .unwrap()
 }
@@ -101,9 +101,9 @@ fn add_reports_only_repository_setup_that_is_still_needed() {
             &project.join("kendex.toml"),
             "schema = 8\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n[sources.cat]\npath = \"catalog\"\n",
         );
-        let package = project.join("catalog/skills/bot-instructions");
+        let package = project.join("catalog/skills/github-repository-settings");
         write(&package.join("SKILL.md"), DECLARATION);
-        let script = package.join("scripts/bot-instructions");
+        let script = package.join("scripts/github-repository-settings");
         write(&script, RENDERS);
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
@@ -111,7 +111,7 @@ fn add_reports_only_repository_setup_that_is_still_needed() {
             "add",
             "cat",
             "--skill",
-            "bot-instructions",
+            "github-repository-settings",
             "--yes",
             "--leave",
         ];
@@ -122,7 +122,7 @@ fn add_reports_only_repository_setup_that_is_still_needed() {
         let said = String::from_utf8_lossy(&ran.stderr);
         assert!(ran.status.success(), "{said}");
         assert_eq!(
-            said.contains("bot-instructions: render skipped"),
+            said.contains("github-repository-settings: render skipped"),
             !allowed,
             "{said}"
         );
@@ -141,7 +141,9 @@ fn the_render_runs_where_nobody_set_the_package_up_and_records_nothing() {
     let home = rooted(&tmp).join("home");
     let project = installed(&home, RENDERS);
     assert!(
-        !project.join(".agents/skills/bot-instructions").exists(),
+        !project
+            .join(".agents/skills/github-repository-settings")
+            .exists(),
         "the fixture meant a copy in the harness directory"
     );
 
@@ -206,7 +208,7 @@ fn refresh_commits_package_changes_only_when_the_candidate_is_unconfigured() {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp).join("home");
         let project = installed(&home, "#!/bin/sh\ntouch package-code-ran\nexit 1\n");
-        let source = project.join("catalog/skills/bot-instructions/SKILL.md");
+        let source = project.join("catalog/skills/github-repository-settings/SKILL.md");
         let declared = fs::read_to_string(&source).unwrap();
         let manifest = project.join("kendex.toml");
         let original = fs::read_to_string(&manifest).unwrap();
@@ -243,7 +245,10 @@ fn refresh_commits_package_changes_only_when_the_candidate_is_unconfigured() {
             String::from_utf8_lossy(&ran.stderr)
         );
         let committed = Hardened::git(
-            &["show", "HEAD:.claude/skills/bot-instructions/SKILL.md"],
+            &[
+                "show",
+                "HEAD:.claude/skills/github-repository-settings/SKILL.md",
+            ],
             Some(&project),
         )
         .run()
@@ -298,10 +303,10 @@ fn a_render_that_fails_after_the_refresh_wrote_still_commits_the_write() {
     let repo = kendex_core::guard::Repo::at(&project).unwrap();
     kendex_core::repo_effects::armed::arm(
         kendex_core::repo_effects::armed::record_dir(&repo, false),
-        "bot-instructions",
+        "github-repository-settings",
     )
     .unwrap();
-    let source = project.join("catalog/skills/bot-instructions/SKILL.md");
+    let source = project.join("catalog/skills/github-repository-settings/SKILL.md");
     let updated = format!("{DECLARATION}\nUpdated package documentation.\n");
     write(&source, &updated);
     git(&project, &["add", "catalog"]);
@@ -320,7 +325,7 @@ fn a_render_that_fails_after_the_refresh_wrote_still_commits_the_write() {
     .unwrap();
     let files = String::from_utf8(files.stdout).unwrap();
     for path in [
-        ".claude/skills/bot-instructions/SKILL.md",
+        ".claude/skills/github-repository-settings/SKILL.md",
         ".kendex-lock.json",
         ".gitignore",
     ] {
@@ -359,7 +364,7 @@ fn a_render_that_fails_after_a_subscription_edit_keeps_the_edit_said() {
         (
             &["marketplace", "unsubscribe", "cat", "--keep-packages"],
             "unsubscribed from 'cat', 1 kept",
-            "[skills.bot-instructions]\nsource = \"local\"",
+            "[skills.github-repository-settings]\nsource = \"local\"",
         ),
     ];
     let mut missed = Vec::new();
@@ -374,7 +379,7 @@ fn a_render_that_fails_after_a_subscription_edit_keeps_the_edit_said() {
         let repo = kendex_core::guard::Repo::at(&project).unwrap();
         kendex_core::repo_effects::armed::arm(
             kendex_core::repo_effects::armed::record_dir(&repo, false),
-            "bot-instructions",
+            "github-repository-settings",
         )
         .unwrap();
 

@@ -28,7 +28,7 @@ cp -R "$CHANGE_SCOPE_PACKAGE/scripts" "$alone/change-scope/scripts"
 cp -R "$CHANGE_SCOPE_PACKAGE/references" "$alone/change-scope/references"
 assert_eq "the layout holds change-scope and no other package" "change-scope" \
   "$(ls "$alone" | tr '\n' ' ' | sed 's/ $//')"
-for package in harness-ci agent-runtime orch linear github mailbox bot-instructions; do
+for package in harness-ci agent-runtime orch linear github mailbox github-repository-settings; do
   assert_eq "$package is absent from the layout" absent \
     "$([ -e "$alone/$package" ] && echo present || echo absent)"
 done

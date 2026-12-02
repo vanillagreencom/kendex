@@ -6,7 +6,7 @@ github-repository-settings is a kendex package for repository owners who use AI 
 
 - Previews a takeover of existing review files without writes, and reports hand edits.
 - Takes unmanaged review content over, once the package is set up.
-- Renders the selected review files through bot-instructions.
+- Renders the selected review files from shared doctrine and the repository manifest.
 - Checks the review files without writes, from the working tree or from the index.
 - Removes its marked review files and the owned review region, and keeps unrelated content.
 
@@ -18,19 +18,21 @@ github-repository-settings is a kendex package for repository owners who use AI 
 kendex add vanillagreencom/kendex --skill github-repository-settings
 ```
 
-Needs kendex 1.23.0 or later. bot-instructions, which kendex installs with this package, needs Python 3.11 or later.
+Needs kendex 1.25.0 or later and Python 3.11 or later.
 
 ## How it works
 
-Set up takes the review files over from bot-instructions. Until Set up runs, the write commands refuse and name Set up. Removing the package removes its marked review files and the review region, unless bot-instructions is still set up. Edits to marked content do not survive removal.
+Set up takes over review files from an installed legacy bot-instructions owner. Until Set up runs, the write commands refuse and name Set up. Removing the package removes its marked review files and the review region, unless bot-instructions is still set up. Edits to marked content do not survive removal.
 
 ## Setup
 
-1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW`. It has no default: adoption, rendering and setup refuse while it is unset. `off` selects local output. `on` renders the bots the existing `[bot-instructions]` manifest table enables.
+1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW` before adoption or rendering configured review files. `off` selects local output. `on` renders the bots the existing `[bot-instructions]` manifest table enables.
 2. Put the setting in the `[env]` table of `kendex.settings.toml` at the repository root, as [the settings example](kendex.settings.toml.example) shows.
 3. Use Set up on this package's desktop page, or run the `kendex add` or `kendex apply` that installs this package with `--allow-repo-effects`.
 
-Local output writes the `AGENTS.md` review pointer region. It needs the manifest's `codex` flag and an installed bot-instructions package inside the checkout. It leaves remote review files alone. This package installs no hosted CI.
+Local output writes the `AGENTS.md` review pointer region. It needs the manifest's `codex` flag and an installed copy of this package inside the checkout. It leaves remote review files alone. This package installs no hosted CI.
+
+See the [setup workflow](workflows/add-repository.md) for new repositories, the [manifest reference](schemas/repo-toml.md) for configuration and the [render spec](schemas/renders.md) for the file each bot reads.
 
 ## Licence
 

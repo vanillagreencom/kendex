@@ -10,7 +10,7 @@ use crate::source::{SourceConfig, find_item, source_config};
 use crate::source_read::SealedSource;
 
 /// The set that is orchestration, code-review and commit-guards plus
-/// deep-research and bot-instructions in one install. A partial set leans on dependency
+/// deep-research and GitHub repository settings in one install. A partial set leans on dependency
 /// expansion to complete itself; this one promises to carry what it
 /// needs.
 const WHOLE: &str = "workflow";
@@ -22,7 +22,7 @@ const WHOLE: &str = "workflow";
 /// kinds and nothing said. That is what naming one member per kind buys.
 const A_MEMBER: [(&str, ItemKind, &str); 3] = [
     ("workflow", ItemKind::Agent, "reviewer-arch"),
-    ("workflow", ItemKind::Skill, "bot-instructions"),
+    ("workflow", ItemKind::Skill, "github-repository-settings"),
     ("commit-guards", ItemKind::Hook, "block-bare-cd"),
 ];
 

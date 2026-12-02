@@ -21,9 +21,9 @@ tags = ["agents", "skills", "hooks", "official"]
 # a whole set with one preview, or pick from it. Members are bare names in
 # one list per kind, the shape `[bundles]` is read in. `workflow` is
 # orchestration, code-review and commit-guards plus deep-research and
-# bot-instructions in one install; the partial bundles remain available.
+# GitHub repository settings in one install; the partial bundles remain available.
 [bundles.workflow]
-description = "Orchestration, code review and commit guards in one install, with deep-research and bot-instructions"
+description = "Orchestration, code review and commit guards in one install, with deep-research and GitHub repository settings"
 agents = [
   "reviewer-arch",
   "reviewer-correctness",
@@ -47,6 +47,8 @@ skills = [
   "review-gate",
   "harness-ci",
   "change-scope",
+  # Kept until the bot-instructions retirement (KEN-2362 proposal c28ea5bc),
+  # so installs that hold it through this bundle keep rendering.
   "bot-instructions",
   "github-repository-settings",
   "second-opinion",

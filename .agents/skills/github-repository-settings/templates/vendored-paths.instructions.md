@@ -7,7 +7,7 @@ applyTo: "[VENDORED_GLOB]"
      against a real re-vendor PR's file list rather than assuming an install
      path; [UPSTREAM_REPO] the owning repository; [PIN_CHECK] the repo-owned
      control that fails on byte drift. Delete this comment.
-     Verification protocol: review-gate references/vendored-paths.md.
+     Verification protocol: github-repository-settings references/vendored-paths.md.
      Over a committed `kendex refresh` tree, take the RENDER VARIANT at the
      foot of this file first: eight edits, and the result is the whole
      instruction file. Delete the variant with this comment either way. -->
@@ -35,7 +35,7 @@ Also out of scope here, on any surface: local restructuring of this tree (splitt
 For a committed `kendex refresh` tree rather than a byte-pinned vendored one.
 No pin covers a render, an edit under it does not land, and one refresh reaches
 several repos at once, so the rule is flat: no finding over the render on any
-surface of this PR. reference: review-gate references/vendored-paths.md
+surface of this PR. reference: github-repository-settings references/vendored-paths.md
 § The harness-render variant.
 
 Apply all eight edits. A partial application leaves a file that contradicts

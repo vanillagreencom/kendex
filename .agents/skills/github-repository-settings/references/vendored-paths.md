@@ -81,7 +81,7 @@ A repository-owned finding or a production regression may hold the bump.
 
 ## The harness-render variant
 
-For consumers that commit `kendex refresh` output and merge refresh PRs. No pin covers that tree. Interactive refresh holds a hand edit until someone forks it or discards it. The rolling refresh preserves hand edits and refuses publication under the [refresh publication contract](adoption.md#publication). Two things change; everything above holds.
+For consumers that commit `kendex refresh` output and merge refresh PRs. No pin covers that tree. Interactive refresh holds a hand edit until someone forks it or discards it. The rolling refresh preserves hand edits and refuses publication under the [refresh publication contract](../../review-gate/references/adoption.md#publication). Two things change; everything above holds.
 
 **The rule is flat, with no carve-out.** Over a render, no finding goes on any surface, and a defect that would ship goes to the catalog repo and to the PR author out of band.
 

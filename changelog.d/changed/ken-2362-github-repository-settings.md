@@ -1,0 +1,3 @@
+- The github-repository-settings package now carries the review-file renderer beside the GitHub settings report. The bot-instructions package keeps rendering your review files, and while no review mode is set, github-repository-settings renders and checks through an installed bot-instructions package. The bot-instructions package retires after every consumer has declared the successor and chosen a mode.
+
+  You do: Before bot-instructions retires, add or keep `[skills.github-repository-settings]` and set `GITHUB_STANDARD_BOT_REVIEW` under `[env]` in `kendex.settings.toml` in the same change, using `on` for GitHub bot files or `off` for local review.

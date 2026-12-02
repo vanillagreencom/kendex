@@ -250,7 +250,7 @@ Each `qodo_commands` entry is a bare verb from this set. The generator reads the
 **A harness root is never derived whole.**
 
 - A harness root holds subdirectories the harness install owns whole beside root-level files the repo owns or shares, such as `.claude/settings.json`, `.codex/config.toml`, `.pi/settings.json` and the repo's memory file, and excluding the root would silence review on them.
-- `skills/review-gate/references/vendored-paths.md` § The harness-render variant draws the same line for the review gate's own set.
+- `skills/github-repository-settings/references/vendored-paths.md` § The harness-render variant draws the same line for the review gate's own set.
 - Copilot's root is `.github`, where the install owns `agents`, `hooks` and `skills` and the repo owns everything else: that row names its subtrees.
 - A harness the generator has no row for is an error.
 

@@ -126,11 +126,9 @@ const SELECTIONS: &[Selection] = &[
 
 #[allow(clippy::unwrap_used)]
 fn selected_fixture(row: Selection) -> Fixture {
-    let fixture = fixture_with_arming("[install]\nharnesses = [\"codex\"]\n", false);
+    let fixture = blank_fixture("[install]\nharnesses = [\"codex\"]\n");
     if row.old {
         install(&fixture, OLD, true);
-    } else {
-        fs::remove_dir_all(fixture.root.join(CODEX_PACKAGE)).unwrap();
     }
     if row.new {
         let reason = match row.dependency_only {

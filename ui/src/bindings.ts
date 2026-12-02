@@ -3308,8 +3308,8 @@ export type Manifest_Deserialize = {
 	 */
 	"command-instructions"?: { [key in string]: string },
 	/**
-	 *  Review-bot configuration. The bot-instructions package owns its schema;
-	 *  core retains TOML types through manifest and app reads and writes.
+	 *  Review-bot configuration owned by github-repository-settings. Core retains
+	 *  the TOML types used by the manifest and app.
 	 */
 	"bot-instructions"?: Record<string, unknown>,
 	/**  `[agent-frontmatter.<harness>.<agent>]`. */
@@ -3382,8 +3382,8 @@ export type Manifest_Serialize = {
 	 */
 	"command-instructions"?: { [key in string]: string },
 	/**
-	 *  Review-bot configuration. The bot-instructions package owns its schema;
-	 *  core retains TOML types through manifest and app reads and writes.
+	 *  Review-bot configuration owned by github-repository-settings. Core retains
+	 *  the TOML types used by the manifest and app.
 	 */
 	"bot-instructions"?: Record<string, unknown>,
 	/**  `[agent-frontmatter.<harness>.<agent>]`. */

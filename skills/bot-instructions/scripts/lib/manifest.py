@@ -21,7 +21,7 @@ entries into `.claude/settings.json`, `.codex/config.toml` and
 `.pi/settings.json` while the repo owns the rest, and a glob one shape too
 wide would silence review on a file this repo can fix. `tree.subdirs` answers
 that from the index alone, identically in both modes.
-`skills/review-gate/references/vendored-paths.md` § The harness-render variant
+`skills/github-repository-settings/references/vendored-paths.md` § The harness-render variant
 draws the same line for the review gate's own set.
 """
 

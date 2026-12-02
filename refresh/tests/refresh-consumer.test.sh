@@ -3,7 +3,10 @@
 # Classification rows run the real classifier; the other rows replace it.
 # Held-render rows use a
 # real kendex, an isolated HOME and a local catalog.
-# Inputs: skills/github/
+# Inputs: skills/github/, skills/github-repository-settings/scripts/,
+# skills/github-repository-settings/SKILL.md, skills/github-repository-settings/schemas/renders.md,
+# skills/github-repository-settings/schemas/repo-toml.md,
+# skills/review-gate/scripts/lib/settings.sh, skills/review-gate/scripts/lib/diagnostics.sh.
 set -euo pipefail
 REAL_KENDEX=""
 # Check the runner requirement before sandbox.sh clears consumer settings.
@@ -380,9 +383,9 @@ if [ "${1:-}" = bot-instructions-render ]; then
     cat @STATE@/render-said
     exit "$(cat @STATE@/render-exit)"
   fi
-  launcher=.agents/skills/bot-instructions/scripts/bot-instructions
+  launcher=.agents/skills/github-repository-settings/scripts/github-repository-settings
   [ -x "$launcher" ] || { printf 'bot-instructions-render=absent\n'; exit 0; }
-  exec "$launcher" render
+  exec "$launcher" setup-install
 fi
 printf '%s\n' "$*" >>"$TEST_STATE/kendex"
 case "$1" in
@@ -426,8 +429,8 @@ case "$1" in
       printf 'added by the refresh\n' >"$TEST_REFRESH_ADDS"
     fi
     if [ -n "$TEST_REFRESH_BOT" ]; then
-      rm -rf -- .agents/skills/bot-instructions
-      cp -R "$TEST_REFRESH_BOT" .agents/skills/bot-instructions
+      rm -rf -- .agents/skills/github-repository-settings
+      cp -R "$TEST_REFRESH_BOT" .agents/skills/github-repository-settings
     fi
     if [ -n "${TEST_HOSTILE:-}" ]; then
       for path in adopt-refresh.sh validate-standard.sh lib/diagnostics.sh lib/settings.sh lib/standard.sh; do
@@ -2709,7 +2712,8 @@ run_refresh refreshed pass render
 if [ "$RC" -eq 89 ] && [ -s "$TMP/state/hostile" ]; then
   ok 'control: refreshed adoption code executes when the trusted path is removed'
 else bad 'trusted adoption control' "$OUT"; fi
-# A refresh that changes the bot-instructions package carries its render. The
+unset HOSTILE
+# A refresh that changes github-repository-settings carries its render. The
 # default branch holds a render made with an older copy whose spec had one
 # more default surface; the refreshed copy no longer produces that file. The
 # fresh checkout has no arming record, and the run asks kendex to render once
@@ -2734,10 +2738,13 @@ copilot = true
 '
 printf 'schema = 7\n\n%s' "$bot_table" >"$repo/kendex.toml"
 cp "$TMP/stub-change-class" "$repo/.agents/skills/harness-ci/scripts/change-class"
-cp -R "$SKILL_DIR/../bot-instructions" "$TMP/bot-release"
+cp -R "$SKILL_DIR/../github-repository-settings" "$TMP/bot-release"
 rm -rf -- "${TMP:?}/bot-release/tests"
-cp -R "$TMP/bot-release" "$repo/.agents/skills/bot-instructions"
-python3 - "$repo/.agents/skills/bot-instructions/SKILL.md" <<'OLD_SPEC'
+cp -R "$TMP/bot-release" "$repo/.agents/skills/github-repository-settings"
+mkdir -p "$repo/.agents/skills/review-gate/scripts/lib"
+cp "$SKILL_DIR/scripts/lib/"{settings,diagnostics}.sh "$repo/.agents/skills/review-gate/scripts/lib/"
+printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n' >"$repo/kendex.settings.toml"
+python3 - "$repo/.agents/skills/github-repository-settings/SKILL.md" <<'OLD_SPEC'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])
@@ -2748,8 +2755,8 @@ assert fence and not tail.strip(), "the default surfaces block changed shape"
 retired = '\n[[surface]]\nname = "docs-plans"\nglobs = ["docs/plans/**"]\nreviewer_only = true\ninstructions = """\nA file here is a plan.\n'
 p.write_text(head + '"""\n' + retired + fence + tail)
 OLD_SPEC
-(cd "$repo" && git add -A && .agents/skills/bot-instructions/scripts/bot-instructions adopt >/dev/null &&
-  .agents/skills/bot-instructions/scripts/bot-instructions render >/dev/null) || exit 1
+(cd "$repo" && git add -A && .agents/skills/github-repository-settings/scripts/bot-instructions adopt >/dev/null &&
+  .agents/skills/github-repository-settings/scripts/github-repository-settings setup-install >/dev/null) || exit 1
 [ -f "$repo/.github/instructions/docs-plans.instructions.md" ] || exit 1
 commit "$repo"
 git init --bare -q "$TMP/bot-remote"
@@ -2757,6 +2764,7 @@ git --git-dir="$TMP/bot-remote" config gc.auto 0
 git --git-dir="$TMP/bot-remote" config maintenance.auto false
 git -C "$repo" remote add origin "$TMP/bot-remote"
 git -C "$repo" push -q origin main
+LEASE_REMOTE="$TMP/bot-remote"
 git -C "$repo" worktree add --detach "$TMP/bot-trusted" HEAD
 runner="$TMP/bot-trusted/refresh/refresh-consumer.sh"
 cp "$runner" "$TMP/bot-runner"
@@ -2777,10 +2785,17 @@ EDIT
 # The bot-instructions check the consumer runs, over the tree the run pushed.
 pushed_check() {
   local head
-  head="$(git --git-dir="$TMP/bot-remote" rev-parse refs/heads/kendex/refresh)" || return 2
+  if [ "$RC" -ne 0 ] || ! grep -qxF 'refresh-state=pushed pr=1 class=render' <<<"$OUT"; then
+    printf '%s\n' "$OUT" >&2
+    return 2
+  fi
+  if ! head="$(git --git-dir="$LEASE_REMOTE" rev-parse refs/heads/kendex/refresh)"; then
+    printf '%s\n' "$OUT" >&2
+    return 2
+  fi
   git -C "$repo" worktree add -q --detach "$TMP/bot-pushed" "$head" || return 2
   check_rc=0
-  check_out="$("$TMP/bot-pushed/.agents/skills/bot-instructions/scripts/bot-instructions" check --repo "$TMP/bot-pushed" 2>&1)" || check_rc=$?
+  check_out="$("$TMP/bot-pushed/.agents/skills/github-repository-settings/scripts/github-repository-settings" check --repo "$TMP/bot-pushed" 2>&1)" || check_rc=$?
   pushed_plans=no
   [ ! -e "$TMP/bot-pushed/.github/instructions/docs-plans.instructions.md" ] || pushed_plans=yes
   git -C "$repo" worktree remove --force "$TMP/bot-pushed"
@@ -2798,8 +2813,14 @@ for mutation in none unrendered; do
       [ "$check_rc" -eq 0 ] && [ "$pushed_plans" = no ] &&
       [ ! -e "$(git -C "$repo" rev-parse --absolute-git-dir)/kendex/armed" ]; then rendered=yes; fi
   case "$mutation:$rendered" in
-    none:yes) ok 'a refreshed bot-instructions package ships with its render, with no arming record' ;;
-    unrendered:no) ok 'control: a refresh that skips the render ships a tree the check refuses' ;;
+    none:yes) ok 'a refreshed github-repository-settings package ships with its render, with no arming record' ;;
+    unrendered:no)
+      if [ "$check_rc" -eq 1 ] && [ "$pushed_plans" = yes ] &&
+          grep -qE '^orphan: .+ \[\.github/instructions/docs-plans\.instructions\.md\]$' <<<"$check_out"; then
+        ok 'control: a refresh that skips the render publishes an orphaned review file'
+      else
+        bad 'unrendered publication must report the retired surface as an orphan' "$check_out"
+      fi ;;
     *) bad "refreshed bot-instructions render mutation=$mutation" "$OUT"$'\n'"$check_out" ;;
   esac
   cp "$TMP/bot-runner" "$runner"
@@ -2829,7 +2850,7 @@ reset_default
 mkdir -p "$repo/.claude/agents"
 printf 'x\n' >"$repo/.claude/agents/a.md"
 printf 'schema = 7\n\n[install]\nharnesses = ["claude"]\n\n%s\n[bot-instructions.exclusions]\nderive_render = true\n' "$bot_table" >"$repo/kendex.toml"
-(cd "$repo" && git add -A && .agents/skills/bot-instructions/scripts/bot-instructions render >/dev/null) || exit 1
+(cd "$repo" && git add -A && .agents/skills/github-repository-settings/scripts/github-repository-settings setup-install >/dev/null) || exit 1
 commit "$repo"
 git -C "$repo" push -q origin main
 REFRESH_ADDS=.claude/commands/c.md
@@ -2843,7 +2864,13 @@ for mutation in none unstaged; do
   if [ "$RC" -eq 0 ] && [ "$check_rc" -eq 0 ]; then staged=yes; fi
   case "$mutation:$staged" in
     none:yes) ok 'a refresh that adds a harness subtree pushes exclusions the check accepts' ;;
-    unstaged:no) ok 'control: a render before staging misses the new subtree' ;;
+    unstaged:no)
+      if [ "$check_rc" -eq 1 ] &&
+          grep -qE '^drift: differs from a fresh render, first at line [0-9]+ \[\.github/instructions/code-review\.md\]$' <<<"$check_out"; then
+        ok 'control: a render before staging publishes stale review exclusions'
+      else
+        bad 'unstaged publication must report drift in the review exclusion guide' "$check_out"
+      fi ;;
     *) bad "new harness subtree mutation=$mutation" "$OUT"$'\n'"$check_out" ;;
   esac
   cp "$TMP/bot-runner" "$runner"
@@ -2907,7 +2934,18 @@ for mutation in none unread; do
   esac
   cp "$TMP/bot-runner" "$runner"
 done
-unset REFRESH_BOT
+reset_default
+git -C "$repo" rm -q -- kendex.settings.toml
+printf 'schema = 7\n\n[skills.review-gate]\n' >"$repo/kendex.toml"
+commit "$repo"
+git -C "$repo" push -q origin main
+run_refresh bot-unconfigured-dependency pass render
+if [ "$RC" -eq 0 ] && grep -qxF 'refresh-state=pushed pr=1 class=render' <<<"$OUT" &&
+    grep -qxF 'refresh-render=skipped package=bot-instructions cause=unconfigured' <<<"$OUT" &&
+    [ ! -e "$repo/.github/copilot-instructions.md" ]; then
+  ok 'an unconfigured consumer that takes review settings as a dependency publishes with the render skipped'
+else bad 'unconfigured review settings dependency' "$OUT"; fi
+unset REFRESH_BOT LEASE_REMOTE
 # The CLI producer succeeds on a hold. The runner must read its ledger,
 # preserve a fully classified edit set before adoption or publication.
 if [ -z "$REAL_KENDEX" ]; then

@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # bash-runtime: 3.2
-# Inputs: SKILL.md, scripts/, ../../tools/ci-job-set, ../bot-instructions/, ../review-gate/scripts/lib/settings.sh,
-# ../review-gate/scripts/lib/diagnostics.sh, ../review-gate/SKILL.md,
-# ../review-gate/scripts/validate-standard.sh. Exercises the package's library calls and install dependencies.
+# Inputs: skills/github-repository-settings/SKILL.md, skills/github-repository-settings/scripts/,
+# skills/github-repository-settings/schemas/renders.md, tools/ci-job-set,
+# skills/review-gate/scripts/lib/settings.sh, skills/review-gate/scripts/lib/diagnostics.sh,
+# skills/review-gate/SKILL.md, skills/review-gate/scripts/validate-standard.sh,
+# skills/bot-instructions/SKILL.md, skills/bot-instructions/scripts/,
+# skills/bot-instructions/schemas/.
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export MSYS=winsymlinks:nativestrict
@@ -32,7 +35,7 @@ agents_bytes = b"# Local rules\n\nKeep this prefix.\n\n## Code Review Rules\n\nH
 def fixture(name):
     root = scratch / name
     installed = root / "catalog"
-    for package in ("github-repository-settings", "bot-instructions", "review-gate"):
+    for package in ("github-repository-settings", "review-gate"):
         shutil.copytree(skills / package, installed / package,
                         ignore=shutil.ignore_patterns("tests", "__pycache__"))
     (root / "kendex.toml").write_text('''[bot-instructions]
@@ -55,7 +58,7 @@ macroscope = false
                       ("config", "maintenance.auto", "false"), ("add", "-A")):
         subprocess.run(["git", "-C", str(root), *arguments], env=environment,
                        check=True, capture_output=True)
-    result = subprocess.run([str(installed / "bot-instructions/scripts/bot-instructions"),
+    result = subprocess.run([str(installed / "github-repository-settings/scripts/bot-instructions"),
                              "adopt", "--repo", str(root), "--output", "local"],
                             env=environment, capture_output=True, text=True)
     assert result.returncode == 1 and "agents-region:" in result.stderr, result
@@ -75,7 +78,7 @@ def invoke(root, verb, *args, setting="off", library=False, extra_env=None):
     if setting is not None:
         env["GITHUB_STANDARD_BOT_REVIEW"] = setting
     env.update(extra_env or {})
-    command = ([str(root / "catalog/bot-instructions/scripts/bot-instructions")]
+    command = ([str(root / "catalog/github-repository-settings/scripts/bot-instructions")]
                if library else [bash, str(launcher(root))])
     return subprocess.run([*command, verb, "--repo", str(root), *args],
                           cwd=scratch, env=env, text=True, capture_output=True)
@@ -124,7 +127,7 @@ def selection(root):
     current = (root / "AGENTS.md").read_bytes()
     assert current.split(b"## Code Review Rules")[0] == original.split(b"## Code Review Rules")[0]
     assert current.split(b"## Other rules")[1] == original.split(b"## Other rules")[1]
-    assert b"catalog/bot-instructions/SKILL.md#doctrine" in current
+    assert b"catalog/github-repository-settings/SKILL.md#doctrine" in current
     rendered(root, "on")
     assert (root / ".github/copilot-instructions.md").is_file()
     assert (root / ".github/instructions/code-review.md").is_file()
@@ -164,7 +167,8 @@ def checking(root):
 
 
 def assert_not_adopted(result):
-    assert result.returncode == 0 and result.stdout == "", result
+    assert result.returncode == 0, result
+    assert result.stdout == "", result
     # Command callers consume these diagnostic records, not the English line.
     assert result.stderr.splitlines()[0] == "github-repository-settings: not-adopted=unset", result
     assert "bot-instructions:" not in result.stderr, result
@@ -191,7 +195,6 @@ def adoption(root):
             else:
                 assert result.returncode == status, (review, result)
             assert snapshot(root) == before
-
 
 def staged(root):
     # Expected output and exit classes are independent of the wrapper's selection.
@@ -255,7 +258,7 @@ def staged(root):
                                      'KENDEX_ENV_FILE = "tree.env"\n')
         if name == "incomplete":
             # A staged package deletion leaves the doctrine unavailable.
-            subprocess.run(["git", "-C", str(root), "rm", "--cached", "catalog/bot-instructions/SKILL.md"],
+            subprocess.run(["git", "-C", str(root), "rm", "--cached", "catalog/github-repository-settings/SKILL.md"],
                            env=environment, check=True, capture_output=True)
         config.write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\nKENDEX_ENV_FILE = "tree.env"\n')
         before = snapshot(root)
@@ -318,7 +321,7 @@ def settings(root):
         elif failure == "unreadable":
             (broken / "kendex.settings.toml").symlink_to("missing-settings.toml")
         elif failure == "bot-instructions":
-            (broken / "catalog/bot-instructions/scripts/bot-instructions").unlink()
+            (broken / "catalog/github-repository-settings/scripts/bot-instructions").unlink()
         else:
             (broken / "catalog/review-gate/scripts/lib/settings.sh").unlink()
         subprocess.run(["git", "-C", str(broken), "add", "-A"], env=environment, check=True)
@@ -328,6 +331,57 @@ def settings(root):
             assert result.returncode == 2, (failure, args, result)
             assert "github-repository-settings: not-adopted=" not in result.stderr, result
             assert snapshot(broken) == before
+
+
+def standalone(root):
+    # Expected bytes and reports come from executing the standalone package
+    # directly, independent of the wrapper's routing.
+    for verb, review in (("render", None), ("render", ""), ("setup-install", None)):
+        sample = fixture(f"{root.name}-{verb}-{review}")
+        shutil.copytree(skills / "bot-instructions", sample / "catalog/bot-instructions",
+                        ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        # Both packages carry the same doctrine, so only a line private to the
+        # standalone copy shows which package rendered.
+        doctrine = sample / "catalog/bot-instructions/SKILL.md"
+        text = doctrine.read_text()
+        heading = "### rounds\n\n"
+        assert text.count(heading) == 1, heading
+        planted = "Standalone doctrine line private to this case.\n\n"
+        doctrine.write_text(text.replace(heading, heading + planted), newline="")
+        legacy = sample / "catalog/bot-instructions/scripts/bot-instructions"
+
+        def direct(*args):
+            return subprocess.run([str(legacy), *args, "--repo", str(sample)],
+                                  cwd=scratch, env=environment, text=True, capture_output=True)
+
+        result = invoke(sample, verb, setting=review)
+        assert result.returncode == 0, (verb, review, result)
+        assert (sample / ".github/copilot-instructions.md").is_file(), (verb, review)
+        review_file = (sample / ".github/instructions/code-review.md").read_text()
+        assert planted.strip() in review_file, (verb, review)
+        produced = snapshot(sample)
+        again = direct("render")
+        assert again.returncode == 0 and snapshot(sample) == produced, (verb, review, again)
+        subprocess.run(["git", "-C", str(sample), "add", "-A"], env=environment, check=True)
+        for stale in (False, True):
+            if stale:
+                copilot = sample / ".github/copilot-instructions.md"
+                copilot.write_bytes(copilot.read_bytes() + b"\nHand edit.\n")
+                subprocess.run(["git", "-C", str(sample), "add", "-A"], env=environment, check=True)
+            for args in ((), ("--staged",)):
+                result = invoke(sample, "check", "--json", *args, setting=review)
+                expected = direct("check", "--json", *args)
+                assert result.returncode == expected.returncode == (1 if stale else 0), (args, result, expected)
+                assert result.stdout == expected.stdout, (args, result, expected)
+        before = snapshot(sample)
+        result = invoke(sample, "adopt", "--dry-run", setting=review)
+        assert result.returncode == 2 and "setting=GITHUB_STANDARD_BOT_REVIEW\n" in result.stderr, result
+        assert snapshot(sample) == before
+        (sample / ".git/kendex/armed/github-repository-settings/-record").unlink()
+        before = snapshot(sample)
+        result = invoke(sample, "render", setting=review)
+        assert result.returncode == 2 and "not-set-up=github-repository-settings" in result.stderr, result
+        assert snapshot(sample) == before
 
 
 def write_boundary(root):
@@ -501,7 +555,7 @@ def lifecycle_engine():
 def lifecycle_catalog(root):
     catalog = root / "catalog/skills"
     root.mkdir(parents=True)
-    for package in ("github-repository-settings", "bot-instructions", "review-gate"):
+    for package in ("github-repository-settings", "review-gate"):
         shutil.copytree(skills / package, catalog / package,
                         ignore=shutil.ignore_patterns("tests", "__pycache__"))
     for package in ("reviewer", "harness-ci"):
@@ -581,7 +635,22 @@ def core_recovery(binary, name, break_cleanup=False):
         target.write_text(changed, newline="")
     # Record the actual old render exit, including core's recovery invocation.
     # The original renderer still executes; this is not a simulated transfer.
-    old = catalog / "bot-instructions/scripts/bot-instructions"
+    legacy = catalog / "bot-instructions"
+    shutil.copytree(catalog / "github-repository-settings", legacy)
+    declaration = legacy / "SKILL.md"
+    text = declaration.read_text()
+    for before, after in (
+        ("name: github-repository-settings", "name: bot-instructions"),
+        ("  required: [reviewer, review-gate]", "  required: [reviewer]"),
+        ("scripts/github-repository-settings setup-install", "scripts/bot-instructions render"),
+        ("scripts/github-repository-settings setup-retire", "scripts/bot-instructions retire"),
+        ("scripts/github-repository-settings check", "scripts/bot-instructions check"),
+    ):
+        assert before in text, before
+        text = text.replace(before, after)
+    declaration.write_text(text)
+    (legacy / "scripts/github-repository-settings").unlink()
+    old = legacy / "scripts/bot-instructions"
     source = old.read_text()
     original = 'exec python3 -B "$here/lib/main.py" "$@"'
     assert source.count(original) == 1
@@ -652,8 +721,10 @@ macroscope = false
     assert before.count(b"## Other rules") == 1
     agents.write_bytes(before.replace(b"## Other rules", b"Marked personal edit.\n\n## Other rules"))
     before_failure = review_files()
-    # An absent choice must refuse before any installer write, independently
-    # of core's later recovery rendering.
+    # An invalid choice must refuse before any installer write, independently
+    # of core's later recovery rendering. An absent one renders through the
+    # standalone package installed beside this one.
+    (root / "kendex.settings.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "invalid"\n')
     refused = subprocess.run([bash, str(catalog / "github-repository-settings/scripts/github-repository-settings"),
                               "setup-install", "--repo", str(root)],
                              env=env, capture_output=True, text=True)
@@ -675,12 +746,76 @@ macroscope = false
     assert ordinary.returncode == 0 and review_files() == canonical, ordinary
 
 
+def renderer_parity():
+    # The merged renderer duplicates the standalone package's, so the standalone
+    # suites and its merge-queue check prove the shared files only while the
+    # two stay equal. The standalone package's retirement (KEN-2362 proposal
+    # c28ea5bc) removes the duplicate and this row.
+    merged, legacy = skills / "github-repository-settings", skills / "bot-instructions"
+    deltas = {
+        "scripts/lib/cli.py": "the hidden --require-output-mode flag the wrapper's unset mode passes",
+        "scripts/lib/errors.py": "OutputModeRequired, the refusal that flag selects",
+        "scripts/lib/run.py": "raises OutputModeRequired for a configured repository with no mode",
+        "scripts/lib/repo_toml.py": "its trust note names the merged package's checker route",
+    }
+    merged_only = {"scripts/lib/standard.sh": "the settings standard's shell library, no renderer part"}
+
+    def renderer_files(package):
+        names = {"scripts/bot-instructions"}
+        names.update(str(path.relative_to(package)) for path in (package / "scripts/lib").iterdir()
+                     if path.is_file())
+        return names
+
+    def section(path, heading):
+        lines = path.read_text().splitlines(keepends=True)
+        starts = [i for i, line in enumerate(lines) if line.rstrip("\n") == heading]
+        assert len(starts) == 1, (path, heading, starts)
+        body = []
+        for line in lines[starts[0] + 1:]:
+            if line.startswith(("# ", "## ")):
+                break
+            body.append(line)
+        assert any(line.strip() for line in body), (path, heading)
+        return "".join(body)
+
+    def table(path, first):
+        lines = path.read_text().splitlines(keepends=True)
+        starts = [i for i, line in enumerate(lines) if line.startswith("|")
+                  and line.strip().strip("|").split("|")[0].strip() == first]
+        assert len(starts) == 1, (path, first, starts)
+        rows = []
+        for line in lines[starts[0]:]:
+            if not line.strip():
+                break
+            rows.append(line)
+        assert len(rows) > 2, (path, first)
+        return "".join(rows)
+
+    names, legacy_names = renderer_files(merged), renderer_files(legacy)
+    assert names - set(merged_only) == legacy_names, names ^ legacy_names
+    shared = legacy_names - set(deltas)
+    assert set(deltas) <= legacy_names, set(deltas) - legacy_names
+    assert {"scripts/bot-instructions", "scripts/lib/render.py", "scripts/lib/spec.py"} <= shared
+    unequal = sorted(name for name in shared
+                     if (merged / name).read_bytes() != (legacy / name).read_bytes())
+    assert not unequal, unequal
+    for name, heading in (("SKILL.md", "## Doctrine"), ("SKILL.md", "## Default surfaces"),
+                          ("schemas/renders.md", "## Doctrine routing")):
+        assert section(merged / name, heading) == section(legacy / name, heading), (name, heading)
+    for first in ("Input string", "Verb"):
+        schema = "schemas/repo-toml.md"
+        assert table(merged / schema, first) == table(legacy / schema, first), (schema, first)
+
+
 contracts = {"arming-states": arming_states,
              "automatic-render": automatic_render, "region-bounds": region_bounds,
              "core-cleanup": core_cleanup, "write-boundary": write_boundary, "retirement": retirement, "preview": preview, "symlink": symlink, "selection": selection,
              "equality": equality, "checking": checking, "adoption": adoption,
-             "staged": staged, "settings": settings}
+             "staged": staged, "settings": settings, "standalone": standalone}
 completed = 0
+renderer_parity()
+completed += 1
+print("pass: renderer-parity")
 for name, contract in contracts.items():
     contract(fixture(name))
     completed += 1
@@ -690,7 +825,7 @@ root = fixture("linked-installation")
 store = scratch / "package-store"
 shutil.move(str(root / "catalog"), store)
 (root / "catalog").mkdir()
-for package in ("github-repository-settings", "bot-instructions", "review-gate"):
+for package in ("github-repository-settings", "review-gate"):
     (root / "catalog" / package).symlink_to(store / package, target_is_directory=True)
     assert (root / "catalog" / package).is_symlink()
 selection(root)
@@ -700,7 +835,7 @@ print("pass: linked installation")
 # One control proves the contracts go red: a preview that writes.
 old, new = '    if dry_run:\n        return True', '    if False:\n        return True'
 root = fixture("control-preview-write")
-target = root / "catalog" / "bot-instructions/scripts/lib/writer.py"
+target = root / "catalog" / "github-repository-settings/scripts/lib/writer.py"
 assert not target.is_symlink()
 text = target.read_text()
 assert text.count(old) == 1, old
@@ -720,7 +855,7 @@ else:
 root = fixture("control-unarmed-write")
 target = launcher(root)
 text = target.read_text()
-old = 'effects armed "$PWD" "$skills_dir"'
+old = 'effects armed "$PWD" "$script_dir"'
 assert text.count(old) == 1
 changed = text.replace(old, 'true')
 assert changed != text

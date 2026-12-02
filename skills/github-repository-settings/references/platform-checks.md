@@ -51,32 +51,15 @@ A branch that requires the retired gate context fails the required-contexts row,
 
 A replacement key in any settings layer takes precedence, including when explicitly empty. The old script path warns and forwards. An explicit call to that path supplies the previous enablement and workflow repository defaults when those settings are absent. Setting the opt-in to `"false"` or `""` also disables the legacy path.
 
-review-gate now requires github-repository-settings, so updating review-gate installs this package. Which package renders the review files then depends on how the project installs this package and on the checkout. The selection rule is kendex's [repository effects principle](https://github.com/vanillagreencom/kendex/blob/main/docs/architecture/repo-effects.md); this table applies it to the two install routes.
+review-gate now requires github-repository-settings. In an installation containing only this package, this package owns review-file rendering even when it arrived as a dependency. When an installation retains bot-instructions and this package arrived only as a dependency, bot-instructions stays the owner until this package is set up. See the [repository effects principle](https://github.com/vanillagreencom/kendex/blob/main/docs/architecture/repo-effects.md) for linked worktrees and explicit installs.
 
-| Checkout | Only as review-gate's dependency | Listed by the project, or by a bundle such as workflow |
-| --- | --- | --- |
-| This clone, bot-instructions set up, this package not set up | bot-instructions renders and checks | Neither renders |
-| This clone, this package set up | This package renders | This package renders |
-| A fresh clone, nothing set up | Neither renders | Neither renders |
-| The consumer refresh run, review files adopted | bot-instructions renders its full output | This package renders |
-| The consumer refresh run, no `[bot-instructions]` table and no marked review files | Neither renders | Neither renders |
+| Consumer refresh state | What the run does |
+| --- | --- |
+| This package is selected and review files are configured | Renders in the committed `GITHUB_STANDARD_BOT_REVIEW` mode. If the mode is unset, refresh renders the standalone bot-instructions package's full output where that package is installed beside this one, and otherwise stops with `refresh-error=bot-instructions-render`. |
+| A retained bot-instructions installation is selected and review files are configured | Renders the predecessor's full output. Choose `on` when migrating to this package to keep that output. |
+| No `[bot-instructions]` table and no marked review files | Logs `refresh-render=skipped package=bot-instructions cause=unconfigured` and continues, including a dependency-only installation with no mode set. |
 
-What each case reports, and what to do:
-
-- This clone, bot-instructions set up, this package not set up:
-  - Only as review-gate's dependency: `kendex apply` and `kendex refresh` name this package's setup.
-  - Listed: `kendex apply` names this package's setup.
-- A fresh clone, nothing set up:
-  - Only as review-gate's dependency: `kendex apply` names the bot-instructions setup. Set this package up instead.
-  - Listed: `kendex apply` names this package's setup.
-- The consumer refresh run, review files adopted:
-  - Only as review-gate's dependency: with `GITHUB_STANDARD_BOT_REVIEW = "on"`, bot-instructions' output matches this package's files. With `"off"`, the refresh pull request restores bot-instructions' output.
-  - Listed: without a committed `GITHUB_STANDARD_BOT_REVIEW`, this package's setup refuses and the run stops with `refresh-error=bot-instructions-render`.
-- The consumer refresh run, no `[bot-instructions]` table and no marked review files:
-  - Only as review-gate's dependency: the run logs `refresh-render=skipped package=bot-instructions cause=unconfigured` and continues.
-  - Listed: with a committed `GITHUB_STANDARD_BOT_REVIEW`, the run logs the same skip and continues. Without it, the run stops with `refresh-error=bot-instructions-render`.
-
-Refresh does not configure review files. To add them to a repository with no `[bot-instructions]` table, follow bot-instructions' [add-repository workflow](../../bot-instructions/workflows/add-repository.md), which writes the table and adopts the existing files, then set this package up.
+To configure review files, follow the [add-repository workflow](../workflows/add-repository.md). Choose the mode and use **Set up** while the bot flags are off, then enable and adopt each capability before rendering it.
 
 A setup is recorded only in the clone that ran it. To set this package up:
 
