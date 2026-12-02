@@ -1698,6 +1698,54 @@ sys.exit(result.returncode)
         self.assertEqual((answer["re"], answer["sender"], answer["delivery_id"], answer["text"], answer["owner_question"]["text"]),
                          (ask, "owner", "C123:1.000002", "Only the first one.", question))
 
+    def test_closed_presentation_stays_settled_at_the_deadline(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        ask = self.mail(origin, "ask", "Which option?", "--to", "owner", "--options", "a,b", "--reserved")
+        original, = self.box(origin, "to-overseer")
+        presenter = "jarvis-" + "a" * 64
+        self.command([LANE_MAIL, "present", "--item", "overseer", "--id", ask, "--presenter", presenter],
+                     origin).check_returncode()
+        route = {"destination": "local", "root": str(origin), "ask": ask, "origin": original["origin"]}
+        self.mail(self.home, "present", json.dumps({"route": route, "question": original}),
+                  "--id", presenter, "--presenter", presenter)
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], origin).check_returncode()
+
+        result, first = self.run_cli("deliver")
+        self.assertEqual((result.returncode, first["undelivered"]), (0, []), result.stderr)
+        followup_id, = first["followups"]
+        binding, = [row for row in self.box(self.home, "to-overseer") if row["id"] == followup_id]
+        self.assertEqual((binding["ref"], binding["owner_followup"]), (presenter, "resolution"))
+
+        collect = owner_asks.Sources.collect
+
+        def expire_after_collection(sources, *args, **kwargs):
+            proof = collect(sources, *args, **kwargs)
+            sources.session.deadline = 0
+            return proof
+
+        def repeat():
+            stdout, stderr = io.StringIO(), io.StringIO()
+            args = argparse.Namespace(action="deliver", home=str(self.home))
+            with patch.dict(os.environ, dict(self.env, JARVIS_BASH=BASH), clear=True), \
+                    patch.object(owner_asks.Sources, "collect", expire_after_collection), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = owner_asks.main(args, Session, Refusal)
+            return code, json.loads(stdout.getvalue()), stderr.getvalue()
+
+        code, repeated, stderr = repeat()
+        self.assertEqual((code, repeated["followups"], repeated["undelivered"]), (0, [], []), stderr)
+
+        # A prior compactor can have kept the close while removing the ask.
+        box = origin / "tmp/lane-mail/overseer"
+        (box / "to-overseer.jsonl").write_text("")
+        code, repeated, stderr = repeat()
+        self.assertEqual((code, repeated["followups"], repeated["undelivered"]), (0, [], []), stderr)
+        # Absence at the saved route proves no closure.
+        (box / "to-lane.jsonl").write_text("")
+        code, unread, stderr = repeat()
+        self.assertEqual((code, [row["id"] for row in unread["undelivered"]]), (1, [presenter]), stderr)
+
     def untrusted_runtime(self, checkout):
         scripts = checkout / ".agents/skills/orch/scripts"
         scripts.unlink()

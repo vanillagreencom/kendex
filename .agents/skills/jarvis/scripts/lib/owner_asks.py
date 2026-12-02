@@ -181,9 +181,10 @@ for common in ${seen[@]+"${seen[@]}"}; do
     read_mail events --item overseer --root "$common" --box to-overseer >"$job.outward"
     read_mail events --item overseer --root "$common" --box to-lane >"$job.inward"
     jq -cn --arg root "$common" --rawfile pending "$job.pending" --rawfile outward "$job.outward" --rawfile inward "$job.inward" \
-      '{root: $root, pending: $pending,
-        answered: [$inward | split("\n") | .[1:][] | select(length > 0) | fromjson
-          | select(.kind == "answer" and .sender == "owner") | .re] | unique,
+      --argjson include_closes "${include_closes:-false}" \
+      '[$inward | split("\n") | .[1:][] | select(length > 0) | fromjson] as $inward
+       | {root: $root, pending: $pending,
+        answered: [$inward[] | select(.kind == "answer" and .sender == "owner") | .re] | unique,
         outward: ($outward | split("\n")
           | [.[0], (.[1:][] | select(length > 0) | fromjson
               | select(.to == "owner" and (.kind == "ask" or (.kind == "notice" and .presentation.route != null)))
@@ -191,7 +192,10 @@ for common in ${seen[@]+"${seen[@]}"}; do
                   "id", "kind", "origin", "presentation")))
               | if .presentation then del(.presentation.question) else . end
               | tojson), ""]
-          | join("\n"))}'
+          | join("\n"))}
+       | if $include_closes then
+           .closes = (reduce ($inward[] | select(.mail_class == "close")) as $close ({}; .[$close.re] = $close.id))
+         else . end'
   ) >"$job.out" 2>"$job.err" &
   pids+=("$!")
   started=$((started + 1))
@@ -255,6 +259,7 @@ agent_runtime_key "$2"
 """
 # lane-mail's refusals of an answer to an ask closed, or compacted after closing.
 CLOSED = re.compile(r"lane-mail: (?:resolved-already|ask-unknown)=")
+PRESENTATION_ID = re.compile(r"jarvis-[0-9a-f]{64}")
 # A reply comment by the identity the main minted for it. Linear's
 # Query.comment "returns an error if no accessible comment matches", which
 # linear.sh graphql exits 2 for.
@@ -519,7 +524,7 @@ class Sources:
             raise source_failure("project-list", target.key, error) from error
         return roots
 
-    def mailboxes(self, target, roots):
+    def mailboxes(self, target, roots, *, include_closes=False):
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
@@ -534,6 +539,7 @@ class Sources:
             now_ns = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
             deadline_ns = now_ns + int(max(0, self.remaining() - LOCAL_LOCK_MARGIN) * 1_000_000_000)
             clock = "absolute"
+        script = ("include_closes=true\n" if include_closes else "include_closes=false\n") + script
         result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
                            shell_args=["-c", script, "owner-asks"], mailbox_read=True)
         try:
@@ -566,15 +572,17 @@ class Sources:
             roots.append(self.session.home)
         return roots
 
-    def destination(self, target):
+    def destination(self, target, *, include_closes=False):
         """Every overseer mailbox the destination's registered roots hold, read."""
         return [self.shaped(target, record, record["own"])
-                for record in self.mailboxes(target, self.read_roots(target))]
+                for record in self.mailboxes(target, self.read_roots(target), include_closes=include_closes)]
 
     def shaped(self, target, record, own):
         mailbox = {"destination": target.key, "root": record["root"],
                    "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
                    "own": own, "answered": record["answered"], "outward": self.events(record["outward"])}
+        if "closes" in record:
+            mailbox["closes"] = record["closes"]
         if own:
             mailbox["relay_threads"] = self.home_threads(mailbox["outward"])
         return mailbox
@@ -607,10 +615,10 @@ class Sources:
                 diagnostic(error, "owner-asks-presentation-threads")
         return {}
 
-    def collect(self, requests=()):
+    def collect(self, requests=(), *, include_closes=False):
         targets = watch.destinations(self.settings)
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            reads = [pool.submit(self.destination, target) for target in targets]
+            reads = [pool.submit(self.destination, target, include_closes=include_closes) for target in targets]
             mailboxes = [mailbox for read in reads for mailbox in read.result()]
         return {"mailboxes": mailboxes}
 
@@ -792,7 +800,7 @@ class Sources:
         incoming = self.events(self.mailbox(local, home, "events", ["--box", "to-lane"]).stdout)["rows"]
         originals = {row["id"]: row["presentation"] for row in outgoing
                      if row["kind"] == "notice" and (row.get("presentation") or {}).get("route")}
-        notices, undelivered = self.presented_routes(originals)
+        notices, closes, undelivered = self.presented_routes(originals)
         delivered = []
         for reply in incoming:
             parent = reply.get("parent") or {}
@@ -804,54 +812,95 @@ class Sources:
             route = dict(presentation["route"], presenter=presentation["presenter"])
             try:
                 if not self.answer(route, reply["text"], None, delivery):
+                    # An absent ask alone cannot settle a reply. Older mailbox
+                    # compaction can leave its close after removing the ask.
+                    if parent["envelope"] in closes or self.original_close(route):
+                        continue
                     raise Unavailable("The original ask is unavailable.")
                 self.mailbox(local, home, "present", ["--id", reply["id"], "--owner-delivered"])
                 delivered.append(reply["id"])
             except Unavailable as error:
                 diagnostic(error, "owner-asks-deliver")
                 undelivered.append({"id": reply["id"], "cause": str(error)})
-        outcomes, bindings, failures = self.presented_outcomes(local, home, notices, outgoing)
+        outcomes, bindings, failures = self.presented_outcomes(local, home, notices, closes, outgoing)
         return {"v": 1, "kind": "deliveries", "delivered": delivered, "undelivered": undelivered + failures,
                 "followups": outcomes, "bindings": bindings}
 
     def presented_routes(self, notices):
         stable = {key: presentation for key, presentation in notices.items() if presentation["route"].get("origin")}
         if not stable:
-            return notices, []
+            return notices, {}, []
         resolved = {key: presentation for key, presentation in notices.items() if key not in stable}
         try:
-            mailboxes = self.collect()["mailboxes"]
+            mailboxes = self.collect(include_closes=True)["mailboxes"]
         except Unavailable as error:
             diagnostic(error, "owner-asks-origin")
-            return resolved, [{"id": key, "cause": str(error)} for key in stable]
-        locations = {}
+            return resolved, {}, [{"id": key, "cause": str(error)} for key in stable]
+        locations, evidence = {}, {}
         for mailbox in mailboxes:
+            place = (mailbox["destination"], mailbox["root"])
+            evidence[place] = mailbox["closes"]
             for ask in mailbox["outward"]["rows"]:
                 presenter = (ask.get("presentation") or {}).get("presenter")
                 if ask["kind"] == "ask" and ask.get("origin") and presenter:
                     identity = (ask["origin"], ask["id"], presenter)
-                    locations.setdefault(identity, set()).add((mailbox["destination"], mailbox["root"]))
-        unread = []
+                    locations.setdefault(identity, set()).add(place)
+        closes, unread = {}, []
         for notice, presentation in stable.items():
             route = presentation["route"]
             matches = locations.get((route["origin"], route["ask"], presentation["presenter"]), ())
             if len(matches) != 1:
-                unread.append({"id": notice, "cause": "The original owner mailbox could not be uniquely located."})
+                # A retained close can settle an old, compacted ask at its
+                # saved mailbox. An ambiguous live route stays unread.
+                close = evidence.get((route["destination"], route["root"]), {}).get(route["ask"])
+                if close and not matches:
+                    closes[notice] = close
+                else:
+                    unread.append({"id": notice, "cause": "The original owner mailbox could not be uniquely located."})
                 continue
             destination, root = next(iter(matches))
+            close = evidence[destination, root].get(route["ask"])
+            if close:
+                closes[notice] = close
             resolved[notice] = dict(presentation, route=dict(route, destination=destination, root=root))
-        return resolved, unread
+        return resolved, closes, unread
 
-    def presented_outcomes(self, local, home, notices, outgoing):
+    def original_close(self, route):
+        result = self.mailbox(self.target(route["destination"]), route["root"], "events", ["--box", "to-lane"])
+        return close_events(self.events(result.stdout)["rows"]).get(route["ask"])
+
+    def presented_outcomes(self, local, home, notices, closes, outgoing):
         sent = {row["id"] for row in outgoing}
+        confirmed, bindings, unconfirmed = [], [], []
+
+        def follow_up(key, outcomes):
+            for kind, event, text in outcomes:
+                event_key = digest([kind, event])
+                followup_id = key + "-" + event_key
+                if followup_id in sent:
+                    continue
+                try:
+                    result = self.mailbox(local, home, "present", ["--id", key, "--presenter", key],
+                                          data=encoded({"event": {"id": event_key, "kind": kind, "text": text}}))
+                    if json.loads(result.stdout)["id"] != followup_id:
+                        raise Unavailable("The home mailbox did not confirm the follow-up.")
+                    confirmed.append(followup_id)
+                except (Unavailable, ValueError, KeyError) as error:
+                    diagnostic(error, "owner-asks-followups")
+                    unconfirmed.append({"id": key, "cause": str(error)})
+
+        # The grouped origin read already proved these closes. A second
+        # origin read could spend the rest of the pass proving them again.
+        for key, close in closes.items():
+            if PRESENTATION_ID.fullmatch(key):
+                follow_up(key, presentation_outcomes(None, close, notices.get(key)))
         groups = {}
         for key, presentation in notices.items():
-            if not re.fullmatch(r"jarvis-[0-9a-f]{64}", key):
+            if key in closes or not PRESENTATION_ID.fullmatch(key):
                 continue
             route = presentation["route"]
             groups.setdefault((route["destination"], route["root"]), []).append((key, presentation))
-        posted = self.home_threads({"rows": [row for row in outgoing if row["id"] in notices]})
-        confirmed, bindings, unconfirmed = [], [], []
+        posted = self.home_threads({"rows": [row for row in outgoing if row["id"] in notices and row["id"] not in closes]})
         for (destination, root), group in groups.items():
             try:
                 target = self.target(destination)
@@ -862,9 +911,13 @@ class Sources:
                 unconfirmed.extend({"id": key, "cause": str(error)} for key, _ in group)
                 continue
             asks = {row["id"]: row for row in asks if row["kind"] == "ask"}
-            closed = {row["re"]: row["id"] for row in events if row.get("mail_class") == "close"}
+            closed = close_events(events)
             for key, presentation in group:
                 ask = asks.get(presentation["route"]["ask"])
+                close = closed.get(presentation["route"]["ask"])
+                if close:
+                    follow_up(key, presentation_outcomes(ask, close, presentation))
+                    continue
                 if ask is None:
                     unconfirmed.append({"id": key, "cause": "The original owner ask is unavailable."})
                     continue
@@ -881,20 +934,7 @@ class Sources:
                     except (Unavailable, ValueError, KeyError) as error:
                         diagnostic(error, "owner-asks-bindings")
                         unconfirmed.append({"id": key, "cause": str(error)})
-                for kind, event, text in presentation_outcomes(ask, closed.get(ask["id"]), presentation):
-                    event_key = digest([kind, event])
-                    followup_id = key + "-" + event_key
-                    if followup_id in sent:
-                        continue
-                    try:
-                        result = self.mailbox(local, home, "present", ["--id", key, "--presenter", key],
-                                              data=encoded({"event": {"id": event_key, "kind": kind, "text": text}}))
-                        if json.loads(result.stdout)["id"] != followup_id:
-                            raise Unavailable("The home mailbox did not confirm the follow-up.")
-                        confirmed.append(followup_id)
-                    except (Unavailable, ValueError, KeyError) as error:
-                        diagnostic(error, "owner-asks-followups")
-                        unconfirmed.append({"id": key, "cause": str(error)})
+                follow_up(key, presentation_outcomes(ask, None, presentation))
         return confirmed, bindings, unconfirmed
 
     def reply(self, route, body, key, retry):
@@ -933,6 +973,10 @@ def matching(read):
     if digest(first) != digest(second):
         raise Unavailable("The request sources changed during the read; refresh from the first page.")
     return second
+
+
+def close_events(rows):
+    return {row["re"]: row["id"] for row in rows if row.get("mail_class") == "close"}
 
 
 def presentation_outcomes(ask, close, presentation):
