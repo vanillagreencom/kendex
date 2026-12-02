@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use agent_runtime::harness::Harness;
-use agent_runtime::process::{self, CommandLine};
+use agent_runtime::process::{self, CommandLine, HookWaiters};
 use agent_runtime::reading::Reading;
 use agent_runtime::settings::{self as shared, Keys};
 use regex::Regex;
@@ -85,7 +85,14 @@ pub(super) fn check(
     let Some(pattern) = pattern else {
         return held(turn, payload, Said::WakeUnarmed, start);
     };
-    match claim::running(pattern) {
+    let running = if matches!(&wake, Wake::Home(_)) && harness == Some(Harness::Copilot) {
+        process::hook_command_lines(Harness::Copilot, HookWaiters::AttachedOrService)
+            .map_err(|e| e.cause.to_owned())
+            .and_then(|lines| claim::running_in(pattern, lines))
+    } else {
+        claim::running(pattern)
+    };
+    match running {
         Ok(Some(_)) if !woken => held(turn, payload, Said::WakeUnwatched, start),
         Ok(Some(_)) => Ok(()),
         Ok(None) => held(turn, payload, Said::WakeUnarmed, start),
@@ -108,7 +115,7 @@ fn check_copilot_watch(
     home: Result<Option<Home>, Gap>,
 ) -> Flow {
     let error = |cause| ("wake-process", cwd.display().to_string(), cause);
-    let lines = match process::hook_command_lines(Harness::Copilot) {
+    let lines = match process::hook_command_lines(Harness::Copilot, HookWaiters::Attached) {
         Ok(lines) => lines,
         Err(e) => return report_gap(turn, error(e.cause.to_owned())),
     };

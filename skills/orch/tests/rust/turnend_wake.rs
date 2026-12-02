@@ -50,7 +50,7 @@ fn copilot_turn(
     // Keep the fixture harness at the parent of both the real hook and
     // its attached waiter. The ps acknowledgment witnesses the exec.
     let shell = world.root.join("copilot");
-    fs::copy("/bin/sh", &shell).unwrap();
+    fs::copy("/bin/bash", &shell).unwrap();
     let (script, log) = attached.unwrap_or((Path::new(""), ""));
     let mut command = program(shell);
     command
@@ -208,45 +208,87 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
 }
 
 #[test]
-fn copilot_can_use_its_configured_attached_waiter_with_a_live_claim() {
+fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
+    use std::io::Read;
+    use std::process::Stdio;
+
     let world = TurnWorld::new();
     let (mut env, account) = copilot_on(&world, PANE);
     let mut controller = world.controller(PANE, "copilot", &account, SESSION);
     controller["seat"] = json!("jarvis");
     world.plant_fleet(controller);
-    let watch = Owned::sleep();
-    let cwd = live_claim(&world, &watch);
-    install_watch_guide(&cwd);
-
     let vm_wake = Path::new("skills/fleet-ops/scripts/vm-wake");
+    let start = "skills/fleet-ops/scripts/vm-wake through this harness's delivery mechanism: step 7 of skills/fleet-ops/workflows/loop.md § Start";
     let script = world.checkout.join(vm_wake);
     fs::create_dir_all(script.parent().unwrap()).unwrap();
-    fs::write(script, "while :; do sleep 1; done\n").unwrap();
+    fs::write(script, "printf ready\nwhile :; do sleep 1; done\n").unwrap();
     env.extend([
         (
             "ORCH_WAKE_PROCESS".to_owned(),
-            "^bash skills/fleet-ops/scripts/vm-wake$".to_owned(),
+            "[f]leet-ops/scripts/vm-wake".to_owned(),
         ),
-        (
-            "ORCH_WAKE_START".to_owned(),
-            "bash skills/fleet-ops/scripts/vm-wake".to_owned(),
-        ),
+        ("ORCH_WAKE_START".to_owned(), start.to_owned()),
     ]);
-    let armed = copilot_turn(&world, &env, Some((vm_wake, "")));
-    assert_eq!(armed.code, 0, "{}", armed.stderr);
+
+    let assert_armed = |armed: TurnOut| {
+        assert_eq!(armed.code, 0, "{}", armed.stderr);
+        assert!(
+            !armed.keyed().iter().any(|key| key.starts_with("wake")),
+            "{}",
+            armed.stderr
+        );
+    };
+    assert_armed(copilot_turn(&world, &env, Some((vm_wake, ""))));
+    let absent = copilot_turn(&world, &env, None);
+    assert_eq!(absent.code, 0, "{}", absent.stderr);
     assert!(
-        !armed.keyed().iter().any(|key| key.starts_with("wake")),
+        absent.keyed().contains(&"wake=unarmed"),
         "{}",
-        armed.stderr
+        absent.stderr
+    );
+    assert!(absent.stderr.contains(start), "{}", absent.stderr);
+
+    let unseen = turn_end(&world, "copilot", &env, false);
+    assert_eq!(unseen.code, 0, "{}", unseen.stderr);
+    let wake: Vec<_> = unseen
+        .keyed()
+        .into_iter()
+        .filter(|key| key.starts_with("wake"))
+        .collect();
+    assert_eq!(
+        wake,
+        ["wake-process=[f]leet-ops/scripts/vm-wake"],
+        "{}",
+        unseen.stderr
+    );
+    assert!(
+        unseen.stderr.contains("hook-session-unseen"),
+        "{}",
+        unseen.stderr
     );
 
-    let _foreign = Owned(
+    let mut standalone = Owned(
         program("bash")
             .current_dir(&world.checkout)
             .arg(vm_wake)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    let mut ready = [0; 5];
+    standalone
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"ready");
+    assert_armed(copilot_turn(&world, &env, None));
+    let watch = Owned::sleep();
+    let cwd = live_claim(&world, &watch);
+    install_watch_guide(&cwd);
+    assert_armed(copilot_turn(&world, &env, Some((vm_wake, ""))));
     let unarmed = copilot_turn(&world, &env, None);
     assert_eq!(unarmed.code, 0, "{}", unarmed.stderr);
     assert!(

@@ -102,7 +102,7 @@ Use single passes on a harness that wakes only when a background command exits. 
 
 A continuous follow cannot replace the single pass. When the check reads the session's process tree and finds neither accepted waiter, it reports `lane-mail-check: wake=unarmed`. Stop a continuous follow before switching forms. Use a fresh reader directory and the same next unhandled line. If the check cannot read the relevant process evidence, it reports `lane-mail-check: wake-process=…` and continues the turn-end checks.
 
-Without a live watch claim, the home settings can name a standing service. In that case the check matches the configured pattern across the host process table and prints the configured start command when none matches. Use a pattern specific to the home, such as one that includes its absolute directory. When neither a claim nor home settings cover the session, the turn end has no wake to check.
+Without a live watch claim, Copilot checks the home settings for a waiter in its own process tree or a standing service outside the harness process trees. On other harnesses the check matches the home pattern across the host process table. Use a pattern specific to the home for a standing service, such as one that includes its absolute directory. A readable check with no match prints the configured start command. When neither a claim nor home settings cover the session, the turn end has no wake to check.
 
 Use the reader directory, link and cursor of § Reader directory, and save this follow as `[RUN_DIR]/follow.sh`:
 

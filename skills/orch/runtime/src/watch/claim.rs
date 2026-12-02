@@ -858,14 +858,23 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 /// is the cause. A follow given no number hands the session no line, so it
 /// says nothing of what was consumed and reads as line 1.
 pub(crate) fn running(pattern: &Regex) -> std::result::Result<Option<u64>, String> {
-    running_matching(|line| {
-        let matched = pattern.find(line)?;
-        let start = line[matched.end()..]
-            .split_whitespace()
-            .next()
-            .and_then(|word| word.parse().ok());
-        Some(start.unwrap_or(1))
-    })
+    running_matching(|line| matched_start(pattern, line))
+}
+
+pub(crate) fn running_in(
+    pattern: &Regex,
+    lines: impl IntoIterator<Item = (u32, CommandLine)>,
+) -> std::result::Result<Option<u64>, String> {
+    scan_waiters(lines, |line| Ok(matched_start(pattern, line)))
+}
+
+fn matched_start(pattern: &Regex, line: &str) -> Option<u64> {
+    let matched = pattern.find(line)?;
+    let start = line[matched.end()..]
+        .split_whitespace()
+        .next()
+        .and_then(|word| word.parse().ok());
+    Some(start.unwrap_or(1))
 }
 
 fn running_matching(
@@ -886,7 +895,7 @@ mod tests {
 
     #[test]
     fn no_waiter_requires_readable_candidate_arguments() {
-        let inspect = |line: &str| Ok((line == "sh waiter").then_some(9));
+        let pattern = Regex::new("[f]leet-ops/scripts/vm-wake").unwrap();
         let unreadable = || {
             (
                 7,
@@ -897,13 +906,16 @@ mod tests {
         let waiter = || {
             (
                 9,
-                CommandLine::Arguments(vec!["sh".to_owned(), "waiter".to_owned()]),
+                CommandLine::Arguments(vec![
+                    "bash".to_owned(),
+                    "skills/fleet-ops/scripts/vm-wake".to_owned(),
+                ]),
             )
         };
-        assert_eq!(scan_waiters([unrelated()], inspect), Ok(None));
-        assert!(scan_waiters([unreadable(), unrelated()], inspect).is_err());
-        assert!(scan_waiters([(7, CommandLine::Empty)], inspect).is_err());
-        assert_eq!(scan_waiters([unreadable(), waiter()], inspect), Ok(Some(9)));
+        assert_eq!(running_in(&pattern, [unrelated()]), Ok(None));
+        assert!(running_in(&pattern, [unreadable(), unrelated()]).is_err());
+        assert!(running_in(&pattern, [(7, CommandLine::Empty)]).is_err());
+        assert_eq!(running_in(&pattern, [unreadable(), waiter()]), Ok(Some(1)));
     }
 
     /// The record is read whole: a record naming another state file or no

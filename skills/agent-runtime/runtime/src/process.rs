@@ -70,7 +70,7 @@ pub(crate) const USER_HZ: u64 = 100;
 /// The fields of one `/proc/<pid>/stat` line this crate reads: the command
 /// name inside the parentheses, then, counted after them, the state (field
 /// 3), the parent pid (4), the process group (5), the foreground process
-/// group of the controlling terminal (8, `-1` without one), the CPU times in
+/// group of the controlling terminal (8, `-1` without one), the task flags (9), the CPU times in
 /// clock ticks (14 to 17: user and system, then those of the children it
 /// reaped), the start in clock ticks since boot (22) and the resident set in
 /// pages (24).
@@ -82,6 +82,7 @@ struct Stat {
     ppid: u32,
     pgrp: u32,
     tpgid: i64,
+    kernel_thread: bool,
     /// `None` where a CPU field is no whole number: only the tree reader
     /// needs them, so a line it cannot sum still answers every other read.
     cpu_ticks: Option<u64>,
@@ -100,6 +101,10 @@ fn parse_stat(stat: &str) -> Option<Stat> {
     let ppid = fields.get(1)?.parse().ok()?;
     let pgrp = fields.get(2)?.parse().ok()?;
     let tpgid = fields.get(5)?.parse().ok()?;
+    // Linux exports task->flags as field 9 in fs/proc/array.c.
+    // PF_KTHREAD is defined in include/linux/sched.h.
+    const PF_KTHREAD: u32 = 0x0020_0000;
+    let kernel_thread = fields.get(6)?.parse::<u32>().ok()? & PF_KTHREAD != 0;
     let start = fields.get(19)?;
     let cpu_ticks = fields
         .get(11..15)?
@@ -112,6 +117,7 @@ fn parse_stat(stat: &str) -> Option<Stat> {
         ppid,
         pgrp,
         tpgid,
+        kernel_thread,
         cpu_ticks,
         start: format!("ticks:{start}"),
         rss_pages,
@@ -933,12 +939,21 @@ pub fn command_line_readings() -> std::result::Result<Vec<(u32, CommandLine)>, U
     }
 }
 
-/// The command lines of the hook's session descendants. A Copilot attached
+/// Which processes can wake a hook's session.
+#[derive(Clone, Copy)]
+pub enum HookWaiters {
+    Attached,
+    AttachedOrService,
+}
+
+/// The command lines of the hook's eligible waiters. A Copilot attached
 /// shell call belongs to the CLI that runs both the command and this hook.
+/// A configured service can also run outside any harness's process tree.
 /// Failure to find that CLI leaves the scope unknown, even with a readable
 /// process table.
 pub fn hook_command_lines(
     harness: crate::harness::Harness,
+    waiters: HookWaiters,
 ) -> std::result::Result<Vec<(u32, CommandLine)>, Unreadable> {
     let rows = table()?;
     let by_pid: HashMap<_, _> = rows.iter().map(|row| (row.pid, row)).collect();
@@ -948,12 +963,14 @@ pub fn hook_command_lines(
         .ok_or(Unreadable {
             cause: "hook-session-unseen",
         })?;
-    let pids = rows.iter().filter_map(|row| {
-        (row.pid != own
-            && !is_harness(&row.name)
-            && nearest_session(&by_pid, row.pid).is_some_and(|found| found.pid == root.pid))
-        .then_some(row.pid)
-    });
+    let pids = rows
+        .iter()
+        .filter(|row| row.pid != own && !is_harness(&row.name))
+        .filter_map(|row| match nearest_session(&by_pid, row.pid) {
+            Some(found) => (found.pid == root.pid).then_some(row.pid),
+            None if matches!(waiters, HookWaiters::AttachedOrService) => Some(row.pid),
+            None => None,
+        });
     #[cfg(target_os = "linux")]
     let lines = proc_command_lines(pids);
     #[cfg(not(target_os = "linux"))]
@@ -967,12 +984,27 @@ pub fn hook_command_lines(
         })
     };
     // The process table and argv reads can straddle a child's exit.
-    // Only a PID confirmed gone may drop out of the evidence.
+    // A process confirmed gone or a kernel thread cannot supply argv.
     Ok(lines
         .filter(|(pid, line)| {
-            matches!(line, CommandLine::Arguments(_)) || !matches!(identity(*pid), Reading::Gone)
+            matches!(line, CommandLine::Arguments(_)) || may_supply_arguments(*pid)
         })
         .collect())
+}
+
+fn may_supply_arguments(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match stat_of(pid) {
+            Reading::Live(stat) => !stat.kernel_thread,
+            Reading::Gone => false,
+            Reading::Unreadable { .. } => true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        !matches!(identity(pid), Reading::Gone)
+    }
 }
 
 fn nearest_session<'a>(by_pid: &HashMap<u32, &'a Row>, mut pid: u32) -> Option<&'a Row> {
