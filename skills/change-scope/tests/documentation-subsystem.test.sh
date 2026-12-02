@@ -36,7 +36,8 @@ SETTINGS
     git -C "$rule_repo" rm -q -- "$path"
     git -C "$rule_repo" commit -q -m "remove $path"
     status=0
-    output="$("$review_depth" --repo "$rule_repo" --base "$rule_base" --head HEAD 2>/dev/null)" || status=$?
+    output="$(env -i PATH="$PATH" HOME="$SANDBOX" TMPDIR="$SANDBOX" \
+      "$review_depth" --repo "$rule_repo" --base "$rule_base" --head HEAD 2>/dev/null)" || status=$?
     assert_eq "review depth for $path" \
       "change_class=$class review_depth=$depth native_approval=unchanged exit 0" \
       "$output exit $status"
