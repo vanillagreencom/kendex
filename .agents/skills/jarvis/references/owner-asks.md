@@ -54,7 +54,7 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Slack rendering
 
-`render` walks the active and set-aside pages at one revision. It prints the reading time, counts and whole rows with the request preview, age, asker, conversation link and the status of the requested reply. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A partial reading adds a bounded `unread` array of destination, step and cause summaries. When the page walk cannot complete, the object carries only `cause`. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their counts.
+`render` walks the active and set-aside pages at one revision. It prints the reading time, counts and whole rows with the request preview, age, asker, conversation link and the status of the requested reply. A successful result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A partial reading adds a bounded `unread` array of destination, step and cause summaries. A capture limit can omit whole rows while preserving their counts. The relay displays the cause from the [unavailable response](#receipts-and-later).
 
 ## Reply and Done
 
@@ -87,6 +87,6 @@ Later changes only main-owned visibility until the main clock reaches `until`. T
 
 A complete read owns page membership. When it omits a resolved row, the main drops that row's checking or snooze state. Failed or incomplete reads preserve action state and report the cause.
 
-List and action failures return `{v:1,kind:"unavailable",cause:string}` and a nonzero exit. A transport timeout or missing receipt proves neither acceptance nor refusal.
+When the owner-ask operation handles a list, render or action failure, it prints one JSON object with `v:1`, `kind:"unavailable"` and a string `cause`, then exits with status 1. A transport timeout or missing receipt proves neither acceptance nor refusal.
 
 - Retain the request identity until an identical retry returns its receipt.
