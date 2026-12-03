@@ -385,17 +385,20 @@ take_claim() {
 change_claim() {
   local next="$1" mirror=0
   owns_claim || refuse build-lost "key=$key path=$owner"
-  ln -s -- "$next" "$guard/claim" || refuse cache-unwritable "path=$owner"
+  ln -s -- "$next" "$guard/claim" ||
+    refuse cache-unwritable "path=$guard/claim" "operation=ln"
   if [ "$(readlink -- "$lock" 2>/dev/null)" = "$build_claim" ]; then
-    ln -s -- "$next" "$guard/mirror" && mv -f -- "$guard/mirror" "$lock" ||
-      refuse cache-unwritable "path=$lock"
+    ln -s -- "$next" "$guard/mirror" ||
+      refuse cache-unwritable "path=$guard/mirror" "operation=ln"
+    mv -f -- "$guard/mirror" "$lock" ||
+      refuse cache-unwritable "path=$lock" "operation=mv"
     mirror=1
   fi
   if ! mv -f -- "$guard/claim" "$owner"; then
     if [ "$mirror" -eq 1 ] && [ "$(readlink -- "$lock" 2>/dev/null)" = "$next" ]; then
       rm -f -- "$lock" || :
     fi
-    refuse cache-unwritable "path=$owner"
+    refuse cache-unwritable "path=$owner" "operation=mv"
   fi
 }
 
@@ -661,17 +664,25 @@ if [ "$detach" -eq 1 ]; then
     set -m
     (
       trap '' HUP
+      # The launcher owns and cleans staging until the claim handoff succeeds.
+      attempts=0
+      until [ -f "$scratch/start" ]; do
+        [ -d "$scratch" ] && [ "$attempts" -lt 100 ] || exit 1
+        attempts=$((attempts + 1))
+        sleep 0.1
+      done
       me="$(exec sh -c 'echo "$PPID"')"
+      build_claim="$start $cap $me"
       trap clean_build EXIT
-      next="$start $cap $me"
-      if ! with_claim_update "$guard" change_claim "$next"; then
-        record_failure build-failed
-        exit 1
-      fi
-      build_claim="$next"
       detached_build
     ) </dev/null >&3 2>&1 3>&- &
+    worker=$!
     set +m
+    next="$start $cap $worker"
+    with_claim_update "$guard" change_claim "$next" || exit $?
+    build_claim="$next"
+    kill -0 "$worker" 2>/dev/null || refuse build-lost "key=$key path=$owner"
+    : >"$scratch/start" || refuse cache-unwritable "path=$scratch/start" "operation=write"
     trap - EXIT
     exec 3>&-
     answer runtime-building "key=$key" "log=$log"

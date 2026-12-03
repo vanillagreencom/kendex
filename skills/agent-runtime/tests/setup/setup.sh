@@ -112,7 +112,8 @@ export FAKE_CARGO_LOG="$TMP_ROOT/cargo.log"
 REAL_MKDIR="$(command -v mkdir)"
 REAL_RM="$(command -v rm)"
 REAL_MV="$(command -v mv)"
-export REAL_MKDIR REAL_RM REAL_MV
+REAL_LN="$(command -v ln)"
+export REAL_MKDIR REAL_RM REAL_MV REAL_LN
 cat >"$TMP_ROOT/bin/mkdir" <<'SHIM'
 #!/bin/sh
 status=0
@@ -147,7 +148,19 @@ if [ "${SETUP_DENY_HANDOFF:-0}" -eq 1 ] && [ "$#" -eq 4 ] && [ "${4##*/}" = .own
 fi
 exec "$REAL_MV" "$@"
 SHIM
-chmod 755 "$TMP_ROOT/bin/mkdir" "$TMP_ROOT/bin/rm" "$TMP_ROOT/bin/mv"
+cat >"$TMP_ROOT/bin/ln" <<'SHIM'
+#!/bin/sh
+case "${4:-}" in
+  *.lock.update/claim)
+    if [ "${SETUP_DENY_CLAIM_LINK:-0}" -eq 1 ]; then
+      printf '%s\n' 'fixture: cannot create staged claim' >&2
+      exit 1
+    fi
+    ;;
+esac
+exec "$REAL_LN" "$@"
+SHIM
+chmod 755 "$TMP_ROOT/bin/mkdir" "$TMP_ROOT/bin/rm" "$TMP_ROOT/bin/mv" "$TMP_ROOT/bin/ln"
 
 run() { # CACHE CMD ARGS... — stdout to $OUT, stderr to $ERR, status to $RC
   local cache="$1"
@@ -300,7 +313,7 @@ assert_eq "$OUT" 'fake-binary argv=inspect --record r.json' 'wrapper hands every
 # A PATH holding every tool the wrapper and the setup read but cargo.
 NOCARGO="$TMP_ROOT/no-cargo-bin"
 mkdir -p "$NOCARGO"
-for tool in awk bash cat chmod cut date find ln mkdir mv readlink rm rmdir sh sha256sum shasum sort tr wc; do
+for tool in awk bash cat chmod cut date find ln mkdir mktemp mv readlink rm rmdir sh sha256sum shasum sleep sort tr wc; do
   if found="$(command -v "$tool")"; then ln -s "$found" "$NOCARGO/$tool"; fi
 done
 before="$(calls)"
@@ -806,15 +819,38 @@ fi
 DC="$TMP_ROOT/cache-start-handoff-denied"
 CLAIM="$DC/build/agent-runtime/$KEY"
 SETUP_DENY_HANDOFF=1 run "$DC" "$SETUP" --detach
-assert_eq "$RC|$OUT" "0|$(building_line "$DC")" 'detach: the handoff failure occurs after startup answers'
-until_gone "$CLAIM/.owner" || fail 'detach: a failed handoff releases its private claim'
-assert_eq "$(cat "$CLAIM.failed")" build-failed 'detach: a failed handoff records its terminal cause'
-assert_contains "$(cat "$CLAIM.log")" "agent-runtime-setup: cache-unwritable path=$CLAIM/.owner" \
-  'detach: a failed handoff records the failed owner update'
-if [ -L "$CLAIM.lock" ]; then
-  fail 'detach: a failed handoff rolls back its mirrored claim'
+assert_eq "$RC|$OUT" '1|' 'detach: an owner replacement failure refuses before announcing a build'
+assert_contains "$ERR" "agent-runtime-setup: cache-unwritable path=$CLAIM/.owner operation=mv" \
+  'detach: a failed handoff identifies the owner replacement'
+if [ -L "$CLAIM.lock" ] || [ -L "$CLAIM/.owner" ] || [ -f "$CLAIM.failed" ]; then
+  fail 'detach: a synchronous handoff refusal releases both claims and records no new failure'
 else
-  pass 'detach: a failed handoff rolls back its mirrored claim'
+  pass 'detach: a synchronous handoff refusal releases both claims and records no new failure'
+fi
+
+DC="$TMP_ROOT/cache-start-fetch-only-handoff-denied"
+CLAIM="$DC/build/agent-runtime/$KEY"
+mkdir -p "${CLAIM%/*}"
+printf 'build-failed\n' >"$CLAIM.failed"
+printf 'previous Cargo error\n\n' >"$CLAIM.log"
+cp "$CLAIM.failed" "$TMP_ROOT/prior.failed"
+cp "$CLAIM.log" "$TMP_ROOT/prior.log"
+PATH="$NOCARGO" SETUP_DENY_CLAIM_LINK=1 run "$DC" "$SETUP" --detach --fetch --retry-build
+assert_eq "$RC|$OUT" '1|' 'detach: a fetch-only staging failure refuses before announcing a build'
+assert_contains "$ERR" "agent-runtime-setup: cache-unwritable path=$CLAIM.lock.update/claim operation=ln" \
+  'detach: a fetch-only handoff refusal identifies the failed staging link'
+PATH="$NOCARGO" SETUP_DENY_CLAIM_LINK=1 run "$DC" bash -euc '
+  . "$1"
+  agent_runtime_wait_read "$2" "$3" "$4" agent-runtime
+' -- "$PKG/scripts/lib/key.sh" "$DC/bin/agent-runtime-$KEY" "$SETUP" "$PKG/runtime"
+assert_eq "$RC|$OUT" '69|' 'exact-key reader reports the refused fetch-only handoff'
+assert_contains "$ERR" "setup detail: agent-runtime-setup: cache-unwritable path=$CLAIM.lock.update/claim operation=ln" \
+  'exact-key reader relays the new startup error'
+if cmp -s "$CLAIM.failed" "$TMP_ROOT/prior.failed" && cmp -s "$CLAIM.log" "$TMP_ROOT/prior.log" &&
+  [ ! -L "$CLAIM.lock" ] && [ ! -L "$CLAIM/.owner" ]; then
+  pass 'detach: a refused fetch-only handoff keeps the previous records and releases both claims'
+else
+  fail 'detach: a refused fetch-only handoff keeps the previous records and releases both claims'
 fi
 
 # A failed build holds a mailbox once per root and cause, then passes; it is
