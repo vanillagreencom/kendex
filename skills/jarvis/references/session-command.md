@@ -174,7 +174,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
 ### Worker task route
 
 - On a worker-enabled host, pass `--worker ROW` to select that provider inventory row. The shipped SSH provider currently refuses worker task requests before connecting.
-- A worker launch acknowledges the recorded process group. Verify native harness readiness separately.
+- A worker launch can report `starting` after the sandbox monitor starts. That state leaves workload entry unconfirmed. Status returns the recorded startup refusal or the workload's verified outcome when the provider has it. Verify native harness readiness separately.
 - The managed controller keeps the task record and result destination. The worker receives the task file, each named input file, and the requested harness, model and effort. The provider gives it an assignment-owned working directory. `--cwd`, `--browser`, `--account` and `--short` require the desktop route.
 - The result destination requires an existing controller directory. The task command writes the result returned for its recorded assignment to that destination. A result needs a successful worker exit. An unread or mismatched provider reply leaves the task unresolved.
 - Use `task status` and `task complete` with the task id. Use `task cancel` to stop and release a worker assignment. Status reports `cancelling` until the bound provider acknowledges close. It reports the provider's current reading in `worker_observation`. Retry cancellation with the same id after an unconfirmed close. Status and cleanup use the worker route recorded at launch.

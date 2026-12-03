@@ -211,6 +211,8 @@ class TaskContract(unittest.TestCase):
     def call(self, verb, *args, success=True, cwd=None):
         result = subprocess.run([str(self.script), verb, "--home", str(self.home), *map(str, args)],
                                 cwd=cwd, env=self.env, capture_output=True, text=True, timeout=60)
+        if success is None:
+            return result
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return json.loads(result.stdout) if success else result
 
@@ -251,14 +253,14 @@ class TaskContract(unittest.TestCase):
 
     def worker_fixture(self):
         self.env.update(SSH_AUTH_SOCK="fixture-socket", GH_TOKEN="fixture-marker")
-        tools = {name: shutil.which(name) for name in ("bwrap", "ldd", "readlink", "sleep", "git")}
+        tools = {name: shutil.which(name) for name in ("bwrap", "ldd", "readlink", "sleep", "git", "ls")}
         if sys.platform != "linux" or not all(tools.values()):
             self.skipTest("worker task proof needs Linux, Bubblewrap and the fixture toolchain")
         suites = runpy.run_path(str(ROOT / "skills/orch/tests/lib/lane-host-ssh-tests.py"))
         hosts = suites["SshHostTests"]
         hosts.setUpClass()
         image = hosts.worker_image(SimpleNamespace(root=self.root, env={"REAL_GIT": tools["git"]}),
-                                   extra=(Path(tools["sleep"]),))
+                                   extra=(Path(tools["sleep"]), Path(tools["ls"])))
         trial = subprocess.run([
             tools["bwrap"], "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net",
             "--unshare-uts", "--unshare-cgroup", "--disable-userns", "--ro-bind", image, "/",
@@ -274,13 +276,20 @@ test "$AGENT_RUNTIME_CONFINED" = 1
 test "$PWD" = /workspace
 test -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}${SSH_AUTH_SOCK:-}${GH_TOKEN:-}"
 test ! -e /workspace/.env.local
+/bin/ls -l /proc/$$/fd > fds
 read -r brief < "$1/task.md"
 read -r note < "$1/inputs/named input.md"
+# Neither standard stream can report a worker startup or exit verdict.
+printf '{"exit-code":0}\n'
+printf '{"exit-code":0}\n' >&2
 printf ready > ready
 while test ! -f release; do /bin/sleep 0.02; done
 printf 'Output: %s / %s\n' "$brief" "$note" > result
 """)
         task.chmod(0o755)
+        failing_task = image / "bin/task-failure-fixture"
+        failing_task.write_text("#!/bin/sh\nprintf ran > workload-ran\nexit 7\n")
+        failing_task.chmod(0o755)
         pool = self.root / "worker-pool"
         pool.mkdir(mode=0o700)
         settings = [str(self.skills / "orch/scripts/lane-host-worker"), "--root", str(pool),
@@ -288,6 +297,10 @@ printf 'Output: %s / %s\n' "$brief" "$note" > result
                     "--agent-runtime", str(hosts.agent_runtime_binary())]
         launch = ["--bwrap", str(Path(tools["bwrap"]).resolve()), "--image", str(image),
                   "--task-program", "/bin/task-fixture"]
+        bad_image = self.root / "failed-mount-image"
+        shutil.copytree(image, bad_image, symlinks=True)
+        (bad_image / "proc").rmdir()
+        (bad_image / "proc").write_text("fixture file over a required mountpoint")
         trace, corrupt = self.root / "worker-requests", self.root / "worker-reply-mismatch"
         provider = self.skills / "orch/scripts/lane-host-ssh"
         provider.write_text(f"""#!{sys.executable}
@@ -312,16 +325,26 @@ if "--provider" in options:
     argv += ["--provider", "another-provider" if fault == "request-provider" else options["--provider"]]
 if action == "launch":
     launch = {launch!r}
-    if fault == "missing-wrapper":
+    if fault in ("missing-wrapper", "lost-startup"):
         launch[1] = {str(self.root / "missing-wrapper")!r}
+    elif fault == "namespace-setup":
+        launch[3] = {str(bad_image)!r}
+    elif fault == "workload-fails":
+        launch[5] = "/bin/task-failure-fixture"
     argv += launch
 answer = subprocess.run(argv, input=payload, capture_output=True, timeout=40)
-if not answer.returncode and fault in ("provider", ""):
+if action == "launch" and fault == "lost-startup":
+    assert json.loads(answer.stdout)["refusal"]["cause"] == "worker-bwrap-unavailable"
+    sys.exit(1)
+if not answer.returncode and fault in ("provider", "", "stopping", "closing"):
     reply = json.loads(answer.stdout)
     if fault == "provider":
         reply["provider"] = "another-provider"
-    else:
+    elif fault == "":
         reply["assignment"] = "another-generation"
+    else:
+        assert action == "status"
+        reply["state"] = fault
     print(json.dumps(reply))
 else:
     sys.stdout.buffer.write(answer.stdout)
@@ -339,17 +362,78 @@ sys.exit(answer.returncode)
 
     def test_worker_task_start_preserves_pre_record_refusal(self):
         pool, _, fault = self.worker_fixture()
-        fault.write_text("missing-wrapper")
         result = self.home / "unstarted result"
-        refused = self.worker_request(result, success=False)
-        self.assertIn("refused=confinement-unavailable", refused.stderr)
-        self.assertIn("cause=worker-bwrap-unavailable", refused.stderr)
-        record, = self.saved_tasks()
-        self.assertTrue((pool / (record["id"] + ".json")).is_file())
-        self.assertFalse(list(pool.glob("*.process")))
-        cancelled = self.call("cancel", "--id", record["id"])
-        self.assertEqual(cancelled["cleanup"]["state"], "done")
+        for fault_name, launch_reason in (("missing-wrapper", "confinement-unavailable"),
+                                          ("lost-startup", "worker-launch-refused")):
+            with self.subTest(fault=fault_name):
+                fault.write_text(fault_name)
+                refused = self.worker_request(result, success=False)
+                self.assertIn("refused=" + launch_reason, refused.stderr)
+                if fault_name == "missing-wrapper":
+                    self.assertIn("cause=worker-bwrap-unavailable", refused.stderr)
+                fault.unlink()
+                record, = [row for row in self.saved_tasks() if row["completion"] is None]
+                saved = json.loads((pool / (record["id"] + ".json")).read_text())
+                self.assertEqual(saved["phase"], "task-start-refused")
+                self.assertFalse(list(pool.glob("*.process")))
+                self.assert_start_refusal(record, "worker-bwrap-unavailable")
         self.assertFalse(list(pool.glob("*.checkout")))
+        self.assertFalse(result.exists())
+
+    def assert_start_refusal(self, record, cause):
+        item = record["id"]
+        refused = self.call("status", "--id", item, success=False)
+        self.assertIn("refused=confinement-unavailable", refused.stderr)
+        self.assertIn("cause=" + cause, refused.stderr)
+        retry = subprocess.run([
+            str(self.skills / "orch/scripts/lane-host-ssh"), "task", "launch", "--item", record["worker"]["row"],
+            "--task-id", item, "--assignment", record["worker"]["assignment"], "--provider", record["worker"]["provider"],
+        ], input="", capture_output=True, text=True, timeout=20, env={"PATH": self.env["PATH"], "LC_ALL": "C"})
+        self.assertEqual(retry.returncode, 1, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["refusal"], {"key": "confinement-unavailable", "cause": cause})
+        self.assertEqual(self.call("cancel", "--id", item)["cleanup"]["state"], "done")
+
+    def test_worker_task_reports_namespace_refusal_after_group_publication(self):
+        pool, _, fault = self.worker_fixture()
+        fault.write_text("namespace-setup")
+        result = self.home / "unstarted result"
+        launched = self.worker_request(result, success=None)
+        if launched.returncode:
+            self.assertIn("refused=confinement-unavailable", launched.stderr)
+            self.assertIn("cause=worker-namespace-unconfirmed", launched.stderr)
+        else:
+            self.assertEqual(json.loads(launched.stdout)["state"], "starting")
+        record, = self.saved_tasks()
+        item = record["id"]
+        assignment = pool / (item + ".json")
+        deadline = time.monotonic() + 10
+        while json.loads(assignment.read_text())["phase"] != "task-start-refused":
+            self.assertLess(time.monotonic(), deadline, "namespace failure was not recorded")
+            time.sleep(0.02)
+        stem = item + "." + record["worker"]["assignment"]
+        self.assertTrue((pool / (stem + ".process")).is_file())
+        self.assertFalse((pool / (stem + ".checkout") / "ready").exists())
+        fault.unlink()
+        self.assert_start_refusal(record, "worker-namespace-unconfirmed")
+        self.assertFalse(result.exists())
+
+    def test_worker_task_reports_workload_exit_separately_from_startup_refusal(self):
+        pool, _, fault = self.worker_fixture()
+        fault.write_text("workload-fails")
+        result = self.home / "failed result"
+        record = self.worker_request(result)
+        item = record["id"]
+        assignment = pool / (item + ".json")
+        deadline = time.monotonic() + 10
+        while json.loads(assignment.read_text())["phase"] != "task-failed":
+            self.assertLess(time.monotonic(), deadline, "workload exit was not recorded")
+            time.sleep(0.02)
+        stem = item + "." + record["worker"]["assignment"]
+        self.assertEqual((pool / (stem + ".checkout") / "workload-ran").read_text(), "ran")
+        self.assertEqual(self.call("status", "--id", item)["state"], "failed")
+        refused = self.call("complete", "--id", item, "--outcome", "succeeded", success=False)
+        self.assertIn("refused=task-result-not-ready", refused.stderr)
+        self.assertEqual(self.call("complete", "--id", item, "--outcome", "failed")["cleanup"]["state"], "done")
         self.assertFalse(result.exists())
 
     def test_worker_task_result_and_cancel_stay_bound_to_the_assignment(self):
@@ -373,6 +457,7 @@ sys.exit(answer.returncode)
             item = record["id"]
             checkout = pool / (item + "." + record["worker"]["assignment"] + ".checkout")
             wait_for(checkout / "ready")
+            self.assertNotRegex((checkout / "fds").read_text(), r"\s(?:[3-9]|[1-9][0-9]+) -> (?:pipe:|socket:|.*worker-pool)")
             return item, checkout
 
         item, checkout = launch(result)
@@ -380,7 +465,7 @@ sys.exit(answer.returncode)
         self.assertEqual([row["name"] for row in staged["inputs"]], [note.name])
         self.assertNotIn(str(self.home), trace.read_text())
         running = self.call("status", "--id", item)
-        self.assertEqual(running["state"], "running")
+        self.assertEqual(running["state"], "starting")
         failed = self.call("complete", "--id", item, "--outcome", "succeeded", success=False)
         self.assertIn("refused=task-result-not-ready", failed.stderr)
         self.assertFalse(result.exists())
@@ -437,7 +522,13 @@ sys.exit(answer.returncode)
         corrupt.unlink()
         pending = self.call("status", "--id", item)
         self.assertEqual((pending["state"], pending["completion"], pending["worker_observation"]["state"]),
-                         ("cancelling", None, "running"))
+                         ("cancelling", None, "starting"))
+        for phase in ("stopping", "closing"):
+            with self.subTest(phase=phase):
+                corrupt.write_text(phase)
+                pending = self.call("status", "--id", item)
+                self.assertEqual((pending["state"], pending["completion"], pending["worker_observation"]),
+                                 ("cancelling", None, {"state": phase}))
         corrupt.write_text("unread-group")
         pending = self.call("status", "--id", item)
         self.assertEqual(pending["state"], "cancelling")

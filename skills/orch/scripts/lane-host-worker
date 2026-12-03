@@ -20,11 +20,14 @@ import time
 TASK_LIMIT = 1024 * 1024
 TASK_START_WAIT = 10
 STARTUP_REPLY_LIMIT = 8192
+TASK_STARTING = {"task-launching", "task"}
+TASK_PHASES = TASK_STARTING | {"task-start-refused", "task-succeeded", "task-failed"}
 RUNTIME_REFUSALS = {
     "confinement-unavailable", "exec-failed", "group-live", "group-shared", "group-unmade",
     "group-unread", "io-failed", "json-invalid", "process-failed", "record-shape",
-    "worker-checkout-path", "worker-image-path", "worker-record-path", "worker-view-arguments",
+    "worker-checkout-path", "worker-image-path", "worker-record-path", "worker-status-pipe", "worker-view-arguments",
 }
+TASK_START_REFUSALS = RUNTIME_REFUSALS | {"task-start-failed", "checkout-missing", "checkout-untrusted", "record-untrusted"}
 
 
 class Refusal(Exception):
@@ -97,6 +100,18 @@ def runtime_refusal(reply, fallback):
     return Refusal(fallback)
 
 
+def status_frame(pipe):
+    line = pipe.readline(STARTUP_REPLY_LIMIT + 1)
+    if line.endswith(b"\n") and len(line) <= STARTUP_REPLY_LIMIT:
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            return {}
+        if isinstance(frame, dict):
+            return frame
+    return {}
+
+
 class Assignment:
     def __init__(self, args, root_fd):
         self.root = args.root
@@ -117,6 +132,7 @@ class Assignment:
             self.binding["kind"] = "task"
 
     def phase(self):
+        self.startup_refusal = None
         if not self.private_file(self.record):
             return None
         try:
@@ -126,10 +142,17 @@ class Assignment:
         if not isinstance(record, dict):
             raise Refusal("assignment-unreadable")
         phase = record.pop("phase", None)
+        refusal = record.pop("refusal", None)
         if record != self.binding:
             raise Refusal("assignment-mismatch")
-        if phase not in ("preparing", "prepared", "task", "task-succeeded", "task-failed",
-                         "stopping", "stopped", "closing"):
+        if not isinstance(phase, str) or phase not in TASK_PHASES | {"preparing", "prepared", "stopping", "stopped", "closing"}:
+            raise Refusal("assignment-unreadable")
+        if phase == "task-start-refused":
+            key = refusal.get("key") if isinstance(refusal, dict) else None
+            if not isinstance(key, str) or key not in TASK_START_REFUSALS:
+                raise Refusal("assignment-unreadable")
+            self.startup_refusal = Refusal(key, refusal.get("cause"))
+        elif refusal is not None:
             raise Refusal("assignment-unreadable")
         return phase
 
@@ -147,11 +170,14 @@ class Assignment:
             raise Refusal("record-untrusted")
         return True
 
-    def write_phase(self, phase):
+    def write_phase(self, phase, refusal=None):
+        data = {**self.binding, "phase": phase}
+        if refusal is not None:
+            data["refusal"] = refusal.reply()
         with tempfile.NamedTemporaryFile(mode="w", dir=self.root, prefix=".assignment-", delete=False) as stream:
             staged = Path(stream.name)
             try:
-                json.dump({**self.binding, "phase": phase}, stream)
+                json.dump(data, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
                 os.replace(staged, self.record)
@@ -196,7 +222,7 @@ class Assignment:
             if not self.checkout_exists():
                 raise Refusal("checkout-missing")
             return "prepared"
-        if phase in ("task", "task-succeeded", "task-failed", "stopping", "stopped", "closing"):
+        if phase in TASK_PHASES | {"stopping", "stopped", "closing"}:
             raise Refusal(f"assignment-{phase}")
         if phase is None:
             if metadata(self.checkout) is not None or metadata(self.process) is not None:
@@ -230,30 +256,39 @@ class Assignment:
         raise runtime_refusal(reply, failure)
 
     def status(self, phase):
+        if phase == "task-start-refused":
+            raise self.startup_refusal
         if phase == "task-succeeded":
             return "stopped"
         if phase == "task-failed":
             return "failed"
-        if phase not in ("prepared", "task"):
+        if phase not in TASK_STARTING | {"prepared"}:
             return phase or "absent"
         if not self.private_file(self.process):
-            if phase == "task":
+            if phase in TASK_STARTING:
                 raise Refusal("task-start-unconfirmed")
             return "prepared" if self.checkout_exists() else "checkout-missing"
         result = self.process_result("group")
         reading = result.get("reading")
+        if phase in TASK_STARTING and reading in ("live", "gone"):
+            # Neither the group record nor the monitor's child-pid frame
+            # says the sandbox executed its workload. Await the exit frame.
+            return "starting"
         if reading == "live":
             return "running"
         if reading == "gone":
             return "stopped"
         raise Refusal("process-group-unconfirmed", result.get("cause") if reading == "unreadable" else None)
 
-    def workload(self, bwrap, image, command):
+    def workload(self, bwrap, image, command, status_fd=None):
         if not self.checkout_exists():
             raise Refusal("checkout-missing")
         self.private_file(self.process)
-        return [self.runtime, "process", "lead", "--file", self.process,
-                "--worker-view", bwrap, image, self.checkout, "--", *command]
+        argv = [self.runtime, "process", "lead", "--file", self.process,
+                "--worker-view", bwrap, image, self.checkout]
+        if status_fd is not None:
+            argv.extend(("--worker-status-fd", str(status_fd)))
+        return [*argv, "--", *command]
 
     def exec(self, phase, bwrap, image, command):
         if phase != "prepared":
@@ -268,10 +303,10 @@ class Assignment:
         os.execve(self.runtime, argv, installed_environment())
 
     def task_launch(self, phase, args):
-        request, files = read_task()
-        if phase in ("task", "task-succeeded", "task-failed"):
-            # The process record is the acknowledgment for this generation.
+        if phase in TASK_PHASES:
+            # Replay the assignment's durable outcome without starting again.
             return self.status(phase)
+        request, files = read_task()
         image = args.image.resolve(strict=True)
         launcher = (image / args.task_program.relative_to("/")).resolve(strict=True)
         replaced = ("dev", "proc", "run", "tmp", "workspace")
@@ -290,69 +325,108 @@ class Assignment:
                 (incoming / name).write_bytes(content)
             (incoming / "request.json").write_text(json.dumps(request), encoding="utf-8")
             incoming.rename(stage)
-        self.write_phase("task")
-        argv = self.workload(args.bwrap, args.image, [args.task_program, "/workspace/task"])
-        with tempfile.TemporaryFile(dir=self.root) as refusal:
-            self.start_task(argv, refusal.fileno())
-            deadline = time.monotonic() + TASK_START_WAIT
-            while not self.private_file(self.process):
-                failure = os.pread(refusal.fileno(), STARTUP_REPLY_LIMIT, 0)
-                if failure:
-                    reply = json.loads(failure)
-                    raise Refusal(reply["key"], reply["cause"])
-                if time.monotonic() >= deadline:
-                    raise Refusal("task-start-unconfirmed")
+        self.write_phase("task-launching")
+        try:
+            self.start_task(args)
+        except OSError as error:
+            refusal = Refusal("task-start-failed", type(error).__name__)
+            self.write_phase("task-start-refused", refusal)
+            raise refusal from None
+        # Flushing the inherited lease is the runtime's responsibility. The
+        # launch request waits on a separate descriptor of the same root.
+        lease = self.root_fd
+        self.root_fd = self.open_provider_root()
+        os.close(lease)
+        deadline = time.monotonic() + TASK_START_WAIT
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(self.root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
                 time.sleep(0.02)
-        return self.status("task")
+                continue
+            try:
+                phase = self.phase()
+                if phase != "task-launching":
+                    return self.status(phase)
+            finally:
+                fcntl.flock(self.root_fd, fcntl.LOCK_UN)
+            time.sleep(0.02)
+        raise Refusal("task-start-unconfirmed")
 
-    def start_task(self, argv, refusal_fd):
+    def open_provider_root(self):
+        return os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.root_fd)
+
+    def start_task(self, args):
         # The supervisor remains Bubblewrap's parent after this request
         # returns. Only agent-runtime records and stops the workload group.
         if os.fork():
             return
         try:
-            exit_code = self.supervise_task(argv, refusal_fd)
-            os.close(refusal_fd)
-            self.record_task_exit(exit_code)
+            self.supervise_task(args)
         finally:
             os._exit(0)
 
-    def supervise_task(self, argv, refusal_fd):
+    def supervise_task(self, args):
+        lease = self.root_fd
+        self.root_fd = self.open_provider_root()
         try:
-            try:
-                os.setsid()
-                with open(os.devnull, "r+b") as null:
-                    for fd in (0, 1, 2):
-                        os.dup2(null.fileno(), fd)
-                child = subprocess.Popen(argv, cwd=self.root, env=installed_environment(), stdout=subprocess.PIPE,
-                                         pass_fds=(self.root_fd,))
-            finally:
-                os.close(self.root_fd)
+            child, read_fd = self.task_monitor(args, lease)
+            with child, os.fdopen(read_fd, "rb") as pipe:
+                self.record_task_result(pipe)
         except OSError as error:
-            failure = Refusal("task-start-failed", type(error).__name__)
-            os.pwrite(refusal_fd, json.dumps(failure.reply()).encode(), 0)
-            return 1
-        with child, child.stdout as output, open(os.devnull, "wb") as discard:
-            startup = output.read(STARTUP_REPLY_LIMIT)
-            shutil.copyfileobj(output, discard)
-        if not self.private_file(self.process):
-            failure = runtime_refusal(runtime_reply(startup), "task-start-failed")
-            os.pwrite(refusal_fd, json.dumps(failure.reply()).encode(), 0)
-            return child.returncode or 1
-        return child.returncode
+            self.record_task_phase("task-start-refused", Refusal("task-start-failed", type(error).__name__))
+        except Refusal as error:
+            if error.key in TASK_START_REFUSALS:
+                self.record_task_phase("task-start-refused", error)
 
-    def record_task_exit(self, exit_code):
-        self.root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    def task_monitor(self, args, lease):
         try:
-            fcntl.flock(self.root_fd, fcntl.LOCK_EX)
+            os.setsid()
+            with open(os.devnull, "r+b") as null:
+                for fd in (0, 1, 2):
+                    os.dup2(null.fileno(), fd)
+            read_fd, write_fd = os.pipe()
+            try:
+                argv = self.workload(args.bwrap, args.image, [args.task_program, "/workspace/task"], write_fd)
+                child = subprocess.Popen(argv, cwd=self.root, env=installed_environment(), pass_fds=(lease, write_fd))
+            except BaseException:
+                os.close(read_fd)
+                raise
+            finally:
+                os.close(write_fd)
+            return child, read_fd
+        finally:
+            os.close(lease)
+
+    def record_task_result(self, pipe):
+        first = status_frame(pipe)
+        if first.get("protocol") == "agent-runtime-v1":
+            failure = runtime_refusal(first, "task-start-failed")
+        else:
+            pid = first.get("child-pid")
+            if type(pid) is int and pid > 0:
+                self.record_task_phase("task")
+                final = status_frame(pipe)
+                exit_code = final.get("exit-code")
+                if final.keys() == {"exit-code"} and type(exit_code) is int and 0 <= exit_code <= 255:
+                    self.record_task_phase("task-succeeded" if exit_code == 0 else "task-failed")
+                    return
+            failure = Refusal("confinement-unavailable", "worker-namespace-unconfirmed")
+        self.record_task_phase("task-start-refused", failure)
+
+    def record_task_phase(self, phase, refusal=None):
+        fcntl.flock(self.root_fd, fcntl.LOCK_EX)
+        try:
             # A concurrent close owns teardown and may already have
             # released the record. Never give an ended generation new state.
-            if self.phase() == "task":
-                self.write_phase("task-succeeded" if exit_code == 0 else "task-failed")
+            if self.phase() in TASK_STARTING:
+                self.write_phase(phase, refusal)
         finally:
-            os.close(self.root_fd)
+            fcntl.flock(self.root_fd, fcntl.LOCK_UN)
 
     def task_result(self, phase):
+        if phase == "task-start-refused":
+            raise self.startup_refusal
         if phase != "task-succeeded":
             raise Refusal("task-result-not-ready")
         if not self.checkout_exists():
@@ -494,6 +568,7 @@ def operate(args, command, has_boundary):
         raise Refusal("worker-root-untrusted")
     os.umask(0o077)
     root_fd = os.open(args.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    assignment = None
     try:
         root = os.fstat(root_fd)
         if root.st_uid != args.uid or stat.S_IMODE(root.st_mode) != 0o700:
@@ -532,7 +607,7 @@ def operate(args, command, has_boundary):
         print(json.dumps({"state": state, "item": assignment.item, "assignment": assignment.generation,
                           "checkout": str(assignment.checkout), "process": str(assignment.process)}))
     finally:
-        os.close(root_fd)
+        os.close(assignment.root_fd if assignment else root_fd)
 
 
 if __name__ == "__main__":

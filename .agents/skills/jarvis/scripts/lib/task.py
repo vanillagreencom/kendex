@@ -25,7 +25,7 @@ SERVER_ENDED = {"server-gone", "server-replaced"}
 # owner's screen, so it keeps the ones its caller holds.
 DESKTOP_DISPLAY = ("WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")
 WORKER_PROVIDER = SKILLS / "orch/scripts/lane-host-ssh"
-WORKER_PROCESS_STATES = {"running", "stopped", "failed"}
+WORKER_PROCESS_STATES = {"starting", "running", "stopped", "failed"}
 WORKER_LAUNCH_STATES = WORKER_PROCESS_STATES | {"preparing", "prepared"}
 WORKER_CANCEL_STATES = WORKER_LAUNCH_STATES | {"stopping", "closing", "absent"}
 
@@ -210,7 +210,7 @@ class Task(Session):
             record["worker"]["provider"] = observed["provider"]
             self.write(record)
             started = self.worker_call(record, "launch", payload)
-            if started["state"] not in ("running", "stopped"):
+            if started["state"] not in WORKER_PROCESS_STATES:
                 raise Refusal("worker-identity-unread")
             record.update(state=started["state"], launched_at=time.time())
             self.write(record)
