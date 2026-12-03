@@ -1265,10 +1265,11 @@ sys.exit(task.main())
             ("complete-teardown", "task.py", (('            if not record["cleanup"]:\n', "            if False:\n"),),
              "test_complete_closes_the_task_s_window_and_browser"),
             ("complete-retry", "task.py", (
-                ('            record = self.read()\n            if record["completion"] is None:\n                if outcome',
-                 '            record = self.read()\n            fresh = record["completion"] is None\n'
-                 '            if record["completion"] is None:\n                if outcome'),
-                ('            if not record["cleanup"]:\n', '            if not record["cleanup"] and fresh:\n')),
+                ('                return self.finish_worker(record, outcome)\n            if record["completion"] is None:',
+                 '                return self.finish_worker(record, outcome)\n'
+                 '            first_completion = record["completion"] is None\n'
+                 '            if record["completion"] is None:'),
+                ('            if not record["cleanup"]:\n', '            if not record["cleanup"] and first_completion:\n')),
              "test_an_unconfirmed_close_keeps_the_cleanup_pending"),
             ("browser-endpoint", "task.py", (('env["JARVIS_BROWSER_PORT"] = "0"',
                 'env["JARVIS_BROWSER_PORT"] = "9222"'),), "test_launch_contract"),

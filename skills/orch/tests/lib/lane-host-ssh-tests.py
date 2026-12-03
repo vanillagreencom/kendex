@@ -4346,11 +4346,15 @@ fi
 
     def test_control_inventory_guard(self):
         original = self.script.read_text()
-        fragment = 'if len({r["item"] for r in rows}) != len(rows) or len({(r["target"], r["clone"]) for r in rows}) != len(rows):'
+        fragment = ('if len({r["item"] for r in rows}) != len(rows) '
+                    'or len({(r["target"], r["clone"]) for r in static}) != len(static):')
         self.assertEqual(original.count(fragment), 1)
+        self.assertFalse(self.script.is_symlink())
         self.script.write_text(original.replace(fragment, 'if False:'))
         self.inventory.write_text(json.dumps([self.row, self.row]))
-        self.assertNotEqual(self.call("list").returncode, 2)
+        result = self.call("list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 2)
 
     def test_failures_stop_preparation(self):
         for overrides, code in (({"SSH_TEST_FAIL": "255"}, 255), ({"SSH_TEST_CLONE_FAIL": "23"}, 23)):
