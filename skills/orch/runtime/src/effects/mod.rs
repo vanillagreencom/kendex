@@ -62,6 +62,7 @@ pub mod lane_model;
     reason = "the lane operation is orch's one opener of the engine's handle and the owner of a close's worktree, validation and lane store acts"
 )]
 mod lane_operation;
+pub(crate) use lane_operation::publication_worktree;
 mod launch;
 pub mod relaunch;
 mod stop;

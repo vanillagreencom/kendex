@@ -4716,6 +4716,7 @@ fn a_connected_publication_checks_the_recorded_alternate_remote_before_a_pr() {
     holder["repo"] = json!("owner/connected");
     holder["surface"] = json!("tmux");
     holder["tier"] = json!("standard");
+    holder["checkout_common"] = json!(common.join(".git"));
     let starting_fleet = json!({"issue_id": "oversee", "lanes": [holder]});
     world.write_fleet(&starting_fleet);
 
@@ -4808,6 +4809,50 @@ fn a_connected_publication_checks_the_recorded_alternate_remote_before_a_pr() {
     .unwrap();
     assert_eq!(&lines(&calls)[before_origin..], ["auto", "origin"]);
     assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/b.sh"]));
+
+    // A checkout with the same attached commit and a matching receipt must
+    // still belong to the controller's registered repository.
+    world.write_fleet(&starting_fleet);
+    let other = root.join("other");
+    publication_git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            "--branch",
+            branch,
+            common.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    publication_git(
+        &other,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            root.join("origin.git").to_str().unwrap(),
+        ],
+    );
+    std::fs::write(
+        other.join(".git/info/exclude"),
+        "/connected-state/\n/kendex.settings.toml\n",
+    )
+    .unwrap();
+    std::fs::rename(worktree.join(".git"), root.join("registered-gitfile")).unwrap();
+    std::fs::rename(other.join(".git"), worktree.join(".git")).unwrap();
+    let substituted = orch_runtime::state::item_path(&worktree.join("connected-state"), "KEN-H");
+    std::fs::create_dir_all(substituted.parent().unwrap()).unwrap();
+    std::fs::write(substituted, workflow.to_string()).unwrap();
+    let before_substitution = lines(&calls);
+    let refused = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 2200);
+    assert!(
+        refused
+            .failed
+            .unwrap_or_default()
+            .contains("read=worktree-head cause=unregistered-linked-worktree")
+    );
+    assert_eq!(lines(&calls), before_substitution);
 }
 
 #[test]
@@ -4914,6 +4959,21 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
     );
     assert_eq!(lines(&calls), before_dirty);
     std::fs::remove_file(&scratch).unwrap();
+    // The live admin config is writable by the lane. A setting there
+    // cannot hide an executable-bit change from the publication check.
+    publication_git(&root, &["config", "extensions.worktreeConfig", "true"]);
+    publication_git(&root, &["config", "core.filemode", "true"]);
+    git(&["config", "--worktree", "core.filemode", "false"]);
+    let moded = worktree.join("src/b.sh");
+    let prior_permissions = std::fs::metadata(&moded).unwrap().permissions();
+    let with_exec = std::fs::Permissions::from_mode(prior_permissions.mode() | 0o100);
+    std::fs::set_permissions(&moded, with_exec).unwrap();
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1360),
+        overlap,
+    );
+    assert_eq!(lines(&calls), before_dirty);
+    std::fs::set_permissions(moded, prior_permissions).unwrap();
     let old_workflow = workflow.clone();
     workflow["stages"].as_array_mut().unwrap().push(json!({
         "kind": "dev", "round_id": "new-round", "start": SINCE_EPOCH + 1250,

@@ -5,6 +5,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -462,42 +463,9 @@ fn pin<'a>(
     root: &'a str,
     common: &Path,
 ) -> std::result::Result<std::result::Result<Pinned<'a>, KeptReason>, String> {
-    let foreign = Ok(Err(KeptReason::GitDirForeign));
-    let (Some(name), Some(main)) = (common.file_name(), common.parent()) else {
-        return foreign;
-    };
-    if name != ".git" {
-        return foreign;
-    }
-    let gitfile = std::fs::read(Path::new(root).join(".git"))
-        .map_err(|e| format!("git-entry:{}", e.kind()))?;
-    let Some((named, _)) = std::str::from_utf8(&gitfile)
-        .ok()
-        .and_then(marker::git_dirs_of)
-    else {
-        return foreign;
-    };
-    let Some(common) = canonical(common)? else {
-        return foreign;
-    };
-    // Never resolved: a lane may write the common folder, so `worktrees` may
-    // be its link into a folder of the lane's choosing, which the canonical
-    // admin folder's parent then never equals.
-    let worktrees = common.join("worktrees");
-    let Some(admin) = canonical(&named)? else {
-        return foreign;
-    };
-    let real_folder = std::fs::metadata(&admin)
-        .map_err(|e| format!("admin-dir:{}", e.kind()))?
-        .is_dir();
-    if !real_folder || admin.parent() != Some(worktrees.as_path()) {
-        return foreign;
-    }
-    let pinned = Pinned {
-        root,
-        admin,
-        common,
-        main: main.to_path_buf(),
+    let pinned = match pin_layout(root, common)? {
+        Ok(pinned) => pinned,
+        Err(reason) => return Ok(Err(reason)),
     };
     let config = pinned.admin.join("config.worktree");
     match std::fs::symlink_metadata(&config) {
@@ -530,6 +498,167 @@ fn pin<'a>(
         }
     }
     Ok(Ok(pinned))
+}
+
+fn pin_layout<'a>(
+    root: &'a str,
+    common: &Path,
+) -> std::result::Result<std::result::Result<Pinned<'a>, KeptReason>, String> {
+    let foreign = Ok(Err(KeptReason::GitDirForeign));
+    let (Some(name), Some(main)) = (common.file_name(), common.parent()) else {
+        return foreign;
+    };
+    if name != ".git" {
+        return foreign;
+    }
+    let gitfile = std::fs::read(Path::new(root).join(".git"))
+        .map_err(|e| format!("git-entry:{}", e.kind()))?;
+    let Some((named, _)) = std::str::from_utf8(&gitfile)
+        .ok()
+        .and_then(marker::git_dirs_of)
+    else {
+        return foreign;
+    };
+    let Some(common) = canonical(common)? else {
+        return foreign;
+    };
+    // Never resolved: a lane may write the common folder, so `worktrees` may
+    // be its link into a folder of the lane's choosing, which the canonical
+    // admin folder's parent then never equals.
+    let worktrees = common.join("worktrees");
+    let Some(admin) = canonical(&named)? else {
+        return foreign;
+    };
+    let real_folder = std::fs::metadata(&admin)
+        .map_err(|e| format!("admin-dir:{}", e.kind()))?
+        .is_dir();
+    if !real_folder || admin.parent() != Some(worktrees.as_path()) {
+        return foreign;
+    }
+    Ok(Ok(Pinned {
+        root,
+        admin,
+        common,
+        main: main.to_path_buf(),
+    }))
+}
+
+fn backlink_matches(pinned: &Pinned, root: &Path) -> bool {
+    std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
+        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
+    })
+}
+
+/// Read a live worktree through the registration and its backlink. Git sees
+/// only the trusted common config and a private admin directory. Reading the
+/// live admin config after checking its keys would let a running lane change
+/// those keys between the check and Git's use.
+pub(super) fn publication_main(
+    root: &str,
+    common: &Path,
+    reference: &str,
+    head: &str,
+    require_clean: bool,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if !matches!(read_worktree(root), WorktreeRead::Linked) {
+        return Err("unregistered-linked-worktree".to_owned());
+    }
+    let pinned = pin_layout(root, common)?.map_err(|reason| reason.word())?;
+    let root = canonical(Path::new(root))?.ok_or("worktree-root-missing")?;
+    if !backlink_matches(&pinned, &root) {
+        return Err("worktree-backlink-mismatch".to_owned());
+    }
+    let id = pinned
+        .admin
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or("worktree-id-unreadable")?;
+    let scratch = tempfile::Builder::new()
+        .prefix("orch-publication-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| format!("publication-git-dir:{}", e.kind()))?;
+    std::fs::write(scratch.path().join("HEAD"), format!("{head}\n"))
+        .and_then(|()| {
+            std::fs::write(
+                scratch.path().join("commondir"),
+                pinned.common.as_os_str().as_bytes(),
+            )
+        })
+        .map_err(|e| format!("publication-git-dir:{}", e.kind()))?;
+    let index = pinned.admin.join("index");
+    let env = [
+        ("GIT_DIR", scratch.path().as_os_str()),
+        ("GIT_COMMON_DIR", pinned.common.as_os_str()),
+        ("GIT_WORK_TREE", root.as_os_str()),
+        ("GIT_INDEX_FILE", index.as_os_str()),
+        ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+        ("GIT_ALLOW_PROTOCOL", OsStr::new("")),
+    ];
+    let read = |operation, args: &[&str]| git_run(&pinned.main, &env, operation, args);
+    let attached = read(
+        "publication-branch",
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--no-recurse",
+            &format!("worktrees/{id}/HEAD"),
+        ],
+    )?;
+    if attached.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let attached = checked_output("publication-branch", attached)?;
+    if host::stdout_text(&attached) != reference {
+        return Ok(None);
+    }
+    let tip = checked_output(
+        "publication-ref",
+        read(
+            "publication-ref",
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(symref)",
+                reference,
+            ],
+        )?,
+    )?;
+    if tip.stdout != format!("{reference} {head} \n").as_bytes() {
+        return Ok(None);
+    }
+    if require_clean {
+        // A submodule's checkout has its own configuration. Keep the hold
+        // where publication would need to judge one, and prevent status
+        // from entering a submodule a live lane adds during this read.
+        let tracked = checked_output(
+            "publication-index",
+            read("publication-index", &["ls-files", "--stage", "-z"])?,
+        )?;
+        if tracked
+            .stdout
+            .split(|byte| *byte == 0)
+            .any(|entry| entry.starts_with(b"160000 "))
+        {
+            return Err("publication-submodule-unread".to_owned());
+        }
+        let status = checked_output(
+            "publication-status",
+            read(
+                "publication-status",
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=all",
+                ],
+            )?,
+        )?;
+        if !status.stdout.is_empty() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(pinned.main))
 }
 
 /// `path` resolved, `None` where it or a folder on it is absent.
@@ -576,6 +705,24 @@ fn git_output(
     operation: &'static str,
     args: &[&str],
 ) -> std::result::Result<std::process::Output, String> {
+    let env = [
+        ("GIT_DIR", pinned.admin.as_os_str()),
+        ("GIT_COMMON_DIR", pinned.common.as_os_str()),
+        ("GIT_WORK_TREE", OsStr::new(pinned.root)),
+        ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+    ];
+    checked_output(
+        operation,
+        git_run(Path::new(pinned.root), &env, operation, args)?,
+    )
+}
+
+fn git_run(
+    cwd: &Path,
+    env: &[(&str, &OsStr)],
+    operation: &'static str,
+    args: &[&str],
+) -> std::result::Result<std::process::Output, String> {
     let mut argv = vec![
         "-c",
         "core.fsmonitor=false",
@@ -583,25 +730,25 @@ fn git_output(
         "core.hooksPath=/dev/null",
     ];
     argv.extend_from_slice(args);
-    let env = [
-        ("GIT_DIR", pinned.admin.as_os_str()),
-        ("GIT_COMMON_DIR", pinned.common.as_os_str()),
-        ("GIT_WORK_TREE", OsStr::new(pinned.root)),
-        ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
-    ];
-    let output = host::run_tagged_in(
+    host::run_tagged_in(
         "worktree",
         "git",
         Path::new("git"),
         operation,
         &argv,
         host::Place {
-            cwd: Some(Path::new(pinned.root)),
-            env: &env,
+            cwd: Some(cwd),
+            env,
         },
         CLI_TIMEOUT,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+fn checked_output(
+    operation: &'static str,
+    output: std::process::Output,
+) -> std::result::Result<std::process::Output, String> {
     if !output.status.success() {
         let line = host::stderr_text(&output)
             .lines()
@@ -711,9 +858,7 @@ pub(super) fn reconcile_landed_map(
     if !std::fs::symlink_metadata(&map).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         return Ok(());
     }
-    if !std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
-        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
-    }) {
+    if !backlink_matches(&pinned, &root) {
         return Ok(());
     }
     let Ok(base_ref) = crate::repo::publication_base(&settings.roots.project, &pinned.main) else {

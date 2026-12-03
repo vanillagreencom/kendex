@@ -3161,26 +3161,11 @@ fn current_published_tip(
     let branch = push.send.reference.trim_start_matches("refs/heads/");
     let host = hosted::host_of(lane);
     if host == "local" {
-        let root = Path::new(root);
-        let git = |args: &[&str]| {
-            super::artifact::git(root, args)
-                .map_err(|error| HoldUnread::new(Some(&push.head), "git", error))
+        let Some(main) = local_publication_worktree(settings, lane, root, push)? else {
+            return Ok(false);
         };
-        Ok(
-            super::push::matches_branch_tip(root, &push.send.reference, &push.head)
-                .map_err(unread)?
-                && (!matches!(push.proof, PublicationProof::Clean { .. })
-                    || git(&[
-                        "--no-optional-locks",
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=all",
-                    ])?
-                    .is_empty())
-                && local_publication_ref(settings, root, &push.send).map_err(|cause| {
-                    HoldUnread::new(Some(&push.head), "push-destination", cause)
-                })?,
-        )
+        local_publication_ref(settings, &main, root, &push.send)
+            .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
     } else {
         let head = hosted::worktree_head_evidence(&clis.scripts, host, &lane.item, root, false)
             .map_err(unread)?;
@@ -3192,6 +3177,23 @@ fn current_published_tip(
     }
 }
 
+fn local_publication_worktree(
+    settings: &Settings,
+    lane: &Lane,
+    root: &str,
+    push: &BranchPublication,
+) -> HoldRead<Option<PathBuf>> {
+    crate::effects::publication_worktree(
+        lane,
+        settings,
+        root,
+        &push.send.reference,
+        &push.head,
+        matches!(push.proof, PublicationProof::Clean { .. }),
+    )
+    .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-head", cause))
+}
+
 /// Ask the worktree package to bind the recorded endpoints against the
 /// owning checkout's trusted push configuration before contacting Git.
 #[allow(
@@ -3200,7 +3202,8 @@ fn current_published_tip(
 )]
 fn local_publication_ref(
     settings: &Settings,
-    root: &Path,
+    main: &Path,
+    root: &str,
     send: &PublishedRef,
 ) -> std::result::Result<bool, ReadFailure> {
     #[derive(Deserialize)]
@@ -3209,12 +3212,8 @@ fn local_publication_ref(
         oids: Vec<String>,
     }
 
-    let common = agent_runtime::settings::roots(root)
-        .map_err(|error| error.to_string())?
-        .common;
-    let checkout = root.display().to_string();
     let unread = |cause: &str| format!("{cause} ref={}", send.reference);
-    let mut args = vec!["push-read-trusted", &checkout, &send.reference, "auto"];
+    let mut args = vec!["push-read-trusted", root, &send.reference, "auto"];
     args.extend(send.repositories.iter().map(String::as_str));
     let read = |args: &[&str]| {
         host::run_tagged_in_own_group(
@@ -3224,7 +3223,7 @@ fn local_publication_ref(
             "push-read-trusted",
             args,
             host::Place {
-                cwd: Some(&common),
+                cwd: Some(main),
                 env: crate::settings::worktree_env(),
             },
             READ_TIMEOUT,
@@ -3509,7 +3508,7 @@ pub(crate) fn narrow_published_holds(
                     continue;
                 };
                 if crate::watch::hosted::host_of(lane) == "local" {
-                    match local_hold_is_current(&hold.item_path, clis, lane, &hold.push) {
+                    match local_hold_is_current(&hold.item_path, clis, settings, lane, &hold.push) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(error) => {
@@ -3551,14 +3550,13 @@ pub(crate) fn narrow_published_holds(
 fn local_hold_is_current(
     item_path: &Path,
     clis: &Clis,
+    settings: &Settings,
     lane: &Lane,
     push: &BranchPublication,
 ) -> HoldRead<bool> {
     let root = crate::watch::hosted::mail_root(lane)
         .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-head", cause))?;
-    if !super::push::matches_branch_tip(Path::new(root), &push.send.reference, &push.head)
-        .map_err(|error| HoldUnread::new(Some(&push.head), "worktree-head", error))?
-    {
+    if local_publication_worktree(settings, lane, root, push)?.is_none() {
         return Ok(false);
     }
     let Some((latest, doc)) = clean_branch_push(item_path, clis, lane, Some(&push.head))? else {
