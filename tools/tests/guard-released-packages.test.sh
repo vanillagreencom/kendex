@@ -4,6 +4,11 @@
 # skills/orch/*, skills/commit-guards/*,
 # skills/github/*, skills/deep-research/*, skills/slack/*, skills/bot-instructions/*,
 # skills/jarvis/scripts/lib/session-backend.sh, skills/jarvis/scripts/lib/watch.py,
+# skills/jarvis/scripts/progress-log, skills/jarvis/scripts/jarvis-section,
+# skills/jarvis/tests/consumer-recovery.test.sh, skills/jarvis/tests/section.test.sh,
+# skills/jarvis/tests/progress-log.test.sh, skills/jarvis/tests/progress_log_test.py,
+# skills/jarvis/tests/command-declarations.test.sh, skills/linear/scripts/lib/issue-validation.sh,
+# skills/change-scope/scripts/harness-only,
 # skills/change-scope/tests/change-scope.test.sh
 # Package selection and PATH are exercised through the production guard and
 # battery. The fixture engines model a command added after a release.
@@ -134,6 +139,19 @@ set -euo pipefail
 printf 'companion\n' >> "$SUITE_LOG"
 printf 'pass: 1 fail: 0\n'
 SH
+mkdir -p "$R/skills/jarvis/scripts/lib" "$R/skills/jarvis/tests" "$R/skills/linear/scripts/lib" \
+  "$R/skills/jarvis/workflows" "$R/.agents/skills/jarvis/workflows"
+cp "$REPO/skills/jarvis/scripts/progress-log" "$REPO/skills/jarvis/scripts/jarvis-section" "$R/skills/jarvis/scripts/"
+cp "$REPO/skills/linear/scripts/lib/issue-validation.sh" "$R/skills/linear/scripts/lib/"
+cp "$REPO/skills/jarvis/scripts/lib/watch.py" "$R/skills/jarvis/scripts/lib/"
+for suite in command-declarations.test.sh consumer-recovery.test.sh progress-log.test.sh progress_log_test.py section.test.sh; do
+  cp "$REPO/skills/jarvis/tests/$suite" "$R/skills/jarvis/tests/"
+done
+task_workflow=workflows/tasks.md
+task_workflows=("$R/skills/jarvis/$task_workflow" "$R/.agents/skills/jarvis/$task_workflow")
+for path in "${task_workflows[@]}"; do
+  printf '# Task workflow\n' > "$path"
+done
 cat > "$R/skills/quiet/tests/quiet.test.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -164,15 +182,115 @@ run_release() { # BINARY [GUARD [PART [--list]]]
   ENGINE_CALLS="$(cat "$ENGINE_LOG")"
 }
 
-# One changed input runs the whole package, including a suite the input
-# reach cannot find. A changed render maps to the same source package.
-for path in skills/demo/scripts/demo.sh skills/demo/README.md .agents/skills/demo/scripts/demo.sh; do
+# The merge-group range for #7663 changed this workflow and its render.
+# Both progress-log suites reach the program that emits the workflow link.
+for path in "${task_workflows[@]}"; do
+  printf '\nRevised workflow.\n' >> "$path"
+done
+git -C "$R" commit -qam 'docs: change the Jarvis task workflow and render'
+while IFS='|' read -r part expected; do
+  run_release "$TMP/released/kendex" "$GUARD" "$part" --list
+  [ "$RC:$RAN:$ENGINE_CALLS" = '0::' ] && [ "$OUT" = "$expected" ] \
+    && ok "Jarvis workflow range selects $expected for part $part" \
+    || bad "Jarvis workflow range, part $part" "$RC $OUT $(cat "$TMP/plan.err")"
+done <<'ROWS'
+1/2|skills/jarvis/tests/consumer-recovery.test.sh
+2/2|skills/jarvis/tests/progress-log.test.sh
+ROWS
+
+# Fail the committed diff inside the classifier while leaving guard's own
+# working-tree diff readable. The classifier returns false on that read.
+mkdir -p "$TMP/classifier-fault"
+cat > "$TMP/classifier-fault/git" <<'SH'
+#!/usr/bin/env bash
+if [ "${CLASSIFIER_FAULT:-}" = diff ] && [[ " $* " == *' diff --name-only --no-renames '* && ${!#} = HEAD ]]; then
+  exit 2
+fi
+exec "$REAL_GIT" "$@"
+SH
+cat > "$TMP/classifier-fault/mktemp" <<'SH'
+#!/usr/bin/env bash
+if [ "${CLASSIFIER_FAULT:-}" = scratch ] && [[ ${2:-} == */kendex-harness-docs.* ]]; then exit 1; fi
+exec "$REAL_MKTEMP" "$@"
+SH
+chmod +x "$TMP/classifier-fault/git" "$TMP/classifier-fault/mktemp"
+REAL_MKTEMP=$(command -v mktemp)
+for fault in diff scratch; do
+  PATH="$TMP/classifier-fault:$PATH" CLASSIFIER_FAULT="$fault" REAL_GIT="$REAL_GIT" REAL_MKTEMP="$REAL_MKTEMP" \
+    run_release "$TMP/released/kendex" "$GUARD" 1/2 --list
+  [ "$RC:$RAN:$OUT" = '2::' ] && grep -qF 'guard: scan=release-range operation=docs-classification ' "$TMP/plan.err" \
+    && ok "a failed classifier $fault refuses a split plan" \
+    || bad "a failed classifier $fault refuses a split plan" "$RC $RAN $OUT $(cat "$TMP/plan.err")"
+done
+git -C "$R" reset -q --hard "$BASE"
+
+# The mixed range keeps the Jarvis suite that declares the Linear validator
+# as an input and leaves out its unrelated command declarations.
+printf '\n' >> "$R/skills/jarvis/scripts/jarvis-section"
+printf '\n' >> "$R/skills/linear/scripts/lib/issue-validation.sh"
+git -C "$R" commit -qam 'fix: change Jarvis sections and the Linear validator'
+run_release "$TMP/released/kendex" "$GUARD" 1/1 --list
+[ "$RC:$RAN" = '0:' ] && grep -qxF 'skills/jarvis/tests/progress-log.test.sh' <<<"$OUT" \
+  && grep -qxF 'skills/jarvis/tests/section.test.sh' <<<"$OUT" \
+  && ! grep -qxF 'skills/jarvis/tests/command-declarations.test.sh' <<<"$OUT" \
+  && ok 'a changed package keeps its cross-package reader' \
+  || bad 'a changed package keeps its cross-package reader' "$RC $RAN $OUT $(cat "$TMP/plan.err")"
+git -C "$R" reset -q --hard "$BASE"
+
+# A source script or its render keeps its suite. A document without readers selects none.
+while IFS='|' read -r path expected; do
   printf '\n' >> "$R/$path"
   run_release "$TMP/released/kendex"
-  [ "$RC:$RAN" = '0:companion demo ' ] && ok "complete changed package: $path" || bad "complete changed package: $path" "$RC $RAN $OUT"
+  [ "$RC:${RAN% }" = "0:$expected" ] && ok "suite reach for $path" || bad "suite reach for $path" "$RC $RAN $OUT"
   git -C "$R" reset -q --hard "$BASE"
   git -C "$R" clean -qfd
+done <<'ROWS'
+skills/demo/scripts/demo.sh|demo
+.agents/skills/demo/scripts/demo.sh|demo
+skills/demo/README.md|
+ROWS
+
+# The mapper can fail after it has accepted a suite from an earlier package.
+mkdir -p "$TMP/reach-fault" "$R/skills/alpha/tests"
+cat > "$R/skills/alpha/tests/alpha.test.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+kendex --version >/dev/null
+printf 'alpha\n' >> "$SUITE_LOG"
+printf 'pass: 1 fail: 0\n'
+SH
+printf '\n' >> "$R/skills/demo/scripts/demo.sh"
+cat > "$TMP/reach-fault/awk" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} == *'function scan_file('* ]]; then
+  input=$(cat)
+  if [[ $input == *' suite skills/demo/tests/demo.test.sh'* ]]; then
+    # A failed read can emit partial output before it exits.
+    printf 'N\t0\t/partial\n'
+    exit 2
+  fi
+  exec "$REAL_AWK" "$@" <<< "$input"
+fi
+exec "$REAL_AWK" "$@"
+SH
+chmod +x "$TMP/reach-fault/awk"
+for part in 1/2 2/2; do
+  PATH="$TMP/reach-fault:$PATH" REAL_AWK="$REAL_AWK" run_release "$TMP/released/kendex" "$GUARD" "$part" --list
+  [ "$RC:$RAN:$OUT" = '1::' ] && grep -qF 'guard: scan=skills/demo operation=suite-read ' "$TMP/plan.err" \
+    && ok "an unread reach refuses to publish split plan $part" \
+    || bad "an unread reach refuses to publish split plan $part" "$RC $RAN $OUT $(cat "$TMP/plan.err")"
+  PATH="$TMP/reach-fault:$PATH" REAL_AWK="$REAL_AWK" run_release "$TMP/released/kendex" "$GUARD" "$part"
+  [ "$RC:$RAN" = '1:' ] && grep -qF 'guard: scan=skills/demo operation=suite-read ' <<<"$OUT" \
+    && ok "an unread reach prevents every suite from starting in part $part" \
+    || bad "an unread reach prevents every suite from starting in part $part" "$RC $RAN $OUT"
 done
+PATH="$TMP/reach-fault:$PATH" REAL_AWK="$REAL_AWK" run_release "$TMP/released/kendex"
+[ "$RC:$RAN" = '0:alpha companion demo ' ] && grep -qF 'guard-note: suites=all reason=unreadable ' <<<"$OUT" \
+  && ok 'an unread reach retains every eligible suite in an unsplit run' \
+  || bad 'an unread reach retains every eligible suite in an unsplit run' "$RC $RAN $OUT"
+git -C "$R" reset -q --hard "$BASE"
+git -C "$R" clean -qfd
 
 # The package rows use whole shipped noncallers, including Node comments and
 # shell strings. Positive rows retain actual caller source with short suites
@@ -404,7 +522,7 @@ run_release "$TMP/released/kendex"
   && ok 'unreleased command fails with package, suite and engine identified' \
   || bad 'unreleased command fails with package, suite and engine identified' "$RC $OUT"
 run_release "$TMP/main/kendex"
-[ "$RC:$RAN" = '0:companion demo ' ] && ok 'same package passes with the next engine' || bad 'same package passes with the next engine' "$RC $RAN $OUT"
+[ "$RC:$RAN" = '0:companion ' ] && ok 'selected suite passes with the next engine' || bad 'selected suite passes with the next engine' "$RC $RAN $OUT"
 
 # Must-fail: letting the inherited main engine outrank the supplied release
 # turns the same incompatible package green. Keep the export in the copy.
@@ -421,7 +539,7 @@ Path(sys.argv[2]).write_text(mutant)
 PY
 chmod +x "$MUTANT"
 run_release "$TMP/released/kendex" "$MUTANT"
-[ "$RC:$RAN" = '0:companion demo ' ] && ok 'control: main first on PATH hides the incompatibility' || bad 'control: main first on PATH hides the incompatibility' "$RC $RAN $OUT"
+[ "$RC:$RAN" = '0:companion ' ] && ok 'control: main first on PATH hides the incompatibility' || bad 'control: main first on PATH hides the incompatibility' "$RC $RAN $OUT"
 
 printf '\npass: %s fail: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
