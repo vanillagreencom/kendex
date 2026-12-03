@@ -287,7 +287,12 @@ impl HeartbeatReads {
                     repo: repo.to_owned(),
                     cause,
                 })?;
-                read_open_details(clis, repo, listed.iter().map(|entry| entry.pull.number))
+                read_open_details(
+                    clis,
+                    repo,
+                    listed.iter().map(|entry| entry.pull.number),
+                    OpenPullScope::All,
+                )
             },
         )
     }
@@ -3351,7 +3356,7 @@ fn published_hold<'a>(
         row.pull.state == "open"
             && row.pull.head.branch == branch
             && row.pull.head.sha == push.head
-            && same_pull_repo(&row.pull, &repo)
+            && head_repo_matches(&row.pull, &repo) == Some(true)
     });
     let target = targets.next();
     if targets.next().is_some() {
@@ -4211,7 +4216,13 @@ fn read_open_pulls(
         .list(PULLS_READ, &format!("repos/{repo}/pulls?state=open"))
         .map_err(|e| failed("pulls", e.to_string()))?
         .ok_or_else(|| failed("pulls", "not-found".to_owned()))?;
-    read_open_details(clis, &slug, listed.into_iter().map(|pull| pull.number)).map(Some)
+    read_open_details(
+        clis,
+        &slug,
+        listed.into_iter().map(|pull| pull.number),
+        OpenPullScope::All,
+    )
+    .map(Some)
 }
 
 fn open_pull_repo(
@@ -4241,8 +4252,8 @@ fn open_pull_repo(
 }
 
 /// Widening only needs details of PRs a narrowed holder could own.
-/// The list has the immutable head repository, branch and PR number.
-/// Detail still confirms the PR is open and supplies the file count.
+/// The list rules out known forks. GitHub can return a null head repo
+/// for a deleted fork, so ownership candidates still need a detail read.
 fn read_narrowed_pulls<'a>(
     clis: &Clis,
     admission: &Admission,
@@ -4264,33 +4275,43 @@ fn read_narrowed_pulls<'a>(
             cause,
         })
         .map_err(failed)?;
-    let mut same_repo = listed
+    let mut candidates = listed
         .iter()
         .map(|entry| &entry.pull)
-        .filter(|pull| same_pull_repo(pull, &slug))
+        .filter(|pull| head_repo_matches(pull, &slug) != Some(false))
         .peekable();
-    if same_repo.peek().is_none() {
+    if candidates.peek().is_none() {
         return Ok((None, Vec::new()));
     }
     let owners = read_pr_owners(fleet, lanes, admission.repo)?;
-    let numbers = same_repo
+    let numbers = candidates
         .filter(|pull| {
             pull_owner(&owners, pull.number, &pull.head.branch, &slug)
                 .is_some_and(|owner| owns_narrowed_hold(owner.lane, admission.item))
         })
         .map(|pull| pull.number);
-    let pulls = read_open_details(clis, &slug, numbers).map_err(failed)?;
+    let pulls =
+        read_open_details(clis, &slug, numbers, OpenPullScope::NarrowedHolders).map_err(failed)?;
     Ok((Some(pulls), owners))
 }
 
-fn same_pull_repo(pull: &Pull, repo: &str) -> bool {
-    matches!(&pull.head.repo, Nullable::Present(head) if head.full_name.eq_ignore_ascii_case(repo))
+fn head_repo_matches(pull: &Pull, repo: &str) -> Option<bool> {
+    match &pull.head.repo {
+        Nullable::Present(head) => Some(head.full_name.eq_ignore_ascii_case(repo)),
+        Nullable::Null | Nullable::Absent => None,
+    }
+}
+
+enum OpenPullScope {
+    All,
+    NarrowedHolders,
 }
 
 fn read_open_details(
     clis: &Clis,
     slug: &str,
     numbers: impl IntoIterator<Item = u64>,
+    scope: OpenPullScope,
 ) -> std::result::Result<OpenPulls, PullsFailure> {
     let failed = |cause| PullsFailure {
         read: "pull",
@@ -4305,10 +4326,14 @@ fn read_open_details(
             .object(PULLS_READ, &format!("repos/{repo}/pulls/{number}"))
             .map_err(|e| failed(format!("#{number}: {e}")))?
             .ok_or_else(|| failed(format!("#{number}: not-found")))?;
-        match pull.state.as_str() {
-            "open" if same_pull_repo(&pull, &repo) => {}
-            "open" | "closed" => continue,
-            other => return Err(failed(format!("#{number}: state {other:?}"))),
+        match (pull.state.as_str(), head_repo_matches(&pull, &repo)) {
+            ("open", Some(true)) => {}
+            ("open", None) if matches!(scope, OpenPullScope::NarrowedHolders) => {
+                // The lane may already have released this pull's paths.
+                return Err(failed(format!("#{number}: head.repo unavailable")));
+            }
+            ("open" | "closed", _) => continue,
+            (other, _) => return Err(failed(format!("#{number}: state {other:?}"))),
         }
         out.push(OpenPull {
             number,

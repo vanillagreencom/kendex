@@ -557,12 +557,25 @@ const PULLS_LIST: &str = "repos/o/r/pulls?state=open&per_page=100&page=1";
 /// requests: the open list naming every one, each object, each files page.
 fn gh_map(pulls: &[FakePull]) -> Value {
     let mut map = serde_json::Map::new();
-    let listed: Vec<Value> = pulls
-        .iter()
-        .map(|p| json!({"number": p.number, "state": "open", "title": "a holder", "body": null, "merged_at": null, "merge_commit_sha": null, "author_association": "NONE", "head": {"sha": ZERO_SHA, "ref": p.branch, "repo": null}, "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}, "user": null}))
-        .collect();
-    map.insert(PULLS_LIST.to_owned(), json!({"body": listed}));
+    let mut listed = Vec::with_capacity(pulls.len());
     for p in pulls {
+        let head = json!({
+            "sha": ZERO_SHA,
+            "ref": p.branch,
+            "repo": p.head_repo.map(|name| json!({"full_name": name, "owner": {"login": "o", "type": "Organization"}})),
+        });
+        listed.push(json!({
+            "number": p.number,
+            "state": "open",
+            "title": "a holder",
+            "body": null,
+            "merged_at": null,
+            "merge_commit_sha": null,
+            "author_association": "NONE",
+            "head": head,
+            "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234567"},
+            "user": null,
+        }));
         let merged_at = if p.state == "closed" {
             json!("2026-01-29T15:00:00Z")
         } else {
@@ -579,11 +592,7 @@ fn gh_map(pulls: &[FakePull]) -> Value {
                 "merge_commit_sha": null,
                 "changed_files": p.changed.unwrap_or(p.files.len() as u64),
                 "author_association": "NONE",
-                "head": {
-                    "sha": ZERO_SHA,
-                    "ref": p.branch,
-                    "repo": p.head_repo.map(|name| json!({"full_name": name, "owner": {"login": "o", "type": "Organization"}})),
-                },
+                "head": head,
                 "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234567"},
                 "user": null,
             }}),
@@ -593,6 +602,7 @@ fn gh_map(pulls: &[FakePull]) -> Value {
             json!({"body": p.files}),
         );
     }
+    map.insert(PULLS_LIST.to_owned(), json!({"body": listed}));
     Value::Object(map)
 }
 
@@ -1038,6 +1048,56 @@ fn pre_relaunch_additions_keep_a_stopped_owners_open_pr_hold() {
     fleet.gh_api(&gh_map(&[]));
     let answer = reply(&fleet.admit(&ask));
     assert_eq!(answer["result"]["recorded"], true, "{answer}");
+}
+
+#[test]
+fn an_open_pull_with_a_deleted_head_repo_blocks_widening_for_its_recorded_owner() {
+    let mut fleet = Fleet::new();
+    fleet.init_fleet();
+    let file = "src/retargeted.sh";
+    let detail = "repos/o/r/pulls/7";
+    let mut unrelated = fake_pull(8, "unrelated", &[file]);
+    unrelated.head_repo = None;
+    let mut map = gh_map(&[fake_pull(7, "published-work", &[file]), unrelated]);
+    // Removing the detail exposes any attempt to read an unrelated pull.
+    map.as_object_mut().unwrap().remove("repos/o/r/pulls/8");
+    map[PULLS_LIST]["body"][0]["head"]["repo"] = Value::Null;
+    let head_repo = std::mem::take(&mut map[detail]["body"]["head"]["repo"]);
+
+    let mut owner = holder("KEN-A", "stopped", None, Some(&["src/keep.sh"]));
+    owner["repo"] = json!("o/r");
+    owner["paths_narrowed_publication"] =
+        json!({"attempt": "previous", "head": ZERO_SHA, "base": "previous-base"});
+    owner["pending_pr"] = json!({"pr": 7, "repo": "o/r", "head": ZERO_SHA});
+    let process = Owned::sleep();
+    let mut asking = holder("KEN-B", "running", Some(&process), Some(&["src/own.sh"]));
+    asking["repo"] = json!("o/r");
+    fleet.write_lanes(vec![owner, asking]);
+    let before = fleet.fleet();
+    let ask = json!({"item": "KEN-B", "paths": [file]});
+
+    fleet.gh_api(&map);
+    let out = fleet.admit(&ask);
+    assert_eq!(
+        refusal(&out),
+        (
+            "holders-unreadable".to_owned(),
+            pairs(&[("item", "KEN-B"), ("repo", "o/r"), ("read", "pull")])
+        )
+    );
+    assert_eq!(fleet.fleet(), before);
+
+    // The detail can establish the repository even when the list could not.
+    map[detail]["body"]["head"]["repo"] = head_repo;
+    fleet.gh_api(&map);
+    assert_eq!(
+        refusal(&fleet.admit(&ask)),
+        (
+            "launch-overlap".to_owned(),
+            pairs(&[("item", "KEN-B"), ("file", file), ("holder", "#7")])
+        )
+    );
+    assert_eq!(fleet.fleet(), before);
 }
 
 #[test]
@@ -1844,10 +1904,13 @@ fn a_holder_owning_an_open_pull_request_is_in_its_review_and_never_joined() {
     fork.head_repo = Some("fork/r");
     let mut merged = fake_pull(10, "KEN-T", &["docs/x.md"]);
     merged.state = "closed";
+    let mut deleted_fork = fake_pull(11, "KEN-T", &["docs/x.md"]);
+    deleted_fork.head_repo = None;
     fleet.gh_api(&gh_map(&[
         fake_pull(8, "other-work", &["docs/y.md"]),
         fork,
         merged,
+        deleted_fork,
     ]));
     let out = fleet.op(&request);
     let answer = reply(&out);
