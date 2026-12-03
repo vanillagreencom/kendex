@@ -8,7 +8,7 @@ import shlex
 
 from .constants import AGENTS_DIRECTIVE, CODE_REVIEW_TREE, EXCLUSION_PROSE_COLUMNS
 from .errors import Finding, RenderError
-from . import fsutil, globs, marker, render, render_markdown
+from . import fsutil, globs, marker, render, render_markdown, spec
 
 # Every root-level path this package may have written, plus
 # `.macroscope/approvability.md`, the one Macroscope read path it never
@@ -98,16 +98,16 @@ def review_pointers(tree):
                     yield line[len(prefix):-len(suffix)]
 
 
-def existing_mode(tree):
-    """Recognize an established render. Local mode leaves old whole files."""
-    pointers = tuple(review_pointers(tree))
-    if any(path.startswith(f"{CODE_REVIEW_TREE}/") and path.endswith(".md") for path in pointers):
-        return "full"
-    if any(path.endswith("SKILL.md#doctrine") for path in pointers):
-        return "local"
-    if _marked_files(tree, ()):
-        return "full"
-    return None
+def points_to_doctrine(tree, package):
+    """Whether a marked directive names doctrine in the departing package."""
+    directory = os.path.realpath(package)
+    for pointer in review_pointers(tree):
+        path, _, fragment = pointer.rpartition("#")
+        if fragment == "doctrine" and os.path.basename(path) in spec.doctrine_names():
+            parent = os.path.dirname(os.path.join(tree.root, path))
+            if os.path.realpath(parent) == directory:
+                return True
+    return False
 
 
 def orphan_files(ctx):

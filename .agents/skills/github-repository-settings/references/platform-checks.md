@@ -60,7 +60,7 @@ review-gate now requires github-repository-settings. In an installation containi
 | No `[bot-instructions]` table and no marked review files | Logs `refresh-render=skipped package=bot-instructions cause=unconfigured` and continues, including a dependency-only installation with no mode set. |
 | Mode unset, no `[bot-instructions]` table, and marked review files remain | Stops the render with an orphan finding. |
 
-To migrate review files in a consumer refresh, declare `[skills.github-repository-settings]` in the effective manifest and set `GITHUB_STANDARD_BOT_REVIEW` under `[env]` in `kendex.settings.toml` in the same change. Once refresh renders the selected mode, run the installed wrapper's `check`. For a new repository, follow the [add-repository workflow](../workflows/add-repository.md).
+To migrate review files in a consumer refresh, declare `[skills.github-repository-settings]` in the effective manifest and set `GITHUB_STANDARD_BOT_REVIEW` under `[env]` in `kendex.settings.toml` in the same change. Commit the mode while bot-instructions is still installed. Once refresh renders the selected mode, run the installed wrapper's `check` before removing the predecessor. For a new repository, follow the [add-repository workflow](../workflows/add-repository.md).
 
 A setup is recorded only in the clone that ran it. To set this package up:
 

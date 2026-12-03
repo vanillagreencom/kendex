@@ -161,6 +161,7 @@ fn copy_tree(source: &Path, target: &Path) {
 
 const SUCCESSOR: &str = "github-repository-settings";
 const PREDECESSOR: &str = "bot-instructions";
+const INSTALLED_DOCTRINE: &str = "Raise a defect only in the reviewed lines";
 
 #[allow(clippy::unwrap_used)]
 fn project_with_renderers(
@@ -176,6 +177,15 @@ fn project_with_renderers(
         let from = sources.join(name);
         let to = catalog.join(name);
         let mut skill = fs::read_to_string(from.join("SKILL.md")).unwrap();
+        if mode.is_empty() && name == PREDECESSOR {
+            let changed = skill.replacen(
+                "Raise a defect only in changed lines",
+                INSTALLED_DOCTRINE,
+                1,
+            );
+            assert_ne!(changed, skill);
+            skill = changed;
+        }
         if name == PREDECESSOR && !predecessor_effects {
             let (before, effects) = skill.split_once("\nrepo-effects:\n").unwrap();
             let (_, body) = effects.split_once("\n---\n").unwrap();
@@ -334,6 +344,17 @@ fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
             .find(|row| row.kind == owner && row.name == owner)
             .unwrap();
         assert_eq!(proof.state, kendex_core::attest::State::Ok);
+        if mode.is_empty() {
+            let path = ".github/instructions/code-review.md";
+            assert!(
+                fs::read_to_string(project.join(path))
+                    .unwrap()
+                    .contains(INSTALLED_DOCTRINE)
+            );
+            assert!(proof.positions.iter().any(|position| {
+                position.path == path && position.owns == kendex_core::engine::Owns::File
+            }));
+        }
         assert_eq!(
             proof.positions.iter().any(|position| {
                 position.path == ".github/copilot-instructions.md"

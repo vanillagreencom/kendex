@@ -82,15 +82,17 @@ def retire(root, findings):
 
 
 def predecessor_installed(root, scripts):
-    # New hosts use the installed declaration, including non-sibling layouts.
+    from lib import spec, tree
+
+    # New hosts use the installed tree, including non-sibling layouts.
     # Older hosts can still recognize a sibling install or their own record.
     present = os.environ.get("KENDEX_BOT_INSTRUCTIONS_INSTALLED")
     if present is not None:
         if present not in ("on", "off"):
             raise OSError("KENDEX_BOT_INSTRUCTIONS_INSTALLED must be on or off")
         return present == "on"
-    sibling = Path(scripts).parent.parent / "bot-instructions" / "SKILL.md"
-    if sibling.is_file() or armed(root, "bot-instructions"):
+    sibling = os.path.realpath(Path(scripts) / "../../bot-instructions")
+    if spec.read_doctrine(tree.Worktree(sibling)) is not None or armed(root, "bot-instructions"):
         return True
     # An older host with an install record can carry a predecessor in a
     # different harness. Leave its output when the host cannot confirm absence.
@@ -111,21 +113,16 @@ def main():
             print("Use Set up on the github-repository-settings package page before writing.", file=sys.stderr)
             return 2
         sys.path.insert(0, scripts)
-        from lib import manifest, tree, validators_repo
-        if operation == "adoption":
-            work = tree.open_tree(root, args == ["true"])
-            resolved = manifest.resolve(work)
-            if "bot-instructions" in resolved.data:
-                adopted = validators_repo.existing_mode(work) == "full"
-                if not adopted:
-                    for before in tree.recent_revisions(root):
-                        mode = validators_repo.existing_mode(before)
-                        if mode is not None:
-                            adopted = mode == "full"
-                            break
-            else:
-                adopted = bool(validators_repo.unconfigured_orphans(work, resolved.chosen))
-            print("full" if adopted else "unadopted")
+        from lib import tree, validators_repo
+        if operation == "legacy-doctrine":
+            from lib import cli, spec
+            sibling, staged = args
+            root = os.path.realpath(root)
+            staged = staged == "true"
+            source, paths = cli._spec_source(root, os.path.realpath(sibling),
+                                              tree.open_tree(root, staged), staged)
+            if spec.read_doctrine(source, paths[0]) is None:
+                raise OSError(f"{sibling}: the installed bot-instructions checker has no doctrine source")
             return 0
         work = tree.Worktree(root)
         findings = validators_repo.unconfigured_orphans(work, "retire")
@@ -139,11 +136,12 @@ def main():
                 # A transfer rollback immediately rerenders with the predecessor.
                 # Preserve the marker that its renderer needs to take over.
                 recovery = os.environ.get("KENDEX_BOT_INSTRUCTIONS_RECOVERY") == "on"
-                if not recovery and any(path.endswith("SKILL.md#doctrine")
-                                        for path in validators_repo.review_pointers(work)):
-                    raise OSError("AGENTS.md still points to installed review doctrine. "
-                                  "Use Set up on bot-instructions to redirect the review region, "
-                                  "then remove github-repository-settings.")
+                if not recovery and validators_repo.points_to_doctrine(work, os.path.dirname(scripts)):
+                    raise OSError("AGENTS.md still points to github-repository-settings doctrine. "
+                                  "Use Set up on bot-instructions if it declares repository changes. "
+                                  "For an older installation, update bot-instructions and use Set up, "
+                                  "or run its installed scripts/bot-instructions render from the project root. "
+                                  "Then remove github-repository-settings.")
                 print("github-repository-settings: cleanup-preserved=bot-instructions")
                 return 0
         retire(root, findings)
@@ -171,9 +169,8 @@ Exit codes: 0 clean, 1 findings, 2 could not complete.
 When review mode is unset and an installed bot-instructions package stands
 beside this one, render, setup-install and check run its full output.
 A trusted check in that case asks kendex to use a trusted standalone checker.
-Without the standalone package, an established full render keeps full mode.
-When no output has been adopted and the mode is unset, check reports
-not-adopted=unset. A configured render in that state needs a mode.
+With the mode unset and no installed standalone checker, check reports
+not-adopted=unset. A configured render needs a mode.
 A completed check --json emits a report even when it verifies zero whole files.
 EOF
 }
@@ -280,24 +277,19 @@ case "$verb:$review" in
   *:off) mode=(--output local) ;;
   *:on) mode=(--output full) ;;
   render:|setup-install:|check:)
-    if [ -f "$standalone/SKILL.md" ] && [ -x "$standalone/scripts/bot-instructions" ]; then
+    if [ -x "$standalone/scripts/bot-instructions" ]; then
+      effects legacy-doctrine "$repo" "$script_dir" "$standalone" "$staged" || exit 2
       if [ -n "$spec" ]; then
         fail legacy-checker-required bot-instructions 'Supply a trusted standalone checker for the installed sibling.'
       fi
       library="$standalone/scripts/bot-instructions"
       mode=()
+    elif [ "$verb" = check ]; then
+      printf '%s\n' 'github-repository-settings: not-adopted=unset' \
+        'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
+      exit 0
     else
-      adoption="$(effects adoption "$repo" "$script_dir" "$staged")" || exit 2
-      case "$adoption" in
-        full) mode=(--output full) ;;
-        *)
-          if [ "$verb:$adoption" = check:unadopted ]; then
-            printf '%s\n' 'github-repository-settings: not-adopted=unset' \
-              'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
-            exit 0
-          fi
-          mode=(--require-output-mode) ;;
-      esac
+      mode=(--require-output-mode)
     fi
     ;;
   *) fail setting GITHUB_STANDARD_BOT_REVIEW 'Choose off or on.' ;;

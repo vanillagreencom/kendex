@@ -222,6 +222,20 @@ def parse_routing(renders_text, where, blocks):
     return routing, table
 
 
+def doctrine_names(skill_rel="SKILL.md"):
+    """The enabled and parked filename of one installation's doctrine."""
+    return skill_rel, skill_rel + ".disabled"
+
+
+def read_doctrine(spec_tree, skill_rel="SKILL.md"):
+    """Read the selected installed doctrine from the caller's tree."""
+    for path in doctrine_names(skill_rel):
+        text = spec_tree.read(path)
+        if text is not None:
+            return path, text
+    return None
+
+
 def load(spec_tree, skill_rel, renders_rel):
     """Read a spec copy and return its Doctrine.
 
@@ -231,14 +245,10 @@ def load(spec_tree, skill_rel, renders_rel):
     tree. The subject is stamped once, on the way out.
     """
     try:
-        skill_text = spec_tree.read(skill_rel)
-        # kendex disable parks the installed doctrine under this filename.
-        # Keep the same tree so --staged selects the filename from the index.
-        if skill_text is None:
-            skill_rel += ".disabled"
-            skill_text = spec_tree.read(skill_rel)
-        if skill_text is None:
+        selected = read_doctrine(spec_tree, skill_rel)
+        if selected is None:
             raise SpecError(f"{skill_rel}: the spec copy has no doctrine source")
+        skill_rel, skill_text = selected
         renders_text = spec_tree.read(renders_rel)
         if renders_text is None:
             raise SpecError(f"{renders_rel}: the spec copy has no routing table")

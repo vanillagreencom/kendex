@@ -3012,6 +3012,10 @@ REAL_KENDEX_SH
     file_edit "$repo" kendex.toml 1 '^summary = "A fixture repository\."' \
       's/A fixture repository\./Current fixture summary./'
     if [ "$mode" = migrated ]; then
+      # Commit the legacy output mode while the predecessor is still installed.
+      printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n' >"$repo/kendex.settings.toml"
+      commit "$repo"
+      git -C "$repo" cat-file -e HEAD:.agents/skills/bot-instructions/SKILL.md
       file_edit "$review_catalog" skills/probe/SKILL.md 1 'github-repository-settings, bot-instructions' \
         's/github-repository-settings, bot-instructions/github-repository-settings/'
       commit "$review_catalog"
@@ -3040,7 +3044,7 @@ REAL_KENDEX_SH
                     fi ;;
         migrated) if ! git --git-dir="$real_root/remote" cat-file -e "$review_ref:.agents/skills/bot-instructions/SKILL.md" 2>/dev/null &&
                     grep -qF 'Successor fixture doctrine.' "$real_root/review-doctrine"; then
-                    ok 'one-run refresh keeps full output after the standalone dependency leaves'; continue
+                    ok 'one-run refresh uses the committed full mode after the standalone dependency leaves'; continue
                   fi ;;
       esac
     fi
