@@ -1113,6 +1113,25 @@ jobs:
           echo "$version"
           [ "$version" = "hc $HC_VERSION" ] || { echo "hc: version=unexpected got=$version want=$HC_VERSION" >&2; exit 1; }
 
+      - name: Prepare worker namespace fixture evidence
+        if: github.event_name == 'merge_group' && runner.os == 'Linux' && (matrix.shard == 'orch-state' || matrix.shard == 'jarvis')
+        run: |
+          case "$RUN_ALL_SHARD" in
+            orch-state) suite=skills/orch/tests/lane-host-ssh.sh ;;
+            jarvis) suite=skills/jarvis/tests/task.test.sh ;;
+          esac
+          kept="$(tools/ci-job-set --suite-list "$suite")"
+          [ "$kept" = "$suite" ] || exit 0
+          printf 'WORKER_NAMESPACE_EVIDENCE_SUITE=%s\n' "$suite" >>"$GITHUB_ENV"
+          printf 'worker-namespace-context: run=%s attempt=%s head=%s shard=%s suite=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUN_ALL_SHARD" "$suite"
+          if [ "$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null || true)" != installed ]; then
+            export APT_ARCHIVES_DIR="$RUNNER_TEMP/worker-bwrap-archives"
+            mkdir -p "$APT_ARCHIVES_DIR"
+            # The selected suite reports skips while the queue pilot gathers evidence.
+            tools/apt-install bubblewrap || echo '::warning title=Worker namespace evidence::Bubblewrap installation failed. Read the fixture results in the selected suite.'
+          fi
+
       # ---- shards: orch-state, orch-rest ---------------------------------
       # run-all.sh's shard_of owns the family and its complement, by
       # suite name. `orch-state` keeps the lane

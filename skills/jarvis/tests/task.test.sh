@@ -9,4 +9,7 @@
 set -euo pipefail
 ROOT="$(cd -- "${BASH_SOURCE[0]%/*}/../../.." && pwd -P)"
 export JARVIS_TEST_BASH="$BASH"
+if [ "${WORKER_NAMESPACE_EVIDENCE_SUITE:-}" = skills/jarvis/tests/task.test.sh ]; then
+  set -- --verbose "$@"
+fi
 exec python3 -B "$ROOT/skills/jarvis/tests/task_test.py" "$@"

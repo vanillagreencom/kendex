@@ -5,4 +5,7 @@
 # its package's parent, reads the scan cannot see.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/git-env.sh"
+if [ "${WORKER_NAMESPACE_EVIDENCE_SUITE:-}" = skills/orch/tests/lane-host-ssh.sh ]; then
+  set -- --verbose "$@"
+fi
 python3 "$(dirname "${BASH_SOURCE[0]}")/lib/lane-host-ssh-tests.py" "$@"
