@@ -46,10 +46,6 @@ const POLL: Duration = Duration::from_millis(10);
 /// doubled up to [`POLL`]: an exit in progress finishes within it.
 const FIRST_REAP_PAUSE: Duration = Duration::from_micros(50);
 
-/// How long a timed-out process tree gets to end on its own before it is
-/// ended for it.
-const GROUP_GRACE: Duration = Duration::from_millis(100);
-
 /// Environment that points git at a different repository than the caller
 /// named — inherited from whatever launched the app, including another
 /// harness mid-operation.
@@ -258,37 +254,16 @@ impl Hardened {
             + 'static,
     {
         let deadline = Instant::now() + self.timeout;
-        // A script this process wrote a moment ago can refuse to start with
-        // `ETXTBSY`: a spawn on another thread that began while the writer
-        // was still open carries a copy of that handle until its own exec
-        // lands, and Linux will not run a file anybody holds open for
-        // writing. The producers are kendex's own write-then-run pairs: a
-        // package installer run right after `apply::execute` put it on
-        // disk, and the fixture scripts the test suites write. The handle
-        // is gone the moment that other exec finishes, so the start is
-        // retried until the bound, and only the last refusal is reported.
-        // The clock is read after every sleep and before every retry: a
-        // command is a side effect, and one started past the bound is a
-        // bound the caller never got, whatever the retry then reads.
-        // Only a failed spawn never ran; missing pipes are a broken invariant.
-        let mut child = loop {
-            match self.command.spawn() {
-                Ok(child) => break child,
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
-                    #[cfg(test)]
-                    if let Some(refused) = &self.refused {
-                        // A test that has heard what it waited for may
-                        // have hung up; that is its business, not a fault.
-                        let _ = refused.send(());
-                    }
-                    std::thread::sleep(
-                        POLL.min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    if Instant::now() >= deadline {
-                        return Err(CoreError::not_started(&self.label, error));
-                    }
-                }
-                Err(error) => return Err(CoreError::not_started(&self.label, error)),
+        #[cfg(unix)]
+        let guard = GroupGuard::start(&mut self.command).map_err(|error| {
+            CoreError::not_started(&self.label, format_args!("process group guard: {error}"))
+        })?;
+        let mut child = match self.spawn_until(deadline) {
+            Ok(child) => child,
+            Err(error) => {
+                #[cfg(unix)]
+                let _ = guard.disarm();
+                return Err(error);
             }
         };
         let stdin = child.stdin.take();
@@ -316,45 +291,75 @@ impl Hardened {
             read(&mut stderr, cap)
         });
 
-        // The deadline covers the READ, not only the wait: breaking on the
-        // direct child's exit handed the pipes to `collect` with nothing
-        // timing them, and a descendant that inherited them holds
-        // `read_to_end` open — `sleep 60 & exit 0` returned at once and then
-        // held collection for a minute, past every bound asked for. Reaped
-        // last because `try_wait` reaps, and `end_tree` signals the group by
-        // the leader's pid: a number held only while the group still has a
-        // member, so a kill after the reap can land on a stranger.
-        match readers.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Err(RecvTimeoutError::Disconnected) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                end_tree(&mut child);
-                return Err(timed_out(&self.label, self.timeout));
-            }
+        // A descendant may keep the pipes open after the direct child exits.
+        // The deadline covers both reading the pipes and reaping the child.
+        let status = match readers.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Err(RecvTimeoutError::Disconnected) => wait_until(&mut child, deadline)
+                .map_err(|error| CoreError::io(&self.label, error))?,
+            Err(RecvTimeoutError::Timeout) => None,
             Ok(never) => match never {},
-        }
-        // A child closes its pipes on the way out a moment before it can be
-        // reaped, so the first look usually finds it gone or nearly so; one
-        // that closed them and kept running is still held to the deadline.
-        let mut pause = FIRST_REAP_PAUSE;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {}
-                Err(error) => return Err(CoreError::io(&self.label, error)),
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                end_tree(&mut child);
-                return Err(timed_out(&self.label, self.timeout));
-            }
-            std::thread::sleep(pause.min(left));
-            pause = (pause * 2).min(POLL);
         };
-        Ok(Output {
+        let Some(status) = status else {
+            #[cfg(unix)]
+            drop(guard);
+            #[cfg(not(unix))]
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(timed_out(&self.label, self.timeout));
+        };
+        let output = Output {
             status,
             stdout: collect(reading_out, &self.label)?,
             stderr: collect(reading_err, &self.label)?,
-        })
+        };
+        #[cfg(unix)]
+        guard.disarm().map_err(|error| {
+            CoreError::io(
+                &self.label,
+                io::Error::new(
+                    error.kind(),
+                    format!("disarming process group guard: {error}"),
+                ),
+            )
+        })?;
+        Ok(output)
+    }
+
+    fn spawn_until(&mut self, deadline: Instant) -> Result<std::process::Child> {
+        // A script this process wrote a moment ago can refuse to start with
+        // `ETXTBSY`: a spawn on another thread that began while the writer
+        // was still open carries a copy of that handle until its own exec
+        // lands, and Linux will not run a file anybody holds open for
+        // writing. The producers are kendex's own write-then-run pairs: a
+        // package installer run right after `apply::execute` put it on
+        // disk, and the fixture scripts the test suites write. The handle
+        // is gone the moment that other exec finishes, so the start is
+        // retried until the bound, and only the last refusal is reported.
+        // The clock is read after every sleep and before every retry: a
+        // command is a side effect, and one started past the bound is a
+        // bound the caller never got, whatever the retry then reads.
+        // Only a failed spawn never ran; missing pipes are a broken invariant.
+        loop {
+            match self.command.spawn() {
+                Ok(child) => return Ok(child),
+                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    #[cfg(test)]
+                    if let Some(refused) = &self.refused {
+                        // A test that has heard what it waited for may
+                        // have hung up; that is its business, not a fault.
+                        let _ = refused.send(());
+                    }
+                    std::thread::sleep(
+                        POLL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    if Instant::now() >= deadline {
+                        return Err(CoreError::not_started(&self.label, error));
+                    }
+                }
+                Err(error) => return Err(CoreError::not_started(&self.label, error)),
+            }
+        }
     }
 
     fn git_command(args: Vec<OsString>, cwd: Option<&Path>) -> Hardened {
@@ -421,10 +426,6 @@ impl Hardened {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // The child leads a group of its own, so a timeout can end
-        // everything it started rather than only the process we hold.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         Hardened {
             command,
             label,
@@ -462,35 +463,139 @@ fn ssh_command(inherited: Option<&str>) -> String {
     }
 }
 
-/// End the timed-out child and everything it started. Git shells out to ssh,
-/// and killing only the process we hold leaves that grandchild running past
-/// the deadline with a reader thread blocked on its pipe. The child leads its
-/// own group, so the group is what goes: a chance to end cleanly, then not.
-#[cfg(unix)]
-fn end_tree(child: &mut std::process::Child) {
-    // The `--` is load-bearing: procps kill (Ubuntu) without it folds a
-    // negative pid to its leading digits — `kill -TERM -1234` becomes
-    // kill(-1, SIGTERM), every process the user owns, the CI runner
-    // included. util-linux and BSD kill accept the same spelling.
-    let group = format!("-{}", child.id());
-    for signal in ["TERM", "KILL"] {
-        let _ = Command::new("kill")
-            .args(["-s", signal, "--", &group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if signal == "TERM" {
-            std::thread::sleep(GROUP_GRACE);
+fn wait_until(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let mut pause = FIRST_REAP_PAUSE;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(POLL);
     }
-    let _ = child.wait();
 }
 
-#[cfg(not(unix))]
-fn end_tree(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+#[cfg(unix)]
+struct GroupGuard {
+    lifeline: Option<std::fs::File>,
+    leader: std::process::Child,
+}
+
+#[cfg(unix)]
+impl GroupGuard {
+    fn start(command: &mut Command) -> io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+
+        let (reader, writer) = group_lifeline()?;
+        // On EOF the still-live leader owns the group ID through both
+        // signals. Ignoring TERM keeps it alive for the 100 ms grace period.
+        // The separator keeps the negative group operand out of option parsing.
+        let leader = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"trap '' HUP TERM
+IFS= read -r _ && exit 0
+kill -s TERM -- "-$$"
+/bin/sleep 0.1
+kill -s KILL -- "-$$""#,
+            ])
+            .env_clear()
+            .process_group(0)
+            .stdin(reader)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let guard = Self {
+            lifeline: Some(writer),
+            leader,
+        };
+        let pgid = i32::try_from(guard.leader.id()).map_err(io::Error::other)?;
+        // The worker must join before exec closes its inherited writer.
+        command.process_group(pgid);
+        #[cfg(target_os = "macos")]
+        require_fork_before_exec(command);
+        Ok(guard)
+    }
+
+    fn disarm(mut self) -> io::Result<()> {
+        use io::Write;
+
+        if let Some(mut writer) = self.lifeline.take() {
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        drop(self.lifeline.take());
+        let _ = self.leader.wait();
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn group_lifeline() -> io::Result<(Stdio, std::fs::File)> {
+    use std::os::fd::OwnedFd;
+
+    let (reader, writer) = io::pipe()?;
+    Ok((reader.into(), OwnedFd::from(writer).into()))
+}
+
+#[cfg(target_os = "macos")]
+fn group_lifeline() -> io::Result<(Stdio, std::fs::File)> {
+    use rustix::fs::OFlags;
+    use std::fs::File;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Darwin pipe() marks CLOEXEC after allocation. A concurrent exec can
+    // retain the writer in that gap. File::open sets CLOEXEC atomically.
+    let directory = tempfile::tempdir()?;
+    let fifo = directory.path().join("lifeline");
+    let status = Command::new("/usr/bin/mkfifo")
+        .args(["-m", "600"])
+        .arg(&fifo)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "mkfifo {}: {status}",
+            fifo.display()
+        )));
+    }
+    let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32;
+    let reader = File::options().read(true).custom_flags(flags).open(&fifo)?;
+    let writer = File::options()
+        .write(true)
+        .custom_flags(flags)
+        .open(&fifo)?;
+    rustix::io::ioctl_fionbio(&reader, false)?;
+    directory.close()?;
+    Ok((reader.into(), writer))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "Darwin must join its guard's group before exec closes the lifeline"
+)]
+fn require_fork_before_exec(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // Darwin posix_spawn can apply the group after image activation. Rust's
+    // fork path applies it before exec so the worker cannot outlive the guard.
+    // SAFETY: The callback captures no state and performs no operations.
+    unsafe { command.pre_exec(|| Ok(())) };
 }
 
 fn read(pipe: &mut impl Read, cap: Option<usize>) -> io::Result<Vec<u8>> {
