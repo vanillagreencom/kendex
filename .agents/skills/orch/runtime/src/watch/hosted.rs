@@ -3035,6 +3035,82 @@ fn clone_of(gitfile: &str) -> Option<PathBuf> {
     marker::git_dirs_of(gitfile).and_then(|(_, common)| common.parent().map(Path::to_path_buf))
 }
 
+/// Whether the hosted lane still owns checklist repair through its live record.
+pub fn record_left(scripts: &Path, lane: &Lane) -> Answer<()> {
+    let root = match file_root(lane) {
+        Ok(root) => root,
+        Err(answer) => return answer,
+    };
+    let dir = match configured_state_dir(scripts, lane, root) {
+        Ok(Some((dir, _))) => dir,
+        Ok(None) => Path::new(root).join("tmp"),
+        Err(cause) => return Answer::Unreadable { cause },
+    };
+    let mut unread = None;
+    for place in handoff_places(&dir, &lane.item, Some(Path::new(root))) {
+        match fetch(
+            scripts,
+            host_of(lane),
+            &lane.item,
+            &place.display().to_string(),
+        ) {
+            Answer::Live(_) => return Answer::Live(()),
+            Answer::Gone => {}
+            Answer::Unreadable { cause } => {
+                unread.get_or_insert(cause);
+            }
+        }
+    }
+    unread.map_or(Answer::Gone, |cause| Answer::Unreadable { cause })
+}
+
+/// Whether the local lane still owns checklist repair through its live record.
+/// A confined lane releases ownership with its current close-out stamp.
+pub fn left_locally(state_dir: &Path, lane: &Lane) -> Answer<()> {
+    let root = lane.mail_root.as_deref().unwrap_or("");
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::Gone,
+        Err(e) => {
+            return Answer::Unreadable {
+                cause: format!("{root}: {e}"),
+            };
+        }
+    }
+    let path = state::item_path(state_dir, &lane.item);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::Gone,
+        Err(e) => {
+            return Answer::Unreadable {
+                cause: e.to_string(),
+            };
+        }
+    };
+    let Some(doc) = doc_of(&text) else {
+        return Answer::Unreadable {
+            cause: format!("{}: no JSON object", path.display()),
+        };
+    };
+    let stamped = doc
+        .get(state::CLOSED_OUT_AT)
+        .and_then(Value::as_str)
+        .and_then(clock::epoch_secs);
+    if stamped.is_some_and(|stamp| closed_out_this_attempt(stamp, lane)) {
+        Answer::Gone
+    } else {
+        Answer::Live(())
+    }
+}
+
+fn closed_out_this_attempt(stamp: u64, lane: &Lane) -> bool {
+    lane.session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .and_then(clock::epoch_secs)
+        .is_some_and(|began| stamp >= began)
+}
+
 /// A running lane can leave its worktree or prove its close-out. Recovery
 /// needs the replacement's own close-out stamp or receipt.
 #[derive(Clone, Copy)]
@@ -3042,13 +3118,6 @@ pub(crate) enum CloseOutProof<'a> {
     Current(Option<&'a state::BoxDelivery>),
     Unnamed,
     Replacement(&'a state::BoxDelivery),
-}
-
-/// A hosted close-out leaves a receipt once its state goes. Check both
-/// places the handoff reads, since a live record in either can still be
-/// running its close-out.
-pub fn record_left(scripts: &Path, lane: &Lane) -> Answer<()> {
-    record_left_for(scripts, lane, CloseOutProof::Current(None))
 }
 
 pub(crate) fn record_left_for(scripts: &Path, lane: &Lane, proof: CloseOutProof<'_>) -> Answer<()> {
@@ -3113,10 +3182,9 @@ fn record_left_with<T>(
     Answer::Live(live(None))
 }
 
-/// [`record_left`] for a lane on this machine, read by the close verb and
-/// the watch alike. A confined lane stamps its live state. An unconfined
-/// lane leaves a receipt beside the removed state.
-pub(crate) fn left_locally(
+/// The local teardown proof. A confined lane stamps its live state. An
+/// unconfined lane leaves a receipt beside the removed state.
+pub(crate) fn left_locally_for(
     project: &Path,
     fleet_state_dir: &Path,
     lane: &Lane,
@@ -3195,7 +3263,7 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
         (None, None, CloseOutProof::Current(_) | CloseOutProof::Unnamed)
             if !lane.extra.contains_key(state::LAUNCH_ATTEMPT) =>
         {
-            closed_out_this_attempt(stamped, lane)
+            legacy_close_out_this_attempt(stamped, lane)
         }
         _ => false,
     };
@@ -3219,7 +3287,7 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
 /// attempt began: `session_since`, else `launched_at`. A relaunch keeps the
 /// record, and with it an earlier attempt's stamp, which says nothing of
 /// this one; an attempt with no time read cannot show its stamp is its own.
-fn closed_out_this_attempt(stamp: u64, lane: &Lane) -> bool {
+fn legacy_close_out_this_attempt(stamp: u64, lane: &Lane) -> bool {
     let begun = lane
         .session_since
         .as_deref()
@@ -3231,12 +3299,7 @@ fn closed_out_this_attempt(stamp: u64, lane: &Lane) -> bool {
         .or(lane.launched_at.as_deref());
     // Where the legacy row records a relaunch, a timestamp alone cannot
     // identify its writer across overlapping worker clocks.
-    if phase.is_some() && begun != phase {
-        return false;
-    }
-    begun
-        .and_then(clock::epoch_secs)
-        .is_some_and(|began| stamp >= began)
+    (phase.is_none() || begun == phase) && closed_out_this_attempt(stamp, lane)
 }
 
 /// The clone [`CLONE_ROW`] keeps for `item` in the watch's baseline beside
@@ -3583,7 +3646,7 @@ pub(super) fn work_left(
     let proof = CloseOutProof::Current(delivery.as_ref());
     if host_of(lane) == "local" {
         Some(
-            match left_locally(pass.hosted.project, pass.state_dir, lane, proof) {
+            match left_locally_for(pass.hosted.project, pass.state_dir, lane, proof) {
                 Answer::Live(()) => Answer::Live(None),
                 Answer::Gone => Answer::Gone,
                 Answer::Unreadable { cause } => Answer::Unreadable { cause },
@@ -3842,7 +3905,10 @@ mod tests {
         .unwrap();
         let record = state::item_path(&root, &lane.item);
         let proof = CloseOutProof::Current(None);
-        assert_eq!(left_locally(&root, &root, &lane, proof), Answer::Live(()));
+        assert_eq!(
+            left_locally_for(&root, &root, &lane, proof),
+            Answer::Live(())
+        );
 
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         std::fs::write(&record, "{}\n").unwrap();
@@ -3859,11 +3925,14 @@ mod tests {
             .unwrap()
         };
         assert_eq!(teardown("2026-01-29T15:10:00Z").removed, [record]);
-        assert_eq!(left_locally(&root, &root, &lane, proof), Answer::Gone);
+        assert_eq!(left_locally_for(&root, &root, &lane, proof), Answer::Gone);
 
         lane.session_since = Some("2026-01-29T15:20:00Z".into());
         assert!(teardown("2026-01-29T15:30:00Z").removed.is_empty());
-        assert_eq!(left_locally(&root, &root, &lane, proof), Answer::Live(()));
+        assert_eq!(
+            left_locally_for(&root, &root, &lane, proof),
+            Answer::Live(())
+        );
     }
 
     #[test]
@@ -3900,7 +3969,7 @@ mod tests {
         .unwrap();
         let proof = CloseOutProof::Current(None);
         assert_eq!(
-            left_locally(&project, &project.join("overridden"), &lane, proof),
+            left_locally_for(&project, &project.join("overridden"), &lane, proof),
             Answer::Gone
         );
     }

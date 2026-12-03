@@ -491,25 +491,6 @@ pub fn close_lane(
         .as_ref()
         .map(|(_, members)| members)
         .is_some_and(|members| members.mail_guard == Some(true));
-    let legacy_delivery = open
-        .as_ref()
-        .filter(|(_, members)| members.needs_merge_proof())
-        .and_then(|(_, members)| {
-            members
-                .cycle
-                .as_ref()
-                .and_then(|row| ops::Delivery::from_cycle_value(&row.cycle))
-                .or_else(|| {
-                    members
-                        .box_check_delivery
-                        .as_ref()
-                        .map(|held| ops::Delivery::Pr {
-                            pr: held.pr,
-                            repo: Some(held.repo.clone()),
-                        })
-                })
-        })
-        .map(|delivery| delivery.with_repo(who.repo.as_deref()));
     let requires_merge = r.require_merge
         || r.recover_close_out
         || open
@@ -537,7 +518,6 @@ pub fn close_lane(
         mail_guard: Cell::new(retry_mail_guard),
         close_reads: RefCell::new(CloseReads::preflight(&lane, caps)),
         delivery_cycle: OnceCell::new(),
-        legacy_delivery,
         merge_attempt: RefCell::new(None),
     };
     if let Some((intent, members)) = open {
@@ -550,20 +530,17 @@ pub fn close_lane(
             if !proof.matches(&lane) {
                 return Err(refused("lane-moved", &[("item", &r.item)]));
             }
-            if !proof.admits(close.merge_delivery().as_ref(), r.recover_close_out) {
+            if (r.delivery.is_some() || r.recover_close_out)
+                && !proof.admits(close.requested_delivery().as_ref(), r.recover_close_out)
+            {
                 return Err(refused("merge-delivery-mismatch", &[("item", &r.item)]));
             }
             close.merge_attempt.replace(Some(proof));
         }
         if let Some(held) = members.independent_close.and_then(|held| held.delivery)
-            && Some(held) != close.requested_delivery()
-        {
-            return Err(refused("merge-delivery-mismatch", &[("item", &r.item)]));
-        }
-        if let Some(held) = close.legacy_delivery.as_ref()
             && close
                 .requested_delivery()
-                .is_some_and(|requested| &requested != held)
+                .is_some_and(|requested| requested != held)
         {
             return Err(refused("merge-delivery-mismatch", &[("item", &r.item)]));
         }
@@ -577,10 +554,8 @@ pub fn close_lane(
                 || (legacy_merge && close.hosted() && lane.status == LaneStatus::Running);
         }
         let ground = Ground::Held(members.close.unwrap_or(state::CloseGround::Exited));
-        let landing = if (members.cycle.is_none() || close.legacy_delivery.is_some())
-            && r.delivery.is_some()
-        {
-            close.landing(&ground, false, false)?
+        let landing = if r.delivery.is_some() {
+            close.landing(&ground, false, false, members.cycle.as_ref())?
         } else {
             Landing::default()
         };
@@ -646,7 +621,6 @@ struct Close<'a> {
     mail_guard: Cell<bool>,
     close_reads: RefCell<CloseReads>,
     delivery_cycle: OnceCell<std::result::Result<state::CycleRow, String>>,
-    legacy_delivery: Option<ops::Delivery>,
     merge_attempt: RefCell<Option<state::MergeClose>>,
 }
 
@@ -1082,7 +1056,7 @@ impl Close<'_> {
         let acts = !matches!(judged, LaneState::Exited) && self.hosted();
         let host_absent =
             acts && !self.mail_guard.get() && self.refuse_ask_unless_gone(&mut notes, None)?;
-        let landing = self.landing(&ground, host_absent, true)?;
+        let landing = self.landing(&ground, host_absent, true, None)?;
         let merge_authorized = self.merge_attempt.borrow().is_some();
         if let Some(proof) = &mut *self.merge_attempt.borrow_mut() {
             proof.stop_host = acts && !host_absent;
@@ -1108,7 +1082,7 @@ impl Close<'_> {
 
     /// The close on `ground` with the landing its delivery names recorded.
     fn close_on(&self, ground: Ground, host_absent: bool) -> Result<Closed> {
-        let landing = self.landing(&ground, host_absent, false)?;
+        let landing = self.landing(&ground, host_absent, false, None)?;
         self.persist(ground, landing)
     }
 
@@ -1121,7 +1095,13 @@ impl Close<'_> {
     /// the recorder refuses, or a completion that failed, holds the close
     /// unless the request's disposal gives that part up. Missing evidence
     /// from a named delivery is reported with the close.
-    fn landing(&self, ground: &Ground, host_absent: bool, legacy_running: bool) -> Result<Landing> {
+    fn landing(
+        &self,
+        ground: &Ground,
+        host_absent: bool,
+        legacy_running: bool,
+        held_cycle: Option<&state::CycleRow>,
+    ) -> Result<Landing> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
         let completed = matches!(
@@ -1165,7 +1145,8 @@ impl Close<'_> {
             false
         };
         let (mut record, mut open) = (false, false);
-        if self.r.delivery.is_some()
+        if held_cycle.is_none()
+            && self.r.delivery.is_some()
             && let Some(delivery) = self.merge_delivery()
             && !matches!(
                 ground,
@@ -1489,12 +1470,10 @@ impl Close<'_> {
     }
 
     fn merge_delivery(&self) -> Option<ops::Delivery> {
-        self.requested_delivery()
-            .or_else(|| self.legacy_delivery.clone())
-            .or_else(|| {
-                ops::Delivery::from_cycle(self.lane)
-                    .map(|delivery| delivery.with_repo(self.who.repo.as_deref()))
-            })
+        self.requested_delivery().or_else(|| {
+            ops::Delivery::from_cycle(self.lane)
+                .map(|delivery| delivery.with_repo(self.who.repo.as_deref()))
+        })
     }
 
     /// The close stops the session before releasing its worktree. A standing
@@ -1537,7 +1516,7 @@ impl Close<'_> {
         let left = if self.hosted() {
             hosted::record_left_for(self.scripts, self.lane, proof)
         } else {
-            hosted::left_locally(
+            hosted::left_locally_for(
                 &self.settings.roots.project,
                 &self.settings.state_dir,
                 self.lane,
@@ -1566,7 +1545,7 @@ impl Close<'_> {
         }
         let landed = if let Some(replacement) = replacement {
             self.recovery_landed(replacement)?
-        } else if self.r.delivery.is_some() || self.legacy_delivery.is_some() {
+        } else if self.r.delivery.is_some() {
             let row = self
                 .delivery_cycle(&delivery)
                 .as_ref()
@@ -1594,7 +1573,7 @@ impl Close<'_> {
             self.lane,
             delivery,
             self.r.recover_close_out,
-            self.r.delivery.is_none() && self.legacy_delivery.is_none(),
+            self.r.delivery.is_none(),
         )));
         Ok(true)
     }

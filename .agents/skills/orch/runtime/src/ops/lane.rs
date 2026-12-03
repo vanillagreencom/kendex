@@ -2487,7 +2487,11 @@ fn update_close_on_repeat(
             .independent_close
             .as_ref()
             .and_then(|held| held.delivery.as_ref())
-            .is_some_and(|held| Some(held) != incoming.and_then(|id| id.close_delivery.as_ref()))
+            .is_some_and(|held| {
+                incoming
+                    .and_then(|id| id.close_delivery.as_ref())
+                    .is_some_and(|delivery| delivery != held)
+            })
     {
         return Err(
             agent_runtime::Error::refused("merge-delivery-mismatch", &[("item", &r.item)]).into(),
@@ -2513,7 +2517,7 @@ fn update_close_on_repeat(
             .as_ref()
             .is_none_or(|held| held.delivery.is_none() && incoming.delivery.is_some())
     });
-    let cycle = (members.cycle.is_none() || record_merge) && r.cycle.is_some();
+    let cycle = members.cycle.is_none() && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
     let same_check = r.box_check_delivery.as_ref().is_some_and(|incoming| {
         members

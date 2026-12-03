@@ -3633,36 +3633,6 @@ fn a_held_hosted_close_asked_again_keeps_its_receipts_and_records_its_delivery()
     assert_eq!(observation["host_close"], "failed", "{held}");
     let archive = observation["archive"].clone();
     assert!(archive.is_string(), "the first close archived: {held}");
-    // Model a held terminal intent from before authorization was stored.
-    // The tracker verdict cannot grant that intent a new stop.
-    let admitted = fleet.fleet();
-    let mut legacy = admitted.clone();
-    let intent = legacy["intents"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|intent| intent["op"] == "close-resources")
-        .unwrap();
-    intent.as_object_mut().unwrap().remove("independent_close");
-    intent["cycle"] = json!({"cycle":{"pr":7,"repo":"o/r","stamps":{"merged":"2026-01-29T16:20:00Z"}},"lines":[]});
-    let before = fleet.provider_calls().len();
-    fleet.disk(
-        &format!("{REMOTE_ROOT}/.git"),
-        "gitdir: /w/clone/.git/worktrees/ken-1
-",
-    );
-    std::fs::write(fleet.fleet_path(), legacy.to_string()).unwrap();
-    let refused = fleet.close(json!({"op":"close-lane","item":"KEN-1"}));
-    assert_eq!(
-        refused["refusal"]["key"], "merge-proof-missing",
-        "{refused}"
-    );
-    assert!(
-        fleet.provider_calls()[before..]
-            .iter()
-            .all(|call| { !call.starts_with("stop ") && !call.starts_with("close ") })
-    );
-    std::fs::write(fleet.fleet_path(), admitted.to_string()).unwrap();
     fleet
         .env
         .retain(|(name, _)| name != "LANE_HOST_STUB_CLOSE_STATUS");
@@ -8745,11 +8715,9 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         } else {
             "boxes-unticked cause=evidence-absent boxes=1,2"
         };
-        let gap = json!({
-            "note": note,
-            "comment_at_confirmation": "not-attempted",
-        });
-        assert_eq!(intent["box_gap"], gap, "{held}");
+        let gap = intent["box_gap"].clone();
+        assert_eq!(gap["note"], note, "{held}");
+        assert_eq!(gap["comment_at_confirmation"], "not-attempted", "{held}");
         if restore_history {
             let unchecked = fleet.close(bare);
             assert_eq!(unchecked["result"]["word"], "unconfirmed", "{unchecked}");
@@ -8772,6 +8740,7 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
             assert!(description.contains("- [x] first"), "{description}");
             assert!(description.contains("- [x] second"), "{description}");
             assert!(renewed["box_gap"].is_null(), "{rechecked}");
+            assert_eq!(renewed["cycle"], intent["cycle"], "{rechecked}");
             Value::Null
         } else {
             gap
@@ -9945,12 +9914,24 @@ fn a_handoff_recovery_retries_its_admitted_delivery_after_partial_teardown() {
             .any(|call| call.starts_with("stop ") || call.starts_with("close "))
     );
 
+    let unread = fleet.close(request.clone());
+    assert_eq!(unread["refusal"]["key"], "boxes-unsettled", "{unread}");
+    assert_eq!(refusal_fields(&unread)["cause"], "pr-missing", "{unread}");
+    assert!(
+        !fleet.provider_calls()[before.len()..]
+            .iter()
+            .any(|call| call.starts_with("stop ") || call.starts_with("close "))
+    );
+
     let original = fleet.fleet();
     let mut moved = original.clone();
     moved["lanes"][0]["session_id"] = json!("replacement-after-admission");
     std::fs::write(fleet.fleet_path(), moved.to_string()).unwrap();
-    let refused = fleet.close(request.clone());
-    assert_eq!(refused["refusal"]["key"], "lane-moved", "{refused}");
+    let bare = json!({"op":"close-lane","item":"KEN-1"});
+    for retry in [request, bare.clone()] {
+        let refused = fleet.close(retry);
+        assert_eq!(refused["refusal"]["key"], "lane-moved", "{refused}");
+    }
     assert!(
         !fleet.provider_calls()[before.len()..]
             .iter()
@@ -9961,7 +9942,7 @@ fn a_handoff_recovery_retries_its_admitted_delivery_after_partial_teardown() {
     fleet.env.retain(|(name, _)| {
         name != "LANE_HOST_STUB_CLOSE_STATUS" && name != "LANE_HOST_STUB_CLOSE_ERROR"
     });
-    let closed = fleet.close(request);
+    let closed = fleet.close(bare);
     assert_eq!(closed["result"]["word"], "closed", "{closed}");
     assert!(
         closed["result"]["notes"]
