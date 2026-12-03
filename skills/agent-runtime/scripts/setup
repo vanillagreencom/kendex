@@ -139,7 +139,7 @@ refuse() { # KEY FIELD=VALUE...
 # Only claim decisions touch this short guard. Cargo and publication hold
 # the keyed owner record instead, so a contender can inspect a live build.
 with_claim_update() (
-  local guard="$1" error attempts=0
+  local guard="$1" error attempts=0 status=0
   shift
   until error="$(mkdir -- "$guard" 2>&1)"; do
     [ -w "${guard%/*}" ] && [ -x "${guard%/*}" ] ||
@@ -151,8 +151,17 @@ with_claim_update() (
     fi
     sleep 0.1
   done
-  trap 'rm -f -- "$guard/claim" "$guard/mirror"; rmdir -- "$guard"' EXIT
-  "$@"
+  remove_guard() {
+    rm -f -- "$guard/claim" "$guard/mirror"
+    rmdir -- "$guard"
+  }
+  trap remove_guard EXIT
+  # Bash 3.2 suppresses a nested EXIT trap when claim release already runs
+  # inside EXIT. Catch callback refusals and remove the guard explicitly.
+  ( "$@" ) || status=$?
+  trap - EXIT
+  remove_guard || { [ "$status" -ne 0 ] || status=1; }
+  exit "$status"
 )
 
 # prune: usage()'s removal after a build, run in a subshell so no read in it
