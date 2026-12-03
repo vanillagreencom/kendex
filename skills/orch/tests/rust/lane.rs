@@ -6101,20 +6101,29 @@ fn a_park_of_a_record_naming_no_repository_reads_the_fleets_own() {
     assert_eq!(fleet.lane("KEN-1")["parked"]["repo"], "o/r");
 }
 
-/// A park of a record already stopped is judged again from the record
-/// alone and stops the sandbox with no harness stop; a park of a lane its
-/// provider reads exited takes no stop either and still stops the sandbox.
+/// A provider can report Pi exited while delegated panes still need its stop.
 #[test]
 fn a_park_stops_the_sandbox_and_records_parked() {
-    for (case, status, state) in [
-        ("stopped", "stopped", "running"),
-        ("exited", "running", "exited"),
+    for (case, status, harness, state, expected_stop) in [
+        ("stopped", "stopped", "claude", "running", None),
+        ("exited", "running", "claude", "exited", None),
+        (
+            "exited Pi",
+            "running",
+            "pi",
+            "exited",
+            Some("stop --item KEN-1 --harness pi"),
+        ),
     ] {
         let mut fleet = Fleet::park_world();
         fleet.answer("HARNESS_STATE", state);
+        if expected_stop.is_some() {
+            fleet.answer("STOP_LINE", "stopped item=KEN-1 processes=0");
+        }
         fleet.write_lanes(vec![{
             let mut lane = with("repo", json!("o/r"));
             lane["status"] = json!(status);
+            lane["harness"] = json!(harness);
             lane
         }]);
         fleet.plant_tracker("KEN-1", "started");
@@ -6123,14 +6132,22 @@ fn a_park_stops_the_sandbox_and_records_parked() {
         assert_eq!(answer["result"]["word"], "parked", "{case}: {answer}");
         assert_eq!(fleet.lane("KEN-1")["status"], "parked", "{case}");
         let calls = fleet.provider_calls();
-        assert!(
-            !calls.iter().any(|c| c.starts_with("stop --")),
+        let sandbox_stop = calls
+            .iter()
+            .position(|c| c == "stop-sandbox --item KEN-1")
+            .unwrap_or_else(|| panic!("{case}: sandbox stop missing from {calls:?}"));
+        let harness_stop = calls
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.starts_with("stop --"));
+        assert_eq!(
+            harness_stop.map(|(_, c)| c.as_str()),
+            expected_stop,
             "{case}: {calls:?}"
         );
-        assert!(
-            calls.iter().any(|c| c == "stop-sandbox --item KEN-1"),
-            "{case}: {calls:?}"
-        );
+        if let Some((position, _)) = harness_stop {
+            assert!(position < sandbox_stop, "{case}: {calls:?}");
+        }
     }
 }
 
