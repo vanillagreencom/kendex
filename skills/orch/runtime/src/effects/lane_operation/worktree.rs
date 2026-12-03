@@ -405,33 +405,56 @@ fn holds_submodule(pinned: &Pinned) -> std::result::Result<bool, String> {
         }
     }
     let index = git_output(pinned, "ls-files", &["ls-files", "--stage", "-z"])?;
-    for entry in index.stdout.split(|byte| *byte == 0) {
-        // `<mode> <object> <stage>\t<path>` (git-ls-files(1)).
-        let Some(rest) = entry.strip_prefix(b"160000 ") else {
-            continue;
-        };
-        let Some(tab) = rest.iter().position(|byte| *byte == b'\t') else {
-            return Err("ls-files:a gitlink entry names no path".to_owned());
-        };
-        let git_entry = Path::new(pinned.root)
-            .join(OsStr::from_bytes(&rest[tab + 1..]))
-            .join(".git");
-        // A file standing at the gitlink's path (a person's replacement of
-        // a vendored submodule) is no populated submodule, as git reads it;
-        // the status read lists it as dirt.
-        match std::fs::symlink_metadata(&git_entry) {
-            Ok(_) => return Ok(true),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            Err(e) => {
-                return Err(format!("ls-files:{}:{}", git_entry.display(), e.kind()));
-            }
+    for entry in gitlinks(&index.stdout) {
+        if populated_gitlink(&Path::new(pinned.root).join(entry?.path))? {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+struct Gitlink<'a> {
+    path: &'a Path,
+    skip_worktree: bool,
+}
+
+fn gitlinks(index: &[u8]) -> impl Iterator<Item = std::result::Result<Gitlink<'_>, String>> {
+    index.split(|byte| *byte == 0).filter_map(|entry| {
+        // `<mode> <object> <stage>\t<path>`, with a status tag when
+        // the caller uses `-t`. Git prints `S` for skip-worktree entries.
+        let skip_worktree = entry.starts_with(b"S ");
+        let entry = if entry.get(1) == Some(&b' ') {
+            &entry[2..]
+        } else {
+            entry
+        };
+        let rest = entry.strip_prefix(b"160000 ")?;
+        Some(
+            rest.iter()
+                .position(|byte| *byte == b'\t')
+                .map(|tab| Gitlink {
+                    path: Path::new(OsStr::from_bytes(&rest[tab + 1..])),
+                    skip_worktree,
+                })
+                .ok_or_else(|| "ls-files:a gitlink entry names no path".to_owned()),
+        )
+    })
+}
+
+fn populated_gitlink(path: &Path) -> std::result::Result<bool, String> {
+    let git_entry = path.join(".git");
+    match std::fs::symlink_metadata(&git_entry) {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(format!("ls-files:{}:{}", git_entry.display(), e.kind())),
+    }
 }
 
 /// The git folders a close reads a linked worktree through: the worktree
@@ -627,25 +650,57 @@ pub(super) fn publication_main(
         return Ok(None);
     }
     if require_clean {
-        // A submodule's checkout has its own configuration. Keep the hold
-        // where publication would need to judge one, and prevent status
-        // from entering a submodule a live lane adds during this read.
+        // The status below suppresses submodule reads. Compare the index
+        // to the published tree first, including any removed gitlink.
+        let staged = read(
+            "publication-staged",
+            &[
+                "diff-index",
+                "--cached",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "HEAD",
+                "--",
+            ],
+        )?;
+        if staged.status.code() == Some(1) {
+            return Ok(None);
+        }
+        checked_output("publication-staged", staged)?;
+
         let tracked = checked_output(
             "publication-index",
-            read("publication-index", &["ls-files", "--stage", "-z"])?,
+            read("publication-index", &["ls-files", "--stage", "-t", "-z"])?,
         )?;
-        if tracked
-            .stdout
-            .split(|byte| *byte == 0)
-            .any(|entry| entry.starts_with(b"160000 "))
-        {
-            return Err("publication-submodule-unread".to_owned());
+        // A populated submodule has its own configuration. For a clean
+        // uninitialized one, require a directory with no nested Git entry
+        // or an absent path marked skip-worktree by the sparse checkout.
+        for entry in gitlinks(&tracked.stdout) {
+            let Gitlink {
+                path,
+                skip_worktree,
+            } = entry?;
+            let path = root.join(path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && skip_worktree => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("publication-gitlink:{}", e.kind())),
+            }
+            if populated_gitlink(&path)? {
+                return Err("publication-submodule-unread".to_owned());
+            }
         }
         let status = checked_output(
             "publication-status",
             read(
                 "publication-status",
                 &[
+                    "-c",
+                    "core.fileMode=true",
                     "--no-optional-locks",
                     "status",
                     "--porcelain",

@@ -3161,7 +3161,7 @@ fn current_published_tip(
     let branch = push.send.reference.trim_start_matches("refs/heads/");
     let host = hosted::host_of(lane);
     if host == "local" {
-        let Some(main) = local_publication_worktree(settings, lane, root, push)? else {
+        let Some(main) = local_publication_worktree(settings, lane, root, push, true)? else {
             return Ok(false);
         };
         local_publication_ref(settings, &main, root, &push.send)
@@ -3182,6 +3182,7 @@ fn local_publication_worktree(
     lane: &Lane,
     root: &str,
     push: &BranchPublication,
+    check_clean: bool,
 ) -> HoldRead<Option<PathBuf>> {
     crate::effects::publication_worktree(
         lane,
@@ -3189,7 +3190,7 @@ fn local_publication_worktree(
         root,
         &push.send.reference,
         &push.head,
-        matches!(push.proof, PublicationProof::Clean { .. }),
+        check_clean && matches!(push.proof, PublicationProof::Clean { .. }),
     )
     .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-head", cause))
 }
@@ -3556,7 +3557,8 @@ fn local_hold_is_current(
 ) -> HoldRead<bool> {
     let root = crate::watch::hosted::mail_root(lane)
         .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-head", cause))?;
-    if local_publication_worktree(settings, lane, root, push)?.is_none() {
+    // Cleanliness was read before transport, outside the fleet launch lock.
+    if local_publication_worktree(settings, lane, root, push, false)?.is_none() {
         return Ok(false);
     }
     let Some((latest, doc)) = clean_branch_push(item_path, clis, lane, Some(&push.head))? else {
