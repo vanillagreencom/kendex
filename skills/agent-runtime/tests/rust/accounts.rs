@@ -2802,6 +2802,164 @@ fn an_unreadable_percentage_reads_unmeasured_never_zero() {
 }
 
 #[test]
+fn codex_inventory_reports_the_binding_observed_window() {
+    let mut world = World::new(&[("AGENT_RUNTIME_USAGE_TTL", "0")]);
+    let session_reset = now() + 3_600;
+    let week_reset = now() + 86_400;
+    let cases = [
+        (
+            "tight-session",
+            Some((66.5, session_reset)),
+            Some(1),
+            Some((33.5, "session", session_reset)),
+        ),
+        (
+            "tight-week",
+            Some((1.0, session_reset)),
+            Some(49),
+            Some((51.0, "weekly", week_reset)),
+        ),
+        (
+            "equal",
+            Some((46.0, session_reset)),
+            Some(46),
+            Some((54.0, "weekly", week_reset)),
+        ),
+        (
+            "weekly-only",
+            None,
+            Some(66),
+            Some((34.0, "weekly", week_reset)),
+        ),
+        (
+            "session-only",
+            Some((46.0, session_reset)),
+            None,
+            Some((54.0, "session", session_reset)),
+        ),
+        ("zero", None, Some(0), Some((100.0, "weekly", week_reset))),
+        ("empty", None, None, None),
+        ("expired", Some((0.5, now() - 60)), Some(1), None),
+    ];
+    let accounts: Vec<Value> = cases
+        .iter()
+        .map(|(alias, ..)| {
+            let mut row = measured(alias, 20, 10);
+            row["harness"] = json!("codex");
+            row
+        })
+        .collect();
+    world.plant_listing(&accounts);
+    for (alias, session, week, _) in cases {
+        let session = session.map(|(used, reset)| {
+            json!({
+                "used_percent": used, "reset_at": reset, "limit_window_seconds": 18_000,
+            })
+        });
+        let week = week.map(|used| {
+            json!({
+                "used_percent": used, "reset_at": week_reset, "limit_window_seconds": 604_800,
+            })
+        });
+        let (primary, secondary) = if session.is_some() {
+            (session, week)
+        } else {
+            (week, None)
+        };
+        world.plant_answer(
+            &format!("token-{alias}"),
+            "usage",
+            &json!({"rate_limit": {"primary_window": primary, "secondary_window": secondary}}),
+            None,
+        );
+    }
+    let inventory = world.roster();
+    for (alias, _, _, binding) in cases {
+        let row = &inventory["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["alias"] == json!(alias))
+            .unwrap()["record"];
+        match binding {
+            Some((headroom, bucket, reset)) => {
+                assert_eq!(row["status"], json!("ok"), "{alias}: {row}");
+                assert_eq!(
+                    row["headroom_pct"].as_f64(),
+                    Some(headroom),
+                    "{alias}: {row}"
+                );
+                assert_eq!(row["binding_bucket"], json!(bucket), "{alias}: {row}");
+                assert_eq!(
+                    row["binding_resets_at"],
+                    json!(stamp(reset)),
+                    "{alias}: {row}"
+                );
+            }
+            None => {
+                assert_eq!(row["status"], json!("no_usage_data"), "{alias}: {row}");
+                for field in [
+                    "headroom_pct",
+                    "binding_bucket",
+                    "binding_resets_at",
+                    "session_5h_pct",
+                    "weekly_pct",
+                ] {
+                    assert_eq!(row[field], Value::Null, "{alias}: {row}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn codex_inventory_leaves_an_expired_backoff_sample_unread() {
+    let mut world = World::new(&[("AGENT_RUNTIME_USAGE_TTL", "300")]);
+    world.write_fleet(Vec::new(), None);
+    let mut codex = measured("acodex", 2, 66);
+    codex["harness"] = json!("codex");
+    world.plant_listing(&[codex]);
+    let path = world.record_path("codex", "acodex");
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    record["fetched_at"] = json!(now() - 600);
+    record["usage_fetched_at"] = json!(now() - 600);
+    std::fs::write(path, record.to_string()).unwrap();
+    world.plant_answer("token-acodex", "usage", &json!({}), Some("429 0"));
+
+    for _ in 0..2 {
+        let inventory = world.roster();
+        let row = &inventory["rows"][0]["record"];
+        assert_eq!(row["status"], json!("rate_limited"), "{inventory}");
+        assert!(
+            row["usage_age_s"].as_u64().is_some_and(|age| age >= 600),
+            "{inventory}"
+        );
+        for field in [
+            "headroom_pct",
+            "binding_bucket",
+            "binding_resets_at",
+            "session_5h_pct",
+            "weekly_pct",
+        ] {
+            assert_eq!(row[field], Value::Null, "{inventory}");
+        }
+    }
+    assert_eq!(world.curl_log(), ["usage token-acodex"]);
+
+    let running = world.pick(&PickRequest {
+        lane: Some(world.dir("acodex")),
+        ..PickRequest::new(Harness::Codex)
+    });
+    assert_eq!(running["answer"], json!("lane"), "{running}");
+    assert_eq!(running["record"]["headroom_pct"], json!(98), "{running}");
+    assert_eq!(
+        running["record"]["binding_bucket"],
+        json!("weekly"),
+        "{running}"
+    );
+}
+
+#[test]
 fn a_usage_429_keeps_the_cached_reading_with_its_age_and_the_window_posts_nothing() {
     let mut world = World::new(&[("AGENT_RUNTIME_USAGE_TTL", "0")]);
     world.write_fleet(Vec::new(), None);
@@ -3950,11 +4108,12 @@ fn each_endpoint_shape_is_read_as_its_recorded_body() {
     claude_usage["iguana_necktie"] = json!({"limit_dollars": 50, "used_dollars": 20, "remaining_dollars": 30,
         "resets_at": "2099-08-01T06:00:00Z", "locked_reason": null});
     world.plant_answer("token-aclaude", "usage", &claude_usage, None);
+    let codex_week_reset = now() + 86_400;
     world.plant_answer(
         "token-acodex",
         "usage",
         &json!({"rate_limit": {
-            "primary_window": {"used_percent": 44, "reset_at": 1_785_000_000, "limit_window_seconds": 604_800},
+            "primary_window": {"used_percent": 44, "reset_at": codex_week_reset, "limit_window_seconds": 604_800},
             "secondary_window": null},
             "credits": {"has_credits": true, "unlimited": false, "overage_limit_reached": false, "balance": "6000"},
             "spend_control": {"reached": false}}),
@@ -4004,7 +4163,7 @@ fn each_endpoint_shape_is_read_as_its_recorded_body() {
         "a 7-day primary window fills the weekly slot: {codex}"
     );
     assert_eq!(codex["headroom_pct"], json!(56));
-    assert_eq!(codex["resets"]["weekly"], json!("2026-07-25T17:20:00Z"));
+    assert_eq!(codex["resets"]["weekly"], json!(stamp(codex_week_reset)));
     assert_eq!(codex["credits"]["balance"], json!(6000));
     assert_eq!(codex["credits"]["spend_control_reached"], json!(false));
     let copilot = row("acopilot");
@@ -4082,6 +4241,8 @@ fn codex_credit_room_requires_a_readable_spend_control() {
             json!(if room { "room" } else { "walled" }),
             "{case}"
         );
+        assert_eq!(row["headroom_pct"], json!(0), "{case}: {row}");
+        assert_eq!(row["binding_bucket"], json!("weekly"), "{case}: {row}");
         // The roster's detail is the diagnostic shown for this account.
         let detail = row["detail"].as_str().unwrap_or_default();
         assert_eq!(

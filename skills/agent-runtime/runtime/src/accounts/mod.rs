@@ -814,6 +814,12 @@ pub fn roster(
     roster_naming(settings, provider, None, now)
 }
 
+/// The local CLI roster reports observed quota. Codex can run out on
+/// either of its windows, independently of what an account pick judges.
+pub fn inventory(settings: &Env, now: u64) -> std::result::Result<Roster, String> {
+    roster_with(settings, None, None, listing::View::Inventory, now)
+}
+
 /// [`roster`], with the account a named pick asks about, `(harness,
 /// directory)`, measured beside the listing where the listing does not
 /// list it: a named account that exists is judged on what it reads, never
@@ -824,7 +830,7 @@ pub fn roster_naming(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> std::result::Result<Roster, String> {
-    roster_with(settings, provider, named, LocalUsage::All, false, now)
+    roster_with(settings, provider, named, listing::View::Roster, now)
 }
 
 #[derive(Clone, Copy)]
@@ -860,8 +866,10 @@ pub fn roster_for_pick_scoped(
         settings,
         provider,
         named,
-        local_usage,
-        use_declared_tokens,
+        listing::View::Pick {
+            local_usage,
+            use_declared_tokens,
+        },
         now,
     )
 }
@@ -870,8 +878,7 @@ fn roster_with(
     settings: &Env,
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
-    local_usage: LocalUsage,
-    use_declared_tokens: bool,
+    view: listing::View,
     now: u64,
 ) -> std::result::Result<Roster, String> {
     let accounts = settings.accounts.get().map_err(|e| e.to_string())?;
@@ -879,16 +886,8 @@ fn roster_with(
         .as_ref()
         .map_or(LOCAL, |p| p.host.as_str())
         .to_owned();
-    let listing = listing::list_with(
-        settings,
-        &accounts,
-        provider,
-        named,
-        local_usage,
-        use_declared_tokens,
-        now,
-    )
-    .map_err(|cause| format!("host={host_word} {cause}"))?;
+    let listing = listing::list_with(settings, &accounts, provider, named, view, now)
+        .map_err(|cause| format!("host={host_word} {cause}"))?;
     Roster::from_listing(listing, &accounts, &today(now))
         .ok_or_else(|| format!("host={host_word} parse=failed"))
 }
@@ -1375,9 +1374,10 @@ pub(crate) const MODEL: &str = "model";
 
 /// The 5-hour window, which can stop a session hours before any plan
 /// window. A launch projects it. A controller's own question and a supplied
-/// Claude row in `accounts judge` read its current figure. The roster and
-/// a running lane's own pick read the plan windows. The usage cache also
-/// asks again a figure past its reset ([`cache::consumed_reset`]).
+/// Claude row in `accounts judge` read its current figure. The Codex
+/// inventory compares it to the weekly window. A running lane's own pick
+/// reads the plan windows. The usage cache asks again a figure past its
+/// reset ([`cache::consumed_reset`]).
 pub(crate) const SESSION: Window = Window {
     bucket: "session",
     field: "session_5h_pct",

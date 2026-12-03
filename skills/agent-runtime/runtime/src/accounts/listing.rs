@@ -54,6 +54,16 @@ pub struct Listing {
     pub notes: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum View {
+    Roster,
+    Inventory,
+    Pick {
+        local_usage: LocalUsage,
+        use_declared_tokens: bool,
+    },
+}
+
 /// One listing's reading state: the settings, the cache's place, the clock
 /// and the lines said beside the rows. A provider's reader measures its
 /// rows through it as this machine's are measured.
@@ -72,6 +82,7 @@ pub struct Ctx<'a> {
     today: String,
     pub notes: Vec<String>,
     retry_spent: bool,
+    view: View,
 }
 
 impl<'a> Ctx<'a> {
@@ -100,6 +111,7 @@ impl<'a> Ctx<'a> {
             today: super::today(now),
             notes: Vec::new(),
             retry_spent: false,
+            view: View::Roster,
         })
     }
 
@@ -107,6 +119,10 @@ impl<'a> Ctx<'a> {
         let elapsed =
             clock::Clock::now(&clock::SystemClock).saturating_duration_since(self.started);
         self.now.saturating_add(elapsed.as_secs())
+    }
+
+    fn codex_inventory(&self, harness: Harness) -> bool {
+        matches!(self.view, View::Inventory) && harness == Harness::Codex
     }
 }
 
@@ -134,15 +150,7 @@ pub fn list(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> Result<Listing, String> {
-    list_with(
-        settings,
-        accounts,
-        provider,
-        named,
-        LocalUsage::All,
-        false,
-        now,
-    )
+    list_with(settings, accounts, provider, named, View::Roster, now)
 }
 
 pub(super) fn list_with(
@@ -150,11 +158,18 @@ pub(super) fn list_with(
     accounts: &AccountSettings,
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
-    local_usage: LocalUsage,
-    use_declared_tokens: bool,
+    view: View,
     now: u64,
 ) -> Result<Listing, String> {
     let mut ctx = Ctx::new(settings, accounts, now)?;
+    ctx.view = view;
+    let (local_usage, use_declared_tokens) = match view {
+        View::Roster | View::Inventory => (LocalUsage::All, false),
+        View::Pick {
+            local_usage,
+            use_declared_tokens,
+        } => (local_usage, use_declared_tokens),
+    };
     let tokens = if use_declared_tokens {
         usage::token_files(settings.account_tokens).map_err(|e| e.to_string())?
     } else {
@@ -1029,7 +1044,7 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
         let (refusal, age) = cache::refusal(&record, "usage", now)?;
         let evidence = refusal_evidence(&refusal);
         Some((
-            refused_reading(&record, harness, &refusal, age, now),
+            refused_reading(ctx, &record, harness, &refusal, age, now),
             evidence,
         ))
     };
@@ -1114,6 +1129,7 @@ fn spans(
 /// 429 with no such figure, reported as the record states it with no
 /// windows and the record's own age.
 fn refused_reading(
+    ctx: &Ctx,
     record: &cache::Record,
     harness: Harness,
     refusal: &Refusal,
@@ -1123,11 +1139,7 @@ fn refused_reading(
     if refusal.status == "rate_limited"
         && let FigureRead::Served(figure) = cache::figure(record, harness, Some(FIVE_HOURS_S), now)
     {
-        let mut reading = served(
-            figure,
-            "rate_limited",
-            format!("{}; these are the last figures it gave", refusal.detail),
-        );
+        let mut reading = backed_off(ctx, harness, figure, refusal.detail.clone());
         reading.refused_endpoint = Some("usage");
         return reading;
     }
@@ -1140,6 +1152,22 @@ fn refused_reading(
     reading.age = Some(age);
     reading.refused_endpoint = Some("usage");
     reading
+}
+
+/// Operational reads can use the retained sample during a 429. The Codex
+/// inventory reports it only within the normal cache freshness interval.
+fn backed_off(ctx: &Ctx, harness: Harness, figure: Box<cache::Figure>, detail: String) -> Reading {
+    if ctx.codex_inventory(harness) && figure.age >= ctx.serve_max_age {
+        let mut reading =
+            Reading::refused("rate_limited", format!("{detail}; usage figure expired"));
+        reading.age = Some(figure.age);
+        return reading;
+    }
+    served(
+        figure,
+        "rate_limited",
+        format!("{detail}; these are the last figures it gave"),
+    )
 }
 
 /// A usage 429 can authorize succession. A 403 without a confirmed plan
@@ -1508,11 +1536,7 @@ fn refused_answer(
     };
     remember_usage_refusal(ctx, query, refusal, status != PLAN_ENDED, end_stamp);
     let mut reading = match kept {
-        Some(figure) => served(
-            figure,
-            "rate_limited",
-            format!("{detail}; these are the last figures it gave"),
-        ),
+        Some(figure) => backed_off(ctx, harness, figure, detail),
         None => Reading::refused(&status, detail),
     };
     reading.refused_endpoint = Some("usage");
@@ -1619,9 +1643,9 @@ pub struct Emit<'a> {
     pub words: Option<Map<String, Value>>,
 }
 
-fn buckets_of(harness: Harness, usage: &Usage) -> Value {
+fn buckets_of(harness: Harness, usage: &Usage, rounding: Rounding) -> Value {
     match usage {
-        Usage::Body(body) => usage::parse_body(harness, body, Rounding::Rounded),
+        Usage::Body(body) => usage::parse_body(harness, body, rounding),
         Usage::Provider(buckets) => buckets.clone(),
         Usage::Stated { used, granted } => {
             let pct = if used >= granted {
@@ -1662,16 +1686,27 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
     } = &e.reading;
     let mut status = status.clone();
     let mut detail = detail.clone();
+    let codex_inventory = ctx.codex_inventory(e.harness);
+    let rounding = if codex_inventory {
+        Rounding::Unrounded
+    } else {
+        Rounding::Rounded
+    };
     let mut buckets = usage
         .as_ref()
-        .map(|u| buckets_of(e.harness, u))
+        .map(|u| buckets_of(e.harness, u, rounding))
         .unwrap_or_else(|| json!({}));
+    if codex_inventory && cache::consumed_reset(&buckets, ctx.usage_now()).is_some() {
+        buckets = json!({});
+        detail = "usage figure crossed a limit reset".to_owned();
+    }
     let mut has_figure = WINDOWS
         .iter()
         .chain([&super::SESSION])
         .any(|window| buckets[window.field].is_number());
     usage::utc_resets(&mut buckets);
     if status != PLAN_ENDED
+        && (!codex_inventory || has_figure)
         && wall_overlay(ctx, e.dir, fall.as_ref(), &mut buckets)
             .and_then(|()| session_overlay(ctx, e.dir, &mut buckets))
             .is_err()
@@ -1682,7 +1717,12 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         detail = "wall record unreadable".to_owned();
     }
     let num = |key: &str| buckets.get(key).and_then(Value::as_f64);
-    let known: Vec<f64> = WINDOWS.iter().filter_map(|w| num(w.field)).collect();
+    let windows = || {
+        WINDOWS
+            .iter()
+            .chain(codex_inventory.then_some(&super::SESSION))
+    };
+    let known: Vec<f64> = windows().filter_map(|w| num(w.field)).collect();
     let credit_unit = buckets.pointer("/credits/unit").and_then(Value::as_str);
     if status == "ok" && known.is_empty() && credit_unit != Some("usd") {
         status = "no_usage_data".to_owned();
@@ -1690,8 +1730,7 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
     let measured = status == "ok" || status == "rate_limited";
     let largest = known.iter().cloned().fold(f64::MIN, f64::max);
     // A tie binds the longer window: the first at the largest figure.
-    let bind = WINDOWS
-        .iter()
+    let bind = windows()
         .find(|w| num(w.field) == Some(largest))
         .map(|w| w.bucket);
     let headroom = (measured && !known.is_empty()).then_some(100.0 - largest);
@@ -1708,8 +1747,12 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         c
     });
     if status == "no_usage_data" && detail.is_empty() {
-        detail = "authenticated, but the usage response carried no weekly, monthly or model window"
-            .to_owned();
+        detail = if codex_inventory {
+            "authenticated, but the usage response carried no weekly or five-hour window"
+        } else {
+            "authenticated, but the usage response carried no weekly, monthly or model window"
+        }
+        .to_owned();
     }
     if e.harness == Harness::Codex
         && matches!(usage, Some(Usage::Body(_)))
@@ -1758,7 +1801,13 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
             row[key] = value.clone();
         }
     }
-    binding_and_rate(&mut row, e.harness, prior.as_ref(), rated_from.as_ref());
+    binding_and_rate(
+        &mut row,
+        e.harness,
+        rounding,
+        prior.as_ref(),
+        rated_from.as_ref(),
+    );
     // Carried only while ahead, so a row with no spent window keeps the
     // shape every reader of it parses.
     if let Some(until) = buckets
@@ -1868,6 +1917,7 @@ fn wall_overlay(
 fn binding_and_rate(
     row: &mut Value,
     harness: Harness,
+    rounding: Rounding,
     prior: Option<&(Value, u64)>,
     rated_from: Option<&(Value, u64)>,
 ) {
@@ -1914,7 +1964,7 @@ fn binding_and_rate(
     // The judged window's figure in an earlier sample, and whether that
     // sample is an unlimited pool.
     let figure_in = |sample: &Value| -> (Option<f64>, bool) {
-        let mut prior_buckets = usage::parse_body(harness, sample, Rounding::Rounded);
+        let mut prior_buckets = usage::parse_body(harness, sample, rounding);
         usage::utc_resets(&mut prior_buckets);
         let candidates: Vec<(Option<String>, Option<f64>, Value)> = if bucket == "model" {
             prior_buckets["model_buckets"]
@@ -1932,6 +1982,7 @@ fn binding_and_rate(
         } else {
             let key = WINDOWS
                 .iter()
+                .chain([&super::SESSION])
                 .find(|w| w.bucket == bucket)
                 .map_or("", |w| w.field);
             vec![(
@@ -2029,13 +2080,13 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
                 row["refusal"] = json!({"cause": pool, "retry_at": Value::Null});
             }
         }
-        (Reads::Credits, _) => {
+        (Reads::Credits, _) if !ctx.codex_inventory(parsed.harness) => {
             row["binding_bucket"] = json!("credits");
             row["usage_rate_state"] = json!("credits");
             row["usage_rate_pct_per_min"] = Value::Null;
             row["projected_wall_minutes"] = Value::Null;
         }
-        (Reads::PlanEnded | Reads::Grant(_) | Reads::Wall(_), _) => {}
+        (Reads::PlanEnded | Reads::Grant(_) | Reads::Credits | Reads::Wall(_), _) => {}
     }
 }
 
