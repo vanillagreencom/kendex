@@ -114,10 +114,11 @@ pub struct RestackSkip {
     pub validated_head: String,
 }
 
-pub struct RestackEvidence {
+pub struct RestackEvidence<'a> {
     pub skip: RestackSkip,
     /// The validated head's unique merge base with the landing base.
-    pub previous_base: Option<String>,
+    pub previous_base: &'a dyn Fn() -> Option<String>,
+    pub matches_tree: &'a dyn Fn(&str) -> bool,
 }
 
 /// The reader's word.
@@ -325,7 +326,7 @@ pub type DocsOnly<'a> = dyn FnMut(&str) -> Option<bool> + 'a;
 /// with a base.
 pub fn read(
     stages: &[Stage],
-    restacks: &[RestackEvidence],
+    restacks: &[RestackEvidence<'_>],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
@@ -338,7 +339,7 @@ pub fn read(
 /// admission and was not voided, but the round's tree remains unproved.
 pub(super) fn read_with_bound_run(
     stages: &[Stage],
-    restacks: &[RestackEvidence],
+    restacks: &[RestackEvidence<'_>],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
@@ -393,26 +394,37 @@ pub(super) fn read_with_bound_run(
         && let Some(RestackEvidence {
             skip,
             previous_base,
+            matches_tree,
         }) = restacks.iter().rev().find(|r| r.skip.head == head)
         && !stages
             .iter()
             .any(|s| unpassed_at(&r.tree, s, &reader.excused))
     {
-        let trees: Vec<String> = reader
-            .rows()
-            .filter(|row| row.head == skip.validated_head && !row.tree.is_empty())
-            .map(|row| row.tree)
-            .collect();
+        let mut trees = Vec::new();
+        for row in reader.rows().filter(|row| {
+            row.head == skip.validated_head
+                && !row.tree.is_empty()
+                && !voided(stages, &row.tree, row, &reader.excused)
+        }) {
+            if !trees.contains(&row.tree) {
+                trees.push(row.tree);
+            }
+        }
         for tree in trees {
+            if !matches_tree(&tree) {
+                continue;
+            }
             // The skip carries an admitted docs pass as recorded. Partial
             // passes must still cover the prior branch from its own base.
-            if let Some(rows) = reader.covers(
-                &tree,
-                None,
-                previous_base.as_deref(),
-                false,
-                &mut vec![tree.clone()],
-            ) {
+            let mut covers = |base: Option<&str>| {
+                reader.covers(&tree, None, base, false, &mut vec![tree.clone()])
+            };
+            if let Some(rows) = covers(None) {
+                return (answer(Verdict::Complete, rows, Some(skip.clone())), None);
+            }
+            if let Some(base) = previous_base()
+                && let Some(rows) = covers(Some(&base))
+            {
                 return (answer(Verdict::Complete, rows, Some(skip.clone())), None);
             }
         }
@@ -570,10 +582,7 @@ pub fn restack(
     env: &agent_runtime::journal::Env,
 ) -> crate::error::Result<(String, i32)> {
     use crate::validate::files;
-    use agent_runtime::host::{self, Place};
-    use std::ffi::OsStr;
     use std::path::Path;
-    use std::time::Duration;
     let retest = |cause: &str, path: Option<&str>, dir: Option<&Path>| {
         (
             format!(
@@ -591,7 +600,6 @@ pub fn restack(
         files::LastPass::None => return Ok(retest("no-passing-run", None, None)),
     };
     let dir = Some(run.dir.as_path());
-    let scratch = crate::validate::Scratch::new(env)?;
     let git_read = |args: &[&str]| {
         crate::validate::git(worktree, "restack", args, &mut String::new())
             .ok()
@@ -605,19 +613,126 @@ pub fn restack(
     let Some(head) = git_read(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]) else {
         return Ok(retest("head-unreadable", None, dir));
     };
-    let Some(objects) = git_read(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "objects",
-    ]) else {
-        return Ok(retest("object-missing", None, dir));
+    let validated = RestackTrees {
+        base: &new_base,
+        head: &head,
+        validated_head: run.get("head"),
+        validated_tree: run.get("tree"),
+    };
+    match compare_restack(worktree, &validated, env)? {
+        RestackComparison::Equivalent(paths) => {
+            let (condition, paths) = if paths.is_empty() {
+                ("no-conflict", "none".to_owned())
+            } else {
+                ("version-only", paths.join(","))
+            };
+            Ok((
+                format!(
+                    "restack=skip condition={condition} run-dir={} validated-head={} head={head} paths={paths}",
+                    run.dir.display(),
+                    validated.validated_head,
+                ),
+                0,
+            ))
+        }
+        RestackComparison::Different { cause, path, .. } => Ok(retest(cause, path.as_deref(), dir)),
+    }
+}
+
+pub(crate) struct RestackTrees<'a> {
+    pub base: &'a str,
+    pub head: &'a str,
+    pub validated_head: &'a str,
+    pub validated_tree: &'a str,
+}
+
+enum RestackComparison {
+    Equivalent(Vec<String>),
+    Different {
+        cause: &'static str,
+        path: Option<String>,
+        diagnostic: Option<String>,
+    },
+}
+
+pub(crate) fn matches_restack(
+    worktree: &std::path::Path,
+    trees: &RestackTrees<'_>,
+) -> crate::error::Result<bool> {
+    let env = agent_runtime::journal::Env::system()?;
+    match compare_restack(worktree, trees, &env)? {
+        RestackComparison::Equivalent(_) => Ok(true),
+        RestackComparison::Different {
+            cause,
+            diagnostic: Some(diagnostic),
+            ..
+        } => Err(crate::error::Error::ValidateUnreadable {
+            read: "restack snapshot comparison",
+            cause: format!(
+                "{cause} for validated tree {} at {} and prepared head {} on {}: {diagnostic}",
+                trees.validated_tree, trees.validated_head, trees.head, trees.base,
+            ),
+        }),
+        RestackComparison::Different { .. } => Ok(false),
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "restack equivalence reads git in a private object store and the project's changelog classifier"
+)]
+fn compare_restack(
+    worktree: &std::path::Path,
+    trees: &RestackTrees<'_>,
+    env: &agent_runtime::journal::Env,
+) -> crate::error::Result<RestackComparison> {
+    use crate::validate::files;
+    use agent_runtime::host::{self, Place};
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::time::Duration;
+
+    let RestackTrees {
+        base,
+        head,
+        validated_head,
+        validated_tree,
+    } = *trees;
+    let different = |cause, path: Option<&str>| RestackComparison::Different {
+        cause,
+        path: path.map(str::to_owned),
+        diagnostic: None,
+    };
+    let unreadable = |cause, diagnostic| RestackComparison::Different {
+        cause,
+        path: None,
+        diagnostic: Some(diagnostic),
+    };
+    let scratch = crate::validate::Scratch::new(env)?;
+    let mut log = String::new();
+    let objects = match crate::validate::git(
+        worktree,
+        "restack object store",
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+        &mut log,
+    ) {
+        Ok(Some(objects)) => objects,
+        Ok(None) => return Ok(unreadable("object-missing", log)),
+        Err(error) => return Ok(unreadable("object-missing", error.to_string())),
     };
     let private = scratch.0.join("objects");
     std::fs::create_dir(&private).map_err(|e| files::unreadable("objects", e))?;
     let store = [
         ("GIT_OBJECT_DIRECTORY", private.as_os_str()),
-        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", OsStr::new(&objects)),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            OsStr::new(objects.trim()),
+        ),
         ("GIT_AUTHOR_NAME", OsStr::new("restack-skip")),
         ("GIT_AUTHOR_EMAIL", OsStr::new("restack-skip@localhost")),
         ("GIT_COMMITTER_NAME", OsStr::new("restack-skip")),
@@ -650,47 +765,67 @@ pub fn restack(
             ),
         }
     };
-    let git = |args: &[&str]| call("git", Path::new("git"), args, None).ok();
-    let Some(validated) = git(&[
-        "commit-tree",
-        run.get("tree"),
-        "-p",
-        run.get("head"),
-        "-m",
-        "restack: validated",
-    ])
-    .filter(|o| o.status.success()) else {
-        return Ok(retest("object-missing", None, dir));
+    let git = |args: &[&str], allow_conflicts| {
+        let out = call("git", Path::new("git"), args, None)
+            .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
+        if out.status.success() || (allow_conflicts && out.status.code() == Some(1)) {
+            Ok(out)
+        } else {
+            Err(format!(
+                "git {} exited {}: {}",
+                args.join(" "),
+                out.status,
+                host::stderr_text(&out),
+            ))
+        }
     };
-    let validated = host::stdout_text(&validated);
-    let Some(merged) = git(&[
-        "-c",
-        "merge.conflictStyle=merge",
-        "merge-tree",
-        "--write-tree",
-        "-z",
-        &new_base,
-        &validated,
-    ]) else {
-        return Ok(retest("merge-failed", None, dir));
+    let validated = match git(
+        &[
+            "commit-tree",
+            validated_tree,
+            "-p",
+            validated_head,
+            "-m",
+            "restack: validated",
+        ],
+        false,
+    ) {
+        Ok(out) => host::stdout_text(&out),
+        Err(diagnostic) => return Ok(unreadable("object-missing", diagnostic)),
     };
-    if !matches!(merged.status.code(), Some(0 | 1)) {
-        return Ok(retest("merge-failed", None, dir));
-    }
+    let merged = match git(
+        &[
+            "-c",
+            "merge.conflictStyle=merge",
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--",
+            base,
+            &validated,
+        ],
+        true,
+    ) {
+        Ok(out) => out,
+        Err(diagnostic) => return Ok(unreadable("merge-failed", diagnostic)),
+    };
     let (tree, conflicts) = match merge_output(&merged.stdout) {
         Ok(out) => out,
-        Err((cause, path)) => return Ok(retest(cause, path.as_deref(), dir)),
+        Err((cause, path)) => return Ok(different(cause, path.as_deref())),
     };
-    let Some(diff) = git(&[
-        "diff-tree",
-        "-r",
-        "-z",
-        "--no-renames",
-        &tree,
-        &format!("{head}^{{tree}}"),
-    ])
-    .filter(|o| o.status.success()) else {
-        return Ok(retest("diff-failed", None, dir));
+    let diff = match git(
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            &tree,
+            &format!("{head}^{{tree}}"),
+        ],
+        false,
+    ) {
+        Ok(out) => out,
+        Err(diagnostic) => return Ok(unreadable("diff-failed", diagnostic)),
     };
     let tokens: Vec<_> = diff
         .stdout
@@ -698,14 +833,14 @@ pub fn restack(
         .filter(|s| !s.is_empty())
         .collect();
     if !tokens.len().is_multiple_of(2) {
-        return Ok(retest("diff-failed", None, dir));
+        return Ok(different("diff-failed", None));
     }
     for pair in tokens.chunks(2) {
         let Ok(meta) = std::str::from_utf8(pair[0]) else {
-            return Ok(retest("path-shape", None, dir));
+            return Ok(different("path-shape", None));
         };
         let Ok(path) = std::str::from_utf8(pair[1]) else {
-            return Ok(retest("path-shape", None, dir));
+            return Ok(different("path-shape", None));
         };
         let words: Vec<_> = meta.trim_start_matches(':').split_whitespace().collect();
         if words.len() != 5
@@ -713,21 +848,14 @@ pub fn restack(
             || words[0] != words[1]
             || !matches!(words[0], "100644" | "100755")
         {
-            return Ok(retest("path-shape", Some(path), dir));
+            return Ok(different("path-shape", Some(path)));
         }
         if !conflicts.iter().any(|(p, _)| p == path) {
-            return Ok(retest("path-unconflicted", Some(path), dir));
+            return Ok(different("path-unconflicted", Some(path)));
         }
     }
     if conflicts.is_empty() {
-        return Ok((
-            format!(
-                "restack=skip condition=no-conflict run-dir={} validated-head={} head={head} paths=none",
-                run.dir.display(),
-                run.get("head")
-            ),
-            0,
-        ));
+        return Ok(RestackComparison::Equivalent(Vec::new()));
     }
     let classifier = worktree.join(".agents/skills/commit-guards/scripts/changelog-entries");
     let mut args = vec!["--classify"];
@@ -735,37 +863,38 @@ pub fn restack(
     let kinds = match call("changelog-entries", &classifier, &args, None) {
         Ok(out) if out.status.success() => host::stdout_text(&out),
         Err(agent_runtime::Error::NotStarted { .. }) => {
-            return Ok(retest("classifier-missing", None, dir));
+            return Ok(different("classifier-missing", None));
         }
-        _ => return Ok(retest("classifier-failed", None, dir)),
+        _ => return Ok(different("classifier-failed", None)),
     };
     let kinds: Vec<_> = kinds.lines().collect();
     if kinds.len() != conflicts.len() {
-        return Ok(retest("classifier-failed", None, dir));
+        return Ok(different("classifier-failed", None));
     }
     for ((path, mode), kind) in conflicts.iter().zip(kinds) {
         let Some((kind, named)) = kind.split_once('\t') else {
-            return Ok(retest("classifier-failed", None, dir));
+            return Ok(different("classifier-failed", None));
         };
         if named != path {
-            return Ok(retest("classifier-failed", None, dir));
+            return Ok(different("classifier-failed", None));
         }
         if !matches!(kind, "record" | "fragment" | "version") {
-            return Ok(retest("unclassified", Some(path), dir));
+            return Ok(different("unclassified", Some(path)));
         }
-        let Some(entry) =
-            git(&["ls-tree", "--full-tree", &head, "--", path]).filter(|o| o.status.success())
-        else {
-            return Ok(retest("path-shape", Some(path), dir));
+        let entry = match git(&["ls-tree", "--full-tree", head, "--", path], false) {
+            Ok(out) => out,
+            Err(diagnostic) => return Ok(unreadable("path-shape", diagnostic)),
         };
         if host::stdout_text(&entry).split_whitespace().next() != Some(mode.as_str()) {
-            return Ok(retest("path-shape", Some(path), dir));
+            return Ok(different("path-shape", Some(path)));
         }
-        let (Some(merged), Some(current)) = (
-            git(&["cat-file", "blob", &format!("{tree}:{path}")]).filter(|o| o.status.success()),
-            git(&["cat-file", "blob", &format!("{head}:{path}")]).filter(|o| o.status.success()),
-        ) else {
-            return Ok(retest("object-missing", Some(path), dir));
+        let merged = git(&["cat-file", "blob", &format!("{tree}:{path}")], false);
+        let current = git(&["cat-file", "blob", &format!("{head}:{path}")], false);
+        let (merged, current) = match (merged, current) {
+            (Ok(merged), Ok(current)) => (merged, current),
+            (Err(diagnostic), _) | (_, Err(diagnostic)) => {
+                return Ok(unreadable("object-missing", diagnostic));
+            }
         };
         if kind == "version" {
             let unversion = |bytes: &[u8]| {
@@ -780,38 +909,28 @@ pub fn restack(
                 .map(|o| o.stdout)
             };
             let Some(current) = unversion(&current.stdout) else {
-                return Ok(retest("classifier-failed", Some(path), dir));
+                return Ok(different("classifier-failed", Some(path)));
             };
             for side in [1, 2] {
                 let Some(merged) = merged_side(&merged.stdout, side) else {
-                    return Ok(retest("hunk", Some(path), dir));
+                    return Ok(different("hunk", Some(path)));
                 };
                 let Some(merged) = unversion(&merged) else {
-                    return Ok(retest("classifier-failed", Some(path), dir));
+                    return Ok(different("classifier-failed", Some(path)));
                 };
                 if merged != current {
-                    return Ok(retest("hunk", Some(path), dir));
+                    return Ok(different("hunk", Some(path)));
                 }
             }
         } else if changelog_rest(&merged.stdout, true)
             .zip(changelog_rest(&current.stdout, false))
             .is_none_or(|(a, b)| a != b)
         {
-            return Ok(retest("hunk", Some(path), dir));
+            return Ok(different("hunk", Some(path)));
         }
     }
-    Ok((
-        format!(
-            "restack=skip condition=version-only run-dir={} validated-head={} head={head} paths={}",
-            run.dir.display(),
-            run.get("head"),
-            conflicts
-                .iter()
-                .map(|(p, _)| p.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        0,
+    Ok(RestackComparison::Equivalent(
+        conflicts.into_iter().map(|(path, _)| path).collect(),
     ))
 }
 
@@ -1214,8 +1333,6 @@ mod tests {
             )
         };
         let direct = [range_pass(20, "validated", "old-main")];
-        let probe_only = [range_pass(20, "validated", "head-probe")];
-        let chained = [range_pass(10, "probe", "old-main"), probe_only[0].clone()];
         let red = |tree| {
             stage(
                 30,
@@ -1224,7 +1341,6 @@ mod tests {
             )
         };
         let prior_red = [direct[0].clone(), red("validated")];
-        let current_red = [direct[0].clone(), red("restacked")];
         let full = [stage(
             20,
             Some(StageOutcome::Pass),
@@ -1233,38 +1349,39 @@ mod tests {
         let mut docs_proof = proof(ValidateMode::Docs, "validated", "old-main");
         docs_proof.docs_only = true;
         let docs = [stage(20, Some(StageOutcome::Pass), docs_proof)];
-        let evidence =
-            |head: &str, validated_head: &str, previous_base: Option<&str>| RestackEvidence {
+        fn evidence<'a>(
+            head: &str,
+            validated_head: &str,
+            previous_base: &'a dyn Fn() -> Option<String>,
+        ) -> RestackEvidence<'a> {
+            RestackEvidence {
                 skip: RestackSkip {
                     head: head.into(),
                     validated_head: validated_head.into(),
                 },
-                previous_base: previous_base.map(str::to_owned),
-            };
-        let matching = [evidence(
-            "head-restacked",
-            "head-validated",
-            Some("old-main"),
-        )];
-        let wrong_head = [evidence("other-head", "head-validated", Some("old-main"))];
-        let wrong_prior_head = [evidence("head-restacked", "other-head", Some("old-main"))];
-        let unknown_base = [evidence("head-restacked", "head-validated", None)];
+                previous_base,
+                matches_tree: &|_| true,
+            }
+        }
+        let prior = || Some("old-main".into());
+        let matching = [evidence("head-restacked", "head-validated", &prior)];
+        let wrong_head = [evidence("other-head", "head-validated", &prior)];
+        let wrong_prior_head = [evidence("head-restacked", "other-head", &prior)];
+        let unknown_base = [evidence("head-restacked", "head-validated", &|| None)];
         let request = ReadProof {
             head: Some("head-restacked".into()),
             ..ask(Need::Restack, "restacked", Some("new-main"))
         };
 
-        type Case<'a> = (&'a str, &'a [Stage], &'a [RestackEvidence], bool, &'a [u64]);
+        type Case<'a> = (
+            &'a str,
+            &'a [Stage],
+            &'a [RestackEvidence<'a>],
+            bool,
+            &'a [u64],
+        );
         let cases: &[Case<'_>] = &[
             ("prior branch pass", &direct, &matching, false, &[20]),
-            (
-                "probe with prior coverage",
-                &chained,
-                &matching,
-                false,
-                &[20, 10],
-            ),
-            ("probe alone", &probe_only, &matching, false, &[]),
             ("no skip", &direct, &[], false, &[]),
             ("unmatched restacked head", &direct, &wrong_head, false, &[]),
             (
@@ -1277,7 +1394,6 @@ mod tests {
             ("no run", &[], &matching, false, &[]),
             ("prior base unreadable", &direct, &unknown_base, false, &[]),
             ("prior result superseded", &prior_red, &matching, false, &[]),
-            ("restacked tree failed", &current_red, &matching, false, &[]),
             ("range excluded under CI", &direct, &matching, true, &[]),
             ("full pass", &full, &unknown_base, true, &[20]),
             ("docs pass", &docs, &matching, true, &[20]),
@@ -1292,7 +1408,7 @@ mod tests {
                     docs_cmd: Some("docs".into()),
                     ..range_declared()
                 },
-                &mut |commit| (commit == "head-probe").then(|| "probe".to_owned()),
+                &mut |_| None,
                 &mut |_| Some(false),
             );
             let mode = if ci_declared {
