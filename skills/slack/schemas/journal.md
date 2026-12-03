@@ -289,7 +289,7 @@ One thread read was refused.
 | `last_error` | The keyed refusal of the last failed poll |
 | `last_delivered_ts` | The last stamp delivered |
 | `seen_ts` | The history position |
-| `open_asks` | Envelope ids of asks not yet closed |
+| `open_asks` | Envelope ids of posted asks the relay journal considers open |
 | `unknown` | Envelope ids of posts with a lost response |
 | `refused` | Envelope ids of posts refused |
 | `calls_last_minute` | Slack Web API calls made with the bot token in the last minute |
@@ -301,6 +301,7 @@ One thread read was refused.
 - A re-execution onto updated code keeps `pid`.
 - `code` is 12 hex characters of one sha256 over `scripts/slack`, sorted `scripts/lib/*.py`, and the mailbox store, projection definitions and common-root resolver from the mailbox package installed beside Slack.
 - `last_error` is empty after a successful poll.
+- A delegated ask leaves `open_asks` when the relay journals its close from the home mailbox follow-up.
 - `connection` is `connected` while the Socket Mode connection is open, `reconnecting` while the relay tries to open one, and `disconnected` for a `--once` run or the unused socket default in queue mode.
 - The reader uses `inbound` to choose its output, including for `--once` records.
 - `connection_error` is empty once a connection opens.

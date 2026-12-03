@@ -870,19 +870,16 @@ class Sources:
             raise Unavailable("The replacement's originating mailbox could not be read.")
         predecessor = replaces[0]["id"]
         close = mailbox["closes"].get(predecessor)
-        if close and close.get("replaced_by") != original["id"]:
+        if close is None:
+            raise Unavailable("The replacement is waiting for the original ask to close.")
+        if close.get("replaced_by") != original["id"]:
             return None
         earlier = {row["replaced_by"]: ask for ask, row in mailbox["closes"].items() if row.get("replaced_by")}
         for ask in replacement_lineage(predecessor, earlier):
             previous = mailbox["asks"].get(ask) or {}
             receipt = previous.get("presentation") or {}
             if PRESENTATION_ID.fullmatch(receipt.get("presenter", "")):
-                if close:
-                    return receipt["presenter"]
-                confirmed = receipt.get("thread_ts") or self.presentation_status(
-                    target, root, ask, receipt, previous.get("origin"))["delivery"] == "confirmed"
-                if confirmed:
-                    raise Unavailable("The replacement is waiting for the original ask to close.")
+                return receipt["presenter"]
         return None
 
     def presentation_status(self, target, root, ask_id, receipt, origin=None):
@@ -1144,13 +1141,12 @@ class Sources:
             if close:
                 routes = successors.get(key, [])
                 url = next((replacements[route] for route in routes if replacements.get(route)), None)
-                if routes and url is None:
+                if routes and url is None and not any(route in replacements for route in routes):
                     terminal = close["terminal_presentation"]
                     route = presentation["route"]
                     origin = route.get("origin") or [route["destination"], route["root"]]
                     local_presenter = "jarvis-" + digest([origin, close["successors"][-1], home])
-                    other_presenter = (routes[-1] not in replacements and
-                                       terminal.get("presenter", local_presenter) != local_presenter)
+                    other_presenter = terminal.get("presenter", local_presenter) != local_presenter
                     if close["terminal_closed"] or other_presenter:
                         issue = close.get("terminal_issue")
                         url = issue if http(issue) else ""
