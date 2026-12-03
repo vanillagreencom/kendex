@@ -2482,18 +2482,12 @@ fn update_close_on_repeat(
     }
     let cycle = members.cycle.is_none() && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
-    let same_check =
-        r.box_check_delivery
+    let same_check = r.box_check_delivery.as_ref().is_some_and(|incoming| {
+        members
+            .box_check_delivery
             .as_ref()
-            .is_some_and(|checked| match &members.box_check_delivery {
-                Some(held) => held.same_pull(checked),
-                None => members
-                    .close_attempt
-                    .as_ref()
-                    .filter(|held| close_attempt == Some(*held))
-                    .and_then(|held| held.checklist_explicit(checked))
-                    .is_some(),
-            });
+            .is_some_and(|held| held.same_pull(incoming))
+    });
     let box_gap = (members.box_gap.is_none() && r.box_gap.is_some())
         || (same_check && members.box_gap != r.box_gap);
     let mail_guard =

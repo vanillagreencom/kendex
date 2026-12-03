@@ -1590,28 +1590,22 @@ impl CloseAttempt {
         }
     }
 
+    pub(crate) fn recorded_merge(&self) -> bool {
+        matches!(
+            self.authorization,
+            CloseAuthorization::Merge {
+                implicit: true,
+                recovering: false,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn proven_delivery(&self) -> Option<&crate::ops::Delivery> {
         match &self.authorization {
             CloseAuthorization::Merge { delivery, .. } => Some(delivery),
             CloseAuthorization::LegacyExit => None,
         }
-    }
-
-    /// The checklist mode the close admitted for exactly this pull.
-    pub(crate) fn checklist_explicit(&self, pull: &BoxDelivery) -> Option<bool> {
-        let CloseAuthorization::Merge {
-            implicit,
-            delivery:
-                crate::ops::Delivery::Pr {
-                    repo: Some(repo),
-                    pr,
-                },
-            ..
-        } = &self.authorization
-        else {
-            return None;
-        };
-        (*pr == pull.pr && repo.eq_ignore_ascii_case(&pull.repo)).then_some(!*implicit)
     }
 }
 

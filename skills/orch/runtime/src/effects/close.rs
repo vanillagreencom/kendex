@@ -567,20 +567,18 @@ pub fn close_lane(
                 .as_ref()
                 .filter(|_| recorded_pull == Some(requested));
             close.landing(&ground, false, false, held_cycle)?
-        } else if members.box_gap.is_some()
-            && r.landing
-                .as_ref()
-                .is_some_and(|landing| landing.disposed.of.boxes())
-            && let Some(recorded @ ops::Delivery::Pr { repo: Some(_), .. }) = close.merge_delivery()
+        } else if !requires_merge
+            && r.mode == CloseMode::Close
+            && lane.status == LaneStatus::Running
+            && matches!(caps.stop, Some(StopKind::Window | StopKind::Verb))
             && members
                 .close_attempt
                 .as_ref()
-                .and_then(state::CloseAttempt::proven_delivery)
-                == Some(&recorded)
+                .is_some_and(state::CloseAttempt::recorded_merge)
         {
-            // A retry of the same recorded checklist disposal still owes
-            // its comment when the provider confirms the close.
-            close.landing(&ground, false, true, None)?
+            // The foreground close still judges the recorded merge through
+            // its running route. The held intent supplies the teardown plan.
+            return close.running(true);
         } else {
             Landing::default()
         };
@@ -613,7 +611,7 @@ pub fn close_lane(
             LaneStatus::Stopped => close.stopped(),
             LaneStatus::Parked => close.parked(),
             LaneStatus::Preparing if close.prepare_step() != Some("selection") => close.preparing(),
-            LaneStatus::Preparing | LaneStatus::Running => close.running(),
+            LaneStatus::Preparing | LaneStatus::Running => close.running(false),
             LaneStatus::Done => unreachable!("a done record answered above"),
         },
         None => Err(refused(
@@ -986,7 +984,7 @@ impl Close<'_> {
 
     /// A running lane: judged by its state, its harness stopped through its
     /// provider where it is hosted, then closed, kept or parked.
-    fn running(self) -> Result<Closed> {
+    fn running(self, resume: bool) -> Result<Closed> {
         let socket = self.socket.as_deref();
         let mut judged = lanes::judge(self.settings, self.lane, socket, None);
         // A limit banner stays on a parked lane's screen after its window
@@ -1099,7 +1097,7 @@ impl Close<'_> {
             && self.refuse_ask_unless_gone(&mut notes, None)?;
         let landing = self.landing(&ground, host_absent, true, None)?;
         let bound = self.close_attempt.borrow().is_some();
-        if let Some(proof) = &mut *self.close_attempt.borrow_mut() {
+        if !resume && let Some(proof) = &mut *self.close_attempt.borrow_mut() {
             proof.stop_host = acts && !host_absent;
         }
         // A sandbox gone asks no provider stop. An ended item's asks the
@@ -1160,14 +1158,6 @@ impl Close<'_> {
             .extra
             .get("cycle")
             .and_then(|cycle| cycle["pr"].as_u64());
-        let named_pr = match self.merge_delivery() {
-            Some(ops::Delivery::Pr {
-                repo: Some(repo),
-                pr,
-            }) => self.checklist_mode(&state::BoxDelivery { repo, pr }),
-            _ => None,
-        }
-        .unwrap_or(matches!(self.r.delivery, Some(ops::Delivery::Pr { .. })));
         let direct_or_no_pr = match &self.r.delivery {
             Some(ops::Delivery::Pr { .. }) => false,
             Some(ops::Delivery::Commit { .. }) => !matches!(
@@ -1177,7 +1167,6 @@ impl Close<'_> {
             None => recorded_pr.is_none() && completed,
         };
         let implicit_pr = self.r.delivery.is_none()
-            && !named_pr
             && recorded_pr.is_some()
             && (completed || matches!(ground, Ground::Ended("merged")));
         let approved_close = if self.who.tracker == "linear" && (direct_or_no_pr || implicit_pr) {
@@ -1217,6 +1206,7 @@ impl Close<'_> {
             }
         }
         let mut refresh_primary = false;
+        let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
         if let Some((cause, done)) = boxes_cause(
             ground,
             named_pr,
@@ -1304,13 +1294,6 @@ impl Close<'_> {
         Ok(landing)
     }
 
-    fn checklist_mode(&self, delivery: &state::BoxDelivery) -> Option<bool> {
-        self.close_attempt
-            .borrow()
-            .as_ref()?
-            .checklist_explicit(delivery)
-    }
-
     /// A merged item's branch-provable boxes completed from its merged pull
     /// request's evidence where the close ends a lane that did not complete
     /// them; `None` where the close completes none: an item no Linear
@@ -1374,18 +1357,15 @@ impl Close<'_> {
             }
             Err(error) => return Err(error),
         };
-        let delivery = state::BoxDelivery { repo, pr };
-        let admitted = self.checklist_mode(&delivery);
-        let explicit = admitted.unwrap_or(self.r.delivery.is_some());
         let merged = boxes::Merged {
-            repo: &delivery.repo,
-            pr: delivery.pr,
-            explicit,
+            repo: &repo,
+            pr,
+            explicit: self.r.delivery.is_some(),
         };
         let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
         Ok(Some(BoxCompletion {
             item: Some(item),
-            delivery: (explicit || admitted.is_some()).then_some(delivery),
+            delivery: merged.explicit.then_some(state::BoxDelivery { repo, pr }),
             result,
         }))
     }
