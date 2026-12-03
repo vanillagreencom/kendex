@@ -407,8 +407,8 @@ fn local_pool(harness: Harness, host_pool: &str) -> String {
 // --- one account measured ---------------------------------------------------------------------
 
 pub enum Usage {
-    /// A usage body the endpoint answered, parsed by its harness.
-    Body(Value),
+    /// An endpoint body and the usage cache timestamp shared by fresh and retained reads.
+    Body { body: Value, fetched_at: u64 },
     /// The provider's row, its windows as it stated them.
     Provider(Value),
     /// The owner's stated Copilot pool.
@@ -718,7 +718,7 @@ fn measure_login(
         refusal,
     } = usage_reading(ctx, &query);
     reading.plan = match (harness, &reading.usage) {
-        (Harness::Copilot | Harness::Pi, Some(Usage::Body(body))) => body
+        (Harness::Copilot | Harness::Pi, Some(Usage::Body { body, .. })) => body
             .get("copilot_plan")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -1106,7 +1106,10 @@ fn served(figure: Box<cache::Figure>, status: &str, detail: String) -> Reading {
         status: status.to_owned(),
         detail,
         plan: String::new(),
-        usage: Some(Usage::Body(figure.usage)),
+        usage: Some(Usage::Body {
+            body: figure.usage,
+            fetched_at: figure.fetched_at,
+        }),
         age: Some(figure.age),
         prior,
         rated_from,
@@ -1296,7 +1299,10 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> UsageRead {
         status: "ok".to_owned(),
         detail: String::new(),
         plan: String::new(),
-        usage: Some(Usage::Body(usage)),
+        usage: Some(Usage::Body {
+            body: usage,
+            fetched_at: written.fetched_at,
+        }),
         age: Some(0),
         prior,
         rated_from,
@@ -1677,7 +1683,7 @@ pub struct Emit<'a> {
 
 fn buckets_of(harness: Harness, usage: &Usage, rounding: Rounding) -> Value {
     match usage {
-        Usage::Body(body) => usage::parse_body(harness, body, rounding),
+        Usage::Body { body, .. } => usage::parse_body(harness, body, rounding),
         Usage::Provider(buckets) => buckets.clone(),
         Usage::Stated { used, granted } => {
             let pct = if used >= granted {
@@ -1775,7 +1781,11 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         .is_some_and(|d| d <= ctx.today.as_str());
     let credits = buckets.get("credits").filter(|c| !c.is_null()).map(|c| {
         let mut c = c.clone();
-        c["measured_at"] = json!(clock::iso_utc(ctx.now.saturating_sub(age.unwrap_or(0))));
+        let measured_at = match usage {
+            Some(Usage::Body { fetched_at, .. }) if codex_inventory => *fetched_at,
+            _ => ctx.now.saturating_sub(age.unwrap_or(0)),
+        };
+        c["measured_at"] = json!(clock::iso_utc(measured_at));
         c
     });
     if status == "no_usage_data" && detail.is_empty() {
@@ -1787,7 +1797,7 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         .to_owned();
     }
     if e.harness == Harness::Codex
-        && matches!(usage, Some(Usage::Body(_)))
+        && matches!(usage, Some(Usage::Body { .. }))
         && credits
             .as_ref()
             .is_some_and(|c| c["spend_control_reached"].is_null())
@@ -1930,11 +1940,11 @@ fn wall_overlay(
     Ok(())
 }
 
-/// The binding window (`wall`) and the rate the record's anchor exposes:
-/// measured where both samples are at least a minute apart, neither is an
-/// unlimited pool, the figure rose by more than [`ROUNDING_STEP`], and the
-/// prior's window is the one judged now (same bucket, its
-/// label in the normalized spelling, its reset within five minutes). A
+/// The binding window (`wall`) and the rate the record's anchor exposes.
+/// The five-hour window has no rate because anchors advance on plan windows.
+/// A plan rate needs two samples of a limited pool at least a minute apart
+/// with a rise greater than [`ROUNDING_STEP`]. The prior's window must match
+/// the current bucket and normalized label with resets within five minutes. A
 /// figure within that step of the anchor reads the rate the record last
 /// measured on the same window, `rated_from` to the anchor, its age the
 /// anchor's, where that pair measures one and its own prediction stands: a
@@ -1986,7 +1996,6 @@ fn binding_and_rate(
     row["wall"] = json!(pct);
     row["binding_bucket"] = json!(bucket);
     row["binding_resets_at"] = resets_at.clone();
-    // Rate anchors advance on plan windows alone.
     if bucket == super::SESSION.bucket {
         return;
     }
@@ -2158,15 +2167,13 @@ mod tests {
             plan: None,
         };
         let path = query.key.path(&ctx.usage_dir);
-        cache::write_figure(
-            &path,
-            "codex",
-            dir,
-            json!({"rate_limit": {"primary_window": {
+        let body = json!({
+            "rate_limit": {"primary_window": {
                 "used_percent": 42, "limit_window_seconds": 604_800, "reset_at": now + 86_400
-            }}}),
-            now - 295,
-        );
+            }},
+            "credits": {"has_credits": true, "balance": "6000"},
+        });
+        cache::write_figure(&path, "codex", dir, body.clone(), now - 295);
         cache::write_refusal(
             &path,
             "codex",
@@ -2184,6 +2191,26 @@ mod tests {
         let read = usage_reading(&mut ctx, &query);
         assert!(read.reading.usage.is_none());
         assert_eq!(read.refusal, UsageRefusal::Accepted);
+
+        let fetched_at = now - 100;
+        cache::write_figure(&path, "codex", dir, body, fetched_at);
+        let read = usage_reading(&mut ctx, &query);
+        let row = emit(
+            &ctx,
+            &Emit {
+                alias: "codex",
+                harness: Harness::Codex,
+                dir,
+                through: "local",
+                reading: read.reading,
+                words: None,
+            },
+        );
+        assert!(row["usage_age_s"].as_u64().is_some_and(|age| age >= 110));
+        assert_eq!(
+            row["credits"]["measured_at"],
+            json!(clock::iso_utc(fetched_at))
+        );
     }
 
     #[test]
@@ -2900,9 +2927,12 @@ mod tests {
             ("no program", json!({"eligible": false}), Value::Null),
         ] {
             let mut reading = Reading::refused("ok", String::new());
-            reading.usage = Some(Usage::Body(json!({
-                "seven_day": {"utilization": 20, "resets_at": "2026-11-29T00:00:00Z"},
-            })));
+            reading.usage = Some(Usage::Body {
+                body: json!({
+                    "seven_day": {"utilization": 20, "resets_at": "2026-11-29T00:00:00Z"},
+                }),
+                fetched_at: ctx.now,
+            });
             let mut row = emit(
                 &ctx,
                 &Emit {
@@ -2950,7 +2980,10 @@ mod tests {
                         status: "ok".to_owned(),
                         detail: String::new(),
                         plan: "max".to_owned(),
-                        usage: Some(Usage::Body(body(40, 40))),
+                        usage: Some(Usage::Body {
+                            body: body(40, 40),
+                            fetched_at: ctx.now,
+                        }),
                         age: Some(0),
                         prior,
                         rated_from: None,
@@ -3013,7 +3046,10 @@ mod tests {
                         status: "ok".to_owned(),
                         detail: String::new(),
                         plan: "business".to_owned(),
-                        usage: Some(Usage::Body(now.clone())),
+                        usage: Some(Usage::Body {
+                            body: now.clone(),
+                            fetched_at: ctx.now,
+                        }),
                         age: Some(0),
                         prior: Some((prior.clone(), 60)),
                         rated_from: None,
