@@ -524,7 +524,7 @@ pub struct CloseIdentity {
     pub(crate) mail_guard: bool,
     /// The attempt whose merge and close-out the close read before acting.
     #[serde(skip)]
-    pub(crate) merge_attempt: Option<PrincipalKeys>,
+    pub(crate) merge_attempt: Option<state::MergeClose>,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -547,6 +547,9 @@ pub struct CloseLane {
     /// An explicit recovery of an already merged phase after a relaunch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recover_close_out: bool,
+    /// The caller needs a current merge and close-out to authorize teardown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_merge: bool,
     /// What the caller decided of a landing the close could not record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
@@ -2235,13 +2238,11 @@ pub(super) fn close_owned_resources(
         .ok_or_else(|| Error::LaneMissing {
             item: r.item.clone(),
         })?;
-    if let Some(keys) = r
+    if let Some(proof) = r
         .identity
         .as_ref()
         .and_then(|identity| identity.merge_attempt.as_ref())
-        && (lane.status != LaneStatus::Running
-            || lane_moved(&lane, keys)
-            || agent_runtime::intent::launch_obligations(lane.launch.as_ref()) != keys.keys)
+        && !proof.matches(&lane)
     {
         return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
     }
@@ -2356,6 +2357,7 @@ pub(super) fn close_owned_resources(
     LaneMembers {
         lane_since: lane.session_since.clone(),
         close: Some(ground),
+        merge_attempt: r.identity.as_ref().and_then(|id| id.merge_attempt.clone()),
         mail_guard: r
             .identity
             .as_ref()
@@ -2382,7 +2384,17 @@ fn update_close_on_repeat(
     r: &CloseOwnedResources,
 ) -> Result<()> {
     let mut members = LaneMembers::of(path, intent)?;
-    let cycle = members.cycle.is_none() && r.cycle.is_some();
+    let merge_attempt = r.identity.as_ref().and_then(|id| id.merge_attempt.as_ref());
+    if let Some(proof) = merge_attempt
+        && !proof.takes_up(
+            members.lane_since.as_deref(),
+            members.merge_attempt.as_ref(),
+        )
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
+    let record_merge = members.merge_attempt.is_none() && merge_attempt.is_some();
+    let cycle = (members.cycle.is_none() || record_merge) && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
     let same_check = r.box_check_delivery.as_ref().is_some_and(|incoming| {
         members
@@ -2394,11 +2406,14 @@ fn update_close_on_repeat(
         || (same_check && members.box_gap != r.box_gap);
     let mail_guard =
         members.mail_guard != Some(true) && r.identity.as_ref().is_some_and(|id| id.mail_guard);
-    if !(cycle || disposed || box_gap || mail_guard) {
+    if !(cycle || disposed || box_gap || mail_guard || record_merge) {
         return Ok(());
     }
     if mail_guard {
         members.mail_guard = Some(true);
+    }
+    if record_merge {
+        members.merge_attempt = merge_attempt.cloned();
     }
     if cycle {
         members.cycle = r.cycle.clone();
@@ -2743,7 +2758,11 @@ pub(super) fn intent_lane(
     let moved = match keys.or(recorded.as_ref()) {
         Some(keys) => lane_moved(lane, keys),
         None => lane.session_since != since,
-    } || (intent.op == EffectOp::LaunchSession && lane.status == LaneStatus::Done);
+    } || members
+        .merge_attempt
+        .as_ref()
+        .is_some_and(|proof| !proof.matches(lane))
+        || (intent.op == EffectOp::LaunchSession && lane.status == LaneStatus::Done);
     if moved {
         return Ok(IntentTarget::Moved {
             observed: Some(lane.status),
@@ -4822,10 +4841,7 @@ mod tests {
             source: "merged".into(),
         });
         request.identity = Some(CloseIdentity {
-            merge_attempt: Some(PrincipalKeys {
-                since: observed.session_since,
-                keys: agent_runtime::intent::launch_obligations(observed.launch.as_ref()),
-            }),
+            merge_attempt: Some(state::MergeClose::of(&observed, false)),
             ..CloseIdentity::default()
         });
         let request = Request::CloseOwnedResources(request);

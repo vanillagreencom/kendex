@@ -154,12 +154,12 @@ A full close supersedes a parked relaunch held at an unanswered `start`. A host 
 
 The close reads those grounds this way:
 
-- For an automatic merge close, the record's `cycle` or the named `delivery` must date the merge at or after `session_since`. A record without `session_since` uses `launched_at`.
+- For an automatic merge close, the record's `cycle` or the named `delivery` must date the merge at or after `session_since`. A record without `session_since` uses `launched_at`. The watch's finished request sets `"require_merge":true`; the close rechecks the proof even when the provider reports exit.
 - The work is over where its worktree is gone or the item's close-out ran.
 - An unconfined lane's close-out leaves a current `close-out.json` receipt beside the absent record. For an older writer, a saved state copy for the same item and current merged PR in the lane's own clone proves close-out when the live record is absent.
 - A confined lane's close-out stamps the live record with `closed_out_at`. The stamp must date from the current session. The record stays with the open item, and post-merge boxes stay open for the verification pass.
 - Each new phase clears the earlier delivery and starts a new `phase_since`. A same-phase relaunch keeps `phase_since` and starts a new `session_since`.
-- After a same-phase recovery relaunch, request a full close with `"recover_close_out":true` and the original pull request as `delivery`. The close verifies that the PR belongs to the lane and merged within the same phase before the replacement session. The replacement must supply its own close-out stamp or receipt.
+- After a same-phase recovery relaunch, request a full close with `"recover_close_out":true` and the original pull request as `delivery`. The PR must match the recorded repository and number or the single merged PR in the replacement's resumed handoff. It must have merged within the same phase before the replacement session. The replacement must supply its own close-out stamp or receipt, including after it exits. A merge-authorized close binds the observed attempt under the fleet lock before it stops the provider.
 
 Before it acts on a named pull request delivery, the merged ground, or an item its tracker completed, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes.
 
@@ -167,7 +167,7 @@ Before it acts on a named pull request delivery, the merged ground, or an item i
 - For an approved mirror, the close reads the effective approved checklist and requires the PR's exact approval binding in place of description history. It records the attributed proof through the same state-only completion call used by the lane.
 - When evidence is incomplete, the close keeps the issue state and reports each box still missing proof. An automatic confirmation also attempts one comment on the issue. A box still missing proof may already be checked.
 - Where neither the `delivery` nor the record names the merged pull request's repository, name the `repo` in the `delivery`.
-- For a box or cycle refusal, fix the cause, or give that part up with the request's `landing` disposal.
+- When merge proof authorizes the close, restore any unread merge evidence before retrying. When an independent exit or tracker verdict authorizes the close, `landing` disposal can waive an unread cycle record. For a box refusal, fix the cause or dispose of that box check.
 
 ### Hosted harness
 

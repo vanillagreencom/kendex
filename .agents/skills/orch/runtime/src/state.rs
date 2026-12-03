@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use agent_runtime::controller::Overseer;
 use agent_runtime::controller::transition::target_generation;
 use agent_runtime::controller::views::number;
-use agent_runtime::intent::{EffectOp, Intent, LaunchIdentity, Notice, Phase};
+use agent_runtime::intent::{EffectOp, Intent, LaunchIdentity, Notice, Phase, PrincipalKeys};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Document, FLEET_FILE_NAME, field};
 use serde::de::DeserializeOwned;
@@ -1281,6 +1281,9 @@ pub struct CycleRow {
     /// The read failure when a direct push's landing time could not be found.
     #[serde(skip)]
     pub(crate) merge_unread: Option<String>,
+    /// The existing close-out handoff when no fleet delivery is recorded.
+    #[serde(skip)]
+    pub(crate) recovery_handoff: Option<std::result::Result<Value, String>>,
 }
 
 impl CycleRow {
@@ -1397,6 +1400,8 @@ pub struct LaneMembers {
     /// and on a close recorded without one, which ends the lane
     /// as done.
     pub close: Option<CloseGround>,
+    /// The attempt that supplied merge-based authorization to this close.
+    pub(crate) merge_attempt: Option<MergeClose>,
     /// Check unanswered asks under this intent before its stopped-mail recovery.
     pub mail_guard: Option<bool>,
     /// The merge cycle a close writes on its lane when it confirms.
@@ -1424,6 +1429,7 @@ impl LaneMembers {
             selection: field(path, row, "selection")?,
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
+            merge_attempt: field(path, row, "merge_attempt")?,
             mail_guard: field(path, row, "close_mail_guard")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
@@ -1442,12 +1448,79 @@ impl LaneMembers {
         put(row, "selection", self.selection.as_ref())?;
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
+        put(row, "merge_attempt", self.merge_attempt.as_ref())?;
         put(row, "close_mail_guard", self.mail_guard.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
         put(row, "box_gap", self.box_gap.as_ref())?;
         put(row, "box_check_delivery", self.box_check_delivery.as_ref())?;
         put(row, "observed_status", self.observed_status.as_ref())
+    }
+}
+
+/// A merge admission belongs to the observed attempt, regardless of the
+/// tracker verdict that determines its archive policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MergeClose {
+    keys: PrincipalKeys,
+    status: LaneStatus,
+    session_id: Option<String>,
+    phase_since: Option<String>,
+    mail_root: Option<String>,
+    host: Option<String>,
+    recovering: bool,
+    original_delivery: Option<(String, u64)>,
+    pub(crate) stop_host: bool,
+}
+
+impl MergeClose {
+    pub(crate) fn of(lane: &Lane, recovering: bool) -> Self {
+        Self {
+            keys: PrincipalKeys {
+                since: lane.session_since.clone(),
+                keys: agent_runtime::intent::launch_obligations(lane.launch.as_ref()),
+            },
+            status: lane.status,
+            session_id: lane.session_id.clone(),
+            phase_since: lane
+                .extra
+                .get(PHASE_SINCE)
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            mail_root: lane.mail_root.clone(),
+            host: lane.host.clone(),
+            recovering,
+            original_delivery: recovering
+                .then(|| crate::ops::cycle::recovery_recorded(lane))
+                .flatten(),
+            stop_host: false,
+        }
+    }
+
+    pub(crate) fn matches(&self, lane: &Lane) -> bool {
+        !crate::ops::lane_moved(lane, &self.keys)
+            && self.keys.keys == agent_runtime::intent::launch_obligations(lane.launch.as_ref())
+            && self.status == lane.status
+            && self.session_id == lane.session_id
+            && self.phase_since.as_deref() == lane.extra.get(PHASE_SINCE).and_then(Value::as_str)
+            && self.mail_root == lane.mail_root
+            && self.host == lane.host
+            && (!self.recovering
+                || self.original_delivery == crate::ops::cycle::recovery_recorded(lane))
+    }
+
+    pub(crate) fn takes_up(&self, since: Option<&str>, previous: Option<&Self>) -> bool {
+        self.keys.since.as_deref() == since
+            && previous.is_none_or(|proof| {
+                proof.keys == self.keys
+                    && proof.status == self.status
+                    && proof.session_id == self.session_id
+                    && proof.phase_since == self.phase_since
+                    && proof.mail_root == self.mail_root
+                    && proof.host == self.host
+                    && proof.recovering == self.recovering
+                    && proof.original_delivery == self.original_delivery
+            })
     }
 }
 

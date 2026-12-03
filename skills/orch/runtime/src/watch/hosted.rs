@@ -1813,6 +1813,7 @@ fn close_request(pass: &Pass, lane: &Lane, reason: &str) -> Value {
         && let FinishedMerge::Eligible { repo, pr } = finished_merge(pass.baseline, lane)
     {
         request["delivery"] = serde_json::json!({"pr": {"pr": pr, "repo": repo}});
+        request["require_merge"] = Value::Bool(true);
     }
     request
 }

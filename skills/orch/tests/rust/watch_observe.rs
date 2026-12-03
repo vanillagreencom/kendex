@@ -7231,7 +7231,7 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
         .map(|(item, window)| {
             let mut lane = hosted_pane_lane(&server, item, window, dir.path()).0;
             lane["mail_root"] = json!(host.lane_root(item).display().to_string());
-            if *item == "KEN-4" {
+            if *item != "KEN-3" {
                 lane["session_since"] = json!(MERGED_CLOSE_SESSION);
             }
             lane
@@ -7260,11 +7260,7 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
         driver.baseline.apply(Change::Set {
             kind: "merged".into(),
             identity: item.into(),
-            value: if item == "KEN-4" {
-                dated_close_merge(key)
-            } else {
-                key.into()
-            },
+            value: dated_close_merge(key),
         });
     }
     let first = driver.pass(&state);
