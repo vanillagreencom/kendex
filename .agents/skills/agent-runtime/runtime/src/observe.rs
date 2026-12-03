@@ -767,7 +767,15 @@ fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
             .trim_start()
             .trim_start_matches(['⎿', '■', '✗', '●'])
             .trim();
-        AUTH_FAILURE.is_match(row) || crate::stop::auth_banner(harness, text)
+        AUTH_FAILURE.is_match(row)
+            || crate::stop::auth_banner(harness, text)
+            // Copilot CLI 1.0.119 draws a screen-reader composer even when signed out.
+            || (harness == Harness::Copilot
+                && matches!(
+                    text,
+                    "Please use /login to sign in to use Copilot"
+                        | "Error: You must be logged in to send messages. Please run /login"
+                ))
     };
     let rows: Vec<&str> = slice.lines().collect();
     let mut auth_rows = Vec::new();
@@ -1297,15 +1305,28 @@ Working (8s • esc to interrupt)
         }
     }
 
-    /// 120x40 Copilot panes with a `statusLine`, under the table's trimming.
-    /// `rule-style` is a plain capture of an idle 1.0.117 pane. The
-    /// `half-block` rows above the footer are verbatim from a 1.0.118 capture
-    /// taken while a turn ran; the rule-style capture's idle footer stands in
-    /// place of that capture's working line. `half-block-top-only` has no
-    /// bottom row drawn yet. `screen-reader` is the verbatim Copilot
-    /// 1.0.119 capture from fleet's FLT-1990 lane with screen-reader mode on.
+    /// The 1.0.117 `rule-style` and 1.0.118 `half-block` panes were 120x40
+    /// with a `statusLine`, under the table's trimming. The half-block rows
+    /// above the footer are verbatim from a working pane, with the rule-style
+    /// capture's idle footer in place of its working line. `half-block-top-only`
+    /// has no bottom row drawn yet. `screen-reader` is the verbatim 1.0.119
+    /// capture from fleet's FLT-1990 lane with screen-reader mode on.
     #[test]
     fn copilot_composer_layouts_read_idle() {
+        const SCREEN_READER: &str = r#" Check for mistakes.          /model — Switch models across providers, or use Copilot Fusion
+ Warning: Connected Connectors could not be loaded; existing local and self-hosted MCP servers remain available.
+ ~/dev/.../flt-1990 [⎇ flt-1990*]     Plan: 206,000/1,000,000 (20% used) · Run on: This computer ctrl+e change environment · YOLO
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Start of Prompt Indicator
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ← open sidebar · Autopilot · Allow All · / commands · tab next tab                                Claude Haiku 5.5 · Low · (34%)
+claude-haiku-5.5 0% ctx 0.00 AIC
+"#;
+        // The runtime's tmux capture-pane -p -N preserves right padding.
+        let tmux_screen_reader = SCREEN_READER.replace(
+            "Start of Prompt Indicator\n",
+            "Start of Prompt Indicator                    \n",
+        );
         let cases = [
             (
                 "rule-style",
@@ -1342,18 +1363,11 @@ claude-opus-5.5 0% ctx 0.00 AIC
 claude-opus-5.5 32% ctx 1384.11 AIC
 "#,
             ),
+            ("screen-reader", State::Idle, SCREEN_READER),
             (
-                "screen-reader",
+                "screen-reader-tmux-padding",
                 State::Idle,
-                r#" Check for mistakes.          /model — Switch models across providers, or use Copilot Fusion
- Warning: Connected Connectors could not be loaded; existing local and self-hosted MCP servers remain available.
- ~/dev/.../flt-1990 [⎇ flt-1990*]     Plan: 206,000/1,000,000 (20% used) · Run on: This computer ctrl+e change environment · YOLO
-──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-Start of Prompt Indicator
-──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ← open sidebar · Autopilot · Allow All · / commands · tab next tab                                Claude Haiku 5.5 · Low · (34%)
-claude-haiku-5.5 0% ctx 0.00 AIC
-"#,
+                tmux_screen_reader.as_str(),
             ),
             (
                 "half-block-top-only",
@@ -1465,6 +1479,43 @@ claude-haiku-5.5 0% ctx 0.00 AIC
                 (state, None) => assert_eq!(state, State::Idle, "{screen}"),
                 (state, Some(_)) => panic!("{state:?} is no auth wall: {screen}"),
             }
+        }
+    }
+
+    /// Copilot CLI 1.0.119 screen-reader captures show a sign-in notice at
+    /// startup and an error after submitting while signed out. Each row must
+    /// take precedence over the frame even when it is the only warning visible.
+    #[test]
+    fn copilot_screen_reader_auth_walls_take_precedence_over_the_composer() {
+        const FRAME: &str = r#"──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Start of Prompt Indicator
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+"#;
+        let cases = [
+            ("startup", "Please use /login to sign in to use Copilot"),
+            (
+                "post-submit",
+                " Error: You must be logged in to send messages. Please run /login",
+            ),
+        ];
+        for (name, warning) in cases {
+            let state = observe_pane(
+                &format!("{warning}\n{FRAME}"),
+                Harness::Copilot,
+                &ProcessReading::HarnessUp,
+                None,
+            )
+            .state;
+            assert!(
+                matches!(
+                    state,
+                    State::Walled {
+                        kind: WallKind::Auth,
+                        ..
+                    }
+                ),
+                "{name}: {state:?}"
+            );
         }
     }
 
