@@ -9,14 +9,16 @@
 //! has an acceptance), so it is recorded and updated in place; where the
 //! list names none the acceptance creates the comment with one `--attach`
 //! per attachment the request names, and updates that one in place by its
-//! recorded id on every later acceptance, with no list. On Linear a
+//! recorded id on every later acceptance. On Linear a
 //! comment's attachments are the `![name](url)` links the CLI appended
 //! under its body, which an update replaces whole, so the acceptance reads
 //! them back from the mutation answer (or the found comment's listed body),
 //! records them beside the id, and renders them under the summary in the
 //! body file of every update. The tracker CLI appends each new screenshot
-//! to that body. The comment's id is recorded on the item as
-//! `summary_comment` by the acceptance's own repeat of its request. A list
+//! to that body. Before an attachment-bearing update, acceptance records
+//! the submitted body and round. A later acceptance reads the recorded
+//! comment if that update has no confirmed result. Acceptance records the
+//! comment on the item as `summary_comment` by repeating its own request. A list
 //! or post that fails, or an id the store refused to record, is reported in
 //! the reply and the acceptance stands: the comment is advisory to
 //! `container-close`, never the close's condition. A failed list creates
@@ -38,7 +40,7 @@ use super::item::{AcceptResult, ResultAccepted};
 use super::{Applied, Report, Request, apply};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::state::{self, Attachment, StageOutcome, SummaryComment};
+use crate::state::{self, Attachment, PendingAttachments, StageOutcome, SummaryComment};
 use crate::verify::wire::{Issue as WireIssue, IssueComment, Nullable};
 use crate::verify::{Answer as GhAnswer, Gh};
 use crate::watch::tracker::{WORKFLOW_ROLES, WorkflowRoles, dropped, finished};
@@ -63,8 +65,8 @@ pub enum SummaryPost {
     /// id the list found, the stamp recorded.
     Updated { id: String, at: String },
     /// The tracker CLI refused, could not run, or answered no list or no
-    /// comment id, or the update's body could not be written: whether a
-    /// comment exists is not known, and nothing is recorded.
+    /// comment id, or the update could not be prepared. An attempted upload
+    /// may still have a draft receipt to reconcile.
     Failed { cause: String },
     /// The comment was posted and the store refused the id's record: the
     /// id is in this reply alone, and the next acceptance reads it back
@@ -121,35 +123,21 @@ pub fn accept(
     let Some(file) = &r.summary_file else {
         return Ok(applied);
     };
-    let recorded = accepted.summary_comment.clone();
-    // The stage closes before the tracker operation. Only the summary's
-    // upload receipt proves a replay of this round has already attached files.
-    let prior_attachment_round = recorded
-        .as_ref()
-        .and_then(|comment| comment.attachment_round.as_deref());
-    let attachments: &[PathBuf] = if prior_attachment_round == Some(r.round_id.as_str()) {
-        &[]
-    } else {
-        &r.attachments
-    };
+    let recorded = accepted.summary_comment.as_deref().cloned();
     let posted = match state::item_of(path) {
         Some(item) => post(
             &settings.reads.tracker_cli,
             item,
-            recorded.as_ref(),
+            recorded,
             file,
-            attachments,
+            r,
+            |comment| store_comment(path, r, accepted, comment, env, locking),
         ),
         None => Err("the path names no item".to_owned()),
     };
-    let attachment_round = if attachments.is_empty() {
-        prior_attachment_round
-    } else {
-        Some(r.round_id.as_str())
-    };
     let summary = match posted {
         Err(cause) => SummaryPost::Failed { cause },
-        Ok(posted) => record_comment(path, r, accepted, posted, attachment_round, env, locking),
+        Ok(posted) => record_comment(path, r, accepted, posted, env, locking),
     };
     accepted.summary = Some(summary);
     Ok(applied)
@@ -158,16 +146,11 @@ pub fn accept(
 /// Record the comment `posted` earned as the item's `summary_comment`, by
 /// the acceptance's own repeat of its request, and answer how the post
 /// ended.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the acceptance's second store entry through `ops::apply`: the comment id its post earned, the request's own repeat"
-)]
 fn record_comment(
     path: &Path,
     r: &AcceptResult,
     accepted: &mut ResultAccepted,
     posted: Posted,
-    attachment_round: Option<&str>,
     env: &Env,
     locking: Locking,
 ) -> SummaryPost {
@@ -176,10 +159,29 @@ fn record_comment(
         id: id.clone(),
         at: env.iso(),
         attachments: posted.attachments.clone(),
-        attachment_round: attachment_round.map(str::to_owned),
+        attachment_rounds: posted.attachment_rounds.clone(),
+        pending_attachments: None,
     };
+    match store_comment(path, r, accepted, comment, env, locking) {
+        Ok(()) => posted.reply(env.iso()),
+        Err(cause) => SummaryPost::Unrecorded { id, cause },
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the acceptance's summary writes through `ops::apply`, repeating the closed request"
+)]
+fn store_comment(
+    path: &Path,
+    r: &AcceptResult,
+    accepted: &mut ResultAccepted,
+    comment: SummaryComment,
+    env: &Env,
+    locking: Locking,
+) -> std::result::Result<(), String> {
     let record = AcceptResult {
-        summary_comment: Some(comment.clone()),
+        summary_comment: Some(comment),
         ..r.clone()
     };
     // The close's report is the reply; the repeat lends it the
@@ -190,16 +192,13 @@ fn record_comment(
             ..
         }) => {
             accepted.summary_comment = again.summary_comment;
-            posted.reply(comment.at)
+            Ok(())
         }
-        Ok(Applied { report, .. }) => SummaryPost::Unrecorded {
-            id,
-            cause: format!("the record answered a {} report", report_name(&report)),
-        },
-        Err(e) => SummaryPost::Unrecorded {
-            id,
-            cause: format!("{}: {e}", e.key()),
-        },
+        Ok(Applied { report, .. }) => Err(format!(
+            "the record answered a {} report",
+            report_name(&report)
+        )),
+        Err(e) => Err(format!("{}: {e}", e.key())),
     }
 }
 
@@ -322,7 +321,7 @@ fn end_issue(
         (None, Some(file)) => {
             let summary = match comment(&gh, issue, file) {
                 Err(cause) => SummaryPost::Failed { cause },
-                Ok(posted) => record_comment(path, r, accepted, posted, None, env, locking),
+                Ok(posted) => record_comment(path, r, accepted, posted, env, locking),
             };
             let posted = !matches!(summary, SummaryPost::Failed { .. });
             accepted.summary = Some(summary);
@@ -355,6 +354,7 @@ fn comment(gh: &Gh, issue: &Issue, file: &Path) -> std::result::Result<Posted, S
             .map(|answer| Posted {
                 id: answer.id.to_string(),
                 attachments: Vec::new(),
+                attachment_rounds: Vec::new(),
                 sent: Sent::Created,
             })
             .map_err(|e| format!("{operation}: answer: {e}")),
@@ -418,6 +418,7 @@ fn report_name(report: &Report) -> String {
 struct Posted {
     id: String,
     attachments: Vec<Attachment>,
+    attachment_rounds: Vec<String>,
     sent: Sent,
 }
 
@@ -447,21 +448,55 @@ impl Posted {
 fn post(
     cli: &Path,
     item: &str,
-    recorded: Option<&SummaryComment>,
+    recorded: Option<SummaryComment>,
     file: &Path,
-    attachments: &[PathBuf],
+    r: &AcceptResult,
+    mut store: impl FnMut(SummaryComment) -> std::result::Result<(), String>,
 ) -> std::result::Result<Posted, String> {
-    let (id, kept) = match recorded {
-        Some(comment) => (Some(comment.id.clone()), comment.attachments.clone()),
-        None => match summary_of(cli, item)? {
-            Some(found) => (Some(found.id), found.attachments),
-            None => (None, Vec::new()),
-        },
+    let comment = match recorded {
+        Some(comment) => Some(comment),
+        None => summary_of(cli, item)?,
     };
-    match id {
-        Some(id) => update(cli, &id, file, kept, attachments),
-        None => create(cli, item, file, attachments),
+    let Some(mut comment) = comment else {
+        let mut posted = create(cli, item, file, &r.attachments)?;
+        if !r.attachments.is_empty() {
+            posted.attachment_rounds.push(r.round_id.clone());
+        }
+        return Ok(posted);
+    };
+    if let Some(pending) = comment.pending_attachments.take() {
+        reconcile_attachments(cli, item, &mut comment, pending)?;
+        store(comment.clone())?;
     }
+    let attachments: &[PathBuf] = if comment.attachment_rounds.contains(&r.round_id) {
+        &[]
+    } else {
+        &r.attachments
+    };
+    let body = update_body(file, &comment.attachments)?;
+    if !attachments.is_empty() {
+        let text = std::fs::read_to_string(&body)
+            .map_err(|e| format!("summary-update: {}: {e}", body.display()))?;
+        comment.pending_attachments = Some(PendingAttachments {
+            round: r.round_id.clone(),
+            body: text.trim_end().to_owned(),
+            count: attachments.len(),
+        });
+        store(comment.clone())?;
+        comment.attachment_rounds.push(r.round_id.clone());
+    }
+    let body = body.display().to_string();
+    let args = ["comments", "update", &comment.id, "--body-file", &body];
+    let mut posted = post_with_attachments(
+        cli,
+        "summary-update",
+        &args,
+        comment.attachments,
+        attachments,
+        Sent::Updated,
+    )?;
+    posted.attachment_rounds = comment.attachment_rounds;
+    Ok(posted)
 }
 
 /// `comments create` with the summary file as the body and one `--attach`
@@ -486,7 +521,7 @@ fn create(
     )
 }
 
-/// `comments update` by `id`: the body is the summary file where the
+/// The body of `comments update` is the summary file where the
 /// comment carries no attachment, else a file written beside it with the
 /// recorded links rendered under the summary, since the update replaces
 /// the body whole. The CLI appends the requested new screenshots.
@@ -494,32 +529,22 @@ fn create(
     clippy::disallowed_methods,
     reason = "the update's body file beside the summary file, the acceptance's own scratch, written whole before the one post that reads it and overwritten by the next update"
 )]
-fn update(
-    cli: &Path,
-    id: &str,
-    file: &Path,
-    kept: Vec<Attachment>,
-    attachments: &[PathBuf],
-) -> std::result::Result<Posted, String> {
+fn update_body(file: &Path, kept: &[Attachment]) -> std::result::Result<PathBuf, String> {
     let operation = "summary-update";
-    let body = if kept.is_empty() {
-        file.to_path_buf()
-    } else {
-        let summary = std::fs::read_to_string(file)
-            .map_err(|e| format!("{operation}: {}: {e}", file.display()))?;
-        let mut text = summary.trim_end().to_owned();
-        for link in &kept {
-            text.push_str("\n\n");
-            text.push_str(&link.render());
-        }
-        text.push('\n');
-        let path = file.with_extension("linear.md");
-        std::fs::write(&path, text).map_err(|e| format!("{operation}: {}: {e}", path.display()))?;
-        path
-    };
-    let body = body.display().to_string();
-    let args = ["comments", "update", id, "--body-file", &body];
-    post_with_attachments(cli, operation, &args, kept, attachments, Sent::Updated)
+    if kept.is_empty() {
+        return Ok(file.to_path_buf());
+    }
+    let summary = std::fs::read_to_string(file)
+        .map_err(|e| format!("{operation}: {}: {e}", file.display()))?;
+    let mut text = summary.trim_end().to_owned();
+    for link in kept {
+        text.push_str("\n\n");
+        text.push_str(&link.render());
+    }
+    text.push('\n');
+    let path = file.with_extension("linear.md");
+    std::fs::write(&path, text).map_err(|e| format!("{operation}: {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 /// The tracker CLI appends one link per uploaded path at the end of its
@@ -541,10 +566,17 @@ fn post_with_attachments(
         args.extend(["--attach", path]);
     }
     let answer = mutate(cli, operation, &args)?;
-    kept.extend(attachment_links(&answer.body, Some(paths.len())));
+    let uploaded = attachment_links(&answer.body, Some(paths.len()));
+    if uploaded.len() != paths.len() {
+        return Err(format!(
+            "{operation}: the answer is missing uploaded attachment links"
+        ));
+    }
+    kept.extend(uploaded);
     Ok(Posted {
         id: answer.id,
         attachments: kept,
+        attachment_rounds: Vec::new(),
         sent,
     })
 }
@@ -565,37 +597,78 @@ fn mutate(
     }
 }
 
-/// A comment the list named as the item's summary: its id and the
-/// attachment links its body ends with.
-struct Found {
-    id: String,
-    attachments: Vec<Attachment>,
-}
-
 /// The newest comment on the item whose body begins with the summary
 /// heading, read through `comments list` in the CLI's safe shape (every
 /// page, merged by the CLI); `None` where the list names none. A list that
 /// fails is the cause: whether a comment exists is then not known.
-fn summary_of(cli: &Path, item: &str) -> std::result::Result<Option<Found>, String> {
-    let operation = "summary-list";
-    let out = call(cli, operation, &["comments", "list", item])?;
-    let comments: Vec<ListedComment> =
-        serde_json::from_slice(&out).map_err(|e| format!("{operation}: answer: {e}"))?;
-    Ok(comments
+fn summary_of(cli: &Path, item: &str) -> std::result::Result<Option<SummaryComment>, String> {
+    Ok(list_comments(cli, item)?
         .into_iter()
         .filter(|c| !c.id.is_empty() && c.body.trim_start().starts_with(SUMMARY_HEADING))
         .max_by(|a, b| a.created_at.cmp(&b.created_at))
-        .map(|c| Found {
+        .map(|c| SummaryComment {
             id: c.id,
+            at: c.created_at,
             attachments: attachment_links(&c.body, None),
+            attachment_rounds: Vec::new(),
+            pending_attachments: None,
         }))
 }
 
+fn list_comments(cli: &Path, item: &str) -> std::result::Result<Vec<ListedComment>, String> {
+    let operation = "summary-list";
+    let out = call(cli, operation, &["comments", "list", item])?;
+    serde_json::from_slice(&out).map_err(|e| format!("{operation}: answer: {e}"))
+}
+
+/// A failed update can have reached Linear. Read the exact recorded
+/// comment before replacing its body, even on a round with no uploads.
+fn reconcile_attachments(
+    cli: &Path,
+    item: &str,
+    comment: &mut SummaryComment,
+    pending: PendingAttachments,
+) -> std::result::Result<(), String> {
+    let live = list_comments(cli, item)?
+        .into_iter()
+        .find(|c| c.id == comment.id && c.body.trim_start().starts_with(SUMMARY_HEADING))
+        .ok_or_else(|| format!("summary-reconcile: missing summary comment {}", comment.id))?;
+    if let Some(links) = uploaded_to(&live.body, &pending) {
+        comment.attachments.extend(links);
+        comment.attachment_rounds.push(pending.round);
+    } else {
+        for link in attachment_links(&live.body, None) {
+            if !comment.attachments.contains(&link) {
+                comment.attachments.push(link);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tracker CLI appends one whole-line link per upload to the submitted
+/// body. The read must match the submitted body once those links are removed
+/// before the round gets a receipt. A failed upload leaves no such suffix.
+fn uploaded_to(body: &str, pending: &PendingAttachments) -> Option<Vec<Attachment>> {
+    let mut prefix = body.trim_end();
+    let mut links = Vec::new();
+    for _ in 0..pending.count {
+        let (before, link) = prefix.rsplit_once('\n')?;
+        links.push(Attachment::parse(link)?);
+        prefix = before.trim_end();
+    }
+    if prefix != pending.body {
+        return None;
+    }
+    links.reverse();
+    Some(links)
+}
+
 /// The attachment links under a comment's body, as the CLI appended them
-/// (`commands/comments.sh` `create`: each upload's `![name](assetUrl)` or
+/// (`commands/comments.sh`: each upload's `![name](assetUrl)` or
 /// `[name](assetUrl)` as its own paragraph after the body): the run of
 /// whole-line links the body ends with, in body order, at most `limit` of
-/// them where the create's `--attach` count is known. A summary whose own
+/// them where the mutation's `--attach` count is known. A summary whose own
 /// last lines are such links is read with them on a found comment, so an
 /// update renders those lines twice: a repeated line, never a lost upload.
 fn attachment_links(body: &str, limit: Option<usize>) -> Vec<Attachment> {

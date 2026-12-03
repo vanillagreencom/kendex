@@ -4,8 +4,8 @@
 # Linear's fileUpload flow and are referenced from the comment body: images
 # embed as ![name](assetUrl), other files append a [name](assetUrl) markdown
 # link (comments have no attachmentCreate surface). --attach composes with
-# --body/--body-file, permits a body-less comment, and a missing/unreadable
-# path refuses before any API call.
+# --body/--body-file, and a missing or unreadable path refuses before any
+# API call. Create permits --attach alone. Update requires a replacement body.
 
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE

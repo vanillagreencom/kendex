@@ -19,7 +19,10 @@
 # the fixture ends its caller, the runtime, with KILL after logging and
 # before answering: the tracker took the post and the runtime never read
 # the answer. Exits with $LINEAR_STATUS, 0 when unset, answering nothing
-# then. Any other verb is refused.
+# then. With $LINEAR_UNCONFIRMED_BODY set, save the applied body there
+# and return Linear's unconfirmed-write diagnostic instead of the answer.
+# $LINEAR_ASSET_PREFIX separates fixture uploads with the same filename.
+# Any other verb is refused.
 verb="${1:-}" action="${2:-}" target="${3:-}"
 [ -z "${LINEAR_LOG:-}" ] || printf '%s\n' "$*" >> "$LINEAR_LOG"
 case "$verb $action" in
@@ -46,7 +49,7 @@ while [ $# -gt 0 ]; do
       name="$(basename -- "${2:-}")"
       links="$links
 
-![$name](https://uploads.linear.app/fixture/$name)"
+![$name](https://uploads.linear.app/fixture/${LINEAR_ASSET_PREFIX:-}$name)"
       shift ;;
   esac
   shift
@@ -69,5 +72,10 @@ id="$target"
 body=""
 [ -z "$file" ] || body="$(cat -- "$file")"
 body="$body$links"
+if [ -n "${LINEAR_UNCONFIRMED_BODY:-}" ]; then
+  printf '%s\n' "$body" > "$LINEAR_UNCONFIRMED_BODY"
+  printf '%s\n' 'linear-http: write=unconfirmed code=502' >&2
+  exit 1
+fi
 printf '{"success": true, "identifier": null, "url": null, "data": {"success": true, "comment": {"id": "%s", "body": %s}}}\n' \
   "$id" "$(printf '%s' "$body" | jq -Rs .)"

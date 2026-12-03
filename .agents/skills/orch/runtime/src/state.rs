@@ -453,10 +453,20 @@ pub struct SummaryComment {
     pub at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
-    /// The latest round whose files were confirmed by the tracker, to
-    /// avoid uploading them again when its acceptance is repeated.
+    /// Rounds whose files the tracker confirmed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_rounds: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attachment_round: Option<String>,
+    pub pending_attachments: Option<PendingAttachments>,
+}
+
+/// The draft of an attachment-bearing update, saved before the tracker
+/// call. Its body ends where the tracker CLI will append the uploads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAttachments {
+    pub round: String,
+    pub body: String,
+    pub count: usize,
 }
 
 /// One attachment of the summary comment: the link line the tracker CLI

@@ -355,7 +355,7 @@ pub struct ResultAccepted {
     /// The item's recorded Completion Summary comment, after this
     /// request's own record of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_comment: Option<SummaryComment>,
+    pub summary_comment: Option<Box<SummaryComment>>,
     /// How this acceptance's summary post ended, where a file was named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<super::accept::SummaryPost>,
@@ -987,7 +987,8 @@ pub(super) fn accept_result_at(
         (true, None) => None,
         (false, _) => stage.authorization.clone(),
     };
-    let summary_comment = record_summary_comment(path, doc, r.summary_comment.as_ref())?;
+    let summary_comment =
+        record_summary_comment(path, doc, r.summary_comment.as_ref())?.map(Box::new);
     Ok(ResultAccepted {
         round_id: r.round_id.clone(),
         kind: stage.kind,
