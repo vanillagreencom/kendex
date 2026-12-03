@@ -704,8 +704,8 @@ impl Operation<'_> {
     /// Confirm the brief in the runner's own session after its recorded
     /// cursor. A transfer gets a separate answer bound from the moment the
     /// brief is seen. Terminal evidence can end either wait before its bound.
-    /// When the harness refuses the submit and keeps its
-    /// draft, press Enter again each [`RESUBMIT_GAP`], up to [`RESUBMITS`]
+    /// When Copilot keeps the brief in its composer after submit, press
+    /// Enter again each [`RESUBMIT_GAP`], up to [`RESUBMITS`]
     /// times. At the bound, read the screen before returning to the caller.
     pub(crate) fn await_delivered_turn(
         &mut self,
@@ -866,10 +866,12 @@ impl Operation<'_> {
                     reason: "first-turn-failed",
                 });
             }
-            let refused_now = screen.as_ref().is_some_and(|read| {
-                read.as_ref()
-                    .is_ok_and(|screen| observe::submit_refused(screen, harness))
-            });
+            let refused_now = harness == Harness::Copilot
+                && progress == BriefProgress::Missing
+                && screen.as_ref().is_some_and(|read| {
+                    read.as_ref()
+                        .is_ok_and(|screen| observe::copilot_retains_brief(screen, &expected))
+                });
             if let Some((wall_ms, until, previous)) = observed_limit {
                 let mut pending = json!({"answering": answering.is_some(), "until_ms": until});
                 if progress == BriefProgress::Missing {
@@ -920,8 +922,10 @@ impl Operation<'_> {
                     && refused
                     && presses < RESUBMITS
                     && retry_due
-                    && host::send_key(pane, "Enter").is_ok()
+                    && self.now() < deadline.delivery
                 {
+                    // Charge the attempt if tmux cannot confirm its send.
+                    let _ = host::send_key(pane, "Enter");
                     presses += 1;
                 }
             }

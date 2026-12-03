@@ -2464,16 +2464,13 @@ exec '{stub}' "$@"
     );
 }
 
-/// Copilot on a seat still loading its managed account policy refuses the
-/// start's submit and keeps the brief in its composer: the start presses
-/// Enter again, the brief never typed a second time, until the brief is the
-/// session's first turn; a refusal that outlasts the bound leaves the start
-/// `unconfirmed` naming the refused submit.
+/// Copilot keeps the brief in its composer when it drops Enter while
+/// loading managed account policy, with or without a warning. Delivery
+/// retries the submit and needs the native turn before it confirms.
 #[test]
 fn a_copilot_start_whose_submit_copilot_refuses_submits_the_held_brief_again() {
     let verify_secs = 8;
-    // How many submits the stub refuses, and whether the start confirms.
-    for (refusals, confirms) in [(1, true), (99, false)] {
+    for (refusals, warns, confirms) in [(1, false, true), (1, true, true), (99, true, false)] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut runner = suite_runner(&server, "stub-confirm");
@@ -2484,13 +2481,24 @@ fn a_copilot_start_whose_submit_copilot_refuses_submits_the_held_brief_again() {
         copilot_gate_passed(&mut runner, &seat);
         let cwd = runner.state_dir().to_path_buf();
         std::fs::write(cwd.join(".stub-refusals"), refusals.to_string()).unwrap();
+        if !warns {
+            std::fs::write(cwd.join(".stub-silent-refusal"), "").unwrap();
+        }
         let mut controller = pending(&cwd);
         controller["harness"] = json!("copilot");
         controller["account"] = json!(seat.display().to_string());
         controller["home"] = json!(seat.display().to_string());
         controller["model"] = json!("claude-opus-5.5");
         let brief = cwd.join("brief.md");
-        std::fs::write(&brief, "START HERE\n").unwrap();
+        let text = if warns {
+            "START HERE".to_owned()
+        } else {
+            format!(
+                "Read the overseer handoff at {}handoff.md",
+                "long-directory/".repeat(14)
+            )
+        };
+        std::fs::write(&brief, format!("{text}\n")).unwrap();
         let binaries = format!(
             "copilot={}",
             fixtures().join("stub-policy-loading/copilot").display()
@@ -2505,7 +2513,7 @@ fn a_copilot_start_whose_submit_copilot_refuses_submits_the_held_brief_again() {
         ));
         let reads = std::fs::read_to_string(cwd.join(".stub-reads")).unwrap();
         let reads: Vec<&str> = reads.lines().collect();
-        assert_eq!(reads.first(), Some(&"START HERE"), "{report}");
+        assert_eq!(reads.first(), Some(&text.as_str()), "{report}");
         assert!(
             reads[1..].iter().all(|read| read.is_empty()),
             "the brief is typed once: {reads:?} {report}"
@@ -2523,7 +2531,7 @@ fn a_copilot_start_whose_submit_copilot_refuses_submits_the_held_brief_again() {
                 .lines()
                 .map(|row| serde_json::from_str::<Value>(row).unwrap()["data"]["content"].clone())
                 .collect();
-            assert_eq!(turns, vec![json!("START HERE")], "{report}");
+            assert_eq!(turns, vec![json!(text)], "{report}");
             // The fixture gives the model-list read no list: the start
             // says why its successor runs on Copilot's own tier.
             assert!(
