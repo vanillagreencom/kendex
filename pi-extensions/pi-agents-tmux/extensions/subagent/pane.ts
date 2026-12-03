@@ -1,6 +1,6 @@
 import { isTerminalTaskStatus, taskStatus } from "./outcomes.js";
 import { signalProcessGroupOrChild } from "./process-signal.js";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { childSignal } from "./child-budget.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -18,6 +18,8 @@ import {
 	completionPath,
 	hasSavedPaneSession,
 	inboxDir,
+	openRuntimeLane,
+	paneReceiptDir,
 	paneSessionPath,
 } from "./paths.js";
 
@@ -194,11 +196,12 @@ async function killPane(paneId: string): Promise<void> {
 }
 
 type OwnedPane = { id: string; serverPid: string; pid: string };
-type PaneLaunch = { directory: string; revoked: boolean; pane?: OwnedPane };
+type PaneLaunch = { directory: string; sessionFile: string; revoked: boolean; pane?: OwnedPane };
 type PaneOwner = {
 	pending: Set<Promise<string>>;
 	launches: Set<PaneLaunch>;
 	cancel: AbortController;
+	exit: () => void;
 	shutdown?: Promise<void>;
 };
 // Pi reloads the extension module while keeping its process and panes.
@@ -218,28 +221,36 @@ function readPaneIdentity(line: string): OwnedPane | undefined {
 	return { id, serverPid, pid };
 }
 
-// agent-runtime process stop gives Pi ten seconds before SIGKILL. A split
-// receipt and the parallel pane stops each leave two seconds for the
-// command and up to two more for its termination, leaving time for Pi.
+// agent-runtime gives Pi ten seconds before SIGKILL. Quit cancels pending
+// splits before running bounded pane stops in parallel.
 const PANE_STOP_STEP_MS = 2_000;
 
 export function startPaneOwner(): void {
-	processOwners[PANE_OWNER] ??= { pending: new Set(), launches: new Set(), cancel: new AbortController() };
+	if (paneOwner()) return;
+	const owner: PaneOwner = {
+		pending: new Set(), launches: new Set(), cancel: new AbortController(), exit: () => closePaneOwnerOnExit(owner),
+	};
+	processOwners[PANE_OWNER] = owner;
+	// Pi can unload this extension on reload. The fallback belongs to the
+	// process and runs only if the async quit handler left work to do.
+	process.once("exit", owner.exit);
 }
 
-async function revokePaneLaunch(launch: PaneLaunch): Promise<void> {
+function revokePaneLaunch(launch: PaneLaunch): void {
 	if (!launch.revoked) {
 		const revoked = `${launch.directory}.revoked`;
-		await fs.promises.rename(launch.directory, revoked);
+		fs.renameSync(launch.directory, revoked);
 		launch.directory = revoked;
 		launch.revoked = true;
 	}
 	if (launch.pane) return;
-	const receipt = await fs.promises.readFile(path.join(launch.directory, "receipt"), "utf8").catch((error: NodeJS.ErrnoException) => {
-		if (error.code === "ENOENT") return undefined;
+	let receipt: string;
+	try {
+		receipt = fs.readFileSync(path.join(launch.directory, "receipt"), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
-	});
-	if (receipt === undefined) return;
+	}
 	const pane = receipt.endsWith("\n") ? readPaneIdentity(receipt.trimEnd()) : undefined;
 	if (!pane) throw new Error("Invalid launcher pane receipt");
 	launch.pane = pane;
@@ -254,25 +265,26 @@ async function discardPaneLaunch(owner: PaneOwner, launch: PaneLaunch): Promise<
 	}
 }
 
-async function splitOwnedPane(owner: PaneOwner, args: string[], launcherFile: string): Promise<string> {
+async function splitOwnedPane(owner: PaneOwner, args: string[], runtimeRoot: string, paths: { launcherFile: string; sessionFile: string }): Promise<string> {
 	const cancelled = childSignal();
 	cancelled?.throwIfAborted();
 	owner.cancel.signal.throwIfAborted();
 	const split = (async () => {
-		const launchers = await fs.promises.realpath(path.dirname(launcherFile));
-		const directory = await fs.promises.mkdtemp(path.join(launchers, ".pane-"));
-		const launch: PaneLaunch = { directory, revoked: false };
+		const receiptRoot = paneReceiptDir(runtimeRoot);
+		openRuntimeLane(receiptRoot);
+		await fs.promises.mkdir(receiptRoot, { recursive: true, mode: 0o700 });
+		const directory = await fs.promises.mkdtemp(path.join(await fs.promises.realpath(receiptRoot), ".pane-"));
+		const launch: PaneLaunch = { directory, sessionFile: paths.sessionFile, revoked: false };
 		owner.launches.add(launch);
 		try {
-			const signal = AbortSignal.any([owner.cancel.signal, AbortSignal.timeout(PANE_STOP_STEP_MS), ...(cancelled ? [cancelled] : [])]);
+			const signal = cancelled ? AbortSignal.any([owner.cancel.signal, cancelled]) : owner.cancel.signal;
 			signal.throwIfAborted();
-			const result = await execCaptureImpl("tmux", [...args, "-e", `${PANE_LAUNCH_DIR_ENV}=${directory}`, "bash", launcherFile], { signal });
+			const result = await execCaptureImpl("tmux", [...args, "-e", `${PANE_LAUNCH_DIR_ENV}=${directory}`, "bash", paths.launcherFile], { signal });
 			// tmux can print a complete receipt before an after-split-window hook
 			// delays the client. Keep it even when that client is interrupted.
 			const complete = result.stdout.endsWith("\n") || (result.code === 0 && !result.error);
 			launch.pane = complete ? readPaneIdentity(result.stdout.trim()) : undefined;
-			if (result.error) throw result.error;
-			if (result.code !== 0) throw new Error(result.stderr || result.stdout);
+			if (result.error || result.code !== 0) throw paneCommandError(result);
 			signal.throwIfAborted();
 			if (!launch.pane) throw new Error("tmux did not return the new pane's identity");
 			return launch.pane.id;
@@ -280,7 +292,7 @@ async function splitOwnedPane(owner: PaneOwner, args: string[], launcherFile: st
 			try {
 				// The launcher verifies the receipt through the original path before
 				// exec. Revocation seals any receipt and prevents late startup.
-				await revokePaneLaunch(launch);
+				revokePaneLaunch(launch);
 				if (!launch.pane) await discardPaneLaunch(owner, launch);
 			} catch (cause) {
 				console.warn(`pi-agents-tmux pane-launch-revoke-failed ${String(cause)}`);
@@ -301,6 +313,7 @@ export async function stopPaneOwner(): Promise<void> {
 	if (!owner) return;
 	owner.shutdown ??= closeOwnedPanes(owner);
 	await owner.shutdown;
+	if (owner.launches.size === 0) process.off("exit", owner.exit);
 	if (paneOwner() === owner) delete processOwners[PANE_OWNER];
 }
 
@@ -308,41 +321,115 @@ async function closeOwnedPanes(owner: PaneOwner): Promise<void> {
 	owner.cancel.abort();
 	await Promise.allSettled(owner.pending);
 	await Promise.all([...owner.launches].map(async (launch) => {
+		let reconciled = false;
 		try {
-			await revokePaneLaunch(launch);
+			revokePaneLaunch(launch);
+			reconciled = true;
 		} catch (error) {
 			console.warn(`pi-agents-tmux pane-launch-revoke-failed ${String(error)}`);
 		}
-		if (launch.pane) await closeOwnedPane(launch.pane);
-		if (launch.revoked) await discardPaneLaunch(owner, launch);
+		const stopped = !launch.pane || await closeOwnedPane(launch.pane);
+		if (reconciled && stopped) await discardPaneLaunch(owner, launch);
 	}));
 }
 
-async function closeOwnedPane({ id, serverPid, pid }: OwnedPane): Promise<void> {
-	const signal = AbortSignal.timeout(PANE_STOP_STEP_MS);
+function guardedPaneStop({ id, serverPid, pid }: OwnedPane): string[] {
+	return [
+		"if-shell", "-F", "-t", id,
+		`#{&&:#{==:#{pid},${serverPid}},#{==:#{pane_pid},${pid}}}`,
+		`kill-pane -t ${id} ; display-message -p ${id}`,
+	];
+}
+
+function paneCommandError(result: ExecCaptureResult): Error {
+	return new Error(result.stderr.trim() || String(result.error ?? result.stdout), { cause: result.error });
+}
+
+function paneProcessExists(pid: string): boolean {
+	try {
+		process.kill(Number(pid), 0);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+		throw error;
+	}
+	if (process.platform === "linux") {
+		try {
+			// kill(pid, 0) also succeeds for zombies, which have already exited.
+			// proc_pid_stat(5) puts the state after the parenthesized command name.
+			const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+			const commandEnd = stat.lastIndexOf(") ");
+			if (commandEnd >= 0 && stat[commandEnd + 2] === "Z") return false;
+		} catch {
+			// An unavailable process table leaves the signal-zero liveness result.
+		}
+	}
+	return true;
+}
+
+async function closeOwnedPane(pane: OwnedPane): Promise<boolean> {
+	const { id, pid } = pane;
 	try {
 		// tmux tests the server and process identity in the same command
 		// that kills the pane. A replacement in this slot stays alive.
-		const result = await execCaptureImpl("tmux", [
-			"if-shell", "-F", "-t", id,
-			`#{&&:#{==:#{pid},${serverPid}},#{==:#{pane_pid},${pid}}}`,
-			`kill-pane -t ${id} ; display-message -p ${id}`,
-		], { signal });
-		if (result.error) throw result.error;
-		if (result.code !== 0) throw new Error(result.stderr || result.stdout);
-		if (result.stdout.trim() !== id) return;
-		for (;;) {
-			try {
-				process.kill(Number(pid), 0);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
-				throw error;
-			}
-			signal.throwIfAborted();
+		const result = await execCaptureImpl("tmux", guardedPaneStop(pane), { timeoutMs: PANE_STOP_STEP_MS, signal: new AbortController().signal });
+		if (result.error || result.code !== 0) throw paneCommandError(result);
+		// The client may return no receipt after the target pane disappears.
+		// A successful guard is followed by a liveness check of the original PID.
+		const deadline = AbortSignal.timeout(PANE_STOP_STEP_MS);
+		while (paneProcessExists(pid)) {
+			deadline.throwIfAborted();
 			await delay(25);
 		}
+		return true;
 	} catch (error) {
 		console.warn(`pi-agents-tmux shutdown-pane-failed pane=${id} ${String(error)}`);
+		return false;
+	}
+}
+
+function closePaneOwnerOnExit(owner: PaneOwner): void {
+	owner.cancel.abort();
+	const revoked: PaneLaunch[] = [];
+	const commands: string[] = [];
+	for (const launch of owner.launches) {
+		try {
+			revokePaneLaunch(launch);
+			revoked.push(launch);
+		} catch (error) {
+			console.warn(`pi-agents-tmux pane-launch-revoke-failed ${String(error)}`);
+		}
+		if (launch.pane) {
+			if (commands.length > 0) commands.push(";");
+			commands.push(...guardedPaneStop(launch.pane));
+		}
+	}
+	if (commands.length > 0) {
+		const result = spawnSync("tmux", commands, { encoding: "utf8", timeout: PANE_STOP_STEP_MS, killSignal: "SIGKILL", shell: false });
+		if (result.error || result.status !== 0) {
+			console.warn(`pi-agents-tmux shutdown-pane-failed ${result.error ?? result.stderr.trim()}`);
+			return;
+		}
+		const waiting = [...owner.launches].flatMap(({ pane }) => pane ? [pane.pid] : []);
+		if (waiting.length > 0) {
+			const until = performance.now() + PANE_STOP_STEP_MS;
+			const pause = new Int32Array(new SharedArrayBuffer(4));
+			try {
+				while (waiting.some(paneProcessExists)) {
+					const left = until - performance.now();
+					if (left <= 0) throw new Error("Timed out waiting for the stopped pane processes");
+					Atomics.wait(pause, 0, 0, Math.min(left, 25));
+				}
+			} catch (error) {
+				console.warn(`pi-agents-tmux shutdown-pane-failed ${String(error)}`);
+			}
+		}
+	}
+	for (const launch of revoked) {
+		try {
+			fs.rmSync(launch.directory, { recursive: true, force: true });
+		} catch (error) {
+			console.warn(`pi-agents-tmux pane-receipt-remove-failed ${String(error)}`);
+		}
 	}
 }
 
@@ -1069,8 +1156,10 @@ fi
 if [ -n "\${${PANE_LAUNCH_DIR_ENV}:-}" ]; then
     launch_dir="\${${PANE_LAUNCH_DIR_ENV}}"
     unset ${PANE_LAUNCH_DIR_ENV}
-    tmux_prefix="\${TMUX%,*}"
-    pane_identity="\${TMUX_PANE:?}|\${tmux_prefix##*,}|$$"
+    pane_id="\${TMUX_PANE:?}"
+    server_pid=$(tmux display-message -p -t "$pane_id" '#{pid}')
+    [[ "$server_pid" =~ ^[1-9][0-9]*$ ]]
+    pane_identity="$pane_id|$server_pid|$$"
     pending="$launch_dir/receipt.$$"
     (umask 077; set -o noclobber; printf '%s\\n' "$pane_identity" > "$pending")
     ln "$pending" "$launch_dir/receipt"
@@ -1112,6 +1201,17 @@ export async function ensurePersistentPane(
 			reusedExisting = true;
 			return;
 		}
+		if (owner) {
+			const sessionFile = paneSessionPath(runtimeRoot, agent.name);
+			for (const launch of owner.launches) {
+				if (launch.sessionFile !== sessionFile) continue;
+				revokePaneLaunch(launch);
+				if (launch.pane && !await closeOwnedPane(launch.pane)) {
+					throw new Error(`Unable to stop the previous pane for ${agent.name}.`);
+				}
+				await discardPaneLaunch(owner, launch);
+			}
+		}
 
 		const selectedModel = await resolveAgentModel(agent, parentModel, cwd, modelRegistry, execCapture);
 		const selectedThinking = selectedThinkingLevelForAgent(parentThinkingLevel, cwd);
@@ -1145,7 +1245,7 @@ export async function ensurePersistentPane(
 		let paneId: string;
 		try {
 			if (owner) {
-				paneId = await splitOwnedPane(owner, args, paths.launcherFile);
+				paneId = await splitOwnedPane(owner, args, runtimeRoot, paths);
 			} else {
 				const result = await tmux([...args, "bash", paths.launcherFile]);
 				if (result.code !== 0) throw new Error(result.stderr || result.stdout);

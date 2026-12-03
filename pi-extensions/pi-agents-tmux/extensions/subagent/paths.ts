@@ -22,8 +22,14 @@ export function fullOutputDir(runtimeRoot: string): string {
 	return path.join(runtimeRoot, "outputs");
 }
 
+const PANE_RECEIPTS = "pane-receipts";
+
+export function paneReceiptDir(runtimeRoot: string): string {
+	return path.join(runtimeRoot, PANE_RECEIPTS);
+}
+
 /** The runtime-root folders that follow the lane retention rule. */
-export const RUNTIME_LANE_FOLDERS = ["transcripts", "outputs"] as const;
+export const RUNTIME_LANE_FOLDERS = ["transcripts", "outputs", PANE_RECEIPTS] as const;
 
 /** How often the live owning session rewrites its lane records. Well inside
  *  LANE_FILE_MAX_AGE_MS, so a live owner's record is never old enough for a

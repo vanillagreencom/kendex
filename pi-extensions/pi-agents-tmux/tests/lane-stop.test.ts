@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,13 +29,13 @@ async function waitFor<T>(read: () => T | undefined, describe: () => string): Pr
 	}
 }
 
-type StopCase = "quit" | "reload" | "slow-hook" | "hidden-receipt" | "late-launch" | "respawn";
+type StopCase = "quit" | "startup" | "reload" | "disabled" | "unloaded" | "slow-hook" | "quit-pending" | "hidden-receipt" | "late-launch" | "retry" | "respawn";
 
 type DispatchResult = { pid: number } & (
 	| { kind: "result"; exitCode: number }
 	| { kind: "error"; error: string }
 );
-type StartEvent = { pid: number; reason: string; sessionId: string };
+type StartEvent = { pid: number; reason: string; sessionId: string; hasDelegate: boolean };
 
 function readJson<T>(file: string): T | undefined {
 	return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as T : undefined;
@@ -47,6 +47,7 @@ async function exerciseLaneStop(stopCase: StopCase): Promise<void> {
 	const worktree = join(root, "worktree");
 	const agentDir = join(root, "pi");
 	const fixture = join(root, "dispatch.ts");
+	const registration = join(root, "agents.ts");
 	const childFixture = join(root, "child.ts");
 	const ready = join(root, "ready");
 	const childReady = join(root, "child-ready");
@@ -54,15 +55,21 @@ async function exerciseLaneStop(stopCase: StopCase): Promise<void> {
 	const hookEntered = join(root, "hook-entered");
 	const releaseHook = join(root, "release-hook");
 	const suppressed = join(root, "split-stdout-suppressed");
+	const stopReceipt = join(root, "stop-receipt");
+	const stopTarget = join(root, "stop-target");
+	const stopResult = join(root, "stop-result");
 	const launcherWaiting = join(root, "launcher-waiting");
 	const releaseLauncher = join(root, "release-launcher");
-	const hiddenReceipt = stopCase === "hidden-receipt" || stopCase === "late-launch";
-	const slowHook = stopCase === "slow-hook" || hiddenReceipt;
+	const interrupt = join(root, "interrupt");
+	const hiddenReceipt = stopCase === "hidden-receipt" || stopCase === "late-launch" || stopCase === "retry";
+	const pendingQuit = stopCase === "quit-pending";
+	const slowHook = stopCase === "slow-hook" || hiddenReceipt || pendingQuit;
+	const traceStartup = stopCase === "startup";
 	const realTmux = Bun.which("tmux");
 	assert.ok(realTmux, "The fixture requires tmux");
 	const stubBin = join(root, "bin");
 	const env = {
-		PATH: hiddenReceipt ? `${stubBin}:${process.env.PATH}` : process.env.PATH,
+		PATH: hiddenReceipt || traceStartup ? `${stubBin}:${process.env.PATH}` : process.env.PATH,
 		TERM: "xterm-256color",
 		HOME: join(root, "home"),
 		PI_CODING_AGENT_DIR: agentDir,
@@ -88,12 +95,20 @@ async function exerciseLaneStop(stopCase: StopCase): Promise<void> {
 		});
 	try {
 		mkdirSync(worktree);
-		if (hiddenReceipt) {
+		if (hiddenReceipt || traceStartup) {
 			mkdirSync(stubBin);
 			writeFileSync(join(stubBin, "tmux"), `#!/bin/bash
-if [ "\${1:-}" = split-window ]; then
+if [ "${hiddenReceipt}" = true ] && [ "\${1:-}" = split-window ] && [ ! -e ${JSON.stringify(suppressed + ".allow")} ]; then
 	: > ${JSON.stringify(suppressed)}
 	exec ${JSON.stringify(realTmux)} "$@" > /dev/null
+fi
+if [ "${traceStartup}" = true ] && [ "\${1:-}" = if-shell ]; then
+	set -o pipefail
+	${JSON.stringify(realTmux)} display-message -p -t "$4" '#{pane_id}|#{pid}|#{pane_pid}|#{pane_dead}' >> ${JSON.stringify(stopTarget)}
+	${JSON.stringify(realTmux)} "$@" | tee -a ${JSON.stringify(stopReceipt)}
+	status=$?
+	printf '%s\\n' "$status" >> ${JSON.stringify(stopResult)}
+	exit "$status"
 fi
 exec ${JSON.stringify(realTmux)} "$@"
 `, { mode: 0o700 });
@@ -107,14 +122,16 @@ exec ${JSON.stringify(realTmux)} "$@"
 				fixture: { baseUrl: "http://127.0.0.1:1", api: "openai-completions", apiKey: "fixture", models: [{ id: "fixture" }] },
 			},
 		}));
-		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
+		const writeSettings = (enabled = true, installed = true) => writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
 			defaultProjectTrust: "never",
-			extensions: [extension, childFixture],
-			kendex: { extensionManager: { config: { "@vanillagreen/pi-agents-tmux": { forceSessionBridgeForPanes: false } } } },
+			extensions: installed ? [registration, childFixture] : [childFixture],
+			kendex: { extensionManager: { config: { "@vanillagreen/pi-agents-tmux": { enabled, forceSessionBridgeForPanes: false } } } },
 		}));
+		writeSettings();
 		writeFileSync(childFixture, `
 import { renameSync, writeFileSync } from "node:fs";
 export default function(pi) {
+	if (!process.env.PI_SUBAGENT_CHILD_AGENT) return;
 	const record = ${JSON.stringify(childReady)} + "-" + process.env.PI_SUBAGENT_CHILD_AGENT;
 	pi.on("input", () => ({ action: "handled" }));
 	pi.on("session_start", () => {
@@ -129,34 +146,44 @@ export default function(pi) {
 `);
 		// Deliver one tool call locally. Pi owns the API and both sessions, and
 		// the registered tool owns delegation and the pane launcher.
-		writeFileSync(fixture, `
-import { renameSync, writeFileSync } from "node:fs";
+		writeFileSync(registration, `
 import subagents from ${JSON.stringify(extension)};
 export default function(pi) {
-	let dispatch;
 	subagents(new Proxy(pi, { get(api, key) {
 		if (key !== "registerTool") return api[key];
 		return (tool) => {
-			if (tool.name === "subagent") dispatch = tool.execute;
+			if (tool.name === "subagent") globalThis[Symbol.for("fixture.delegate")] = tool.execute;
 			return api.registerTool(tool);
 		};
 	} }));
+}
+`);
+		writeFileSync(fixture, `
+import { existsSync, renameSync, writeFileSync } from "node:fs";
+export default function(pi) {
 	pi.on("session_start", (event, ctx) => {
 		const record = ${JSON.stringify(ready)};
-		writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, reason: event.reason, sessionId: ctx.sessionManager.getSessionId() }));
+		writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, reason: event.reason, sessionId: ctx.sessionManager.getSessionId(), hasDelegate: pi.getAllTools().some((tool) => tool.name === "subagent") }));
 		renameSync(record + ".tmp", record);
 	});
 	pi.registerCommand("fixture-delegate", { handler: async (args, ctx) => {
-		const agent = args.trim();
+		const [agent, operation] = args.trim().split(" ");
 		const record = ${JSON.stringify(dispatchRecord)} + "-" + agent;
+		const controller = new AbortController();
+		const poll = operation === "interrupt" ? setInterval(() => {
+			if (existsSync(${JSON.stringify(interrupt)})) controller.abort();
+		}, 25) : undefined;
 		let outcome;
 		try {
+			const dispatch = globalThis[Symbol.for("fixture.delegate")];
 			const result = await dispatch("fixture-" + agent, {
 				agent, agentScope: "user", task: "Inspect the fixture.", paneOnly: true,
-			}, undefined, undefined, ctx);
+			}, controller.signal, undefined, ctx);
 			outcome = { kind: "result", exitCode: result.details.results[0].exitCode };
 		} catch (error) {
 			outcome = { kind: "error", error: String(error) };
+		} finally {
+			if (poll) clearInterval(poll);
 		}
 		writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, ...outcome }));
 		renameSync(record + ".tmp", record);
@@ -165,7 +192,7 @@ export default function(pi) {
 `);
 		const mainId = checked("-f", "/dev/null", "new-session", "-dP", "-F", "#{pane_id}",
 			"-x", "160", "-y", "40", "-s", "lane", "-c", worktree,
-			testPi, "-na", "-ne", "-e", fixture, "--no-session");
+			testPi, "-na", "-e", fixture, "--no-session");
 		const initial = await waitFor(() => readJson<StartEvent>(ready), screen);
 		const main = panes().find((pane) => pane.id === mainId);
 		assert.ok(main);
@@ -205,9 +232,11 @@ esac
 			checked("set-environment", "-t", "lane", "BASH_ENV", holdScript);
 		}
 
-		const delegate = async (agent: string) => {
-			checked("send-keys", "-t", mainId, `/fixture-delegate ${agent}`, "Enter");
-			const result = await waitFor(() => readJson<DispatchResult>(`${dispatchRecord}-${agent}`),
+		const delegate = async (agent: string, interrupted = false) => {
+			const record = `${dispatchRecord}-${agent}`;
+			rmSync(record, { force: true });
+			checked("send-keys", "-t", mainId, `/fixture-delegate ${agent}${interrupted ? " interrupt" : ""}`, "Enter");
+			const result = await waitFor(() => readJson<DispatchResult>(record),
 				() => `Delegation did not answer.\n${screen()}`);
 			assert.equal(result.pid, main.pid);
 			return result;
@@ -218,6 +247,7 @@ esac
 				() => `Delegated Pi did not start.\n${screen()}`);
 			const pane = panes().find((row) => row.pid === pid);
 			assert.ok(pane, `Delegated Pi ${pid} has no pane`);
+			if (stopCase === "startup") return pane;
 			// Wait for the child's terminal to handle a command after startup.
 			checked("send-keys", "-t", pane.id, "/fixture-pane-ready", "Enter");
 			const interactive = `${childFile}.interactive`;
@@ -227,17 +257,28 @@ esac
 			return pane;
 		};
 
-		const dispatched = await delegate("scout");
+		const dispatching = pendingQuit ? undefined : delegate("scout", hiddenReceipt);
+		if (pendingQuit) checked("send-keys", "-t", mainId, "/fixture-delegate scout", "Enter");
 		if (slowHook) {
-			// This fixture makes one split after installing the blocking hook.
-			assert.equal(dispatched.kind, "error", JSON.stringify(dispatched));
-			assert.ok(existsSync(hookEntered), "The split did not reach the server's after hook");
-			if (hiddenReceipt) assert.ok(existsSync(suppressed), "The split client did not withhold stdout");
-		} else {
-			assert.ok(dispatched.kind === "result" && dispatched.exitCode === 0, JSON.stringify(dispatched));
+			await waitFor(() => existsSync(hookEntered) ? true : undefined, () => "The split did not reach the server's after hook");
+			if (hiddenReceipt) {
+				const barrier = stopCase === "late-launch" ? launcherWaiting : `${childReady}-scout`;
+				await waitFor(() => existsSync(barrier) ? true : undefined, () => "The pane did not reach its startup barrier");
+				assert.ok(existsSync(suppressed), "The split client did not withhold stdout");
+				writeFileSync(interrupt, "");
+			} else if (!pendingQuit) {
+				// Exercise the interval between the two-second quit deadline
+				// and the normal ten-second command deadline.
+				await new Promise((resolve) => setTimeout(resolve, 2500));
+				assert.ok(!existsSync(`${dispatchRecord}-scout`), "An ordinary split returned with its hook still held");
+				writeFileSync(releaseHook, "");
+			}
 		}
+		const dispatched = await dispatching;
+		if (hiddenReceipt) assert.equal(dispatched?.kind, "error", JSON.stringify(dispatched));
+		else if (!pendingQuit) assert.ok(dispatched?.kind === "result" && dispatched.exitCode === 0, JSON.stringify(dispatched));
 		const child = stopCase === "late-launch" ? undefined : await delegatedPane("scout");
-		if (slowHook) {
+		if (hiddenReceipt) {
 			const created = panes().filter((pane) => pane.id !== mainId && pane.id !== foreignId);
 			assert.equal(created.length, 1, JSON.stringify(created));
 			if (child) {
@@ -268,8 +309,22 @@ esac
 			assert.equal(processGroup(child.pid), child.pid);
 		}
 
-		if (stopCase === "reload") {
+		if (stopCase === "reload" || stopCase === "disabled" || stopCase === "unloaded") {
 			assert.ok(child);
+			if (stopCase === "disabled") writeSettings(false);
+			if (stopCase === "unloaded") writeSettings(true, false);
+			const receipts = join(agentDir, "kendex", "sessions", initial.sessionId, "pi-agents-tmux", "pane-receipts");
+			const liveReceipt = readdirSync(receipts).find((name) => name.startsWith(".pane-"));
+			assert.ok(liveReceipt);
+			const abandoned = join(agentDir, "kendex", "sessions", "abandoned", "pi-agents-tmux", "pane-receipts");
+			if (stopCase === "reload") {
+				mkdirSync(join(abandoned, ".pane-old.revoked"), { recursive: true });
+				writeFileSync(join(abandoned, ".lane-cwd"), worktree);
+				const receipt = join(abandoned, ".pane-old.revoked", "receipt");
+				writeFileSync(receipt, "%100|100|100\n");
+				const old = Date.now() / 1000 - 6 * 24 * 60 * 60;
+				utimesSync(receipt, old, old);
+			}
 			checked("send-keys", "-t", mainId, "/reload", "Enter");
 			const reloaded = await waitFor(() => {
 				const current = readJson<StartEvent>(ready);
@@ -277,12 +332,32 @@ esac
 			}, () => `Pi did not reload.\n${screen()}`);
 			assert.equal(reloaded.pid, main.pid);
 			assert.equal(reloaded.sessionId, initial.sessionId);
+			assert.equal(reloaded.hasDelegate, stopCase === "reload");
+			if (stopCase === "reload") {
+				await waitFor(() => !existsSync(join(abandoned, ".pane-old.revoked")) ? true : undefined,
+					() => "Reload left an expired receipt");
+			}
+			assert.ok(existsSync(join(receipts, liveReceipt, "receipt")), "Reload pruned a live pane receipt");
 			assert.equal(panes().find((pane) => pane.id === child.id)?.pid, child.pid);
 			assert.ok(running(child.pid), "The delegate exited during reload");
 		}
 
 		const survivors = [foreign];
 		const owned = child ? [child] : [];
+		if (stopCase === "retry") {
+			assert.ok(child);
+			rmSync(`${childReady}-scout`, { force: true });
+			rmSync(`${childReady}-scout.interactive`, { force: true });
+			// A second split can answer normally once the first hook is released.
+			writeFileSync(suppressed + ".allow", "");
+			const retry = await delegate("scout");
+			assert.ok(retry.kind === "result" && retry.exitCode === 0, JSON.stringify(retry));
+			assert.ok(!running(child.pid), "Retry left the first delegate running");
+			const second = await delegatedPane("scout");
+			assert.notEqual(second.pid, child.pid);
+			owned.push(second);
+			assert.equal(panes().length, 3);
+		}
 		if (stopCase === "respawn") {
 			assert.ok(child);
 			const second = await delegate("scout2");
@@ -300,10 +375,28 @@ esac
 
 		// The native lane stop sends TERM to its recorded group leader. Only
 		// this pane's root is in that group in the fixture.
+		if (pendingQuit) assert.ok(!existsSync(`${dispatchRecord}-scout`), "Delegation returned before the quit probe");
 		process.kill(main.pid, "SIGTERM");
 		await waitFor(() => !running(main.pid) ? true : undefined, () => "The recorded Pi survived SIGTERM");
 		for (const pane of owned) {
-			assert.ok(!running(pane.pid), `Delegated Pi ${pane.pid} survived its parent's stop. ${JSON.stringify(panes())}`);
+			const present = running(pane.pid);
+			const state = present ? spawnSync("ps", ["-o", "stat=", "-p", String(pane.pid)], { env, encoding: "utf8", timeout: 2_000 }).stdout.trim() : "";
+			if (traceStartup) {
+				const target = readFileSync(stopTarget, "utf8").trim();
+				const receipt = readFileSync(stopReceipt, "utf8").trim();
+				const result = readFileSync(stopResult, "utf8").trim();
+				console.log(`startup-stop target=${JSON.stringify(target)} receipt=${JSON.stringify(receipt)} result=${JSON.stringify(result)} process=${state || "gone"}`);
+				assert.equal(result, "0");
+				if (target) {
+					const [id, , pid] = target.split("|");
+					assert.equal(id, pane.id);
+					assert.equal(Number(pid), pane.pid);
+				}
+			}
+			if (present) {
+				assert.ok(state.startsWith("Z") || (!state && !running(pane.pid)),
+					`Delegated Pi ${pane.pid} survived its parent's stop (${state}). ${JSON.stringify(panes())}`);
+			}
 		}
 		assert.deepEqual(panes().map((pane) => pane.pid).sort(), survivors.map((pane) => pane.pid).sort());
 		for (const pane of survivors) assert.ok(running(pane.pid), `Unowned pane ${pane.id} stopped`);
@@ -321,10 +414,15 @@ esac
 
 for (const [name, stopCase] of [
 	["stopping the recorded Pi ends its delegated pane", "quit"],
+	["stopping Pi at its delegate's startup barrier ends the delegate", "startup"],
 	["reloading Pi preserves a delegated pane through the next stop", "reload"],
-	["a timed-out tmux split keeps its delegated pane owned through stop", "slow-hook"],
-	["a timed-out tmux split with no stdout recovers its delegated pane", "hidden-receipt"],
-	["a timed-out tmux split revokes a launcher that has not started Pi", "late-launch"],
+	["disabling agents on reload preserves eventual pane shutdown", "disabled"],
+	["unloading the package leaves pane shutdown reachable", "unloaded"],
+	["an ordinary split succeeds when its tmux hook outlasts the quit deadline", "slow-hook"],
+	["quitting Pi cancels a split while its tmux hook is held", "quit-pending"],
+	["an interrupted tmux split with no stdout recovers its delegated pane", "hidden-receipt"],
+	["an interrupted tmux split revokes a launcher that has not started Pi", "late-launch"],
+	["retrying a split replaces the unregistered delegate without duplication", "retry"],
 	["stopping Pi preserves a replacement in a delegated pane slot", "respawn"],
 ] as const) {
 	test(name, () => exerciseLaneStop(stopCase), 40_000);

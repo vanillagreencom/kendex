@@ -469,7 +469,12 @@ export default function (pi: ExtensionAPI) {
 	const guard = pi as unknown as Record<PropertyKey, unknown>;
 	if (guard[INSTALL_SYMBOL]) return;
 	guard[INSTALL_SYMBOL] = true;
-	if (!settingBoolean("enabled", true)) return;
+	if (!settingBoolean("enabled", true)) {
+		pi.on("session_shutdown", async (event) => {
+			if (event.reason === "quit") await stopPaneOwner();
+		});
+		return;
+	}
 
 	let currentRuntimeRoot: string | undefined;
 	const pendingRuntimeDiagnostics: Array<{ source: string; message: string }> = [];
