@@ -692,14 +692,14 @@ pub fn pi_composer_drawn(slice: &str) -> bool {
 }
 
 /// At rest the composers draw Claude's marker padded with U+00A0, Codex's
-/// `› ` line, Copilot's marker with a rule below it or its half-block
-/// frame, and Pi's rule, prompt and footer, or under pi-qol its status line
-/// over its `π` composer. A shell prompt that happens to start with the
-/// marker, `❯ cd … && exec claude …` as the pane's shell echoes the launch
-/// line, matches none of them. Each rule
-/// reads a drawn row: the screen arrives row by row (`host::capture`),
-/// so an echo that fills its last row exactly stays apart from the composer
-/// drawn after it.
+/// `› ` line, Copilot's marker with a rule below it, its half-block frame,
+/// or its screen-reader label between rules, and Pi's rule, prompt and
+/// footer, or under pi-qol its status line over its `π` composer. A shell
+/// prompt that happens to start with the marker, `❯ cd … && exec claude …`
+/// as the pane's shell echoes the launch line, matches none of them.
+/// Each rule reads a drawn row: the screen arrives row by row
+/// (`host::capture`), so an echo that fills its last row exactly stays
+/// apart from the composer drawn after it.
 pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
     let lines: Vec<&str> = slice.lines().collect();
     match harness {
@@ -718,6 +718,11 @@ pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
                 .windows(2)
                 .any(|w| MARKER.is_match(w[0]) && FRAME_RULE.is_match(w[1]))
                 || copilot_half_block_drawn(&lines)
+                || lines.windows(3).any(|rows| {
+                    rows[1].trim_end() == "Start of Prompt Indicator"
+                        && FRAME_RULE.is_match(rows[0])
+                        && FRAME_RULE.is_match(rows[2])
+                })
         }
         Harness::Pi => pi_composer_drawn(slice),
     }
@@ -1297,9 +1302,10 @@ Working (8s • esc to interrupt)
     /// `half-block` rows above the footer are verbatim from a 1.0.118 capture
     /// taken while a turn ran; the rule-style capture's idle footer stands in
     /// place of that capture's working line. `half-block-top-only` has no
-    /// bottom row drawn yet.
+    /// bottom row drawn yet. `screen-reader` is the verbatim Copilot
+    /// 1.0.119 capture from fleet's FLT-1990 lane with screen-reader mode on.
     #[test]
-    fn copilot_s_rule_style_and_half_block_composers_read_idle() {
+    fn copilot_composer_layouts_read_idle() {
         let cases = [
             (
                 "rule-style",
@@ -1334,6 +1340,19 @@ claude-opus-5.5 0% ctx 0.00 AIC
 ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
  ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab           Claude Opus 5.5 · High · (18%)
 claude-opus-5.5 32% ctx 1384.11 AIC
+"#,
+            ),
+            (
+                "screen-reader",
+                State::Idle,
+                r#" Check for mistakes.          /model — Switch models across providers, or use Copilot Fusion
+ Warning: Connected Connectors could not be loaded; existing local and self-hosted MCP servers remain available.
+ ~/dev/.../flt-1990 [⎇ flt-1990*]     Plan: 206,000/1,000,000 (20% used) · Run on: This computer ctrl+e change environment · YOLO
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Start of Prompt Indicator
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ← open sidebar · Autopilot · Allow All · / commands · tab next tab                                Claude Haiku 5.5 · Low · (34%)
+claude-haiku-5.5 0% ctx 0.00 AIC
 "#,
             ),
             (
