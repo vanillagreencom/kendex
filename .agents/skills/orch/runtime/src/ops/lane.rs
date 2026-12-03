@@ -3246,6 +3246,7 @@ pub(super) fn record_close_outcome(
     }
     match r.outcome {
         Outcome::Confirmed => {
+            let previous_close = super::cycle::last_close(doc, &intent.target);
             let mut row = json!({
                 "at": at,
                 "kind": "close",
@@ -3348,9 +3349,17 @@ pub(super) fn record_close_outcome(
                 }
             }
             let cloud = cloud_close_row(lane, &intent.target, at);
-            let cycle = members.cycle.as_ref().map(|c| c.rows(&intent.target, at));
+            let mut cycles = Vec::new();
             if let Some(cycle_row) = &members.cycle {
                 record::set(lane, "cycle", cycle_row.cycle.clone());
+                cycles = cycle_row.rows(&intent.target, at);
+                if !matches!(members.close, Some(CloseGround::NoLanding { .. }))
+                    && let Some(summary) = cycles.first_mut()
+                    && let Some(delivery) =
+                        super::cycle::PrLanding::of(&cycle_row.cycle, &standing, previous_close)
+                {
+                    summary["delivery"] = serde_json::to_value(delivery)?;
+                }
             }
             let disposed = members.disposed.as_ref().map(|d| {
                 json!({
@@ -3361,7 +3370,7 @@ pub(super) fn record_close_outcome(
             let log = record::array_mut(path, doc, "fleet_log")?;
             log.push(row);
             log.extend(cloud);
-            log.extend(cycle.into_iter().flatten());
+            log.extend(cycles);
             log.extend(disposed);
             recorded.lane = Some(Box::new(lane_at(path, doc, index)?));
         }

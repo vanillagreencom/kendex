@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, Refusal};
+use crate::ops::cycle::PrLanding;
 use crate::ops::lane::{self, QueuedLaunchChecks};
 use crate::settings::{LINEAR_TEAM_KEY, Settings};
 use crate::state::{self, FleetState, Lane, LaneStatus, Record};
@@ -413,17 +414,25 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
     })
 }
 
-fn completions(
+struct RecordedLanding {
+    delivery: PrLanding,
+    closed_at: u64,
+}
+
+type RecordedLandings<'a> = BTreeMap<&'a str, Vec<RecordedLanding>>;
+
+fn completions<'a>(
     ctx: &Context,
-    doc: &Document,
+    doc: &'a Document,
     since: u64,
     now: u64,
     closed: &mut super::github::ClosedPulls,
-) -> Result<Vec<super::github::Completion>> {
+) -> Result<(Vec<super::github::Completion>, RecordedLandings<'a>)> {
     let gh = super::github::handle(&ctx.gh);
     let lanes = lanes(doc)?;
     let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
     let mut rows = super::github::report_merges(&gh, &repos, &lanes, since, now, closed)?;
+    let mut recorded = RecordedLandings::new();
     for row in doc
         .get("fleet_log")
         .and_then(Value::as_array)
@@ -436,6 +445,15 @@ fn completions(
         let Some(at) = field(row, "at").and_then(clock::epoch_secs) else {
             return Err(unjudged(&[("cause", "cycle-time")]));
         };
+        if let Some(delivery) = row.get("delivery") {
+            let delivery = serde_json::from_value(delivery.clone())
+                .map_err(|_| unjudged(&[("cause", "cycle-delivery")]))?;
+            let item = field(row, "item").ok_or_else(|| unjudged(&[("cause", "cycle-item")]))?;
+            recorded.entry(item).or_default().push(RecordedLanding {
+                delivery,
+                closed_at: at,
+            });
+        }
         let Some(text) = field(row, "text") else {
             continue;
         };
@@ -449,8 +467,63 @@ fn completions(
             });
         }
     }
+    add_recorded_merges(&gh, &lanes, &recorded, since, now, closed, &mut rows)?;
     rows.sort_by_key(|r| r.at);
-    Ok(rows)
+    Ok((rows, recorded))
+}
+
+fn same_pull(row: &super::github::Completion, delivery: &PrLanding) -> bool {
+    row.number == delivery.pr && row.repo.eq_ignore_ascii_case(&delivery.repo)
+}
+
+fn add_recorded_merges(
+    gh: &crate::verify::Gh,
+    lanes: &[Lane],
+    recorded: &RecordedLandings,
+    since: u64,
+    now: u64,
+    closed: &mut super::github::ClosedPulls,
+    rows: &mut Vec<super::github::Completion>,
+) -> Result<()> {
+    let mut historical = Vec::new();
+    let mut repos = BTreeSet::new();
+    for lane in lanes {
+        for landing in recorded.get(lane.item.as_str()).into_iter().flatten() {
+            let delivery = &landing.delivery;
+            if !(since..now).contains(&delivery.merged_at)
+                || rows
+                    .iter()
+                    .any(|row| row.item == lane.item && same_pull(row, delivery))
+            {
+                continue;
+            }
+            // The report's GitHub reader can verify the exact saved pull
+            // even when the new phase no longer names it on the lane.
+            let mut view = lane.clone();
+            view.repo = Some(delivery.repo.clone());
+            view.tracker = Some("github".to_owned());
+            view.extra.remove("parked");
+            view.extra.remove("pending_pr");
+            view.extra.insert(
+                "cycle".to_owned(),
+                json!({"repo": delivery.repo, "pr": delivery.pr}),
+            );
+            historical.push(view);
+            repos.insert(delivery.repo.clone());
+        }
+    }
+    let repos: Vec<_> = repos.into_iter().collect();
+    for row in super::github::report_merges(gh, &repos, &historical, since, now, closed)? {
+        if recorded.get(row.item.as_str()).is_some_and(|landings| {
+            landings
+                .iter()
+                .any(|landing| same_pull(&row, &landing.delivery))
+        }) && !rows.contains(&row)
+        {
+            rows.push(row);
+        }
+    }
+    Ok(())
 }
 
 /// One row of the tracker CLI's safe issue list: the fields the created
@@ -682,7 +755,7 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
         marker,
         floor,
     } = owed;
-    let rows = completions(
+    let (rows, recorded) = completions(
         ctx,
         &doc,
         floor,
@@ -690,17 +763,36 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
         &mut super::github::ClosedPulls::default(),
     )?;
     let lanes = lanes(&doc)?;
-    let count = rows
-        .iter()
-        .flat_map(|r| {
-            let joined = lanes
-                .iter()
-                .filter(|l| l.item == r.item)
-                .flat_map(|l| l.carried.iter().map(|c| c.item.as_str()));
-            std::iter::once(r.item.as_str()).chain(joined)
-        })
-        .collect::<BTreeSet<_>>()
-        .len() as u64;
+    let mut items = BTreeSet::new();
+    for row in &rows {
+        items.insert(row.item.as_str());
+        let history = recorded
+            .get(row.item.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(landing) = history
+            .iter()
+            .find(|landing| same_pull(row, &landing.delivery))
+        {
+            items.extend(landing.delivery.carried_items.iter().map(String::as_str));
+            continue;
+        }
+        let phase_floor = history.iter().map(|landing| landing.closed_at).max();
+        for lane in lanes.iter().filter(|lane| lane.item == row.item) {
+            if row.number != 0
+                && super::github::recorded(lane).is_some_and(|(repo, pr)| {
+                    pr == row.number && !repo.eq_ignore_ascii_case(&row.repo)
+                })
+            {
+                continue;
+            }
+            items.extend(lane.carried.iter().filter_map(|join| {
+                let joined_at = clock::epoch_secs(&join.at)?;
+                (joined_at <= row.at && phase_floor.is_none_or(|floor| joined_at > floor))
+                    .then_some(join.item.as_str())
+            }));
+        }
+    }
+    let count = items.len() as u64;
     Ok(
         (count >= policy.issues || (floor > marker && count > 0)).then(|| {
             format!(
@@ -1626,7 +1718,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             .entry(key)
             .or_insert_with(|| "latest merge history is incomplete".to_owned());
     }
-    let merged = completions(ctx, &doc, floor, now, &mut closed);
+    let merged = completions(ctx, &doc, floor, now, &mut closed).map(|(rows, _)| rows);
     let launched: BTreeSet<_> = lanes.iter().map(|lane| lane.item.as_str()).collect();
     let linked_created: Vec<_> = created
         .iter()

@@ -87,7 +87,7 @@ pub fn record(
 ) -> Result<CycleRow> {
     let item = lane.item.as_str();
     let (tier, tier_note) = launch_tier(lane);
-    let repo = match delivery {
+    let mut repo = match delivery {
         Delivery::Pr { repo: Some(r), .. } => Some(r.clone()),
         Delivery::Pr { repo: None, .. } | Delivery::Commit { .. } => lane.repo.clone(),
     };
@@ -110,6 +110,9 @@ pub fn record(
     let (timeline, merge) = match delivery {
         Delivery::Pr { pr, .. } => {
             let timeline = pr_timeline(settings, *pr, repo.as_deref())?;
+            if let Some(resolved) = timeline.get("repo").and_then(Value::as_str) {
+                repo = Some(resolved.to_owned());
+            }
             let merge = timeline
                 .get("merge_commit")
                 .and_then(Value::as_str)
@@ -210,6 +213,59 @@ pub fn record(
         lines,
         notes,
     })
+}
+
+/// The delivery and joins retained on the confirmed cycle summary.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct PrLanding {
+    pub repo: String,
+    pub pr: u64,
+    pub merged_at: u64,
+    pub carried_items: Vec<String>,
+}
+
+impl PrLanding {
+    pub(super) fn of(cycle: &Value, lane: &Lane, previous_close: Option<u64>) -> Option<Self> {
+        let repo = cycle.get("repo")?.as_str()?.to_ascii_lowercase();
+        let pr = cycle.get("pr")?.as_u64()?;
+        let merged_at = cycle
+            .pointer("/stamps/merged")?
+            .as_str()
+            .and_then(clock::epoch_secs)?;
+        if previous_close.is_some_and(|close| merged_at <= close) {
+            return None;
+        }
+        let carried_items = lane
+            .carried
+            .iter()
+            .filter(|entry| {
+                clock::epoch_secs(&entry.at).is_some_and(|joined| {
+                    joined <= merged_at && previous_close.is_none_or(|close| joined > close)
+                })
+            })
+            .map(|entry| entry.item.clone())
+            .collect();
+        Some(Self {
+            repo,
+            pr,
+            merged_at,
+            carried_items,
+        })
+    }
+}
+
+/// A confirmed full close ends the admission phase that held its joins.
+pub(crate) fn last_close(doc: &record::Document, item: &str) -> Option<u64> {
+    doc.get("fleet_log")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|row| {
+            row["kind"] == "close" && row["item"] == item && row["disposition"] != "no-landing"
+        })?
+        .get("at")?
+        .as_str()
+        .and_then(clock::epoch_secs)
 }
 
 /// A reporting error belongs in the cycle's notes. The lane can still close
