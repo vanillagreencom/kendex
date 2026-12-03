@@ -407,6 +407,18 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 - For validation units, reserve one inventory row with `item` set to `validation`, `target` set to the host and `clone` set to a clone of the repository that no lane row names. Keep the `repo` field equal to the inventory's repository, and set the absolute `account` field the inventory requires, which `validate` does not use. `validate` runs every item's unit on that row, in a detached worktree under `<clone>/tmp/validate-host/`. Without the row, `validate` exits `1` with `item-unconfigured item=validation`.
 - A unit runs the orch runtime its own tree builds, through that tree's `setup --detach`, never the clone's.
 
+### Worker assignments
+
+Inventory rows use `mode: static` by default. A row with `mode: worker` supplies `repo`, `item` and `target`. Worker rows refuse before SSH with `worker-mode-disabled`. Batched reads return a failed row for each worker item, and listings omit worker rows. Static rows can share the same inventory.
+
+The host-local `scripts/lane-host-worker` entry reserves and releases an assignment. Host enrollment supplies its absolute state directory, worker UID, repository and installed Git and agent-runtime executables. Run the entry under the enrolled non-root UID. The state directory is private to the provider and outside the checkout. The trusted host launcher owns these arguments.
+
+- `create` binds the item to its assignment generation before creating a private Git directory with the enrolled HTTPS origin. A failed initialization keeps the reservation so the same generation can retry. A successful repeat uses the same directory. Different generations cannot replace a live reservation.
+- `status` reads the assignment and, where present, the group recorded by agent-runtime. `stop` confirms the group through the installed agent-runtime. An unconfirmed stop holds the assignment and prevents reuse.
+- `close` confirms stop before releasing the assignment, even when its checkout has already gone. A close that stopped its group and then lost its reply can finish releasing the same assignment.
+
+The entry prepares empty Git repositories. Fetch, checkout of repository code, remote dispatch and workload execution require worker activation.
+
 ## Test provider
 
 `tests/fixtures/lane-host` implements the protocol with fixed answers and a call log, for suites that run without SSH or a provider account.

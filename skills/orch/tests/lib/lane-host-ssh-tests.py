@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pty
 import runpy
+import select
 import shutil
 import shlex
 import signal
@@ -4368,6 +4369,153 @@ fi
         self.script.write_text(original.replace(fragment, 'if false; then'))
         result = self.call("close", "--item", "TEST-1")
         self.assertNotEqual(result.returncode, 3)
+
+    def test_worker_inventory_refuses_without_crossing_static_transport(self):
+        disabled = {**self.row, "item": "TEST-2", "mode": "worker", "target": "worker.example"}
+        validation = {**disabled, "item": "validation"}
+        overseer = {**disabled, "item": "overseer"}
+        self.inventory.write_text(json.dumps([self.row, disabled, validation, overseer]))
+
+        def provider(*args, data=b""):
+            return subprocess.run([self.script, *args], env=self.env, input=data,
+                                  cwd=self.root, capture_output=True, timeout=10)
+
+        for verb, arguments in {
+            "create": ["--item", "TEST-2", "--repo", "owner/repo", "--account", str(self.account),
+                       "--harness", "claude"],
+            "status": ["--item", "TEST-2", "--harness", "claude"],
+            "stop": ["--item", "TEST-2", "--harness", "claude"],
+            "close": ["--item", "TEST-2"],
+            "cat": ["--item", "TEST-2", "/probe"],
+            "put": ["--item", "TEST-2", "/probe"],
+            "append": ["--item", "TEST-2", "/probe"],
+            "touch": ["--item", "TEST-2"],
+            "validate": ["--item", "TEST-2", "--run-id", "probe", "--stop"],
+            "peer-append": ["--item", "overseer", "--repo", "/probe"],
+        }.items():
+            with self.subTest(verb=verb):
+                answer = provider(verb, *arguments)
+                self.assertEqual(answer.returncode, 1, answer.stderr)
+                self.assertEqual(recorded_cause(answer.stderr).split()[1], b"worker-mode-disabled")
+                self.assertEqual(answer.stdout, b"")
+        log = Path(self.env["SSH_TEST_LOG"])
+        self.assertFalse(log.exists())
+        public = self.root / "static-probe"
+        public.write_bytes(b"static fixture")
+        batch = [{"item": "TEST-2", "path": str(public)}, {"item": "TEST-1", "path": str(public)}]
+        reads = provider("read-many", data=json.dumps(batch).encode())
+        self.assertEqual(reads.returncode, 0, reads.stderr)
+        refused, static = json.loads(reads.stdout)
+        self.assertEqual((refused["status"], refused["data"]), (1, ""))
+        self.assertEqual(refused["error"].split()[1], "worker-mode-disabled")
+        self.assertEqual((static["status"], base64.b64decode(static["data"])), (0, b"static fixture"))
+        listing = provider("list")
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertEqual(listing.stdout.split(b"\t", 1)[0], b"owner/repo/TEST-1")
+        calls = log.read_text().splitlines()
+        self.assertEqual(sum(line.startswith("-T ") for line in calls), 2)
+        self.assertFalse(any("worker.example" in line for line in calls))
+
+    def worker_call(self, verb, item="TEST-1", assignment="first", git=None, runtime=None, uid=None):
+        pool = self.root / "worker-pool"
+        pool.mkdir(mode=0o700, exist_ok=True)
+        return subprocess.run([
+            sys.executable, PACKAGE / "scripts/lane-host-worker", "--root", pool,
+            "--uid", str(os.getuid() if uid is None else uid), "--repo", "owner/repo",
+            "--git", git or self.env["REAL_GIT"],
+            "--agent-runtime", runtime or self.agent_runtime_binary(),
+            verb, "--item", item, "--assignment", assignment,
+        ], env=self.env, cwd=self.root, capture_output=True, timeout=35)
+
+    def worker_answer(self, *args, **kwargs):
+        answer = self.worker_call(*args, **kwargs)
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        return json.loads(answer.stdout)
+
+    def test_worker_assignment_bootstrap_retries_and_owns_exclusive_git_metadata(self):
+        marker = self.root / "bootstrap-fail"
+        marker.touch()
+        git = self.bin / "worker-git"
+        self.executable(git, f"""#!/bin/sh
+if [ "$1" = remote ] && [ -f {shlex.quote(str(marker))} ]; then exit 47; fi
+exec {shlex.quote(self.env["REAL_GIT"])} "$@"
+""")
+        wrong_uid = self.worker_call("create", uid=os.getuid() + 1)
+        self.assertEqual(recorded_cause(wrong_uid.stderr).split()[1], b"worker-uid-mismatch")
+        partial = self.worker_call("create", git=git)
+        self.assertEqual(partial.returncode, 1, partial.stderr)
+        self.assertEqual(recorded_cause(partial.stderr).split()[1], b"bootstrap-origin-failed")
+        first = self.worker_answer("status")
+        self.assertEqual(first["state"], "preparing")
+        self.assertTrue((Path(first["checkout"]) / ".git").is_dir())
+        conflict = self.worker_call("create", assignment="second")
+        self.assertEqual(recorded_cause(conflict.stderr).split()[1], b"assignment-mismatch")
+        marker.unlink()
+        first = self.worker_answer("create", git=git)
+        self.assertEqual(first["state"], "prepared")
+        self.assertEqual(self.worker_answer("create"), first)
+        sibling = self.worker_answer("create", item="TEST-2", assignment="second")
+        a_git = Path(first["checkout"]) / ".git"
+        b_git = Path(sibling["checkout"]) / ".git"
+        self.assertFalse(a_git.samefile(b_git))
+        self.assertFalse((a_git / "objects").samefile(b_git / "objects"))
+        for path in (a_git, b_git):
+            origin = subprocess.check_output([self.env["REAL_GIT"], "--git-dir", path,
+                                              "config", "remote.origin.url"], text=True)
+            self.assertEqual(origin.strip(), "https://github.com/owner/repo.git")
+        self.assertEqual(self.worker_answer("close")["state"], "closed")
+        self.assertFalse(a_git.exists())
+        self.assertTrue(b_git.exists())
+        self.assertEqual(self.worker_answer("create", assignment="next")["state"], "prepared")
+        stale = self.worker_call("close")
+        self.assertEqual(recorded_cause(stale.stderr).split()[1], b"assignment-mismatch")
+
+    def worker_process(self, assignment):
+        # The fixture owns both groups and waits for the program to run,
+        # which proves agent-runtime recorded its identity before the stop.
+        child = subprocess.Popen([
+            "/bin/sh", "-c", 'umask 077; exec "$@"', "worker-fixture",
+            self.agent_runtime_binary(), "process", "lead", "--file", assignment["process"],
+            "--", sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()",
+        ], env=self.env, cwd=assignment["checkout"], start_new_session=True,
+           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def reap():
+            if child.poll() is None:
+                child.stdin.close()
+                child.wait(timeout=10)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                stream.close()
+
+        self.addCleanup(reap)
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0], "worker group did not start")
+        self.assertEqual(child.stdout.readline(), b"ready\n")
+        return child
+
+    def test_worker_close_retains_unproved_stop_and_uses_the_record_without_checkout(self):
+        first = self.worker_answer("create")
+        sibling = self.worker_answer("create", item="TEST-2", assignment="sibling")
+        child = self.worker_process(first)
+        other_child = self.worker_process(sibling)
+        self.assertEqual(self.worker_answer("status")["state"], "running")
+        shutil.rmtree(first["checkout"])
+        bad_runtime = self.bin / "bad-runtime"
+        self.executable(bad_runtime, "#!/bin/sh\nprintf '{}\\n'\n")
+        refused = self.worker_call("close", runtime=bad_runtime)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertEqual(recorded_cause(refused.stderr).split()[1], b"process-stop-unconfirmed")
+        self.assertEqual(self.worker_answer("status")["state"], "stopping")
+        self.assertTrue(Path(first["process"]).exists())
+        self.assertIsNone(child.poll())
+        retry = self.worker_call("create")
+        self.assertEqual(recorded_cause(retry.stderr).split()[1], b"assignment-stopping")
+        self.assertEqual(self.worker_answer("close")["state"], "closed")
+        child.wait(timeout=10)
+        self.assertFalse(Path(first["process"]).exists())
+        self.assertEqual(self.worker_answer("close")["state"], "absent")
+        self.assertIsNone(other_child.poll())
+        self.assertTrue(Path(sibling["process"]).is_file())
+        self.assertTrue(Path(sibling["checkout"]).is_dir())
 
 
 if __name__ == "__main__":
