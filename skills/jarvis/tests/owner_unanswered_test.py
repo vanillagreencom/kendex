@@ -375,8 +375,8 @@ class OwnerUnanswered(MailWorld):
         reader = ("        return watch.mailbox_events(bash, home, name)[1]\n",
                   "        box = home / 'tmp/lane-mail/overseer' / (name + '.jsonl')\n"
                   "        return [json.loads(row) for row in box.read_text().splitlines()]\n")
-        order = ("key == reply_key and after(at))", "key == reply_key)")
-        pair_reply = ("reaches(ref, at)", 'ref == row["id"]')
+        order = ('key == reply_key and at > row.get("at", ""))', "key == reply_key)")
+        pair_reply = ("reaches(row, identities, ref, at)", 'ref == row["id"]')
         for old, new in (reader, order, pair_reply):
             with self.subTest(planted=new), tempfile.TemporaryDirectory() as folder:
                 copy = Path(folder) / "jarvis/scripts"
