@@ -13,11 +13,11 @@ Audit tracked issues and projects, apply mechanical corrections, and authorize c
 | `audit-issues team` | `team` | Every Backlog/Todo/In Progress/In Review issue on the team |
 | `audit-issues issue [ISSUE_ID] ...` | `issue` | Those issues |
 | `audit-issues --issues [file]` | `issue` | Items from a JSON file per [audit-issues-input.md](../schemas/audit-issues-input.md) |
-| `audit-issues --single [file]` | `single` | One item from such a file: creation bar, title duplicate check, label preflight and create, with no cancellation sweep |
+| `audit-issues --single [file]` | `single` | One proposed item or a batch of existing Triage items: filing bar, title duplicate check, label preflight and disposition, with no cancellation sweep |
 | `audit-issues --analyzed [file]` | `analyzed` | Pre-analyzed [audit-output.md](../schemas/audit-output.md) issue-mode JSON |
 
 - `analyzed` skips § 4.
-- A `single` run performs no cancellation sweep. It can dispose only the filing's confirmed `supersedes[]` entries through § 7.2, with § 7.4 applying to its cancellations.
+- A `single` run performs no cancellation sweep. It can dispose only the filing's confirmed `supersedes[]` entries or the input's own Triage identifiers through § 7.2, with § 7.4 applying to its cancellations.
 - `team` follows every `project`-mode rule in §§ 4-8, a rule added later included. Only a rule naming `team` overrides one.
 
 ---
@@ -58,7 +58,7 @@ Only MODE `project` runs this read for § 3 fallback target resolution:
 
 MODE `team` and `issue` first bind the pass inventory:
 
-- A caller that bound `[INVENTORY_FILE]` for its pass keeps that path for each run of the pass, as [Heartbeat audit](../../orch/references/heartbeat-audit.md) § Full audit binds one for its team and issue runs.
+- A caller that bound `[INVENTORY_FILE]` for its pass keeps that path for each run of the pass, as [Heartbeat audit](../../orch/references/heartbeat-audit.md) § Full audit does.
 - Otherwise:
   1. Bind `[INVENTORY_FILE]` to `[WORKTREE_PATH]/tmp/inventory-[MODE]-YYYYMMDD-HHMMSS.json`, `[WORKTREE_PATH]` being the § 4.1 `Worktree:`.
   2. Create that `tmp/` if it is missing.
@@ -183,7 +183,7 @@ Collect the artifact per § 4.2 step 1-2, then present:
 1. Run [tpm-audit § 14](tpm-audit.md#14-single-item-mode) here, with no subagent.
 2. Carry its one row to § 5. § 4.2 does not apply.
 
-Every other `single` item, and every other mode, delegates as below.
+Every other filing, including a Triage batch, delegates as below.
 
 Spawn a one-shot `[TPM]` sub-agent (not a teammate).
 
@@ -209,6 +209,7 @@ Tracker: [TRACKER] [OWNER/REPO]
 
 - Omit `[OWNER/REPO]` when `TRACKER=linear`.
 - When § 1.2.1 bound `[INVENTORY_FILE]`, append `--inventory [INVENTORY_FILE]` to `Arguments:`.
+- For Triage, identify any outside-contribution mirrors and pass their bindings to the TPM so it can supply the take-over fields in the same analysis.
 
 ### 4.2 Collect and Validate
 
@@ -221,7 +222,9 @@ Tracker: [TRACKER] [OWNER/REPO]
    4. If neither holds, halt and request a TPM rerun with inline JSON.
    5. Read the resulting file.
 
-3. **Enforce the hierarchy contract** (issue mode with a `hierarchy_contract`; skip otherwise).
+3. **Validate Triage returns.** For `source: "triage"`, use the exact input coverage rule in [audit-output.md § Issue Mode](../schemas/audit-output.md#issue-mode). Refuse an incomplete result, another issue's row, or an acceptance missing the required fields before any write.
+
+4. **Enforce the hierarchy contract** (issue mode with a `hierarchy_contract`; skip otherwise).
    - Every item whose `index` is in `hierarchy_contract.child_indexes` must have `action: "create"`, `hierarchy.action: "make_child"`, `hierarchy.parent` equal to the contract parent (or `null`, which § 7.2 resolves), and a recommended project matching the contract parent's.
    - Any covered item downgraded to `skip`/`expand`/`update`/`combine`/`cancel`, left at `hierarchy.action: none`, or parented elsewhere makes the output non-compliant.
    - Do NOT present or execute a non-compliant output. Halt and request a TPM rerun citing tpm-audit.md § 7.0, listing the violating items.
@@ -265,6 +268,8 @@ Two blocks, in this order.
 **Gaps** ([N], project mode) — [SEVERITY] [COMPONENT]: [WHY], blocks [ISSUE_IDS]
 </output_format>
 
+For Triage, show existing-entry `create` rows as Accept and `skip` rows as proposed declines. Name each duplicate's target. Keep held rows outside the Cancel selection.
+
 In GitHub mode the Project column is `—` and hierarchy/relations render as the body-link forms from § 7.2 (`Parent: #N`, `Blocked by: #N`).
 
 ---
@@ -279,6 +284,8 @@ In GitHub mode the Project column is `—` and hierarchy/relations render as the
 - Stop on any other value.
 
 The accepted creation set contains every bar-passing proposed creation in § 5, including architecture gaps. Cancel covers issue-mode `cancel`, `supersede`, `combine` and `supersedes[]`, plus project/team `obsolete[]`, `duplicates[]` and `combine[]` as defined in [audit-output.md](../schemas/audit-output.md).
+
+**Triage.** Apply the orch skill's `references/oversee-events.md` § `triage` gate. Authorize bar-passing acceptances and field writes immediately, except for outside contributions awaiting their owner decision. Under `auto`, authorize unprotected duplicate and below-bar declines. Under `ask`, carry declines to the same owner batch as any protected declines. A mirror uses its contribution ask. Reconciled explicit `keep` or `take-over` selects acceptance using the original row's acceptance fields. Reconciled explicit `decline` selects decline for the named row. Bind each authorization to the durable decision before execution. Proceed to § 7.2 and skip the generic Auto, Ask, multi-select and follow-up steps below.
 
 **Auto.**
 
@@ -327,7 +334,8 @@ Everything in the § 5 corrections block — priorities, labels, relations, hier
 **Hard precondition: § 6 authorization obtained in the primary session.**
 
 - Creations and cancellations execute only against its resolved `auto` policy or its `ask` approvals, including a validated carried approval (`approved_at_plan_gate`).
-- If § 6 did not run, § 7 MUST NOT execute: stop and return to the primary session.
+- If § 6 did not run, § 7 MUST NOT execute: stop and return to the primary session. A resumed Triage disposition consumes the same § 6 authorization recovered from the orch Triage decision.
+- For Triage, skip ordinary artifact publication, corrections, research references and cancellation follow-ups. Take only label preflight where accepting, the existing-entry route in § 7.2, and § 7.5 verification. The fleet decision keeps replay evidence.
 
 Apply [publish-artifacts.md](publish-artifacts.md) to each issue this section creates or updates.
 
@@ -341,7 +349,7 @@ Apply [publish-artifacts.md](publish-artifacts.md) to each issue this section cr
 Before any mutation that creates an issue or changes labels:
 
 1. Build the intended operation per finding:
-   - `create` and gap issues take the full `create_fields.labels[]`.
+   - `create` and gap issues take the full `create_fields.labels[]`. An authorized Triage acceptance takes the same fields even when the recommendation was `skip`.
    - `agent_mismatch` is `replace_category` on `agent`.
    - `label_cooccurrence` is `add`.
    - A `label_updates[]` entry carries its own mode and category.
@@ -400,11 +408,23 @@ Order per issue: relations first, then priority and labels, then project/state, 
 | expand, update | workflow-actions § Descriptions + reason comment |
 | supersede, combine | workflow-actions § State Transitions (cancel/absorb), then Superseded issues below |
 | cancel | workflow-actions § State Transitions: disposition descendants before commenting and canceling the parent |
-| skip, valid | No action outside the authorized Triage disposition in [Heartbeat audit](../../orch/references/heartbeat-audit.md) |
+| skip, valid | No action except the existing Triage entries below |
+
+**Existing Triage entries.** Take only the effective action authorized by § 6, using the bound UUID, original row and expected effects in the orch Triage decision. A replay starts here even if the issue has left Triage. An absent, unread or different UUID or a state outside the recorded transition leaves the decision unresolved for the overseer.
+
+- **Accept.** Before writing, run § 7.0 and record the final labels, project, priority, Backlog state, and the § 7.2.1 destination and sort order if Todo is owed. Where Routing returns `project_needed`, record the missing project in the report, leave its live project field, and record Backlog as the destination. If the TPM supplied a missing Location for an ordinary mirror, confirm the bound fleet-authored `Triage contract:` comment as the triage handler specifies. A contribution take-over uses its approved brief for Location.
+- If the live issue is still in Triage, apply the bound fields and Backlog in one update:
+
+  ```bash
+  .agents/skills/linear/scripts/linear.sh issues update [ID] --state "[BACKLOG_STATE]" --project "[PROJECT_ID]" --labels "[VALIDATED_FINAL_LABELS]" --priority [PRIORITY]
+  ```
+
+  Omit `--project` for `project_needed`. If the issue is already in Backlog, first verify the saved fields and resume only the recorded Todo positioning if owed. If it is already in the intended Todo state, verify the saved effects without rewriting it. A mismatch after it left Triage waits for reconciliation. A failed or unread write remains pending through the heartbeat resume route.
+- **Decline.** Check the kept item's live identity and state if this is a duplicate. Post the recorded reason using `linear.sh comments create [ID] --body-file [FILE]`. Use § 7.5's actor-aware read to confirm the reason comment's ID, author and unique decision marker before setting Canceled. On replay, complete the cancellation only if the reason comment is confirmed and the issue still stands in Triage. If Canceled already stands, verify both effects.
+- Apply § 7.5. Return the verified effects or name each outstanding operation. Never file a new issue or write the comparison set from a Triage disposition.
 
 A Linear create:
 
-- Backlog is mandatory, never the team-default Triage.
 - A `hierarchy.parent` of null with `make_child` resolves to the input's `parent_issue`.
 - A child must share the parent's project. If it cannot, create it standalone with `related`, except for `hierarchy_contract` items, where the standalone fallback is not permitted: create the child in the contract parent's project and never downgrade to standalone.
 - [project-map.md § Routing](../references/project-map.md#routing) says how the parent's project is reached and when the fallback applies.
@@ -485,11 +505,13 @@ In the `**Supersession**:` line:
 
 **Linear only.** With `TRACKER=github`, record `positioning: n/a (github)` in § 8 and skip.
 
-Once every create has landed and its relations and parent are attached, never per create, position each created issue in Todo unless any of these hold:
+Plan the intended Triage position before the first mutation in § 7.2 and save it in the decision. Resolve the team's live backlog and unstarted workflow roles. For other creates, position once every create has landed and its relations and parent are attached. In either case, Todo applies unless any of these hold:
 
 - The project state is not `started`.
 - The issue's `blocked_by_open` names an issue in another project (linear references/writes.md § Blocked Label vs Issue Relations).
 - It is P4 with no blocking relations.
+
+For a Triage acceptance, substitute the saved unstarted state name for `Todo` below.
 
 ```bash
 .agents/skills/linear/scripts/linear.sh graphql --query 'query { project(id: "[PROJECT_ID]") { state } }' | jq -r '.project.state'
@@ -559,13 +581,15 @@ GitHub, per issue:
 gh issue view [N] --repo [OWNER/REPO] --json number,title,body,labels,state,url
 ```
 
-Report any mismatch between an approved action and the re-fetched state in § 8. Never silently accept one.
+For Triage compare the live UUID, destination state, project, complete label set and priority against the bound acceptance. When Todo was owed, also confirm its saved sort order. For a decline, confirm Canceled and the bound reason comment.
+
+Read Triage reason and Location comments with `linear.sh comments bulk-list [ID] --format=safe`. In the list keyed by the requested issue, match the exact comment ID and decision marker. For an app write, match `bot_actor_id` to the bound credential's author ID. For a human write, require explicit null in `bot_actor_id` and match `user_id`. Verify the expected reason or Location. Report failed reads, missing actor provenance or mismatches in § 8 and keep the durable decision pending. Count only outcomes verified here.
 
 ---
 
 ## 8. Report
 
-- Repeat cancellation, supersession, decline and deferred-cleanup bullets per entry.
+- Repeat cancellation, supersession, decline and deferred-cleanup bullets per entry. For Triage show accepted IDs and their final state, declines and their reasons, pending held IDs, and failed or unread outcomes. Acceptance updates are excluded from the create count.
 - Omit empty categories.
 - Include each absent identifier reported as not touched in a row's `reason`.
 - Name each create's target project from the field its § 7.2 `--project` came from: `project.recommended` with `project.recommended_id`, or `project_placement.target_project` with `project_placement.target_project_id` on an architecture-gap row.

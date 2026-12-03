@@ -3304,8 +3304,8 @@ fn await_flags(paths: &Paths) -> Value {
     }
 }
 
-/// A watch a service manager restarts from saved state runs with the triage
-/// floor and repositories it was started with: `watch run` records its
+/// A watch a service manager restarts from saved state runs with the merge
+/// discovery floor and repositories it was started with: `watch run` records its
 /// `--interval`, `--max-loops`, `--since` and `--repo` values beside its
 /// claim, and neither `--fresh` nor its mailbox or server; the record
 /// outlives a stop; `watch start --foreground` becomes the watch in place,

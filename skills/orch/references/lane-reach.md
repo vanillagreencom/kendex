@@ -163,6 +163,7 @@ The close reads those grounds this way:
 Before it acts on a named pull request delivery, the merged ground, or an item its tracker completed, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes.
 
 - A named pull request delivery uses numbered proof only when the complete Linear description history shows no edit at or after the PR opened and the description read for completion matches the verified snapshot. An edited or unread history, an unread opening time, or a mismatched snapshot leaves the published proof numbers for manual matching. A confirmed close names them in its result and gap report.
+- For an approved mirror, the close reads the effective approved checklist and requires the PR's exact approval binding in place of description history. It records the attributed proof through the same state-only completion call used by the lane.
 - When evidence is incomplete, the close keeps the issue state and reports each box still missing proof. An automatic confirmation also attempts one comment on the issue. A box still missing proof may already be checked.
 - Where neither the `delivery` nor the record names the merged pull request's repository, name the `repo` in the `delivery`.
 - For a box or cycle refusal, fix the cause, or give that part up with the request's `landing` disposal.

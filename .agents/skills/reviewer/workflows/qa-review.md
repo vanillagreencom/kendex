@@ -27,6 +27,8 @@ gh issue view [N] --repo [OWNER/REPO] --json number,title,body,comments,labels,u
 
 The delegation prompt carries the dev agent's completion summary, the triggering `needs-*` label, and the decisions that bind this review.
 
+When it also carries `Approved Triage checklist file:`, match that file's UUID to the live Linear issue and use its approved body to assess the Post-merge boxes. The live description and comments supply tracker context. Hold the checklist judgement when the approval or UUID cannot be confirmed.
+
 ## 2. Review
 
 - Identify the changed files with the same two commands as `review.md` § 1: `resolve-base-branch`, then the diff.

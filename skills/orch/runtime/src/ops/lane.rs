@@ -1507,6 +1507,7 @@ fn queued_launch_check(
         read_only,
         heartbeat: Some(reads),
         alert_verdicts: &fleet.alert_verdicts,
+        triage_decisions: None,
     };
     admission::judge_launch(
         path,
@@ -1706,6 +1707,7 @@ pub(super) fn launch_lane(
         read_only,
         heartbeat: None,
         alert_verdicts: &[],
+        triage_decisions: None,
     };
     let (mut judged, checkout_common) = match admission::judge_launch(
         path,
@@ -1713,6 +1715,7 @@ pub(super) fn launch_lane(
         &intents,
         &Admission {
             alert_verdicts: state::alert_verdicts(doc),
+            triage_decisions: doc.get("triage_decisions"),
             ..candidate
         },
         relaunch.map(|index| &lanes[index]),
@@ -5315,6 +5318,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recovery_keeps_approved_triage_scope_through_locked_launch() {
+        use crate::watch::lanes::{Composed, Composition, compose_relaunch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = fleet_file(&root);
+        let item = "KEN-8201";
+        let mut record = record(item, "running", None);
+        record["tracker"] = json!("linear");
+        record["repo"] = json!("owner/repo");
+        record["class"] = json!("standard");
+        record["class_reason"] = json!("general implementation work");
+        record["model"] = json!("claude-opus-4-7");
+        record["effort"] = json!("high");
+        record["mail_root"] = json!(root);
+        fleet_with(&path, &[record]);
+        let mut doc = object(&path);
+        let scope = json!({
+            "uuid": "mirror-uuid",
+            "ask": "take-over-ask",
+            "answer": "owner-answer",
+            "body": "**Location**: `src/approved.rs`\n## Requirements\nKeep the approved scope."
+        });
+        let mut launch = scope.as_object().unwrap().clone();
+        launch.remove("uuid");
+        launch.extend([
+            ("kind".to_owned(), json!("approved")),
+            ("repo".to_owned(), json!("owner/repo")),
+            ("number".to_owned(), json!(92)),
+        ]);
+        doc.insert(
+            "triage_decisions".into(),
+            json!({item: {"uuid": scope["uuid"], "phase": "applying", "launch": launch}}),
+        );
+        let mut fleet = Value::Object(doc);
+        let composition = Composition {
+            stem: "recovery",
+            account: None,
+            exclude: None,
+            brief: |_, _| Ok("Continue the lane.".to_owned()),
+            ground: RecoveryReason::RestartRecovery,
+        };
+        let lane = lane_doc(&path, item);
+        let lane = serde_json::from_value(Value::Object(lane)).unwrap();
+        for (phase, repo, cause) in [
+            ("applying", "owner/repo", "triage-decision-pending"),
+            ("verified", "other/repo", "triage-approved-scope-unverified"),
+        ] {
+            fleet["triage_decisions"][item]["phase"] = json!(phase);
+            fleet["triage_decisions"][item]["launch"]["repo"] = json!(repo);
+            let before = fleet.to_string();
+            fs::write(&path, &before).unwrap();
+            let result = compose_relaunch(&lane, Harness::Claude, &composition, &root, &path);
+            assert_eq!(result.err().as_deref(), Some(cause));
+            assert!(!root.join("recovery-KEN-8201.close.json").exists());
+            assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        }
+        fleet["triage_decisions"][item]["launch"]["repo"] = json!("owner/repo");
+        fs::write(&path, fleet.to_string()).unwrap();
+        let Composed { launch, close, .. } =
+            compose_relaunch(&lane, Harness::Claude, &composition, &root, &path).unwrap();
+        assert!(close.is_file());
+        let launch = fs::read_to_string(launch).unwrap();
+        let launch_json: Value = serde_json::from_str(&launch).unwrap();
+        let brief_path = launch_json["brief_file"].as_str().unwrap();
+        let brief = fs::read_to_string(brief_path).unwrap();
+        let scope_line = brief
+            .lines()
+            .find_map(|line| line.strip_prefix("Approved Triage scope: "));
+        assert_eq!(
+            scope_line.and_then(|line| serde_json::from_str::<Value>(line).ok()),
+            Some(scope)
+        );
+
+        // The recovery effect confirmed its close before applying launch-lane.
+        let request: Request = serde_json::from_str(&launch).unwrap();
+        fleet["lanes"][0]["status"] = json!("stopped");
+        let stopped = fleet.to_string();
+        fs::write(&path, &stopped).unwrap();
+        fs::write(brief_path, brief.replace("owner-answer", "other-answer")).unwrap();
+        let refused = run(&path, &request).unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                Error::TouchedUnreadable { read: "triage-decision", cause, .. }
+                    if cause == "approved-triage-scope-missing-or-changed"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), stopped);
+
+        fs::write(brief_path, brief).unwrap();
+        let Report::LaunchLane(launched) = run(&path, &request).unwrap().report else {
+            panic!("expected the locked launch to accept the composed brief");
+        };
+        assert_eq!(launched.lane.status, LaneStatus::Preparing);
+    }
+
     /// A relaunch over a record whose word came from another harness's
     /// launch keeps that word only where its own harness carries it: the
     /// recovery the watch composes from the persisted record then launches.
@@ -5413,6 +5515,7 @@ mod tests {
                     ground: RecoveryReason::UsageLimit,
                 },
                 &root,
+                &path,
             )
             .unwrap();
             // The recovery's close has retired the predecessor.

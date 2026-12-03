@@ -1215,7 +1215,20 @@ fn judge_with_merge(
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
-    let (parsed, evidence) = match parse(&ctx.settings, &item.description, &[])? {
+    let approved = if issue_repo.is_none() {
+        match boxes::approved_checklist(&ctx.settings, &item.id).and_then(|approval| {
+            approval
+                .map(|scope| scope.description(&ctx.settings, &item.id))
+                .transpose()
+        }) {
+            Ok(approved) => approved,
+            Err(cause) => return Ok(Item::Unparsed { cause }),
+        }
+    } else {
+        None
+    };
+    let description = approved.as_deref().unwrap_or(&item.description);
+    let (parsed, evidence) = match parse(&ctx.settings, description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };

@@ -68,6 +68,8 @@ Read the main checkout. The output is `[MAIN_REPO_ROOT]`:
 .agents/skills/orch/scripts/git-context common-root .
 ```
 
+Establish any [approved Triage work brief](start.md#approved-triage-work-brief) from the launch binding and use its body for scope and acceptance.
+
 Read a tracker item. **Linear only**:
 
 ```bash

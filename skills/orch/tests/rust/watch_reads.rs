@@ -3,7 +3,7 @@
 //! reducer reading through that gh, a dependency
 //! failure refusing the inventory and never reading as an empty set, the
 //! quota receipt holding the tracker reads alone, the recorded watch's
-//! answers on its own fixtures, the triage key, the terminal close, the
+//! answers on its own fixtures, Triage intake, the terminal close, the
 //! heartbeat's inputs, and the GitHub duty's split from the tracker's: the
 //! reducer pass, the security alerts, the outside contributions, the budget
 //! scan, the owner's tracker answers and the due tracker asks. Each row's
@@ -291,8 +291,8 @@ fn item(
         "labels": []})
 }
 
-/// The triage world the recorded watch ran.
-fn triage_items() -> Vec<Value> {
+/// The open items in the recorded watch's fixture.
+fn recorded_open_items() -> Vec<Value> {
     vec![
         item(
             "KEN-1",
@@ -335,19 +335,6 @@ fn triage_items() -> Vec<Value> {
             &[],
         ),
     ]
-}
-
-fn comments(ids: &[&str], newest: &[(&str, &str)]) -> Value {
-    let mut map = serde_json::Map::new();
-    for id in ids {
-        let rows: Vec<Value> = newest
-            .iter()
-            .filter(|(i, _)| i == id)
-            .map(|(_, at)| json!({"id": "c", "body": "x", "user": "u", "user_email": "u@x", "created_at": at, "updated_at": at}))
-            .collect();
-        map.insert((*id).to_owned(), Value::Array(rows));
-    }
-    json!({"body": map})
 }
 
 /// A GitHub world where every audit of `repo` answers quiet: the workflow
@@ -466,6 +453,16 @@ fn an_auth_failure_and_malformed_members_each_refuse_their_inventory() {
             vec![("read", "statuses")],
             Box::new(|w| {
                 w.linear("statuses list", json!({"body": [{"name": "Todo"}]}));
+            }),
+        ),
+        (
+            "tracker-list-failed",
+            vec![("read", "triage")],
+            Box::new(|w| {
+                w.linear(
+                    "issues list triage",
+                    json!({"exit": 1, "stderr": "Fixture failure"}),
+                );
             }),
         ),
         (
@@ -729,109 +726,68 @@ fn a_tracker_read_held_on_the_fifo_delays_no_mail_run() {
     );
 }
 
-/// The recorded watch's answer on its triage world (`recorded/triage.out`:
-/// KEN-1, KEN-2 and KEN-4; KEN-3 kept, KEN-5 before the floor). The first
-/// pass raises the three; the second raises nothing; a comment on KEN-2
-/// raises it once; a verdict on KEN-1 clears its row; the items are read in
-/// one list and the comments in one batch.
+/// An old Triage item remains visible until its state changes or an owner hold stands.
 #[test]
-fn an_unchanged_item_emits_no_line_and_a_moved_key_raises_it_once() {
+fn triage_reads_the_state_without_a_floor_and_skips_only_held_items() {
     let mut world = World::new();
     world.linear("statuses list", statuses());
-    world.linear("issues list", json!({"body": triage_items()}));
+    world.linear(
+        "issues list",
+        json!({"body": [
+            item("KEN-9", "2026-08-19T00:00:00Z", "Backlog", "backlog", json!(2), &[])
+        ]}),
+    );
     world.linear(
         "issues bulk-get",
         json!({"body": {"issues": {"nodes": [
-            {"identifier": "KEN-1", "state": {"type": "unstarted"}, "children": {"nodes": []}},
-            {"identifier": "KEN-2", "state": {"type": "started"}, "children": {"nodes": []}},
-            {"identifier": "KEN-3", "state": {"type": "unstarted"}, "children": {"nodes": []}},
-            {"identifier": "KEN-4", "state": {"type": "backlog"}, "children": {"nodes": []}},
-            {"identifier": "KEN-5", "state": {"type": "unstarted"}, "children": {"nodes": []}}
+            {"identifier": "KEN-9", "state": {"type": "backlog"}, "children": {"nodes": []}}
         ]}}}),
     );
     world.linear(
-        "comments bulk-list",
-        comments(&["KEN-1", "KEN-2", "KEN-4"], &[]),
+        "issues list triage",
+        json!({"body": [
+            {"id": "KEN-1", "created_at": "2026-08-01T00:00:00Z"},
+            {"id": "KEN-2", "created_at": "2026-08-19T00:00:00Z"},
+            {"id": "KEN-3", "created_at": "2026-08-20T00:00:00Z"}
+        ]}),
     );
-    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": [], "lanes": [], "fleet_log": [],
-        "triaged": [{"issue": "KEN-3", "verdict": "kept"}, {"issue": "KEN-4", "verdict": "pending"}]}));
-    quiet_github(&mut world);
+    world.write_fleet(
+        &json!({"issue_id": "oversee", "launch_queue": [], "lanes": [], "fleet_log": [],
+        "triaged": [
+            {"issue": "KEN-2", "verdict": "held", "reason": "Awaiting decision", "ask": "ask-1"},
+            {"issue": "KEN-3", "verdict": "kept", "reason": "Legacy verdict"}
+        ]}),
+    );
     let clock = FakeClock::new();
-    let settings = world.settings(&[]);
-    let mut body = tracker::body(world.context(settings, Some(SINCE)));
+    let mut body = tracker::body(world.context(world.settings(&[]), Some(SINCE)));
     let mut baseline = Baseline::default();
+
     let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
     assert_eq!(
         rendered(&first),
-        vec![
-            "EVENT triage KEN-1",
-            "EVENT triage KEN-2",
-            "EVENT triage KEN-4"
-        ],
-        "the released watch's recorded answer"
+        ["EVENT triage KEN-1", "EVENT triage KEN-3"]
     );
     let calls = world.linear_calls();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|c| c.starts_with("issues list"))
-            .count(),
-        1,
-        "one list: {calls:?}"
-    );
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|c| c.starts_with("comments bulk-list"))
-            .count(),
-        1,
-        "one comment batch: {calls:?}"
-    );
+    let triage = calls
+        .iter()
+        .filter(|call| call.contains(" --select triage "))
+        .collect::<Vec<_>>();
+    assert_eq!(triage.len(), 1, "{calls:?}");
+    assert!(triage[0].contains(" --team kendex "), "{calls:?}");
     assert!(
-        calls
-            .iter()
-            .any(|c| c == "comments bulk-list KEN-1 KEN-2 KEN-4 --format=safe"),
+        triage[0].contains(" --state Triage --select triage --max"),
         "{calls:?}"
     );
-    assert_eq!(
-        baseline.get(tracker::TRIAGE_ROW, "KEN-2"),
-        Some("In Progress|-")
-    );
-    let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
-    assert_eq!(
-        rendered(&second),
-        Vec::<String>::new(),
-        "an unchanged item emits no line"
-    );
-    world.linear(
-        "comments bulk-list",
-        comments(
-            &["KEN-1", "KEN-2", "KEN-4"],
-            &[("KEN-2", "2026-08-20T00:00:00Z")],
-        ),
-    );
-    let third = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1480).unwrap();
-    assert_eq!(
-        rendered(&third),
-        vec!["EVENT triage KEN-2"],
-        "a moved key raises it once"
-    );
-    let fourth = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1720).unwrap();
-    assert_eq!(rendered(&fourth), Vec::<String>::new());
-    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": [], "lanes": [], "fleet_log": [],
-        "triaged": [{"issue": "KEN-3", "verdict": "kept"}, {"issue": "KEN-1", "verdict": "canceled"}]}));
-    let fifth = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1960).unwrap();
-    assert_eq!(rendered(&fifth), Vec::<String>::new());
-    assert_eq!(
-        baseline.get(tracker::TRIAGE_ROW, "KEN-1"),
-        None,
-        "an acknowledged item's row is cleared"
-    );
-    assert_eq!(
-        baseline.get(tracker::TRIAGE_ROW, "KEN-4"),
-        Some("Backlog|-"),
-        "a pending verdict acknowledges nothing"
-    );
+    assert!(!triage[0].contains("--created-since"), "{calls:?}");
+    assert!(baseline.identities("triage").is_empty());
+
+    let still_triage = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
+    assert_eq!(rendered(&still_triage), rendered(&first));
+
+    world.linear("issues list triage", json!({"body": []}));
+    let gone = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1480).unwrap();
+    assert!(rendered(&gone).is_empty());
+    assert!(baseline.identities("triage").is_empty());
 }
 
 /// The recorded watch's answer on the owed world (`recorded/owed.lines`:
@@ -3437,7 +3393,7 @@ fn verification_retries_supersession_after_done_removes_the_item_from_inventory(
 fn the_heartbeat_slot_names_the_open_unblocked_items_no_lane_holds() {
     let mut world = World::new();
     world.linear("statuses list", statuses());
-    world.linear("issues list", json!({"body": triage_items()}));
+    world.linear("issues list", json!({"body": recorded_open_items()}));
     world.linear(
         "issues bulk-get",
         json!({"body": {"issues": {"nodes": [
@@ -4134,15 +4090,23 @@ fn queue_pass(
 /// executable over the world's fixtures: its refusal key and fields, with
 /// nothing written.
 fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(String, String)>) {
+    real_launch_refusal_with_brief(world, item, cap, None)
+}
+
+fn real_launch_refusal_with_brief(
+    world: &World,
+    item: &str,
+    cap: &str,
+    brief: Option<&Path>,
+) -> (String, Vec<(String, String)>) {
     let request = world.dir.path().join("launch-request.json");
-    std::fs::write(
-        &request,
-        json!({"op": "launch-lane", "item": item, "tracker": "linear", "repo": "owner/repo",
+    let mut body = json!({"op": "launch-lane", "item": item, "tracker": "linear", "repo": "owner/repo",
             "harness": "claude", "mail_root": world.dir.path().display().to_string(),
-            "model": "claude-fable-5-1", "class": CLASS, "class_reason": CLASS_REASON})
-        .to_string(),
-    )
-    .unwrap();
+            "model": "claude-fable-5-1", "class": CLASS, "class_reason": CLASS_REASON});
+    if let Some(brief) = brief {
+        body["brief_file"] = json!(brief);
+    }
+    std::fs::write(&request, body.to_string()).unwrap();
     let before = held_bytes(world);
     let out = isolated()
         .arg("--state-dir")
@@ -6040,6 +6004,34 @@ fn a_queued_join_checks_the_holders_tier_without_writing() {
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
         ["launch-queue KEN-Q verdict=ready"]
     );
+
+    // A synced issue edit cannot add the holder's paths to an approved take-over.
+    fleet["lanes"][0]["tier"] = json!("micro");
+    fleet["triage_decisions"]["KEN-Q"] = json!({
+        "uuid": "uuid-KEN-Q", "phase": "verified",
+        "launch": {"kind": "approved", "repo": "owner/repo", "number": 42,
+            "ask": "ask-1", "answer": "answer-1", "body": "**Location**: `docs/approved.md`"}
+    });
+    world.write_fleet(&fleet);
+    world.linear_replies.get_mut("issues get").unwrap()["body"]["description"] =
+        json!("**Location**: `src/a.sh`, `.github/workflows/ci.yml`");
+    world.store();
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1480),
+        ["launch-queue KEN-Q verdict=ready"]
+    );
+    let brief = world.dir.path().join("edited-launch-brief.md");
+    let unapproved = json!({"uuid": "uuid-KEN-Q", "ask": "ask-1", "answer": "answer-1",
+        "body": "**Location**: `src/a.sh`"});
+    std::fs::write(&brief, format!("Approved Triage scope: {unapproved}\n")).unwrap();
+    let (key, fields) = real_launch_refusal_with_brief(&world, "KEN-Q", "4", Some(&brief));
+    assert_eq!(key, "touched-unreadable", "{fields:?}");
+    assert!(
+        fields
+            .iter()
+            .any(|(name, value)| name == "read" && value == "brief"),
+        "{fields:?}"
+    );
 }
 
 /// The terminal state read of a GitHub-tracked item and a container's
@@ -6113,12 +6105,7 @@ fn containers_and_github_tracked_items_are_read_in_their_batches() {
 fn the_duty_owns_its_row_kinds() {
     assert_eq!(
         tracker::row_kinds(),
-        [
-            "tracker-quota",
-            "triage",
-            "terminal-close",
-            "owner-ask-mark"
-        ]
+        ["tracker-quota", "terminal-close", "owner-ask-mark"]
     );
     assert_eq!(
         github::row_kinds(),
@@ -6138,7 +6125,6 @@ fn the_duty_owns_its_row_kinds() {
             "verifying-unjudged"
         ]
     );
-    let _ = set("triage", "KEN-1", "Todo|-");
 }
 
 // --- the GitHub duty's readings and the split -----------------------------
@@ -7680,7 +7666,7 @@ fn a_push_search_at_githubs_bound_is_refused() {
 fn a_github_refusal_leaves_the_trackers_triage_line_and_close_intact() {
     let mut world = World::new();
     world.linear("statuses list", statuses());
-    world.linear("issues list", json!({"body": triage_items()}));
+    world.linear("issues list", json!({"body": recorded_open_items()}));
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
         {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}},
         {"identifier": "KEN-2", "state": {"type": "started"}, "children": {"nodes": []}},
@@ -7688,13 +7674,8 @@ fn a_github_refusal_leaves_the_trackers_triage_line_and_close_intact() {
         {"identifier": "KEN-4", "state": {"type": "backlog"}, "children": {"nodes": []}},
         {"identifier": "KEN-5", "state": {"type": "unstarted"}, "children": {"nodes": []}}
     ]}}}));
-    world.linear(
-        "comments bulk-list",
-        comments(&["KEN-1", "KEN-2", "KEN-4"], &[]),
-    );
-    // KEN-3 kept, as in the recorded triage world, so the comment batch is
-    // read for the three candidates alone.
-    world.write_fleet(&json!({"issue_id": "oversee", "triaged": [{"issue": "KEN-3", "verdict": "kept"}], "launch_queue": [], "fleet_log": [],
+    world.linear("issues list triage", json!({"body": [{"id": "KEN-2"}]}));
+    world.write_fleet(&json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
         "lanes": [{"item": "KEN-1", "tracker": "linear", "repo": "owner/repo", "harness": "codex", "window": null, "host": null,
             "mail_root": "/srv/lane/x", "status": "stopped", "session_since": "2026-10-09T00:00:00Z"},
             {"item": "issue-7", "tracker": "github", "repo": "owner/repo", "harness": "claude", "window": null, "host": null,
@@ -7740,9 +7721,7 @@ fn a_github_refusal_leaves_the_trackers_triage_line_and_close_intact() {
     assert_eq!(
         log,
         vec![
-            "EVENT triage KEN-1",
             "EVENT triage KEN-2",
-            "EVENT triage KEN-4",
             "EVENT watch-step-failed step=tracker count=1",
             "EVENT watch-step-failed step=github count=1"
         ],
@@ -9799,18 +9778,14 @@ fn first_heartbeat_after_replacement(world: &World) -> Vec<String> {
 fn a_replacements_first_heartbeat_reads_the_trackers_first_pass() {
     let mut world = World::new();
     world.linear("statuses list", statuses());
-    world.linear("issues list", json!({"body": triage_items()}));
-    let nodes: Vec<Value> = triage_items()
+    world.linear("issues list", json!({"body": recorded_open_items()}));
+    let nodes: Vec<Value> = recorded_open_items()
         .iter()
         .map(|i| json!({"identifier": i["id"], "state": {"type": i["state_type"]}, "children": {"nodes": []}}))
         .collect();
     world.linear(
         "issues bulk-get",
         json!({"body": {"issues": {"nodes": nodes}}}),
-    );
-    world.linear(
-        "comments bulk-list",
-        comments(&["KEN-1", "KEN-3", "KEN-4", "KEN-5"], &[]),
     );
     let log = first_heartbeat_after_replacement(&world);
     let heartbeat = log

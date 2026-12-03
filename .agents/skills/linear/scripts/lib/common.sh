@@ -1727,6 +1727,34 @@ resolve_state_id() {
     fi
 }
 
+# A default create never falls through to the team's default state. Use the
+# checkout's named role only for its own team, and the unique live backlog
+# type for a different team or a create with no configured team.
+resolve_backlog_state_id() {
+    local team_ref="$1" team_id="$2" state result id vars
+    linear_scope_workflow_roles "" "$team_ref" "$team_id" || return 1
+    if [[ -n "$DEFAULT_TEAM" && ( "$team_ref" == "$DEFAULT_TEAM" || "$team_id" == "$LINEAR_WORKFLOW_TEAM_ID" ) ]]; then
+        state=$(linear_workflow_roles | jq -er '.states.backlog') || return 1
+        result=$(resolve_state_id "$state" "$team_id" raw) || return 1
+        id=$(jq -er 'select(.type == "backlog") | .id | strings | select(length > 0)' <<<"$result") && {
+            printf '%s\n' "$id"
+            return
+        }
+    else
+        local query='query GetBacklogState($teamId: ID!, $after: String) { workflowStates(filter: {team: {id: {eq: $teamId}}}, after: $after) { pageInfo { hasNextPage endCursor } nodes { id type } } }'
+        vars=$(jq -cn --arg teamId "$team_id" '{teamId: $teamId}') || return 1
+        result=$(graphql_pages "$query" "$vars" workflowStates) || return 1
+        id=$(jq -er '.workflowStates.nodes
+            | select(all(.[]; (.type | strings | length > 0) and (.id | strings | length > 0)))
+            | map(select(.type == "backlog")) | select(length == 1) | .[0].id' <<<"$result") && {
+            printf '%s\n' "$id"
+            return
+        }
+    fi
+    jq -cn --arg team "$team_ref" '{error: "backlog-state-unresolved", team: $team}' >&2
+    return 1
+}
+
 # Resolve label name to UUID
 # Usage: resolve_label_id "backend" team-id|team-name "issue-team"
 # Only that team's labels and workspace labels can match. Two teams can each

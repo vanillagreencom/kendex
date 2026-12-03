@@ -112,7 +112,7 @@ Mode `team` uses this same shape with `project: null`: its input set is the whol
 
 ## ISSUE Mode
 
-Mode `single` uses this same shape with `"mode": "single"` and one `issues[]` row, whose action is `create` or `skip` ([tpm-audit](../workflows/tpm-audit.md) § 14).
+Mode `single` uses this shape ([tpm-audit](../workflows/tpm-audit.md) § 14). A proposed filing returns exactly one `issues[]` row. A Triage batch returns `source: "triage"`, one `issues[]` row per current input and a `departed[]` array of `{index, identifier, state}` for inputs verified outside Triage. Each input index and identifier appears exactly once across the two arrays. `issues[]` can be empty when every input has departed. An unread input refuses the whole analysis.
 
 - A `create` populates `supersedes[]` with the filing's confirmed entries.
 - An identifier absent from the open-titles read is reported as not touched in `reason` and omitted from that array.
@@ -202,7 +202,9 @@ Mode `single` uses this same shape with `"mode": "single"` and one `issues[]` ro
 | `combine` | Absorb into an existing issue |
 | `cancel` | Cancel — obsolete |
 
-A `create` whose item routes to `project_needed` has `project.recommended: null` and a top-level `project_needed[]` row, in the PROJECT mode shape, keyed by its `index`; audit-issues holds that create.
+A `create` whose item routes to `project_needed` has `project.recommended: null` and a top-level `project_needed[]` row in the PROJECT mode shape, keyed by index. Audit-issues holds a new filing. An existing Triage acceptance moves to Backlog and reports the missing project.
+
+For Triage, `create` means accept the row's existing identifier and `skip` means propose a decline. A duplicate names its kept issue in `target`; every other decline gives a reason and a null target. Supply acceptance fields on any row that may be kept by owner answer. Use `create_fields.location` for a repository-verified Location missing from the mirror and `create_fields.work_brief` for the fleet-authored outcome, Location, Expected delta, Requirements and Done-when criteria for an outside contribution. Intake authority and the effective action come from the wrapper.
 
 `approved_at_plan_gate` and `reapprove` travel together (roadmap-create § 4.2, audit-issues § 6):
 

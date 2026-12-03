@@ -75,6 +75,12 @@ case "$query" in
 *"issueLabelCreate(input:"*)
   printf '%s' '{"data":{"issueLabelCreate":{"success":true,"issueLabel":{"id":"label-uuid","name":"backend","color":"#fff","description":null,"isGroup":false,"team":null,"parent":null,"createdAt":"2026-07-30T00:00:00Z"}}}}___HTTP_CODE___200'
   ;;
+*"query GetBacklogState("*)
+  printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-triage","type":"triage"},{"id":"state-foreign-backlog","type":"backlog"}]}}}___HTTP_CODE___200'
+  ;;
+*'query GetState($name:'*'name: {eq:'*)
+  printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-uuid","type":"backlog"}]}}}___HTTP_CODE___200'
+  ;;
 *"workflowStates(filter:"*)
   printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-uuid"}]}}}___HTTP_CODE___200'
   ;;
@@ -116,13 +122,14 @@ wire() {
   jq -r '
     def op: (.query | capture("^[[:space:]]*(query|mutation)[[:space:]]+(?<n>[A-Za-z_]+)").n)
       // (.query | capture("\\{[[:space:]]*(?<n>[A-Za-z_]+)").n);
-    def shown: [(.variables // {}) as $v | $v | paths(scalars) as $p
+    def shown($op): [(.variables // {}) as $v | $v | paths(scalars) as $p
       | select(($p | map(tostring) | any(test("team"; "i")))
-          or $p == ["name"] or $p == ["input", "body"] or $p == ["input", "title"])
+          or $p == ["name"] or $p == ["input", "body"] or $p == ["input", "title"]
+          or ($p == ["input", "stateId"] and $op == "CreateIssue"))
       | "\($p | map(tostring) | join("."))=\($v | getpath($p) | tojson)"]
       + (if (.query | test("team[A-Za-z]*[[:space:]]*:"; "i")) then ["inline-team"] else [] end)
       + (if (tostring | test("claude"; "i")) then ["guessed-name"] else [] end);
-    "\(op)(\(shown | join(",")))"' "$CURL_LOG" | paste -sd, -
+    op as $operation | "\($operation)(\(shown($operation) | join(",")))"' "$CURL_LOG" | paste -sd, -
 }
 
 # An auth-check report as its fields, then its warnings whole.
@@ -262,8 +269,8 @@ a blank configured value stays unset|blank|-|err|issues create --title "Blank te
 an exported empty LINEAR_TEAM shadows the project file and refuses|Configured||err|issues create --title "Empty export"|refused
 issues --help needs no team, whatever the action (issues answers it before the gate)|none|-|out|issues update --help|help
 the --help of a guarded action passes the dispatcher gate to its own parser|none|-|err|cycles update --help|ok-parse
-an explicit --team resolves that team and creates under it|none|-|err|issues create --title "Explicit target" --team Explicit|inactive create GetTeam(name="Explicit"),CreateIssue(input.title="Explicit target",input.teamId="team-uuid")
-a configured LINEAR_TEAM is the team resolved|Configured|-|err|issues create --title "Configured target"|ok GetTeam(name="Configured"),CreateIssue(input.title="Configured target",input.teamId="team-uuid")
+an explicit --team resolves that team and creates under it|none|-|err|issues create --title "Explicit target" --team Explicit|inactive create GetTeam(name="Explicit"),GetBacklogState(teamId="team-uuid",inline-team),CreateIssue(input.title="Explicit target",input.teamId="team-uuid",input.stateId="state-foreign-backlog")
+a configured LINEAR_TEAM is the team resolved|Configured|-|err|issues create --title "Configured target"|ok GetTeam(name="Configured"),GetTeam(name="team-uuid"),GetState(name="Backlog",teamId="team-uuid",inline-team),CreateIssue(input.title="Configured target",input.teamId="team-uuid",input.stateId="state-uuid")
 comments create reaches the API with a configured team|Configured|-|err|comments create TEAM-1 --body hello|ok CreateComment(input.body="> Posted by Agent: unknown, Model: unknown, Effort: unknown\n\nhello\n")
 a --team-shaped body is written verbatim under a configured team|Configured|-|err|comments create TEAM-1 --body "--team=CC"|ok CreateComment(input.body="> Posted by Agent: unknown, Model: unknown, Effort: unknown\n\n--team=CC\n")
 projects create --team resolves its target after parsing|none|-|err|projects create --name P --team Explicit|ok GetTeam(name="Explicit"),CreateProject(input.teamIds.0="team-uuid")

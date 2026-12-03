@@ -30,10 +30,21 @@ query="$(jq -r '.query' <<<"$payload")"
 issue_json='{"id":"issue-uuid","identifier":"PROJ-1","title":"t","description":"d","state":{"name":"Todo","type":"unstarted"},"assignee":null,"project":null,"projectMilestone":null,"cycle":null,"parent":null,"team":{"name":"Claude"},"labels":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"priority":3,"estimate":null,"sortOrder":1.0,"url":"https://linear.app/test/issue/PROJ-1","createdAt":"2026-07-03T00:00:00Z","updatedAt":"2026-07-03T00:00:00Z","archivedAt":null,"trashed":null,"relations":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"inverseRelations":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}'
 
 case "$query" in
+*"query GetState("*)
+  name="$(jq -r '.variables.name' <<<"$payload")"
+  case "$name" in
+    Backlog) node='{"id":"state-backlog","type":"backlog"}' ;;
+    Intake) node='{"id":"state-intake","type":"backlog"}' ;;
+    Todo) node='{"id":"state-todo","type":"unstarted"}' ;;
+    *) exit 65 ;;
+  esac
+  printf '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[%s]}}}___HTTP_CODE___200' "$node"
+  ;;
 *"teams(filter:"*)
   printf '%s' '{"data":{"teams":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"team-uuid"}]}}}___HTTP_CODE___200'
   ;;
 *"issueCreate(input:"*)
+  jq -c ' .variables.input ' <<<"$payload" >"$CREATE_INPUT"
   printf '%s' "{\"data\":{\"issueCreate\":{\"success\":true,\"issue\":$issue_json}}}___HTTP_CODE___200"
   ;;
 *)
@@ -46,7 +57,7 @@ chmod +x "$TMP_ROOT/bin/curl"
 LINEAR="$TMP_ROOT/.agents/skills/linear/scripts/linear.sh"
 
 run_create() {
-  (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=Claude LINEAR_REQUIRE_REACH= \
+  (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=Claude LINEAR_REQUIRE_REACH= CREATE_INPUT="$TMP_ROOT/create-input.json" \
     bash "$LINEAR" issues create "$@")
 }
 
@@ -55,6 +66,21 @@ ids_rc=0
 ids_out="$(run_create --title "New task" --team Claude --format=ids 2>&1)" || ids_rc=$?
 assert_eq "create --format=ids exits zero" "$ids_rc" 0
 assert_eq "create --format=ids prints exactly the identifier" "$ids_out" "PROJ-1"
+assert_jq "create without --state sends the Backlog state ID" \
+  "$(cat "$TMP_ROOT/create-input.json")" '.stateId == "state-backlog"'
+
+renamed_rc=0
+renamed_out="$(LINEAR_STATE_BACKLOG=Intake run_create --title "New task" --team Claude --format=ids 2>&1)" || renamed_rc=$?
+assert_eq "create with a renamed backlog role returns the identifier" "$renamed_rc:$renamed_out" "0:PROJ-1"
+assert_jq "create without --state uses the configured backlog role" \
+  "$(cat "$TMP_ROOT/create-input.json")" '.stateId == "state-intake"'
+
+todo_rc=0
+todo_out="$(run_create --title "New task" --team Claude --state Todo --format=ids 2>&1)" || todo_rc=$?
+assert_eq "create with --state Todo returns the issue identifier" "$todo_rc:$todo_out" "0:PROJ-1"
+assert_jq "create with --state Todo sends the Todo state ID" \
+  "$(cat "$TMP_ROOT/create-input.json")" '.stateId == "state-todo"'
+
 
 # --- --format ids (space form): same contract -----------------------------------
 space_rc=0

@@ -17,9 +17,10 @@ Every selected item takes a tier before it launches:
 
 1. `[ESTIMATE]` is this session's estimate of the production lines the item adds, from the body read once under § Lane directive step 2.
    - Save that body as `[ITEM_BODY_FILE]`: its Location lines name the paths, and its Expected delta floors the estimate.
-   - For a Linear item whose description has no Location line, the body is the description followed by the item's newest comment whose first line is `Triage contract:`, read once with `linear.sh comments list [ID] --format=safe`. Copy that comment's `**Location**:` line into the launch brief, so the launch admission's touched set holds its paths.
+   - Read the fleet's `/triage_decisions/[ID]` for a Linear item. For a verified mirror take-over, match its UUID and repository and use the approved work brief as `[ITEM_BODY_FILE]`. Use the synced issue only for live identity, tracker state and blockers. An unresolved or unread decision stops launch.
+   - For an ordinary sync mirror with a verified Location contract, take the recorded exact Location line when the description lacks one. For legacy items without a decision, the existing `Triage contract:` comment fallback still supplies a missing Location.
    - `orch-runtime tier --help` owns the rule.
-2. For a body with no Location, `tier` exits 1 with `orch-runtime: tier cause=no-location route=per-subsystem-split` and no tier. For a Linear item eligible for triage, have the verifier find the Location and [triage step 8](oversee-events.md#triage) write it, in the description or a GitHub-synced item's `Triage contract:` comment, before retrying the launch. Send every other item back to filing for a per-subsystem split.
+2. With no verified Location, `tier` exits 1 with `orch-runtime: tier cause=no-location route=per-subsystem-split`. If the ordinary mirror's Triage row supplied a verified Location, recover its recorded contract through [oversee-events.md § triage](oversee-events.md#triage). Otherwise return it to filing for scope repair before retrying.
 3. Copy the complete output line into the launch brief once, alone on its line. The line's `brief=` word sets the brief § Lane directive builds:
    - `micro`: `/orch micro [ISSUE_ID]`, which runs [micro.md](../workflows/micro.md): no dev subagent, no review cycle, no QA cycle.
    - `small`: `/orch small [ISSUE_ID]`, which runs [small.md](../workflows/small.md): the standard session under thin review bounds.
@@ -217,9 +218,10 @@ Before each launch, read `.agents/skills/orch/scripts/orch-runtime host resolve`
 
 **The brief.**
 
+- For a verified mirror take-over, place one `Approved Triage scope: [JSON]` line in every launch and relaunch brief. The compact JSON contains `uuid`, `ask`, `answer` and the exact approved `body` from the fleet decision. Tmux admission checks that binding and uses the approved body's Location. On a harness-managed surface compare the same fields before launch. Obtain a new ruling before material scope changes.
 - For an implementation phase, the brief is the one § Item Tier assigned, or its `github [OWNER/REPO]#[N]` spelling. Add `Model class: top` with its reason, or `Model class: fast`, only as [Model class](skill-rules.md#model-class) permits.
 - For a filed review floor, put this instruction before the work in the brief. "If this brief arrives as a `joined` directive, leave the item out of your dev rounds and pull request. Confirm the item is unstarted for the overseer's [unjoin route](lane-directive.md#a-joined-launch)." If the locked launch returns `joined`, take that route and wait until the holder releases the paths and clears any blocker tie before trying again. If unjoin refuses, keep the item held and report the refusal.
-- For a `claude-cloud` launch, the brief is the item body and the complete tier line alone, under [skill-rules.md § Coordination](skill-rules.md#coordination) for the session channel; the launch appends the cloud session words.
+- For a `claude-cloud` launch, the brief is the item body and the complete tier line, with the approved scope line for a mirror take-over, under [skill-rules.md § Coordination](skill-rules.md#coordination) for the session channel; the launch appends the cloud session words.
 - `/orch` slash syntax does nothing in Codex.
   - A Codex CLI lane takes the prose form `Read .agents/skills/orch/SKILL.md and execute the orch start workflow for [ITEM]`.
   - A Codex Desktop thread takes `$orch start [ITEM]` ([handoff.md](../workflows/handoff.md) § 2).

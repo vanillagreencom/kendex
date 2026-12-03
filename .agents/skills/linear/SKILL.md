@@ -130,6 +130,7 @@ Set `LINEAR_TEAM` and the lifecycle state and workflow label names in `kendex.se
 
 `issues create`, `update` and `bulk-update` refuse a body before any write. The forms a retry needs:
 
+- `issues create` defaults to the target team's backlog state unless `--state` is supplied.
 - `issues create` needs a `LINEAR_AGENT_LABELS` label where that key is set. `--no-agent-label` allows a bare create.
 - A create body needs `Reached by:`, a `Supersession:` record and, with `--review-born --priority 2`, `Symptom:`. The fields: project-management references/filing.md § Name what reaches it.
 - An authored body opens with nonempty quoted `> **Story:**` and `> **Why this matters:**` blocks, and holds its checkboxes under `## Done when`.

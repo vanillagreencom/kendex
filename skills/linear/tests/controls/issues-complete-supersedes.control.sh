@@ -1,7 +1,7 @@
 control_expect "done cancels the named item after its replacement completes"
 control_replace scripts/commands/issues.sh 1 \
-    '    if [ "$completion_phase" = Done ]; then' \
-    '    if false; then'
+    '        if ! complete_superseded_issues "$replacement" "${description%.}" "$source_uuid"; then' \
+    '        if false && ! complete_superseded_issues "$replacement" "${description%.}" "$source_uuid"; then'
 
 # Execute comments.sh directly for the supersession disposition comment. Under
 # a Bash its shebang names that refuses, as macOS /bin/bash 3.2 does, the

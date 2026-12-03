@@ -957,6 +957,9 @@ enum CycleOp {
 #[derive(Subcommand)]
 enum WatchOp {
     /// Claim the fleet state and run the duties until `watch stop`.
+    #[command(
+        after_help = "EVENT triage <id> is emitted for each item in the team's Triage state without a held row."
+    )]
     Run {
         #[command(flatten)]
         target: Target,
@@ -1117,6 +1120,11 @@ struct Target {
 
 #[derive(Subcommand)]
 enum StateOp {
+    /// Return the fleet's approved checklist for this mirror, or null.
+    ApprovedTriage {
+        #[arg(long)]
+        item: String,
+    },
     /// A read-only snapshot with the file's version and revision.
     Inspect {
         #[command(flatten)]
@@ -3473,6 +3481,17 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
         fleet: false,
     };
     match op {
+        StateOp::ApprovedTriage { item } => {
+            let scope = orch_runtime::ops::boxes::approved_checklist(&settings, &item).map_err(
+                |cause| {
+                    Error::from(agent_runtime::Error::refused(
+                        "approved-triage-checklist-unread",
+                        &[("item", &item), ("cause", &cause)],
+                    ))
+                },
+            )?;
+            Ok(serde_json::json!({"item": item, "approval": scope}))
+        }
         StateOp::Inspect {
             target,
             start_controller_pane,

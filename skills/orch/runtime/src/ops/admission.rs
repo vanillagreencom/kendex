@@ -252,6 +252,7 @@ pub(crate) struct HeartbeatReads {
     legacy_roles: Cache<(), crate::watch::tracker::WorkflowRoles>,
     asks: Cache<(), Vec<crate::mailbox::Envelope>>,
     items: Cache<TrackerItemKey, TrackerItem>,
+    triage_decisions: Cache<PathBuf, Option<Value>>,
     branches: Cache<HostedBranchKey, BranchChange, BranchUnread>,
     security_fixes: Cache<String, security::LiveFixes, &'static str>,
 }
@@ -631,6 +632,7 @@ pub(super) struct Admission<'r> {
     /// The read-only inputs shared by this heartbeat, where it is the caller.
     pub heartbeat: Option<&'r HeartbeatReads>,
     pub alert_verdicts: &'r [Value],
+    pub triage_decisions: Option<&'r Value>,
 }
 
 /// What the judged set is to the fleet, which decides what a live holder
@@ -1867,6 +1869,7 @@ pub(super) fn relaunch_held(
         read_only: record.read_only,
         heartbeat,
         alert_verdicts: &[],
+        triage_decisions: None,
     };
     judge(path, lanes, intents, &a, env, host).map(drop)
 }
@@ -1897,6 +1900,7 @@ pub(super) fn judge(
     };
     let mut body = None;
     let mut blocked = None;
+    let mut approved = None;
     if let Some(tracker) = a.tracker {
         require_tracker_read(a.heartbeat, tracker, "item")?;
         let reads = reads("item")?;
@@ -1937,16 +1941,56 @@ pub(super) fn judge(
             }
         }
         let mut description = item.body.clone();
-        if tracker == "linear"
-            && a.heartbeat.is_some()
-            && !a.read_only
-            && !description.lines().any(is_location_line)
-        {
-            let location = read_triage_location(&reads.clis, a.item)
-                .map_err(|cause| unreadable("triage-location", cause))?
-                .ok_or_else(|| unreadable("location", "location-unnamed".to_owned()))?;
-            description.push('\n');
-            description.push_str(&location);
+        if tracker == "linear" {
+            let queued = a
+                .heartbeat
+                .map(|heartbeat| {
+                    observe(
+                        Some(&heartbeat.triage_decisions),
+                        || path.to_owned(),
+                        || read_triage_decisions(path),
+                    )
+                })
+                .transpose()
+                .map_err(|cause| unreadable("triage-decision", cause))?;
+            let decisions = a
+                .triage_decisions
+                .or_else(|| queued.as_deref().and_then(Option::as_ref));
+            match triage_launch(decisions, a.item, item.uuid.as_deref(), a.repo)
+                .map_err(|cause| unreadable("triage-decision", cause))?
+            {
+                Some(TriageLaunch::Approved {
+                    ask, answer, body, ..
+                }) => {
+                    approved = Some(ApprovedBrief {
+                        uuid: item
+                            .uuid
+                            .clone()
+                            .expect("the decision matched the live UUID"),
+                        ask,
+                        answer,
+                        body: body.clone(),
+                    });
+                    description = body;
+                }
+                Some(TriageLaunch::Location { line, .. }) => {
+                    if !description.lines().any(is_location_line) {
+                        description.push('\n');
+                        description.push_str(&line);
+                    }
+                }
+                None if a.heartbeat.is_some()
+                    && !a.read_only
+                    && !description.lines().any(is_location_line) =>
+                {
+                    let location = read_triage_location(&reads.clis, a.item)
+                        .map_err(|cause| unreadable("triage-location", cause))?
+                        .ok_or_else(|| unreadable("location", "location-unnamed".to_owned()))?;
+                    description.push('\n');
+                    description.push_str(&location);
+                }
+                None => {}
+            }
         }
         location_paths(&description).map_err(|c| unreadable("location", c.into()))?;
         body = Some(description);
@@ -1955,6 +1999,18 @@ pub(super) fn judge(
         .brief_file
         .map(|brief| std::fs::read_to_string(brief).map_err(|e| unreadable("brief", e.to_string())))
         .transpose()?;
+    if let Some(approved) = approved
+        && a.heartbeat.is_none()
+        && matches!(a.launch, Launch::First(_))
+        && !brief
+            .as_deref()
+            .is_some_and(|brief| approved.in_brief(brief))
+    {
+        return Err(unreadable(
+            "brief",
+            "approved-triage-scope-missing-or-changed".to_owned(),
+        ));
+    }
     let mut range_paths = Vec::new();
     if let Some(range) = a.scope_range {
         let reads = reads("classification")?;
@@ -2527,6 +2583,30 @@ pub(super) fn judge_launch<'a>(
             ..*a
         };
         let common = bound(path, &a, checkout, host)?;
+        if tracker == Some("linear") && a.heartbeat.is_none() {
+            let unreadable = |cause| Error::TouchedUnreadable {
+                item: a.item.to_owned(),
+                read: "triage-decision",
+                cause,
+            };
+            if let Some(approved) =
+                approved_relaunch_scope(a.triage_decisions, a.item, a.repo).map_err(unreadable)?
+            {
+                let brief = a
+                    .brief_file
+                    .map(std::fs::read_to_string)
+                    .transpose()
+                    .map_err(|error| unreadable(error.to_string()))?;
+                if !brief
+                    .as_deref()
+                    .is_some_and(|brief| approved.in_brief(brief))
+                {
+                    return Err(unreadable(
+                        "approved-triage-scope-missing-or-changed".to_owned(),
+                    ));
+                }
+            }
+        }
         relaunch_held(
             path,
             lanes,
@@ -3796,6 +3876,7 @@ pub(super) fn admit_paths(
             read_only: position.is_some_and(|i| lanes[i].read_only),
             heartbeat: None,
             alert_verdicts: &[],
+            triage_decisions: doc.get("triage_decisions"),
         },
         env,
         host,
@@ -3930,7 +4011,174 @@ fn read_stdout(
     Ok(output.stdout)
 }
 
-/// The Location line in the newest Triage contract that lane launch
+#[derive(Deserialize)]
+struct TriageDecision {
+    uuid: String,
+    phase: TriagePhase,
+    launch: Option<TriageLaunch>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum TriagePhase {
+    Planned,
+    Waiting,
+    Applying,
+    Verified,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum TriageLaunch {
+    Location {
+        line: String,
+        comment: String,
+        author: String,
+    },
+    Approved {
+        repo: String,
+        number: u64,
+        ask: String,
+        answer: String,
+        body: String,
+    },
+}
+
+/// The approved body travels in the fleet-generated launch brief so the
+/// lane and its delegate use the same body that supplied admitted paths.
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedBrief {
+    uuid: String,
+    ask: String,
+    answer: String,
+    body: String,
+}
+
+const APPROVED_TRIAGE_SCOPE: &str = "Approved Triage scope: ";
+
+impl ApprovedBrief {
+    fn in_brief(&self, brief: &str) -> bool {
+        let mut scopes = brief
+            .lines()
+            .filter_map(|line| line.strip_prefix(APPROVED_TRIAGE_SCOPE));
+        scopes
+            .next()
+            .and_then(|scope| serde_json::from_str::<Self>(scope).ok())
+            .as_ref()
+            == Some(self)
+            && scopes.next().is_none()
+    }
+}
+
+/// A recovery keeps the admitted lane's item and repository. Use the same
+/// fleet binding to prepare its brief and to judge the locked relaunch.
+fn approved_relaunch_scope(
+    decisions: Option<&Value>,
+    item: &str,
+    repo: Option<&str>,
+) -> std::result::Result<Option<ApprovedBrief>, ReadFailure> {
+    let uuid = decisions
+        .and_then(|rows| rows.get(item))
+        .and_then(|decision| decision["uuid"].as_str());
+    match triage_launch(decisions, item, uuid, repo)? {
+        Some(TriageLaunch::Approved {
+            ask, answer, body, ..
+        }) => Ok(Some(ApprovedBrief {
+            uuid: uuid
+                .expect("the approved decision supplied its UUID")
+                .to_owned(),
+            ask,
+            answer,
+            body,
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// Compose the scope before recovery can prepare the predecessor's close.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the relaunch composer reads the same fleet record as locked admission before preparing a close"
+)]
+pub(crate) fn bind_relaunch_brief(
+    fleet: &Path,
+    item: &str,
+    repo: Option<&str>,
+    brief: String,
+) -> std::result::Result<String, ReadFailure> {
+    let snapshot = state::load(fleet)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "triage-fleet-record-missing".to_owned())?;
+    let Some(approved) = approved_relaunch_scope(snapshot.doc.get("triage_decisions"), item, repo)?
+    else {
+        return Ok(brief);
+    };
+    let scope = serde_json::to_string(&approved).map_err(|error| error.to_string())?;
+    Ok(format!("{brief}\n{APPROVED_TRIAGE_SCOPE}{scope}\n"))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the heartbeat's single lazy snapshot of the fleet's durable Triage decisions before queuing launches"
+)]
+fn read_triage_decisions(path: &Path) -> std::result::Result<Option<Value>, ReadFailure> {
+    state::load(path)
+        .map(|snapshot| snapshot.and_then(|snapshot| snapshot.doc.get("triage_decisions").cloned()))
+        .map_err(|error| error.to_string())
+}
+
+fn triage_launch(
+    decisions: Option<&Value>,
+    item: &str,
+    uuid: Option<&str>,
+    repo: Option<&str>,
+) -> std::result::Result<Option<TriageLaunch>, ReadFailure> {
+    let Some(decisions) = decisions.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let rows = decisions
+        .as_object()
+        .ok_or_else(|| "triage-decisions-not-an-object".to_owned())?;
+    let Some(row) = rows.get(item).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let decision: TriageDecision =
+        serde_json::from_value(row.clone()).map_err(|error| error.to_string())?;
+    if decision.uuid.is_empty() || uuid != Some(decision.uuid.as_str()) {
+        return Err("triage-decision-issue-changed".to_owned());
+    }
+    if decision.phase != TriagePhase::Verified {
+        return Err("triage-decision-pending".to_owned());
+    }
+    match &decision.launch {
+        Some(TriageLaunch::Location {
+            line,
+            comment,
+            author,
+        }) if !is_location_line(line) || comment.is_empty() || author.is_empty() => {
+            return Err("triage-location-unverified".to_owned());
+        }
+        Some(TriageLaunch::Approved {
+            repo: approved_repo,
+            number,
+            ask,
+            answer,
+            body,
+        }) if !repo.is_some_and(|repo| repo.eq_ignore_ascii_case(approved_repo))
+            || *number == 0
+            || ask.is_empty()
+            || answer.is_empty()
+            || !location_paths(body).is_ok_and(|paths| !paths.is_empty()) =>
+        {
+            return Err("triage-approved-scope-unverified".to_owned());
+        }
+        _ => {}
+    }
+    Ok(decision.launch)
+}
+
+/// The Location line in the newest legacy Triage contract that lane launch
 /// would copy into its brief for a Linear item without one.
 fn read_triage_location(
     clis: &Clis,
@@ -4580,11 +4828,31 @@ mod tests {
             read_only: false,
             heartbeat: None,
             alert_verdicts: &[],
+            triage_decisions: None,
         }
     }
 
     fn fleet_path() -> PathBuf {
         PathBuf::from("/nowhere/workflow-state-oversee.json")
+    }
+
+    #[test]
+    fn mirror_launch_brief_must_carry_the_exact_owner_bound_scope() {
+        let approved = ApprovedBrief {
+            uuid: "uuid-1".into(),
+            ask: "ask-1".into(),
+            answer: "answer-1".into(),
+            body: "**Location**: `src/approved.rs`\n## Requirements\nKeep the approved scope."
+                .into(),
+        };
+        let row = json!({
+            "uuid": "uuid-1", "ask": "ask-1", "answer": "answer-1", "body": approved.body,
+        });
+        let brief = format!("start KEN-1\nApproved Triage scope: {row}");
+        assert!(approved.in_brief(&brief));
+        assert!(!approved.in_brief("start KEN-1"));
+        assert!(!approved.in_brief(&brief.replace("src/approved.rs", "src/unapproved.rs")));
+        assert!(!approved.in_brief(&format!("{brief}\n{brief}")));
     }
 
     #[test]

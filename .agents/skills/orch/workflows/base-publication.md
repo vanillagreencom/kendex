@@ -14,7 +14,7 @@ Publish one item's commit to its base branch, with no pull request, under `ORCH_
    - For a single bundle, also read each non-canceled child the commit implements.
    - For Linear, run `.agents/skills/linear/scripts/linear.sh issues get [ID]`.
    - For GitHub, run `gh issue view [N] --repo [OWNER/REPO] --json body`.
-2. Save each body or description under `tmp/`. Classify it with `linear.sh done-when parse --description-file [FILE]`, and read its answer as [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution) does.
+2. Resolve [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for each Linear item. Save its effective approved checklist or its ordinary description under `tmp/`. For GitHub save the issue body. Classify the saved text with `linear.sh done-when parse --description-file [FILE]`, and read its answer as [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution) does.
 3. If a read or a classification fails, stop publication. An absent linear package is not a failure: [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution) states its outcome.
 
 An item whose answer holds an open post-merge box, or any `errors`, takes the PR route:
@@ -147,7 +147,7 @@ Run [merge-pr.md § 5 step 2](merge-pr.md#5-execute-the-merge) alone, with these
 - `[ISSUE]` is this session's root `[ISSUE_ID]`, and `[MERGED_AT]` is the receipt's `[PUSHED_AT]`.
 - Its merge summary runs [post-summary.md § 1](post-summary.md#1-post-the-summary) with no `pr_number`. The summary goes to the Linear item alone.
 - Skip both of its `gh pr view` reads, the timestamp and the body: this delivery has no pull request.
-- Write `[EVIDENCE_FILE]` and select `[MET_BOXES]` as that step states for a direct delivery.
+- Write `[EVIDENCE_FILE]` and select `[MET_BOXES]` as that step states for a direct delivery. For an approved mirror, map the numbered lines against the same approval used to classify the delivery. Bind the proof to `[PUSHED_SHA]` and to the exact UUID, ask, answer and checklist digest. Verify the current approval against that binding before completing.
 - Use its `issues complete --post-merge-at` command.
 - For the in-PR bundle, repeat the completion for each non-canceled child the pushed commit implements.
 - Follow that step's container close.

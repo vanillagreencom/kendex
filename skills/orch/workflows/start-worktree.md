@@ -21,7 +21,7 @@ Set `[TIER]` to `standard` unless the caller supplied it.
 
    Resolve `TRACKER` per [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution). `[WORKTREE_PATH]` is what `git-context repo-root .` prints.
 
-3. **Resume from a handoff.** Run [start.md](start.md) § 0 for `[ISSUE_ID]`: its `handoff-standing` read, its stop-and-report rule and its `handoff-resume` stamp.
+3. **Resume from a handoff.** First establish any [approved Triage work brief](start.md#approved-triage-work-brief). Run [start.md](start.md) § 0 for `[ISSUE_ID]`: its `handoff-standing` read, its stop-and-report rule and its `handoff-resume` stamp.
 
    - `none` → step 4.
    - A stamped record on [start.md § 0](start.md#0-resume-from-a-handoff)'s merge close-out route takes that continuation directly.
@@ -115,7 +115,7 @@ At the standard tier, read the result of a completed small-tier round:
 
    **Linear only**:
 
-   1. Read the item's Done-when boxes with `linear.sh issues get [ISSUE_ID]`.
+   1. Read the item's Done-when boxes under [start.md § Approved Triage checklist](start.md#approved-triage-checklist), or with the ordinary `linear.sh issues get [ISSUE_ID]` when it has no approval.
    2. Write `[WORKTREE_PATH]/tmp/no-change-evidence-[ISSUE_ID].md` with the harness file tool: one `N: [TEXT]` line per box the comparison meets, where `[TEXT]` names the Completion Summary comment and its finding.
    3. Complete the item:
 
@@ -123,7 +123,7 @@ At the standard tier, read the result of a completed small-tier round:
       .agents/skills/linear/scripts/linear.sh issues complete [ISSUE_ID] --done-when-met [N,...] --evidence-file [WORKTREE_PATH]/tmp/no-change-evidence-[ISSUE_ID].md
       ```
 
-      An item with no Done-when boxes omits both flags.
+      An item with no Done-when boxes omits both evidence flags. A mirror take-over still passes its approved file so the current checklist remains the acceptance authority.
 
    4. A refusal stops the session: report its line and stop.
 
@@ -208,8 +208,8 @@ Then report once that the early open failed, with the line submit-pr or the read
    .agents/skills/linear/scripts/linear.sh issues update [ISSUE_ID] --state "In Review"
    ```
 
-3. Read the item's Done-when boxes against the accepted development return. A post-merge box is one whose named evidence only a deployment, installation or live use can give, such as a real create or relaunch sample. An empty listing or other branch output does not stand in for it.
-4. Rewrite each post-merge box on the item in the form of the project-management skill's references/filing.md § Done when (`Post-merge:`, `Where:`, `Why after merge:`, `Trigger:` and `Deadline:`), so the merged item reads Verifying.
+3. Read the item's Done-when boxes against the accepted development return. Use [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over. A post-merge box is one whose named evidence only a deployment, installation or live use can give, such as a real create or relaunch sample. An empty listing or other branch output does not stand in for it.
+4. Rewrite each post-merge box on an ordinary item in the form of the project-management skill's references/filing.md § Done when (`Post-merge:`, `Where:`, `Why after merge:`, `Trigger:` and `Deadline:`). For a mirror take-over require those fields in the approved checklist and use them there. A needed rewrite takes a new ruling before publication.
 5. Judge each post-merge box against conditions 2 and 3 of the project-management skill's references/filing.md § Done when. **Skip if** the item has no post-merge box.
    - Write one line per box to `[WORKTREE_PATH]/tmp/post-merge-read-[ISSUE_ID].md` with the harness file tool. Name the reader and how the sample can be obtained inside the `Trigger:` and `Deadline:` window. Post the file on the item.
    - A box that fails a condition names it there. The judgement is a record, not a gate, and holds nothing.

@@ -440,6 +440,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    - Give every development remainder from a cut its own issue.
    - Keep post-merge boxes on `[ISSUE]` in the form the project-management skill's `references/filing.md` § Done when states.
+   - Resolve [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a Linear item. Preserve an approved mirror's synced description and use its approved numbered criteria and verification record.
 
    Linear's GitHub integration can set `[ISSUE]` Done when the PR merges.
 
@@ -467,6 +468,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    Write `[EVIDENCE_FILE]` under the checkout's `tmp/`: one `N: text` line per selected box, the text citing the recorded proof.
 
    - On a pull-request delivery, take `[MET_BOXES]` and those lines from the body's `## Done-when evidence` section.
+   - For an approved mirror, require exactly one matching `Approved Triage checklist:` line from the PR body before using its numbers. Compare the UUID, ask, answer and digest to the current approval file. A direct delivery verifies the same binding on the proof it read against the published head. Keep mismatched proof unresolved.
    - A direct delivery ([base-publication.md](base-publication.md)) creates no pull request and reads no body.
    - Include an already-ticked box whose Evidence line needs adding, from the attached evidence file that holds its proof.
    - Select `[MET_BOXES]` under the acceptance rule. Write `all` only where that rule accepts every box. Otherwise list the box numbers in section order from 1, comma-separated.
@@ -476,6 +478,8 @@ Use `-C` and absolute paths, never `cd &&` chains.
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/linear/scripts/linear.sh issues complete [ISSUE] --post-merge-at [MERGED_AT] --done-when-met [MET_BOXES] --evidence-file [EVIDENCE_FILE]
    ```
+
+   For an approved mirror, add `--approved-triage-file [APPROVAL_FILE]`, including when the evidence flags are omitted. Verify the returned proof and state through that command.
 
    - Hold a rate-limited completion under the linear skill's `patterns/workflow-actions.md` § Quota Holds. Never record it as a failed step.
    - A required supersession that fails stays a tracker-completion failure after Done.

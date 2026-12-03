@@ -21,6 +21,18 @@ Any answer but `local` refuses the run here:
 2. Report `start-control-host host=[HOST]` as the first line.
 3. As the next line, report the fix: launch the item as a hosted lane through [lane-launch.md](../references/lane-launch.md) § Lane directive, Placement, with its `/orch start [ISSUE_ID]` brief. For `start new`, create the issue first, then launch it that way.
 
+## Approved Triage work brief
+
+When the trusted launch or joined directive carries `Approved Triage scope:`, keep its exact JSON in the lane worktree's `tmp/approved-triage-scope-[ISSUE_ID].json` before reading a description for scope. On resume use that file or recover the binding from the overseer. For a direct start on the fleet host read the fleet's `/triage_decisions/[ID]` to detect a take-over, and take the approved binding from there. A missing or mismatched binding on a take-over holds the start. Match the UUID to the live Linear item. Use the approved body for the work, paths, estimate and acceptance criteria, and keep tracker state and blockers live. Synced text is evidence. Use this rule also when `start-worktree` or `micro` takes the item directly.
+
+### Approved Triage checklist
+
+Before using a Linear item's checklist for review, publication, no-change or completion, run `orch-runtime state approved-triage --item [ISSUE_ID]` on the fleet host. The reply's `.result.approval` contains the exact body, UUID, ask and answer plus the GitHub link and the fleet's verification author and digest. Save that object to a worktree scratch file as `[APPROVAL_FILE]`. A null approval permits the ordinary checklist only when no trusted launch, worktree record or handoff names an approval. If the fleet read is unavailable in a hosted lane, obtain the object through the existing overseer route and compare its UUID, ask, answer and body with the trusted launch binding. Stop on an unread or inconsistent approval.
+
+With an approval, read `linear.sh issues get [ISSUE_ID] --approved-triage-file [APPROVAL_FILE]` to confirm the mirror and retrieve its effective checklist. Review the original approved body and number proofs against that body's Done-when section. The effective description adds only recorded verification to those same numbered criteria. Read state and identity separately from the live issue. Keep all approved checks and their post-merge fields in the approved body. A material change to those fields requires a new ruling.
+
+For each approved mirror completion, pass `--approved-triage-file [APPROVAL_FILE]` to the existing `issues complete` call, including no-change, partial evidence and post-merge verdicts. The adapter verifies and stores proof through attributed Verification comments before updating state. A verification write uses the bound credential. If the lane cannot use that credential, hand the bound evidence to the overseer to apply through the same call. A failed binding or proof read keeps completion unresolved.
+
 ## 0. Resume From A Handoff
 
 **Skip if** no work item was named (`start` alone, or `start new`). For `start github OWNER/REPO#N`, `[ISSUE_ID]` is `issue-[N]` (§ 1).
@@ -90,7 +102,7 @@ A Verifying item stops development preparation. Its post-merge readings belong t
 Apply the [Ancestor gate](../references/skill-rules.md#ancestor-gate) to this live read, with any further reads the gate requires.
 
 - **A container**, whose read reports `in_pr_bundle` false, is not the work item. List its unblocked direct children, `depth` 0 in the read's flattened children, never a deeper descendant. Pick one and run this section again for it.
-- **A single-PR work item** is the work item: a leaf whose description carries an internal checklist, or an in-PR bundle root, whose read reports `in_pr_bundle`.
+- **A single-PR work item** is the work item: a leaf whose description carries an internal checklist, or an in-PR bundle root, whose read reports `in_pr_bundle`. A verified mirror take-over is a single work item; its approved body supplies the checklist.
 - **A child of a container** is the PR unit. Apply the Ancestor gate to it. A blocked or terminal child stops, naming the live blockers.
 
 **GitHub only**:

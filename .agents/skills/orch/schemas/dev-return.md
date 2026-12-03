@@ -212,13 +212,13 @@ The receipt does not record the labels.
 
 ## No-change receipt
 
-A round whose item permits ending it with no change, and whose comparison finds none needed, writes `--validate not-run --no-change TEXT`. `TEXT` is the item's sentence that permits it, quoted from the item's description. The writer admits the receipt only where each of these holds:
+A round whose item permits ending it with no change, and whose comparison finds none needed, writes `--validate not-run --no-change TEXT`. `TEXT` is the sentence that permits it, quoted from the authoritative work body. The writer admits the receipt only where each of these holds:
 
 - The round is a single `implement` round, with no `--bundled` and no `--item`.
 - The key is a Linear identifier or a GitHub issue's `issue-N`. Any other key, such as a `local-` or a `directive-` key, refuses `no-change-unverifiable`. An `issue-N` key's repository is the worktree's own; a worktree that names none refuses `repo-unresolved`.
 - `--commit`, the worktree's HEAD and the item's recorded `pre_delegate_sha` are one commit, and `git status --porcelain` prints nothing.
 - No `--validate-run-dir` or `--validate-record` is named, and a summary is. The summary is the comparison, which the acceptance posts as the item's Completion Summary.
-- The item's live description holds `TEXT`, with runs of whitespace folded. The writer reads a Linear item through the tracker CLI's `issues get ID --format=safe`, and a GitHub issue through `gh issue view N --repo R --json body,labels`. A failed read refuses `item-unread`, never `no-change-unpermitted`.
+- The authoritative work body holds `TEXT`, with runs of whitespace folded. For a mirror take-over this is the fleet-approved body verified against the live Linear UUID. A missing or mismatched expected approval refuses the receipt. For ordinary items the writer reads the description through the Linear CLI's `issues get ID --format=safe` or `gh issue view N --repo R --json body,labels`. A failed tracker read refuses `item-unread`.
 
 The writer proves only that the sentence is the item's. The acceptance in [dev-start.md § 3](../workflows/dev-start.md#3-accept-the-round) judges whether it permits the end.
 

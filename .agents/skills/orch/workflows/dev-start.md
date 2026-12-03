@@ -57,7 +57,7 @@ Apply the [Ancestor gate](../references/skill-rules.md#ancestor-gate) to this re
 
 - Refuse a container before writing anything. Name its unblocked children as the startable items.
 - Stop on a blocked item, naming its live blockers.
-- An item the read reports `in_pr_bundle` takes the gate's in-PR bundle rule; delegate it as a [bundled issue](#bundled-issue).
+- An item the read reports `in_pr_bundle` takes the gate's in-PR bundle rule; delegate it as a [bundled issue](#bundled-issue). A verified mirror take-over's approved brief defines a single issue.
 
 Stop on any refusal before stamping or delegating.
 
@@ -147,7 +147,7 @@ Run the steps below for every delegation: once for a single issue, once per grou
    - Render the brief's `Admitted paths:` line from the paths requested for a post-publication edit. In all other cases, copy the current set's JSON array or object unchanged, including an object with an empty `include`.
    - A lane whose opening brief carried no such line, and a session that is not a lane, render none.
 
-10. **Spawn.** Delegate with the [single issue](#single-issue) or [bundled issue](#bundled-issue) brief, and arm the watchdog per [Round Closure](../references/skill-rules.md#round-closure). On Codex, resolve the spawn parameters first:
+10. **Spawn.** For a mirror take-over, verify the saved [approved Triage work brief](start.md#approved-triage-work-brief) against this preflight's live UUID. Pass its exact worktree file in the single-issue brief. Delegate with the [single issue](#single-issue) or [bundled issue](#bundled-issue) brief, and arm the watchdog per [Round Closure](../references/skill-rules.md#round-closure). On Codex, resolve the spawn parameters first:
 
     ```bash
     .agents/skills/agent-runtime/scripts/agent-runtime subagent spawn --harness codex [AGENT_TYPE]
@@ -173,6 +173,7 @@ Validation admission: .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_
 [Where the round began with an exception: "Exception: [WORKTREE_PATH]/tmp/round-exception-[ISSUE_ID].json — pass it as --exception-file beside a FAILING run of an excused check"]
 [For each near_ceiling line read from workflow state: "Near-ceiling: [LINE]"]
 [Where step 9 holds a set: "Admitted paths: [SET]"]
+[For a verified mirror take-over: "Approved Triage scope file: [WORKTREE_PATH]/tmp/approved-triage-scope-[ISSUE_ID].json"]
 </delegation_format>
 
 A GitHub item replaces the `Issue:` line with `GitHub Issue: [OWNER/REPO]#[N]`. `Artifact Key:` stays `[ISSUE_ID]`, never `OWNER/REPO#N`.
@@ -368,7 +369,7 @@ Each row's steps:
   1. Re-read once after a brief pause.
   2. If B still fails, re-delegate only the missing commit, or the commit or revert of the leftover files.
   3. Do not proceed.
-- **`no-change`, pass.** Read the echoed `no_change` sentence in the item's description from § 2's read. Neither route below asks the overseer.
+- **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise. Neither route below asks the overseer.
   - Where it permits ending this round with no change → Close The Round's Stages with `no-change`, then Store Proposed Rules, then end the workflow and return `no-change` to the caller.
   - Where it does not, the round is final → Close The Round's Stages with `fail`, then Store Proposed Rules, then end the workflow and report.
 - **`no-change`, fail.**

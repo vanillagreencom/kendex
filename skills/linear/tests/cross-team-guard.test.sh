@@ -108,7 +108,8 @@ jq -cj --arg alias_team "${ALIAS_TEAM:?}" '
     elif ($q | contains("issueLabels(filter:")) then {data: {issueLabels: page([{id: "label-uuid"}])}}
     elif ($q | contains("workflowStates(filter:")) then
       {data: {workflowStates: page([{id: ("state-" + $v.teamId)}
-        + if $ENV.STATE_TYPE_FIXTURE == "unread" then {}
+        + if ($q | contains("query GetBacklogState(")) or $v.name == "Backlog" then {type: "backlog"}
+          elif $ENV.STATE_TYPE_FIXTURE == "unread" then {}
           else {type: (if $ENV.STATE_TYPE_FIXTURE == "" then "started" else $ENV.STATE_TYPE_FIXTURE end)} end])}}
     else {errors: [{message: "unexpected fixture query"}]} end' <<<"$payload"
 printf '%s' '___HTTP_CODE___200'

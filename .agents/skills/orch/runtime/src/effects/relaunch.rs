@@ -123,6 +123,7 @@ pub fn composed(
             ground: RecoveryReason::RestartRecovery,
         },
         &settings.state_dir,
+        path,
     )
     .map_err(|cause| refused("relaunch-unprepared", &[("item", item), ("cause", &cause)]))?;
     let close = match lane.restart_closed() {

@@ -41,7 +41,8 @@ reply=$(jq -j '
   | (if ($query | test("^\\s*mutation")) or $identity then $sent + "\n" else empty end),
     ((if ($query | contains("teams(filter:")) then {teams:connection([$team])}
       elif ($query | contains("workflowStates(filter:")) then
-        {workflowStates:connection([{id:$v.name,type:(if $v.name == "Done" then "completed" else (env.TARGET_STATE_TYPE // "started") end)}])}
+        {workflowStates:connection([{id:$v.name,type:(if $v.name == "Done" then "completed"
+          elif $v.name == "Backlog" then "backlog" else (env.TARGET_STATE_TYPE // "started") end)}])}
       elif ($query | contains("issue(id:")) then
         if $identity then {issue:{id:$id}}
         elif $id == "CC-413" then {issue:null}
@@ -198,8 +199,8 @@ while IFS='|' read -r name verb stored body after state date other_date; do
              and (.stateId // "") == $state
              and (if $after == "omitted" then has("description") | not else .description == $body end)))' "$log"
 done <<'ROWS'
-create-minimum|create|ordinary|mixed_release|mixed_release||2026-10-02
-create-undated|create|ordinary|release|release||omitted
+create-minimum|create|ordinary|mixed_release|mixed_release|Backlog|2026-10-02
+create-undated|create|ordinary|release|release|Backlog|omitted
 update-date|update|mixed|anchored|anchored||2026-10-03
 update-unanchored|update|absolute|relative|relative||null
 update-ticked|update|absolute|ticked|ticked||null

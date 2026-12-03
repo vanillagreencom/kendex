@@ -270,7 +270,8 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 | `last_backlog_audit` | object | `record-overseer-ledger` entry `backlog-audit` | `{at, backlog}`: the team Backlog count at the last full audit, stamped by the runtime. |
 | `launch_queue` | string[] | `record-overseer-ledger` entry `launch-queue` | The items the last selection chose and has not launched, in launch order, replaced whole. |
 | `launch_queue_age` | string[] | `record-overseer-ledger` entry `launch-queue` | The same items in enqueue order, oldest first. |
-| `triaged` | object[] | `record-overseer-ledger` entry `triage` | `{issue, reason, verdict}` per issue the triage verifier judged, `verdict` being `kept` or `canceled`. |
+| `triaged` | object[] | `record-overseer-ledger` entry `triage` | `{issue, verdict: "held", reason, ask}` per Triage issue waiting on a pending owner ask. |
+| `triage_decisions` | object keyed by Linear identifier | Triage handler via `state set-file` | Bound TPM rows, owner authorization and verified or outstanding Triage effects. |
 | `alerts_triaged` | object[] | `record-overseer-ledger` entry `alert-verdict` | `{repo, kind, number, verdict, item, reason}` per security alert judged. |
 | `standing` | object[] | `state standing add`, `state standing lift`, `state standing expire` | The owner's standing instructions, `{at, id, scope, end, text, holds_launches?}`. |
 | `fleet_log` | object[] | `state log append`, and the writers named below | One `{at, kind, item, text}` row per entry ([§ Recording policy](#recording-policy)). |
@@ -283,7 +284,8 @@ The members' rules, in the table's order:
 - `last_backlog_audit`: the [heartbeat audit](../references/heartbeat-audit.md) reads it.
 - `launch_queue`: it holds the order, never the membership: the watch names each owed tracker item under every heartbeat.
 - `launch_queue_age`: fleet queue writes update it in the same transaction as `launch_queue`. An older record starts from the previous dispatch order. Surviving items keep their relative enqueue order and new or returning items enter at the end.
-- `triaged`: the watch rebuilds its acknowledged triage keys from it.
+- `triage_decisions`: each member holds `uuid`, the exact TPM `row`, and `phase` (`planned`, `waiting`, `applying`, or `verified`). Record the pending `ask` when held. Before effects, record the effective `action`, its authorization and intended effects. A verified launch contract is either `launch: {kind: "location", line, comment, author}` for a verified Location, or `launch: {kind: "approved", repo, number, ask, answer, body, verification}` for the exact fleet-authored work brief bound to a take-over. Its `verification` holds `actor` (the read-back Linear actor ID), `kind` (`bot` or `user`) and `digest` (lowercase SHA-256 of the exact approved body). Keep the decision through effect verification and its launch contract through verified checklist completion and terminal close. A synced state change to Done alone does not establish checklist completion. The fleet state owns these records independently of the log's retention.
+- `triaged`: the watch suppresses only rows with `verdict: "held"`. The [triage handler](../references/oversee-events.md#triage) appends them and removes each resolved hold.
 - `alerts_triaged`: `verdict` is `filed` with its fix item, or `dismissed` with `item` null ([security-alerts.md § Triage](../references/security-alerts.md#triage)).
 - `alerts_triaged`: the watch reports no alert it names.
 - `standing`: `add` appends one row and stamps an absent `at`.

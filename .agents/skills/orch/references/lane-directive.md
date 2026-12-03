@@ -276,6 +276,7 @@ For a local lane whose session has ended, run the relaunch from the checkout wit
 - Before the close, it judges the record's account with the launch's judge, with the lane's own charge left out, as the runtime's own read rather than a person's named one.
   - An account the owner excludes ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`) refuses `account-unjudged` with `cause=account-excluded`.
   - Any other account is admitted as the launch would admit it.
+- The common recovery composer also reads the fleet decision for a Linear lane before it prepares the close. It carries the [approved Triage scope](lane-launch.md#lane-directive) into the replacement's brief. An unread or inconsistent binding refuses preparation. Locked launch checks the brief against the fleet decision again.
 - It reaches the controller record's `server_socket`, not the caller's `$TMUX`, and starts a gone server as § Tmux session states.
 - Exit 0 prints `resumed item=[ITEM_KEY] route=resume|fresh account=[DIR|-]`.
 - A failed close prints `close-failed` on stderr at exit 3, and an open one `close-unconfirmed` at exit 75. Nothing is launched after either.

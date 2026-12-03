@@ -130,7 +130,7 @@ Route on the reply's `verdict`:
 
 **Panel.** `[AGENTS]` is the caller's `agents` when given. Otherwise it is the first-cycle panel: the reviewers this harness exposes whose domains the whole diff, `origin/[BASE_BRANCH]...HEAD`, or the issue's Done-when touches, by [§ Bounded Re-Review](#bounded-re-review)'s scoped-panel rule.
 
-1. Read the Done-when first: `linear.sh issues get [ISSUE_ID]` `.description` for Linear, `gh issue view [N] --repo [OWNER/REPO] --json body --jq .body` for GitHub. A failed read, or a `pr-N` key, selects from the diff alone, and `[PANEL_REASON]` says so.
+1. Read the Done-when first. For Linear, resolve [start.md § Approved Triage checklist](start.md#approved-triage-checklist). Use its approved body for a take-over and the live `linear.sh issues get [ISSUE_ID]` description for an ordinary item. For GitHub, use `gh issue view [N] --repo [OWNER/REPO] --json body --jq .body`. A `pr-N` key or failed ordinary body read selects from the diff alone, and `[PANEL_REASON]` says so. An unread approval holds review.
 2. Never hardcode a count or a list.
 3. Where the harness exposes `reviewer-error`, a diff that owns a subprocess, a transport (stream, socket, SSE) or a teardown path always carries it.
 4. With no reviewer available, go to § 5 with verdict `pass`.
@@ -642,6 +642,7 @@ Tracker: [TRACKER] [OWNER/REPO]
 Branch: [BRANCH]
 Worktree: [WORKTREE_PATH]
 Trigger: [QA signal]
+[For a mirror take-over: "Approved Triage checklist file: [APPROVAL_FILE]"]
 
 Dev summary:
 [completion summary from the dev return, or a description of the branch changes]
