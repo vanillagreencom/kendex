@@ -2435,6 +2435,10 @@ exec '{stub}' "$@"
         &[("AGENT_RUNTIME_HARNESS_BINARIES", &binaries)],
     ));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(seat.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["enabledFeatureFlags"]["EXTENSIONS"], true);
+    assert!(settings.get("screenReader").is_none(), "{settings}");
     let opened = std::fs::read_to_string(cwd.join(".stub-session-id")).unwrap();
     let opened = opened.trim_end();
     assert_eq!(
