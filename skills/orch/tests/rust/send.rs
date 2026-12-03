@@ -1429,9 +1429,10 @@ fn a_cloud_launch_pushes_the_branch_creates_the_session_through_the_cli_and_reco
         .and_then(|(_, rest)| rest.split("\nconfig=").next())
         .expect("the CLI ran");
     assert!(
-        argv.starts_with(
-            "--model opus --effort high --cloud --output-format json -p Do the thing for CC-9.\n\n"
-        ),
+        argv.starts_with(concat!(
+            r#"--settings={"env":{"DISABLE_AUTOUPDATER":"1"},"prefersReducedMotion":true,"spinnerTipsEnabled":false}"#,
+            " --model opus --effort high --cloud --output-format json -p Do the thing for CC-9.\n\n",
+        )),
         "the description is the brief closed by the session words: {argv:?}"
     );
     assert!(
