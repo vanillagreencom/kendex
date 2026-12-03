@@ -3039,7 +3039,8 @@ fn clone_of(gitfile: &str) -> Option<PathBuf> {
 /// needs the replacement's own close-out stamp or receipt.
 #[derive(Clone, Copy)]
 pub(crate) enum CloseOutProof<'a> {
-    Current,
+    Current(Option<&'a state::BoxDelivery>),
+    Unnamed,
     Replacement(&'a state::BoxDelivery),
 }
 
@@ -3047,7 +3048,7 @@ pub(crate) enum CloseOutProof<'a> {
 /// places the handoff reads, since a live record in either can still be
 /// running its close-out.
 pub fn record_left(scripts: &Path, lane: &Lane) -> Answer<()> {
-    record_left_for(scripts, lane, CloseOutProof::Current)
+    record_left_for(scripts, lane, CloseOutProof::Current(None))
 }
 
 pub(crate) fn record_left_for(scripts: &Path, lane: &Lane, proof: CloseOutProof<'_>) -> Answer<()> {
@@ -3099,7 +3100,7 @@ fn record_left_with<T>(
             Answer::Unreadable { cause } => return Answer::Unreadable { cause },
         }
     }
-    if configured.is_none() && matches!(proof, CloseOutProof::Current) {
+    if configured.is_none() && matches!(proof, CloseOutProof::Current(_) | CloseOutProof::Unnamed) {
         // The linked Git file and the live state can both be absent in a
         // standing directory. The provider reports a missing path through
         // cat; reading an existing directory can also refuse.
@@ -3126,7 +3127,7 @@ pub(crate) fn left_locally(
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return match proof {
-                CloseOutProof::Current => Answer::Gone,
+                CloseOutProof::Current(_) | CloseOutProof::Unnamed => Answer::Gone,
                 CloseOutProof::Replacement(_) => Answer::Live(()),
             };
         }
@@ -3171,19 +3172,46 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
             cause: format!("{}: no JSON object", path.display()),
         };
     };
-    if !closed_out_this_attempt(&doc, lane) {
+    if !doc.contains_key(state::CLOSED_OUT_AT) {
         return Answer::Live(());
     }
-    let CloseOutProof::Replacement(expected) = proof else {
-        return Answer::Gone;
+    let stamp: state::CloseOutStamp = match serde_json::from_value(serde_json::Value::Object(doc)) {
+        Ok(stamp) => stamp,
+        Err(error) => {
+            return Answer::Unreadable {
+                cause: format!("{}: {error}", path.display()),
+            };
+        }
     };
-    match agent_runtime::record::field::<state::BoxDelivery>(path, &doc, state::CLOSE_OUT_DELIVERY)
-    {
-        Ok(Some(found)) if found.same_pull(expected) => Answer::Gone,
-        Ok(_) => Answer::Live(()),
-        Err(error) => Answer::Unreadable {
-            cause: error.to_string(),
-        },
+    let Some(stamped) = clock::epoch_secs(&stamp.closed_out_at) else {
+        return Answer::Live(());
+    };
+    let bound = match (
+        lane.launch_attempt(),
+        stamp.close_out_attempt.as_deref(),
+        proof,
+    ) {
+        (Some(current), Some(written), _) => current == written,
+        (None, None, CloseOutProof::Current(_) | CloseOutProof::Unnamed)
+            if !lane.extra.contains_key(state::LAUNCH_ATTEMPT) =>
+        {
+            closed_out_this_attempt(stamped, lane)
+        }
+        _ => false,
+    };
+    let delivery_matches = match (proof, stamp.close_out_delivery.as_ref()) {
+        (
+            CloseOutProof::Replacement(expected) | CloseOutProof::Current(Some(expected)),
+            Some(found),
+        ) => found.same_pull(expected),
+        (CloseOutProof::Replacement(_), None) | (CloseOutProof::Unnamed, Some(_)) => false,
+        (CloseOutProof::Current(_) | CloseOutProof::Unnamed, None)
+        | (CloseOutProof::Current(None), Some(_)) => true,
+    };
+    if bound && delivery_matches {
+        Answer::Gone
+    } else {
+        Answer::Live(())
     }
 }
 
@@ -3191,19 +3219,24 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
 /// attempt began: `session_since`, else `launched_at`. A relaunch keeps the
 /// record, and with it an earlier attempt's stamp, which says nothing of
 /// this one; an attempt with no time read cannot show its stamp is its own.
-fn closed_out_this_attempt(doc: &Document, lane: &Lane) -> bool {
-    let stamped = doc
-        .get(state::CLOSED_OUT_AT)
-        .and_then(Value::as_str)
-        .and_then(clock::epoch_secs);
-    let began = lane
+fn closed_out_this_attempt(stamp: u64, lane: &Lane) -> bool {
+    let begun = lane
         .session_since
         .as_deref()
-        .or(lane.launched_at.as_deref())
-        .and_then(clock::epoch_secs);
-    stamped
-        .zip(began)
-        .is_some_and(|(stamped, began)| stamped >= began)
+        .or(lane.launched_at.as_deref());
+    let phase = lane
+        .extra
+        .get(state::PHASE_SINCE)
+        .and_then(serde_json::Value::as_str)
+        .or(lane.launched_at.as_deref());
+    // Where the legacy row records a relaunch, a timestamp alone cannot
+    // identify its writer across overlapping worker clocks.
+    if phase.is_some() && begun != phase {
+        return false;
+    }
+    begun
+        .and_then(clock::epoch_secs)
+        .is_some_and(|began| stamp >= began)
 }
 
 /// The clone [`CLONE_ROW`] keeps for `item` in the watch's baseline beside
@@ -3540,7 +3573,14 @@ pub(super) fn work_left(
             }
         }
     }
-    let proof = CloseOutProof::Current;
+    let delivery = match finished_merge(pass.baseline, lane) {
+        FinishedMerge::Eligible { repo, pr } => Some(state::BoxDelivery {
+            repo: repo.to_owned(),
+            pr,
+        }),
+        FinishedMerge::Undated | FinishedMerge::None => None,
+    };
+    let proof = CloseOutProof::Current(delivery.as_ref());
     if host_of(lane) == "local" {
         Some(
             match left_locally(pass.hosted.project, pass.state_dir, lane, proof) {
@@ -3801,7 +3841,7 @@ mod tests {
         }))
         .unwrap();
         let record = state::item_path(&root, &lane.item);
-        let proof = CloseOutProof::Current;
+        let proof = CloseOutProof::Current(None);
         assert_eq!(left_locally(&root, &root, &lane, proof), Answer::Live(()));
 
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
@@ -3858,7 +3898,7 @@ mod tests {
             r#"{"closed_out_at":"2026-01-29T15:10:00Z"}"#,
         )
         .unwrap();
-        let proof = CloseOutProof::Current;
+        let proof = CloseOutProof::Current(None);
         assert_eq!(
             left_locally(&project, &project.join("overridden"), &lane, proof),
             Answer::Gone

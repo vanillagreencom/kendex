@@ -8174,6 +8174,14 @@ fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() 
     let closed = fleet.read();
     let record = closed.lanes.iter().find(|l| l.item == "issue-1").unwrap();
     assert_eq!(record.status, state::LaneStatus::Done, "{record:?}");
+    let close = closed
+        .fleet_log
+        .iter()
+        .rev()
+        .find(|row| row["kind"] == "close" && row["item"] == "issue-1")
+        .unwrap();
+    assert_eq!(close["disposition"], "ended", "{close}");
+    assert_eq!(close["source"], "merged", "{close}");
     assert!(!live(identity.pid), "the harness was ended");
     let after = charges(&fleet);
     assert_eq!(

@@ -6637,6 +6637,7 @@ struct MergedLane {
     repo: PathBuf,
     wt: PathBuf,
     pid: u32,
+    attempt: String,
     record: PathBuf,
     saw: PathBuf,
     cli: String,
@@ -6696,6 +6697,11 @@ impl MergedLane {
         let pid = launched["lane"]["launch"]["pid"].as_u64().unwrap() as u32;
         let mut fleet = runner.fleet();
         let session_since = fleet["lanes"][0]["session_since"].as_str().unwrap();
+        let attempt = fleet["lanes"][0]["launch_attempt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(launched["intent"]["id"], attempt);
         fleet["lanes"][0]["cycle"] = json!({"pr": 7, "stamps": {"merged": session_since}});
         fleet["lanes"][0]["repo"] = json!("o/r");
         runner.write_fleet(&fleet);
@@ -6717,6 +6723,7 @@ impl MergedLane {
             repo,
             wt,
             pid,
+            attempt,
             record,
             saw,
             cli: cli.display().to_string(),
@@ -6771,7 +6778,10 @@ fn a_merged_lane_whose_close_out_is_done_is_stopped_before_its_worktree_is_relea
     let removed = lane.runner.run_in(
         &lane.repo,
         &["state", "remove", "--item", "KEN-2139"],
-        &[("AGENT_RUNTIME_CONFINED", "0")],
+        &[
+            ("AGENT_RUNTIME_CONFINED", "0"),
+            ("KENDEX_LANE_ATTEMPT", &lane.attempt),
+        ],
     );
     assert!(
         removed.status.success(),
@@ -6782,10 +6792,9 @@ fn a_merged_lane_whose_close_out_is_done_is_stopped_before_its_worktree_is_relea
 }
 
 /// A confined lane's close-out stamps its item's record, which its grants
-/// hold, where an unconfined one removes it. A stamp an earlier attempt
-/// wrote, between the lane's first launch and its current session as a
-/// relaunch leaves them, says nothing of this attempt, so the close
-/// refuses. Once this attempt's confined `state remove` stamped the record
+/// hold, where an unconfined one removes it. The close refuses the
+/// earlier attempt's stamp even when its clock places it in the current
+/// attempt. Once this attempt's confined `state remove` stamped the record
 /// the close ends the lane on its merge with the record standing for the
 /// open item and its post-merge box left to the verification duty.
 #[test]
@@ -6796,7 +6805,12 @@ fn a_confined_lanes_close_out_stamp_of_this_attempt_ends_its_merged_lane() {
     lane.runner.write_fleet(&fleet);
     std::fs::write(
         &lane.record,
-        json!({"closed_out_at": "2000-06-01T00:00:00Z"}).to_string(),
+        json!({
+            "closed_out_at": fleet["lanes"][0]["session_since"],
+            "close_out_attempt": "launch-session:KEN-2139:outgoing",
+            "close_out_delivery": {"repo": "o/r", "pr": 7},
+        })
+        .to_string(),
     )
     .unwrap();
     lane.assert_refused("an earlier attempt's stamp", &lane.close());
@@ -6804,7 +6818,10 @@ fn a_confined_lanes_close_out_stamp_of_this_attempt_ends_its_merged_lane() {
     let removed = lane.runner.run_in(
         &lane.repo,
         &["state", "remove", "--item", "KEN-2139"],
-        &[("AGENT_RUNTIME_CONFINED", "1")],
+        &[
+            ("AGENT_RUNTIME_CONFINED", "1"),
+            ("KENDEX_LANE_ATTEMPT", &lane.attempt),
+        ],
     );
     assert_eq!(
         String::from_utf8_lossy(&removed.stdout),

@@ -3633,6 +3633,36 @@ fn a_held_hosted_close_asked_again_keeps_its_receipts_and_records_its_delivery()
     assert_eq!(observation["host_close"], "failed", "{held}");
     let archive = observation["archive"].clone();
     assert!(archive.is_string(), "the first close archived: {held}");
+    // Model a held terminal intent from before authorization was stored.
+    // The tracker verdict cannot grant that intent a new stop.
+    let admitted = fleet.fleet();
+    let mut legacy = admitted.clone();
+    let intent = legacy["intents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|intent| intent["op"] == "close-resources")
+        .unwrap();
+    intent.as_object_mut().unwrap().remove("independent_close");
+    intent["cycle"] = json!({"cycle":{"pr":7,"repo":"o/r","stamps":{"merged":"2026-01-29T16:20:00Z"}},"lines":[]});
+    let before = fleet.provider_calls().len();
+    fleet.disk(
+        &format!("{REMOTE_ROOT}/.git"),
+        "gitdir: /w/clone/.git/worktrees/ken-1
+",
+    );
+    std::fs::write(fleet.fleet_path(), legacy.to_string()).unwrap();
+    let refused = fleet.close(json!({"op":"close-lane","item":"KEN-1"}));
+    assert_eq!(
+        refused["refusal"]["key"], "merge-proof-missing",
+        "{refused}"
+    );
+    assert!(
+        fleet.provider_calls()[before..]
+            .iter()
+            .all(|call| { !call.starts_with("stop ") && !call.starts_with("close ") })
+    );
+    std::fs::write(fleet.fleet_path(), admitted.to_string()).unwrap();
     fleet
         .env
         .retain(|(name, _)| name != "LANE_HOST_STUB_CLOSE_STATUS");
@@ -4025,15 +4055,19 @@ fn a_hosted_lane_whose_merge_landed_and_worktree_left_ends_with_its_items_files_
 }
 
 fn remove_hosted_item_state(fleet: &Fleet, state_dir: &Path) -> Value {
-    remove_verified_hosted_item_state(fleet, state_dir, None)
+    remove_verified_hosted_item_state(fleet, state_dir, None, None)
 }
 
 fn remove_verified_hosted_item_state(
     fleet: &Fleet,
     state_dir: &Path,
     merged: Option<&str>,
+    attempt: Option<&str>,
 ) -> Value {
     let mut command = isolated();
+    if let Some(attempt) = attempt {
+        command.env("KENDEX_LANE_ATTEMPT", attempt);
+    }
     command
         .current_dir(fleet.state_dir())
         .env("ORCH_ARCHIVE_ROOT", "")
@@ -6752,6 +6786,71 @@ fn a_windowed_copilot_lane_is_typed_exit_before_its_provider_stop() {
     );
 }
 
+/// A terminal close can exit the window before the provider answers its stop.
+/// Fresh merge proof on retry keeps that stop owed until the provider runs it.
+#[test]
+fn a_held_terminal_copilot_close_keeps_its_owed_stop_after_merge_proof() {
+    let (fleet, _server) = copilot_window();
+    let _harness = fleet.host().lead("KEN-1", "copilot");
+    fleet.plant_tracker("KEN-1", "completed");
+
+    let provider = PathBuf::from(fleet.host().provider());
+    let original = provider.with_extension("real");
+    let block = provider.with_extension("stop-once");
+    std::fs::rename(&provider, &original).unwrap();
+    std::fs::write(&block, "").unwrap();
+    write_executable(
+        &provider,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = stop ] && [ -e '{}' ]; then\n  rm -f '{}'\n  printf '%s\\n' 'provider-stop-refused item=KEN-1' >&2\n  exit 1\nfi\nexec '{}' \"$@\"\n",
+            block.display(),
+            block.display(),
+            original.display()
+        ),
+    );
+    let state = fleet.host().clone_of("KEN-1").join("tmp");
+    let record = support::item_record(&state, "KEN-1");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, "{}\n").unwrap();
+
+    let held = fleet.close(json!({"op":"close-lane","item":"KEN-1"}));
+    assert_eq!(held["result"]["word"], "unconfirmed", "{held}");
+    assert_eq!(
+        held["result"]["observation"]["host_stop"], "stop-failed",
+        "{held}"
+    );
+    assert!(fleet.host().worktree().is_dir());
+
+    let merged = json!({"op":"close-lane","item":"KEN-1","require_merge":true});
+    let before = fleet.host().calls().len();
+    let refused = fleet.close(merged.clone());
+    assert_eq!(
+        refused["refusal"]["key"], "merge-proof-missing",
+        "{refused}"
+    );
+    assert!(fleet.host().calls()[before..].iter().all(|call| {
+        !call.contains(" stop --item KEN-1") && !call.contains(" close --item KEN-1")
+    }));
+
+    let removed = remove_verified_hosted_item_state(&fleet, &state, Some("o/r#7"), None);
+    assert_eq!(removed["ok"], true, "{removed}");
+    let before = fleet.host().calls().len();
+    let closed = fleet.close(merged);
+    let calls = fleet.host().calls();
+    let stop = calls[before..]
+        .iter()
+        .position(|line| line.contains(" stop --item KEN-1 --harness copilot"))
+        .unwrap_or_else(|| {
+            panic!("merge-proof retry skipped the owed provider stop: {closed}, {calls:?}")
+        });
+    let close = calls[before..]
+        .iter()
+        .position(|line| line.contains(" close --item KEN-1"))
+        .unwrap_or_else(|| panic!("provider close is owed after stop: {closed}, {calls:?}"));
+    assert!(stop < close, "{calls:?}");
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+}
+
 /// The keep of a hosted Copilot lane in its window, on a host that holds no
 /// lane of the item: its provider's stop, asked after the exit, answers 75
 /// `stop-unowned`, so the close stands `unconfirmed` and says why, with the
@@ -6814,6 +6913,19 @@ fn the_reconcile_of_a_windowed_copilot_keep_owes_the_provider_stop() {
         "{reconciled}"
     );
     assert_eq!(fleet.lane("KEN-1")["status"], "running");
+
+    let _harness = fleet.host().lead("KEN-1", "copilot");
+    let retried = fleet.close(json!({"op":"close-lane","item":"KEN-1","mode":"keep-sandbox"}));
+    assert_eq!(retried["result"]["word"], "stopped", "{retried}");
+    assert_eq!(fleet.lane("KEN-1")["status"], "stopped");
+    assert!(fleet.host().worktree().is_dir());
+    assert!(
+        fleet
+            .host()
+            .calls()
+            .iter()
+            .all(|line| !line.contains(" close --item KEN-1"))
+    );
 }
 
 // --- the container close ---
@@ -9231,6 +9343,9 @@ fn a_close_preserves_a_failed_tracker_read_before_box_repair() {
 /// merge (`disposition: ended`, item files kept on its open item) with its
 /// harness stopped through the provider. While the state stands or before
 /// its first write, the same screen refuses and the sandbox remains.
+const OUTGOING_ATTEMPT: &str = "launch-session:KEN-1:1769700000-1-old";
+const REPLACEMENT_ATTEMPT: &str = "launch-session:KEN-1:1769700000-2-new";
+
 fn recovered_pull(number: u64, branch: &str, owner: &str) -> Value {
     json!({"body": {
         "number": number, "state": "closed", "title": "fix: improve behavior", "body": "",
@@ -9244,12 +9359,13 @@ fn recovered_pull(number: u64, branch: &str, owner: &str) -> Value {
 fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_reads() {
     const RECORD: &str = "/w/clone/tmp/items/KEN-1/workflow-state-KEN-1.json";
     const SAVED: &str = "/w/clone/tmp/cycle-state/workflow-state-pr-7.json";
+    #[derive(Clone, Copy)]
     enum CloseOut {
         Absent,
         Live,
         Receipt,
-        WrongReceipt,
-        StaleReceipt,
+        WrongReceipt(&'static str),
+        OutgoingReceipt(&'static str),
         Saved(&'static str),
     }
     enum Merge {
@@ -9336,17 +9452,17 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             false,
         ),
         (
-            "saved copy belongs to another item",
+            "an ordinary close rejects another pull request's receipt",
             false,
-            Saved("KEN-2"),
+            WrongReceipt("o/r#8"),
             CurrentPr("o/r"),
             false,
         ),
         (
-            "the same PR number belongs to another repository",
+            "an ordinary close rejects a same-number receipt in another repository",
             false,
-            Saved("KEN-1"),
-            CurrentPr("other/r"),
+            WrongReceipt("other/r#7"),
+            CurrentPr("o/r"),
             false,
         ),
         (
@@ -9380,15 +9496,29 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
         (
             "a replacement's receipt names another pull request",
             false,
-            WrongReceipt,
+            WrongReceipt("o/r#8"),
             recovery(phase, None, true),
             false,
         ),
         (
-            "the previous session's receipt names the right pull request",
+            "the outgoing receipt names the same PR at the replacement's start",
             false,
-            StaleReceipt,
-            recovery(phase, None, true),
+            OutgoingReceipt(replacement),
+            recovery(phase, None, false),
+            false,
+        ),
+        (
+            "the outgoing worker's clock was one second ahead",
+            false,
+            OutgoingReceipt("2026-01-29T16:30:01Z"),
+            recovery(phase, None, false),
+            false,
+        ),
+        (
+            "a merge at the exact replacement start belongs to the current attempt",
+            false,
+            Receipt,
+            recovery(phase, Some(("o/r", 7)), false),
             false,
         ),
         (
@@ -9447,32 +9577,37 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             "gitdir: /w/clone/.git/worktrees/ken-1\n",
         )
         .unwrap();
-        if matches!(close_out, Live | Receipt | WrongReceipt | StaleReceipt) {
+        if matches!(
+            close_out,
+            Live | Receipt | WrongReceipt(_) | OutgoingReceipt(_)
+        ) {
             let record = disk.join(RECORD.trim_start_matches('/'));
             std::fs::create_dir_all(record.parent().unwrap()).unwrap();
             std::fs::write(&record, "{}").unwrap();
         }
-        if matches!(close_out, Receipt | WrongReceipt | StaleReceipt) {
-            let delivery = if matches!(close_out, WrongReceipt) {
-                "o/r#8"
-            } else {
-                "o/r#7"
+        if matches!(close_out, Receipt | WrongReceipt(_) | OutgoingReceipt(_)) {
+            let delivery = match close_out {
+                WrongReceipt(delivery) => delivery,
+                _ => "o/r#7",
+            };
+            let attempt = match (close_out, &merge) {
+                (OutgoingReceipt(_), _) => Some(OUTGOING_ATTEMPT),
+                (_, Recovery { .. }) => Some(REPLACEMENT_ATTEMPT),
+                _ => None,
             };
             let removed = remove_verified_hosted_item_state(
                 &fleet,
                 &disk.join("w/clone/tmp"),
                 Some(delivery),
+                attempt,
             );
             assert_eq!(removed["ok"], true, "{case}: {removed}");
-            if matches!(close_out, StaleReceipt) {
-                fleet.disk(
-                    "/w/clone/tmp/items/KEN-1/close-out.json",
-                    &json!({
-                        "closed_out_at": "2026-01-29T16:25:00Z",
-                        "close_out_delivery": {"repo": "o/r", "pr":7}
-                    })
-                    .to_string(),
-                );
+            if let OutgoingReceipt(stamp) = close_out {
+                let receipt = disk.join("w/clone/tmp/items/KEN-1/close-out.json");
+                let mut doc: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+                doc["closed_out_at"] = json!(stamp);
+                std::fs::write(receipt, doc.to_string()).unwrap();
             }
         }
         if let Saved(item) = close_out {
@@ -9491,6 +9626,7 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
                 "CAPABILITIES",
                 &format!("{VERB_PANE_LINE}\tpreserve-branch=verb"),
             );
+            fleet.answer("CLOSE_LINE", &format!("preserved={MERGE_SHA}\nkept=none"));
         }
         let mut lane = hosted_lane("KEN-1");
         let mut request = json!({"op": "close-lane", "item": "KEN-1"});
@@ -9508,14 +9644,18 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             } = merge
             {
                 lane["phase_since"] = json!(phase);
+                lane["launch_attempt"] = json!(REPLACEMENT_ATTEMPT);
                 request["recover_close_out"] = json!(true);
                 if let Some((repo, pr)) = original {
                     lane["pending_pr"] = json!({"repo": repo, "pr": pr});
                 }
                 replies["repos/o/r/pulls/7"] = recovered_pull(7, "ken-1", "o");
+                if case == "a merge at the exact replacement start belongs to the current attempt" {
+                    replies["repos/o/r/pulls/7"]["body"]["merged_at"] = json!(replacement);
+                }
                 replies["sign-in"] = json!({});
             }
-            if matches!(merge, PriorPr | Moved { terminal: false }) {
+            if matches!(merge, PriorPr | CurrentPr(_) | Moved { .. }) {
                 request["require_merge"] = json!(true);
             }
             let project = fleet.state_dir().to_path_buf();
@@ -9582,7 +9722,7 @@ exec '{fixture}' "$@"
         if !closes {
             let key = match merge {
                 Moved { .. } => "lane-moved",
-                PriorPr | Recovery { .. } => "merge-proof-missing",
+                PriorPr | CurrentPr(_) | Recovery { .. } => "merge-proof-missing",
                 _ => "lane-live",
             };
             assert_eq!(answer["refusal"]["key"], key, "{case}: {answer}");
@@ -9609,7 +9749,9 @@ exec '{fixture}' "$@"
         );
         if matches!(merge, Recovery { .. }) {
             assert!(
-                calls.iter().any(|call| call == "close --item KEN-1"),
+                calls
+                    .iter()
+                    .any(|call| call == "close --item KEN-1 --preserve-branch"),
                 "{case}: {calls:?}"
             );
             assert_eq!(fleet.lane("KEN-1")["cycle"]["pr"], 7);
@@ -9665,6 +9807,13 @@ fn a_handoff_recovery_retries_its_admitted_delivery_after_partial_teardown() {
     let ambiguous = reply(&fleet.run(&handoff));
     assert_eq!(ambiguous["refusal"]["key"], "close-out-delivery-ambiguous");
 
+    pulls["repos/o/r/pulls/8"] = json!({"exit": 1});
+    std::fs::write(&replies, pulls.to_string()).unwrap();
+    let partially_unread = reply(&fleet.run(&handoff));
+    assert_eq!(
+        partially_unread["refusal"]["key"], "github-read-failed",
+        "{partially_unread}"
+    );
     pulls["repos/o/r/pulls/8"] = recovered_pull(8, "another-branch", "o");
     std::fs::write(&replies, pulls.to_string()).unwrap();
     let selected = reply(&fleet.run(&handoff));
@@ -9687,24 +9836,58 @@ fn a_handoff_recovery_retries_its_admitted_delivery_after_partial_teardown() {
         "/w/clone/tmp/cycle-state/workflow-state-pr-7.json",
         &json!({"issue_id": "KEN-1", "cycles": 4}).to_string(),
     );
-    let removed =
-        remove_verified_hosted_item_state(&fleet, &disk.join("w/clone/tmp"), Some(&selected));
+    let state_dir = disk.join("w/clone/tmp");
+    let receipt = state_dir.join("items/KEN-1/close-out.json");
+    let outgoing = remove_verified_hosted_item_state(
+        &fleet,
+        &state_dir,
+        Some(&selected),
+        Some(OUTGOING_ATTEMPT),
+    );
+    assert_eq!(outgoing["ok"], true, "{outgoing}");
+    let prior = std::fs::read_to_string(&receipt).unwrap();
+    let removed = remove_verified_hosted_item_state(
+        &fleet,
+        &state_dir,
+        Some(&selected),
+        Some(REPLACEMENT_ATTEMPT),
+    );
     assert_eq!(removed["ok"], true, "{removed}");
-    let receipt = disk.join("w/clone/tmp/items/KEN-1/close-out.json");
-    assert!(receipt.is_file());
+    let current = std::fs::read_to_string(&receipt).unwrap();
+    assert_ne!(current, prior);
+    assert_eq!(
+        serde_json::from_str::<Value>(&current).unwrap()["close_out_attempt"],
+        REPLACEMENT_ATTEMPT
+    );
+    let repeat = remove_verified_hosted_item_state(
+        &fleet,
+        &state_dir,
+        Some(&selected),
+        Some(REPLACEMENT_ATTEMPT),
+    );
+    assert_eq!(repeat["ok"], true, "{repeat}");
+    assert_eq!(std::fs::read_to_string(&receipt).unwrap(), current);
 
     let mut lane = hosted_lane("KEN-1");
     lane.as_object_mut().unwrap().remove("cycle");
     lane["phase_since"] = json!("2026-01-29T15:00:00Z");
     lane["session_since"] = json!("2026-01-29T16:30:00Z");
+    lane["launch_attempt"] = json!(REPLACEMENT_ATTEMPT);
     fleet.write_lanes(vec![lane]);
     fleet.plant_tracker("KEN-1", "started");
+    let tracker_path = project.join("linear.json");
+    let mut tracker: Value =
+        serde_json::from_str(&std::fs::read_to_string(&tracker_path).unwrap()).unwrap();
+    tracker["graphql BoxItem"]["body"]["issue"]["description"] =
+        json!("## Done when\n\n- [ ] branch proof\n");
+    std::fs::write(&tracker_path, tracker.to_string()).unwrap();
     fleet.answer(
         "CAPABILITIES",
         &format!("{VERB_PANE_LINE}\tpreserve-branch=verb"),
     );
     fleet.answer("STOP_ENDS", "1");
     fleet.answer("CLOSE_STATUS", "3");
+    fleet.answer("CLOSE_LINE", &format!("preserved={MERGE_SHA}\nkept=none"));
     fleet.answer(
         "CLOSE_ERROR",
         "worktree-lane-mail-kept: target box unavailable",
@@ -9780,6 +9963,27 @@ fn a_handoff_recovery_retries_its_admitted_delivery_after_partial_teardown() {
     });
     let closed = fleet.close(request);
     assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    assert!(
+        closed["result"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| {
+                note.as_str()
+                    .unwrap_or_default()
+                    .starts_with("boxes-unticked ")
+            }),
+        "{closed}"
+    );
+    assert_eq!(
+        fleet
+            .lines("linear.log")
+            .iter()
+            .filter(|line| line.starts_with("comments create "))
+            .count(),
+        1
+    );
+
     let calls = fleet.provider_calls();
     assert_eq!(
         calls

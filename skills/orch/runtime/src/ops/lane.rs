@@ -526,7 +526,9 @@ pub struct CloseIdentity {
     #[serde(skip)]
     pub(crate) merge_attempt: Option<state::MergeClose>,
     #[serde(skip)]
-    pub(crate) retry_merge: Option<String>,
+    pub(crate) retry_close: Option<String>,
+    #[serde(skip)]
+    pub(crate) close_delivery: Option<Delivery>,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -641,7 +643,10 @@ pub enum Delivery {
 
 impl Delivery {
     pub(crate) fn from_cycle(lane: &Lane) -> Option<Self> {
-        let cycle = lane.extra.get("cycle")?;
+        Self::from_cycle_value(lane.extra.get("cycle")?)
+    }
+
+    pub(crate) fn from_cycle_value(cycle: &Value) -> Option<Self> {
         if let Some(pr) = cycle["pr"].as_u64() {
             return Some(Self::Pr {
                 pr,
@@ -1960,6 +1965,11 @@ pub(super) fn launch_lane(
         }
     };
     let mut intent = new_intent(EffectOp::LaunchSession, &r.item, env)?;
+    record::set(
+        lane_doc_mut(path, doc, index)?,
+        state::LAUNCH_ATTEMPT,
+        intent.id.as_str(),
+    );
     LaneMembers {
         lane_since: Some(at),
         selection: Some(r.selection(position.is_some(), class)),
@@ -2300,13 +2310,13 @@ pub(super) fn close_owned_resources(
                         agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
                     );
                 }
-                update_close_on_repeat(path, doc, &mut intent, r)?;
+                update_close_on_repeat(path, doc, &mut intent, r, &lane)?;
                 Effect::Reconciled { intent }
             }
             None => {
                 if r.identity
                     .as_ref()
-                    .is_some_and(|id| id.retry_merge.is_some())
+                    .is_some_and(|id| id.retry_close.is_some())
                 {
                     return Err(
                         agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
@@ -2316,6 +2326,7 @@ pub(super) fn close_owned_resources(
                 LaneMembers {
                     lane_since: lane.session_since.clone(),
                     merge_attempt: r.identity.as_ref().and_then(|id| id.merge_attempt.clone()),
+                    independent_close: independent_close(r, &lane),
                     close: Some(CloseGround::DoneCleanup {
                         target: target.clone(),
                     }),
@@ -2338,13 +2349,21 @@ pub(super) fn close_owned_resources(
     match open_intent(&open, EffectOp::CloseResources, &r.item)? {
         Standing::Clear => {}
         Standing::Same(mut intent) => {
-            update_close_on_repeat(path, doc, &mut intent, r)?;
+            update_close_on_repeat(path, doc, &mut intent, r, &lane)?;
             return Ok(CloseRequested {
                 lane,
                 effect: Effect::Reconciled { intent },
             });
         }
         Standing::Supersedable(intent) => {
+            if r.identity
+                .as_ref()
+                .is_some_and(|id| id.retry_close.is_some())
+            {
+                return Err(
+                    agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
+                );
+            }
             reserve_wall_slot(
                 path,
                 doc,
@@ -2362,7 +2381,7 @@ pub(super) fn close_owned_resources(
     }
     if r.identity
         .as_ref()
-        .and_then(|id| id.retry_merge.as_deref())
+        .and_then(|id| id.retry_close.as_deref())
         .is_some()
     {
         return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
@@ -2414,6 +2433,7 @@ pub(super) fn close_owned_resources(
         lane_since: lane.session_since.clone(),
         close: Some(ground),
         merge_attempt: r.identity.as_ref().and_then(|id| id.merge_attempt.clone()),
+        independent_close: independent_close(r, &lane),
         mail_guard: r
             .identity
             .as_ref()
@@ -2432,23 +2452,42 @@ pub(super) fn close_owned_resources(
     })
 }
 
+fn independent_close(r: &CloseOwnedResources, lane: &Lane) -> Option<state::IndependentClose> {
+    let identity = r.identity.as_ref();
+    identity
+        .is_none_or(|id| id.merge_attempt.is_none())
+        .then(|| state::IndependentClose {
+            delivery: identity.and_then(|id| id.close_delivery.clone()),
+            attempt: lane.launch_attempt().map(str::to_owned),
+        })
+}
+
 /// Record additional requirements and landing evidence on the open close.
 fn update_close_on_repeat(
     path: &Path,
     doc: &mut Document,
     intent: &mut Intent,
     r: &CloseOwnedResources,
+    lane: &Lane,
 ) -> Result<()> {
     let mut members = LaneMembers::of(path, intent)?;
+    if !members.independent_matches(lane) {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
     let merge_attempt = r.identity.as_ref().and_then(|id| id.merge_attempt.as_ref());
+    let incoming = r.identity.as_ref();
     if members
         .merge_attempt
         .as_ref()
         .is_some_and(|held| Some(held) != merge_attempt)
-        || r.identity
+        || incoming
+            .and_then(|id| id.retry_close.as_deref())
+            .is_some_and(|expected| expected != intent.id)
+        || members
+            .independent_close
             .as_ref()
-            .and_then(|id| id.retry_merge.as_deref())
-            .is_some_and(|expected| expected != intent.id || members.merge_attempt.is_none())
+            .and_then(|held| held.delivery.as_ref())
+            .is_some_and(|held| Some(held) != incoming.and_then(|id| id.close_delivery.as_ref()))
     {
         return Err(
             agent_runtime::Error::refused("merge-delivery-mismatch", &[("item", &r.item)]).into(),
@@ -2462,12 +2501,18 @@ fn update_close_on_repeat(
     {
         return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
     }
-    if members.close.as_ref().is_some_and(CloseGround::merged) && merge_attempt.is_none() {
+    if members.needs_merge_proof() && merge_attempt.is_none() {
         return Err(
             agent_runtime::Error::refused("merge-proof-missing", &[("item", &r.item)]).into(),
         );
     }
     let record_merge = members.merge_attempt.is_none() && merge_attempt.is_some();
+    let independent = independent_close(r, lane).filter(|incoming| {
+        members
+            .independent_close
+            .as_ref()
+            .is_none_or(|held| held.delivery.is_none() && incoming.delivery.is_some())
+    });
     let cycle = (members.cycle.is_none() || record_merge) && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
     let same_check = r.box_check_delivery.as_ref().is_some_and(|incoming| {
@@ -2480,7 +2525,7 @@ fn update_close_on_repeat(
         || (same_check && members.box_gap != r.box_gap);
     let mail_guard =
         members.mail_guard != Some(true) && r.identity.as_ref().is_some_and(|id| id.mail_guard);
-    if !(cycle || disposed || box_gap || mail_guard || record_merge) {
+    if !(cycle || disposed || box_gap || mail_guard || record_merge || independent.is_some()) {
         return Ok(());
     }
     if mail_guard {
@@ -2488,6 +2533,10 @@ fn update_close_on_repeat(
     }
     if record_merge {
         members.merge_attempt = merge_attempt.cloned();
+        members.independent_close = None;
+    }
+    if independent.is_some() {
+        members.independent_close = independent;
     }
     if cycle {
         members.cycle = r.cycle.clone();
@@ -2815,6 +2864,11 @@ pub(super) fn intent_lane(
     };
     let lane = &lanes[index];
     let members = LaneMembers::of(path, intent)?;
+    if !members.independent_matches(lane) {
+        return Ok(IntentTarget::Moved {
+            observed: Some(lane.status),
+        });
+    }
     if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
         return Ok(if target.matches(lane) {
             IntentTarget::Current { index }
@@ -3755,7 +3809,8 @@ mod tests {
                 "tier_inputs",
                 "launch",
                 "touched",
-                "in_scope"
+                "in_scope",
+                state::LAUNCH_ATTEMPT
             ]
         );
         assert_eq!(record["kind"], Value::from("local"));

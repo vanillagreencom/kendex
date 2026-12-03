@@ -65,6 +65,9 @@ pub fn item_path(dir: &Path, item: &str) -> PathBuf {
 /// it reads a removed record.
 pub const CLOSED_OUT_AT: &str = "closed_out_at";
 pub const CLOSE_OUT_DELIVERY: &str = "close_out_delivery";
+pub const CLOSE_OUT_ATTEMPT: &str = "close_out_attempt";
+pub const LANE_ATTEMPT_ENV: &str = "KENDEX_LANE_ATTEMPT";
+pub(crate) const LAUNCH_ATTEMPT: &str = "launch_attempt";
 
 /// The verified merge workflow writes these members together.
 #[derive(Debug, Serialize, Deserialize)]
@@ -72,6 +75,8 @@ pub struct CloseOutStamp {
     pub closed_out_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_out_delivery: Option<BoxDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_out_attempt: Option<String>,
 }
 
 impl From<u64> for CloseOutStamp {
@@ -79,9 +84,11 @@ impl From<u64> for CloseOutStamp {
         Self {
             closed_out_at: agent_runtime::clock::iso_utc(now),
             close_out_delivery: None,
+            close_out_attempt: None,
         }
     }
 }
+
 pub(crate) const PHASE_SINCE: &str = "phase_since";
 
 /// The state directory a state file of [`item_path`]'s stands in, its
@@ -425,6 +432,14 @@ pub struct LandingDisposal {
 pub struct CloseBoxGap {
     pub note: String,
     pub comment_at_confirmation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comment: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IndependentClose {
+    pub(crate) delivery: Option<crate::ops::Delivery>,
+    pub(crate) attempt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -899,6 +914,10 @@ pub struct Lane {
 
 // The one reading of a lane's channel the runtime makes.
 impl Lane {
+    pub(crate) fn launch_attempt(&self) -> Option<&str> {
+        self.extra.get(LAUNCH_ATTEMPT)?.as_str()
+    }
+
     /// The line naming the paths the admission judged the lane to touch,
     /// its `touched`, which every message that opens or changes the lane's
     /// work carries: the lane renders the set into each dev delegation, so
@@ -1139,6 +1158,8 @@ pub struct DoneSandbox {
     host: String,
     repo: Option<String>,
     session_since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_attempt: Option<String>,
     launch: Option<agent_runtime::intent::LaunchIdentity>,
     read_only: bool,
 }
@@ -1153,6 +1174,7 @@ impl DoneSandbox {
             host: host.to_owned(),
             repo: lane.repo.clone(),
             session_since: lane.session_since.clone(),
+            launch_attempt: lane.launch_attempt().map(str::to_owned),
             launch: lane.launch.clone(),
             read_only: lane.read_only,
         })
@@ -1413,6 +1435,8 @@ pub struct LaneMembers {
     pub close: Option<CloseGround>,
     /// The attempt that supplied merge-based authorization to this close.
     pub(crate) merge_attempt: Option<MergeClose>,
+    /// Independent authorization survives a terminal disposition and an optional delivery.
+    pub(crate) independent_close: Option<IndependentClose>,
     /// Check unanswered asks under this intent before its stopped-mail recovery.
     pub mail_guard: Option<bool>,
     /// The merge cycle a close writes on its lane when it confirms.
@@ -1431,6 +1455,20 @@ pub struct LaneMembers {
 }
 
 impl LaneMembers {
+    pub(crate) fn independent_matches(&self, lane: &Lane) -> bool {
+        self.independent_close
+            .as_ref()
+            .is_none_or(|close| close.attempt.as_deref() == lane.launch_attempt())
+    }
+
+    pub(crate) fn needs_merge_proof(&self) -> bool {
+        self.merge_attempt.is_none()
+            && self.independent_close.is_none()
+            && (self.cycle.is_some()
+                || self.box_check_delivery.is_some()
+                || self.close.as_ref().is_some_and(CloseGround::merged))
+    }
+
     /// The lane members `intent` records. A member that is not its type
     /// refuses `record-shape` naming it.
     pub fn of(path: &Path, intent: &Intent) -> Result<LaneMembers> {
@@ -1441,6 +1479,7 @@ impl LaneMembers {
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
             merge_attempt: field(path, row, "merge_attempt")?,
+            independent_close: field(path, row, "independent_close")?,
             mail_guard: field(path, row, "close_mail_guard")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
@@ -1460,6 +1499,7 @@ impl LaneMembers {
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
         put(row, "merge_attempt", self.merge_attempt.as_ref())?;
+        put(row, "independent_close", self.independent_close.as_ref())?;
         put(row, "close_mail_guard", self.mail_guard.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
@@ -1477,6 +1517,8 @@ pub(crate) struct MergeClose {
     status: LaneStatus,
     session_id: Option<String>,
     phase_since: Option<String>,
+    #[serde(default)]
+    launch_attempt: Option<String>,
     mail_root: Option<String>,
     host: Option<String>,
     recovering: bool,
@@ -1505,6 +1547,7 @@ impl MergeClose {
                 .get(PHASE_SINCE)
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            launch_attempt: lane.launch_attempt().map(str::to_owned),
             mail_root: lane.mail_root.clone(),
             host: lane.host.clone(),
             recovering,
@@ -1523,6 +1566,8 @@ impl MergeClose {
             && self.status == lane.status
             && self.session_id == lane.session_id
             && self.phase_since.as_deref() == lane.extra.get(PHASE_SINCE).and_then(Value::as_str)
+            && self.launch_attempt.as_deref() == lane.launch_attempt()
+            && (!self.recovering || self.launch_attempt.is_some())
             && self.mail_root == lane.mail_root
             && self.host == lane.host
             && (!self.implicit
@@ -1535,6 +1580,10 @@ impl MergeClose {
 
     pub(crate) fn takes_up(&self, since: Option<&str>, previous: Option<&Self>) -> bool {
         self.keys.since.as_deref() == since && previous.is_none_or(|proof| proof == self)
+    }
+
+    pub(crate) fn recovering(&self) -> bool {
+        self.recovering
     }
 
     pub(crate) fn admits(&self, delivery: Option<&crate::ops::Delivery>, recovering: bool) -> bool {

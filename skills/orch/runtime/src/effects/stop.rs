@@ -104,10 +104,11 @@ pub(super) fn stop_effect(
     // (the one judgement the store applies too): before any signal the close
     // refuses with no effect; after one it retries on the recorded set alone
     // and never acts on the new session.
-    if members.close.as_ref().is_some_and(CloseGround::merged) && members.merge_attempt.is_none() {
+    if members.needs_merge_proof() {
         return Ok(close.hold(operation, json!({"cause": "merge-proof-missing"})));
     }
     if operation.lane_moved(&lane)
+        || !members.independent_matches(&lane)
         || close
             .merge_attempt
             .is_some_and(|proof| !proof.matches(&lane))
@@ -608,7 +609,7 @@ fn merge_progress<'a>(members: &LaneMembers, intent: &'a Intent) -> MergeProgres
     let Some(prior) = intent
         .observation
         .as_ref()
-        .filter(|_| members.merge_attempt.is_some())
+        .filter(|_| !members.needs_merge_proof())
     else {
         return MergeProgress::default();
     };
@@ -666,11 +667,14 @@ impl Close<'_> {
     }
 
     fn current_attempt_landed(&self) -> bool {
-        self.merge_attempt.is_some()
-            || self
-                .cycle
-                .or_else(|| self.lane.extra.get("cycle"))
-                .is_some_and(|cycle| attempt_landed(self.lane, cycle))
+        let independent_cycle = self.lane.extra.get("cycle");
+        if let Some(proof) = self.merge_attempt {
+            return !proof.recovering()
+                || independent_cycle.is_some_and(|cycle| attempt_landed(self.lane, cycle));
+        }
+        self.cycle
+            .or(independent_cycle)
+            .is_some_and(|cycle| attempt_landed(self.lane, cycle))
     }
 
     /// Whether the provider's close takes `--merged`, which lets it cut the
@@ -1131,7 +1135,12 @@ impl Close<'_> {
             .cycle
             .and_then(|cycle| cycle["commit"].as_str())
             .filter(|sha| {
-                !self.no_landing() && sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                !self.no_landing()
+                    && !self
+                        .merge_attempt
+                        .is_some_and(crate::state::MergeClose::recovering)
+                    && sha.len() == 40
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
             });
         if ends_item || delivered.is_some() {
             match operation.close_out_files(self.lane, ends_item, delivered)? {
@@ -1368,7 +1377,7 @@ fn owes_close_out(ground: Option<&CloseGround>, lane: &Lane) -> bool {
 /// stops through the effect, after the transition binds the proven attempt.
 /// A hosted viewer's no-landing close stops the harness its window never
 /// ran, leaving the sandbox standing.
-fn provider_stops(ground: Option<&CloseGround>, lane: &Lane) -> bool {
+pub(super) fn provider_stops(ground: Option<&CloseGround>, lane: &Lane) -> bool {
     let kept_viewer = lane.viewer()
         && lane.provider_hosted()
         && matches!(ground, Some(CloseGround::NoLanding { .. }));
@@ -1574,7 +1583,7 @@ pub(super) fn reconcile_close(
         progress.carry(&mut observation);
         operation.hold(reconcile_observation(&item, observation))
     };
-    if members.close.as_ref().is_some_and(CloseGround::merged) && members.merge_attempt.is_none() {
+    if members.needs_merge_proof() {
         return Ok(hold(operation, json!({"cause": "merge-proof-missing"})));
     }
     // Every standing handle is read by its own key first: a wake the lane's
@@ -1582,6 +1591,7 @@ pub(super) fn reconcile_close(
     // here whatever the lane record names now.
     operation.engine().read_standing(overseer)?;
     if operation.lane_moved(&lane)
+        || !members.independent_matches(&lane)
         || members
             .merge_attempt
             .as_ref()

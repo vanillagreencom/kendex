@@ -450,16 +450,98 @@ pub struct CloseOutDelivery {
 }
 
 impl CloseOutDelivery {
-    pub fn new(now: u64, delivery: Option<state::BoxDelivery>) -> Self {
+    pub fn new(now: u64, delivery: Option<state::BoxDelivery>, attempt: Option<String>) -> Self {
         let mut stamp = state::CloseOutStamp::from(now);
         stamp.close_out_delivery = delivery;
+        stamp.close_out_attempt = attempt;
         Self { now, stamp }
+    }
+
+    fn missing_receipt(&self, item: &str) -> crate::Error {
+        refused("close-out-receipt-missing", &[("item", item)])
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the receipt snapshot under the item lock decides whether this close-out needs to write"
+    )]
+    fn needs_receipt_without_state(&self, receipt: &Path, item: &str) -> Result<bool> {
+        let Some(expected) = self.stamp.close_out_delivery.as_ref() else {
+            return Ok(false);
+        };
+        let prior = state::load(receipt)?
+            .map(|snapshot| serde_json::from_value::<state::CloseOutStamp>(snapshot.doc.into()))
+            .transpose()?;
+        if let Some(prior) = prior
+            && prior.close_out_attempt == self.stamp.close_out_attempt
+        {
+            if prior
+                .close_out_delivery
+                .is_some_and(|found| found.same_pull(expected))
+            {
+                return Ok(false);
+            }
+            return Err(self.missing_receipt(item));
+        }
+        if self.stamp.close_out_attempt.is_none() {
+            return Err(self.missing_receipt(item));
+        }
+        Ok(true)
+    }
+
+    /// A confined lane can write its own completion under the item lock.
+    /// If its prior attempt removed the live file, write a verified receipt
+    /// at the same place an unconfined close would leave it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the verified close-out writes only its existing state or receipt under the item lock"
+    )]
+    pub fn stamp_confined(&self, path: &Path, item: &str, locking: Locking) -> Result<()> {
+        records_locked(&[path.to_path_buf()], locking, |unlocked| {
+            if let Some((_, cause)) = unlocked.into_iter().next() {
+                return Err(cause);
+            }
+            let Some(snapshot) = state::load(path)? else {
+                let receipt = close_out_receipt(path);
+                if self.stamp.close_out_delivery.is_none() {
+                    return Err(self.missing_receipt(item));
+                }
+                if self.needs_receipt_without_state(&receipt, item)? {
+                    record::replace_atomically(&receipt, &serde_json::to_value(&self.stamp)?)?;
+                }
+                return Ok(());
+            };
+            let mut doc = snapshot.doc;
+            // Compare the bound pair first so replay keeps its timestamp.
+            if self.stamp.close_out_attempt.is_some()
+                && doc.get(state::CLOSE_OUT_ATTEMPT)
+                    == Some(&serde_json::to_value(&self.stamp.close_out_attempt)?)
+                && doc.get(state::CLOSE_OUT_DELIVERY)
+                    == Some(&serde_json::to_value(&self.stamp.close_out_delivery)?)
+                && doc
+                    .get(state::CLOSED_OUT_AT)
+                    .and_then(Value::as_str)
+                    .is_some()
+            {
+                return Ok(());
+            }
+            let stamp = serde_json::to_value(&self.stamp)?;
+            for key in [
+                state::CLOSED_OUT_AT,
+                state::CLOSE_OUT_DELIVERY,
+                state::CLOSE_OUT_ATTEMPT,
+            ] {
+                record::set(&mut doc, key, stamp[key].clone());
+            }
+            record::replace_atomically(path, &Value::Object(doc))?;
+            Ok(())
+        })
     }
 }
 
 impl From<u64> for CloseOutDelivery {
     fn from(now: u64) -> Self {
-        Self::new(now, None)
+        Self::new(now, None, None)
     }
 }
 
@@ -694,18 +776,10 @@ fn close_out_held(
             evidence.push(mailbox);
         }
     }
-    if let Some(expected) = close.stamp.close_out_delivery.as_ref()
-        && !targets.contains(&record)
-    {
-        let prior = record::read_value(&receipt)?
-            .map(serde_json::from_value::<state::CloseOutStamp>)
-            .transpose()?;
-        if !prior
-            .and_then(|stamp| stamp.close_out_delivery)
-            .is_some_and(|found| found.same_pull(expected))
-        {
-            return Err(refused("close-out-receipt-missing", &[("item", item)]));
-        }
+    let live = targets.contains(&record);
+    let write_receipt = live || close.needs_receipt_without_state(&receipt, item)?;
+    if write_receipt && paths.is_none() {
+        return Err(close.missing_receipt(item));
     }
     let mut standing = 0;
     for path in extra {
@@ -738,10 +812,11 @@ fn close_out_held(
         targets.remove(index);
     }
     let removed = remove(&targets).and_then(|()| {
-        if state.is_some() {
-            // A reader requires the live state to be absent. Keep its unlink
-            // last so a crash always leaves either the state or its receipt.
+        if write_receipt {
             record::replace_atomically(&receipt, &serde_json::to_value(&close.stamp)?)?;
+        }
+        if state.is_some() {
+            // Keep the unlink last so a crash leaves either the state or its receipt.
             remove(std::slice::from_ref(&record))?;
             targets.push(record);
         }

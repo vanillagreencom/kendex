@@ -1598,7 +1598,7 @@ fn close_out_owns_boxes(
     if began.is_none_or(|at| at > merged) {
         return Ok(false);
     }
-    let proof = hosted::CloseOutProof::Current;
+    let proof = hosted::CloseOutProof::Current(None);
     match if hosted::host_of(lane) == "local" {
         hosted::left_locally(project, state_dir, lane, proof)
     } else {

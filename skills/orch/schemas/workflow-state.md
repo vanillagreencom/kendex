@@ -98,6 +98,7 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `finding_occurrences` | object | `state init`, `state findings record`, `dev-return check` | [§ Finding occurrences](#finding-occurrences). |
 | `closed_out_at` | string | `state remove` in a confined lane | The UTC time the lane's close-out ran, [§ Item close-out](#item-close-out). |
 | `close_out_delivery` | object or null | `state remove` in a confined lane | The repository `repo` and pull request number `pr` passed as `--merged OWNER/REPO#NUMBER` after verification. |
+| `close_out_attempt` | string or null | `state remove` in a confined lane | The launch intent ID in the worker's launch context. |
 
 The members' rules, in the table's order:
 
@@ -345,7 +346,7 @@ The writers:
 
 ### Lane records
 
-A first `launch-lane` appends the record `{item, tracker, repo, harness, window, account, host, kind, mail_root, surface, model, effort, class, class_reason, permission, session_id, session_since, phase_since, launched_at, running_at, status, over_cap, allow_all, tier, tier_inputs, launch}`, with `status` `preparing`. `item` is the record's identity. [state.rs](../runtime/src/state.rs) `Lane` is the typed view; [`ops/lane.rs`](../runtime/src/ops/lane.rs) holds the writes.
+A first `launch-lane` appends the record `{item, tracker, repo, harness, window, account, host, kind, mail_root, surface, model, effort, class, class_reason, permission, session_id, session_since, phase_since, launched_at, launch_attempt, running_at, status, over_cap, allow_all, tier, tier_inputs, launch}`, with `status` `preparing`. `item` is the record's identity. [state.rs](../runtime/src/state.rs) `Lane` is the typed view; [`ops/lane.rs`](../runtime/src/ops/lane.rs) holds the writes.
 
 `register --fleet` refuses the released statuses `closed`, `handed-off` and `canceled` with `released-lane-status`. The diagnostic names the fleet file, lane row, item and status. Set the named row's `status` to `done`, then retry registration.
 
@@ -365,6 +366,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `class`, `class_reason`, `class_missed` | The model class the assignment runs at (`top`, `standard`, `light`, `fast`), its reason, and a retired attempt below `standard`. |
 | `session_id`, `session_since`, `launched_at`, `running_at` | The bound harness session; the UTC time the launch or relaunch started; the first launch's time; the time the lane read `running`. |
 | `phase_since` | The UTC start of the current phase. A launch over a `done` row starts a new phase. A same-phase relaunch keeps this field. When a legacy row has no phase date, a relaunch uses the prior session's start as the earliest proven date in the phase. |
+| `launch_attempt` | The current launch intent ID, written at admission and passed to the worker for close-out. |
 | `status` | `preparing`, `running`, `stopped`, `parked` or `done`. |
 | `restart_closed` | The intent id of the `restart-recovery` close that left the lane `stopped` with no successor launch. |
 | `unstarted` | `true` on a hosted record whose first launch's `create` the provider acknowledged, a launch that then failed before it asked for its harness's start. |
@@ -561,7 +563,7 @@ The watch's own logs:
 
 ### Item close-out
 
-`orch-runtime state remove --item ITEM [--archive PATH]...` closes an ended item out of the state directory. It removes:
+`orch-runtime state remove --item ITEM [--merged OWNER/REPO#PR] [--archive PATH]...` closes an ended item out of the state directory. It removes:
 
 - every entry of the item's folder `items/[ITEM]/` but `close-out.json`, the record's lock file and mutex;
 - every other direct file of the state directory named for the item, and each direct folder named `[ITEM].[KIND]`;
@@ -585,10 +587,11 @@ The reply's `result` carries `removed`, the paths that left; `kept`, the archive
 
 A lane runs `remove` at [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6:
 
-- A confined lane's call sets `closed_out_at` to the current UTC time and writes `close_out_delivery` in the same record update. It then answers `state-remove: left cause=confined owner=overseer` and exits 0.
-- When `remove` unlinks the live record, it writes those members to `items/[ITEM]/close-out.json` under the item lock after the other removals and before unlinking the record. This applies with archives disabled. A retry after unlink keeps the existing receipt.
+- A confined lane writes `closed_out_at`, the selected `close_out_delivery` and `close_out_attempt` under the item lock. The attempt comes from the launch intent through the worker's launch environment. The command answers `state-remove: left cause=confined owner=overseer` and exits 0.
+- An unconfined lane writes these members to `items/[ITEM]/close-out.json` under the same lock before unlinking its live state, including with archives disabled.
+- When the live state is already absent, a verified close-out carrying the replacement's launch identity can write its receipt in either route. A replay for the same attempt and delivery keeps the existing receipt.
 - For the current and recovered merge admission rules, see [lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged).
-- A merge-authorized close intent stores its attempt and delivery as `merge_attempt`, alongside its close disposition and effect progress.
+- A close intent stores `merge_attempt` for a merge-authorized close or `independent_close` for a close independently authorized by exit or tracker evidence. The disposition and effect progress remain on the intent for replay.
 - A stamp that cannot be written refuses, as any record write does.
 - The runtime's close runs the same close-out at a close that ends the item: a terminal tracker verdict, or a terminal close of a sandbox its provider does not list.
 - A park, a `keep-sandbox` close, or a close of an item still open keeps the files a relaunch resumes into.

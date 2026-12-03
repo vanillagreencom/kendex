@@ -716,7 +716,7 @@ fn prepare_launch(
             claude_sign_in: lane_sign_in(settings, harness, r, operation.wall_secs())?,
         },
     )?;
-    lane_words(&mut intent, &cwd);
+    lane_words(&mut intent, &cwd, operation.intent_id());
     if homes.cleared {
         intent.env_remove.push(harness.home_var().to_owned());
     }
@@ -809,10 +809,12 @@ fn lane_compaction(harness: Harness) -> Compaction {
     }
 }
 
-/// The lane's two kendex variables: the owner's email cleared, so a lane
-/// never writes as the owner, and the lane's origin, the directory the
-/// hook and the mailbox read the lane by.
-fn lane_words(intent: &mut LaunchIntent, cwd: &Path) {
+/// The lane's origin and launch identity travel in its launch context.
+/// Clear the owner's email so the worker writes under its own identity.
+fn lane_words(intent: &mut LaunchIntent, cwd: &Path, attempt: &str) {
+    intent
+        .env
+        .insert(state::LANE_ATTEMPT_ENV.to_owned(), attempt.to_owned());
     intent
         .env
         .insert("KENDEX_USER_EMAIL".to_owned(), String::new());
@@ -1845,7 +1847,7 @@ fn hosted_intent(
         },
     )?;
     intent.program = None;
-    lane_words(&mut intent, &remote_cwd);
+    lane_words(&mut intent, &remote_cwd, operation.intent_id());
     if let (Harness::Copilot, Some(model)) = (harness, r.model.as_deref())
         && !model.is_empty()
     {
@@ -3538,7 +3540,7 @@ mod tests {
                 context_tier: Default::default(),
             };
             let cwd = intent.cwd.clone();
-            lane_words(&mut intent, &cwd);
+            lane_words(&mut intent, &cwd, "launch-session:KEN-1:probe");
             let command = agent_runtime::launch::build(&intent).unwrap();
             match harness.compaction_off_words() {
                 Some(words) => assert!(
@@ -3559,6 +3561,10 @@ mod tests {
             assert_eq!(
                 command.env.get("KENDEX_LANE_ORIGIN").map(String::as_str),
                 Some("/w/KEN-7")
+            );
+            assert_eq!(
+                command.env.get(state::LANE_ATTEMPT_ENV).map(String::as_str),
+                Some("launch-session:KEN-1:probe")
             );
         }
     }
