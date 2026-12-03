@@ -141,6 +141,7 @@ class PresentationPost:
     ts: str
     channel: str
     permalink: str = ""
+    open: bool = True
 
 
 @dataclass
@@ -196,6 +197,7 @@ class State:
     threads: Dict[str, Thread] = field(default_factory=dict)
     by_envelope: Dict[str, str] = field(default_factory=dict)
     unknown: Dict[str, str] = field(default_factory=dict)
+    unknown_threads: Dict[str, str] = field(default_factory=dict)
     progress: Dict[str, Dict] = field(default_factory=dict)
     pending_files: Dict[str, str] = field(default_factory=dict)
     refused: Dict[str, str] = field(default_factory=dict)
@@ -220,6 +222,13 @@ class State:
             return None
         return max((env_id for env_id, post in thread.presentations.items() if float(post.ts) < float(reply_ts)),
                    key=lambda env_id: float(thread.presentations[env_id].ts), default=None)
+
+    def open_asks(self) -> List[str]:
+        return sorted(env_id for env_id, stamp in self.by_envelope.items()
+                      for thread in (self.threads[stamp],)
+                      if not thread.missing and
+                      (thread.presentations[env_id].open if env_id in thread.presentations
+                       else thread.envelope == env_id and thread.open))
 
     def apply(self, line: Dict) -> None:
         kind = line.get("t")
@@ -266,9 +275,12 @@ class State:
             parse_at(str(line["at"]))  # the age `compact` judges the line by
             if state in ("inflight", "unknown"):
                 self.unknown[env_id] = str(line["kind"])
+                if "thread" in line:
+                    self.unknown_threads[env_id] = str(line["thread"])
                 self.carried.add(env_id)
                 return
             self.unknown.pop(env_id, None)
+            self.unknown_threads.pop(env_id, None)
             if state == "retry":
                 self.carried.discard(env_id)
                 return
@@ -290,7 +302,7 @@ class State:
                 thread = self.threads.setdefault(thread_ts, Thread(ts=thread_ts, envelope="", kind="parent"))
                 thread.active = max(thread.active, parse_at(str(line["at"])))
                 thread.presentations[env_id] = PresentationPost(str(line["message_ts"]), str(line["channel"]),
-                                                               str(line.get("permalink", "")))
+                                                               str(line.get("permalink", "")), state == "open")
                 self.by_envelope[env_id] = thread_ts
                 return
             if thread_ts not in self.threads:
@@ -318,6 +330,8 @@ class State:
                 thread = self.threads[thread_ts]
                 if thread.envelope == env_id:
                     thread.open = False
+                if env_id in thread.presentations:
+                    thread.presentations[env_id].open = False
                 if line.get("reason") == "thread_not_found":
                     thread.open = False
                     thread.missing = True
@@ -370,15 +384,19 @@ def read_journal(root: Path) -> State:
 def presentation_root(permalink: str, channel: str, stamp: str) -> Optional[str]:
     try:
         url = urlsplit(permalink)
-        query = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
     except ValueError:
         return None
     if (url.scheme != "https" or not url.netloc.endswith((".slack.com", ".slack-gov.com"))
             or url.netloc != url.hostname or url.fragment
             or url.path != f"/archives/{channel}/p{stamp.replace('.', '')}"):
         return None
-    if not query:
+    # CPython 3.8 and 3.9 reject an empty query under strict parsing.
+    if not url.query:
         return stamp
+    try:
+        query = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
     root = query.get("thread_ts", [""])[0]
     if (query == {"thread_ts": [root], "cid": [channel]}
             and re.fullmatch(r"[0-9]+\.[0-9]{6}", root)

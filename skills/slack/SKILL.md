@@ -64,7 +64,7 @@ What each verb does, every setting, and every keyed line: `slack --help`.
 
 ## Owner asks
 
-The relay presents each admitted ask in one Slack thread. The owner can answer in that thread. A notice that references the bound ask follows it there, including a request to explain a bare close in Linear. The mailbox resolution marks the bound thread complete. If the existing Jarvis watch presents an overseer's ask through the home relay, its replies and follow-ups use the same binding.
+The relay presents each admitted ask in a Slack thread. The owner can answer there. A notice that references the bound ask follows it there, including a request to explain a bare close in Linear. A mailbox resolution closes the question. A delegated replacement can continue in the same thread, and the relay routes a reply to the latest question posted before it. [Journal parent pointers](schemas/journal.md#parent-pointers)
 
 The native `/asks` and App Home commands can both use Jarvis's `owner-asks render`. The renderer reads active and set-aside questions at one revision. App Home reads again on open. A reply to `/asks` is a snapshot.
 

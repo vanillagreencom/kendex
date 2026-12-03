@@ -619,7 +619,8 @@ def reader_generation(root: Path) -> int:
 
 
 class RootRelay:
-    def __init__(self, path: Path, settings: Settings, presence: Presence, api: Slack, clock: Callable[[], float]) -> None:
+    def __init__(self, path: Path, settings: Settings, presence: Presence, api: Slack, clock: Callable[[], float],
+                 bot_user: str = "") -> None:
         self.path = path
         self.settings = settings
         self.presence = presence
@@ -629,6 +630,7 @@ class RootRelay:
         # writes the new file only after the rename.
         self.replaced_session_file = ""
         self.api = api
+        self.bot_user = bot_user
         self.clock = clock
         self._mail: Optional[LaneMail] = None
         self.binding = read_binding(path)
@@ -1318,7 +1320,7 @@ class RootRelay:
         closures = {str(e["id"]): e for e in events
                     if e.get("box") == "to-lane" and e.get("mail_class") == "close"}
         closed = {e.get("re") for e in closures.values()}
-        closed.update(e.get("ref") for e in events if e.get("owner_followup") == "resolution")
+        closed.update(e.get("ref") for e in events if e.get("owner_followup") in ("resolution", "replacement"))
         # An owner answer leaves its ask open until the overseer closes it,
         # but the owner is no longer the one it waits on.
         answered = {e.get("re") for e in events
@@ -1335,6 +1337,8 @@ class RootRelay:
         owner_notices = {str(e["id"]): e for e in events
                          if e.get("box") == "to-overseer" and e.get("kind") == "notice"
                          and e.get("from") == "overseer" and e.get("to") == "owner"}
+        closed.update(e["ref"] for e in owner_notices.values() if e.get("ref")
+                      and (e.get("presentation") or {}).get("route"))
         # An unread follow-up keeps its parent eligible even if an earlier
         # hold already carried that parent as read by the Jarvis session.
         notice_parents = {e["ref"] for env_id, e in owner_notices.items()
@@ -1364,9 +1368,9 @@ class RootRelay:
                 if (re.fullmatch(r"jarvis-[0-9a-f]{64}", env_id) and presentation.get("presenter") == env_id
                         and env_id not in closed and env_id not in state.carried
                         and at_epoch(str(envelope["at"])) >= horizon):
-                    routed.append((envelope, "presentation", {}))
+                    routed.append((envelope, "presentation", owner_notices))
                 continue
-            if (envelope.get("owner_followup") == "resolution" and env_id not in state.resolutions
+            if (envelope.get("owner_followup") in ("resolution", "replacement") and env_id not in state.resolutions
                     and state.post_thread(str(envelope.get("ref"))) is not None):
                 routed.append((dict(envelope, re=envelope["ref"]), "resolution", {}))
             if envelope.get("kind") == "ask" and env_id not in closed and self.state.post_thread(env_id) is not None:
@@ -1468,7 +1472,7 @@ class RootRelay:
             elif route == "confirm":
                 self.confirm_presentation(envelope)
             elif route == "presentation":
-                self.post_presentation(envelope)
+                self.post_presentation(envelope, record)
             elif route == "owner-followup":
                 self.post_notice(envelope)
             elif route in ("notice", "reply"):
@@ -1497,7 +1501,8 @@ class RootRelay:
         anything else journals retry, fails this poll and leaves the envelope for the next."""
         # Slack documents that internal_error and fatal_error can follow a
         # successful chat.postMessage write, just like a lost response.
-        ambiguous = (kind in ("ask", "overdue", "presentation") and err.error in ("internal_error", "fatal_error")
+        ambiguous = (kind in ("ask", "overdue", "presentation", "replacement-notice")
+                     and err.error in ("internal_error", "fatal_error")
                      and err.value.startswith("chat.postMessage "))
         if not read and (err.key == "slack-response-lost" or ambiguous):
             self._out(envelope, kind, "unknown")
@@ -1578,7 +1583,8 @@ class RootRelay:
                     payload["issue_link"] = True
                 metadata = {"event_type": "kendex_owner_presentation", "event_payload": payload}
             for index in range(start, len(parts)):
-                self._out(envelope, kind, "inflight")
+                fields = {"thread": root} if kind == "presentation" and root else {}
+                self._out(envelope, kind, "inflight", **fields)
                 ts = str(self.api.post("chat.postMessage", channel=self.channel, thread_ts=root,
                                        metadata=metadata, **{body_arg: parts[index]})["ts"])
                 root = root or ts
@@ -1600,7 +1606,7 @@ class RootRelay:
         return root
 
     def reply_metadata(self) -> Optional[str]:
-        return "true" if "presentation" in self.state.unknown.values() else None
+        return "true" if any(kind in ("presentation", "replacement-notice") for kind in self.state.unknown.values()) else None
 
     def recover_presentation(self, message: Dict, bot_user: str) -> None:
         """Rebind an accepted post after a stop before its Slack stamp was saved."""
@@ -1619,6 +1625,8 @@ class RootRelay:
         if thread_ts != str(message["ts"]):
             if kind == "presentation":
                 self._out({"id": env_id, "at": at}, "notice", "open", thread=thread_ts, message_ts=message["ts"])
+            elif kind == "replacement-notice":
+                self._out({"id": env_id, "at": at}, "notice", "resolved", thread=thread_ts)
             return
         if kind in ("ask", "presentation"):
             envelope = {"id": env_id, "at": at}
@@ -1646,6 +1654,7 @@ class RootRelay:
         # relay has lost its journal. A refused read leaves the reply due.
         events = self.mail.events()
         closed = {e.get("re") for e in events if e["box"] == "to-lane" and e.get("mail_class") == "close"}
+        closed.update(e.get("ref") for e in events if e.get("owner_followup") in ("resolution", "replacement"))
         for envelope in events:
             if envelope["box"] != "to-overseer" or envelope.get("to") != "owner":
                 continue
@@ -1663,7 +1672,8 @@ class RootRelay:
             thread = self.state.threads.get(root)
             if root != ts:
                 if thread is None or envelope["id"] not in thread.presentations:
-                    self._out(envelope, "notice", "open", thread=root, message_ts=ts)
+                    state = "resolved" if envelope["id"] in closed else "open"
+                    self._out(envelope, "notice", state, thread=root, message_ts=ts)
                 continue
             if thread is None or thread.kind == "parent":
                 env_id = envelope["id"]
@@ -1706,7 +1716,8 @@ class RootRelay:
                                                  message_ts=replacement.ts)["permalink"]
                         if presentation_root(permalink, self.channel, replacement.ts) != thread:
                             raise Refusal("slack-api-failed", f"chat.getPermalink ts={replacement.ts} root={thread}")
-                        self._out(envelope, "notice", "open", thread=thread, message_ts=replacement.ts, permalink=permalink)
+                        state = "open" if replacement.open else "resolved"
+                        self._out(envelope, "notice", state, thread=thread, message_ts=replacement.ts, permalink=permalink)
                     self.mail.present(str(envelope["id"]), presentation["presenter"], permalink, replacement.ts)
                     return
                 if not bound.permalink:
@@ -1790,7 +1801,36 @@ class RootRelay:
             self._out(dict(envelope, id=overdue_id(str(envelope["id"]))), "overdue", "resolved", thread=ts)
         return True
 
-    def post_presentation(self, envelope: Dict) -> None:
+    def predecessor_thread(self, predecessor: str, notices: Dict[str, Dict]) -> Optional[str]:
+        seen = set()
+        while predecessor and predecessor not in seen:
+            seen.add(predecessor)
+            thread = self.state.post_thread(predecessor)
+            if thread:
+                return thread
+            previous = notices.get(predecessor)
+            if previous is None:
+                return None
+            if predecessor in self.state.unknown:
+                # An unknown write stays deduplicated even when a complete Slack read finds no post.
+                root = self.state.unknown_threads.get(predecessor)
+                method = "conversations.replies" if root else "conversations.history"
+                try:
+                    messages = list(self.api.paged(method, "messages", channel=self.channel, ts=root,
+                                                   oldest=str(at_epoch(previous["at"])), include_all_metadata="true"))
+                except Refusal as err:
+                    if not root or err.error != "thread_not_found":
+                        raise
+                    messages = []
+                for message in messages:
+                    self.recover_presentation(message, self.bot_user)
+            thread = self.state.post_thread(predecessor)
+            if thread:
+                return thread
+            predecessor = previous.get("ref")
+        return None
+
+    def post_presentation(self, envelope: Dict, notices: Dict[str, Dict]) -> None:
         question = dict(envelope["presentation"]["question"], id=envelope["id"], at=envelope["at"])
         label = "Task" if question.get("ask_type") == "task" else "Question"
         header = f"{mention(self.binding)} {label} from {question['from']}:"
@@ -1802,9 +1842,11 @@ class RootRelay:
             if saved:
                 self.confirm_presentation(envelope)
                 return
-        if predecessor in self.state.unknown:
+        try:
+            thread = self.predecessor_thread(predecessor, notices) if predecessor else None
+        except Refusal as err:
+            self.fail_post(err, envelope)
             return
-        thread = self.state.post_thread(predecessor) if predecessor else None
         if self._send(envelope, "presentation", pieces, thread, presentation=True, ask_post=(question, header),
                       notice_followup=thread is not None):
             self.confirm_presentation(envelope)
@@ -1864,8 +1906,10 @@ class RootRelay:
                 return
             notice("notice-parent-unavailable", f"id={envelope['id']} ref={ref}", file=sys.stderr)
         attach = str(envelope.get("attach") or "")
-        landed = self._send(envelope, "notice", envelope.get("text", ""), thread_ts, attach,
-                            notice_followup=followup or bool(envelope.get("owner_followup")))
+        replacement = envelope.get("owner_followup") == "replacement"
+        kind = "replacement-notice" if replacement else "notice"
+        landed = self._send(envelope, kind, envelope.get("text", ""), thread_ts, attach,
+                            notice_followup=followup or bool(envelope.get("owner_followup")), presentation=replacement)
         if landed is None:
             return
         if attach:
@@ -1941,7 +1985,7 @@ class RootRelay:
                 "unknown": sorted(self.state.unknown),
                 "refused": sorted(env_id for env_id, reason in self.state.refused.items()
                                   if reason != OVERDUE_HISTORY_UNKNOWN),
-                "open_asks": sorted(t.envelope for t in self.state.threads.values() if t.open),
+                "open_asks": self.state.open_asks(),
                 "calls_last_minute": self.api.calls_last_minute(),
                 "connection": connection,
                 "connection_since": since,
@@ -2027,7 +2071,7 @@ class Relay:
         root = None
         try:
             previous = self.by_channel.get(self.channels[path])
-            root = RootRelay(path, self.settings, load_presence(path), self.api, self.clock)
+            root = RootRelay(path, self.settings, load_presence(path), self.api, self.clock, self.bot_user)
             if previous is not None:
                 root.pending_live = previous.pending_live
             self.claim_channel(path, root.channel)

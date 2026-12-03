@@ -825,6 +825,7 @@ class Sources:
             status = self.presentation_status(target, root, ask_id, receipt, original.get("origin"))
             if receipt["presenter"] != presenter or status["delivery"] == "confirmed":
                 return {"v": 1, "kind": "already-presented", **status}
+        predecessor = self.replacement_parent(target, root, original)
         # A held ask goes to the owner as a copy in the home's own mailbox,
         # whose source_ref names this original's row, so the list shows one.
         held = {"sourceRef": encoded(ask_identity(destination, root, original))}
@@ -853,19 +854,36 @@ class Sources:
         if original.get("origin"):
             route["origin"] = original["origin"]
         notice = {"route": route, "question": original}
-        replacements = original.get("replaces") or []
-        if replacements:
-            mailbox, error = self.read_presentation_mailbox(target, root)
-            if error is not None:
-                raise error
-            predecessor = replacements[0]["id"]
-            close = mailbox["closes"].get(predecessor) if mailbox else None
-            if close and close.get("replaced_by") == ask_id:
-                previous = (mailbox["asks"].get(predecessor) or {}).get("presentation") or {}
-                if PRESENTATION_ID.fullmatch(previous.get("presenter", "")):
-                    notice["ref"] = previous["presenter"]
+        if predecessor:
+            notice["ref"] = predecessor
         self.mailbox(local, home, "present", ["--id", presenter, "--presenter", presenter], data=encoded(notice))
         return {"v": 1, "kind": "presented", **status}
+
+    def replacement_parent(self, target, root, original):
+        replaces = original.get("replaces") or []
+        if not replaces:
+            return None
+        mailbox, error = self.read_presentation_mailbox(target, root)
+        if error is not None:
+            raise error
+        if mailbox is None:
+            raise Unavailable("The replacement's originating mailbox could not be read.")
+        predecessor = replaces[0]["id"]
+        close = mailbox["closes"].get(predecessor)
+        if close and close.get("replaced_by") != original["id"]:
+            return None
+        earlier = {row["replaced_by"]: ask for ask, row in mailbox["closes"].items() if row.get("replaced_by")}
+        for ask in replacement_lineage(predecessor, earlier):
+            previous = mailbox["asks"].get(ask) or {}
+            receipt = previous.get("presentation") or {}
+            if PRESENTATION_ID.fullmatch(receipt.get("presenter", "")):
+                if close:
+                    return receipt["presenter"]
+                confirmed = receipt.get("thread_ts") or self.presentation_status(
+                    target, root, ask, receipt, previous.get("origin"))["delivery"] == "confirmed"
+                if confirmed:
+                    raise Unavailable("The replacement is waiting for the original ask to close.")
+        return None
 
     def presentation_status(self, target, root, ask_id, receipt, origin=None):
         presenter = receipt["presenter"]
@@ -902,7 +920,7 @@ class Sources:
                     and parent.get("author") == "bot" and reply.get("delivery_id") and not reply.get("owner_delivered")):
                 replies.append((notice, reply))
         queued = {notice for notice, _ in replies}
-        settled = {row["ref"] for row in outgoing if row.get("owner_followup") == "resolution"}
+        settled = {row["ref"] for row in outgoing if row.get("owner_followup") in ("resolution", "replacement")}
         pending = {key: presentation for key, presentation in originals.items()
                    if key in queued or (key not in settled and PRESENTATION_ID.fullmatch(key))}
         # Only the readers have the earlier cutoff. A verified mailbox can
@@ -1040,6 +1058,13 @@ class Sources:
                 unread.append({"id": notice, "cause": "The original owner mailbox could not be uniquely located."})
                 continue
             route = dict(route, destination=mailbox["destination"], root=mailbox["root"])
+            if close and close.get("replaced_by"):
+                following = {key: row.get("replaced_by") for key, row in mailbox["closes"].items()}
+                successors = list(replacement_lineage(close["replaced_by"], following))
+                terminal = mailbox["asks"].get(successors[-1]) or {}
+                close = dict(close, successors=successors, terminal_closed=successors[-1] in mailbox["closes"],
+                             terminal_presentation=terminal.get("presentation") or {},
+                             terminal_issue=((terminal.get("projection") or {}).get("binding") or {}).get("url"))
             resolved[notice] = (dict(presentation, route=route), ask, close)
         return resolved, unread
 
@@ -1095,8 +1120,10 @@ class Sources:
                     if kind != "resolution":
                         unconfirmed.append({"id": key, "cause": str(error)})
 
-        successor_keys = {presentation_route_key(dict(presentation["route"], ask=close["replaced_by"]))
-                          for presentation, _, close in notices.values() if close and close.get("replaced_by")}
+        successors = {key: [presentation_route_key(dict(presentation["route"], ask=ask))
+                            for ask in close["successors"]]
+                      for key, (presentation, _, close) in notices.items() if close and close.get("successors")}
+        successor_keys = {route for routes in successors.values() for route in routes}
         successor_rows, open_rows = [], []
         for row in outgoing:
             if row["id"] in notices and not notices[row["id"]][2]:
@@ -1110,15 +1137,23 @@ class Sources:
         for row in successor_rows:
             presentation = row["presentation"]
             binding = matching_thread(presentation, posted.get(row["id"]))
-            if binding:
-                replacements[presentation_route_key(presentation["route"])] = binding["url"]
+            replacements[presentation_route_key(presentation["route"])] = binding["url"] if binding else None
         for key, (presentation, ask, close) in notices.items():
             if not PRESENTATION_ID.fullmatch(key):
                 continue
             if close:
-                replacement = close.get("replaced_by")
-                route = presentation["route"]
-                url = replacements.get(presentation_route_key(dict(route, ask=replacement))) if replacement else None
+                routes = successors.get(key, [])
+                url = next((replacements[route] for route in routes if replacements.get(route)), None)
+                if routes and url is None:
+                    terminal = close["terminal_presentation"]
+                    route = presentation["route"]
+                    origin = route.get("origin") or [route["destination"], route["root"]]
+                    local_presenter = "jarvis-" + digest([origin, close["successors"][-1], home])
+                    other_presenter = (routes[-1] not in replacements and
+                                       terminal.get("presenter", local_presenter) != local_presenter)
+                    if close["terminal_closed"] or other_presenter:
+                        issue = close.get("terminal_issue")
+                        url = issue if http(issue) else ""
                 follow_up(key, presentation_outcomes(ask, close, presentation, url))
                 continue
             binding = matching_thread(presentation, posted.get(key))
@@ -1233,12 +1268,22 @@ def ready_replies(replies, pending, verified, refused):
     return ready, waiting
 
 
+def replacement_lineage(ask, links):
+    seen = set()
+    while ask and ask not in seen:
+        yield ask
+        seen.add(ask)
+        ask = links.get(ask)
+
+
 def presentation_outcomes(ask, close, presentation, replacement_url=None):
     if close:
         if not close.get("replaced_by"):
             yield "resolution", close["id"], "This ask is complete."
-        elif replacement_url:
-            yield "resolution", close["id"], f"This ask was replaced by [the new question]({replacement_url})."
+        elif replacement_url is not None:
+            text = (f"This ask was replaced by [the new question]({replacement_url})." if replacement_url
+                    else "This ask was replaced by a newer question.")
+            yield "replacement", close["id"], text
         return
     clarification = ask.get("clarification") or {}
     if clarification.get("delivery_id") and clarification.get("text"):

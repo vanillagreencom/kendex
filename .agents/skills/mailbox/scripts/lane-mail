@@ -2924,7 +2924,7 @@ lm_present_notice() {
     | {kind: "notice", at: ($now | todate), from: "overseer", to: "owner"} +
       (if .event != null then
         .event | select((.id | type) == "string" and (.id | test("\\A[0-9a-f]{64}\\z"))
-          and (.kind == "issue" or .kind == "clarification" or .kind == "resolution") and (.text | type) == "string")
+          and (.kind | IN("issue", "clarification", "resolution", "replacement")) and (.text | type) == "string")
         | {id: ($id + "-" + .id), ref: $id, text, owner_followup: .kind}
       else
         select((.route.destination | type) == "string" and (.route.root | type) == "string"

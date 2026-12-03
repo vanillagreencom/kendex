@@ -146,6 +146,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 **`out`, `state` = `inflight`**
 
 - Replay treats it as `unknown` until a later outcome line for the same id.
+- An in-thread replacement's in-flight record carries the requested `thread` for Slack readback.
 - An append failure sends nothing.
 - Compaction drops redundant settled pre-send lines; lone in-flight lines stay unknown.
 
@@ -163,6 +164,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 
 - `--status` shows it. It is never repeated.
 - An ask or presentation notice carries its envelope id in Slack message metadata. A history read, bot event or targeted read of a reply's parent can confirm the root. For a delegated replacement inside a thread, a bot event or thread read can confirm the reply. The relay reads the permalink for the confirmed message and records it in the mailbox.
+- A replacement follow-up carries its envelope id in metadata. A bot event or thread read can confirm its post. A successor still posts at channel top level when a complete Slack read finds no predecessor thread.
 - A replacement root for a deleted approval thread follows the same rule. The new binding replaces the confirmed permalink and keeps the original ask and presenter.
 
 **`out`, `state` = `retry`**
