@@ -186,6 +186,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    - Read the recorded enqueue order with `orch-runtime state get --fleet /launch_queue_age` for the age tie. If the field is absent, use the current `launch_queue` order. Put new entries behind existing entries with equal priority and waiter count.
    - The tracker sets membership. Write the ordered queue as [oversee-events.md § Keep the report's inputs current](../references/oversee-events.md#keep-the-reports-inputs-current) says.
    - When a holder releases a file, start its still-eligible waiters in this order as capacity permits. A fresh launch refusal holds that item while selection proceeds to the next.
+   - When the cap has room and every queued item meets a holder, judge each held item in the same pass. Where its change stays out of what the holder edits, narrow its Location to the paths it changes, or name the shared file in `in_scope` where the brief only appends to it ([lane-directive.md § Before anything is written](../references/lane-directive.md#before-anything-is-written)), and launch it beside the holder. An item that edits what the holder edits keeps waiting, with that as its reason.
    - Every heartbeat names each owed tracker item the queue lacks as an `owed` line ([oversee-events.md § Event kinds](../references/oversee-events.md#event-kinds), `heartbeat`).
 4. Launch only where the cap has room.
    - One oversee session runs per repository.
