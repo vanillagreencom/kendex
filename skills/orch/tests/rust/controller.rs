@@ -2796,6 +2796,174 @@ fn register_runner(server: &Server) -> Runner {
     runner
 }
 
+#[test]
+fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+
+    if !Command::new("hc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    struct Core {
+        root: std::path::PathBuf,
+    }
+    impl Core {
+        fn hc(&self, args: &[&str]) -> Output {
+            Command::new("hc")
+                .args(args)
+                .env("HOME", &self.root)
+                .env("XDG_CONFIG_HOME", self.root.join("config"))
+                .env("XDG_STATE_HOME", self.root.join("state"))
+                .env("XDG_RUNTIME_DIR", &self.root)
+                .env("HC_SOCKET", self.root.join("hc.sock"))
+                .env_remove("HC_TERMINAL_ID")
+                .env_remove("HC_TERMINAL_SOCKET")
+                .output()
+                .unwrap()
+        }
+        fn run(&self, args: &[&str]) -> Output {
+            let output = self.hc(args);
+            assert!(output.status.success(), "{}", stderr(&output));
+            output
+        }
+    }
+    impl Drop for Core {
+        fn drop(&mut self) {
+            let _ = self.hc(&["server", "stop"]);
+        }
+    }
+    let write_executable = |path: &Path, script: &str| {
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for start_row_first in [true, false] {
+        let parent = tempfile::tempdir().unwrap();
+        let server = Server::start(parent.path(), "fleet");
+        let runner = register_runner(&server);
+        let project = runner.state_dir().canonicalize().unwrap();
+        let hooks = project.join(".claude/hooks");
+        let dir = project.join("tmp/lane-mail/overseer");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Core {
+            root: parent.path().join("hc"),
+        };
+        let config = core.root.join("config/herdr-core");
+        let guard = core.root.join(".local/bin/agent-terminal-shell");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(guard.parent().unwrap()).unwrap();
+        write_executable(&guard, "#!/bin/sh\nexec sleep 30\n");
+        std::fs::write(
+            config.join("config.toml"),
+            format!("shell = {}\n", json!([guard])),
+        )
+        .unwrap();
+        core.run(&["server", "start"]);
+
+        let harness = project.join("claude");
+        let registration = project.join("registration.json");
+        let fleet = project.join("workflow-state-oversee.json");
+        let gate = project.join("run-heal");
+        let hook_payload = project.join("hook.json");
+        std::fs::write(
+            &hook_payload,
+            json!({"session_id":"native-herdr","cwd":project}).to_string(),
+        )
+        .unwrap();
+        if start_row_first {
+            let mut row = isolated();
+            runner.apply_env(&mut row);
+            let output = row
+                .env(agent_runtime::host::HERDR_TERMINAL_VAR, "managed-core/t7")
+                .env("HC_SOCKET", "/dev/null/herdr.sock")
+                .env("CLAUDE_PROJECT_DIR", &project)
+                .current_dir(&project)
+                .args([
+                    "turn-end",
+                    "--hook-dir",
+                    hooks.to_str().unwrap(),
+                    "row",
+                    "SessionStart",
+                ])
+                .stdin(std::fs::File::open(&hook_payload).unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", stderr(&output));
+            let rows =
+                agent_runtime::rows::managed_herdr_session_file(&dir, "managed-core/t7").unwrap();
+            assert!(matches!(
+                agent_runtime::rows::start_row(&rows),
+                agent_runtime::reading::Reading::Live(row) if row.session_id.as_deref() == Some("native-herdr")
+            ));
+            assert!(runner.fleet()["controller"].is_null());
+        }
+        let orch = binary();
+        let shell = |path: &Path| format!("'{}'", path.display());
+        let script = format!(
+            "#!/bin/bash\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload}\nexec sleep 30\n",
+            project = shell(&project),
+            home = shell(&project.join("home")),
+            harness = shell(&harness),
+            orch = shell(&orch),
+            hook_dir = shell(&hooks),
+            payload = shell(&hook_payload),
+            first = if start_row_first { "row" } else { ":" },
+            registration = shell(&registration),
+            gate = shell(&gate),
+        );
+        write_executable(&harness, &script);
+        let out = core.run(&[
+            "run",
+            "--json",
+            "--bg",
+            "--cwd",
+            project.to_str().unwrap(),
+            "--",
+            "/usr/bin/env",
+            &format!("CLAUDE_CONFIG_DIR={}", project.join("home").display()),
+            harness.to_str().unwrap(),
+        ]);
+        let terminal: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let address = terminal["address"].as_str().unwrap();
+        let registered = wait_reply(&registration, Duration::from_secs(10), || {
+            stderr(&core.hc(&["read", address]))
+        });
+        assert_eq!(registered["ok"], true, "{registered}");
+        assert_eq!(registered["result"]["terminal"], address);
+        let controller = || {
+            serde_json::from_slice::<Value>(&std::fs::read(&fleet).unwrap()).unwrap()["controller"]
+                .clone()
+        };
+        let before = controller();
+        assert_eq!(
+            before["session_id"],
+            if start_row_first {
+                json!("native-herdr")
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(before["herdr"]["terminal"]["address"], address);
+        std::fs::write(&gate, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while controller()["session_id"] != "native-herdr" {
+            assert!(
+                Instant::now() < deadline,
+                "native heal absent: {}\n{}",
+                controller(),
+                String::from_utf8_lossy(&core.run(&["read", address]).stdout)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(controller()["herdr"], before["herdr"]);
+        assert_eq!(controller()["generation"], before["generation"]);
+    }
+}
+
 /// `orch-runtime register --fleet ARGS` run as from `pane`.
 fn register(
     runner: &Runner,

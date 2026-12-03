@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::clock::SystemClock;
 use crate::harness::Harness;
@@ -474,6 +475,40 @@ pub const OVERSEER_DIR: &str = "tmp/lane-mail/overseer";
 pub fn session_file(dir: &Path, server: u32, pane: &str) -> PathBuf {
     let pane = pane.strip_prefix('%').unwrap_or(pane);
     dir.join(format!("session-{server}-{pane}.jsonl"))
+}
+
+/// A retained Herdr address can acquire a replacement program. The exact
+/// terminal and both process identities key a start row to its writer.
+pub fn herdr_session_file(dir: &Path, binding: &crate::host::HerdrController) -> PathBuf {
+    let bytes =
+        serde_json::to_vec(binding).expect("the terminal identity contains only strings and pids");
+    herdr_rows_path(dir, "session-hc-", &bytes)
+}
+
+/// A managed harness can write rows without reaching the core. Its
+/// inherited address locates data only; readers must prove the launch
+/// and the freshness of its rows outside the confinement boundary.
+pub fn managed_herdr_session_file(dir: &Path, address: &str) -> crate::Result<PathBuf> {
+    let (_, local) = address
+        .split_once('/')
+        .filter(|(core, _)| !core.is_empty())
+        .ok_or_else(|| crate::Error::refused("hc-address-invalid", &[]))?;
+    crate::host::HerdrAddress::try_from(local.to_owned())?;
+    Ok(herdr_rows_path(
+        dir,
+        "session-hc-managed-",
+        address.as_bytes(),
+    ))
+}
+
+fn herdr_rows_path(dir: &Path, prefix: &str, bytes: &[u8]) -> PathBuf {
+    use std::fmt::Write as _;
+    let mut name = prefix.to_owned();
+    for byte in Sha256::digest(bytes) {
+        write!(&mut name, "{byte:02x}").expect("writing to a string does not fail");
+    }
+    name.push_str(".jsonl");
+    dir.join(name)
 }
 
 /// What a session's harness stated at its start, from its rows file's last

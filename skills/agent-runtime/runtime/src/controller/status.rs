@@ -182,6 +182,9 @@ fn caller_start(overseer: &Overseer, caller: &CallerKey) -> Option<u64> {
 /// either way.
 fn live(overseer: &Overseer, settings: &EngineSettings, named: Option<&Path>) -> Result<bool> {
     let unreadable = |cause: &str| Error::refused("controller-unreadable", &[("cause", cause)]);
+    if let Some(binding) = overseer.herdr()? {
+        return binding.live().map_err(|error| unreadable(error.key()));
+    }
     if let Some(identity) = predecessor_identity(overseer) {
         return match process::still_runs(&identity) {
             Reading::Live(_) => Ok(true),

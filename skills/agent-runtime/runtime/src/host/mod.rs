@@ -33,6 +33,8 @@ mod herdr {
     pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
     pub const MANAGED_VAR: &str = "AGENT_RUNTIME_MANAGED";
     pub const TERMINAL_VAR: &str = "AGENT_RUNTIME_TERMINAL";
+    const LAUNCH_LABEL: &str = "kendex.launch";
+    const ADOPTED_VALUE: &str = "1";
     pub(crate) const RECEIPT_ARG0: &str = "kendex-launch-receipt";
 
     /// Herdr documents the core id as permanent until its state is wiped.
@@ -47,6 +49,15 @@ mod herdr {
     pub struct TerminalRef {
         pub core: Core,
         pub address: Address,
+    }
+
+    /// The terminal's original program and its adopted foreground are
+    /// separate: a manually launched harness can run under a shell.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ControllerTerminal {
+        pub terminal: TerminalRef,
+        pub original: Identity,
+        pub foreground: Identity,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +202,58 @@ mod herdr {
     }
 
     impl TerminalRef {
+        pub fn local(address: Address) -> Result<Self> {
+            Ok(Self {
+                core: Core::local()?,
+                address,
+            })
+        }
+
+        /// Resolve the caller's address only on the socket Herdr handed
+        /// to that terminal. An inherited selector for another core cannot
+        /// make a terminal with a coincidentally equal address the caller.
+        pub fn caller() -> Result<Option<Self>> {
+            match (
+                std::env::var_os("HC_TERMINAL_ID"),
+                std::env::var_os("HC_TERMINAL_SOCKET"),
+            ) {
+                (None, None) => Ok(None),
+                (Some(address), Some(socket))
+                    if Path::new(&socket).is_absolute()
+                        && std::env::var_os("HC_SOCKET")
+                            .is_none_or(|selected| selected == socket) =>
+                {
+                    let address = address
+                        .into_string()
+                        .map_err(|_| Error::refused("hc-address-invalid", &[]))?;
+                    Self::local(Address::try_from(address)?).map(Some)
+                }
+                _ => Err(Error::refused("hc-caller-unproved", &[])),
+            }
+        }
+
+        pub(crate) fn controller_candidate(
+            &self,
+            foreground: impl FnOnce(u32) -> Result<Identity>,
+        ) -> Result<ControllerTerminal> {
+            with_connection(Some(&self.core), |rpc, _| {
+                let detail = self.detail_on(rpc)?;
+                let pid = detail
+                    .pid
+                    .filter(|pid| detail.program(*pid) == Program::Live)
+                    .ok_or_else(|| Error::refused("hc-program-mismatch", &[]))?;
+                let original = live_identity(process::identity(pid), "hc-program-mismatch")?;
+                let foreground = foreground(pid)?;
+                let binding = ControllerTerminal {
+                    terminal: self.clone(),
+                    original,
+                    foreground,
+                };
+                binding.require_foreground(rpc)?;
+                Ok(binding)
+            })
+        }
+
         /// Recover a live original program. A kept terminal's replacement
         /// uses the configured guard alone and no longer carries our argv.
         pub fn launch_identity(&self, attempt: &str) -> Result<Identity> {
@@ -236,16 +299,29 @@ mod herdr {
         /// Recheck the guard and both recorded identities beside the write.
         /// The engine may queue an accepted send, so only its guarded entry
         /// can prevent a subsequent replacement from reading that input.
-        pub fn send(&self, original: &Identity, foreground: &Identity, text: &str) -> Result<()> {
+        pub fn send(
+            &self,
+            original: &Identity,
+            foreground: &Identity,
+            adopted: bool,
+            text: &str,
+        ) -> Result<()> {
             self.input(
                 original,
                 foreground,
+                adopted,
                 "terminal.send",
                 |address| json!({"terminal": address, "text": text, "force": false}),
             )
         }
 
-        pub fn press(&self, original: &Identity, foreground: &Identity, key: &str) -> Result<()> {
+        pub fn press(
+            &self,
+            original: &Identity,
+            foreground: &Identity,
+            adopted: bool,
+            key: &str,
+        ) -> Result<()> {
             let key = match key {
                 "Enter" => "enter",
                 "Up" => "up",
@@ -257,6 +333,7 @@ mod herdr {
             self.input(
                 original,
                 foreground,
+                adopted,
                 "terminal.keys",
                 |address| json!({"terminal": address, "keys": [key]}),
             )
@@ -266,6 +343,7 @@ mod herdr {
             &self,
             original: &Identity,
             foreground: &Identity,
+            adopted: bool,
             method: &'static str,
             params: impl FnOnce(&Address) -> Value,
         ) -> Result<()> {
@@ -276,24 +354,22 @@ mod herdr {
             }
             with_connection(Some(&self.core), |rpc, core| {
                 guarded_entry(rpc, &core)?;
-                self.require_live(rpc, original)?;
-                let reading =
-                    crate::observe::foreground(original.pid, &|_| false, Some(foreground));
-                if !matches!(reading, crate::observe::ProcessReading::Harness { identity } if identity == *foreground)
-                {
-                    return Err(Error::refused("hc-foreground-mismatch", &[]));
+                let detail = self.require_live(rpc, original)?;
+                if adopted {
+                    require_label(&detail)?;
                 }
+                require_foreground(original, foreground)?;
                 let _: Sent = rpc.call(method, params(&self.address))?;
                 Ok(())
             })
         }
 
-        fn require_live(&self, rpc: &mut Rpc, original: &Identity) -> Result<()> {
+        fn require_live(&self, rpc: &mut Rpc, original: &Identity) -> Result<Detail> {
             let detail = self.detail_on(rpc)?;
             if detail.program(original.pid) == Program::Live
                 && matches!(process::still_runs(original), Reading::Live(_))
             {
-                Ok(())
+                Ok(detail)
             } else {
                 Err(Error::refused("hc-program-mismatch", &[]))
             }
@@ -328,6 +404,107 @@ mod herdr {
                     rpc.call("terminal.read", json!({"terminal": self.address}))?;
                 Ok(screen.text)
             })
+        }
+    }
+
+    impl ControllerTerminal {
+        fn require_foreground(&self, rpc: &mut Rpc) -> Result<Detail> {
+            let detail = self.terminal.require_live(rpc, &self.original)?;
+            require_foreground(&self.original, &self.foreground)?;
+            Ok(detail)
+        }
+
+        /// Label only after checking the configured recovery entry and
+        /// both identities. A separate get, after the write, supplies the
+        /// binding proof. An interrupted adoption can retry the same label.
+        pub(crate) fn label_for_adoption(&self) -> Result<()> {
+            with_connection(Some(&self.terminal.core), |rpc, core| {
+                guarded_entry(rpc, &core)?;
+                self.require_foreground(rpc)?;
+                let _: Detail = rpc.call(
+                    "terminal.label",
+                    json!({
+                        "terminal": self.terminal.address,
+                        "labels": { LAUNCH_LABEL: ADOPTED_VALUE }
+                    }),
+                )?;
+                require_label(&self.require_foreground(rpc)?)
+            })
+        }
+
+        /// Whether the same adopted process still holds this guarded
+        /// terminal. Loss is terminal; an unavailable proof is unread.
+        pub fn live(&self) -> Result<bool> {
+            with_connection(Some(&self.terminal.core), |rpc, core| {
+                let detail = match self.terminal.detail_on(rpc) {
+                    Ok(detail) => detail,
+                    Err(error) if error.key() == "hc-terminal-not-found" => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                match detail.program(self.original.pid) {
+                    Program::Exited { .. } | Program::Stopped | Program::Lost => return Ok(false),
+                    Program::Unreadable => {
+                        return Err(Error::refused("hc-program-unreadable", &[]));
+                    }
+                    Program::Live => {}
+                }
+                for identity in [&self.original, &self.foreground] {
+                    match process::still_runs(identity) {
+                        Reading::Gone => return Ok(false),
+                        Reading::Unreadable { cause } => {
+                            return Err(Error::refused(
+                                "hc-program-unreadable",
+                                &[("cause", cause)],
+                            ));
+                        }
+                        Reading::Live(_) => {}
+                    }
+                }
+                guarded_entry(rpc, &core)?;
+                require_label(&detail)?;
+                Ok(true)
+            })
+        }
+    }
+
+    fn live_identity(reading: Reading<Identity>, gone: &'static str) -> Result<Identity> {
+        match reading {
+            Reading::Live(identity) => Ok(identity),
+            Reading::Gone => Err(Error::refused(gone, &[])),
+            Reading::Unreadable { cause } => {
+                Err(Error::refused("hc-program-unreadable", &[("cause", cause)]))
+            }
+        }
+    }
+
+    fn require_foreground(original: &Identity, foreground: &Identity) -> Result<()> {
+        use crate::observe::ProcessReading;
+        live_identity(process::still_runs(foreground), "hc-foreground-mismatch")?;
+        let reading = crate::observe::foreground(original.pid, &|_| false, Some(foreground));
+        match reading {
+            ProcessReading::Harness { identity } if identity == *foreground => Ok(()),
+            ProcessReading::Unread { cause } => {
+                Err(Error::refused("hc-program-unreadable", &[("cause", cause)]))
+            }
+            ProcessReading::Harness { .. }
+            | ProcessReading::ShellsOnly
+            | ProcessReading::HarnessUp
+            | ProcessReading::ForegroundShell { .. }
+            | ProcessReading::ForegroundOther { .. } => {
+                Err(Error::refused("hc-foreground-mismatch", &[]))
+            }
+        }
+    }
+
+    fn require_label(detail: &Detail) -> Result<()> {
+        if detail
+            .labels
+            .get(LAUNCH_LABEL)
+            .is_some_and(|value| value == ADOPTED_VALUE)
+        {
+            Ok(())
+        } else {
+            Err(Error::refused("hc-adoption-label-missing", &[]))
         }
     }
 
@@ -394,9 +571,10 @@ mod herdr {
         }
         let file = config.join("herdr-core/config.toml");
         let text = std::fs::read_to_string(file).map_err(|error| {
-            entry_refusal(match error.kind() {
-                io::ErrorKind::NotFound => "hc-entry-missing",
-                _ => "hc-entry-unreadable",
+            entry_refusal(if error.kind() == io::ErrorKind::NotFound {
+                "hc-entry-missing"
+            } else {
+                "hc-entry-unreadable"
             })
         })?;
         let Config { shell } =
@@ -799,10 +977,10 @@ mod herdr {
 
 pub(crate) use herdr::RECEIPT_ARG0 as HERDR_RECEIPT_ARG0;
 pub use herdr::{
-    Address as HerdrAddress, Core as HerdrCore, Detail as HerdrDetail,
-    Foreground as HerdrForeground, MANAGED_VAR as HERDR_MANAGED_VAR, Program as HerdrProgram,
-    READ_TIMEOUT as HERDR_READ_TIMEOUT, TERMINAL_VAR as HERDR_TERMINAL_VAR,
-    TerminalRef as HerdrTerminal,
+    Address as HerdrAddress, ControllerTerminal as HerdrController, Core as HerdrCore,
+    Detail as HerdrDetail, Foreground as HerdrForeground, MANAGED_VAR as HERDR_MANAGED_VAR,
+    Program as HerdrProgram, READ_TIMEOUT as HERDR_READ_TIMEOUT,
+    TERMINAL_VAR as HERDR_TERMINAL_VAR, TerminalRef as HerdrTerminal,
 };
 
 #[cfg(test)]
@@ -1653,7 +1831,13 @@ fn start_hc_connect() -> Result<(HcConnect, std::os::unix::net::UnixStream)> {
     let (local, relay) = UnixStream::pair().map_err(start_failed)?;
     let input = OwnedFd::from(relay.try_clone().map_err(start_failed)?);
     let output = OwnedFd::from(relay);
-    let child = Command::new(CALLER.program)
+    let mut command = Command::new(CALLER.program);
+    if std::env::var_os("HC_SOCKET").is_none()
+        && let Some(socket) = std::env::var_os("HC_TERMINAL_SOCKET")
+    {
+        command.env("HC_SOCKET", socket);
+    }
+    let child = command
         .arg(CALLER.operation)
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output))

@@ -45,7 +45,7 @@ use agent_runtime::trust;
 const RECORD_VERSION: u64 = 2;
 // scripts/lib/key.sh also reads this declaration. Change it when the
 // controller status command, record shape or identity proof is incompatible.
-const READ_COMPATIBILITY: &str = "1";
+const READ_COMPATIBILITY: &str = "2";
 
 #[derive(Parser)]
 #[command(
@@ -136,6 +136,12 @@ enum Verb {
     Deliver {
         #[arg(long, conflicts_with = "harness")]
         record: Option<PathBuf>,
+        /// The fleet record containing an adopted Herdr controller.
+        #[arg(long, requires = "controller_generation", conflicts_with_all = ["harness", "record"])]
+        controller_record: Option<PathBuf>,
+        /// The controller generation that this delivery targets.
+        #[arg(long, requires = "controller_record")]
+        controller_generation: Option<u64>,
         /// The text to type or match, from a file.
         #[arg(long, conflicts_with = "line")]
         file: Option<PathBuf>,
@@ -460,6 +466,7 @@ enum ControllerOp {
     /// Record the controller a person opened by hand in the caller's own
     /// pane, or the pane `--pane` names (on `--socket`, else the caller's own
     /// server) running `--harness`, or the pane an adoption request names.
+    #[command(group(clap::ArgGroup::new("adopt_target").args(["pane", "terminal"])))]
     Adopt {
         #[arg(long)]
         record: PathBuf,
@@ -467,10 +474,13 @@ enum ControllerOp {
         /// environment do not say.
         #[arg(long, conflicts_with = "request")]
         account: Option<String>,
-        #[arg(long, conflicts_with = "pane")]
+        #[arg(long, conflicts_with_all = ["pane", "terminal"])]
         request: Option<PathBuf>,
         #[arg(long, requires = "harness")]
         pane: Option<String>,
+        /// The canonical local id of a terminal on the selected Herdr core.
+        #[arg(long, requires = "harness")]
+        terminal: Option<String>,
         #[command(flatten)]
         named: AdoptArgs,
     },
@@ -612,26 +622,32 @@ struct AdoptArgs {
     /// out.
     #[arg(long, requires = "pane")]
     socket: Option<PathBuf>,
-    #[arg(long, requires = "pane")]
+    #[arg(long, requires = "adopt_target")]
     harness: Option<String>,
     /// The harness's native session id.
-    #[arg(long, requires = "pane")]
+    #[arg(long, requires = "adopt_target")]
     session_id: Option<String>,
-    #[arg(long, requires = "pane")]
+    #[arg(long, requires = "adopt_target")]
     home: Option<String>,
-    #[arg(long, requires = "pane")]
+    #[arg(long, requires = "adopt_target")]
     model: Option<String>,
-    #[arg(long, requires = "pane")]
+    #[arg(long, requires = "adopt_target")]
     effort: Option<String>,
-    #[arg(long, requires = "pane")]
+    #[arg(long, requires = "adopt_target")]
     cwd: Option<String>,
 }
 
 impl AdoptArgs {
     /// The adoption request the flags name for `pane`.
-    fn request(self, pane: String, account: Option<String>) -> controller::AdoptController {
+    fn request(
+        self,
+        pane: String,
+        terminal: Option<host::HerdrAddress>,
+        account: Option<String>,
+    ) -> controller::AdoptController {
         controller::AdoptController {
             pane,
+            terminal,
             socket: self.socket,
             harness: self.harness.unwrap_or_default(),
             session_id: self.session_id,
@@ -2205,6 +2221,7 @@ struct Session {
     pane: RecordedTarget,
     recorded: Option<Identity>,
     file: SessionFile,
+    adopted: bool,
 }
 
 /// The session a launch record names, inspected once and healed as
@@ -2231,6 +2248,65 @@ fn recorded_session(path: &Path) -> Result<(Session, Judged)> {
             pane: rec.pane,
             recorded: rec.fields.harness_process,
             file,
+            adopted: false,
+        },
+        judged,
+    ))
+}
+
+fn controller_session(path: &Path, generation: u64) -> Result<(Session, Judged)> {
+    let view = agent_runtime::effects::fleet_view(path)?;
+    let controller = view.overseer.ok_or_else(|| Error::OverseerMissing {
+        path: path.to_path_buf(),
+    })?;
+    if controller.generation != Some(generation)
+        || controller
+            .extra
+            .get("off")
+            .is_some_and(|value| !value.is_null())
+        || view
+            .intents
+            .iter()
+            .any(|intent| intent.open() && intent.op.on_controller())
+    {
+        return Err(Error::refused("hc-adoption-binding-moved", &[]));
+    }
+    let binding = controller
+        .herdr()?
+        .ok_or_else(|| Error::refused("hc-adoption-binding-missing", &[]))?;
+    if !binding.live()? {
+        return Err(Error::refused("hc-program-mismatch", &[]));
+    }
+    let word = |field| controller.extra.get(field).and_then(Value::as_str);
+    let harness = Harness::named(word("harness").unwrap_or_default())?;
+    let file = match (controller.session_id, word("cwd")) {
+        (Some(id), Some(cwd)) if !id.is_empty() && !cwd.is_empty() => SessionFile::ById {
+            home: word("home")
+                .map(PathBuf::from)
+                .or_else(|| session::default_home(harness)),
+            cwd: PathBuf::from(cwd),
+            id,
+        },
+        _ => SessionFile::Unbound,
+    };
+    let judged = judge_herdr(
+        harness,
+        &|_| false,
+        &binding.terminal,
+        &binding.original,
+        Some(&binding.foreground),
+    );
+    Ok((
+        Session {
+            harness,
+            program: None,
+            pane: RecordedTarget::Herdr {
+                terminal: binding.terminal,
+                original: binding.original,
+            },
+            recorded: Some(binding.foreground),
+            file,
+            adopted: true,
         },
         judged,
     ))
@@ -2302,6 +2378,7 @@ fn paste_was_unsent(error: &Error) -> bool {
             | "hc-input-unsent"
             | "hc-program-mismatch"
             | "hc-foreground-mismatch"
+            | "hc-adoption-label-missing"
             | "hc-core-mismatch"
             | "hc-address-mismatch"
             | "hc-terminal-not-found"
@@ -2418,7 +2495,7 @@ fn deliver(
             let Some(ProcessReading::Harness { identity }) = &judged.reading else {
                 return Err(Error::refused("hc-foreground-mismatch", &[]));
             };
-            terminal.send(original, identity, text)
+            terminal.send(original, identity, session.adopted, text)
         }
     };
     let mut pending = None;
@@ -2654,7 +2731,7 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
             let ProcessReading::Harness { identity } = reading else {
                 unreachable!("foreground was judged above")
             };
-            terminal.press(original, &identity, key)
+            terminal.press(original, &identity, session.adopted, key)
         }
     }
     .map_err(|e| Error::refused("key-unsent", &[("pane", pane_id), ("cause", e.key())]))?;
@@ -3048,6 +3125,8 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
         }
         Verb::Deliver {
             record: record_path,
+            controller_record,
+            controller_generation,
             file,
             line,
             line_digest,
@@ -3088,80 +3167,88 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 }
                 (Some(_), Some(_)) => unreachable!("clap refuses --file with --line"),
             };
-            let (session, judged) = match (record_path, harness) {
-                (Some(path), None) => recorded_session(&path)?,
-                (None, Some(name)) => {
-                    let harness = Harness::named(&name)?;
-                    let (Some(socket), Some(server_pid), Some(pane), Some(cwd)) =
-                        (socket, server_pid, pane, cwd)
-                    else {
-                        unreachable!("clap requires the pane and session facts with --harness")
-                    };
-                    let recorded = match (pid, start) {
-                        (Some(pid), Some(start)) => Some(Identity { pid, start }),
-                        (None, _) => None,
-                        (Some(_), None) => unreachable!("clap requires --start with --pid"),
-                    };
-                    let server = match server_start {
-                        Some(start) => host::Server {
-                            socket,
-                            pid: server_pid,
-                            start,
-                        },
-                        None => {
-                            let live = host::recorded_server(&socket, server_pid.into())?;
-                            if live.pid != server_pid {
-                                return Err(Error::refused(
-                                    "server-unmatched",
-                                    &[
-                                        ("socket", &socket.display().to_string()),
-                                        ("recorded", &server_pid.to_string()),
-                                        ("live", &live.pid.to_string()),
-                                    ],
-                                ));
+            let (session, judged) = if let Some(path) = controller_record {
+                controller_session(
+                    &path,
+                    controller_generation.expect("clap requires a generation"),
+                )?
+            } else {
+                match (record_path, harness) {
+                    (Some(path), None) => recorded_session(&path)?,
+                    (None, Some(name)) => {
+                        let harness = Harness::named(&name)?;
+                        let (Some(socket), Some(server_pid), Some(pane), Some(cwd)) =
+                            (socket, server_pid, pane, cwd)
+                        else {
+                            unreachable!("clap requires the pane and session facts with --harness")
+                        };
+                        let recorded = match (pid, start) {
+                            (Some(pid), Some(start)) => Some(Identity { pid, start }),
+                            (None, _) => None,
+                            (Some(_), None) => unreachable!("clap requires --start with --pid"),
+                        };
+                        let server = match server_start {
+                            Some(start) => host::Server {
+                                socket,
+                                pid: server_pid,
+                                start,
+                            },
+                            None => {
+                                let live = host::recorded_server(&socket, server_pid.into())?;
+                                if live.pid != server_pid {
+                                    return Err(Error::refused(
+                                        "server-unmatched",
+                                        &[
+                                            ("socket", &socket.display().to_string()),
+                                            ("recorded", &server_pid.to_string()),
+                                            ("live", &live.pid.to_string()),
+                                        ],
+                                    ));
+                                }
+                                live
                             }
-                            live
-                        }
-                    };
-                    let pane = host::Pane {
-                        server,
-                        id: pane,
-                        window: String::new(),
-                        session: String::new(),
-                    };
-                    let file = match (transport, session_id) {
-                        (true, _) => SessionFile::Transport,
-                        (false, Some(id)) => SessionFile::ById {
-                            home: home.or_else(|| session::default_home(harness)),
-                            cwd,
-                            id,
-                        },
-                        (false, None) => SessionFile::Unbound,
-                    };
-                    let session = Session {
-                        harness,
-                        program,
-                        pane: RecordedTarget::Tmux(pane.clone()),
-                        recorded,
-                        file,
-                    };
-                    let owns = |name: &str| {
-                        session
-                            .harness
-                            .owns_process_of(session.program.as_deref(), name)
-                    };
-                    let judged = judge_pane(
-                        session.harness,
-                        &owns,
-                        &pane,
-                        session.recorded.as_ref(),
-                        account_room.then_some(true),
-                        transport,
-                    )?;
-                    (session, judged)
+                        };
+                        let pane = host::Pane {
+                            server,
+                            id: pane,
+                            window: String::new(),
+                            session: String::new(),
+                        };
+                        let file = match (transport, session_id) {
+                            (true, _) => SessionFile::Transport,
+                            (false, Some(id)) => SessionFile::ById {
+                                home: home.or_else(|| session::default_home(harness)),
+                                cwd,
+                                id,
+                            },
+                            (false, None) => SessionFile::Unbound,
+                        };
+                        let session = Session {
+                            harness,
+                            program,
+                            pane: RecordedTarget::Tmux(pane.clone()),
+                            recorded,
+                            file,
+                            adopted: false,
+                        };
+                        let owns = |name: &str| {
+                            session
+                                .harness
+                                .owns_process_of(session.program.as_deref(), name)
+                        };
+                        let judged = judge_pane(
+                            session.harness,
+                            &owns,
+                            &pane,
+                            session.recorded.as_ref(),
+                            account_room.then_some(true),
+                            transport,
+                        )?;
+                        (session, judged)
+                    }
+                    (None, None) => return Err(Error::refused("deliver-session-missing", &[])),
+                    (Some(_), Some(_)) => unreachable!("clap refuses --record with --harness"),
                 }
-                (None, None) => return Err(Error::refused("deliver-session-missing", &[])),
-                (Some(_), Some(_)) => unreachable!("clap refuses --record with --harness"),
             };
             if let Some(key) = key {
                 return Ok(
@@ -3731,12 +3818,18 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             account,
             request,
             pane,
+            terminal,
             named,
         } => {
-            let r: controller::AdoptController = match (request, pane) {
-                (Some(request), _) => request_file(&request)?,
-                (None, Some(pane)) => named.request(pane, account),
-                (None, None) => {
+            let r: controller::AdoptController = match (request, pane, terminal) {
+                (Some(request), _, _) => request_file(&request)?,
+                (None, Some(pane), _) => named.request(pane, None, account),
+                (None, None, Some(terminal)) => named.request(
+                    String::new(),
+                    Some(host::HerdrAddress::try_from(terminal)?),
+                    account,
+                ),
+                (None, None, None) => {
                     return Ok(agent_runtime::effects::register_controller(
                         &record,
                         account.as_deref(),

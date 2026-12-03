@@ -736,6 +736,11 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
 /// The overseer as a target: the session record's pane, server, harness
 /// identity, home and directory, as the launchers wrote them, on `socket`.
 fn overseer_target(overseer: &Overseer, socket: &Path) -> Option<Target> {
+    // The wake ledger still keys its receipt to a tmux pane and server.
+    // An adopted Herdr controller can take an explicit recorded delivery.
+    if !matches!(overseer.herdr(), Ok(None)) {
+        return None;
+    }
     let extra = &overseer.extra;
     let text = |key: &str| extra.get(key).and_then(Value::as_str);
     let harness = Harness::parse(text("harness")?)?;
