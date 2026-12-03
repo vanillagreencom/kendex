@@ -434,6 +434,41 @@ class OwnerUnanswered(MailWorld):
         since = datetime.datetime.fromtimestamp(self.base - 20, datetime.timezone.utc)
         self.assertEqual(self.check("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")), [file_text])
 
+    def test_a_final_followup_uses_the_progress_boundary_when_present(self):
+        plain = self.env
+        file_at = -60
+        cases = (("C1", None, False), ("C2", -40, False), ("C3", -80, True))
+        followups, delivered_files, open_files = [], [], []
+        for channel, progress_at, file_stays_open in cases:
+            self.env = self.clocked(-120)
+            caption = self.owner("caption", "--directive", "--delivery-id", channel + ":1000.0")
+            self.env = self.clocked(-100)
+            notice = self.mail(self.home, "notice", "first reply for " + channel, "--to", "owner", "--ref", caption)
+            file_text = str(self.home / ("tmp/slack/files/F-%s.png" % channel))
+            deliveries = [(file_at, False)]
+            if progress_at is not None:
+                deliveries.append((progress_at, True))
+            for offset, send_progress in sorted(deliveries):
+                self.env = self.clocked(offset)
+                if send_progress:
+                    notice = self.mail(self.home, "notice", "checking the file for " + channel,
+                                       "--to", "owner", "--ref", notice, "--progress")
+                else:
+                    self.owner(file_text, "--directive", "--delivery-id", channel + ":1015.0")
+            followups.append((channel, notice))
+            delivered_files.append(file_text)
+            if file_stays_open:
+                open_files.append(file_text)
+
+        self.env = self.clocked(-10)
+        self.threaded("owner correction", "C1:1000.0", "C1:1035.0")
+        self.assertEqual(self.check("--root", self.home), delivered_files + ["owner correction"])
+        self.env = self.clocked(0)
+        for channel, notice in followups:
+            self.mail(self.home, "notice", "final follow-up for " + channel, "--to", "owner", "--ref", notice)
+        self.env = plain
+        self.assertEqual(self.check("--root", self.home), open_files + ["owner correction"])
+
     def test_a_final_notice_settles_an_ask_answer_acknowledged_by_progress(self):
         plain, self.env = self.env, self.clocked(-30 * 60 * 60)
         ask = self.mail(self.home, "ask", "question", "--to", "owner", "--options", "yes,no",
