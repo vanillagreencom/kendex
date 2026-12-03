@@ -43,12 +43,14 @@ import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, extensionApi, g
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { primeConnectorServers } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
+import { confinedTranscriptGrant, TRANSCRIPT_GRANT_MESSAGE } from "./transcript-project.js";
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
 import { RATE_LIMIT_TOKEN, formatResetTimestamp } from "./rate-limit.js";
 import { mapToolArgs } from "./tool-mapping.js";
 import { finalizeCurrentStream, finalizeToolUseTurnFromMcpInvocation, scheduleToolUseTurnEnd, updateTurnOutputModel } from "./assistant-stream.js";
 import {
 	accountSessionScope,
+	claudeDirForProfile,
 	classifyClaudeFailure,
 	CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL,
 	rateLimitResetFromInfo,
@@ -686,7 +688,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 
 	// DEBUG: trace followUp message triggering
 	const lastMsgRole = context.messages[context.messages.length - 1]?.role;
-	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
+	let cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
 	debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
 
 	// --- Tool result delivery ---
@@ -947,6 +949,15 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	const isReentrant = ctx().activeQuery !== null;
 	if (isReentrant) pushContext();
 	debug(`provider: fresh query setup, isReentrant=${isReentrant}, stackDepth=${stackDepth()}`);
+	const failFreshQuery = (error: AssistantMessage): AssistantMessageEventStream => {
+		if (isReentrant) popContext();
+		queueMicrotask(() => {
+			stream.push({ type: "error", reason: "error", error });
+			stream.end();
+			releaseEphemeralLane();
+		});
+		return stream;
+	};
 
 	// 2. Fresh child context — constructor already gave us clean Maps and empty
 	//    arrays. For a reused top-level context, clear explicitly.
@@ -1022,16 +1033,12 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 					status: "rejected",
 				});
 			}
-			const errorOutput = ctx().turnOutput!;
-			if (isReentrant) popContext();
-			queueMicrotask(() => {
-				stream.push({ type: "error", reason: "error", error: errorOutput });
-				stream.end();
-				releaseEphemeralLane();
-			});
-			return stream;
+			return failFreshQuery(ctx().turnOutput!);
 		}
 	}
+	const grant = confinedTranscriptGrant(cwd, account && (account.configDir || claudeDirForProfile({})));
+	if (grant === null) return failFreshQuery(failedTurnOutput(model, "error", TRANSCRIPT_GRANT_MESSAGE));
+	if (grant) cwd = grant.checkout;
 	const queryModel = account?.modelId && account.modelId !== model.id
 		? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) }
 		: model;
@@ -1094,7 +1101,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	// trailing message; the child session id lives in the QueryContext only).
 	const syncResult = isReentrant
 		? { sessionId: null, promptStart: context.messages.length - 1 }
-		: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope);
+		: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, grant);
 	const { sessionId: resumeSessionId, promptStart } = syncResult;
 	// A FOREIGN-conversation query (conversation-fingerprint mismatch against
 	// the shared record — a subagent-shaped request arriving while the parent
@@ -1161,6 +1168,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 		resumeSessionId,
 		mcpServers,
 		claudeExecutable,
+		grant,
 	});
 	const { queryOptions } = built;
 	// A one-shot has no tools by design, so its empty set is not a gap to report.
@@ -1497,6 +1505,12 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 					}
 
 					const contOptions = { ...queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
+					if (grant && !confinedTranscriptGrant(cwd, grant.seat)) {
+						surfaceFailure({ message: TRANSCRIPT_GRANT_MESSAGE });
+						dropDeferredUserMessages("continuation-transcript-grant", steer);
+						markRebuildForThisQuery();
+						break;
+					}
 					// Runs carrying image blocks replay as blocks (wrapPromptStream) so
 					// the images survive; text-only runs stay plain strings.
 					const contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
@@ -1710,6 +1724,10 @@ export default function (pi: ExtensionAPI) {
 	// companion account manager. Primary instance only — a subagent reload must
 	// not swap the owner from under an in-flight probe.
 	if (claimPrimaryInstance()) {
+		// Pi prints the primary bridge's flag after loading the selected extensions.
+		if (process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT) {
+			pi.registerFlag("claude-transcript-grant", { type: "boolean", description: "Use kendex's checkout-owned Claude transcript directory" });
+		}
 		const host = globalThis as Record<symbol, any>;
 		host[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
 		// Published beside it so a reader finds a store that answers "no login

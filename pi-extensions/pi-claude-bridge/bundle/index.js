@@ -47933,9 +47933,9 @@ function readSession(jsonlPath, projectPath) {
 }
 
 // src/session-persistence.ts
-import { createHash as createHash2 } from "crypto";
-import { realpathSync as realpathSync4, statSync as statSync4 } from "fs";
-import { resolve as pathResolve } from "path";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "crypto";
+import { realpathSync as realpathSync5, statSync as statSync4 } from "fs";
+import { join as join11, resolve as pathResolve } from "path";
 
 // src/session-verify.ts
 import { closeSync as closeSync2, openSync as openSync2, readSync as readSync2, statSync as statSync2 } from "fs";
@@ -50742,6 +50742,26 @@ function classifyClaudeFailure(value) {
   return void 0;
 }
 
+// src/transcript-project.ts
+import { realpathSync as realpathSync4 } from "node:fs";
+import { dirname as dirname7, isAbsolute as isAbsolute2, join as join10 } from "node:path";
+var PROJECT_NAME_VAR = "CLAUDE_CODE_PROJECT_DIR_NAME";
+var TRANSCRIPT_GRANT_MESSAGE = "Pi Claude needs a transcript grant for this checkout and Claude account. Relaunch Pi with the intended Claude account.";
+function transcriptProject(cwd, claudeDir, projectKey) {
+  if (!/^[a-f0-9]{64}$/.test(projectKey)) throw new Error("Invalid Claude project key.");
+  return join10(dirname7(getProjectDir(cwd, claudeDir)), projectKey);
+}
+function confinedTranscriptGrant(cwd, claudeDir = getClaudeDir()) {
+  if (process.env.AGENT_RUNTIME_CONFINED !== "1") return void 0;
+  if (!isAbsolute2(claudeDir)) return null;
+  try {
+    const grant = JSON.parse(process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT ?? "null");
+    if (typeof grant?.checkout === "string" && grant.checkout === realpathSync4.native(cwd) && typeof grant.seat === "string" && grant.seat === realpathSync4.native(claudeDir) && typeof grant.projectKey === "string" && grant.project === transcriptProject(grant.checkout, grant.seat, grant.projectKey) && grant.physicalProject === realpathSync4.native(grant.project)) return { checkout: grant.checkout, seat: grant.seat, project: grant.project, physicalProject: grant.physicalProject, projectKey: grant.projectKey };
+  } catch {
+  }
+  return null;
+}
+
 // src/session-persistence.ts
 var BRIDGE_SESSION_CUSTOM_TYPE = "claude-bridge-session";
 function normalizedMessageText(message) {
@@ -50815,9 +50835,11 @@ function latestPersistedBridgeSession(sessionManager) {
   }
   return void 0;
 }
-function claudeSessionExists(sessionId, cwd, claudeDir) {
+function claudeSessionExists(sessionId, cwd, claudeDir, grant) {
   try {
-    const session = openSession({ sessionId, projectPath: cwd, claudeDir });
+    if (grant && !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) return false;
+    const session = grant ? readSession(join11(grant.project, `${sessionId}.jsonl`), grant.checkout) : openSession({ sessionId, projectPath: cwd, claudeDir });
+    if (grant && session.sessionId !== sessionId) return false;
     statSync4(session.jsonlPath);
     return true;
   } catch {
@@ -50827,7 +50849,7 @@ function claudeSessionExists(sessionId, cwd, claudeDir) {
 function canonicalize(p4) {
   if (!p4) return void 0;
   try {
-    return realpathSync4.native(p4);
+    return realpathSync5.native(p4);
   } catch {
     return pathResolve(p4);
   }
@@ -50864,7 +50886,9 @@ function restoreSharedSessionFromPi(ctx2) {
   }
   const accountProfileId = typeof persisted.accountProfileId === "string" ? persisted.accountProfileId : void 0;
   const claudeConfigDir = accountProfileId ? claudeDirForProfile(resolveClaudeAccountRouter()?.resolveProfile?.(accountProfileId) ?? {}) : void 0;
-  if (!claudeSessionExists(persisted.sessionId, persisted.cwd, claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR)) {
+  const claudeDir = claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
+  const grant = confinedTranscriptGrant(currentCwd ?? ctx2.cwd ?? process.cwd(), claudeDir);
+  if (grant === null || !claudeSessionExists(persisted.sessionId, persisted.cwd, claudeDir, grant)) {
     debug(`restoreSharedSession: Claude session missing for ${persisted.sessionId.slice(0, 8)}`);
     return;
   }
@@ -51012,7 +51036,7 @@ Please copy and paste this message into a new issue at https://github.com/vanill
 }
 function safeRealpath(p4) {
   try {
-    return realpathSync4(p4);
+    return realpathSync5(p4);
   } catch (e2) {
     return `<failed: ${e2.message}>`;
   }
@@ -51033,12 +51057,12 @@ function debugSessionPaths(label, cwd, jsonlPath, claudeDir) {
   debug(`${label}: fileExists=${fileExists}${fileSize != null ? ` size=${fileSize}` : ""}`);
   debug(`${label}: selected.CLAUDE_CONFIG_DIR=${claudeDir ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
 }
-function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account) {
+function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account, grant) {
   const sharedSession = getSharedSession();
   const priorMessages = messages.slice(0, trailingUserRunStart(messages));
   const accountProfileId = account?.accountProfileId;
   const scopeConfigDir = account?.claudeConfigDir;
-  const claudeDir = scopeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
+  const claudeDir = grant?.seat ?? scopeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
   const sameAccount = Boolean(
     sharedSession && sharedSession.accountProfileId === accountProfileId && sharedSession.claudeConfigDir === scopeConfigDir
   );
@@ -51080,15 +51104,22 @@ function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account)
   const previousSessionId = sameAccount ? sharedSession?.sessionId : void 0;
   const previousCursor = sameAccount ? sharedSession?.cursor ?? 0 : 0;
   const preserveId = previousSessionId !== void 0 && !sharedSession?.forceRotate;
-  if (preserveId) {
-    deleteSession(previousSessionId, cwd, claudeDir);
+  let session;
+  if (grant) {
+    const sessionId = preserveId ? previousSessionId : randomUUID2();
+    session = new Session({ sessionId, projectPath: grant.checkout, jsonlPath: join11(grant.project, `${sessionId}.jsonl`), cwd: grant.checkout, model: modelId });
+    if (preserveId) session.clear();
+  } else {
+    if (preserveId) {
+      deleteSession(previousSessionId, cwd, claudeDir);
+    }
+    session = createSession({
+      projectPath: cwd,
+      claudeDir,
+      ...preserveId ? { sessionId: previousSessionId } : {},
+      ...modelId ? { model: modelId } : {}
+    });
   }
-  const session = createSession({
-    projectPath: cwd,
-    claudeDir,
-    ...preserveId ? { sessionId: previousSessionId } : {},
-    ...modelId ? { model: modelId } : {}
-  });
   importConvertedMessages(session, converted, priorMessages.length, cwd);
   session.save();
   verifyWrittenSession2(session.jsonlPath, session.sessionId, session.messages.length, cwd, claudeDir);
@@ -51755,6 +51786,7 @@ async function probeClaudeAccountProfile(input2) {
         DISABLE_AUTO_COMPACT: "1"
       },
       maxTurns: 1,
+      ...process.env.AGENT_RUNTIME_CONFINED === "1" ? { persistSession: false } : {},
       // bypassPermissions makes tool containment the only gate, so the probe
       // gets BOTH layers: the standard bridge isolation lists AND a deny-all
       // PreToolUse hook — a /usage probe has no business executing anything.
@@ -52122,11 +52154,11 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
 
 // src/agents-md.ts
 import { lstatSync as lstatSync2, readFileSync as readFileSync6, statSync as statSync5 } from "fs";
-import { dirname as dirname7, join as join10, resolve as resolve3 } from "path";
+import { dirname as dirname8, join as join12, resolve as resolve3 } from "path";
 var CONTEXT_FILE_CANDIDATES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD"];
 function contextFileInDir(dir) {
   for (const filename of CONTEXT_FILE_CANDIDATES) {
-    const candidate = join10(dir, filename);
+    const candidate = join12(dir, filename);
     try {
       if (statSync5(candidate).isFile()) return candidate;
     } catch (error62) {
@@ -52159,7 +52191,7 @@ function findAgentsMdInParents(startDir) {
   while (true) {
     const candidate = contextFileInDir(current);
     if (candidate) return candidate;
-    const parent = dirname7(current);
+    const parent = dirname8(current);
     if (parent === current) break;
     current = parent;
   }
@@ -52191,7 +52223,7 @@ function sanitizeAgentsContent(content) {
 
 // src/prompt-context.ts
 import { existsSync as existsSync5, readFileSync as readFileSync7 } from "fs";
-import { dirname as dirname8, join as join11, resolve as resolve4 } from "path";
+import { dirname as dirname9, join as join13, resolve as resolve4 } from "path";
 function readTrimmed(path) {
   try {
     if (!existsSync5(path)) return void 0;
@@ -52205,9 +52237,9 @@ function readTrimmed(path) {
 function findProjectAppendSystem(startDir) {
   let current = resolve4(startDir);
   while (true) {
-    const candidate = join11(current, ".pi", "APPEND_SYSTEM.md");
+    const candidate = join13(current, ".pi", "APPEND_SYSTEM.md");
     if (existsSync5(candidate)) return candidate;
-    const parent = dirname8(current);
+    const parent = dirname9(current);
     if (parent === current) break;
     current = parent;
   }
@@ -52215,7 +52247,7 @@ function findProjectAppendSystem(startDir) {
 }
 function readAppendSystemPromptFiles(cwd) {
   const files = [
-    { label: "global APPEND_SYSTEM.md", path: join11(piUserDir(), "APPEND_SYSTEM.md") }
+    { label: "global APPEND_SYSTEM.md", path: join13(piUserDir(), "APPEND_SYSTEM.md") }
   ];
   const projectPath = isolatedFromEnv() ? void 0 : findProjectAppendSystem(cwd);
   if (projectPath) files.push({ label: "project .pi/APPEND_SYSTEM.md", path: projectPath });
@@ -52337,7 +52369,7 @@ function resolveConfiguredEffort(modelId, reasoningEffort, providerConfig) {
   return normalizeEffortLevel(providerConfig?.forceEffort) ?? reasoningEffort;
 }
 function buildClaudeQueryOptions(input2) {
-  const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, resumeSessionId, mcpServers, claudeExecutable } = input2;
+  const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, resumeSessionId, mcpServers, claudeExecutable, grant } = input2;
   const providerSettings = bridgeConfig.provider ?? {};
   const accountScope = accountSessionScope(account);
   const enableCloudMcp = connectorsEnabledFor(bridgeConfig);
@@ -52360,10 +52392,17 @@ function buildClaudeQueryOptions(input2) {
   const effort = resolveConfiguredEffort(queryModel.id, requestedEffort, providerSettings);
   const extraArgs = {};
   if (effort) extraArgs["thinking-display"] = "summarized";
+  const projectEnv = grant ? { [PROJECT_NAME_VAR]: grant.projectKey } : {};
+  const settingsEnv = {
+    ...!enableCloudMcp ? { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } : {},
+    ...projectEnv
+  };
   const childEnv = {
     ...account ? subscriberProfileEnv(account) : process.env,
     ENABLE_CLAUDEAI_MCP_SERVERS: enableCloudMcp ? "1" : "0",
-    DISABLE_AUTO_COMPACT: "1"
+    DISABLE_AUTO_COMPACT: "1",
+    ...grant ? { CLAUDE_CONFIG_DIR: grant.seat } : {},
+    ...projectEnv
   };
   const queryOptions = {
     cwd,
@@ -52375,8 +52414,8 @@ function buildClaudeQueryOptions(input2) {
     // Filesystem settings.env overrides the inherited child environment.
     // SDK settings maps to --settings, above user/project/local settings, so
     // pin the connector switch there as well without dropping fastMode.
-    ...!enableCloudMcp || providerSettings.fastMode ? { settings: {
-      ...!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {},
+    ...!enableCloudMcp || grant || providerSettings.fastMode ? { settings: {
+      ...!enableCloudMcp || grant ? { env: settingsEnv } : {},
       ...providerSettings.fastMode ? { fastMode: true } : {}
     } } : {},
     systemPrompt: {
@@ -52695,7 +52734,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     deleteBillingIdentityLane(laneId);
   };
   const lastMsgRole = context.messages[context.messages.length - 1]?.role;
-  const cwd = options?.cwd ?? process.cwd();
+  let cwd = options?.cwd ?? process.cwd();
   debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
   if (ctx().activeQuery) {
     const queryCtx = ctx();
@@ -52851,6 +52890,15 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   const isReentrant = ctx().activeQuery !== null;
   if (isReentrant) pushContext();
   debug(`provider: fresh query setup, isReentrant=${isReentrant}, stackDepth=${stackDepth()}`);
+  const failFreshQuery = (error62) => {
+    if (isReentrant) popContext();
+    queueMicrotask(() => {
+      stream.push({ type: "error", reason: "error", error: error62 });
+      stream.end();
+      releaseEphemeralLane();
+    });
+    return stream;
+  };
   ctx().currentPiStream = stream;
   ctx().pendingToolCalls.clear();
   ctx().pendingResults.clear();
@@ -52909,16 +52957,12 @@ function streamClaudeAgentSdkInLane(model, context, options) {
           status: "rejected"
         });
       }
-      const errorOutput = ctx().turnOutput;
-      if (isReentrant) popContext();
-      queueMicrotask(() => {
-        stream.push({ type: "error", reason: "error", error: errorOutput });
-        stream.end();
-        releaseEphemeralLane();
-      });
-      return stream;
+      return failFreshQuery(ctx().turnOutput);
     }
   }
+  const grant = confinedTranscriptGrant(cwd, account && (account.configDir || claudeDirForProfile({})));
+  if (grant === null) return failFreshQuery(failedTurnOutput(model, "error", TRANSCRIPT_GRANT_MESSAGE));
+  if (grant) cwd = grant.checkout;
   const queryModel = account?.modelId && account.modelId !== model.id ? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) } : model;
   if (!MODELS.some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
     debug(`model-resolution: unknown=${queryModel.id}`);
@@ -52945,7 +52989,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : void 0;
   const accountScope = accountSessionScope(account);
   const cursorBeforeSync = getSharedSession()?.cursor ?? null;
-  const syncResult = isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope);
+  const syncResult = isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, grant);
   const { sessionId: resumeSessionId, promptStart } = syncResult;
   const foreignContext = syncResult.foreignContext === true;
   if (foreignContext) ctx().detachedFromSharedSession = true;
@@ -52985,7 +53029,8 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     reasoning: options?.reasoning,
     resumeSessionId,
     mcpServers,
-    claudeExecutable
+    claudeExecutable,
+    grant
   });
   const { queryOptions } = built;
   if (!built.bridgedToolsPresent && !piOneShot) reportToolBridgeGap(context.messages.length);
@@ -53222,6 +53267,12 @@ function streamClaudeAgentSdkInLane(model, context, options) {
           break;
         }
         const contOptions = { ...queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
+        if (grant && !confinedTranscriptGrant(cwd, grant.seat)) {
+          surfaceFailure({ message: TRANSCRIPT_GRANT_MESSAGE });
+          dropDeferredUserMessages("continuation-transcript-grant", steer);
+          markRebuildForThisQuery();
+          break;
+        }
         const contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
         abortCtx.activeQuery = contQuery;
         streamIdleWatchdog?.refresh();
@@ -53352,6 +53403,9 @@ function index_default(pi4) {
     return;
   }
   if (claimPrimaryInstance()) {
+    if (process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT) {
+      pi4.registerFlag("claude-transcript-grant", { type: "boolean", description: "Use kendex's checkout-owned Claude transcript directory" });
+    }
     const host = globalThis;
     host[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
     host[CLAUDE_BILLING_IDENTITY_SYMBOL] = BRIDGE_BILLING_IDENTITY;

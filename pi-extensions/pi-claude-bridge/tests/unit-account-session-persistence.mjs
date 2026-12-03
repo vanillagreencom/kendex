@@ -8,7 +8,8 @@ import { waitFor } from "./lib/wait-for.mjs";
  * session-persistence.ts).
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, it } from "node:test";
@@ -24,7 +25,9 @@ import {
 	__testCancelAllScheduledSessionPersistence,
 	restoreSharedSessionFromPi,
 	schedulePersistSharedSession,
+	syncSharedSession,
 } from "../src/session-persistence.ts";
+import { confinedTranscriptGrant, transcriptProject } from "../src/transcript-project.ts";
 
 const root = mkdtempSync(join(tmpdir(), "claude-account-persistence-"));
 const cwd = join(root, "project");
@@ -62,6 +65,53 @@ afterEach(() => {
 after(() => rmSync(root, { recursive: true, force: true }));
 
 describe("account-scoped session persistence", () => {
+	it("recovers an older Pi session in its owned directory and preserves the shared transcript", async (t) => {
+		const work = join(realpathSync(root), "Work Trees", "cafe\u0301");
+		const alias = join(realpathSync(root), "checkout link");
+		mkdirSync(work, { recursive: true });
+		symlinkSync(work, alias, "dir");
+		const seat = realpathSync(profileDir);
+		const projectKey = createHash("sha256").update(work).digest("hex");
+		const project = transcriptProject(work, seat, projectKey);
+		mkdirSync(project, { recursive: true });
+		const legacy = createSession({ sessionId: randomUUID(), projectPath: alias, claudeDir: seat });
+		legacy.addUserMessage("legacy history");
+		legacy.save();
+		const legacyBytes = readFileSync(legacy.jsonlPath);
+		const prior = [{ role: "user", content: "legacy history", timestamp: 1 }];
+		const fingerprint = await persistedFingerprint(prior);
+		const marker = {
+			type: "custom", customType: "claude-bridge-session",
+			data: { sessionId: legacy.sessionId, cwd: alias, piSessionId: "pi-session", cursor: 1, fingerprint },
+		};
+		for (const [name, value] of Object.entries({
+			AGENT_RUNTIME_CONFINED: "1", CLAUDE_CONFIG_DIR: seat,
+			KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT: JSON.stringify({ checkout: work, seat, project, physicalProject: project, projectKey }),
+		})) {
+			const previous = process.env[name];
+			process.env[name] = value;
+			t.after(() => previous === undefined ? delete process.env[name] : process.env[name] = previous);
+		}
+		const manager = {
+			getEntries: () => [marker], getSessionId: () => "pi-session", getCwd: () => alias,
+			buildSessionContext: () => ({ messages: prior }),
+		};
+		restoreSharedSessionFromPi({ sessionManager: manager });
+		assert.equal(__testGetBridgeIntegrityState().sharedSession, null);
+		const grant = confinedTranscriptGrant(alias, seat);
+		assert.equal(grant?.project, project);
+		const messages = [...prior, { role: "assistant", content: [{ type: "text", text: "old reply" }] }, { role: "user", content: "continue" }];
+		const result = syncSharedSession(messages, grant.checkout, undefined, undefined, undefined, grant);
+		assert.notEqual(result.sessionId, legacy.sessionId);
+		const rows = readFileSync(join(project, `${result.sessionId}.jsonl`), "utf8").trimEnd().split("\n").map(JSON.parse);
+		assert.ok(rows.some((row) => JSON.stringify(row.message).includes("legacy history")));
+		assert.ok(rows.every((row) => row.cwd === work));
+		assert.deepEqual(readFileSync(legacy.jsonlPath), legacyBytes);
+		marker.data.sessionId = result.sessionId;
+		__testSetBridgeIntegrityState({ sharedSession: null });
+		restoreSharedSessionFromPi({ sessionManager: manager });
+		assert.equal(__testGetBridgeIntegrityState().sharedSession?.sessionId, result.sessionId);
+	});
 	it("persists only the opaque profile id, never the identifying config dir", async () => {
 		const entries = [];
 		setExtensionApi({ appendEntry(type, data) { entries.push({ type, data }); } });

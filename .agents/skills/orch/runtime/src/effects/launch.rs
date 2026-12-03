@@ -726,24 +726,25 @@ fn prepare_launch(
             session_file: None,
         });
     }
-    let granted = super::grants::of(
-        operation,
-        settings,
-        &cwd,
-        harness,
-        r.account.as_deref().map(Path::new),
-        &homes,
-        lane,
-    )?;
+    let granted = super::grants::of(operation, settings, &cwd, harness, r, &homes, lane)?;
+    if harness == Harness::Pi && granted.answer == agent_runtime::confine::Answer::Confined {
+        // The bridge gives only its Claude child the owned project key.
+        intent.env_remove.extend(
+            [
+                CLAUDE_PROJECT_NAME_VAR,
+                super::grants::PI_TRANSCRIPT_GRANT_VAR,
+            ]
+            .map(str::to_owned),
+        );
+    }
     for (name, value) in granted.env() {
         intent.env.insert(name, value);
     }
     intent.grants = Some(granted.grants.clone());
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
-    if needs_project_version && intent.program.is_none() {
-        // Pin the probed executable so the pane's PATH cannot select a
-        // different Claude after the check.
+    if (needs_project_version || granted.has_pi_transcript()) && intent.program.is_none() {
+        // Pin the probed executable across the launcher and pane environments.
         let binary = crate::ready::on_path(harness.binary())
             .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
         intent.program = Some(
@@ -1216,6 +1217,16 @@ fn local_launch(
     // The tree's setups run once what the grants bind stands: a confined
     // lane's under its own words, before the window as every launch's.
     if let Err(e) = build_runtimes(run.settings.inherited().setups, &prep.command) {
+        return Ok(rollback_local_views(
+            operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
+            Some(&cwd),
+            &r.item,
+            view.as_deref(),
+        ));
+    }
+    if prep.granted.has_pi_transcript()
+        && let Err(e) = operation.require_pi_claude_transcript_bridge(&prep.command)
+    {
         return Ok(rollback_local_views(
             operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
             Some(&cwd),

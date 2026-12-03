@@ -31,6 +31,125 @@ use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{BoundSession, Obligation, OpenedPane, Phase, Role};
 
+impl Operation<'_> {
+    /// Read the same project path the shipped Pi bridge uses. The caller
+    /// supplies the checkout identity already assigned by the host runtime.
+    pub fn pi_claude_transcript_path(
+        &self,
+        checkout: &Path,
+        seat: &Path,
+        project_key: &str,
+    ) -> Result<PathBuf> {
+        let refusal = |cause: &str| {
+            Error::refused(
+                "pi-claude-transcript-resolver",
+                &[
+                    ("checkout", &checkout.display().to_string()),
+                    ("cause", cause),
+                ],
+            )
+        };
+        if !checkout.is_absolute() || !seat.is_absolute() {
+            return Err(refusal("expected-absolute-paths"));
+        }
+        let node = std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .filter(|dir| dir.is_absolute())
+                    .filter_map(|dir| std::fs::canonicalize(dir.join("node")).ok())
+                    .find(|path| {
+                        path.is_file() && !path.starts_with(checkout) && !path.starts_with(seat)
+                    })
+            })
+            .ok_or_else(|| refusal("node-unavailable"))?;
+        let [node, checkout_word, seat_word] = [node.as_path(), checkout, seat]
+            .map(|path| path.to_str().ok_or_else(|| refusal("path-encoding")));
+        let words =
+            crate::confine::pi_resolver_words(node?, checkout_word?, seat_word?, project_key);
+        let output = host::run_tagged_fed_own_group(
+            "pi-claude-transcript-path",
+            crate::confine::WRAPPER,
+            Path::new(crate::confine::WRAPPER),
+            "resolve Claude bridge transcript directory",
+            &words,
+            host::Place::default(),
+            include_bytes!("../pi-claude-transcript-path.mjs"),
+            None,
+            Duration::from_secs(30),
+        )
+        .map_err(|error| match error {
+            Error::NotStarted { .. } => refusal("sandbox-not-started"),
+            Error::External { cause, .. } if cause.starts_with("no answer within ") => {
+                refusal("resolver-timeout")
+            }
+            _ => refusal("resolver-unreadable"),
+        })?;
+        if !output.status.success() {
+            return Err(refusal("resolver-failed"));
+        }
+        let project: PathBuf = serde_json::from_slice(&output.stdout)
+            .map_err(|_| refusal("invalid-resolver-answer"))?;
+        if project != seat.join(session::CLAUDE_PROJECTS).join(project_key) {
+            return Err(refusal("unexpected-project"));
+        }
+        Ok(project)
+    }
+
+    /// Ask Pi itself which extension its current settings loaded, under the
+    /// same grants and working directory as the worker. A manifest beside
+    /// an unselected extension cannot answer for the one Pi will run.
+    pub fn require_pi_claude_transcript_bridge(
+        &self,
+        command: &crate::launch::LaunchCommand,
+    ) -> Result<()> {
+        let refusal = |cause: &str| {
+            Error::refused(
+                "pi-claude-transcript-bridge",
+                &[
+                    ("cause", cause),
+                    (
+                        "recovery",
+                        "Update the selected pi-claude-bridge package to 5.0.8 or newer and relaunch",
+                    ),
+                ],
+            )
+        };
+        let mut help = command.clone();
+        if let Some(index) = help.brief_arg.take() {
+            help.args.remove(index);
+        }
+        help.args.insert(0, "--help".to_owned());
+        help.brief_path = None;
+        help.env.insert("NO_COLOR".to_owned(), "1".to_owned());
+        let line = help.shell_line();
+        let output = host::run_tagged_in_own_group(
+            "pi-claude-bridge-probe",
+            "sh",
+            Path::new("/bin/sh"),
+            "read Pi's selected Claude bridge capabilities",
+            &["-c", &line],
+            host::Place {
+                cwd: Some(&help.cwd),
+                env: &[],
+            },
+            Duration::from_secs(30),
+        )
+        .map_err(|_| refusal("pi-help-unreadable"))?;
+        if !output.status.success() {
+            return Err(refusal("pi-help-failed"));
+        }
+        let stdout =
+            std::str::from_utf8(&output.stdout).map_err(|_| refusal("pi-help-unreadable"))?;
+        if !stdout
+            .lines()
+            .any(|line| line.split_ascii_whitespace().next() == Some("--claude-transcript-grant"))
+        {
+            return Err(refusal("selected-bridge-lacks-checkout-transcript"));
+        }
+        Ok(())
+    }
+}
+
 /// The job record of the tmux server a fleet start made, beside the fleet
 /// state: the server's lifetime owner.
 pub const SERVER_RECORD: &str = "tmux-server.runner";

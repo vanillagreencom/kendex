@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.0.8
+
+- Confined Pi workers and Claude Code now use the transcript directory assigned to the physical checkout. Existing Pi sessions rebuild their Claude context from Pi history when the old transcript lives in a shared directory. Update the bridge selected by Pi before starting a worker on the new launcher.
+
 ### 5.0.7
 
 - Update the bridge's HTTP dependencies to proxy-addr 2.0.8, hono 4.13.19 and ip-address 10.7.6, which fix GHSA-jqcg-44mw-7w3h (critical), five hono advisories and an ip-address advisory.

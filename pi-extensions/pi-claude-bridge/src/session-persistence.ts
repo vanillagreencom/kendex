@@ -1,8 +1,8 @@
 import { type AssistantMessage, type Context } from "@earendil-works/pi-ai";
-import { createSession, deleteSession, openSession, repairToolPairing } from "cc-session-io";
-import { createHash } from "crypto";
+import { createSession, deleteSession, openSession, readSession, repairToolPairing, Session } from "cc-session-io";
+import { createHash, randomUUID } from "crypto";
 import { realpathSync, statSync } from "fs";
-import { resolve as pathResolve } from "path";
+import { join, resolve as pathResolve } from "path";
 import { extensionApi, getSharedSession, reportSyntheticToolResultRepair, safeNotify, setSharedSession, type SessionState } from "./bridge-state.js";
 import { displayPath } from "./config.js";
 import { convertPiMessages } from "./convert.js";
@@ -14,6 +14,7 @@ import {
 	recoverLaterToolResults,
 } from "./tool-pairing-audit.js";
 import { claudeDirForProfile, resolveClaudeAccountRouter, type AccountSessionScope } from "./account-router.js";
+import { confinedTranscriptGrant, type TranscriptGrant } from "./transcript-project.js";
 
 // --- Session persistence ---
 
@@ -154,9 +155,13 @@ function latestPersistedBridgeSession(sessionManager: unknown): PersistedBridgeS
 	return undefined;
 }
 
-function claudeSessionExists(sessionId: string, cwd: string, claudeDir: string | undefined): boolean {
+function claudeSessionExists(sessionId: string, cwd: string, claudeDir: string | undefined, grant?: TranscriptGrant): boolean {
 	try {
-		const session = openSession({ sessionId, projectPath: cwd, claudeDir });
+		if (grant && !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) return false;
+		const session = grant
+			? readSession(join(grant.project, `${sessionId}.jsonl`), grant.checkout)
+			: openSession({ sessionId, projectPath: cwd, claudeDir });
+		if (grant && session.sessionId !== sessionId) return false;
 		statSync(session.jsonlPath);
 		return true;
 	} catch {
@@ -220,7 +225,9 @@ export function restoreSharedSessionFromPi(ctx: { sessionManager?: unknown; cwd?
 	const claudeConfigDir = accountProfileId
 		? claudeDirForProfile(resolveClaudeAccountRouter()?.resolveProfile?.(accountProfileId) ?? {})
 		: undefined;
-	if (!claudeSessionExists(persisted.sessionId, persisted.cwd, claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR)) {
+	const claudeDir = claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
+	const grant = confinedTranscriptGrant(currentCwd ?? ctx.cwd ?? process.cwd(), claudeDir);
+	if (grant === null || !claudeSessionExists(persisted.sessionId, persisted.cwd, claudeDir, grant)) {
 		debug(`restoreSharedSession: Claude session missing for ${persisted.sessionId.slice(0, 8)}`);
 		return;
 	}
@@ -556,6 +563,7 @@ export function syncSharedSession(
 	customToolNameToSdk?: Map<string, string>,
 	modelId?: string,
 	account?: AccountSessionScope,
+	grant?: TranscriptGrant,
 ): SyncResult {
 	const sharedSession = getSharedSession();
 	// Everything before the pending user run, which a rebuild imports.
@@ -565,7 +573,7 @@ export function syncSharedSession(
 	// What cc-session-io reads/writes. Managed requests always carry a resolved
 	// dir (accountSessionScope) so this never falls back to the process env the
 	// child does not see; legacy keeps the env rule unchanged.
-	const claudeDir = scopeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
+	const claudeDir = grant?.seat ?? scopeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
 	const sameAccount = Boolean(
 		sharedSession &&
 		sharedSession.accountProfileId === accountProfileId &&
@@ -668,16 +676,23 @@ export function syncSharedSession(
 	// and for any tools that key off them. Skipped only when there's a
 	// concurrent writer we shouldn't race — see forceRotate docs above.
 	const preserveId = previousSessionId !== undefined && !sharedSession?.forceRotate;
-	if (preserveId) {
+	let session: Session;
+	if (grant) {
+		const sessionId = preserveId ? previousSessionId : randomUUID();
+		session = new Session({ sessionId, projectPath: grant.checkout, jsonlPath: join(grant.project, `${sessionId}.jsonl`), cwd: grant.checkout, model: modelId });
+		if (preserveId) session.clear();
+	} else {
+		if (preserveId) {
 		// Wipe prior jsonl + companion dir (no-op if nothing to wipe).
-		deleteSession(previousSessionId!, cwd, claudeDir);
+			deleteSession(previousSessionId, cwd, claudeDir);
+		}
+		session = createSession({
+			projectPath: cwd,
+			claudeDir,
+			...(preserveId ? { sessionId: previousSessionId } : {}),
+			...(modelId ? { model: modelId } : {}),
+		});
 	}
-	const session = createSession({
-		projectPath: cwd,
-		claudeDir,
-		...(preserveId ? { sessionId: previousSessionId } : {}),
-		...(modelId ? { model: modelId } : {}),
-	});
 	importConvertedMessages(session, converted, priorMessages.length, cwd);
 	session.save();
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd, claudeDir);

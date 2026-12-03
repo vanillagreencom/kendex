@@ -51,6 +51,7 @@
   ".agents/skills/agent-runtime/runtime/src/load.rs",
   ".agents/skills/agent-runtime/runtime/src/main.rs",
   ".agents/skills/agent-runtime/runtime/src/observe.rs",
+  ".agents/skills/agent-runtime/runtime/src/pi-claude-transcript-path.mjs",
   ".agents/skills/agent-runtime/runtime/src/pi-registry-window.mjs",
   ".agents/skills/agent-runtime/runtime/src/process.rs",
   ".agents/skills/agent-runtime/runtime/src/protocol.rs",

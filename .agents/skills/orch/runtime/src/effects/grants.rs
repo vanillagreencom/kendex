@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::refused;
 use crate::error::Result;
+use crate::ops::LaunchLane;
 use crate::settings::Settings;
 use crate::state::Lane;
 
@@ -48,6 +49,8 @@ const PI_BRIDGE_FOLDER: &str = "pi-bridge";
 /// The variable the Pi session bridge and its client read their folder
 /// from.
 const PI_BRIDGE_VAR: &str = "PI_BRIDGE_DIR";
+
+pub(super) const PI_TRANSCRIPT_GRANT_VAR: &str = "KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT";
 
 /// The user's runtime folder, whose sockets the wrapper hides.
 const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
@@ -134,6 +137,7 @@ pub(super) struct Granted {
     view_links: Vec<(PathBuf, PathBuf)>,
     claude_key: Option<String>,
     implicit_claude_home: Option<PathBuf>,
+    pi_transcript: Option<Value>,
     /// The folders `ORCH_LANE_WRITABLE` granted.
     lane_writable: Vec<PathBuf>,
     /// A confined lane's own runtime cache, which its line names as
@@ -340,7 +344,7 @@ impl SeatViews {
         view_root: &Path,
         seat: &Path,
         kind: Harness,
-        project: &ClaudeProject,
+        project: Option<&ClaudeProject>,
         implicit_state: Option<&Path>,
     ) -> Result<()> {
         let mut key = DefaultHasher::new();
@@ -394,7 +398,12 @@ impl SeatViews {
             );
         }
         if kind == Harness::Claude {
-            self.claude_projects(operation, seat, &backing, project)?;
+            let projects = seat.join(CLAUDE_PROJECTS);
+            let source = seat_folder(projects.clone(), &mut self.shared_dirs)?;
+            self.bind(source.clone(), projects, false);
+            if let Some(project) = project {
+                self.claude_projects(operation, seat, &source, &backing, project)?;
+            }
         }
         Ok(())
     }
@@ -403,6 +412,7 @@ impl SeatViews {
         &mut self,
         operation: &Operation,
         seat: &Path,
+        source: &Path,
         backing: &Path,
         &ClaudeProject {
             cwd,
@@ -413,8 +423,6 @@ impl SeatViews {
         // The writer and observer use the owned key. The Git-root memory
         // path remains private for review processes using Claude defaults.
         let projects = seat.join(CLAUDE_PROJECTS);
-        let source = seat_folder(projects.clone(), &mut self.shared_dirs)?;
-        self.bind(source.clone(), projects.clone(), false);
         let destination = projects.join(key);
         let project_path = source.join(key);
         operation.check_claude_project(&project_path, cwd)?;
@@ -439,6 +447,31 @@ impl SeatViews {
             )?;
         }
         Ok(())
+    }
+
+    fn pi_claude_project(
+        &mut self,
+        operation: &Operation,
+        checkout: &Path,
+        seat: &Path,
+    ) -> Result<Value> {
+        let project_key = claude_owned_key(checkout);
+        let project = operation.pi_claude_transcript_path(checkout, seat, &project_key)?;
+        let source = seat_folder(seat.join(CLAUDE_PROJECTS), &mut self.shared_dirs)?;
+        let target = source.join(&project_key);
+        operation.check_claude_project(&target, checkout)?;
+        let mounted = seat_folder(target.clone(), &mut self.shared_dirs)?;
+        if mounted != target {
+            return Err(refused(
+                "grant-link-unheld",
+                &[("path", &target.display().to_string())],
+            ));
+        }
+        self.bind(target.clone(), target.clone(), true);
+        Ok(
+            json!({"checkout": checkout, "seat": seat, "project": project,
+            "physicalProject": target, "projectKey": project_key}),
+        )
     }
 
     fn claude_memory(
@@ -570,10 +603,11 @@ pub(super) fn of(
     settings: &Settings,
     mail_root: &Path,
     harness: Harness,
-    account: Option<&Path>,
+    request: &LaunchLane,
     homes: &LaunchHome,
     lane: &Lane,
 ) -> Result<Granted> {
+    let account = request.account.as_deref().map(Path::new);
     let item = crate::marker::item_name(&lane.item)?;
     // The display and the read-only checkout are the record's: a relaunch
     // or a recovery keeps what the first launch was granted.
@@ -721,15 +755,16 @@ pub(super) fn of(
                 }
                 // Copilot CLI cannot start in the wrapper. Stock Pi reviews
                 // use the Copilot login without writing Copilot sessions.
-                let session_grants = if answer == Answer::Confined
-                    && confine::answer(host, kind) != Answer::Confined
-                {
-                    &mut read_only
-                } else {
-                    &mut writable
-                };
                 for folder in folders {
-                    session_grants.push(seat_folder(seat.join(folder), &mut kept)?);
+                    let path = seat_folder(seat.join(folder), &mut kept)?;
+                    if answer == Answer::Confined
+                        && (confine::answer(host, kind) != Answer::Confined
+                            || (kind == Harness::Claude && *folder == CLAUDE_PROJECTS))
+                    {
+                        read_only.push(path);
+                    } else {
+                        writable.push(path);
+                    }
                 }
             }
             HomeWrites::Whole(code) => {
@@ -809,6 +844,20 @@ pub(super) fn of(
         answer
     };
     let mut views = SeatViews::default();
+    let pi_transcript = if answer == Answer::Confined
+        && harness == Harness::Pi
+        && harness.billed(request.model.as_deref().unwrap_or_default()) == Some(Harness::Claude)
+    {
+        let seat = homes.account.as_deref().and_then(resolved).ok_or_else(|| {
+            refused(
+                "pi-claude-transcript-grant",
+                &[("cause", "claude-seat-unavailable")],
+            )
+        })?;
+        Some(views.pi_claude_project(operation, &root, &seat)?)
+    } else {
+        None
+    };
     let mut claude_key = None;
     let mut implicit_claude_home = None;
     if answer == Answer::Confined && seat_views {
@@ -829,6 +878,15 @@ pub(super) fn of(
             None
         };
         let implicit_seat = implicit.and_then(resolved);
+        let lead_claude_seat = (harness == Harness::Claude)
+            .then(|| {
+                homes
+                    .named
+                    .as_deref()
+                    .or(homes.sessions.as_deref())
+                    .and_then(resolved)
+            })
+            .flatten();
         for (seat, kind) in &seats {
             if uses_view(*kind) {
                 if root.starts_with(seat) {
@@ -841,15 +899,18 @@ pub(super) fn of(
                     .filter(|_| implicit_seat.as_ref() == Some(seat))
                     .and_then(Path::parent)
                     .map(|root| root.join(CLAUDE_STATE_FILE));
+                let own_project = (*kind == Harness::Claude
+                    && lead_claude_seat.as_ref() == Some(seat))
+                .then_some(&project);
                 views.add(
                     operation,
                     &view_root,
                     seat,
                     *kind,
-                    &project,
+                    own_project,
                     implicit_state.as_deref(),
                 )?;
-                if *kind == Harness::Claude {
+                if own_project.is_some() {
                     claude_key = Some(native_slug.clone());
                     if implicit_state.is_some() {
                         implicit_claude_home = implicit.map(Path::to_path_buf);
@@ -944,6 +1005,7 @@ pub(super) fn of(
         view_links: views.links,
         claude_key,
         implicit_claude_home,
+        pi_transcript,
         kept,
         lane_writable,
         own_cache,
@@ -1230,6 +1292,9 @@ fn fleet_token(
 }
 
 impl Granted {
+    pub fn has_pi_transcript(&self) -> bool {
+        self.pi_transcript.is_some()
+    }
     pub fn view_path(&self) -> Option<PathBuf> {
         (!self.view_dirs.is_empty()).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
     }
@@ -1251,6 +1316,9 @@ impl Granted {
         .collect();
         if let Some(key) = &self.claude_key {
             env.push((CLAUDE_PROJECT_NAME_VAR.to_owned(), key.clone()));
+        }
+        if let Some(grant) = &self.pi_transcript {
+            env.push((PI_TRANSCRIPT_GRANT_VAR.to_owned(), grant.to_string()));
         }
         env
     }

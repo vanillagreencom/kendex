@@ -387,6 +387,49 @@ fn linux_words_with_masks(
     words
 }
 
+/// Run the bundled resolver without exposing the checkout contents, the
+/// account, the network or the operator's environment to its interpreter.
+pub(crate) fn pi_resolver_words<'a>(
+    node: &'a str,
+    checkout: &'a str,
+    seat: &'a str,
+    project_key: &'a str,
+) -> Vec<&'a str> {
+    const NODE: &str = "/resolver/node";
+    let mut words = vec![
+        "--unshare-all",
+        "--die-with-parent",
+        "--clearenv",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+    ];
+    for lib in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+        words.extend(["--ro-bind-try", lib, lib]);
+    }
+    if node.starts_with("/nix/store/") {
+        words.extend(["--ro-bind", "/nix/store", "/nix/store"]);
+    }
+    words.extend([
+        "--dir",
+        checkout,
+        "--ro-bind",
+        node,
+        NODE,
+        "--chdir",
+        "/",
+        "--",
+        NODE,
+        "--input-type=module",
+        "-",
+        checkout,
+        seat,
+        project_key,
+    ]);
+    words
+}
+
 struct CredentialMask {
     directory: PathBuf,
     preserve_harness: bool,

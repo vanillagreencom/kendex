@@ -15093,7 +15093,10 @@ fn a_pi_lane_on_a_claude_seat_keeps_pis_own_root_beside_the_seat() {
     let pi_root = home.join(".pi/agent");
     std::fs::create_dir_all(&pi_root).unwrap();
     let home = home.display().to_string();
-    let binaries = format!("pi={}", fixtures().join("stub-record").join("pi").display());
+    let binaries = format!(
+        "pi={}",
+        transcript_recording_pi(runner.state_dir()).display()
+    );
     let env = [
         ("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_str()),
         ("HOME", home.as_str()),
@@ -15241,7 +15244,7 @@ fn a_lane_on_a_named_claude_account_signs_in_as_that_account_alone() {
     let binaries = format!(
         "claude={},pi={}",
         fixtures().join("stub-record/claude").display(),
-        fixtures().join("stub-record/pi").display()
+        transcript_recording_pi(runner.state_dir()).display()
     );
     for (item, harness, declared, want) in rows {
         let seat = dir.path().join(format!("seat-{item}"));
@@ -15356,7 +15359,10 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
         .push(("HOME".to_owned(), home.display().to_string()));
     runner.env.push((
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-        format!("pi={}", fixtures().join("stub-record/pi").display()),
+        format!(
+            "pi={}",
+            transcript_recording_pi(runner.state_dir()).display()
+        ),
     ));
     let work = runner.state_dir().to_path_buf();
     std::fs::write(
@@ -16778,9 +16784,26 @@ fn confined_gh(repo_view: &str) -> String {
 #[cfg(target_os = "linux")]
 fn probe_script(harness: &Path) -> String {
     format!(
-        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
+        "#!/bin/bash\ncase \"${{1:-}}\" in --version|--help) exec '{harness}' \"$@\" ;; esac\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
         harness = harness.display()
     )
+}
+
+fn write_pi_transcript_stub(path: &Path, script: &str) {
+    let (shebang, body) = script.split_once('\n').unwrap();
+    write_executable(
+        path,
+        format!(
+            "{shebang}\nif [ \"${{1:-}}\" = --help ]; then\n  echo '  --claude-transcript-grant     Use kendex checkout transcripts'\n  exit 0\nfi\n{body}"
+        ),
+    );
+}
+
+fn transcript_recording_pi(root: &Path) -> PathBuf {
+    let path = root.join("pi");
+    let script = std::fs::read_to_string(fixtures().join("stub-record/pi")).unwrap();
+    write_pi_transcript_stub(&path, &script);
+    path
 }
 
 /// A launch world for the confinement's rows: the fleet server, a runtime
@@ -17670,7 +17693,7 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     plant_credential(&review);
     let bin = outside.join("pi-bin");
     std::fs::create_dir_all(&bin).unwrap();
-    write_executable(
+    write_pi_transcript_stub(
         &bin.join("pi"),
         "#!/bin/bash\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
     );
@@ -17730,8 +17753,8 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     assert!(!root.join("extensions/probe").exists());
     assert!(root.join("sessions/probe").is_file());
     assert!(report["intent"]["seat_view"].is_null(), "{report}");
-    assert!(seat.join("projects/probe").is_file());
-    assert!(review.join("projects/probe").is_file());
+    assert!(!seat.join("projects/probe").exists());
+    assert!(!review.join("projects/probe").exists());
     assert!(
         claude_probe.lines().any(|line| line == event),
         "{claude_probe}"
@@ -17748,6 +17771,53 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         std::fs::read_to_string(history).unwrap(),
         format!("{event}\n")
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_codex_lane_can_read_claude_review_history_and_cannot_write_it() {
+    let mut world = Confined::new();
+    world.runner.verify = Some(1);
+    let (_outside, outside) = outside_tmp();
+    let review = outside.join("claude-review");
+    plant_credential(&review);
+    let cwd = world.runner.state_dir();
+    let review_project = agent_runtime::session::claude_owned_project(&review, cwd);
+    std::fs::create_dir_all(&review_project).unwrap();
+    let history = review_project.join("prior.jsonl");
+    std::fs::write(&history, "standing review history\n").unwrap();
+    let codex = outside.join("codex");
+    write_executable(&codex, probe_script(&fixtures().join("stub-record/codex")));
+    world.runner.env.extend([
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("codex={}", codex.display()),
+        ),
+        (
+            "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
+            review.display().to_string(),
+        ),
+        ("SECOND_OPINION_MODELS".to_owned(), "claude".to_owned()),
+    ]);
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            "cat '{}'; touch '{}'  2>/dev/null",
+            history.display(),
+            review_project.join("probe").display()
+        ),
+    );
+    let lead = outside.join("codex-lead");
+    std::fs::create_dir(&lead).unwrap();
+    std::fs::write(lead.join("auth.json"), "{}").unwrap();
+    let mut request = launch_request("KEN-2213", world.runner.state_dir());
+    request["harness"] = json!("codex");
+    request["account"] = json!(lead);
+    let report = effect_report(&world.runner.op_fleet(&request));
+    assert_ne!(report["intent"]["outcome"], "failed", "{report}");
+    let output = world.probe("KEN-2213", 1);
+    assert!(output.lines().any(|line| line == "standing review history"));
+    assert!(!review_project.join("probe").exists());
 }
 
 #[test]
@@ -17849,7 +17919,7 @@ fn a_pi_lane_leaves_the_pi_root_s_absent_code_folders_absent_and_starts() {
     plant_credential(&seat);
     let pi = world.runner.state_dir().join("pi-stub").join("pi");
     std::fs::create_dir_all(pi.parent().unwrap()).unwrap();
-    write_executable(
+    write_pi_transcript_stub(
         &pi,
         "#!/bin/bash\nif [ -e \"$PI_CODING_AGENT_DIR/hooks\" ]; then\n  echo 'Warning: Global hooks/ directory found. Press any key to continue...'\n  while :; do read -r _line || sleep 1; done\nfi\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
     );
@@ -17894,7 +17964,7 @@ fn a_pi_lane_is_refused_the_kendex_hooks_of_its_root_and_writes_its_session_stat
     plant_credential(&seat);
     let bin = outside.join("pi-bin");
     std::fs::create_dir_all(&bin).unwrap();
-    write_executable(
+    write_pi_transcript_stub(
         &bin.join("pi"),
         "#!/bin/bash\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
     );
@@ -18045,7 +18115,7 @@ fn a_pi_lane_starts_past_pi_s_project_trust_question() {
     plant_credential(&seat);
     let pi = world.runner.state_dir().join("pi-stub").join("pi");
     std::fs::create_dir_all(pi.parent().unwrap()).unwrap();
-    write_executable(
+    write_pi_transcript_stub(
         &pi,
         "#!/bin/bash\napproved=\nfor a; do [ \"$a\" = --approve ] && approved=1; done\nif [ -z \"$approved\" ] && ! grep -qF \"\\\"$PWD\\\": true\" \"$PI_CODING_AGENT_DIR/trust.json\" 2>/dev/null; then\n  printf 'Trust project folder?\\n%s\\n' \"$PWD\"\n  while :; do read -r _line || sleep 1; done\nfi\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
     );
@@ -18061,6 +18131,138 @@ fn a_pi_lane_starts_past_pi_s_project_trust_question() {
     request["model"] = json!("pi-claude/fable");
     request["account"] = json!(seat.display().to_string());
     world.launch(&request);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
+    use agent_runtime::session::{claude_owned_key, claude_slug};
+
+    let mut world = Confined::new();
+    let (_outside, outside) = outside_tmp();
+    let root = outside.join("pi-root");
+    pi_root_ready(&root);
+    let seat = outside.join("claude-seat");
+    plant_credential(&seat);
+    let projects = outside.join("Shared Projects");
+    std::fs::create_dir(&projects).unwrap();
+    std::os::unix::fs::symlink(&projects, seat.join("projects")).unwrap();
+    let initial = world.linked_worktree("ken-2211");
+    let base = outside.join("Work Trees");
+    std::fs::create_dir(&base).unwrap();
+    let physical = base.join("ken-2211");
+    git(
+        world.runner.state_dir(),
+        &[
+            "worktree",
+            "move",
+            initial.to_str().unwrap(),
+            physical.to_str().unwrap(),
+        ],
+    );
+    let link = outside.join("Checkout Link");
+    std::os::unix::fs::symlink(&base, &link).unwrap();
+    let checkout = link.join("ken-2211");
+    let sibling = outside.join("Work-Trees/ken-2211");
+    std::fs::create_dir_all(&sibling).unwrap();
+    assert_eq!(claude_slug(&checkout), claude_slug(&sibling));
+    let legacy = projects.join(claude_slug(&checkout));
+    let owned = projects.join(claude_owned_key(&checkout));
+    let sibling_project = projects.join(claude_owned_key(&sibling));
+    for dir in [&legacy, &owned, &sibling_project] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let foreign = owned.join("foreign.jsonl");
+    let canary = neighbour_row("user", &sibling);
+    std::fs::write(&foreign, &canary).unwrap();
+
+    let pi = transcript_recording_pi(&outside);
+    let probe_pi = outside.join("probe/pi");
+    std::fs::create_dir(probe_pi.parent().unwrap()).unwrap();
+    write_executable(&probe_pi, probe_script(&pi));
+    world.runner.env.extend([
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("pi={}", probe_pi.display()),
+        ),
+        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
+    ]);
+    let mut request = launch_request("KEN-2211", &checkout);
+    request["harness"] = json!("pi");
+    request["model"] = json!("pi-claude/fable");
+    request["account"] = json!(seat);
+    let panes = world.server.panes();
+    let refused = effect_report(&world.runner.op_fleet(&request));
+    assert_eq!(
+        refused["intent"]["observation"]["cause"], "claude-project-owner",
+        "{refused}"
+    );
+    assert_eq!(world.server.panes(), panes);
+    assert_eq!(std::fs::read_to_string(&foreign).unwrap(), canary);
+    std::fs::remove_file(foreign).unwrap();
+
+    world.probe_env("PROBE_RUN", &format!(
+        "printf 'grant=%s\\n' \"$KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT\"\nprintf 'native-key=%s\\n' \"${{CLAUDE_CODE_PROJECT_DIR_NAME:-}}\"\ntouch '{}' 2>/dev/null\ntouch '{}' 2>/dev/null\ntouch '{}' 2>/dev/null",
+        owned.join("probe").display(), legacy.join("probe").display(), sibling_project.join("probe").display()
+    ));
+    let report = effect_report(&world.runner.op_fleet(&request));
+    assert_ne!(report["intent"]["outcome"], "failed", "{report}");
+    let output = world.probe_in(&checkout, "KEN-2211", 1);
+    let grant: Value = serde_json::from_str(
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("grant="))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(grant["checkout"], json!(physical));
+    assert_eq!(grant["physicalProject"], json!(owned));
+    assert_eq!(
+        grant["project"],
+        json!(seat.join("projects").join(claude_owned_key(&checkout)))
+    );
+    assert!(output.lines().any(|line| line == "native-key="));
+    assert!(owned.join("probe").exists());
+    assert!(!legacy.join("probe").exists());
+    assert!(!sibling_project.join("probe").exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_pi_lane_refuses_an_old_selected_claude_bridge_before_opening() {
+    let mut world = Confined::new();
+    let (_outside, outside) = outside_tmp();
+    let root = outside.join("pi-root");
+    pi_root_ready(&root);
+    let seat = outside.join("claude-seat");
+    plant_credential(&seat);
+    let pi = outside.join("pi");
+    write_executable(
+        &pi,
+        "#!/bin/bash\nif [ \"$1\" = --help ]; then echo 'Pi options'; exit 0; fi\ntouch worker-ran\n",
+    );
+    world.runner.env.extend([
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("pi={}", pi.display()),
+        ),
+        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
+    ]);
+    let cwd = world.runner.state_dir();
+    let mut request = launch_request("KEN-2212", cwd);
+    request["harness"] = json!("pi");
+    request["model"] = json!("pi-claude/fable");
+    request["account"] = json!(seat);
+    let panes = world.server.panes();
+    let refused = effect_report(&world.runner.op_fleet(&request));
+    let observation = &refused["intent"]["observation"];
+    assert_eq!(
+        observation["cause"], "pi-claude-transcript-bridge",
+        "{refused}"
+    );
+    assert!(observation["recovery"].as_str().unwrap().contains("5.0.8"));
+    assert_eq!(world.server.panes(), panes);
+    assert!(!cwd.join("worker-ran").exists());
 }
 
 /// The Claude project projection preserves host transcript readback even

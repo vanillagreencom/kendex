@@ -14,6 +14,7 @@ import { PROVIDER_ID } from "./convert.js";
 import { makeCliDebugOptions } from "./debug.js";
 import { buildPromptContextAppend } from "./prompt-context.js";
 import { extractSkillsBlock, MCP_SERVER_NAME } from "./skills.js";
+import { PROJECT_NAME_VAR, type TranscriptGrant } from "./transcript-project.js";
 
 // --- Effort level mapping ---
 // Pi reasoning levels → CC SDK effort levels
@@ -54,6 +55,7 @@ export interface BuildClaudeQueryOptionsInput {
 	resumeSessionId: string | null;
 	mcpServers?: Record<string, McpSdkServerConfigWithInstance>;
 	claudeExecutable?: string;
+	grant?: TranscriptGrant;
 }
 
 export interface BuiltClaudeQueryOptions {
@@ -69,7 +71,7 @@ export interface BuiltClaudeQueryOptions {
 }
 
 export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): BuiltClaudeQueryOptions {
-	const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, resumeSessionId, mcpServers, claudeExecutable } = input;
+	const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, resumeSessionId, mcpServers, claudeExecutable, grant } = input;
 	const providerSettings = bridgeConfig.provider ?? {};
 	const accountScope = accountSessionScope(account);
 	// Whether to expose the Claude account's claude.ai cloud MCP connectors
@@ -132,10 +134,17 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 	// Manual /compact in CC still works (we never invoke it).
 	// When connectors are enabled, allow claude.ai cloud MCP servers so the
 	// authenticated account's Gmail/Calendar/Drive tools load. Default stays "0".
+	const projectEnv = grant ? { [PROJECT_NAME_VAR]: grant.projectKey } : {};
+	const settingsEnv = {
+		...(!enableCloudMcp ? { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } : {}),
+		...projectEnv,
+	};
 	const childEnv = {
 		...(account ? subscriberProfileEnv(account) : process.env),
 		ENABLE_CLAUDEAI_MCP_SERVERS: enableCloudMcp ? "1" : "0",
 		DISABLE_AUTO_COMPACT: "1",
+		...(grant ? { CLAUDE_CONFIG_DIR: grant.seat } : {}),
+		...projectEnv,
 	};
 	const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 		cwd,
@@ -147,8 +156,8 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 		// Filesystem settings.env overrides the inherited child environment.
 		// SDK settings maps to --settings, above user/project/local settings, so
 		// pin the connector switch there as well without dropping fastMode.
-		...(!enableCloudMcp || providerSettings.fastMode ? { settings: {
-			...(!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {}),
+		...(!enableCloudMcp || grant || providerSettings.fastMode ? { settings: {
+			...(!enableCloudMcp || grant ? { env: settingsEnv } : {}),
 			...(providerSettings.fastMode ? { fastMode: true } : {}),
 		} } : {}),
 		systemPrompt: {

@@ -80,8 +80,8 @@ describe("must-fail controls: connectors-off query enforcement", () => {
 	const rows = [
 		{
 			why: "loaded settings cannot enable cloud connectors",
-			before: '...(!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {}),',
-			after: '...(!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "1" } } : {}),',
+			before: '...(!enableCloudMcp ? { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } : {}),',
+			after: '...(!enableCloudMcp ? { ENABLE_CLAUDEAI_MCP_SERVERS: "1" } : {}),',
 			failure: /command-line settings override user env without dropping fastMode/,
 		},
 		{
@@ -99,6 +99,18 @@ describe("must-fail controls: connectors-off query enforcement", () => {
 			pattern: "user sources load with connectors off",
 		}));
 	}
+});
+
+it("pins the owned transcript directory above filesystem settings for the Claude child", () => {
+	const projectKey = "a".repeat(64);
+	const checkout = "/work tree";
+	const seat = "/claude seat";
+	const project = join(seat, "projects", projectKey);
+	const { queryOptions } = build({ cwd: checkout, grant: { checkout, seat, project, physicalProject: project, projectKey } });
+	assert.equal(queryOptions.cwd, checkout);
+	assert.equal(queryOptions.env.CLAUDE_CONFIG_DIR, seat);
+	assert.equal(queryOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, projectKey);
+	assert.equal(queryOptions.settings.env.CLAUDE_CODE_PROJECT_DIR_NAME, projectKey);
 });
 
 // One session outside any repository, with a marker in the Pi agent-dir
