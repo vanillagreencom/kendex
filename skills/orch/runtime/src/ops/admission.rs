@@ -3220,6 +3220,18 @@ fn hosted_publication_ref(
     send: &PublishedRef,
     destinations: &[String],
 ) -> std::result::Result<bool, ReadFailure> {
+    #[derive(Deserialize)]
+    struct GitReference {
+        #[serde(rename = "ref")]
+        reference: String,
+        object: GitObject,
+    }
+
+    #[derive(Deserialize)]
+    struct GitObject {
+        sha: String,
+    }
+
     let gh =
         crate::watch::github::handle(gh).adding_env(vec![("GH_HOST".into(), "github.com".into())]);
     let branch = crate::verify::segment(branch);
@@ -3237,8 +3249,8 @@ fn hosted_publication_ref(
         let repo = repo.strip_suffix(".git").unwrap_or(repo);
         crate::verify::validate_repo(repo)
             .map_err(|_| "invalid hosted push destination".to_owned())?;
-        let path = format!("repos/{repo}/branches/{branch}");
-        let remote: crate::verify::wire::Branch = gh
+        let path = format!("repos/{repo}/git/ref/heads/{branch}");
+        let remote: GitReference = gh
             .object("publication-ref", &path)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| {
@@ -3247,7 +3259,7 @@ fn hosted_publication_ref(
                     send.reference
                 )
             })?;
-        if remote.commit.sha != send.head {
+        if remote.reference != send.reference || remote.object.sha != send.head {
             return Ok(false);
         }
     }

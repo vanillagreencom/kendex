@@ -5009,8 +5009,8 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
 }
 
 #[test]
-fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
-    const CASE: &str = "a_hosted_publication_distinguishes_detached_and_unread_provider_head";
+fn a_hosted_publication_requires_the_attached_head_and_exact_remote_ref() {
+    const CASE: &str = "a_hosted_publication_requires_the_attached_head_and_exact_remote_ref";
     if !isolated_row(CASE) {
         return;
     }
@@ -5083,7 +5083,7 @@ fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
     );
     let clock = FakeClock::new();
     let mut baseline = Baseline::default();
-    let destination = "repos/owner/alternate/branches/ken-h";
+    let destination = "repos/owner/alternate/git/ref/heads/ken-h";
     let gh_probe = root.join("gh-host-probe");
     let host_log = root.join("gh-host.log");
     write_executable(
@@ -5117,11 +5117,9 @@ fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
     let branch = disk.join("remote/clone/.git/refs/heads/ken-h");
     std::fs::create_dir_all(branch.parent().unwrap()).unwrap();
     std::fs::write(branch, format!("{head}\n")).unwrap();
-    let branch_reply = |oid: &str| {
-        json!({"body": {"commit": {"sha": oid, "commit": {"committer": null}},
-            "protected": false}})
-    };
-    world.gh(destination, branch_reply(&base));
+    let ref_reply = |name: &str, oid: &str| json!({"body": {"ref": name, "object": {"type": "commit", "sha": oid}}});
+    let saved_ref = "refs/heads/ken-h";
+    world.gh(destination, ref_reply(saved_ref, &base));
     let moved = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 720);
     assert!(
         !moved
@@ -5144,13 +5142,38 @@ fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
             "remote-ref-unavailable repo=owner/alternate ref=refs/heads/ken-h status=404"
         )
     );
-    world.gh(destination, branch_reply(&head));
+    world.gh(destination, ref_reply("refs/heads/renamed", &head));
+    let renamed = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1440);
+    assert!(
+        !renamed
+            .failed
+            .unwrap_or_default()
+            .contains("launch-hold-narrow-unread")
+    );
+    assert_eq!(
+        world.fleet()["lanes"][0]["touched"],
+        json!(["src/"]),
+        "a different ref at the saved commit must retain the hold"
+    );
+    world.gh(
+        destination,
+        json!({"body": {"object": {"type": "commit", "sha": head}}}),
+    );
+    let unnamed = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1680);
+    let failure = unnamed.failed.unwrap_or_default();
+    assert!(
+        failure.contains("read=push-destination cause=refused github-response-invalid"),
+        "{failure}"
+    );
+    assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/"]));
+
+    world.gh(destination, ref_reply(saved_ref, &head));
     pass_as(
         Duty::Heartbeat,
         &mut body,
         &mut baseline,
         &clock,
-        SINCE_EPOCH + 1440,
+        SINCE_EPOCH + 1920,
     )
     .unwrap();
     assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/a.sh"]));
@@ -5160,7 +5183,7 @@ fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
         .iter()
         .filter(|line| line.contains(destination))
         .collect();
-    assert_eq!(publication_hosts, vec![&expected; 4]);
+    assert_eq!(publication_hosts, vec![&expected; 6]);
     assert!(
         hosts
             .iter()
