@@ -346,6 +346,11 @@ Record whether `autoMergeRequest` is set.
 
    With `pr_order` reading `push-first`, add `--draft` to that command. The caller's first-head review call ([start-worktree.md](start-worktree.md) § 2.1), run with `[MARK_READY]` `true`, owns the ready transition.
 
+   For a new PR carrying any approved mirror, replace the create command with
+   [Create an approved carrier PR](../references/publication.md#create-an-approved-carrier-pr).
+   This also applies to a joined or micro publication. Use the returned number
+   for the body update below and stop if the create is held.
+
    With an existing pull request, update its body instead:
 
    ```bash

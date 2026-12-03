@@ -3814,12 +3814,12 @@ approved_triage_read() {
     body=$(approved_triage_body "$approval" "$progress" | jq -er '.') || return 1
     parsed=$(done_when_parse "${body%.}" '[]') || return 1
     jq -c --argjson progress "$progress" '{description, completion_state, merged_at: $progress.merged_at,
-        delivery: $progress.delivery, proved_boxes: ($progress.boxes | keys | map(tonumber))}' <<<"$parsed"
+        delivery: $progress.delivery, records: $progress.records, proved_boxes: ($progress.boxes | keys | map(tonumber))}' <<<"$parsed"
 }
 
 approved_triage_record() {
     local issue="$1" approval="$2" prior="$3" stamp="$4" met="$5" retire="$6" proof="$7" delivery="$8"
-    local patch reply comment_id checked marker returned credential disposition status=0 cause=readback-unavailable
+    local patch reply comment_id checked marker returned credential disposition retry_status=0 status=0 cause=readback-unavailable
     patch=$(jq -ceS --arg at "$stamp" --argjson delivery "$delivery" --argjson met "$met" --argjson retire "$retire" \
         --argjson proof "$proof" '
         .boxes as $old
@@ -3842,6 +3842,14 @@ approved_triage_record() {
     credential=$(linear_credential_binding) || return 1
     disposition=$(jq -cS '.boxes |= map_values(.action)' <<<"$patch") || return 1
     comment_id=$(linear_effect_uuid kendex-approved-triage-proof "$marker" "$credential" "$disposition") || return 1
+    if [[ -n "${proof_retry:-}" ]]; then
+        # A replay is the same attributed write, with the same evidence. A
+        # definitive direct lookup is required even after the comments list.
+        jq -e --arg id "$comment_id" --argjson patch "$patch" \
+            '.comment_id == $id and .patch == $patch' <<<"$proof_retry" >/dev/null || return 1
+        supersession_comment_exists "$comment_id" "$(jq -er '.uuid' <<<"$approval")" || retry_status=$?
+        [[ "$retry_status" == 1 ]] || return 1
+    fi
     if jq -e --arg id "$comment_id" '.records | has($id)' <<<"$prior" >/dev/null; then
         cause=actor-or-proof-mismatch
     else
@@ -3855,14 +3863,14 @@ approved_triage_record() {
             cause=actor-or-proof-mismatch
         fi
         if [[ -z "$returned" ]]; then
-            jq -cn --arg issue "$issue" --arg comment_id "$comment_id" --argjson status "$status" \
-                '{error:"approved-triage-proof-write-unconfirmed", issue:$issue, comment_id:$comment_id, status:$status}' >&2
+            jq -cn --arg issue "$issue" --arg comment_id "$comment_id" --argjson status "$status" --argjson patch "$patch" \
+                '{error:"approved-triage-proof-write-unconfirmed", issue:$issue, comment_id:$comment_id, status:$status, patch:$patch}' >&2
             return 1
         fi
         comment_id="$returned"
     fi
-    jq -cn --arg issue "$issue" --arg comment_id "$comment_id" --arg cause "$cause" \
-        '{error:"approved-triage-proof-committed", issue:$issue, comment_id:$comment_id, cause:$cause}' >&2
+    jq -cn --arg issue "$issue" --arg comment_id "$comment_id" --arg cause "$cause" --argjson patch "$patch" \
+        '{error:"approved-triage-proof-committed", issue:$issue, comment_id:$comment_id, cause:$cause, patch:$patch}' >&2
     return 1
 }
 
@@ -3892,7 +3900,7 @@ complete_issue() {
     local done_when_superseded=""
     local done_when_failed=""
     local post_merge_at=""
-    local evidence_file="" expected_description_file="" record_evidence_only=false approved_file="" approved_delivery=null
+    local evidence_file="" expected_description_file="" record_evidence_only=false approved_file="" approved_delivery=null proof_retry_file="" proof_retry=""
     local output_format=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -3923,6 +3931,11 @@ complete_issue() {
         --approved-triage-file)
             linear_require_option_value "$@" || return 1
             approved_file="$2"
+            shift 2
+            ;;
+        --approved-proof-retry-file)
+            linear_require_option_value "$@" || return 1
+            proof_retry_file="$2"
             shift 2
             ;;
         --approved-delivery)
@@ -4073,6 +4086,11 @@ complete_issue() {
            -n "$summary$post_merge_at" || "$retire_json" != '{}' ]]; then
         jq -cn '{error: "done-when-evidence-only-options"}' >&2
         return 1
+    fi
+    if [[ -n "$proof_retry_file" ]]; then
+        [[ -n "$approved_file" && -n "$done_when_met" && -n "$evidence_file" ]] || return 1
+        proof_retry=$(jq -ce 'select(.error == "approved-triage-proof-write-unconfirmed" and
+            (.comment_id | type == "string") and (.patch | type == "object"))' "$proof_retry_file") || return 1
     fi
     linear_guard_issue_team complete "$issue_id" || return 1
 

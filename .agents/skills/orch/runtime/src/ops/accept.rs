@@ -90,6 +90,25 @@ pub fn accept(
     env: &Env,
     locking: Locking,
 ) -> Result<Applied> {
+    if r.outcome == StageOutcome::NoChange
+        && r.run_dir.is_none()
+        && let Some(item) = state::item_of(path)
+        && item.split_once('-').is_some_and(|(team, n)| {
+            team.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                && team
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        super::artifact::verify_approved_no_change(
+            settings,
+            item,
+            &r.round_id,
+            r.end.as_ref().map(|end| end.from_artifact.as_path()),
+        )?;
+    }
     let issue = completed_issue(path, r, settings)?;
     let mut applied = super::apply_request(
         path,
@@ -99,25 +118,6 @@ pub fn accept(
         None,
         &|| {},
         |doc| {
-            if r.outcome == StageOutcome::NoChange
-                && r.run_dir.is_none()
-                && let Some(item) = state::item_of(path)
-                && item.split_once('-').is_some_and(|(team, n)| {
-                    team.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
-                        && team
-                            .bytes()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                        && !n.is_empty()
-                        && n.bytes().all(|b| b.is_ascii_digit())
-                })
-            {
-                super::artifact::verify_approved_no_change(
-                    settings,
-                    item,
-                    &r.round_id,
-                    r.end.as_ref().map(|end| end.from_artifact.as_path()),
-                )?;
-            }
             let verified = if let Some(stage) = super::item::checkpoint_stage(path, doc, r)? {
                 let base = stage
                     .checkpoint_base

@@ -1509,13 +1509,25 @@ pub(super) fn verify_approved_no_change(
     receipt: Option<&Path>,
 ) -> Result<()> {
     let unread = |cause: &str| refuse("no-change-unverifiable", cause);
-    let approval = super::boxes::approved_checklist(settings, item).map_err(|e| unread(&e))?;
-    let Some(approval) = approval else {
-        if super::boxes::synced_mirror(settings, item).map_err(|e| unread(&e))? {
-            return Err(unread("trusted approval is absent"));
+    use super::boxes::TriageLaunch;
+
+    let (launch, hosted) =
+        super::boxes::launch_context(settings, item, true).map_err(|cause| unread(&cause))?;
+    let approval = match launch {
+        TriageLaunch::Approved(approval) => approval,
+        TriageLaunch::Ordinary => return Ok(()),
+        TriageLaunch::Unrecorded => {
+            if super::boxes::synced_mirror(settings, item).map_err(|cause| unread(&cause))? {
+                return Err(unread("trusted approval is absent"));
+            }
+            return Ok(());
         }
-        return Ok(());
     };
+    if hosted {
+        return Err(unread(
+            "hosted approved no-change acceptance is unavailable",
+        ));
+    }
     if agent_runtime::confine::confined() {
         return Err(unread("approved acceptance belongs to the overseer"));
     }

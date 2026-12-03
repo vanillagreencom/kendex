@@ -840,6 +840,113 @@ fn approved_verification_and_report_keep_the_original_delivery_deadline() {
     );
 }
 
+#[test]
+fn approved_verification_replays_the_original_pending_proof() {
+    let world = World::new();
+    let body = "## Done when\n- [ ] Post-merge: job time <= 600 s; Where: https://github.com/owner/repo/actions/runs/5/job/77; Why after merge: main; Trigger: merge; Deadline: +48h";
+    world.write_fleet(&json!({"lanes": [], "fleet_log": [],
+        "triage_decisions":{"KEN-9":{"uuid":"uuid-KEN-9","phase":"verified","action":"take-over",
+            "launch":{"kind":"approved","ask":"owner-ask","answer":"owner-answer","repo":"owner/repo",
+                "number":42,"body":body,"verification":{"kind":"bot","actor":"fleet-app","digest":"a".repeat(64)}}}}}));
+    world.plant(
+        "gh.json",
+        &json!({
+            "repos/owner/repo/actions/jobs/77":{"body":{"id":77,"run_id":5,"name":"perf",
+                "head_sha":"a".repeat(40),"status":"completed","conclusion":"success",
+                "started_at":"2026-10-01T00:00:00Z","completed_at":"2026-10-01T00:00:05Z",
+                "check_run_url":"https://api.github.com/repos/owner/repo/check-runs/77"}}
+        }),
+    );
+    let delivery = json!({"repo":"owner/repo","pr":8,"head":"b".repeat(40),
+        "commit":"a".repeat(40),"merged_at":"2026-10-01T00:00:00Z"});
+    let proof = json!({"boxes":{"1":{"action":"met","evidence":"original reading"}},
+        "merged_at":"2026-10-01T00:00:00Z","delivery":delivery});
+    let pending = json!({"error":"approved-triage-proof-write-unconfirmed","issue":"KEN-9",
+        "comment_id":"reserved-proof","patch":proof});
+    let read = |description: &str, records: Value, state| {
+        json!({
+            "body":{"description":description,"completion_state":state,"delivery":delivery,
+                "merged_at":"2026-10-01T00:00:00Z","records":records}
+        })
+    };
+    let absent = read(body, json!({}), "Verifying");
+    let clock = FakeClock::new();
+    let now = epoch("2026-10-01T00:01:00Z");
+    let shared = shared_with(vec![verifying_item("KEN-9", "1", body, false)]);
+    let mut run = verifying::body(world.verifying_context(shared, Lines::default()));
+    let mut baseline = Baseline::default();
+    let check = |run: &mut _, baseline: &mut _, offset| {
+        pass(Duty::Verification, run, baseline, &clock, now + offset).unwrap();
+    };
+    world.plant(
+        "linear.json",
+        &json!({"issues get":absent, "issues complete":{"exit":1,"stderr":pending.to_string()}}),
+    );
+    check(&mut run, &mut baseline, 0);
+    assert_eq!(
+        baseline.get("verifying-supersession", "KEN-9"),
+        Some("armed")
+    );
+    check(&mut run, &mut baseline, 1);
+    let saved = format!("box=1 {pending}");
+    assert_eq!(
+        baseline.get("verifying-supersession", "KEN-9"),
+        Some(saved.as_str())
+    );
+
+    let writes = || {
+        lines(&world.path().join("linear.log"))
+            .into_iter()
+            .filter(|line| line.starts_with("issues complete ") && line.contains("--done-when-met"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(writes().len(), 1);
+    world.plant("linear.json", &json!({"issues get":{"exit":1}}));
+    check(&mut run, &mut baseline, 2);
+    assert_eq!(writes().len(), 1);
+    assert_eq!(
+        baseline.get("verifying-supersession", "KEN-9"),
+        Some(saved.as_str())
+    );
+
+    world.plant(
+        "linear.json",
+        &json!({"issues get":read(body, json!({"reserved-proof":null}), "Verifying")}),
+    );
+    check(&mut run, &mut baseline, 3);
+    assert_eq!(writes().len(), 1);
+    assert_eq!(
+        baseline.get("verifying-supersession", "KEN-9"),
+        Some(saved.as_str())
+    );
+
+    world.plant(
+        "linear.json",
+        &json!({"issues get":absent, "issues complete":{"body":{"success":true}}}),
+    );
+    check(&mut run, &mut baseline, 4);
+    let calls = writes();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls[1].contains("--approved-proof-retry-file"),
+        "{calls:?}"
+    );
+    assert_eq!(
+        baseline.get("verifying-supersession", "KEN-9"),
+        Some(saved.as_str())
+    );
+
+    let checked = body.replace("[ ]", "[x]") + "\n  Evidence: original reading";
+    world.plant(
+        "linear.json",
+        &json!({"issues get":read(&checked, json!({"reserved-proof":proof}), "Done"),
+        "issues complete":{"body":{"success":true}}}),
+    );
+    check(&mut run, &mut baseline, 5);
+    assert!(baseline.get("verifying-supersession", "KEN-9").is_none());
+    assert_eq!(writes().len(), 2);
+}
+
 /// One owed item from its row: id, state, priority, lane, host, harness,
 /// model, delivery.
 type OwedRow<'a> = (

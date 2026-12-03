@@ -369,7 +369,7 @@ Each row's steps:
   1. Re-read once after a brief pause.
   2. If B still fails, re-delegate only the missing commit, or the commit or revert of the leftover files.
   3. Do not proceed.
-- **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise. Neither route below asks the overseer.
+- **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise. Apply the local or hosted approval route in **Close The Round's Stages**.
   - Where it permits ending this round with no change → Close The Round's Stages with `no-change`, then Store Proposed Rules, then end the workflow and return `no-change` to the caller.
   - Where it does not, the round is final → Close The Round's Stages with `fail`, then Store Proposed Rules, then end the workflow and report.
 - **`no-change`, fail.**
@@ -414,7 +414,7 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
    ```
 
    - `outcome` is the table's word: `pass`, `pass-excused`, `handed-over`, `no-change` or `fail`. `pass-excused` needs an exception the round began with.
-   - For an approved mirror's no-change result, give the real receipt to the overseer on the control host. The overseer runs this same acceptance there, adding `"end":{"from_artifact":"[RECEIPT_PATH]"}` with its retained copy of the checked receipt. The runtime matches its approval and verification actor against the current fleet record before the stage can close.
+   - For a local approved mirror's no-change result, give the checked receipt to the overseer on the control host. The overseer adds `"end":{"from_artifact":"[RECEIPT_PATH]"}` with its retained copy. The runtime matches its approval and verification actor against the current fleet record before the stage can close. For a hosted approved mirror, report the unavailable no-change acceptance and retain the receipt and open stage for the overseer.
    - `summary_file` holds the receipt's `summary`, written to that path with the harness file tool.
    - `[SCREENSHOTS]` is the receipt's `screenshots` as the check echoed it, `[]` where it echoed none.
    - Omit `summary_file` and `attachments` for a bundled round. Its dev agent posts each sub-issue's summary under [dev-implement.md § 9.1](../../dev/workflows/dev-implement.md#91-completion-summary-file), and the parent's under [§ 11](../../dev/workflows/dev-implement.md#11-return-bundled).

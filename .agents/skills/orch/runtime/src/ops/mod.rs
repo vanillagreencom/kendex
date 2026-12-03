@@ -409,8 +409,12 @@ fn bind_approved_pr(
         let current = boxes::approved_in(doc, item)
             .map_err(|cause| refuse(&cause))?
             .ok_or_else(|| refuse("approval-missing"))?;
-        if current.binding() != observed.binding() || !current.can_bind(observed, delivery) {
-            return Err(refuse("approval-or-delivery-changed"));
+        let original =
+            boxes::recorded_publication(path, doc, item).map_err(|cause| refuse(&cause))?;
+        if current.binding() != observed.binding()
+            || !current.can_bind(observed, delivery, original)
+        {
+            return Err(refuse("original-publication-not-confirmed"));
         }
         doc.get_mut("triage_decisions")
             .and_then(|rows| rows.get_mut(item))
@@ -418,6 +422,58 @@ fn bind_approved_pr(
             serde_json::to_value(delivery)?;
         Ok(())
     })
+}
+
+/// Reserve the controller's create effect or record its exact result for
+/// every approved item the publication carries, in one fleet write.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the controller's create effect records its pending write and confirmed result through the fleet journal"
+)]
+fn record_pr_creation(
+    path: &Path,
+    locking: Locking,
+    approvals: &std::collections::BTreeMap<String, boxes::ApprovalBinding>,
+    pending: &Value,
+    delivery: Option<&boxes::ApprovedPr>,
+) -> Result<()> {
+    let transition = || {
+        journal::commit(path, locking, &|| {}, |doc| {
+            for (item, binding) in approvals {
+                let refuse = |cause: &str| {
+                    Error::from(agent_runtime::Error::refused(
+                        "approved-triage-delivery-unverified",
+                        &[("item", item), ("cause", cause)],
+                    ))
+                };
+                let current = boxes::approved_in(doc, item)
+                    .map_err(|cause| refuse(&cause))?
+                    .ok_or_else(|| refuse("approval-missing"))?;
+                let row = doc
+                    .get_mut("triage_decisions")
+                    .and_then(|rows| rows.get_mut(item))
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| refuse("approval-missing"))?;
+                if &current.binding() != binding
+                    || row.get("delivery_pr").is_some_and(|value| !value.is_null())
+                {
+                    return Err(refuse("approval-or-delivery-changed"));
+                }
+                match delivery {
+                    None if !row.contains_key("delivery_pr_pending") => {
+                        row.insert("delivery_pr_pending".to_owned(), pending.clone());
+                    }
+                    Some(delivery) if row.get("delivery_pr_pending") == Some(pending) => {
+                        row.remove("delivery_pr_pending");
+                        row.insert("delivery_pr".to_owned(), serde_json::to_value(delivery)?);
+                    }
+                    _ => return Err(refuse("publication-create-already-pending")),
+                }
+            }
+            Ok(())
+        })
+    };
+    record::reread(transition, Error::key)
 }
 
 /// [`apply`] with the host facts a fleet transition judges live processes

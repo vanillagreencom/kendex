@@ -72,6 +72,24 @@ git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEA
 - Use the same diff and the repository's release policy to determine whether `## Callers` is required. Report a missing section or missing search evidence as a body defect and correct it before posting.
 - A failed read stops the body build: never post a body that went unchecked.
 
+### Create an approved carrier PR
+
+If a new PR carries an approved mirror, send creation through the fleet
+controller. Identify the carrier by its fleet item and use the branch and
+full head from the push already completed by this publication. Write the
+request with `carrier`, `repo`, `branch`, `base`, `head`, `title`, `body` and
+`draft`. Use the checked base, title, body and draft choice of the submit
+step. The controller runs from its base checkout:
+
+```bash
+.agents/skills/orch/scripts/orch-runtime state create-approved-pr --request [REQUEST_FILE]
+```
+
+The command verifies the pushed head and records the PR returned by this
+create for every approved item on the fleet carrier. Use that PR number
+when publishing the numbered proof records. An unanswered create stays
+held. Reconcile it with the overseer before another publication attempt.
+
 ### Bind approved deliveries
 
 For every approved item carried by this pull request, run the following from
@@ -81,6 +99,13 @@ transition, arm or direct merge of this head:
 ```bash
 .agents/skills/orch/scripts/orch-runtime state approved-pr --item [ITEM] --repo "[OWNER/REPO]" --pr [PR_NUMBER]
 ```
+
+The command accepts the original PR from the controller's create result or
+the exact PR already recorded for that item or its fleet carrier. A member
+joined before review can use the controller's existing pin for its carrier. A
+standalone merge's branch and matching proof body do not establish that
+identity. When recovering an older delivery, keep it held until its
+original PR is corroborated.
 
 A hosted lane sends this step through its existing overseer route. Continue
 only when each reply records the live head. A refusal leaves the PR unarmed.
