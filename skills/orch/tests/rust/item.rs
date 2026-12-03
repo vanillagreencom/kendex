@@ -3781,22 +3781,30 @@ mod dev_artifacts {
         let w = World::new();
         w.with_origin();
         let merge_base = w.head();
-        w.commit("first.txt");
+        w.commit("code.rs");
         let earlier = w.head();
         let earlier_run = w.range_run("earlier", &merge_base);
+        fs::write(earlier_run.join("paths"), "code.rs\n").unwrap();
         let earlier_stage = World::ledger_stage(&earlier_run);
         let sibling = git(
             &w.wt,
             &["commit-tree", &w.tree(), "-p", &merge_base, "-m", "side"],
         );
 
-        w.commit("fix.txt");
+        w.commit("notes.md");
         let round = w.begin_with(&json!({
             "op": "begin-round", "kind": "dev",
             "exception": {"by": "overseer", "id": "retained-fix", "excused": ["lint"]}
         }));
         w.stamp(&round);
         let run = w.range_run("changed", &earlier);
+        let newer = w.range_run("newer", &earlier);
+        // Validation classifies the range as docs-only and runs the range
+        // command because the branch also contains code.
+        for run in [&run, &newer] {
+            fs::write(run.join("paths"), "notes.md\n").unwrap();
+            w.record_start(run, "docs-only=true");
+        }
         let off_line = w.range_run("off-line", &sibling);
         let wrong_tree = w.range_run("wrong-tree", &earlier);
         let earlier_tree = git(&w.wt, &["rev-parse", &format!("{earlier}^{{tree}}")]);
@@ -3811,13 +3819,16 @@ mod dev_artifacts {
         unrelated["round_id"] = json!("r1");
         let mut unfinished_prior = earlier_stage.clone();
         unfinished_prior["end"] = json!(later + 1);
-        let wrong_stage = |run: &Path| {
+        let same_round_stage = |run: &Path| {
             let mut stage = World::ledger_stage(run);
             for key in ["round_id", "start", "end"] {
                 stage[key] = cited[key].clone();
             }
             stage
         };
+        let mut newer = same_round_stage(&newer);
+        newer["start"] = json!(later + 2);
+        newer["end"] = json!(later + 3);
         let before = w.doc();
         let ledger = |stages: &[&Value]| {
             let mut doc = before.clone();
@@ -3832,8 +3843,15 @@ mod dev_artifacts {
             (&run, vec![&unfinished_prior, &cited]),
             (&run, vec![&earlier_stage]),
             (&run, vec![&earlier_stage, &unrelated]),
-            (&off_line, vec![&earlier_stage, &wrong_stage(&off_line)]),
-            (&wrong_tree, vec![&earlier_stage, &wrong_stage(&wrong_tree)]),
+            (
+                &off_line,
+                vec![&earlier_stage, &same_round_stage(&off_line)],
+            ),
+            (
+                &wrong_tree,
+                vec![&earlier_stage, &same_round_stage(&wrong_tree)],
+            ),
+            (&run, vec![&earlier_stage, &cited, &newer]),
         ] {
             ledger(&stages);
             refused(&w.range_write(&round, run), "run-off-round");

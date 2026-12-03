@@ -1066,7 +1066,7 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
             && rows[index]
                 .proof
                 .as_ref()
-                .is_some_and(|proof| proof.tree == tree && !proof.docs_only)
+                .is_some_and(|proof| proof.tree == tree)
             && run.compared_from.as_deref() == Some(from)
             && sha(from)
             && from != base
