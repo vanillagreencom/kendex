@@ -29,6 +29,7 @@ List:
                         bulk-list's) a body reads without the attribution
                         line create opens it with: the body its caller
                         posted. --format=raw keeps the stored body.
+                        --actors adds the attributed bot actor to safe rows.
 
 Bulk List:
   comments.sh bulk-list <ID1> <ID2> ... [--stdin] [--format=safe|raw]
@@ -125,8 +126,14 @@ read_body_file() {
     body=$(<"$body_file")
 }
 
+# Preserve the distinction between a user comment and an unread bot actor.
+COMMENT_AUTHOR_JQ='def with_comment_actor:
+    (if has("botActor") and (.botActor == null or (.botActor.id | type == "string" and length > 0))
+     then {bot_actor_id: .botActor.id} else {} end) as $actor
+    | comment_safe + $actor;'
+
 list_comments() {
-    local issue_id=""
+    local issue_id="" actors=false
     FORMAT="${DEFAULT_FORMAT}"
 
     # Parse arguments
@@ -134,6 +141,7 @@ list_comments() {
         case "$1" in
             --format) FORMAT="$2"; shift 2 ;;
             --format=*) FORMAT="${1#--format=}"; shift ;;
+            --actors) actors=true; shift ;;
             *) issue_id="$1"; shift ;;
         esac
     done
@@ -156,6 +164,7 @@ list_comments() {
                     updatedAt
                     user { name email }
                     user { id }
+                    botActor { id }
                     parent { id }
                     url
                 }
@@ -174,7 +183,12 @@ list_comments() {
             linear_public_result "$result"
             ;;
         safe|*)
-            format_comments_list "$result"
+            if [[ "$actors" == true ]]; then
+                jq -ce "$COMMENT_SAFE_JQ$COMMENT_AUTHOR_JQ"'
+                    .issue.comments.nodes | select(type == "array") | map(with_comment_actor)' <<<"$result"
+            else
+                format_comments_list "$result"
+            fi
             ;;
     esac
 }
@@ -239,14 +253,12 @@ bulk_list_comments() {
     result=$(linear_issue_refs_read "$fields" "$id_json") || return 1
 
     local listing
-    listing=$(jq -s --arg format "$FORMAT" "$COMMENT_SAFE_JQ$OWNER_RULING_JQ"'
+    listing=$(jq -s --arg format "$FORMAT" "$COMMENT_SAFE_JQ$COMMENT_AUTHOR_JQ$OWNER_RULING_JQ"'
         .[0] as $ids | .[1].refs as $refs
         | (.[1].nodes | map({key: .identifier, value: .comments.nodes}) | from_entries) as $read
         | reduce $ids[] as $i ({}; .[$i] = $read[$refs[$i]])
         | if $format == "raw" then . else map_values(map(
-            (if has("botActor") and (.botActor == null or (.botActor.id | type == "string" and length > 0))
-              then {bot_actor_id: .botActor.id} else {} end) as $actor
-            | comment_safe + $actor | .ruling = owner_ruling)) end' <<<"$id_json"$'\n'"$result") || return 1
+            with_comment_actor | .ruling = owner_ruling)) end' <<<"$id_json"$'\n'"$result") || return 1
     if [[ "$FORMAT" == raw ]]; then
         printf '%s\n' "$listing"
     else

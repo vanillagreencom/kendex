@@ -459,16 +459,17 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    That live UTC timestamp is `[MERGED_AT]`. An absent or unreadable timestamp is a tracker-completion failure.
 
-   On a pull-request delivery, read the PR body:
+   On a pull-request delivery, read the PR body and its delivery fields:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json body --jq .body
+   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --repo "[OWNER/REPO]" --json body,number,headRefOid,mergeCommit
    ```
 
    Write `[EVIDENCE_FILE]` under the checkout's `tmp/`: one `N: text` line per selected box, the text citing the recorded proof.
 
-   - On a pull-request delivery, take `[MET_BOXES]` and those lines from the body's `## Done-when evidence` section.
-   - For an approved mirror, require exactly one matching `Approved Triage checklist:` line from the PR body before using its numbers. Compare the UUID, ask, answer and digest to the current approval file. A direct delivery verifies the same binding on the proof it read against the published head. Keep mismatched proof unresolved.
+   - On a pull-request delivery, take ordinary items' `[MET_BOXES]` and lines from `## Done-when evidence`. For each approved mirror carried by this PR, use only its own [publication proof record](../references/publication.md#pr-body). Require exactly one record for its UUID and verify the ask, answer and digest against the approval and the repository, PR number and head against the live merged PR. Take the evidence lines from that record's `boxes`.
+   - For an approved mirror on a pull-request delivery, pass `--approved-delivery [JSON]` to completion. Use the destination `repo` in lowercase, `pr`, full `head`, full merge commit as `commit` and `merged_at` from the verified PR. If the authoritative checklist already records another delivery, preserve its proof and use its recorded merge for verification. A later PR cannot supply missing proof on that delivery.
+   - For an approved mirror on a direct delivery, verify the item and approval binding on the proof against the published head. Keep mismatched proof unresolved.
    - A direct delivery ([base-publication.md](base-publication.md)) creates no pull request and reads no body.
    - Include an already-ticked box whose Evidence line needs adding, from the attached evidence file that holds its proof.
    - Select `[MET_BOXES]` under the acceptance rule. Write `all` only where that rule accepts every box. Otherwise list the box numbers in section order from 1, comma-separated.
@@ -481,6 +482,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    For an approved mirror, add `--approved-triage-file [APPROVAL_FILE]`, including when the evidence flags are omitted. Verify the returned proof and state through that command.
 
+   - A proof readback refusal names the comment ID. Reconcile that comment on the same item with the bound verification actor, then repeat the same completion call. Preserve the committed comment.
    - Hold a rate-limited completion under the linear skill's `patterns/workflow-actions.md` § Quota Holds. Never record it as a failed step.
    - A required supersession that fails stays a tracker-completion failure after Done.
      - Keep the transition and its structured `supersession-incomplete` diagnostic.
@@ -488,6 +490,8 @@ Use `-C` and absolute paths, never `cd &&` chains.
      - That retry succeeds only after an open child's disposition.
    - Done alone does not prove these effects completed.
    - A canceled or unreadable issue is a tracker failure, not a merge record. Carry the diagnostic into § 6, and claim no tracker completion.
+
+   **Complete approved mirrors carried by this delivery.** Read each joined Linear item's current approval and repeat this step with its own proof record and evidence file. Keep an unproved joined item open. A PR reference alone supplies no completion proof.
 
    **Complete the in-PR bundle's children.** This step alone selects each child's proved boxes and completes the child at merge.
 

@@ -426,6 +426,9 @@ Complete Options:
   --approved-triage-file <path>
                          Use the fleet-approved mirror checklist and its
                          attributed proof. This leaves the synced body intact.
+  --approved-delivery <json>
+                         Record the approved mirror's exact merged pull request
+                         with repo, pr, head, commit and merged_at.
   --record-evidence-only  Record explicitly numbered met boxes and their
                          evidence, leaving the issue state and other boxes
                          as they are. Requires an evidence-file line for
@@ -3689,10 +3692,19 @@ complete_superseded_issues() {
     done
 }
 
+github_synced_issue() {
+    jq -e 'any(.issue.syncedWith[]?.metadata; .owner != null and .repo != null and .number != null)' >/dev/null
+}
+
 retry_issue_supersession() {
     local issue="$1" result replacement description parsed identity
     linear_guard_issue_team complete "$issue" || return 1
     result=$(get_issue "$issue" --format=raw) || return 1
+    # A GitHub-synced description cannot grant cancellation authority.
+    if github_synced_issue <<<"$result"; then
+        jq -c '.issue | {success: true, identifier, state: .state.name}' <<<"$result"
+        return
+    fi
     if ! jq -e '.issue.state.type == "completed"' <<<"$result" >/dev/null; then
         jq -cn --arg issue "$issue" '{error: "supersession-retry-not-done", issue: $issue}' >&2
         return 1
@@ -3737,38 +3749,49 @@ approved_triage_binding() {
     jq -c '. + {marker: ("Approved Triage checklist: " + ({uuid, ask, answer, digest: .verification.digest} | tojson))}' <<<"$approval"
 }
 
+APPROVED_DELIVERY_JQ='def approved_delivery($approved):
+    type == "object" and (.repo == ($approved.repo | ascii_downcase))
+    and (.pr | type == "number" and . > 0 and floor == .)
+    and all([.head, .commit][]; type == "string" and test("^[0-9a-f]{40}$"))
+    and (.merged_at | type == "string" and test("Z$"));'
+
 # Recover the trusted verification events for this exact immutable checklist.
 # An event contributes only numbered dispositions and its proof, so independent
 # verified writes can be replayed in any order. Conflicting dispositions hold.
 approved_triage_progress() {
     local issue="$1" approval="$2" comments
     comments=$("$BASH" "$SCRIPT_DIR/comments.sh" bulk-list "$issue" --format=safe) || return 1
-    jq -ce --arg id "$issue" --argjson approved "$approval" '
+    jq -ce --arg id "$issue" --argjson approved "$approval" "$APPROVED_DELIVERY_JQ"'
         def proof: type == "object"
             and (.merged_at | type == "string")
+            and (.delivery == null or (.delivery | approved_delivery($approved)) and .merged_at == .delivery.merged_at)
             and (.boxes | type == "object"
                 and all(to_entries[]; (.key | test("^[1-9][0-9]*$"))
                   and (.value.action | IN("met", "waived", "failed", "superseded"))
                   and (.value.evidence | type == "string" and test("\\S"))));
-        .[$id] | select(type == "array")
-        | [.[] | select(has("bot_actor_id") and
+        def attributed: has("bot_actor_id") and
               (if $approved.verification.kind == "bot" then .bot_actor_id == $approved.verification.actor
-               else .bot_actor_id == null and .user_id == $approved.verification.actor end))
-            | (.body | split("\n")) as $lines
+               else .bot_actor_id == null and .user_id == $approved.verification.actor end);
+        .[$id] | select(type == "array")
+        | [.[] | (.body | split("\n")) as $lines
             | select($lines[0] == "## Verification" and $lines[2] == $approved.marker)
-            | {id, record: ($lines[3] | ltrimstr("Proof: ") | fromjson
-                  | if proof then . else error("approved-triage-proof-invalid") end)}]
-        | reduce .[] as $event ({boxes:{}, merged_at:"", records:{}};
+            | {id, record: (if attributed then $lines[3] | ltrimstr("Proof: ") | fromjson
+                  | if proof then . else error("approved-triage-proof-invalid") end else null end)}]
+        | reduce .[] as $event ({boxes:{}, merged_at:"", delivery:null, records:{}};
             .records[$event.id] = $event.record
             | $event.record as $r
-            | if $r.merged_at == "" then .
+            | if $r == null then . else
+              if $r.merged_at == "" then .
               elif .merged_at == "" or .merged_at == $r.merged_at then .merged_at = $r.merged_at
               else error("approved-triage-merge-conflict") end
+            | if $r.delivery == null then .
+              elif .delivery == null or .delivery == $r.delivery then .delivery = $r.delivery
+              else error("approved-triage-delivery-conflict") end
             | reduce ($r.boxes | to_entries[]) as $b (.;
                 if .boxes[$b.key] == null then .boxes[$b.key] = $b.value
                 elif .boxes[$b.key].action == $b.value.action
                   and ($b.value.action == "met" or .boxes[$b.key].evidence == $b.value.evidence) then .
-                else error("approved-triage-proof-conflict") end))
+                else error("approved-triage-proof-conflict") end) end)
     ' <<<"$comments"
 }
 
@@ -3790,37 +3813,52 @@ approved_triage_read() {
     progress=$(approved_triage_progress "$issue" "$approval") || return 1
     body=$(approved_triage_body "$approval" "$progress" | jq -er '.') || return 1
     parsed=$(done_when_parse "${body%.}" '[]') || return 1
-    jq -c --argjson progress "$progress" '{description, completion_state, merged_at: $progress.merged_at}' <<<"$parsed"
+    jq -c --argjson progress "$progress" '{description, completion_state, merged_at: $progress.merged_at, delivery: $progress.delivery}' <<<"$parsed"
 }
 
 approved_triage_record() {
-    local issue="$1" approval="$2" prior="$3" stamp="$4" met="$5" retire="$6" proof="$7"
-    local patch reply comment_id checked marker
-    patch=$(jq -ce --arg at "$stamp" --argjson met "$met" --argjson retire "$retire" \
+    local issue="$1" approval="$2" prior="$3" stamp="$4" met="$5" retire="$6" proof="$7" delivery="$8"
+    local patch reply comment_id checked marker returned status=0 cause=readback-unavailable
+    patch=$(jq -ceS --arg at "$stamp" --argjson delivery "$delivery" --argjson met "$met" --argjson retire "$retire" \
         --argjson proof "$proof" '
         .boxes as $old
         | ($met | map({key: tostring, value: "met"}) | from_entries) + $retire
         | with_entries(.key as $n | .value as $action | $proof[$n] as $evidence
             | if $old[$n] != null and $old[$n].action != $action then error("approved-triage-proof-conflict")
-              elif $evidence == null and $old[$n].action == $action then empty
+              elif $old[$n].action == "met" or ($old[$n].action == $action and $old[$n].evidence == $evidence) then empty
               elif ($evidence | type) != "string" or ($evidence | test("\\S") | not) then error("approved-triage-proof-missing")
               else .value = {action:$action, evidence:$evidence} end
             | select($old[$n] != .value))
-        | {boxes: ., merged_at: $at}
+        | {boxes: ., merged_at: $at} + (if $delivery == null then {} else {delivery: $delivery} end)
     ' <<<"$prior") || return 1
-    if jq -e --argjson prior "$prior" '.boxes == {} and (.merged_at == "" or .merged_at == $prior.merged_at)' <<<"$patch" >/dev/null; then
+    if jq -e --argjson prior "$prior" '.boxes == {} and (.merged_at == "" or .merged_at == $prior.merged_at)
+        and (.delivery == null or .delivery == $prior.delivery)' <<<"$patch" >/dev/null; then
         return 0
     fi
     marker=$(jq -r '.marker' <<<"$approval") || return 1
-    reply=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$issue" \
-        --body "## Verification"$'\n\n'"${marker}"$'\n'"Proof: ${patch}") || return 1
-    comment_id=$(jq -er 'select(.success == true) | .data.comment.id | strings | select(length > 0)' <<<"$reply") || return 1
-    checked=$(approved_triage_progress "$issue" "$approval") || return 1
-    jq -e --arg id "$comment_id" --argjson patch "$patch" '
-        .records[$id] == $patch and (.boxes as $boxes |
-          all($patch.boxes | to_entries[]; $boxes[.key].action == .value.action))
-        and ($patch.merged_at == "" or .merged_at == $patch.merged_at)
-    ' <<<"$checked" >/dev/null
+    comment_id=$(linear_effect_uuid kendex-approved-triage-proof "$marker" "$patch") || return 1
+    if jq -e --arg id "$comment_id" '.records | has($id)' <<<"$prior" >/dev/null; then
+        cause=actor-or-proof-mismatch
+    else
+        reply=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$issue" --id "$comment_id" \
+            --body "## Verification"$'\n\n'"${marker}"$'\n'"Proof: ${patch}") || status=$?
+        returned=$(jq -er 'select(.success == true) | .data.comment.id | strings | select(length > 0)' <<<"$reply") || returned=''
+        if checked=$(approved_triage_progress "$issue" "$approval"); then
+            if jq -e --arg id "${returned:-$comment_id}" --argjson patch "$patch" '.records[$id] == $patch' <<<"$checked" >/dev/null; then
+                return 0
+            fi
+            cause=actor-or-proof-mismatch
+        fi
+        if [[ -z "$returned" ]]; then
+            jq -cn --arg issue "$issue" --arg comment_id "$comment_id" --argjson status "$status" \
+                '{error:"approved-triage-proof-write-unconfirmed", issue:$issue, comment_id:$comment_id, status:$status}' >&2
+            return 1
+        fi
+        comment_id="$returned"
+    fi
+    jq -cn --arg issue "$issue" --arg comment_id "$comment_id" --arg cause "$cause" \
+        '{error:"approved-triage-proof-committed", issue:$issue, comment_id:$comment_id, cause:$cause}' >&2
+    return 1
 }
 
 # Complete an issue from its checklist and recorded evidence.
@@ -3840,7 +3878,7 @@ complete_issue() {
         return $?
     fi
 
-    local usage="issues.sh complete <issue-id> [--summary <text> | --summary-file <path>] [--done-when-met <all|N[,N...]>] [--done-when-waived <N[,N...]>] [--done-when-superseded <N[,N...]>] [--done-when-failed <N[,N...]>] [--evidence-file <path>] [--expected-description-file <path>] [--approved-triage-file <path>] [--post-merge-at <UTC>] [--record-evidence-only] [--synced-description]"
+    local usage="issues.sh complete <issue-id> [--summary <text> | --summary-file <path>] [--done-when-met <all|N[,N...]>] [--done-when-waived <N[,N...]>] [--done-when-superseded <N[,N...]>] [--done-when-failed <N[,N...]>] [--evidence-file <path>] [--expected-description-file <path>] [--approved-triage-file <path>] [--approved-delivery <json>] [--post-merge-at <UTC>] [--record-evidence-only] [--synced-description]"
     local synced_description="false"
     local summary=""
     local summary_file=""
@@ -3849,7 +3887,7 @@ complete_issue() {
     local done_when_superseded=""
     local done_when_failed=""
     local post_merge_at=""
-    local evidence_file="" expected_description_file="" record_evidence_only=false approved_file=""
+    local evidence_file="" expected_description_file="" record_evidence_only=false approved_file="" approved_delivery=null
     local output_format=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -3880,6 +3918,11 @@ complete_issue() {
         --approved-triage-file)
             linear_require_option_value "$@" || return 1
             approved_file="$2"
+            shift 2
+            ;;
+        --approved-delivery)
+            linear_require_option_value "$@" || return 1
+            approved_delivery="$2"
             shift 2
             ;;
         --evidence-file)
@@ -4046,7 +4089,7 @@ complete_issue() {
     local completion_phase completion_state completion_role state_id="" already_done=false ticked_description=""
     local update_args=()
     local done_when_checked=""
-    local issue_result description tick missing_count box_count approval="" prior="" prior_merge
+    local issue_result description tick missing_count box_count approval="" prior="" prior_merge delivery_at="" prior_delivery
     issue_result=$(get_issue "$issue_id" --format=raw) || return 1
     # The sentinel keeps a trailing newline the substitution would strip.
     description=$(jq -r '(.issue.description // "") + "."' <<<"$issue_result") || return 1
@@ -4064,15 +4107,34 @@ complete_issue() {
         prior=$(approved_triage_progress "$issue_id" "$approval") || return 1
         description=$(approved_triage_body "$approval" "$prior" | jq -er '.') || return 1
         prior_merge=$(jq -er '.merged_at' <<<"$prior") || return 1
+        if [[ "$approved_delivery" != null ]]; then
+            approved_delivery=$(jq -ceS --argjson approval "$approval" "$APPROVED_DELIVERY_JQ"'
+                select(approved_delivery($approval))
+                | {repo, pr, head, commit, merged_at}' <<<"$approved_delivery") || {
+                jq -cn '{error:"approved-triage-delivery-invalid"}' >&2
+                return 1
+            }
+            delivery_at=$(jq -er '.merged_at' <<<"$approved_delivery") || return 1
+            prior_delivery=$(jq -cS '.delivery' <<<"$prior") || return 1
+            if [[ ( "$prior_delivery" != null && "$prior_delivery" != "$approved_delivery" ) ||
+                  ( -n "$post_merge_at" && "$post_merge_at" != "$delivery_at" ) ||
+                  ( -n "$prior_merge" && "$prior_merge" != "$delivery_at" ) ]]; then
+                jq -cn '{error:"approved-triage-delivery-conflict"}' >&2
+                return 1
+            fi
+        fi
         if [[ -n "$prior_merge" && -n "$post_merge_at" && "$prior_merge" != "$post_merge_at" ]]; then
             jq -cn '{error: "approved-triage-merge-conflict"}' >&2
             return 1
         fi
-        post_merge_at="${post_merge_at:-$prior_merge}"
+        post_merge_at="${post_merge_at:-${delivery_at:-$prior_merge}}"
         if [[ "$met_json" == '"all"' ]]; then
             met_json=$(done_when_parse "${description%.}" '[]' | jq -c '[.boxes[].number]') || return 1
             [[ "$met_json" != '[]' ]] || met_json=''
         fi
+    elif [[ "$approved_delivery" != null ]]; then
+        jq -cn '{error:"approved-triage-delivery-without-approval"}' >&2
+        return 1
     fi
     if [ -n "$expected_description_file" ]; then
         local expected
@@ -4108,7 +4170,7 @@ complete_issue() {
             return 1
         fi
         if [[ -n "$approval" ]]; then
-            approved_triage_record "$issue_id" "$approval" "$prior" "" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
+            approved_triage_record "$issue_id" "$approval" "$prior" "$delivery_at" "${met_json:-[]}" "$retire_json" "$evidence_json" "$approved_delivery" || return 1
         elif jq -e '.changed' <<<"$tick" >/dev/null; then
             ticked_description=$(jq -r '.description + "."' <<<"$tick") || return 1
             local proof_result proof_args=(--description "${ticked_description%.}")
@@ -4212,7 +4274,7 @@ complete_issue() {
     fi
 
     if [[ -n "$approval" ]]; then
-        approved_triage_record "$issue_id" "$approval" "$prior" "$post_merge_at" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
+        approved_triage_record "$issue_id" "$approval" "$prior" "$post_merge_at" "${met_json:-[]}" "$retire_json" "$evidence_json" "$approved_delivery" || return 1
     fi
 
     if [ -n "$summary" ]; then
@@ -4254,6 +4316,10 @@ complete_issue() {
     update_success=$(echo "$update_result" | jq -r '.success // false')
 
     if [ "$update_rc" -ne 0 ] || [ "$update_success" != "true" ]; then
+        if [[ -n "$approval" ]]; then
+            jq -cn --arg issue "$issue_id" --arg state "$completion_state" \
+                '{error:"approved-triage-state-unconfirmed", issue:$issue, state:$state}' >&2
+        fi
         if [ -n "$summary" ]; then
             # The retry drops only the summary options: the comment is posted,
             # and the Done-when boxes still ride the update that sets Done.
@@ -4287,6 +4353,11 @@ complete_issue() {
             if [ -n "$post_merge_at" ]; then
                 retry+=" --post-merge-at $post_merge_at"
             fi
+            if [[ "$approved_delivery" != null ]]; then
+                local quoted_delivery
+                printf -v quoted_delivery '%q' "$approved_delivery"
+                retry+=" --approved-delivery $quoted_delivery"
+            fi
             jq -cn --arg retry "$retry'" --arg state "$completion_state" \
                 '{error: ("State transition to " + $state + " failed after the summary comment was posted. Rerun " + $retry + " without summary flags to avoid a duplicate comment.")}' >&2
         fi
@@ -4298,7 +4369,7 @@ complete_issue() {
 
     # Only the filing's explicit block grants cancellation authority. Related
     # links are informational, and a Verifying item has not completed yet.
-    if [[ "$completion_phase" == Done && -z "$approval" ]]; then
+    if [[ "$completion_phase" == Done && -z "$approval" ]] && ! github_synced_issue <<<"$issue_result"; then
         local replacement
         replacement=$(jq -er '.issue.identifier' <<<"$issue_result") || return 1
         if ! complete_superseded_issues "$replacement" "${description%.}" "$source_uuid"; then

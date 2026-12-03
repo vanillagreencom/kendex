@@ -24,6 +24,14 @@ Then:
 
 A `verifying-merge-unread` item is one the reconciliation's search found no merge for. Where such an item has no usable watch box lines:
 
+For an approved mirror, read the delivery from its attributed proof through
+[start.md § Approved Triage checklist](start.md#approved-triage-checklist).
+Use that delivery's merge time and revision. If no exact delivery is recorded,
+reconcile its original merge through [merge-pr.md § 5](merge-pr.md#5-execute-the-merge)
+before judging its remaining checks.
+
+For other items:
+
 1. Find its linked merged pull requests in their own repositories, with the linked-PR read of [oversee-events.md § Verification](../references/oversee-events.md#verification).
 2. Run the reconciliation again with one `--merged` per pull request:
 
@@ -41,6 +49,7 @@ The verb reads each named pull request's merge from GitHub and judges the item's
 For every item:
 
 - For acceptance and failed checks, apply [SKILL.md § The Cycle](../SKILL.md#the-cycle), The overseer reads results. It governs a scheduled session's reading too.
+- For an approved mirror with an overdue open box, settle any evidence already recorded before the deadline or follow § 2's approved mirror rule. That rule also governs a reading lane that has yet to return.
 - A merged item never returns to In Progress, also after a failed check: never select that state with `linear.sh issues update`.
 - Read the evidence `Where:` names or follow **Reading lanes** when it names that reader. If evidence is missing, apply § 2. Never run `Where:` text as a command line.
 
@@ -62,7 +71,7 @@ On `idle-after-return` or a recovery event for an existing reading lane, take st
 
 **Completion.**
 
-- For a mirror take-over, use [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for each reading and completion, including a failure or waiver. Its numbered criteria stand through verification. A change to the approved reading or deadline requires a new owner ruling. Preserve the synced description.
+- For a mirror take-over, use [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for each reading and completion, including a failure or waiver. Pass its approval file with the recorded delivery's merge time. A proof readback refusal identifies the comment to reconcile before retrying. Read attributed comments with `linear.sh comments list [ITEM] --actors`, use the bound author's numbered proof and preserve the synced description.
 - Complete a proved box, a merged item and a container through the steps of [oversee-events.md § Verification](../references/oversee-events.md#verification): the evidence comment and file, `linear.sh issues complete` with the merge's `--post-merge-at`, `orch-runtime container-close` for a container, and the parent's close.
 - For a recorded failed check on a Linear item, keep the box open until its repair item is filed. Once filed, write `[N]: [REPAIR_ID] [REASON]` to the evidence file and run `.agents/skills/linear/scripts/linear.sh issues complete [ITEM] --post-merge-at [MERGED_AT] --done-when-failed [N] --evidence-file [FILE]`. Cite the recorded failure in the reason.
 - A GitHub item, `[OWNER/REPO]#[N]`, takes that section's GitHub form in their place.
@@ -80,6 +89,16 @@ When an open post-merge box lacks evidence and the authorized reader can produce
 - Record the action, revision, conditions and result in the existing verification comment. Apply § 1's completion or failed-check route to the result. Keep an unread or pending reading open and use the deadline steps below when they apply.
 
 When a box's deadline arrives with no evidence and no proved defect:
+
+**Approved mirror.** Go directly to § 3 for a reserved owner ask. Include the
+approval's UUID, digest, ask and answer IDs, the selected box number, its
+recorded delivery and the expired deadline. Keep the box open until an
+explicit owner reply to that ask. Record the reply with the same binding
+before using a new date or evidence source. At the owner's date or event,
+make the authorized reading using the unchanged numbered criterion and cite
+the ruling in its evidence. A waiver uses the bound answer as its authority
+and takes the approved completion command. Preserve the synced description
+and do not take the rewrite steps below.
 
 - Read the item's comments for an earlier rewrite of this box.
 - A recorded fail is a [verification comment](../references/oversee-events.md#verification-comment) whose `### Box [N]` for this box reads `- **Result**: fail`.
@@ -132,8 +151,10 @@ When a box's deadline arrives with no evidence and no proved defect:
 - Select the reader through [communication-modes.md § Owner-only verification](../references/communication-modes.md#owner-only-verification). With no overseer, this pass takes an accessible tool reading and a delegate reading follows the delegate notice route.
 - For an owner-only reading or § 2's ask on a GitHub item, `[OWNER/REPO]#[N]`, use the [GitHub owner ask form in oversee-events.md § Verification](../references/oversee-events.md#github-owner-asks).
 - Read `lane-mail pending --item overseer --to owner` for an ask covering the same box. If none exists, record one under [communication-modes.md § Owner asks](../references/communication-modes.md#owner-asks). Name the box, the check, where to run it and the evidence you need.
+- For an approved mirror's missed deadline, send the ask with `--reserved`. On later passes, accept only the owner answer to the ask for that exact approval, box, delivery and deadline. A pending ask, a recommendation or a reply to another binding leaves the box open.
 - On a later pass without an overseer, run `lane-mail owner-answers --item overseer` to import Linear answers. Read the answer bound to the ask ID in `lane-mail events --item overseer`. Leave the box open if the evidence is still owed.
-- Apply § 2 step 3 to a choice. For a reading, record its evidence on the item and complete a passing check under § 1. Close the owner ask once its outcome is known.
+- Apply § 2's approved mirror rule to its bound deadline answer. Keep the ask open while its reading or waiver is still owed.
+- Apply § 2 step 3 to other choices. For a reading, record its evidence on the item and complete a passing check under § 1. Close the owner ask once its outcome is recorded.
 
 ## 4. Record the pass
 

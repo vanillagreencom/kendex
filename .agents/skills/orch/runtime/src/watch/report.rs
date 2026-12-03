@@ -1883,24 +1883,33 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                         ReportCheck::Unread("issue body unavailable".to_owned())
                     }
                 };
-                match issues
+                let known = issues
                     .get(&key)
-                    .and_then(|issue| issue.linear_verification.as_ref())
+                    .and_then(|issue| issue.linear_verification.as_ref());
+                if matches!(known, Some(ReportVerification::Clear)) {
+                    ReportCheck::Clear
+                } else if let Some(check) =
+                    super::verifying::report_approved_check(&ctx.settings, id, false, now)
                 {
-                    Some(
-                        evidence @ (ReportVerification::Clear | ReportVerification::Checklist(_)),
-                    ) => classify(evidence),
-                    None if tracker
-                        .as_ref()
-                        .is_ok_and(|inventory| inventory.open.contains_key(id)) =>
-                    {
-                        continue;
-                    }
-                    Some(ReportVerification::ReadIssue) | None => {
-                        match super::tracker::Linear::report_verification(&ctx.settings, id) {
-                            Ok(Answered::Value(evidence)) => classify(&evidence),
-                            Ok(Answered::Quota(quota)) => ReportCheck::Unread(quota.line(now)),
-                            Err(error) => ReportCheck::Unread(error.to_string()),
+                    check
+                } else {
+                    match known {
+                        Some(
+                            evidence @ (ReportVerification::Clear
+                            | ReportVerification::Checklist(_)),
+                        ) => classify(evidence),
+                        None if tracker
+                            .as_ref()
+                            .is_ok_and(|inventory| inventory.open.contains_key(id)) =>
+                        {
+                            continue;
+                        }
+                        Some(ReportVerification::ReadIssue) | None => {
+                            match super::tracker::Linear::report_verification(&ctx.settings, id) {
+                                Ok(Answered::Value(evidence)) => classify(&evidence),
+                                Ok(Answered::Quota(quota)) => ReportCheck::Unread(quota.line(now)),
+                                Err(error) => ReportCheck::Unread(error.to_string()),
+                            }
                         }
                     }
                 }
@@ -1914,22 +1923,31 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     });
     match &tracker {
         Ok(inventory) => {
-            let count = inventory.verifying.iter().filter(|i| !i.container).count() + extra_checks.len();
+            let waiting: Vec<_> = inventory.verifying.iter().filter(|i| !i.container)
+                .filter_map(|item| {
+                    let approved = super::verifying::report_approved_check(
+                        &ctx.settings, &item.id, item.container, now,
+                    );
+                    (!matches!(approved, Some(ReportCheck::Clear))).then_some((item, approved))
+                }).collect();
+            let count = waiting.len() + extra_checks.len();
             out.push_str(&if technical { format!(
                 "\nPost-merge items waiting: {}; source: tracker duty; read at {}.\n",
                 count,
                 clock::iso_utc(inventory.read_at)
             ) } else { format!("\nPost-merge items waiting: {count}.\n") });
-            for item in inventory.verifying.iter().filter(|i| !i.container) {
+            for (item, approved) in waiting {
+                let key = IssueRef::Linear(item.id.clone());
                 out.push_str(&if technical { format!(
-                    "- {}: post-merge checks; issue stage age=unread (no stage-entry reader, as of {}); issue created {}.\n",
+                    "- {}: {}; issue stage age=unread (no stage-entry reader, as of {}); issue created {}.\n",
                     cell(&item.id),
+                    approved.as_ref().map_or("post-merge checks", |check| check_status(&key, check)),
                     clock::iso_utc(now),
                     cell(&item.created_at)
                 ) } else {
-                    let key = IssueRef::Linear(item.id.clone());
-                    let status = check_status(&key, &super::verifying::report_check(
+                    let check = approved.unwrap_or_else(|| super::verifying::report_check(
                         &ctx.settings, &item.description, item.container, None, now));
+                    let status = check_status(&key, &check);
                     let status = match item.blocked_by_open.first() {
                         Some(id) => format!("{} and {status}", dependency_reason(benefit(id))),
                         None => status.to_owned(),

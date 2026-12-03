@@ -1445,7 +1445,26 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
     } else {
         None
     };
-    let body = match approved.as_ref() {
+    let hosted;
+    let approved = match approved.as_ref() {
+        None if linear => {
+            let scope_path = worktree.join(format!("tmp/approved-triage-scope-{issue}.json"));
+            let scope = match fs::read(&scope_path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(refuse("no-change-unverifiable", error.to_string())),
+            };
+            if let Some(scope) = scope {
+                let evidence = worktree.join(format!("tmp/approved-triage-checklist-{issue}.json"));
+                hosted = hosted_approval(&scope, &evidence)?;
+                Some(&hosted)
+            } else {
+                None
+            }
+        }
+        approval => approval,
+    };
+    let body = match approved {
         Some(approved) if item.uuid.as_deref() == Some(approved.uuid.as_str()) => &approved.body,
         Some(_) => {
             return Err(refuse(
@@ -1453,24 +1472,67 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
                 "approved Triage UUID changed",
             ));
         }
-        None if linear => {
-            match fs::metadata(worktree.join(format!("tmp/approved-triage-scope-{issue}.json"))) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => &item.body,
-                _ => {
-                    return Err(refuse(
-                        "no-change-unverifiable",
-                        "approved Triage fleet binding unread",
-                    ));
-                }
-            }
-        }
         None => &item.body,
     };
+    if let Some(approved) = approved {
+        approved
+            .read(settings, issue)
+            .map_err(|cause| refuse("no-change-unverifiable", cause))?;
+    }
     let folded = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     if !folded(body).contains(&folded(clause)) {
         return Err(refuse("no-change-unpermitted", format!("item={issue}")));
     }
     Ok(Some(clause))
+}
+
+fn hosted_approval(scope: &[u8], file: &Path) -> Result<super::boxes::ApprovedChecklist> {
+    let unread = |cause: String| {
+        refuse(
+            "no-change-unverifiable",
+            format!("approved Triage fleet binding: {cause}"),
+        )
+    };
+    let scope: Value = serde_json::from_slice(scope).map_err(|e| unread(e.to_string()))?;
+    let bytes = fs::read(file).map_err(|e| unread(e.to_string()))?;
+    let approval: super::boxes::ApprovedChecklist =
+        serde_json::from_slice(&bytes).map_err(|e| unread(e.to_string()))?;
+    if !approval.matches_launch(&scope) {
+        return Err(unread("launch scope changed".to_owned()));
+    }
+    Ok(approval)
+}
+
+#[cfg(test)]
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "write recovered approval files in an isolated receipt fixture"
+)]
+fn hosted_no_change_uses_the_approval_that_matches_its_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("approval.json");
+    let scope = json!({
+        "uuid": "live-uuid", "ask": "owner-ask", "answer": "owner-answer",
+        "body": "If no change is needed, record the comparison and make no commit."
+    });
+    let mut approval = scope.clone();
+    approval["repo"] = json!("owner/repo");
+    approval["number"] = json!(17);
+    approval["verification"] =
+        json!({"kind": "bot", "actor": "fleet-app", "digest": "a".repeat(64)});
+    fs::write(&file, serde_json::to_vec(&approval).unwrap()).unwrap();
+    let launch = serde_json::to_vec(&scope).unwrap();
+    assert_eq!(
+        hosted_approval(&launch, &file).unwrap().body,
+        scope["body"].as_str().unwrap()
+    );
+    approval["body"] = json!("Use the outside checklist.");
+    fs::write(&file, serde_json::to_vec(&approval).unwrap()).unwrap();
+    assert_eq!(
+        hosted_approval(&launch, &file).err().unwrap().key(),
+        "no-change-unverifiable"
+    );
 }
 
 /// A group that is not the last passes its committed work and its item

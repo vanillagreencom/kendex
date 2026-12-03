@@ -347,6 +347,8 @@ pub(super) enum Owed {
         evidence: String,
         /// The merge the boxes count from, where the item's boxes read it.
         merged_at: Option<String>,
+        approval: Option<boxes::ApprovalBinding>,
+        delivery: Option<Box<boxes::ApprovedDelivery>>,
     },
     Comment {
         text: String,
@@ -422,7 +424,13 @@ impl Judged {
     }
 
     /// The write this box's reading owes, observed at `at` (UTC).
-    fn owed(&self, at: &str, merged: Option<&Merge>) -> Option<Owed> {
+    fn owed(
+        &self,
+        at: &str,
+        merged: Option<&Merge>,
+        approval: Option<&boxes::ApprovedChecklist>,
+        delivery: Option<&boxes::ApprovedDelivery>,
+    ) -> Option<Owed> {
         let numeric = self.numeric.as_ref()?;
         let unit = numeric.unit.as_deref().unwrap_or_default();
         let pass = format!("{} {} {unit}", numeric.comparator, numeric.value);
@@ -431,7 +439,11 @@ impl Judged {
             Reading::Met(figure) => Some(Owed::Complete {
                 number: self.number,
                 evidence: format!("{figure} {unit} {pass} {source}"),
-                merged_at: merged.map(|m| clock::iso_utc(m.at)),
+                merged_at: delivery
+                    .map(|d| d.merged_at.clone())
+                    .or_else(|| merged.map(|m| clock::iso_utc(m.at))),
+                approval: approval.map(boxes::ApprovedChecklist::binding),
+                delivery: delivery.cloned().map(Box::new),
             }),
             Reading::Failed(figure) => {
                 let observed = format!("{figure} {unit}");
@@ -662,6 +674,33 @@ pub(super) enum ReportCheck {
     Pending(&'static str),
     Invalid,
     Unread(String),
+}
+
+pub(super) fn report_approved_check(
+    settings: &Settings,
+    item: &str,
+    container: bool,
+    now: u64,
+) -> Option<ReportCheck> {
+    match boxes::approved_progress(settings, item) {
+        Ok(Some(progress))
+            if progress.completion_state.as_deref() == Some("Verifying")
+                && progress.delivery.is_none() =>
+        {
+            Some(ReportCheck::Unread(
+                "approved delivery is missing from the verification proof".to_owned(),
+            ))
+        }
+        Ok(Some(progress)) => Some(report_check(
+            settings,
+            &progress.description,
+            container,
+            None,
+            now,
+        )),
+        Ok(None) => None,
+        Err(cause) => Some(ReportCheck::Unread(cause)),
+    }
 }
 
 pub(super) fn report_check(
@@ -1207,6 +1246,13 @@ enum MergeEvidence<'a> {
     Unread,
 }
 
+fn approved_merge(delivery: &boxes::ApprovedDelivery) -> Option<Merge> {
+    Some(Merge {
+        at: clock::epoch_secs(&delivery.merged_at)?,
+        oids: BTreeMap::from([(delivery.repo.clone(), Some(delivery.commit.clone()))]),
+    })
+}
+
 fn judge_with_merge(
     ctx: &Context,
     item: &VerifyingItem,
@@ -1215,19 +1261,25 @@ fn judge_with_merge(
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
-    let approved = if issue_repo.is_none() {
-        match boxes::approved_checklist(&ctx.settings, &item.id).and_then(|approval| {
-            approval
-                .map(|scope| scope.description(&ctx.settings, &item.id))
-                .transpose()
-        }) {
+    let approval = if issue_repo.is_none() {
+        match boxes::approved_checklist(&ctx.settings, &item.id) {
             Ok(approved) => approved,
             Err(cause) => return Ok(Item::Unparsed { cause }),
         }
     } else {
         None
     };
-    let description = approved.as_deref().unwrap_or(&item.description);
+    let approved = match approval
+        .as_ref()
+        .map(|scope| scope.read(&ctx.settings, &item.id))
+        .transpose()
+    {
+        Ok(progress) => progress,
+        Err(cause) => return Ok(Item::Unparsed { cause }),
+    };
+    let description = approved
+        .as_ref()
+        .map_or(item.description.as_str(), |p| p.description.as_str());
     let (parsed, evidence) = match parse(&ctx.settings, description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
@@ -1241,7 +1293,9 @@ fn judge_with_merge(
     let reads_releases = |b: &Judged| {
         github_locator(&b.where_).is_some_and(|(_, rest)| rest.as_slice() == ["releases"])
     };
-    let merged = if boxes.iter().any(|b| b.needs_merge() || reads_releases(b)) {
+    let merged = if let Some(progress) = &approved {
+        progress.delivery.as_ref().and_then(approved_merge)
+    } else if boxes.iter().any(|b| b.needs_merge() || reads_releases(b)) {
         let MergeEvidence::Read(keys) = merge else {
             return Ok(Item::Unread {
                 key: "verifying-merge-unread",
@@ -1282,7 +1336,18 @@ fn judge_with_merge(
             b.read = Some(read_box(&ctx.gh, b, merged.as_ref(), read));
         }
         let key = b.due_key();
-        if let Some(write) = b.owed(&at, merged.as_ref()) {
+        if approved.is_some()
+            && b.status == "overdue"
+            && !matches!(b.read, Some(Reading::Failed(_)))
+        {
+            b.read = Some(Reading::Unread("owner-ruling"));
+        }
+        if let Some(write) = b.owed(
+            &at,
+            merged.as_ref(),
+            approval.as_ref(),
+            approved.as_ref().and_then(|p| p.delivery.as_ref()),
+        ) {
             owed.insert(key.clone(), write);
         }
         let read_failed = matches!(b.read, Some(Reading::Unread("read-failed" | "job-fields")));
@@ -1343,6 +1408,8 @@ fn write_owed(
                 number,
                 evidence,
                 merged_at,
+                approval,
+                delivery,
             },
             None,
         ) => match boxes::complete_reading(
@@ -1351,6 +1418,8 @@ fn write_owed(
             merged_at.as_deref(),
             *number,
             evidence,
+            approval.as_ref(),
+            delivery.as_deref(),
         ) {
             boxes::ReadingCompletion::Known(note) => (None, format!("box={number} {note}")),
             boxes::ReadingCompletion::Pending(cause) => {
@@ -1366,6 +1435,7 @@ fn write_owed(
                 number,
                 evidence,
                 merged_at,
+                ..
             },
             Some(issue),
         ) => {
@@ -1648,14 +1718,12 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     let mut produced = Produced::default();
     for id in pending {
         let prior = tick.baseline.get(SUPERSESSION_ROW, &id);
-        if prior == Some(ARMED)
+        let armed = prior == Some(ARMED)
             && items
                 .iter()
-                .any(|(item, issue)| issue.is_none() && item.id == id)
-        {
-            continue;
-        }
-        match boxes::retry_supersession(&ctx.settings, &id) {
+                .any(|(item, issue)| issue.is_none() && item.id == id);
+        match boxes::retry_verification(&ctx.settings, &id, armed) {
+            boxes::Supersession::NotDone if armed => {}
             boxes::Supersession::Settled | boxes::Supersession::NotDone => {
                 produced.changes.push(supersession_row(&id, None));
             }
@@ -2099,7 +2167,7 @@ mod tests {
         assert!(
             read.is_empty()
                 && boxes[0]
-                    .owed("2026-10-02T00:00:00Z", Some(&merge))
+                    .owed("2026-10-02T00:00:00Z", Some(&merge), None, None)
                     .is_none()
         );
         let mut trigger = vec![judged(

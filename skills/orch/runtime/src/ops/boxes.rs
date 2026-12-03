@@ -41,6 +41,40 @@ pub struct ApprovedChecklist {
     verification: VerificationAuthor,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ApprovedProgress {
+    pub description: String,
+    pub completion_state: Option<String>,
+    pub delivery: Option<ApprovedDelivery>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct ApprovedDelivery {
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
+    pub commit: String,
+    pub merged_at: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+pub(crate) struct ApprovalBinding {
+    uuid: String,
+    ask: String,
+    answer: String,
+    digest: String,
+}
+
+#[derive(Deserialize)]
+struct PullEvidence {
+    #[serde(flatten)]
+    approval: ApprovalBinding,
+    repo: String,
+    pr: u64,
+    head: String,
+    boxes: BTreeMap<u64, String>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct VerificationAuthor {
     actor: String,
@@ -118,19 +152,58 @@ pub fn approved_checklist(
 }
 
 impl ApprovedChecklist {
-    fn evidence_bound(&self, body: &str) -> bool {
-        let expected = serde_json::json!({
-            "uuid": self.uuid, "ask": self.ask, "answer": self.answer,
-            "digest": self.verification.digest,
-        });
-        let mut bindings = body
-            .lines()
-            .filter_map(|line| line.strip_prefix("Approved Triage checklist: "));
-        bindings
-            .next()
-            .and_then(|line| serde_json::from_str::<Value>(line).ok())
-            == Some(expected)
-            && bindings.next().is_none()
+    pub(crate) fn binding(&self) -> ApprovalBinding {
+        ApprovalBinding {
+            uuid: self.uuid.clone(),
+            ask: self.ask.clone(),
+            answer: self.answer.clone(),
+            digest: self.verification.digest.clone(),
+        }
+    }
+
+    pub(crate) fn matches_launch(&self, scope: &Value) -> bool {
+        scope["uuid"] == self.uuid
+            && scope["ask"] == self.ask
+            && scope["answer"] == self.answer
+            && scope["body"] == self.body
+    }
+
+    fn pull_evidence(
+        &self,
+        body: &str,
+        delivery: &ApprovedDelivery,
+    ) -> Option<BTreeMap<u64, String>> {
+        if !self.repo.eq_ignore_ascii_case(&delivery.repo) {
+            return None;
+        }
+        let mut matched = None;
+        let mut lines = body.lines();
+        if !lines.any(|line| line.trim_end() == "## Approved Triage evidence") {
+            return None;
+        }
+        for line in lines
+            .take_while(|line| !line.starts_with('#'))
+            .filter(|line| !line.trim().is_empty())
+        {
+            let line = line.strip_prefix("Approved Triage delivery: ")?;
+            let row: PullEvidence = serde_json::from_str(line).ok()?;
+            if row.approval.uuid != self.uuid {
+                continue;
+            }
+            if matched.is_some()
+                || row.approval != self.binding()
+                || !row.repo.eq_ignore_ascii_case(&delivery.repo)
+                || row.pr != delivery.pr
+                || row.head != delivery.head
+                || row.boxes.iter().any(|(n, text)| {
+                    *n == 0 || text.trim().is_empty() || text.contains(['\r', '\n'])
+                })
+            {
+                return None;
+            }
+            matched = Some(row.boxes);
+        }
+        matched
     }
 
     fn write(&self, run: &RunDir) -> std::result::Result<String, String> {
@@ -141,7 +214,11 @@ impl ApprovedChecklist {
         Ok(file.display().to_string())
     }
 
-    fn read(&self, settings: &Settings, item: &str) -> std::result::Result<Value, String> {
+    pub(crate) fn read(
+        &self,
+        settings: &Settings,
+        item: &str,
+    ) -> std::result::Result<ApprovedProgress, String> {
         let run = RunDir::create(&settings.state_dir).map_err(|error| error.to_string())?;
         let file = self.write(&run)?;
         let out = run_linear(
@@ -156,27 +233,25 @@ impl ApprovedChecklist {
         serde_json::from_slice(&out.stdout).map_err(|error| error.to_string())
     }
 
-    pub(crate) fn description(
-        &self,
-        settings: &Settings,
-        item: &str,
-    ) -> std::result::Result<String, String> {
-        self.read(settings, item)?["description"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "approved-triage-checklist-unread".to_owned())
-    }
-
     pub(crate) fn require_complete(
         &self,
         settings: &Settings,
         item: &str,
     ) -> std::result::Result<(), String> {
-        if self.read(settings, item)?["completion_state"] != "Done" {
+        if self.read(settings, item)?.completion_state.as_deref() != Some("Done") {
             return Err("approved-triage-checklist-open".to_owned());
         }
         Ok(())
     }
+}
+
+pub(crate) fn approved_progress(
+    settings: &Settings,
+    item: &str,
+) -> std::result::Result<Option<ApprovedProgress>, String> {
+    approved_checklist(settings, item)?
+        .map(|approval| approval.read(settings, item))
+        .transpose()
 }
 
 /// Why the close completes the boxes rather than the lane.
@@ -451,13 +526,24 @@ pub fn complete(
 /// `evidence` its Evidence line, through `issues complete`, whose own rule
 /// sets the item's state; `merged_at` where the item's merge was read. The
 /// note names what the completion left.
-pub fn complete_reading(
+pub(crate) fn complete_reading(
     settings: &Settings,
     item: &str,
     merged_at: Option<&str>,
     number: u64,
     evidence: &str,
+    expected: Option<&ApprovalBinding>,
+    delivery: Option<&ApprovedDelivery>,
 ) -> ReadingCompletion {
+    let approval = match approved_checklist(settings, item) {
+        Ok(approval) if approval.as_ref().map(ApprovedChecklist::binding).as_ref() == expected => {
+            approval
+        }
+        Ok(_) => return ReadingCompletion::Pending("approved-triage-checklist-changed".to_owned()),
+        Err(cause) => {
+            return ReadingCompletion::Pending(format!("approved-triage-checklist: {cause}"));
+        }
+    };
     let run = match RunDir::create(&settings.state_dir) {
         Ok(run) => run,
         Err(e) => {
@@ -475,16 +561,20 @@ pub fn complete_reading(
     let number = number.to_string();
     let file = file.display().to_string();
     let mut args = vec!["issues", "complete", item];
-    let approval_file = match approved_checklist(settings, item)
-        .and_then(|scope| scope.map(|scope| scope.write(&run)).transpose())
-    {
+    let approval_file = match approval.map(|scope| scope.write(&run)).transpose() {
         Ok(file) => file,
         Err(cause) => {
             return ReadingCompletion::Pending(format!("approved-triage-checklist: {cause}"));
         }
     };
+    let delivery = delivery.map(|delivery| {
+        serde_json::to_string(delivery).expect("delivery serialization cannot fail")
+    });
     if let Some(file) = &approval_file {
         args.extend(["--approved-triage-file", file]);
+    }
+    if let Some(delivery) = &delivery {
+        args.extend(["--approved-delivery", delivery]);
     }
     if let Some(at) = merged_at {
         args.extend(["--post-merge-at", at]);
@@ -496,6 +586,14 @@ pub fn complete_reading(
         }
         Ok(out) => {
             let stderr = host::stderr_text(&out);
+            if let Some(proof) = proof_unconfirmed(&stderr) {
+                return ReadingCompletion::Pending(proof);
+            }
+            if let Some(state) =
+                diagnostic(&stderr, |key| key == "approved-triage-state-unconfirmed")
+            {
+                return ReadingCompletion::Pending(state);
+            }
             match SupersessionRetry::of(&stderr, out.status.code()) {
                 Some(retry) => ReadingCompletion::Pending(retry.cause),
                 None if stderr
@@ -599,14 +697,26 @@ fn settle(
         Ok(approval) => approval,
         Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
     };
-    let description = match &approval {
-        Some(approval) => match approval.description(settings, item) {
-            Ok(description) => description,
+    let progress = match &approval {
+        Some(approval) => match approval.read(settings, item) {
+            Ok(progress) => Some(progress),
             Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
         },
-        None => issue.description.unwrap_or_default(),
+        None => None,
     };
-    let open = match crate::watch::verifying::open_branch_boxes(settings, &description) {
+    if issue.state.kind == "completed"
+        && progress
+            .as_ref()
+            .is_some_and(|p| p.completion_state.as_deref() == Some("Done"))
+    {
+        return None;
+    }
+    let description = progress
+        .as_ref()
+        .map(|p| p.description.as_str())
+        .or(issue.description.as_deref())
+        .unwrap_or_default();
+    let open = match crate::watch::verifying::open_branch_boxes(settings, description) {
         Ok(open) => open,
         Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
     };
@@ -640,18 +750,48 @@ fn settle(
         Nullable::Present(body) => body.as_str(),
         Nullable::Absent | Nullable::Null => "",
     };
-    let (word, lines) = match evidence_lines(body) {
-        Evidence::Absent => ("evidence-absent", BTreeMap::new()),
-        Evidence::Invalid => ("evidence-invalid", BTreeMap::new()),
-        Evidence::Lines(lines) => ("evidence-partial", lines),
-    };
-    if let Some(approval) = &approval {
-        if !approval.repo.eq_ignore_ascii_case(merged.repo) || !approval.evidence_bound(body) {
-            return unsettled("boxes-unticked cause=approved-triage-checklist-changed");
+    let mut delivery = None;
+    let (word, lines) = if let Some(approval) = &approval {
+        let Nullable::Present(commit) = &pull.merge_commit_sha else {
+            return unsettled("boxes-unticked cause=approved-triage-delivery-unread");
+        };
+        let actual = ApprovedDelivery {
+            repo: merged.repo.to_ascii_lowercase(),
+            pr: merged.pr,
+            head: pull.head.sha.clone(),
+            commit: commit.clone(),
+            merged_at: merged_at.clone(),
+        };
+        if pull.number != actual.pr {
+            return unsettled("boxes-unticked cause=approved-triage-delivery-unread");
         }
-    } else if merged.explicit
+        if let Some(previous) = progress.as_ref().and_then(|p| p.delivery.as_ref())
+            && previous != &actual
+        {
+            // This item's accepted delivery already supplies its proof and
+            // its post-merge clock. A later reference cannot rebind either.
+            return if open.is_empty() {
+                None
+            } else {
+                unsettled("boxes-unticked cause=approved-triage-delivery-conflict")
+            };
+        }
+        let Some(lines) = approval.pull_evidence(body, &actual) else {
+            return unsettled("boxes-unticked cause=approved-triage-checklist-changed");
+        };
+        delivery = Some(actual);
+        ("evidence-partial", lines)
+    } else {
+        match evidence_lines(body) {
+            Evidence::Absent => ("evidence-absent", BTreeMap::new()),
+            Evidence::Invalid => ("evidence-invalid", BTreeMap::new()),
+            Evidence::Lines(lines) => ("evidence-partial", lines),
+        }
+    };
+    if approval.is_none()
+        && merged.explicit
         && !lines.is_empty()
-        && let Err(reason) = numbering(settings, item, &pull, merged_at, &description)
+        && let Err(reason) = numbering(settings, item, &pull, merged_at, description)
     {
         return Some(manual_matching(merged, &open, &lines, reason));
     }
@@ -715,6 +855,12 @@ fn settle(
             Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
         }
     }
+    if let Some(delivery) = delivery {
+        args.extend([
+            "--approved-delivery".to_owned(),
+            serde_json::to_string(&delivery).expect("delivery serialization cannot fail"),
+        ]);
+    }
     if partial {
         args.push("--record-evidence-only".to_owned());
     } else {
@@ -735,7 +881,7 @@ fn settle(
         ]);
         if merged.explicit && approval.is_none() {
             let snapshot = run.dir.join("description");
-            if let Err(e) = run.write(&snapshot, &description) {
+            if let Err(e) = run.write(&snapshot, description) {
                 return unsettled(&format!(
                     "boxes-unticked cause=description-snapshot-unwritten error={e}"
                 ));
@@ -805,6 +951,15 @@ fn diagnostic(stderr: &str, matches: impl Fn(&str) -> bool) -> Option<String> {
     })
 }
 
+fn proof_unconfirmed(stderr: &str) -> Option<String> {
+    diagnostic(stderr, |key| {
+        matches!(
+            key,
+            "approved-triage-proof-committed" | "approved-triage-proof-write-unconfirmed"
+        )
+    })
+}
+
 impl SupersessionRetry {
     fn of(stderr: &str, code: Option<i32>) -> Option<Self> {
         diagnostic(stderr, |key| key == "supersession-incomplete")?;
@@ -854,6 +1009,39 @@ pub(crate) fn retry_supersession(settings: &Settings, item: &str) -> Supersessio
     }
 }
 
+/// On an approved mirror a proof may have landed before the state write.
+/// Resume that completion against the same attributed checklist.
+pub(crate) fn retry_verification(settings: &Settings, item: &str, armed: bool) -> Supersession {
+    let approval = match approved_checklist(settings, item) {
+        Ok(Some(approval)) => approval,
+        Ok(None) if armed => return Supersession::NotDone,
+        Ok(None) => return retry_supersession(settings, item),
+        Err(cause) => return Supersession::Unsettled(cause),
+    };
+    match approval.read(settings, item) {
+        Ok(progress) if progress.completion_state.as_deref() == Some("Done") => {}
+        Ok(_) => return Supersession::NotDone,
+        Err(cause) => return Supersession::Unsettled(cause),
+    }
+    let retry = || -> std::result::Result<_, String> {
+        let run = RunDir::create(&settings.state_dir).map_err(|e| e.to_string())?;
+        let file = approval.write(&run)?;
+        run_linear(
+            settings,
+            "complete",
+            &["issues", "complete", item, "--approved-triage-file", &file],
+        )
+        .map_err(|e| e.to_string())
+    };
+    match retry() {
+        Ok(out) if out.status.success() => Supersession::Settled,
+        Ok(out) => {
+            Supersession::Unsettled(completion_note(&host::stderr_text(&out), out.status.code()))
+        }
+        Err(cause) => Supersession::Unsettled(cause),
+    }
+}
+
 /// The line the linear package prints for a write Linear may have applied:
 /// a 5xx or a lost answer (`lib/common.sh` `linear_retry_wait`).
 const WRITE_UNCONFIRMED: &str = "linear-http: write=unconfirmed";
@@ -862,6 +1050,15 @@ const WRITE_UNCONFIRMED: &str = "linear-http: write=unconfirmed";
 /// may have applied, the checklist's own refusal with the boxes it names, a
 /// quota hold, or the exit.
 fn completion_note(stderr: &str, code: Option<i32>) -> String {
+    if let Some(line) = proof_unconfirmed(stderr)
+        && let Ok(proof) = serde_json::from_str::<Value>(&line)
+    {
+        return format!(
+            "boxes-unknown cause={} comment_id={}",
+            proof["error"].as_str().unwrap_or("proof-unconfirmed"),
+            proof["comment_id"].as_str().unwrap_or("-")
+        );
+    }
     if stderr.lines().any(|l| l.starts_with(WRITE_UNCONFIRMED)) {
         return "boxes-unknown cause=unconfirmed".to_owned();
     }
@@ -990,7 +1187,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbered_pr_evidence_requires_the_exact_approved_checklist() {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "run the real Linear adapter against a paginated GraphQL fixture"
+    )]
+    fn approved_proof_readback_recovers_the_attributed_comment() {
+        let temp = tempfile::tempdir().unwrap();
+        let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linear");
+        let output = std::process::Command::new("bash")
+            .args(["-c", r####"
+# Run by the boxes unit test with the catalog adapter and an isolated directory.
+set -euo pipefail
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
+catalog_linear="$1"
+cd "$2"
+git init -q -b main
+git config gc.auto 0
+git config maintenance.auto false
+cp -R "$catalog_linear" linear
+adapter="$PWD/linear/scripts/commands/issues.sh"
+export HOME="$PWD" XDG_CONFIG_HOME="$PWD/config" XDG_DATA_HOME="$PWD/data"
+export XDG_STATE_HOME="$PWD/state" XDG_CACHE_HOME="$PWD/cache" LINEAR_API_KEY_OVERRIDE=fixture-token
+export PATH="$PWD:$PATH" LINEAR_TEAM= LINEAR_REQUIRE_REACH=
+export FIXTURE="$PWD"
+cat > curl <<'CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+payload=$(sed -n 's/^data = //p' | jq -r)
+query=$(jq -r '.query' <<<"$payload")
+case "$query" in
+    *'query IssueRefs('*)
+        result=$(jq -cn --slurpfile forged "$FIXTURE/forged" '
+            {issues: {nodes: [{identifier:"PROJ-1", id:"mirror-id",
+                comments:{nodes:$forged, pageInfo:{hasNextPage:true, endCursor:"two"}}}],
+                pageInfo:{hasNextPage:false}}}')
+        ;;
+    *'query ContinueConnection('*)
+        jq -e '.variables.after == "two" and .variables.id == "mirror-id" and
+            (.query | contains("botActor { id }"))' <<<"$payload" >/dev/null
+        if [[ -e "$FIXTURE/refuse-readback" && -s "$FIXTURE/posted" ]]; then
+            printf '%s' '{"errors":[{"message":"fixture readback unavailable"}]}___HTTP_CODE___200'
+            exit
+        fi
+        result=$(jq -cn --slurpfile posted "$FIXTURE/posted" '
+            {issue: {id:"mirror-id", comments:{nodes:$posted, pageInfo:{hasNextPage:false}}}}')
+        ;;
+    *'commentCreate(input:'*)
+        jq -e '.variables.input.body | startswith("> Posted by Agent: ")' <<<"$payload" >/dev/null
+        comment=$(jq -c --arg actor "$(cat "$FIXTURE/actor")" '
+            .variables.input | {id, body, botActor:{id:$actor}, user:{id:"same-user"}, issue:{identifier:"PROJ-1"}}
+        ' <<<"$payload")
+        printf '%s\n' "$comment" >>"$FIXTURE/posted"
+        result=$(jq -cn --argjson comment "$comment" '{commentCreate:{success:true,comment:$comment}}')
+        ;;
+    *)
+        printf '%s' '{"errors":[{"message":"unexpected fixture operation"}]}___HTTP_CODE___200'
+        exit
+        ;;
+esac
+jq -cn --argjson data "$result" '{data:$data}'
+printf '___HTTP_CODE___200'
+CURL
+chmod +x curl
+# Use the adapter's real proof writer and its paginated comments command.
+source "$adapter"
+approval='{"uuid":"mirror-id","verification":{"actor":"fleet-app","kind":"bot"},"marker":"Approved Triage checklist: fixture"}'
+jq -cn '{id:"forged",botActor:null,user:{id:"same-user"},body:
+    "## Verification\n\nApproved Triage checklist: fixture\nProof: {\"boxes\":{\"1\":{\"action\":\"met\",\"evidence\":\"outside\"}},\"merged_at\":\"\"}"}' > forged
+: > posted
+printf fleet-app > actor
+prior=$(approved_triage_progress PROJ-1 "$approval")
+jq -e '.boxes == {}' <<<"$prior" >/dev/null
+touch refuse-readback
+if approved_triage_record PROJ-1 "$approval" "$prior" "" '[1]' '{}' '{"1":"branch evidence"}' null 2>diagnostics; then
+    printf '%s\n' 'expected a committed write with unavailable readback' >&2
+    exit 1
+fi
+rm refuse-readback
+comment=$(jq -er '.id' posted)
+jq -se --arg comment "$comment" 'any(.[]; .error == "approved-triage-proof-committed"
+    and .cause == "readback-unavailable" and .comment_id == $comment)' < <(sed -n '/^{/p' diagnostics) >/dev/null
+confirmed=$(approved_triage_progress PROJ-1 "$approval")
+jq -e '.boxes["1"].evidence == "branch evidence"' <<<"$confirmed" >/dev/null
+approved_triage_record PROJ-1 "$approval" "$confirmed" "" '[1]' '{}' '{"1":"same proof on retry"}' null
+jq -se 'length == 1' posted >/dev/null
+
+printf another-app > actor
+if approved_triage_record PROJ-1 "$approval" "$confirmed" "" '[2]' '{}' '{"2":"post-merge evidence"}' null 2>diagnostics; then
+    printf '%s\n' 'expected readback to reject the other app' >&2
+    exit 1
+fi
+jq -e '.error == "approved-triage-proof-committed" and .cause == "actor-or-proof-mismatch"' diagnostics >/dev/null
+unconfirmed=$(approved_triage_progress PROJ-1 "$approval")
+if approved_triage_record PROJ-1 "$approval" "$unconfirmed" "" '[2]' '{}' '{"2":"post-merge evidence"}' null 2>diagnostics; then
+    printf '%s\n' 'expected retry to keep the actor refusal' >&2
+    exit 1
+fi
+jq -se 'length == 2' posted >/dev/null
+"####, "proof-readback"])
+            .arg(adapter)
+            .arg(temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn shared_pr_reads_each_approval_at_its_exact_delivery() {
         let digest = "a".repeat(64);
         let approval: ApprovedChecklist = serde_json::from_value(serde_json::json!({
             "uuid": "approved-mirror", "ask": "owner-ask", "answer": "owner-answer",
@@ -998,16 +1305,45 @@ mod tests {
             "verification": {"actor": "fleet-app", "kind": "bot", "digest": digest}
         }))
         .unwrap();
-        let binding = serde_json::json!({
-            "uuid": "approved-mirror", "ask": "owner-ask", "answer": "owner-answer", "digest": digest
+        let head = "c".repeat(40);
+        let delivery = ApprovedDelivery {
+            repo: "owner/repo".to_owned(),
+            pr: 17,
+            head: head.clone(),
+            commit: "d".repeat(40),
+            merged_at: "2026-12-01T10:00:00Z".to_owned(),
+        };
+        let row = serde_json::json!({
+            "uuid": "approved-mirror", "ask": "owner-ask", "answer": "owner-answer", "digest": digest,
+            "repo": "owner/repo", "pr": 17, "head": head, "boxes": {"1": "observed"}
         });
-        let numbered = "## Done-when evidence\n1: observed\n";
-        let bound = format!("Approved Triage checklist: {binding}\n\n{numbered}");
-        assert!(approval.evidence_bound(&bound));
-        assert!(!approval.evidence_bound(numbered));
-        assert!(!approval.evidence_bound(&bound.replace("owner-answer", "different-answer")));
-        assert!(!approval.evidence_bound(&bound.replace(&digest, &"b".repeat(64))));
-        assert!(!approval.evidence_bound(&format!("{bound}\n{bound}")));
+        let mut other = row.clone();
+        other["uuid"] = serde_json::json!("joined-mirror");
+        other["boxes"]["1"] = serde_json::json!("joined proof");
+        let body = format!(
+            "## Approved Triage evidence\nApproved Triage delivery: {other}\nApproved Triage delivery: {row}\n"
+        );
+        assert_eq!(
+            approval.pull_evidence(&body, &delivery),
+            Some(BTreeMap::from([(1, "observed".to_owned())]))
+        );
+        let mut joined = approval;
+        joined.uuid = "joined-mirror".to_owned();
+        assert_eq!(
+            joined.pull_evidence(&body, &delivery),
+            Some(BTreeMap::from([(1, "joined proof".to_owned())]))
+        );
+        let later = ApprovedDelivery {
+            pr: 18,
+            ..delivery.clone()
+        };
+        assert_eq!(joined.pull_evidence(&body, &later), None);
+        assert_eq!(
+            joined.pull_evidence(&body.replace("owner-answer", "other-answer"), &delivery),
+            None
+        );
+        let repeated = format!("{body}Approved Triage delivery: {other}\n");
+        assert_eq!(joined.pull_evidence(&repeated, &delivery), None);
     }
 
     /// The section's lines as `--evidence-file` takes them, read to the

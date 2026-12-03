@@ -1078,6 +1078,49 @@ impl Close<'_> {
         if let Some((cause, done)) = boxes_cause(
             ground,
             named_pr,
+            legacy_running || approved_close || !self.lane.carried.is_empty(),
+            host_absent,
+        ) {
+            let delivery = match &self.r.delivery {
+                Some(ops::Delivery::Pr { pr, repo }) => Some((*pr, repo.as_deref())),
+                Some(ops::Delivery::Commit { .. }) => None,
+                None => recorded_pr.map(|pr| (pr, None)),
+            };
+            for carried in &self.lane.carried {
+                let item = &carried.item;
+                let unread = |cause: String| {
+                    refused("boxes-unsettled", &[("item", item), ("cause", &cause)])
+                };
+                let Some(approval) =
+                    boxes::approved_checklist(self.settings, item).map_err(unread)?
+                else {
+                    continue;
+                };
+                let Some((pr, repo)) = delivery else {
+                    approval
+                        .require_complete(self.settings, item)
+                        .map_err(unread)?;
+                    continue;
+                };
+                let repo = repo
+                    .or(self.who.repo.as_deref())
+                    .ok_or_else(|| unread("repo-missing".to_owned()))?;
+                let merged = boxes::Merged {
+                    repo,
+                    pr,
+                    explicit: named_pr,
+                };
+                match boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done) {
+                    boxes::Completion::Settled(note) => landing.notes.extend(note),
+                    boxes::Completion::Unsettled { note, .. }
+                    | boxes::Completion::ReportedGap { note, .. } => return Err(unread(note)),
+                    boxes::Completion::Supersession(retry) => return Err(unread(retry.cause)),
+                }
+            }
+        }
+        if let Some((cause, done)) = boxes_cause(
+            ground,
+            named_pr,
             legacy_running || approved_close,
             host_absent,
         ) && let Some(BoxCompletion {
@@ -1127,10 +1170,15 @@ impl Close<'_> {
                     let cause = words
                         .find_map(|w| w.strip_prefix("cause="))
                         .unwrap_or("unread");
-                    return Err(refused(
-                        "boxes-unsettled",
-                        &[("item", self.item()), ("state", state), ("cause", cause)],
-                    ));
+                    let mut fields =
+                        vec![("item", self.item()), ("state", state), ("cause", cause)];
+                    if let Some(comment_id) = note
+                        .split_whitespace()
+                        .find_map(|w| w.strip_prefix("comment_id="))
+                    {
+                        fields.push(("comment_id", comment_id));
+                    }
+                    return Err(refused("boxes-unsettled", &fields));
                 }
             };
             if landing.box_gap.is_some() {
