@@ -9955,6 +9955,8 @@ fn a_hosted_reading_lane_closes_when_the_harness_exits_during_capture() {
 
 #[test]
 fn a_local_close_uses_recorded_exit_over_a_stale_idle_row() {
+    use agent_runtime::reading::Reading;
+
     for item in ["verify-KEN-1-box-2", "KEN-1"] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -10009,10 +10011,21 @@ fn a_local_close_uses_recorded_exit_over_a_stale_idle_row() {
         );
         assert!(respawned.status.success(), "{}", stderr(&respawned));
         await_named(&server, &pane, "pager");
-        assert!(matches!(
-            agent_runtime::process::still_runs(&identity),
-            agent_runtime::reading::Reading::Gone
-        ));
+        // The replacement can start before the old pane process exits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match agent_runtime::process::still_runs(&identity) {
+                Reading::Gone => break,
+                Reading::Live(_) => assert!(
+                    Instant::now() < deadline,
+                    "{item}: the prior Codex process did not exit"
+                ),
+                Reading::Unreadable { cause } => {
+                    panic!("{item}: cannot observe the prior Codex process: {cause}")
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         let observed = reply(&runner.run(&["lane", "status", "--item", item]));
         assert_eq!(observed["result"]["state"], "exited", "{observed}");
