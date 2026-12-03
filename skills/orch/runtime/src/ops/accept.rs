@@ -15,9 +15,9 @@
 //! them back from the mutation answer (or the found comment's listed body),
 //! records them beside the id, and renders them under the summary in the
 //! body file of every update. The tracker CLI appends each new screenshot
-//! to that body. Before an attachment-bearing update, acceptance records
-//! the submitted body and round. A later acceptance reads the recorded
-//! comment if that update has no confirmed result. Acceptance records the
+//! to that body. Before an attachment-bearing create or update, acceptance
+//! records the submitted body and round. A later acceptance reads the
+//! item's comments if that mutation has no confirmed result. Acceptance records the
 //! comment on the item as `summary_comment` by repeating its own request. A list
 //! or post that fails, or an id the store refused to record, is reported in
 //! the reply and the acceptance stands: the comment is advisory to
@@ -40,7 +40,9 @@ use super::item::{AcceptResult, ResultAccepted};
 use super::{Applied, Report, Request, apply};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::state::{self, Attachment, PendingAttachments, StageOutcome, SummaryComment};
+use crate::state::{
+    self, Attachment, PendingAttachments, StageOutcome, SummaryComment, SummaryRecord,
+};
 use crate::verify::wire::{Issue as WireIssue, IssueComment, Nullable};
 use crate::verify::{Answer as GhAnswer, Gh};
 use crate::watch::tracker::{WORKFLOW_ROLES, WorkflowRoles, dropped, finished};
@@ -160,9 +162,15 @@ fn record_comment(
         at: env.iso(),
         attachments: posted.attachments.clone(),
         attachment_rounds: posted.attachment_rounds.clone(),
-        pending_attachments: None,
     };
-    match store_comment(path, r, accepted, comment, env, locking) {
+    match store_comment(
+        path,
+        r,
+        accepted,
+        SummaryRecord::Posted(comment),
+        env,
+        locking,
+    ) {
         Ok(()) => posted.reply(env.iso()),
         Err(cause) => SummaryPost::Unrecorded { id, cause },
     }
@@ -176,12 +184,12 @@ fn store_comment(
     path: &Path,
     r: &AcceptResult,
     accepted: &mut ResultAccepted,
-    comment: SummaryComment,
+    comment: SummaryRecord,
     env: &Env,
     locking: Locking,
 ) -> std::result::Result<(), String> {
     let record = AcceptResult {
-        summary_comment: Some(comment),
+        summary_comment: Some(Box::new(comment)),
         ..r.clone()
     };
     // The close's report is the reply; the repeat lends it the
@@ -312,7 +320,13 @@ fn end_issue(
         number: issue.number,
         cause: cause.to_owned(),
     };
-    let on_issue = match (&accepted.summary_comment, &r.summary_file) {
+    let on_issue = match (
+        accepted
+            .summary_comment
+            .as_deref()
+            .and_then(SummaryRecord::comment),
+        &r.summary_file,
+    ) {
         (Some(_), _) => true,
         (None, None) => {
             accepted.issue = Some(held("summary-unnamed"));
@@ -448,77 +462,76 @@ impl Posted {
 fn post(
     cli: &Path,
     item: &str,
-    recorded: Option<SummaryComment>,
+    recorded: Option<SummaryRecord>,
     file: &Path,
     r: &AcceptResult,
-    mut store: impl FnMut(SummaryComment) -> std::result::Result<(), String>,
+    mut store: impl FnMut(SummaryRecord) -> std::result::Result<(), String>,
 ) -> std::result::Result<Posted, String> {
-    let comment = match recorded {
-        Some(comment) => Some(comment),
-        None => summary_of(cli, item)?,
-    };
-    let Some(mut comment) = comment else {
-        let mut posted = create(cli, item, file, &r.attachments)?;
-        if !r.attachments.is_empty() {
-            posted.attachment_rounds.push(r.round_id.clone());
+    let (comment, retry_create) = match recorded {
+        Some(SummaryRecord::Posted(comment)) => (Some(comment), false),
+        Some(SummaryRecord::Pending {
+            pending_attachments,
+            previous,
+        }) => {
+            let comment = reconcile_attachments(cli, item, previous, &pending_attachments)?;
+            if let Some(found) = &comment {
+                store(SummaryRecord::Posted(found.clone()))?;
+            }
+            let retry_create = comment.is_none();
+            (comment, retry_create)
         }
-        return Ok(posted);
+        None => (summary_of(cli, item)?, false),
     };
-    if let Some(pending) = comment.pending_attachments.take() {
-        reconcile_attachments(cli, item, &mut comment, pending)?;
-        store(comment.clone())?;
-    }
-    let attachments: &[PathBuf] = if comment.attachment_rounds.contains(&r.round_id) {
+    let attachments: &[PathBuf] = if comment
+        .as_ref()
+        .is_some_and(|c| c.attachment_rounds.contains(&r.round_id))
+    {
         &[]
     } else {
         &r.attachments
     };
-    let body = update_body(file, &comment.attachments)?;
-    if !attachments.is_empty() {
+    let (operation, action, target, sent, body) = match &comment {
+        Some(current) => (
+            "summary-update",
+            "update",
+            current.id.as_str(),
+            Sent::Updated,
+            update_body(file, &current.attachments)?,
+        ),
+        None => (
+            "summary-create",
+            "create",
+            item,
+            Sent::Created,
+            file.to_path_buf(),
+        ),
+    };
+    // If a previous create was absent on read, the new create supersedes
+    // its draft even if this round brings no files.
+    if !attachments.is_empty() || retry_create {
         let text = std::fs::read_to_string(&body)
-            .map_err(|e| format!("summary-update: {}: {e}", body.display()))?;
-        comment.pending_attachments = Some(PendingAttachments {
-            round: r.round_id.clone(),
-            body: text.trim_end().to_owned(),
-            count: attachments.len(),
-        });
-        store(comment.clone())?;
-        comment.attachment_rounds.push(r.round_id.clone());
+            .map_err(|e| format!("{operation}: {}: {e}", body.display()))?;
+        store(SummaryRecord::Pending {
+            pending_attachments: PendingAttachments {
+                round: r.round_id.clone(),
+                body: text.trim_end().to_owned(),
+                count: attachments.len(),
+            },
+            previous: comment.clone(),
+        })?;
     }
     let body = body.display().to_string();
-    let args = ["comments", "update", &comment.id, "--body-file", &body];
-    let mut posted = post_with_attachments(
-        cli,
-        "summary-update",
-        &args,
-        comment.attachments,
-        attachments,
-        Sent::Updated,
-    )?;
-    posted.attachment_rounds = comment.attachment_rounds;
+    let args = ["comments", action, target, "--body-file", &body];
+    let mut posted = post_with_attachments(cli, operation, &args, attachments, sent)?;
+    if let Some(mut previous) = comment {
+        previous.attachments.append(&mut posted.attachments);
+        posted.attachments = previous.attachments;
+        posted.attachment_rounds = previous.attachment_rounds;
+    }
+    if !attachments.is_empty() {
+        posted.attachment_rounds.push(r.round_id.clone());
+    }
     Ok(posted)
-}
-
-/// `comments create` with the summary file as the body and one `--attach`
-/// per path; the links the CLI appended are read back from the answer's
-/// body, at most one per path.
-fn create(
-    cli: &Path,
-    item: &str,
-    file: &Path,
-    attachments: &[PathBuf],
-) -> std::result::Result<Posted, String> {
-    let operation = "summary-create";
-    let file = file.display().to_string();
-    let args = ["comments", "create", item, "--body-file", &file];
-    post_with_attachments(
-        cli,
-        operation,
-        &args,
-        Vec::new(),
-        attachments,
-        Sent::Created,
-    )
 }
 
 /// The body of `comments update` is the summary file where the
@@ -553,7 +566,6 @@ fn post_with_attachments(
     cli: &Path,
     operation: &'static str,
     args: &[&str],
-    mut kept: Vec<Attachment>,
     attachments: &[PathBuf],
     sent: Sent,
 ) -> std::result::Result<Posted, String> {
@@ -566,16 +578,15 @@ fn post_with_attachments(
         args.extend(["--attach", path]);
     }
     let answer = mutate(cli, operation, &args)?;
-    let uploaded = attachment_links(&answer.body, Some(paths.len()));
+    let (_, uploaded) = attachment_suffix(&answer.body, Some(paths.len()));
     if uploaded.len() != paths.len() {
         return Err(format!(
             "{operation}: the answer is missing uploaded attachment links"
         ));
     }
-    kept.extend(uploaded);
     Ok(Posted {
         id: answer.id,
-        attachments: kept,
+        attachments: uploaded,
         attachment_rounds: Vec::new(),
         sent,
     })
@@ -604,14 +615,13 @@ fn mutate(
 fn summary_of(cli: &Path, item: &str) -> std::result::Result<Option<SummaryComment>, String> {
     Ok(list_comments(cli, item)?
         .into_iter()
-        .filter(|c| !c.id.is_empty() && c.body.trim_start().starts_with(SUMMARY_HEADING))
+        .filter(ListedComment::is_summary)
         .max_by(|a, b| a.created_at.cmp(&b.created_at))
         .map(|c| SummaryComment {
             id: c.id,
             at: c.created_at,
-            attachments: attachment_links(&c.body, None),
+            attachments: attachment_suffix(&c.body, None).1,
             attachment_rounds: Vec::new(),
-            pending_attachments: None,
         }))
 }
 
@@ -621,47 +631,72 @@ fn list_comments(cli: &Path, item: &str) -> std::result::Result<Vec<ListedCommen
     serde_json::from_slice(&out).map_err(|e| format!("{operation}: answer: {e}"))
 }
 
-/// A failed update can have reached Linear. Read the exact recorded
-/// comment before replacing its body, even on a round with no uploads.
+/// Confirm the pending mutation before choosing files for another round.
+/// An update names its comment. A create followed an empty summary list;
+/// the safe list must identify one comment with its submitted body and
+/// appended links before another acceptance can adopt that comment.
 fn reconcile_attachments(
     cli: &Path,
     item: &str,
-    comment: &mut SummaryComment,
-    pending: PendingAttachments,
-) -> std::result::Result<(), String> {
-    let live = list_comments(cli, item)?
+    previous: Option<SummaryComment>,
+    pending: &PendingAttachments,
+) -> std::result::Result<Option<SummaryComment>, String> {
+    let mut summaries = list_comments(cli, item)?
         .into_iter()
-        .find(|c| c.id == comment.id && c.body.trim_start().starts_with(SUMMARY_HEADING))
-        .ok_or_else(|| format!("summary-reconcile: missing summary comment {}", comment.id))?;
-    if let Some(links) = uploaded_to(&live.body, &pending) {
-        comment.attachments.extend(links);
-        comment.attachment_rounds.push(pending.round);
-    } else {
-        for link in attachment_links(&live.body, None) {
-            if !comment.attachments.contains(&link) {
-                comment.attachments.push(link);
+        .filter(ListedComment::is_summary)
+        .peekable();
+    if let Some(mut comment) = previous {
+        let live = summaries
+            .find(|c| c.id == comment.id)
+            .ok_or_else(|| format!("summary-reconcile: missing summary comment {}", comment.id))?;
+        if let Some(links) = uploaded_to(&live.body, pending) {
+            comment.attachments.extend(links);
+            comment.attachment_rounds.push(pending.round.clone());
+        } else {
+            for link in attachment_suffix(&live.body, None).1 {
+                if !comment.attachments.contains(&link) {
+                    comment.attachments.push(link);
+                }
             }
         }
+        return Ok(Some(comment));
     }
-    Ok(())
+    if summaries.peek().is_none() {
+        return Ok(None);
+    }
+    let mut matches = summaries.filter_map(|c| {
+        let links = uploaded_to(&c.body, pending)?;
+        Some(SummaryComment {
+            id: c.id,
+            at: c.created_at,
+            attachments: links,
+            attachment_rounds: (pending.count > 0)
+                .then(|| pending.round.clone())
+                .into_iter()
+                .collect(),
+        })
+    });
+    let found = matches.next().ok_or_else(|| {
+        format!(
+            "summary-reconcile: no comment matches create draft for round {}",
+            pending.round
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(format!(
+            "summary-reconcile: multiple comments match create draft for round {}",
+            pending.round
+        ));
+    }
+    Ok(Some(found))
 }
 
 /// The tracker CLI appends one whole-line link per upload to the submitted
 /// body. The read must match the submitted body once those links are removed
 /// before the round gets a receipt. A failed upload leaves no such suffix.
 fn uploaded_to(body: &str, pending: &PendingAttachments) -> Option<Vec<Attachment>> {
-    let mut prefix = body.trim_end();
-    let mut links = Vec::new();
-    for _ in 0..pending.count {
-        let (before, link) = prefix.rsplit_once('\n')?;
-        links.push(Attachment::parse(link)?);
-        prefix = before.trim_end();
-    }
-    if prefix != pending.body {
-        return None;
-    }
-    links.reverse();
-    Some(links)
+    let (prefix, links) = attachment_suffix(body, Some(pending.count));
+    (prefix == pending.body && links.len() == pending.count).then_some(links)
 }
 
 /// The attachment links under a comment's body, as the CLI appended them
@@ -671,23 +706,19 @@ fn uploaded_to(body: &str, pending: &PendingAttachments) -> Option<Vec<Attachmen
 /// them where the mutation's `--attach` count is known. A summary whose own
 /// last lines are such links is read with them on a found comment, so an
 /// update renders those lines twice: a repeated line, never a lost upload.
-fn attachment_links(body: &str, limit: Option<usize>) -> Vec<Attachment> {
+fn attachment_suffix(body: &str, limit: Option<usize>) -> (&str, Vec<Attachment>) {
+    let mut prefix = body.trim_end();
     let mut links = Vec::new();
-    for line in body.lines().rev() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        match Attachment::parse(line) {
-            Some(link) => links.push(link),
-            None => break,
-        }
-    }
-    if let Some(limit) = limit {
-        links.truncate(limit);
+    while limit.is_none_or(|count| links.len() < count) {
+        let (before, line) = prefix.rsplit_once('\n').unwrap_or(("", prefix));
+        let Some(link) = Attachment::parse(line) else {
+            break;
+        };
+        links.push(link);
+        prefix = before.trim_end();
     }
     links.reverse();
-    links
+    (prefix, links)
 }
 
 impl Attachment {
@@ -780,6 +811,12 @@ struct ListedComment {
     body: String,
     #[serde(default)]
     created_at: String,
+}
+
+impl ListedComment {
+    fn is_summary(&self) -> bool {
+        !self.id.is_empty() && self.body.trim_start().starts_with(SUMMARY_HEADING)
+    }
 }
 
 // --- the container close ----------------------------------------------------------------
@@ -1636,27 +1673,34 @@ mod tests {
     use super::*;
 
     /// The links the CLI appends are read back whole and in order, bounded
-    /// by the create's count where known; a body line that is not a link
+    /// by the mutation's count where known; a body line that is not a link
     /// ends the run. The defect: a link lost or a body line taken for one.
     #[test]
     fn the_links_under_a_body_are_the_trailing_run_of_link_lines() {
         let body = "## Completion Summary\n\n- `a` - done\n\n![a.png](https://u/a)\n\n[notes.pdf](https://u/n)\n";
-        let links = attachment_links(body, None);
+        let (prefix, links) = attachment_suffix(body, None);
+        assert_eq!(prefix, "## Completion Summary\n\n- `a` - done");
         assert_eq!(
             links.iter().map(Attachment::render).collect::<Vec<_>>(),
             ["![a.png](https://u/a)", "[notes.pdf](https://u/n)"]
         );
         assert!(links[0].image);
         assert!(!links[1].image);
-        assert_eq!(attachment_links(body, Some(1)).len(), 1);
-        assert_eq!(attachment_links(body, Some(1))[0].name, "notes.pdf");
-        assert!(attachment_links(body, Some(0)).is_empty());
-        assert!(attachment_links("## Completion Summary\n\n[x](u) and more\n", None).is_empty());
-        assert_eq!(attachment_links("[](https://u/a)\n", None).len(), 1);
-        assert!(attachment_links("[a]()\n", None).is_empty());
-        assert!(attachment_links("[a](u v)\n", None).is_empty());
+        let (prefix, links) = attachment_suffix(body, Some(1));
+        assert!(prefix.ends_with("![a.png](https://u/a)"));
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].name, "notes.pdf");
+        assert!(attachment_suffix(body, Some(0)).1.is_empty());
+        assert!(
+            attachment_suffix("## Completion Summary\n\n[x](u) and more\n", None)
+                .1
+                .is_empty()
+        );
+        assert_eq!(attachment_suffix("[](https://u/a)\n", None).1.len(), 1);
+        assert!(attachment_suffix("[a]()\n", None).1.is_empty());
+        assert!(attachment_suffix("[a](u v)\n", None).1.is_empty());
         assert_eq!(
-            attachment_links("![re\\]port.png](https://u/r)\n", None)[0].name,
+            attachment_suffix("![re\\]port.png](https://u/r)\n", None).1[0].name,
             "re\\]port.png"
         );
     }

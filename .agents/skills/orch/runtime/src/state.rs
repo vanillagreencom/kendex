@@ -456,12 +456,32 @@ pub struct SummaryComment {
     /// Rounds whose files the tracker confirmed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_rounds: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_attachments: Option<PendingAttachments>,
 }
 
-/// The draft of an attachment-bearing update, saved before the tracker
-/// call. Its body ends where the tracker CLI will append the uploads.
+/// The one summary record. A pending mutation keeps the previous comment
+/// during an update. A create has no previous comment on the item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SummaryRecord {
+    Pending {
+        pending_attachments: PendingAttachments,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<SummaryComment>,
+    },
+    Posted(SummaryComment),
+}
+
+impl SummaryRecord {
+    pub fn comment(&self) -> Option<&SummaryComment> {
+        match self {
+            Self::Pending { previous, .. } => previous.as_ref(),
+            Self::Posted(comment) => Some(comment),
+        }
+    }
+}
+
+/// The draft saved before sending a comment mutation. Its body ends where
+/// the tracker CLI will append any uploads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAttachments {
     pub round: String,

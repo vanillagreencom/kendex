@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 use crate::state::{
     self, Authorization, AuthorizedBy, Exception, ItemState, Record, RoundGroup, Stage, StageKind,
-    StageOutcome, SummaryComment, ValidateJob,
+    StageOutcome, SummaryRecord, ValidateJob,
 };
 use agent_runtime::effects::{JobHandle, SidecarRead};
 use agent_runtime::journal::Env;
@@ -151,7 +151,7 @@ pub struct AcceptResult {
     /// `summary_comment` by the acceptance's own repeat of its request. A
     /// caller names the file, never the comment.
     #[serde(default)]
-    pub summary_comment: Option<SummaryComment>,
+    pub summary_comment: Option<Box<SummaryRecord>>,
 }
 
 /// Where a stage's end is read from: the file whose modification time the
@@ -355,7 +355,7 @@ pub struct ResultAccepted {
     /// The item's recorded Completion Summary comment, after this
     /// request's own record of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_comment: Option<Box<SummaryComment>>,
+    pub summary_comment: Option<Box<SummaryRecord>>,
     /// How this acceptance's summary post ended, where a file was named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<super::accept::SummaryPost>,
@@ -987,8 +987,7 @@ pub(super) fn accept_result_at(
         (true, None) => None,
         (false, _) => stage.authorization.clone(),
     };
-    let summary_comment =
-        record_summary_comment(path, doc, r.summary_comment.as_ref())?.map(Box::new);
+    let summary_comment = record_summary_comment(path, doc, r.summary_comment.as_deref())?;
     Ok(ResultAccepted {
         round_id: r.round_id.clone(),
         kind: stage.kind,
@@ -1014,23 +1013,24 @@ const SUMMARY_COMMENT_KEY: &str = "summary_comment";
 fn record_summary_comment(
     path: &Path,
     doc: &mut Document,
-    given: Option<&SummaryComment>,
-) -> Result<Option<SummaryComment>> {
-    let recorded: Option<SummaryComment> = record::field(path, doc, SUMMARY_COMMENT_KEY)?;
+    given: Option<&SummaryRecord>,
+) -> Result<Option<Box<SummaryRecord>>> {
+    let recorded: Option<Box<SummaryRecord>> = record::field(path, doc, SUMMARY_COMMENT_KEY)?;
     let Some(given) = given else {
         return Ok(recorded);
     };
-    if let Some(recorded) = &recorded
-        && recorded.id != given.id
+    let id = given.comment().map(|comment| comment.id.as_str());
+    if let Some(recorded) = recorded.as_deref().and_then(SummaryRecord::comment)
+        && Some(recorded.id.as_str()) != id
     {
         return Err(Error::SummaryCommentDiffers {
             path: path.to_path_buf(),
             recorded: recorded.id.clone(),
-            given: given.id.clone(),
+            given: id.unwrap_or_default().to_owned(),
         });
     }
     record::set(doc, SUMMARY_COMMENT_KEY, serde_json::to_value(given)?);
-    Ok(Some(given.clone()))
+    Ok(Some(Box::new(given.clone())))
 }
 
 /// The modification time of the artifact an acceptance rests on, in epoch
