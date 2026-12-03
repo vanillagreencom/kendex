@@ -758,6 +758,11 @@ pub(crate) fn pane_wall(screen: &str, harness: Harness) -> Option<(WallKind, Str
     wall_in_slice(&below_last_turn(screen), harness)
 }
 
+enum AuthEvidence {
+    Refusal,
+    SignInNotice,
+}
+
 fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
     if is_working(slice) {
         return None;
@@ -767,30 +772,46 @@ fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
             .trim_start()
             .trim_start_matches(['⎿', '■', '✗', '●'])
             .trim();
-        AUTH_FAILURE.is_match(row)
+        // Copilot's errorOccurred hook reports an execution error
+        // (https://docs.github.com/en/copilot/reference/hooks-reference#erroroccurred).
+        // Its payload has no current authentication state, and Copilot draws
+        // the startup notice before a turn. Before delivery, read the notice
+        // or refusal that can stand alongside the composer in the pane.
+        if AUTH_FAILURE.is_match(row)
             || crate::stop::auth_banner(harness, text)
-            // Copilot CLI 1.0.119 draws a screen-reader composer even when signed out.
             || (harness == Harness::Copilot
-                && matches!(
-                    text,
-                    "Please use /login to sign in to use Copilot"
-                        | "Error: You must be logged in to send messages. Please run /login"
-                ))
+                && text == "Error: You must be logged in to send messages. Please run /login")
+        {
+            Some(AuthEvidence::Refusal)
+        } else if harness == Harness::Copilot
+            && text == "Please use /login to sign in to use Copilot"
+        {
+            Some(AuthEvidence::SignInNotice)
+        } else {
+            None
+        }
     };
     let rows: Vec<&str> = slice.lines().collect();
     let mut auth_rows = Vec::new();
+    let mut sign_in_notices = Vec::new();
     let mut usage_rows = Vec::new();
     let mut usage_continues = false;
     let mut i = 0;
     while let Some(&row) = rows.get(i) {
-        if auth(row) {
-            auth_rows.push(row);
-        } else if let Some(&next) = rows.get(i + 1)
-            && wrapped_auth_failure(row, next, &auth)
-        {
-            auth_rows.extend([row, next]);
-            i += 1;
-        } else if usage_wall(row) {
+        let evidence = auth(row).map(|kind| (kind, 1)).or_else(|| {
+            let next = rows.get(i + 1)?;
+            wrapped_auth_failure(row, next, &auth).map(|kind| (kind, 2))
+        });
+        if let Some((kind, count)) = evidence {
+            let matched = &rows[i..i + count];
+            match kind {
+                AuthEvidence::Refusal => auth_rows.extend_from_slice(matched),
+                AuthEvidence::SignInNotice => sign_in_notices.extend_from_slice(matched),
+            }
+            i += count;
+            continue;
+        }
+        if usage_wall(row) {
             usage_rows.push(row);
             // Codex wraps the rest of its error, including the reset
             // clause, onto the following rows in a narrow pane.
@@ -803,6 +824,11 @@ fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
         }
         i += 1;
     }
+    let auth_rows = if auth_rows.is_empty() {
+        sign_in_notices
+    } else {
+        auth_rows
+    };
     if !auth_rows.is_empty() {
         Some((WallKind::Auth, auth_rows.join("\n")))
     } else {
@@ -817,8 +843,15 @@ fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
 /// where either row is a wall's line alone is no wrap: the joined text of a
 /// blank row and a wall line under it would match, and carry the blank row
 /// into the banner.
-fn wrapped_auth_failure(row: &str, next: &str, auth: &impl Fn(&str) -> bool) -> bool {
-    !auth(row) && !auth(next) && auth(&format!("{} {}", row.trim_end(), next.trim_start()))
+fn wrapped_auth_failure(
+    row: &str,
+    next: &str,
+    auth: &impl Fn(&str) -> Option<AuthEvidence>,
+) -> Option<AuthEvidence> {
+    if auth(row).is_some() || auth(next).is_some() {
+        return None;
+    }
+    auth(&format!("{} {}", row.trim_end(), next.trim_start()))
 }
 
 /// Judge one captured pane drawn by `harness`. `process` is who holds the
