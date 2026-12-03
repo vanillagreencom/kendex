@@ -2212,24 +2212,24 @@ fn account_of_home(harness: Harness, home: Option<String>) -> Option<String> {
     Some(account.display().to_string())
 }
 
-/// A file of process `pid`'s `/proc` entry as its NUL-separated words: the
-/// environment the process was started with, or its argument words. `Err`
-/// names why it could not be read: a host with no `/proc`, or the process
-/// gone.
-fn proc_words(pid: u32, file: &str) -> std::result::Result<Vec<String>, &'static str> {
-    let bytes = match std::fs::read(format!("/proc/{pid}/{file}")) {
-        Ok(bytes) => bytes,
+/// Read a process file, distinguishing an absent `/proc` from a gone process.
+fn proc_bytes(path: &Path) -> std::result::Result<Vec<u8>, &'static str> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
         // A host with no `/proc` has no entry for a live process either.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(if Path::new("/proc/self").exists() {
+            Err(if Path::new("/proc/self").exists() {
                 "process-gone"
             } else {
                 "proc-absent"
-            });
+            })
         }
-        Err(_) => return Err("proc-unreadable"),
-    };
-    Ok(bytes
+        Err(_) => Err("proc-unreadable"),
+    }
+}
+
+fn proc_words(pid: u32, file: &str) -> std::result::Result<Vec<String>, &'static str> {
+    Ok(proc_bytes(Path::new(&format!("/proc/{pid}/{file}")))?
         .split(|byte| *byte == 0)
         .filter(|word| !word.is_empty())
         .map(|word| String::from_utf8_lossy(word).into_owned())
@@ -2237,15 +2237,51 @@ fn proc_words(pid: u32, file: &str) -> std::result::Result<Vec<String>, &'static
 }
 
 /// The value `name` holds in the environment process `pid` was started
-/// with, `None` where it holds none or an empty one.
+/// with, `None` where a complete environment holds none or an empty one.
 pub fn process_var(pid: u32, name: &str) -> std::result::Result<Option<String>, &'static str> {
-    Ok(proc_words(pid, "environ")?.into_iter().find_map(|entry| {
-        entry
-            .strip_prefix(name)
-            .and_then(|rest| rest.strip_prefix('='))
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    }))
+    process_var_at(&Path::new("/proc").join(pid.to_string()), name)
+}
+
+fn process_var_at(dir: &Path, name: &str) -> std::result::Result<Option<String>, &'static str> {
+    let bytes = proc_bytes(&dir.join("environ"))?;
+    let value = bytes
+        .split_inclusive(|byte| *byte == 0)
+        .filter_map(|entry| entry.strip_suffix(b"\0"))
+        .find_map(|entry| {
+            entry
+                .strip_prefix(name.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"="))
+                .filter(|value| !value.is_empty())
+        });
+    if let Some(value) = value {
+        return Ok(Some(String::from_utf8_lossy(value).into_owned()));
+    }
+
+    // Linux can return EOF in the middle of reading environ when the
+    // process releases its address space. Prove absence against stat's
+    // env_start and env_end, both zero when withheld (fs/proc/array.c).
+    let stat = proc_bytes(&dir.join("stat"))?;
+    if (bytes.is_empty() || bytes.ends_with(b"\0"))
+        && stat_environment_len(&stat) == Some(bytes.len())
+    {
+        Ok(None)
+    } else {
+        Err("proc-unreadable")
+    }
+}
+
+fn stat_environment_len(stat: &[u8]) -> Option<usize> {
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    let fields = std::str::from_utf8(&stat[close + 1..]).ok()?;
+    let mut fields = fields.split_whitespace();
+    // Fields begin with state (3) after comm. The addresses are fields 50 and 51.
+    let start = fields
+        .nth(47)?
+        .parse::<usize>()
+        .ok()
+        .filter(|start| *start != 0)?;
+    let end = fields.next()?.parse::<usize>().ok()?;
+    end.checked_sub(start)
 }
 
 /// The launch choices a running session's argument words spell for its
@@ -2533,6 +2569,45 @@ pub fn fixed_id_file(harness: Harness, home: &Path, cwd: &Path, id: &str) -> Rea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_account_distinguishes_a_missing_variable_from_an_unread_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = (3..=49)
+            .map(|field| field.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rows = [
+            ("CLAUDE_CONFIG_DIR=/account\0", "", Ok(Some("/account"))),
+            ("HOME=/home\0", "4096 4107", Ok(None)),
+            ("CLAUDE_CONFIG_DIR=\0", "4096 4115", Ok(None)),
+            ("", "4096 4096", Ok(None)),
+            ("", "0 0", Err("proc-unreadable")),
+            ("", "4096 4100", Err("proc-unreadable")),
+            ("", "4096", Err("proc-unreadable")),
+            ("HOME=/home\0", "4096 4120", Err("proc-unreadable")),
+            (
+                "CLAUDE_CONFIG_DIR=/other",
+                "4096 4120",
+                Err("proc-unreadable"),
+            ),
+        ];
+        for (environ, addresses, expected) in rows {
+            std::fs::write(dir.path().join("environ"), environ).unwrap();
+            std::fs::write(
+                dir.path().join("stat"),
+                format!("1 (runner) name) {prefix} {addresses}"),
+            )
+            .unwrap();
+            assert_eq!(
+                process_var_at(dir.path(), "CLAUDE_CONFIG_DIR")
+                    .as_ref()
+                    .map(Option::as_deref),
+                expected.as_ref().copied(),
+                "environment {environ:?}, stat addresses {addresses:?}",
+            );
+        }
+    }
 
     /// A window opens in the session the opener's request names, over the
     /// setting's, over the opener's fallback (a lane's fleet record's, a
