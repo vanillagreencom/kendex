@@ -30,6 +30,8 @@ source "$_GH_AUTH_LIB_DIR/bounded.sh"
 unset _GH_AUTH_LIB_DIR
 
 kendex_github_lane_auth() {
+  # Only the trusted worker launcher sets ORCH_LANE_GH_MODE. A stray worker
+  # value in a member environment routes its push through the worker dispatcher.
   [[ "${ORCH_LANE_GH_MODE:-}" == worker ]]
 }
 
