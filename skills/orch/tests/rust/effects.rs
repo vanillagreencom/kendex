@@ -14006,6 +14006,8 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
         ("HOME", home_word.as_str()),
     ];
     let answer = |stdout: &str| json!({"stdout": stdout});
+    let linked_settings = dir.path().join("shared-copilot-settings.json");
+    let linked_contents = r#"{"enabledFeatureFlags":{"EXTENSIONS":true}}"#;
     type Case<'a> = (&'a str, Option<bool>, Value, Option<&'a str>);
     let cases: [Case; 8] = [
         (
@@ -14100,9 +14102,23 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
         if item == "KEN-2156" {
             request.as_object_mut().unwrap().remove("account");
             env.push(("COPILOT_HOME", account_word.as_str()));
+            std::fs::write(&linked_settings, linked_contents).unwrap();
+            let settings = account.join("settings.json");
+            std::fs::remove_file(&settings).unwrap();
+            std::os::unix::fs::symlink(&linked_settings, settings).unwrap();
         }
         let panes_before = server.panes().len();
         let report = effect_report(&runner.op_fleet_env(&request, &env));
+        if item == "KEN-2156" {
+            assert_eq!(
+                report["intent"]["observation"]["copilot_screen_reader_seed_skipped"],
+                "settings-symlink"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&linked_settings).unwrap(),
+                linked_contents
+            );
+        }
         let calls = std::fs::read_to_string(tools.join("kendex.log")).unwrap_or_default();
         match refused {
             Some(reason) => {
@@ -14716,7 +14732,7 @@ fn a_hosted_copilot_lane_installs_its_context_reader_and_runs_only_where_its_hoo
             true,
             "gpt-6",
             Some(EXTENSION),
-            enabled,
+            r#"{"enabledFeatureFlags": {"EXTENSIONS": true}, "screenReader": false}"#,
             true,
             Ok(None),
         ),

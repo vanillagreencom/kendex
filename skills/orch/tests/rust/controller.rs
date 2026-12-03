@@ -3440,6 +3440,11 @@ fn a_register_reads_each_harness_and_its_account_off_its_pane_and_says_what_its_
             .join("extensions/kendex-lane-context/extension.mjs")
             .is_file()
     );
+    let copilot_settings: Value =
+        serde_json::from_slice(&std::fs::read(copilot_home.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(copilot_settings["enabledFeatureFlags"]["EXTENSIONS"], true);
+    assert!(copilot_settings.get("screenReader").is_none());
     let named = runner.state_dir().join("named-copilot");
     std::fs::create_dir_all(&named).unwrap();
     std::fs::write(

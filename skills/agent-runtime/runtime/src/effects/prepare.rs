@@ -301,7 +301,13 @@ pub struct LaunchHome {
     pub sessions: Option<PathBuf>,
     /// How the launch directory came to be trusted, where a home was
     /// prepared.
-    pub trust: Option<trust::Route>,
+    pub trust: Option<trust::Prepared>,
+}
+
+/// Lane preparation can set the defaults of its Copilot seat.
+pub enum LaunchPurpose {
+    Lane { bypass: bool },
+    Controller { bypass: bool },
 }
 
 /// The home a harness runs under where its launch names no account, read as
@@ -385,7 +391,7 @@ pub fn launch_home(
     model: Option<&str>,
     kept: Option<&Kept>,
     cwd: &Path,
-    bypass: bool,
+    purpose: LaunchPurpose,
 ) -> std::result::Result<LaunchHome, Unready> {
     let (home, billed) = named_home(
         inherited,
@@ -394,8 +400,12 @@ pub fn launch_home(
         model,
         kept.map(|k| k.home.as_path()),
     )?;
+    let (bypass, lane) = match purpose {
+        LaunchPurpose::Lane { bypass } => (bypass, true),
+        LaunchPurpose::Controller { bypass } => (bypass, false),
+    };
     let trusted = home
-        .map(|home| prepare_trust(harness, &home, cwd, bypass))
+        .map(|home| prepare_trust(harness, &home, cwd, bypass, lane))
         .transpose()?;
     let mut named = trusted.as_ref().map(|t| t.home.clone());
     let mut cleared = false;
@@ -410,7 +420,7 @@ pub fn launch_home(
         named,
         cleared,
         account: billed,
-        trust: trusted.map(|t| t.route),
+        trust: trusted,
     })
 }
 
@@ -434,7 +444,7 @@ pub fn opener_home(
     {
         return Ok(None);
     }
-    prepare_trust(harness, account, cwd, bypass).map(|trusted| Some(trusted.home))
+    prepare_trust(harness, account, cwd, bypass, false).map(|trusted| Some(trusted.home))
 }
 
 /// The shell a confined setup's line runs in, as the pane's does.
@@ -574,8 +584,9 @@ fn prepare_trust(
     home: &Path,
     cwd: &Path,
     bypass: bool,
+    lane: bool,
 ) -> Result<trust::Prepared> {
-    trust::prepare(harness, home, cwd, bypass)
+    trust::prepare_launch(harness, home, cwd, bypass, lane)
 }
 
 #[cfg(test)]
