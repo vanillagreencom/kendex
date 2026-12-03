@@ -15,7 +15,7 @@
 //! figure the record holds while that figure is younger than five hours.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::clock;
 use crate::harness::Harness;
@@ -79,6 +79,7 @@ pub struct Ctx<'a> {
     pub serve_max_age: u64,
     pub now: u64,
     started: Instant,
+    codex_started_at: Duration,
     today: String,
     pub notes: Vec<String>,
     retry_spent: bool,
@@ -108,6 +109,10 @@ impl<'a> Ctx<'a> {
             serve_max_age,
             now,
             started: clock::Clock::now(&clock::SystemClock),
+            // The caller may have sampled `now` before reading lane charges or a provider.
+            codex_started_at: clock::Clock::wall(&clock::SystemClock)
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
             today: super::today(now),
             notes: Vec::new(),
             retry_spent: false,
@@ -115,10 +120,14 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn usage_now(&self) -> u64 {
+    fn usage_now(&self, harness: Harness) -> u64 {
         let elapsed =
             clock::Clock::now(&clock::SystemClock).saturating_duration_since(self.started);
-        self.now.saturating_add(elapsed.as_secs())
+        if harness == Harness::Codex {
+            self.codex_started_at.saturating_add(elapsed).as_secs()
+        } else {
+            self.now.saturating_add(elapsed.as_secs())
+        }
     }
 
     fn codex_inventory(&self, harness: Harness) -> bool {
@@ -1058,8 +1067,8 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
         }
         let record = query.key.read(&path)?;
         // Earlier accounts and the refresh lock can delay this read.
-        let now = ctx.usage_now();
-        let figure_now = if ctx.codex_inventory(harness) {
+        let now = ctx.usage_now(harness);
+        let figure_now = if harness == Harness::Codex {
             now
         } else {
             ctx.now
@@ -1261,7 +1270,7 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> UsageRead {
         if kept.is_none() && !ctx.retry_spent {
             ctx.retry_spent = true;
             let window = refusal_window(limited.retry_after.as_deref());
-            retry_until = Some(ctx.usage_now().saturating_add(window));
+            retry_until = Some(ctx.usage_now(query.harness).saturating_add(window));
             std::thread::sleep(Duration::from_secs(window.min(RETRY_WAIT_MAX_S)));
             answer = request();
         }
@@ -1318,7 +1327,7 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> UsageRead {
     let observed_at = cache::LocalPlan::observed_at();
     let grants = claude_grants(ctx, query, Some(url));
     let written = remember_usage(ctx, query, usage.clone(), observed_at);
-    let (prior, rated_from) = spans(written.prior, written.rated_from, ctx.now);
+    let (prior, rated_from) = spans(written.prior, written.rated_from, written.fetched_at);
     let reading = Reading {
         status: "ok".to_owned(),
         detail: String::new(),
@@ -1351,11 +1360,16 @@ fn remember_usage(
     if let Some(at) = stamp {
         observe_plan(ctx, query, at, None);
     }
+    let fetched_at = if query.harness == Harness::Codex {
+        ctx.usage_now(query.harness)
+    } else {
+        ctx.now
+    };
     cache::write_figure_as(
         &query.key.path(&ctx.usage_dir),
         query.key,
         usage,
-        ctx.now,
+        fetched_at,
         stamp,
     )
 }
@@ -1593,7 +1607,7 @@ fn refused_answer(
         code: (!accepted_before_error).then(|| code.to_string()),
         detail: detail.clone(),
         expires_at: ctx
-            .usage_now()
+            .usage_now(harness)
             .saturating_add(refusal_window(answer.retry_after.as_deref())),
     };
     let evidence = if status == PLAN_ENDED {
@@ -1620,7 +1634,7 @@ fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<BackoffFigure> {
         return None;
     }
     let record = query.key.read(&path)?;
-    backoff_figure(ctx, &record, query.harness, ctx.usage_now())
+    backoff_figure(ctx, &record, query.harness, ctx.usage_now(query.harness))
 }
 
 fn remember_usage_refusal(
@@ -1758,7 +1772,7 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         .as_ref()
         .map(|u| buckets_of(e.harness, u, rounding))
         .unwrap_or_else(|| json!({}));
-    if codex_inventory && cache::consumed_reset(&buckets, ctx.usage_now()).is_some() {
+    if codex_inventory && cache::consumed_reset(&buckets, ctx.usage_now(e.harness)).is_some() {
         buckets = json!({});
         detail = "usage figure crossed a limit reset".to_owned();
     }
@@ -1803,12 +1817,22 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
     let retired = retire_date
         .as_deref()
         .is_some_and(|d| d <= ctx.today.as_str());
+    let codex_fetched_at = match usage {
+        Some(Usage::Body { fetched_at, .. }) if e.harness == Harness::Codex => Some(*fetched_at),
+        _ => None,
+    };
+    let age = if codex_inventory {
+        *age
+    } else {
+        // The chooser reconstructs the sample time from the caller's snapshot.
+        codex_fetched_at
+            .map(|at| ctx.now.saturating_sub(at))
+            .or(*age)
+    };
     let credits = buckets.get("credits").filter(|c| !c.is_null()).map(|c| {
         let mut c = c.clone();
-        let measured_at = match usage {
-            Some(Usage::Body { fetched_at, .. }) if codex_inventory => *fetched_at,
-            _ => ctx.now.saturating_sub(age.unwrap_or(0)),
-        };
+        let measured_at =
+            codex_fetched_at.unwrap_or_else(|| ctx.now.saturating_sub(age.unwrap_or(0)));
         c["measured_at"] = json!(clock::iso_utc(measured_at));
         c
     });
@@ -2163,6 +2187,7 @@ mod tests {
         let mut accounts = super::super::tests::settings();
         accounts.usage_ttl = 300;
         accounts.usage_max_age = 0;
+        accounts.codex_usage_url = ":".to_owned();
         let accounts = Judged::of("accounts", Ok(accounts));
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -2179,6 +2204,7 @@ mod tests {
         let settings = accounts.get().unwrap();
         let mut ctx = Ctx::new(&env, &settings, now).unwrap();
         ctx.view = View::Inventory;
+        ctx.codex_started_at = Duration::from_secs(now);
         ctx.started -= Duration::from_secs(10);
         let account = root.join(".codex");
         let dir = account.to_str().unwrap();
@@ -2218,24 +2244,54 @@ mod tests {
         assert_eq!(read.refusal, UsageRefusal::Accepted);
 
         let fetched_at = now - 100;
-        cache::write_figure_as(&path, query.key, body, fetched_at, None);
-        let read = usage_reading(&mut ctx, &query);
-        let row = emit(
-            &ctx,
-            &Emit {
-                alias: "codex",
-                harness: Harness::Codex,
-                dir,
-                through: "local",
-                reading: read.reading,
-                words: None,
-            },
+        cache::write_figure_as(&path, query.key, body.clone(), fetched_at, None);
+        let read_row = |ctx: &mut Ctx, view| {
+            ctx.view = view;
+            let read = usage_reading(ctx, &query);
+            emit(
+                ctx,
+                &Emit {
+                    alias: "codex",
+                    harness: Harness::Codex,
+                    dir,
+                    through: "local",
+                    reading: read.reading,
+                    words: None,
+                },
+            )
+        };
+        let inventory = read_row(&mut ctx, View::Inventory);
+        assert!(
+            inventory["usage_age_s"]
+                .as_u64()
+                .is_some_and(|age| age >= 110)
         );
-        assert!(row["usage_age_s"].as_u64().is_some_and(|age| age >= 110));
         assert_eq!(
-            row["credits"]["measured_at"],
+            inventory["credits"]["measured_at"],
             json!(clock::iso_utc(fetched_at))
         );
+        let pick = View::Pick {
+            local_usage: LocalUsage::All,
+            use_declared_tokens: false,
+        };
+        for view in [View::Roster, pick] {
+            let row = read_row(&mut ctx, view);
+            assert_eq!(row["usage_age_s"], 100);
+        }
+
+        ctx.codex_started_at += Duration::from_secs(30);
+        ctx.started -= Duration::from_secs(300);
+        remember_usage(&mut ctx, &query, body, 0);
+        let observed_at = query.key.read(&path).unwrap().fetched_at;
+        assert!(observed_at >= now + 340);
+        for view in [View::Inventory, View::Roster, pick] {
+            let row = read_row(&mut ctx, view);
+            assert_eq!(row["status"], "ok");
+            assert_eq!(
+                row["credits"]["measured_at"],
+                json!(clock::iso_utc(observed_at))
+            );
+        }
     }
 
     #[test]
