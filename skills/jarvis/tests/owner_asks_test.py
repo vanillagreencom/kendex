@@ -1843,18 +1843,21 @@ sys.exit(result.returncode)
                                                             destination="ssh:healthy")
         registry = self.root / "healthy-registry"
         self.register(registry, healthy)
-        self.env["HEALTHY_REGISTRY"] = str(registry)
+        remote_registry = self.root / "remote-registry"
+        self.register(remote_registry, remote)
+        self.env.update(HEALTHY_REGISTRY=str(registry), REMOTE_REGISTRY=str(remote_registry))
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture healthy"\n')
         self.ssh('#!/bin/sh\n'
-                 'if [ "$1" = fixture ]; then exec sleep 30; fi\n'
-                 '[ "$1" = healthy ] || exit 96\n'
-                 'case "$2" in\n'
-                 '  "kendex project list --json") exec cat "$HEALTHY_REGISTRY" ;;\n'
-                 '  "bash -s") sleep 2.5 ;;\n'
+                 'case "$1:$2" in\n'
+                 '  "fixture:kendex project list --json")\n'
+                 '    if [ "${STALL_ORIGIN:-}" = 1 ]; then exec sleep 30; fi\n'
+                 '    exec cat "$REMOTE_REGISTRY" ;;\n'
+                 '  "healthy:kendex project list --json") exec cat "$HEALTHY_REGISTRY" ;;\n'
+                 '  "healthy:bash -s") sleep 2.5 ;;\n'
                  'esac\nexec bash -c "$2"\n')
         replies = [self.queue_notice_reply(notice, index) for index, notice in enumerate((failed_notice, good_notice), start=2)]
 
-        with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "6"}):
+        with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "6", "STALL_ORIGIN": "1"}):
             result, deliveries = self.run_cli("deliver")
         self.assertEqual((result.returncode, deliveries["delivered"], [item["id"] for item in deliveries["undelivered"]]),
                          (1, replies[1:], [failed_notice]), result.stderr)
@@ -1862,9 +1865,32 @@ sys.exit(result.returncode)
                    if line.startswith("jarvis-session: owner-asks-failure=")]
         self.assertEqual((record["destination"], record["key"][:2], record["presentation"]),
                          ("ssh:fixture", ["project-list", "timeout"], failed_notice))
+        prefix = "jarvis-session: owner-asks-timeout="
+        trace, = [line.removeprefix(prefix) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        for private in (str(self.home), str(remote), "Which option?", "Choose a.", failed_notice, replies[0],
+                        "JARVIS_REMOTE_HOSTS"):
+            self.assertNotIn(private, trace)
+        timing = json.loads(trace)
+        self.assertAlmostEqual(timing["deadline_s"] - timing["origin_deadline_s"], 2.0, places=5)
+        steps = timing["steps"]
+        starts = [row["start_s"] for row in steps]
+        self.assertEqual(starts, sorted(starts))
+        by_step = {(row["step"], row["destination"]): row for row in steps}
+        for phase in ("session-init", "settings", "session-lock", "deliver-presented", "presented-outcomes"):
+            self.assertIn((phase, "local"), by_step)
+        wait = by_step["project-list", "ssh:fixture"]
+        self.assertEqual(wait["deadline_s"], timing["origin_deadline_s"])
+        self.assertAlmostEqual(wait["start_s"] + wait["duration_s"], wait["deadline_s"], delta=0.5)
+        self.assertEqual(by_step["read-mailboxes", "ssh:healthy"]["deadline_s"], timing["origin_deadline_s"])
+        self.assertEqual(by_step["lane-mail/send", "ssh:healthy"]["deadline_s"], timing["deadline_s"])
         answer, = [entry for entry in self.box(healthy, "to-lane") if entry["kind"] == "answer"]
         self.assertEqual((answer["re"], answer["delivery_id"]), (ask, "C123:1.000003"))
         self.assertFalse(any(entry["kind"] == "answer" for entry in self.box(remote, "to-lane")))
+
+        result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
+                         (0, replies[:1], []), result.stderr)
+        self.assertNotIn(prefix, result.stderr)
 
     def test_moved_reply_precedes_a_later_reply_to_the_same_mailbox(self):
         old, first, moved_notice = self.owner_presentation(stable=True, destination="ssh:healthy")

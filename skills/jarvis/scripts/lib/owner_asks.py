@@ -2,7 +2,7 @@
 
 import base64
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
 import hashlib
 from itertools import zip_longest
@@ -300,6 +300,52 @@ class Unavailable(ValueError):
         self.fields = fields or {}
 
 
+class DeliveryTrace:
+    """Keep one monotonic timeline for the watch's owner-delivery stderr."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.deadline = None
+        self.origin_deadline = None
+        self.timed_out = False
+        self.steps = []
+        self.lock = threading.Lock()
+
+    def record(self, step, destination, started, ended, deadline):
+        with self.lock:
+            self.steps.append((step, destination, started, ended, deadline))
+
+    @contextmanager
+    def step(self, step, destination, deadline, *, started=None):
+        if started is None:
+            started = time.monotonic()
+        try:
+            yield
+        except (Unavailable, watch.Failure) as error:
+            record = error.diagnostic if isinstance(error, Unavailable) else error.record
+            if (record or {}).get("key", [])[1:2] == ["timeout"]:
+                self.timed_out = True
+            raise
+        finally:
+            self.record(step, destination, started, time.monotonic(), deadline)
+
+    def report(self):
+        ended = time.monotonic()
+        if not self.timed_out and (self.deadline is None or ended < self.deadline):
+            return
+
+        def offset(stamp):
+            return None if stamp is None else round(stamp - self.started, 6)
+
+        steps = [{"step": step, "destination": dest, "start_s": offset(start),
+                  "duration_s": round(end - start, 6), "deadline_s": offset(deadline)}
+                 for step, dest, start, end, deadline in sorted(self.steps, key=lambda row: row[2])]
+        print("jarvis-session: owner-asks-timeout=" + encoded({
+            "deadline_s": offset(self.deadline), "origin_deadline_s": offset(self.origin_deadline),
+            "duration_s": offset(ended), "steps": steps,
+        }), file=sys.stderr)
+
+
 def source_failure(operation, destination, error, *, mailbox_read=False):
     record = dict(watch.failure(operation, error).record, destination=destination)
     if mailbox_read and record["key"][1:] == ["refusal", "lock-failed"]:
@@ -320,7 +366,7 @@ def read_phase(line):
     return phase if line.startswith(READ_PHASE_PREFIX) and phase in READ_PHASES else None
 
 
-def timed_mailbox_read(argv, data, operation, timeout):
+def timed_mailbox_read(argv, data, operation, timeout, *, trace=None, destination=None):
     start = time.monotonic()
     phases = {"ssh-start": start}
     stopped = threading.Event()
@@ -355,10 +401,13 @@ def timed_mailbox_read(argv, data, operation, timeout):
                 watching.result()
                 failure = watch.failure(operation, error)
                 ends = [*phases.values(), end][1:]
-                failure.record.update(phase=next(reversed(phases)), elapsed_seconds={
-                    step: round(min(finish, end) - min(begin, end), 3)
-                    for (step, begin), finish in zip(phases.items(), ends)
-                })
+                elapsed = {}
+                for (step, begin), finish in zip(phases.items(), ends):
+                    begin, finish = min(begin, end), min(finish, end)
+                    elapsed[step] = round(finish - begin, 3)
+                    if trace is not None:
+                        trace.record(step, destination, begin, finish, start + timeout)
+                failure.record.update(phase=next(reversed(phases)), elapsed_seconds=elapsed)
                 raise failure from error
             finally:
                 stopped.set()
@@ -481,11 +530,12 @@ class Sources:
     def __init__(self, session, settings):
         self.session, self.settings = session, settings
         self.origin_deadline = None
+        self.trace = None
         # Each file set is encoded at its first host read; a host read sends it once per destination and collect.
         self.closures = {}
 
     def call(self, target, root, package, script, args=(), shell_args=(), data=None, check=True,
-             files=watch.MAILBOX_FILES, mailbox_read=False):
+             files=watch.MAILBOX_FILES, mailbox_read=False, step=None):
         """The command's result; DATA is its stdin, after a host's command and FILES' closure."""
         operation = package + "/" + script
         place = target.key + (":" + str(root) if root is not None else "")
@@ -493,7 +543,8 @@ class Sources:
         try:
             if target.host:
                 if files not in self.closures:
-                    self.closures[files] = watch.package_files(files)
+                    with self.step("encode-package", target.key):
+                        self.closures[files] = watch.package_files(files)
                 closure = self.closures[files]
                 # Keep the closure out of the login shell's quoting: fish
                 # turns \\ inside single quotes into \. Bash leaves the
@@ -508,16 +559,21 @@ class Sources:
                         if target.user:
                             argv[-1] = read_marker("login-shell") + " && " + argv[-1]
                         argv[-1] = "sh -c " + shlex.quote(argv[-1])
-                    execute = timed_mailbox_read if mailbox_read else watch.run
-                    result = execute(argv, data=command + "\n" + payload,
-                                     operation=operation, timeout=self.remaining(operation, place))
+                    data = command + "\n" + payload
                 else:
                     command, _ = watch.remote_command(closure, name, args, shell_args=shell_args)
-                    result = watch.run(watch.host_args(target, "bash -s"), data=command + data,
-                                       operation=operation, timeout=self.remaining(operation, place))
+                    argv = watch.host_args(target, "bash -s")
+                    data = command + data
             else:
-                result = watch.run([self.session.env["JARVIS_BASH"], *shell_args, watch.LIB.parents[2] / name, *args],
-                                   self.session.home, data, operation=operation, timeout=self.remaining(operation, place))
+                argv = [self.session.env["JARVIS_BASH"], *shell_args, watch.LIB.parents[2] / name, *args]
+            # The same clock read starts the timing and spends the call's budget.
+            with self.bounded(step or operation, target.key, operation, place) as timeout:
+                if target.host and mailbox_read:
+                    timing = {"trace": self.trace, "destination": target.key} if self.trace is not None else {}
+                    result = timed_mailbox_read(argv, data=data, operation=operation, timeout=timeout, **timing)
+                else:
+                    result = watch.run(argv, None if target.host else self.session.home, data,
+                                       operation=operation, timeout=timeout)
             if check and result.returncode:
                 if mailbox_read and result.returncode == 2 and result.stdout.rsplit("\n", 2)[-2:] == [LOCK_REFUSAL, ""]:
                     raise watch.Failure(operation, "refusal", "lock-failed", result.stderr.strip())
@@ -526,12 +582,32 @@ class Sources:
         except (OSError, watch.Failure) as error:
             raise source_failure(operation, place, error, mailbox_read=mailbox_read) from error
 
-    def remaining(self, operation=None, destination=None):
+    def effective_deadline(self):
         deadline = self.session.deadline
         if self.origin_deadline is not None:
             deadline = min(deadline, self.origin_deadline)
-        remaining = deadline - time.monotonic()
+        return deadline
+
+    def step(self, step, destination):
+        if self.trace is None:
+            return nullcontext()
+        return self.trace.step(step, destination, self.effective_deadline())
+
+    @contextmanager
+    def bounded(self, step, destination, operation, place):
+        if self.trace is None:
+            yield self.remaining(operation, place)
+            return
+        started = time.monotonic()
+        with self.trace.step(step, destination, self.effective_deadline(), started=started):
+            yield self.remaining(operation, place, now=started)
+
+    def remaining(self, operation=None, destination=None, *, now=None):
+        deadline = self.effective_deadline()
+        remaining = deadline - (time.monotonic() if now is None else now)
         if remaining <= 0:
+            if self.trace is not None:
+                self.trace.timed_out = True
             if operation is not None:
                 error = watch.Failure(operation, "timeout", None, "The deadline elapsed before the step started.")
                 raise source_failure(operation, destination, error, mailbox_read=operation == "mailbox/lane-mail")
@@ -551,7 +627,9 @@ class Sources:
         """Every folder the destination's registry names, all in state ok."""
         try:
             roots = []
-            for entry in watch.destination_projects(target, timeout=self.remaining("project-list", target.key)):
+            with self.bounded("project-list", target.key, "project-list", target.key) as timeout:
+                entries = watch.destination_projects(target, timeout=timeout)
+            for entry in entries:
                 if entry.state != "ok":
                     detail = f"{entry.folder}: {entry.cause}" if entry.cause else entry.folder
                     raise watch.Failure("project-list", "registration-unreadable", entry.state, detail)
@@ -564,23 +642,23 @@ class Sources:
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
-        remaining = self.remaining("mailbox/lane-mail", target.key)
-        if target.host:
-            script = read_marker("mailbox-read") + "\n" + MAILBOX_READS
-            deadline_ns = int(max(0, remaining - REMOTE_LOCK_MARGIN) * 1_000_000_000)
-            clock = "relative"
-        else:
-            script = MAILBOX_READS
-            # The session clock can have a process-local origin on macOS.
-            # Give lane-mail an OS-clock deadline without restarting its budget.
-            now_ns = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
-            deadline_ns = now_ns + int(max(0, remaining - LOCAL_LOCK_MARGIN) * 1_000_000_000)
-            clock = "absolute"
-        closes = "true" if include_closes else "false"
-        script = (f"include_closes={closes}\nselected_root={shlex.quote(selected_root or '')}\n"
-                  f"skip_roots=({shlex.join(skip_roots)})\n" + script)
+        with self.bounded("prepare-mailboxes", target.key, "mailbox/lane-mail", target.key) as remaining:
+            if target.host:
+                script = read_marker("mailbox-read") + "\n" + MAILBOX_READS
+                deadline_ns = int(max(0, remaining - REMOTE_LOCK_MARGIN) * 1_000_000_000)
+                clock = "relative"
+            else:
+                script = MAILBOX_READS
+                # The session clock can have a process-local origin on macOS.
+                # Give lane-mail an OS-clock deadline without restarting its budget.
+                now_ns = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+                deadline_ns = now_ns + int(max(0, remaining - LOCAL_LOCK_MARGIN) * 1_000_000_000)
+                clock = "absolute"
+            closes = "true" if include_closes else "false"
+            script = (f"include_closes={closes}\nselected_root={shlex.quote(selected_root or '')}\n"
+                      f"skip_roots=({shlex.join(skip_roots)})\n" + script)
         result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
-                           shell_args=["-c", script, "owner-asks"], mailbox_read=True)
+                           shell_args=["-c", script, "owner-asks"], mailbox_read=True, step="read-mailboxes")
         try:
             records = [json.loads(line) for line in result.stdout.split("\n") if line]
             answers = [record for record in records if "registered" in record]
@@ -750,13 +828,15 @@ class Sources:
     def mailbox(self, target, root, verb, args=(), data=None, check=True):
         script = MAILBOX_CALL if data is None else MAILBOX_ANSWER
         return self.call(target, root, "mailbox", "lane-mail", [root, verb, *args],
-                         shell_args=["-c", script, "owner-asks"], data=data, check=check)
+                         shell_args=["-c", script, "owner-asks"], data=data, check=check,
+                         step="lane-mail/" + verb if self.trace is not None else None)
 
     def runtime_key(self):
         packages = watch.LIB.parents[2]
-        key = watch.checked([self.session.env["JARVIS_BASH"], "-c", RUNTIME_KEY, "owner-asks",
-                             packages / "agent-runtime/scripts/lib/key.sh", packages / "orch/runtime"],
-                            self.session.home, operation="owner-asks-runtime-key", timeout=self.remaining()).strip()
+        with self.step("runtime-key", "local"):
+            key = watch.checked([self.session.env["JARVIS_BASH"], "-c", RUNTIME_KEY, "owner-asks",
+                                 packages / "agent-runtime/scripts/lib/key.sh", packages / "orch/runtime"],
+                                self.session.home, operation="owner-asks-runtime-key", timeout=self.remaining()).strip()
         if not re.fullmatch(r"[0-9a-f]{64}", key):
             raise watch.Failure("owner-asks-runtime-key", "invalid-key", "", key)
         return key
@@ -926,6 +1006,9 @@ class Sources:
         # receive its answer while unrelated readers still have work.
         origins = Sources(self.session, self.settings)
         origins.origin_deadline = self.session.deadline - DELIVERY_WRITE_MARGIN
+        origins.trace = self.trace
+        if self.trace is not None:
+            self.trace.origin_deadline = origins.origin_deadline
         verified, refused, remaining, undelivered = {}, set(), replies, []
         writers, jobs = {}, []
         with ExitStack() as stack:
@@ -944,7 +1027,8 @@ class Sources:
             sent_ids.update(sent)
             undelivered.extend(failed)
         delivered = [reply["id"] for _, reply in replies if reply["id"] in sent_ids]
-        outcomes, bindings, failures = self.presented_outcomes(local, home, verified, outgoing)
+        with self.step("presented-outcomes", "local"):
+            outcomes, bindings, failures = self.presented_outcomes(local, home, verified, outgoing)
         return {"v": 1, "kind": "deliveries", "delivered": delivered, "undelivered": undelivered + failures,
                 "followups": outcomes, "bindings": bindings}
 
@@ -1090,7 +1174,8 @@ class Sources:
         if target is None:
             return None, None
         try:
-            record = self.located(target, root, include_closes=True, saved_legacy_path=saved_legacy_path)
+            with self.step("locate-mailbox", target.key):
+                record = self.located(target, root, include_closes=True, saved_legacy_path=saved_legacy_path)
             if record is None:
                 return None, None
         except Unavailable as error:
@@ -1763,22 +1848,29 @@ class OwnerAsks:
 
 
 def main(args, session_type, refusal_type):
+    trace = DeliveryTrace() if args.action == "deliver" else None
     try:
         session = session_type(args.home)
         session.path = session.path.with_name("owner-asks.json")
         # A main called by a satellite stops at the satellite's budget for it.
         limit = RENDER_SECONDS if args.action == "render" else CALL_SECONDS
         budget = float(os.environ.get("JARVIS_OWNER_ASK_BUDGET", limit))
-        session.deadline = time.monotonic() + min(limit, budget)
-        settings = watch.config(session.env["JARVIS_BASH"], session.home)
-        role = watch.role(settings)
+        started = time.monotonic()
+        session.deadline = started + min(limit, budget)
+        if trace is not None:
+            trace.deadline = session.deadline
+            trace.record("session-init", "local", trace.started, started, None)
+        with trace.step("settings", "local", session.deadline, started=started) if trace else nullcontext():
+            settings = watch.config(session.env["JARVIS_BASH"], session.home)
+            role = watch.role(settings)
         data = sys.stdin.read() if args.action not in ("list", "render", "deliver", "present") else None
         if role.kind == "invalid":
             raise Unavailable("The main-home setting is invalid.")
         if role.kind == "satellite":
             if os.environ.get("JARVIS_OWNER_ASK_MAIN"):
                 raise Unavailable("The selected main is configured as a satellite.")
-            argv = ["%.3f" % (session.deadline - time.monotonic() - TRANSPORT_SECONDS), args.action]
+            started = time.monotonic()
+            argv = ["%.3f" % (session.deadline - started - TRANSPORT_SECONDS), args.action]
             if args.action == "list":
                 argv += ["--view", args.view]
                 if args.cursor is not None:
@@ -1789,7 +1881,10 @@ def main(args, session_type, refusal_type):
                     argv += ["--reserved"]
             elif args.action not in ("render", "deliver"):
                 argv += ["--id", args.id]
-            cause, result = forward.host_call(role, session.deadline, MAIN, argv, data, reached=REACHED)
+            with trace.step("main-home", "ssh:" + role.dest, session.deadline, started=started) if trace else nullcontext():
+                cause, result = forward.host_call(role, session.deadline, MAIN, argv, data, reached=REACHED)
+                if trace is not None and cause != "ok" and result in ("timeout", "budget-spent"):
+                    trace.timed_out = True
             if cause != "ok":
                 place = role.dest + ":" + role.home
                 failure = source_failure("main-home", place, watch.Failure("main-home", "transport", cause, result))
@@ -1803,18 +1898,24 @@ def main(args, session_type, refusal_type):
             sys.stderr.write(result.stderr.replace(REACHED + "\n", "", 1))
             return result.returncode
         owner = OwnerAsks(session, Sources(session, settings))
-        with session.locked():
+        if trace is not None:
+            owner.sources.trace = trace
+        with ExitStack() as stack:
+            with trace.step("session-lock", "local", session.deadline) if trace else nullcontext():
+                stack.enter_context(session.locked())
             if args.action == "present":
                 result = owner.sources.present(args.destination, args.root, args.id, args.reserved)
                 state = owner.read()
                 if owner.forget(state):
                     session.write(state)
             elif args.action == "deliver":
-                result = owner.sources.deliver_presented()
+                with owner.sources.step("deliver-presented", "local"):
+                    result = owner.sources.deliver_presented()
                 if result["delivered"] or result["followups"] or result["bindings"]:
-                    state = owner.read()
-                    owner.forget(state)
-                    session.write(state)
+                    with owner.sources.step("update-owner-state", "local"):
+                        state = owner.read()
+                        owner.forget(state)
+                        session.write(state)
             elif args.action == "list":
                 state = owner.read()
                 result = owner.page(state, args.view, args.cursor)
@@ -1837,3 +1938,6 @@ def main(args, session_type, refusal_type):
         fields = error.fields if isinstance(error, Unavailable) else {}
         print(encoded({**fields, "v": 1, "kind": "unavailable", "cause": cause}))
         return 1
+    finally:
+        if trace is not None:
+            trace.report()
