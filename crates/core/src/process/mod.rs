@@ -259,11 +259,7 @@ impl Hardened {
         let deadline = Instant::now() + self.timeout;
         #[cfg(unix)]
         let guard = GroupGuard::start(&mut self.command, deadline).map_err(|error| {
-            if error.kind() == io::ErrorKind::TimedOut {
-                timed_out(&self.label, self.timeout)
-            } else {
-                CoreError::not_started(&self.label, format_args!("process group guard: {error}"))
-            }
+            CoreError::not_started(&self.label, format_args!("process group guard: {error}"))
         })?;
         let mut child = match self.spawn_until(deadline) {
             Ok(child) => child,
@@ -551,7 +547,10 @@ IFS= read -r _ || kill -s KILL -- "-$$""#,
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "readiness deadline expired",
+                ));
             }
             let mut byte = [0];
             match ready.read(&mut byte) {
