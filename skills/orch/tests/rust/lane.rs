@@ -1781,6 +1781,62 @@ fn a_relaunch_keeps_its_class_and_reason_and_a_named_pair_replaces_them() {
     assert_eq!(pair(&replaced["lane"]), (json!(CLASS), json!(CLASS_REASON)));
 }
 
+#[test]
+fn a_new_phase_starts_without_the_done_lanes_delivery_and_stays_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    let tracker = Fleet::new(4);
+    tracker.plant_tracker("KEN-1", "started");
+    let tracker_cli = tracker.state_dir().join("linear.sh");
+    std::os::unix::fs::symlink(fixtures().join("linear-fixture/linear.sh"), &tracker_cli).unwrap();
+    runner.env.push((
+        "OVERSEE_WATCH_TRACKER".to_owned(),
+        tracker_cli.display().to_string(),
+    ));
+    runner.init_fleet();
+    let work = dir.path().join("work");
+    let git = |args: &[&str]| {
+        let out = program("git")
+            .current_dir(runner.state_dir())
+            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+    };
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Initial commit",
+    ]);
+    git(&["worktree", "add", "-qb", "ken-1", work.to_str().unwrap()]);
+    let mut done = record("KEN-1", "done", None, &work);
+    done["cycle"] = json!({"pr": 7, "stamps": {"merged": "2026-01-29T15:10:00Z"}});
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([done]);
+    runner.write_fleet(&fleet);
+
+    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-1", &work)));
+    assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+    let lane = &launched["lane"];
+    assert!(lane.get("cycle").is_none(), "{lane}");
+    let pane = lane["launch"]["pane"].as_str().unwrap();
+    let state = orch_runtime::state::item_path(runner.state_dir(), "KEN-1");
+    assert!(!state.exists());
+
+    let close = reply(&runner.op_fleet(&json!({"op": "close-lane", "item": "KEN-1"})));
+    assert_eq!(close["refusal"]["key"], "lane-live", "{close}");
+    assert_eq!(runner.fleet()["lanes"][0]["status"], "running");
+    assert!(server.panes().contains(&pane.to_owned()));
+    assert!(work.is_dir());
+}
+
 /// A launch naming no model runs the harness's default, which shows no
 /// class. Through the real `launch-lane` on a private server, every harness
 /// the stub: a launch naming no account and no model, or an empty one, on

@@ -1865,6 +1865,7 @@ pub(super) fn launch_lane(
             if relaunch.is_none() {
                 record::set(lane, "tier", tier.tier);
                 record::set(lane, "tier_inputs", tier.inputs());
+                record::delete(lane, "cycle");
             }
             record::set(lane, "launch", Value::Null);
             record::delete(lane, "session_rows_at_launch");

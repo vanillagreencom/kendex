@@ -431,7 +431,7 @@ The members' rules, in the table's order:
 - `directive_send`: `orch-runtime send` writes it through `record-directive-send`: `owed` before the send, settled from the mailbox's receipt after.
 - `directive_send`: a send whose outcome is unknown is refused rather than sent twice.
 - `kept`, `kept_mail`: the close writes both.
-- `cycle`: later launches keep it. [`ops/cycle.rs`](../runtime/src/ops/cycle.rs) owns its fields, among them `obligation`, `stages` and `rounds`.
+- `cycle`: a launch over a `done` record opens a new phase and clears the cycle. A relaunch within the same phase keeps it. [`ops/cycle.rs`](../runtime/src/ops/cycle.rs) owns its fields, among them `obligation`, `stages` and `rounds`.
 
 A lane this runtime did not launch, surface 2 or 3, has its record written whole by `record-surface-lane` step `create` and changed by step `merge`. Neither step applies to a tmux lane.
 
@@ -561,7 +561,7 @@ The watch's own logs:
 
 `orch-runtime state remove --item ITEM [--archive PATH]...` closes an ended item out of the state directory. It removes:
 
-- every entry of the item's folder `items/[ITEM]/` but the record's lock file and mutex;
+- every entry of the item's folder `items/[ITEM]/` but `close-out.json`, the record's lock file and mutex;
 - every other direct file of the state directory named for the item, and each direct folder named `[ITEM].[KIND]`;
 - every file under `handoffs/` named for it.
 
@@ -584,7 +584,8 @@ The reply's `result` carries `removed`, the paths that left; `kept`, the archive
 A lane runs `remove` at [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6:
 
 - A confined lane's call sets the item record's `closed_out_at` to the current UTC time (`YYYY-MM-DDThh:mm:ssZ`), the one close-out write its grants hold, then answers `state-remove: left cause=confined owner=overseer` and exits 0. It archives and removes nothing.
-- The overseer's close reads that stamp as this step's end ([lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged)), and its terminal close removes the item's files.
+- When `remove` unlinks the live item record, it first writes `items/[ITEM]/close-out.json` with the same `closed_out_at` field. It writes the receipt under the item lock after the other removals and before unlinking the record, even with archives disabled. A retry with no live record keeps the existing receipt and its timestamp.
+- Automatic merge-based close requires a merge and proof of close-out from the current attempt. While the worktree stands, the close accepts the live record's confined stamp or a receipt beside an absent record. Both the merge and the stamp must be at or after `session_since`, or `launched_at` when `session_since` is absent. A missing record without a current receipt can be a lane before its first state write.
 - A stamp that cannot be written refuses, as any record write does.
 - The runtime's close runs the same close-out at a close that ends the item: a terminal tracker verdict, or a terminal close of a sandbox its provider does not list.
 - A park, a `keep-sandbox` close, or a close of an item still open keeps the files a relaunch resumes into.
