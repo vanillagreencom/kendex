@@ -883,7 +883,7 @@ class PublicOwnerAsks(MailWorld):
         result = subprocess.run(list(map(str, command)), env=self.env, text=True, input=payload,
                                 capture_output=True, cwd=self.home, timeout=20)
         output = result.stdout
-        if action == "render":
+        if action == "render" and result.returncode == 0:
             self.assertTrue(output.startswith(owner_asks.RENDER_HEADER), result.stderr + output)
             output = output.removeprefix(owner_asks.RENDER_HEADER)
         return result, json.loads(output)
@@ -908,7 +908,30 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual(records[0]["key"], ["project-list", "refusal", "registry"])
         self.assertEqual(records[0]["destination"], "local")
         result, unavailable = self.run_cli("render")
-        self.assertEqual((result.returncode, unavailable), (0, {"cause": error["cause"]}), result.stderr)
+        self.assertEqual((result.returncode, unavailable), (1, error), result.stderr)
+
+    def test_public_read_verbs_return_the_same_mailbox_deadline_response(self):
+        attempts = self.root / "read-attempts"
+        scratch = self.root / "tmp"
+        scratch.mkdir()
+        self.env.update(TMPDIR=str(scratch), MAILBOX_ROOT=str(self.home), READ_ATTEMPTS=str(attempts),
+                        JARVIS_OWNER_ASK_BUDGET="3")
+        # Stall the real mailbox reader's working-tree probe past the request budget.
+        self.executable("git", '#!/bin/sh\n'
+                        'if [ "$#" -eq 4 ] && [ "$1" = -C ] && [ "$2" = "$MAILBOX_ROOT" ] &&\n'
+                        '   [ "$3" = rev-parse ] && [ "$4" = --is-inside-work-tree ]; then\n'
+                        '  printf "read\\n" >> "$READ_ATTEMPTS"\n'
+                        '  exec sleep 5\n'
+                        'fi\n'
+                        f'exec {shlex.quote(shutil.which("git"))} "$@"\n')
+        listed, document = self.run_cli()
+        rendered, response = self.run_cli("render")
+        self.assertEqual(attempts.read_text().splitlines(), ["read", "read"])
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        self.assertEqual(document, {"v": 1, "kind": "unavailable",
+                                   "cause": "The request reached its deadline during mailbox/lane-mail at local."})
+        self.assertEqual((rendered.returncode, response), (listed.returncode, document),
+                         rendered.stderr + rendered.stdout)
 
     def test_public_page_and_render_keep_choice_and_approval_reply_routes(self):
         draft = self.root / "draft.json"
