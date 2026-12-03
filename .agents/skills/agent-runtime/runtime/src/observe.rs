@@ -366,25 +366,110 @@ pub fn codex_capacity_refused(slice: &str) -> bool {
         && slice.lines().any(|l| CODEX_MARKER.is_match(l))
 }
 
-/// Copilot's refusal of a submit while it still loads an enterprise seat's
-/// managed account policy, as Copilot CLI 1.0.112 drew it in a live start:
-/// the submit is dropped and the draft stays in the composer, where a bare
-/// Enter submits it once the policy has loaded.
+// Copilot CLI 1.0.112 draws this above the retained draft. It locates the
+// editor when that drawing has only a bottom rule.
 static COPILOT_POLICY_LOADING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*! Managed account policy is still loading\.").unwrap());
+const COPILOT_PROMPT_INDICATOR: &str = "Start of Prompt Indicator";
 
-/// Whether `screen` shows the harness refused a submit and left its draft in
-/// the composer, with no turn running and no dialog open, so an Enter can
-/// only submit that draft again. Only Copilot refuses a submit so.
-pub fn submit_refused(screen: &str, harness: Harness) -> bool {
-    match harness {
-        Harness::Copilot => {
-            screen.lines().any(|l| COPILOT_POLICY_LOADING.is_match(l))
-                && !is_working(screen)
-                && !is_asking(screen, harness)
-        }
-        Harness::Claude | Harness::Codex | Harness::Pi => false,
+/// Copilot can drop Enter while it loads account policy. The editor still
+/// shows the draft even when the policy warning is absent. Copilot's
+/// [hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference)
+/// describes `userPromptSubmitted` after submission. No hook reports a
+/// dropped submit or an unsent draft, so retry reads the active composer.
+pub(crate) fn copilot_retains_brief(screen: &str, brief: &str) -> bool {
+    if brief.trim().is_empty() || is_working(screen) || is_asking(screen, Harness::Copilot) {
+        return false;
     }
+    let lines: Vec<&str> = screen.lines().collect();
+    match copilot_composer(&lines, CopilotComposerRead::Draft) {
+        Some(CopilotComposer::Rule { first, rest }) => {
+            same_rendered_brief(std::iter::once(first).chain(rest.iter().copied()), brief)
+        }
+        Some(CopilotComposer::HalfBlock(rows)) => {
+            same_rendered_brief(rows.iter().filter_map(|row| row.strip_prefix('┃')), brief)
+        }
+        Some(CopilotComposer::ReadinessOnly) | None => false,
+    }
+}
+
+enum CopilotComposer<'a> {
+    Rule { first: &'a str, rest: &'a [&'a str] },
+    HalfBlock(&'a [&'a str]),
+    // Older layouts can establish readiness without locating the current draft.
+    ReadinessOnly,
+}
+
+enum CopilotComposerRead {
+    Readiness,
+    Draft,
+}
+
+fn copilot_composer<'a>(
+    lines: &'a [&'a str],
+    read: CopilotComposerRead,
+) -> Option<CopilotComposer<'a>> {
+    let half_block = copilot_half_block_input(lines);
+    if matches!(read, CopilotComposerRead::Readiness) {
+        return (half_block.is_some()
+            || lines
+                .windows(2)
+                .any(|w| MARKER.is_match(w[0]) && FRAME_RULE.is_match(w[1]))
+            || lines.windows(3).any(|w| {
+                FRAME_RULE.is_match(w[0])
+                    && FRAME_RULE.is_match(w[2])
+                    && matches!(
+                        copilot_rule_input(&w[..2]),
+                        Some(CopilotComposer::Rule { first, .. }) if first.trim().is_empty()
+                    )
+            }))
+        .then_some(CopilotComposer::ReadinessOnly);
+    }
+    let bottom = lines.iter().rposition(|line| {
+        FRAME_RULE.is_match(line)
+            || HALF_BLOCK_BOTTOM.is_match(line)
+            || HALF_BLOCK_TOP.is_match(line)
+    })?;
+    if HALF_BLOCK_BOTTOM.is_match(lines[bottom]) {
+        half_block.map(CopilotComposer::HalfBlock)
+    } else if FRAME_RULE.is_match(lines[bottom]) {
+        copilot_rule_input(&lines[..bottom])
+    } else {
+        None
+    }
+}
+
+fn copilot_rule_input<'a>(lines: &'a [&'a str]) -> Option<CopilotComposer<'a>> {
+    let top = lines
+        .iter()
+        .rposition(|line| FRAME_RULE.is_match(line) || COPILOT_POLICY_LOADING.is_match(line))?;
+    let input = &lines[top + 1..];
+    let legacy = COPILOT_POLICY_LOADING.is_match(lines[top]);
+    let input = if legacy {
+        // A narrow pane can wrap the warning before it draws the marker.
+        &input[input.iter().position(|line| MARKER.is_match(line))?..]
+    } else {
+        input
+    };
+    let [marker, rest @ ..] = input else {
+        return None;
+    };
+    let first = marker.strip_prefix(['❯', '›']).or_else(|| {
+        let draft = marker.strip_prefix(COPILOT_PROMPT_INDICATOR)?;
+        (!legacy && (draft.is_empty() || draft.starts_with(char::is_whitespace))).then_some(draft)
+    })?;
+    Some(CopilotComposer::Rule { first, rest })
+}
+
+fn same_rendered_brief<'a>(rows: impl Iterator<Item = &'a str>, mut brief: &str) -> bool {
+    // Captures pad rows and may split a word where the composer wraps it.
+    for row in rows {
+        let Some(rest) = brief.trim_start().strip_prefix(row.trim()) else {
+            return false;
+        };
+        brief = rest;
+    }
+    brief.trim().is_empty()
 }
 
 /// The Codex app-server's `turn/completed` distinguishes failed and
@@ -713,37 +798,20 @@ pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
         // the interactive composer is drawn or which control in the pane
         // takes the next keys, and a delivery pastes into this pane, so the
         // drawn composer is read from the pane itself.
-        Harness::Copilot => {
-            lines
-                .windows(2)
-                .any(|w| MARKER.is_match(w[0]) && FRAME_RULE.is_match(w[1]))
-                || copilot_half_block_drawn(&lines)
-                || lines.windows(3).any(|rows| {
-                    rows[1].trim_end() == "Start of Prompt Indicator"
-                        && FRAME_RULE.is_match(rows[0])
-                        && FRAME_RULE.is_match(rows[2])
-                })
-        }
+        Harness::Copilot => copilot_composer(&lines, CopilotComposerRead::Readiness).is_some(),
         Harness::Pi => pi_composer_drawn(slice),
     }
 }
 
-/// Whether the last half-block top row is closed by a bottom row with only
-/// input rows, at least one, between them. A top row the bottom has not yet
-/// been drawn under is no composer.
-fn copilot_half_block_drawn(lines: &[&str]) -> bool {
-    let Some(top) = lines.iter().rposition(|l| HALF_BLOCK_TOP.is_match(l)) else {
-        return false;
-    };
+/// A half-block composer is available once its input has both borders.
+fn copilot_half_block_input<'a>(lines: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let top = lines.iter().rposition(|l| HALF_BLOCK_TOP.is_match(l))?;
     let below = &lines[top + 1..];
     let inputs = below
         .iter()
         .take_while(|l| HALF_BLOCK_INPUT.is_match(l))
         .count();
-    inputs > 0
-        && below
-            .get(inputs)
-            .is_some_and(|l| HALF_BLOCK_BOTTOM.is_match(l))
+    (inputs > 0 && HALF_BLOCK_BOTTOM.is_match(below.get(inputs)?)).then_some(&below[..inputs])
 }
 
 /// A provider error message can carry a usage limit even without a pane.
@@ -1800,41 +1868,56 @@ Start of Prompt Indicator
         );
     }
 
-    /// Copilot's policy refusal over its composer is a refused submit; the
-    /// same line with a turn running or a dialog open, or under another
-    /// harness, is not.
     #[test]
-    fn only_copilot_s_policy_refusal_at_rest_is_a_refused_submit() {
+    fn a_retry_requires_the_brief_inside_copilots_current_composer() {
         let rule = "─".repeat(20);
-        let refusal =
-            "! Managed account policy is still loading. Please wait a moment and try again.";
-        let at_rest = format!("❯ brief\n{refusal}\n❯ brief\n{rule}\n");
-        for (screen, harness, refused) in [
-            (at_rest.clone(), Harness::Copilot, true),
+        let at_rest = format!("{rule}\n❯ held brie\nf\n{rule}\n");
+        for (screen, retained) in [
+            (at_rest.clone(), true),
             (
-                format!("  {refusal}\n❯ brief\n{rule}\n"),
-                Harness::Copilot,
+                format!("{rule}\nStart of Prompt Indicator held brie\nf\n{rule}\n"),
                 true,
             ),
-            (format!("❯ brief\n{rule}\n"), Harness::Copilot, false),
             (
-                format!("{at_rest}❯ 1. Yes\n  2. No\n"),
-                Harness::Copilot,
+                format!("{rule}\nStart of Prompt Indicator other draft\n{rule}\n"),
                 false,
             ),
-            (format!("{at_rest}esc interrupt\n"), Harness::Copilot, false),
             (
-                format!("the answer quotes {refusal}\n❯ \n{rule}\n"),
-                Harness::Copilot,
+                format!("! Managed account policy is still loading.\n❯ held brief\n{rule}\n"),
+                true,
+            ),
+            (
+                format!(
+                    "! Managed account policy is still loading. Please\n  wait a moment and try again.\n❯ held brief\n{rule}\n"
+                ),
+                true,
+            ),
+            (
+                format!("! Managed account policy is still loading.\n❯ \n{rule}\n"),
                 false,
             ),
-            (at_rest.clone(), Harness::Claude, false),
-            (at_rest, Harness::Codex, false),
+            (
+                format!(
+                    "╻{}\n┃ held brie\n┃ f\n╹{}\n",
+                    "▄".repeat(20),
+                    "▀".repeat(20)
+                ),
+                true,
+            ),
+            (format!("{at_rest}{rule}\n❯ \n{rule}\n"), false),
+            (format!("{at_rest}╻{}\n┃\n", "▄".repeat(20)), false),
+            (
+                format!("❯ held brief\n{rule}\n❯ some other draft\n{rule}\n"),
+                false,
+            ),
+            (format!("{rule}\n❯ heldbrief\n{rule}\n"), false),
+            (format!("{at_rest}❯ 1. Yes\n  2. No\n"), false),
+            (format!("{at_rest}esc interrupt\n"), false),
         ] {
             assert_eq!(
-                submit_refused(&screen, harness),
-                refused,
-                "{harness:?} {screen}"
+                copilot_retains_brief(&screen, "held brief"),
+                retained,
+                "{screen}"
             );
         }
     }

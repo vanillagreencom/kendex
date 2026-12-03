@@ -85,6 +85,14 @@ pub enum TurnConfirm {
 const RESUBMIT_GAP: Duration = Duration::from_secs(2);
 const RESUBMITS: u32 = 5;
 
+fn retry_brief_submit(pane: &Pane, presses: &mut u32, submit_error: &mut Option<Value>) {
+    // Charge the attempt if tmux cannot confirm its send.
+    *presses += 1;
+    if let Err(e) = host::send_key(pane, "Enter") {
+        *submit_error = Some(json!(crate::protocol::Refusal::from(&e)));
+    }
+}
+
 struct BriefDeadline {
     delivery: Instant,
     answer: Option<Instant>,
@@ -704,8 +712,8 @@ impl Operation<'_> {
     /// Confirm the brief in the runner's own session after its recorded
     /// cursor. A transfer gets a separate answer bound from the moment the
     /// brief is seen. Terminal evidence can end either wait before its bound.
-    /// When the harness refuses the submit and keeps its
-    /// draft, press Enter again each [`RESUBMIT_GAP`], up to [`RESUBMITS`]
+    /// When Copilot keeps the brief in its composer after submit, press
+    /// Enter again each [`RESUBMIT_GAP`], up to [`RESUBMITS`]
     /// times. At the bound, read the screen before returning to the caller.
     pub(crate) fn await_delivered_turn(
         &mut self,
@@ -773,7 +781,15 @@ impl Operation<'_> {
             answer: None,
         };
         let expected = session::normalize_user_text(brief);
+        let clock = self.clock;
+        let wall_ms = || {
+            clock
+                .wall()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64)
+        };
         let mut presses = 0;
+        let mut submit_error = None;
         let mut refused = false;
         let mut next_look = self.now() + RESUBMIT_GAP;
         loop {
@@ -834,11 +850,7 @@ impl Operation<'_> {
                     answer, previous, ..
                 } => {
                     let answering = answering.is_some();
-                    let wall_ms = self
-                        .clock
-                        .wall()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis() as u64);
+                    let wall_ms = wall_ms();
                     let budget = if answering { answer } else { verify };
                     let previous =
                         previous.filter(|limit| limit["answering"].as_bool() == Some(answering));
@@ -848,7 +860,7 @@ impl Operation<'_> {
                     Some((wall_ms, until, previous))
                 }
             };
-            let at_bound = observed_limit.map_or_else(
+            let mut at_bound = observed_limit.map_or_else(
                 || deadline.reached(now, answering),
                 |(wall_ms, until, _)| wall_ms >= until,
             );
@@ -866,44 +878,53 @@ impl Operation<'_> {
                     reason: "first-turn-failed",
                 });
             }
-            let refused_now = screen.as_ref().is_some_and(|read| {
-                read.as_ref()
-                    .is_ok_and(|screen| observe::submit_refused(screen, harness))
-            });
-            if let Some((wall_ms, until, previous)) = observed_limit {
+            let refused_now = harness == Harness::Copilot
+                && progress == BriefProgress::Missing
+                && screen.as_ref().is_some_and(|read| {
+                    read.as_ref()
+                        .is_ok_and(|screen| observe::copilot_retains_brief(screen, &expected))
+                });
+            if let Some((observed_at, until, previous)) = observed_limit {
+                at_bound |= wall_ms() >= until;
                 let mut pending = json!({"answering": answering.is_some(), "until_ms": until});
                 if progress == BriefProgress::Missing {
                     let gap_ms = RESUBMIT_GAP.as_millis() as u64;
                     let mut next_press = previous
                         .and_then(|wait| wait["next_press_ms"].as_u64())
-                        .unwrap_or_else(|| wall_ms.saturating_add(gap_ms));
+                        .unwrap_or_else(|| observed_at.saturating_add(gap_ms));
                     presses = previous
                         .and_then(|wait| wait["presses"].as_u64())
                         .and_then(|read| u32::try_from(read).ok())
                         .unwrap_or(0);
                     refused = previous.is_some_and(|wait| wait["refused"].as_bool() == Some(true));
-                    if refused_now
-                        && let BriefWait::Observe {
-                            runner: Some((id, target)),
-                            ..
-                        } = wait
+                    submit_error = previous.and_then(|wait| wait.get("submit_error")).cloned();
+                    let owned_draft = refused_now
                         && matches!(
-                            observe::foreground(pane_pid, &|name| target.owns(name), Some(id)),
-                            ProcessReading::Harness { .. },
-                        )
-                    {
-                        refused = true;
-                        if !at_bound && wall_ms >= next_press && presses < RESUBMITS {
-                            self.write_signal()?;
-                            // Charge the attempt if tmux cannot confirm its send.
-                            let _ = host::send_key(pane, "Enter");
-                            presses += 1;
-                            next_press = wall_ms.saturating_add(gap_ms);
+                            wait,
+                            BriefWait::Observe { runner: Some((id, target)), .. }
+                                if matches!(
+                                    observe::foreground(pane_pid, &|name| target.owns(name), Some(id)),
+                                    ProcessReading::Harness { .. },
+                                )
+                        );
+                    refused |= owned_draft;
+                    let checked_at = wall_ms();
+                    at_bound |= checked_at >= until;
+                    if owned_draft && !at_bound && checked_at >= next_press && presses < RESUBMITS {
+                        self.write_signal()?;
+                        let send_at = wall_ms();
+                        at_bound = send_at >= until;
+                        if !at_bound {
+                            retry_brief_submit(pane, &mut presses, &mut submit_error);
+                            next_press = send_at.saturating_add(gap_ms);
                         }
                     }
                     pending["next_press_ms"] = json!(next_press);
                     pending["presses"] = json!(presses);
                     pending["refused"] = json!(refused);
+                    if let Some(error) = &submit_error {
+                        pending["submit_error"] = error.clone();
+                    }
                 }
                 if !at_bound {
                     return Ok(TurnConfirm::Pending {
@@ -920,9 +941,9 @@ impl Operation<'_> {
                     && refused
                     && presses < RESUBMITS
                     && retry_due
-                    && host::send_key(pane, "Enter").is_ok()
+                    && self.now() < deadline.delivery
                 {
-                    presses += 1;
+                    retry_brief_submit(pane, &mut presses, &mut submit_error);
                 }
             }
             if at_bound {
@@ -937,6 +958,9 @@ impl Operation<'_> {
                 } else if refused {
                     observation["cause"] = json!("submit-refused");
                     observation["presses"] = json!(presses);
+                }
+                if let Some(error) = submit_error {
+                    observation["submit_error"] = error;
                 }
                 // The caller can stop the runner as soon as the wait returns.
                 match screen.expect("the verification bound reads the pane") {

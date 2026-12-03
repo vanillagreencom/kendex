@@ -2464,16 +2464,13 @@ exec '{stub}' "$@"
     );
 }
 
-/// Copilot on a seat still loading its managed account policy refuses the
-/// start's submit and keeps the brief in its composer: the start presses
-/// Enter again, the brief never typed a second time, until the brief is the
-/// session's first turn; a refusal that outlasts the bound leaves the start
-/// `unconfirmed` naming the refused submit.
+/// Copilot keeps the brief in its composer when it drops Enter while
+/// loading managed account policy, with or without a warning. Delivery
+/// retries the submit and needs the native turn before it confirms.
 #[test]
 fn a_copilot_start_whose_submit_copilot_refuses_submits_the_held_brief_again() {
     let verify_secs = 8;
-    // How many submits the stub refuses, and whether the start confirms.
-    for (refusals, confirms) in [(1, true), (99, false)] {
+    for (refusals, warns, confirms) in [(1, false, true), (1, true, true), (99, true, false)] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut runner = suite_runner(&server, "stub-confirm");
@@ -2484,13 +2481,24 @@ fn a_copilot_start_whose_submit_copilot_refuses_submits_the_held_brief_again() {
         copilot_gate_passed(&mut runner, &seat);
         let cwd = runner.state_dir().to_path_buf();
         std::fs::write(cwd.join(".stub-refusals"), refusals.to_string()).unwrap();
+        if !warns {
+            std::fs::write(cwd.join(".stub-silent-refusal"), "").unwrap();
+        }
         let mut controller = pending(&cwd);
         controller["harness"] = json!("copilot");
         controller["account"] = json!(seat.display().to_string());
         controller["home"] = json!(seat.display().to_string());
         controller["model"] = json!("claude-opus-5.5");
         let brief = cwd.join("brief.md");
-        std::fs::write(&brief, "START HERE\n").unwrap();
+        let text = if warns {
+            "START HERE".to_owned()
+        } else {
+            format!(
+                "Read the overseer handoff at {}handoff.md",
+                "long-directory/".repeat(14)
+            )
+        };
+        std::fs::write(&brief, format!("{text}\n")).unwrap();
         let binaries = format!(
             "copilot={}",
             fixtures().join("stub-policy-loading/copilot").display()
@@ -2505,7 +2513,7 @@ fn a_copilot_start_whose_submit_copilot_refuses_submits_the_held_brief_again() {
         ));
         let reads = std::fs::read_to_string(cwd.join(".stub-reads")).unwrap();
         let reads: Vec<&str> = reads.lines().collect();
-        assert_eq!(reads.first(), Some(&"START HERE"), "{report}");
+        assert_eq!(reads.first(), Some(&text.as_str()), "{report}");
         assert!(
             reads[1..].iter().all(|read| read.is_empty()),
             "the brief is typed once: {reads:?} {report}"
@@ -2523,7 +2531,7 @@ fn a_copilot_start_whose_submit_copilot_refuses_submits_the_held_brief_again() {
                 .lines()
                 .map(|row| serde_json::from_str::<Value>(row).unwrap()["data"]["content"].clone())
                 .collect();
-            assert_eq!(turns, vec![json!("START HERE")], "{report}");
+            assert_eq!(turns, vec![json!(text)], "{report}");
             // The fixture gives the model-list read no list: the start
             // says why its successor runs on Copilot's own tier.
             assert!(
@@ -4520,7 +4528,7 @@ fn a_crash_before_the_retired_write_never_publishes_over_an_unread_window() {
 
 #[test]
 fn a_recovered_copilot_transfer_retries_only_its_retained_draft_within_the_bound() {
-    for policy_loads in [true, false] {
+    for (policy_loads, capture_crosses_bound) in [(true, false), (false, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut runner = suite_runner(&server, "stub-confirm");
@@ -4606,21 +4614,104 @@ fn a_recovered_copilot_transfer_retries_only_its_retained_draft_within_the_bound
         assert_eq!(wait["presses"], 0, "{first}");
         assert_eq!(std::fs::read_to_string(&reads).unwrap(), "HANDOFF\n");
 
-        let make_retry_due = || {
+        let make_retry_due = |runner: &Runner| {
             let mut fleet = runner.fleet();
             fleet["intents"][0]["observation"]["brief_wait"]["next_press_ms"] = json!(1);
             runner.write_fleet(&fleet);
         };
+        if capture_crosses_bound {
+            let fifo = root.join("hold-capture.fifo");
+            let started = root.join("capture-started");
+            mkfifo(&fifo);
+            runner.tools = Some(fixtures().join("tmux-hold"));
+            runner.env.extend([
+                ("TMUX_REAL".to_owned(), which_tmux()),
+                ("TMUX_HOLD_FIFO".to_owned(), fifo.display().to_string()),
+                ("TMUX_HOLD_MARK".to_owned(), started.display().to_string()),
+                ("TMUX_HOLD_VERB".to_owned(), "capture-pane".to_owned()),
+                ("HOLD_BOUND_SECS".to_owned(), "10".to_owned()),
+            ]);
+            let mut fleet = runner.fleet();
+            let deadline = now_ms() + 5_000;
+            let wait = &mut fleet["intents"][0]["observation"]["brief_wait"];
+            wait["until_ms"] = json!(deadline);
+            wait["next_press_ms"] = json!(1);
+            runner.write_fleet(&fleet);
+            let report = std::thread::scope(|scope| {
+                let reconcile = scope.spawn(|| runner.reconcile_one());
+                wait_until("capture started before the verify bound", SETTLE, || {
+                    started.exists()
+                });
+                assert!(now_ms() < deadline, "capture started after the deadline");
+                wait_until("the verify bound passed during capture", SETTLE, || {
+                    now_ms() >= deadline
+                });
+                release_hold(&fifo, secs(10), || runner.fleet().to_string());
+                reconcile.join().unwrap()
+            });
+            assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+            assert_eq!(report["intent"]["observation"]["presses"], 0, "{report}");
+            assert!(
+                report["intent"]["observation"]["screen_tail"].is_array(),
+                "{report}"
+            );
+            assert_eq!(std::fs::read_to_string(reads).unwrap(), "HANDOFF\n");
+            continue;
+        }
         let attempts = if policy_loads { 1 } else { 5 };
+        let mut submit_error = None;
+        let mut keys_received = 0;
         for count in 1..=attempts {
-            make_retry_due();
+            let fail_send = !policy_loads && count == 1;
+            if fail_send {
+                let tools = root.join("fail-submit");
+                std::fs::create_dir(&tools).unwrap();
+                write_executable(
+                    &tools.join("tmux"),
+                    format!(
+                        r#"#!/bin/bash
+for word do
+  if [ "$word" = '#{{pane_in_mode}}' ]; then
+    printf '%s\n' 'fixture mode-read unavailable' >&2
+    exit 1
+  fi
+done
+exec '{}' "$@"
+"#,
+                        which_tmux()
+                    ),
+                );
+                runner.tools = Some(tools);
+            }
+            make_retry_due(&runner);
             let report = runner.reconcile_one();
             let wait = &report["intent"]["observation"]["brief_wait"];
             assert_eq!(&wait["until_ms"], bound, "{report}");
             assert_eq!(wait["presses"], count, "{report}");
-            wait_until("the stub read a bare Enter", SETTLE, || {
-                std::fs::read_to_string(&reads).unwrap().lines().count() == count + 1
-            });
+            if fail_send {
+                runner.tools = None;
+                let error = &wait["submit_error"];
+                assert_eq!(error["key"], "tmux-refused", "{report}");
+                let fields = error["fields"].as_array().unwrap();
+                assert!(
+                    fields.contains(&json!(["operation", "mode-read"])),
+                    "{report}"
+                );
+                assert!(
+                    fields.contains(&json!(["cause", "fixture mode-read unavailable"])),
+                    "{report}"
+                );
+                assert_eq!(std::fs::read_to_string(&reads).unwrap(), "HANDOFF\n");
+                submit_error = Some(error.clone());
+            } else {
+                keys_received += 1;
+                wait_until("the stub read a bare Enter", SETTLE, || {
+                    std::fs::read_to_string(&reads).unwrap().lines().count() == keys_received + 1
+                });
+                if let Some(error) = &submit_error {
+                    assert_eq!(&wait["submit_error"], error, "{report}");
+                }
+            }
         }
         if policy_loads {
             let delivered = runner.reconcile_one();
@@ -4642,7 +4733,7 @@ fn a_recovered_copilot_transfer_retries_only_its_retained_draft_within_the_bound
             let answered = runner.reconcile_one();
             assert_eq!(answered["intent"]["outcome"], "confirmed", "{answered}");
         } else {
-            make_retry_due();
+            make_retry_due(&runner);
             let capped = runner.reconcile_one();
             assert_eq!(
                 capped["intent"]["observation"]["brief_wait"]["presses"], 5,
@@ -4657,12 +4748,17 @@ fn a_recovered_copilot_transfer_retries_only_its_retained_draft_within_the_bound
                 expired["intent"]["observation"]["cause"], "submit-refused",
                 "{expired}"
             );
+            assert_eq!(
+                &expired["intent"]["observation"]["submit_error"],
+                submit_error.as_ref().unwrap(),
+                "{expired}"
+            );
             assert!(runner.fleet()["controller"]["unproved"].is_null());
             assert!(server.pane_dead(&prior));
         }
         assert_eq!(
             std::fs::read_to_string(reads).unwrap(),
-            format!("HANDOFF\n{}", "\n".repeat(attempts))
+            format!("HANDOFF\n{}", "\n".repeat(keys_received))
         );
     }
 }
