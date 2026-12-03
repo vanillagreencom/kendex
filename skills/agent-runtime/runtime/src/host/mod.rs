@@ -597,8 +597,8 @@ fn enterable(cwd: &Path) -> std::result::Result<(), Failed> {
 
 /// Start `executable` in `place`, count it, and read its whole answer
 /// within `timeout`; a fed child's stdin closes once its bytes are written.
-/// Default calls join an enclosing explicitly owned group when one is
-/// present. A call that requests its own group owns a separate deadline.
+/// Default calls join an enclosing deadline's group when one is present.
+/// A call that requests its own group owns a separate deadline.
 pub(crate) fn start(
     caller: Caller,
     executable: &OsStr,
@@ -636,20 +636,25 @@ const RECORDED_SESSION: &str = "recorded-session";
     reason = "read the kernel's process-group and parent identities"
 )]
 fn inherited_timed_group() -> Option<libc::pid_t> {
-    let marker = std::env::var(TIMED_GROUP).ok()?;
+    let marker = std::env::var_os(TIMED_GROUP);
     // SAFETY: Both functions read kernel process metadata with no pointer
     // arguments or caller-owned state and are thread-safe.
     let (group, parent) = unsafe { (libc::getpgrp(), libc::getppid()) };
     if group <= 1 {
         return None;
     }
-    if marker == RECORDED_SESSION {
+    if marker
+        .as_deref()
+        .is_none_or(|value| value == RECORDED_SESSION)
+    {
+        // A fresh session lets an outside caller stop the runtime and its
+        // default children together, even without a kendex marker.
         // SAFETY: getsid(0) reads the current process's session. It has
         // no pointer arguments or caller-owned state and is thread-safe.
         let session = unsafe { libc::getsid(0) };
         return (session == group && group as u32 == std::process::id()).then_some(group);
     }
-    let (kind, pid) = marker.split_once(':')?;
+    let (kind, pid) = marker.as_deref()?.to_str()?.split_once(':')?;
     let pid = pid.parse::<libc::pid_t>().ok()?;
     match kind {
         // The explicit launcher knows its own PID before spawning, and
@@ -801,8 +806,8 @@ fn spawn(
     })
 }
 
-/// Give sudo time to relay TERM before KILL. A child sharing a timed
-/// group is signalled by PID so only the enclosing deadline ends that group.
+/// Give sudo time to relay TERM before KILL. A child sharing its caller's
+/// group is signalled by PID so only the caller can end that group.
 #[allow(
     unsafe_code,
     reason = "POSIX group signals must fit the timeout cleanup"
@@ -1301,6 +1306,97 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_ne!(binary.metadata().unwrap().permissions().mode() & 0o100, 0);
+    }
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "model an outside caller's session and group stop"
+    )]
+    fn an_outside_session_deadline_stops_default_host_children() {
+        use std::io::{ErrorKind, Read};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::time::Instant;
+
+        const SOCKET: &str = "KENDEX_TEST_OUTSIDE_DEADLINE_SOCKET";
+        const HELPER: &str = "KENDEX_TEST_OUTSIDE_DEADLINE_HELPER";
+        const CASE: &str = "host::tests::an_outside_session_deadline_stops_default_host_children";
+        let exe = std::env::current_exe().unwrap();
+        if let Some(socket) = std::env::var_os(SOCKET) {
+            if std::env::var_os(HELPER).is_some() {
+                // Connect only from the host child. The caller can also
+                // release it by closing the socket if the group stop missed it.
+                let mut peer = UnixStream::connect(socket).unwrap();
+                peer.set_read_timeout(Some(BOUND * 3)).unwrap();
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+                return;
+            }
+            run_tagged_in(
+                "outside-deadline",
+                "agent-runtime",
+                &exe,
+                "host-query",
+                &["--exact", CASE],
+                Place {
+                    cwd: None,
+                    env: &[(HELPER, OsStr::new("1"))],
+                },
+                BOUND * 3,
+            )
+            .unwrap();
+            panic!("the runtime returned before the outside caller stopped it");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("ready");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut command = Command::new(exe);
+        command
+            .args(["--exact", CASE])
+            .env(SOCKET, &socket)
+            .env_remove(HELPER)
+            .env_remove(TIMED_GROUP);
+        // SAFETY: The callback captures nothing, touches no caller-owned
+        // memory, and only uses async-signal-safe setsid and thread-local errno.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut runtime = command.spawn().unwrap();
+        let deadline = Instant::now() + BOUND;
+        let ready = loop {
+            match listener.accept() {
+                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                answer => break answer,
+            }
+        };
+
+        let group = libc::pid_t::try_from(runtime.id()).unwrap();
+        // SAFETY: setsid left the child leading this group and its unreaped
+        // PID reserves the group ID. kill takes only initialized scalars,
+        // has no caller-owned memory, and is thread-safe.
+        let stopped = unsafe { libc::kill(-group, libc::SIGKILL) };
+        let status = runtime.wait().unwrap();
+        assert_eq!(stopped, 0, "outside caller could not stop its group");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let (mut helper, _) = ready.expect("host child did not connect before the deadline");
+        helper
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(
+            helper
+                .read(&mut [0])
+                .expect("host child survived the caller's group stop"),
+            0
+        );
     }
 
     #[test]
