@@ -218,19 +218,11 @@ mod tests {
     use agent_runtime::settings::Roots;
     use serde_json::{Value, json};
     use std::fs;
+    use std::path::PathBuf;
     use std::process::Command;
 
     fn git(root: &Path, args: &[&str]) -> String {
-        let mut command = Command::new("git");
-        for key in [
-            "GIT_DIR",
-            "GIT_COMMON_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            command.env_remove(key);
-        }
-        let out = command
+        let out = Command::new("git")
             .current_dir(root)
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
             .args(args)
@@ -264,8 +256,29 @@ mod tests {
 
     #[test]
     fn a_recorded_restack_skip_requires_the_matching_snapshot_and_prior_branch_coverage() {
-        let scratch = tempfile::tempdir().unwrap();
-        let root = scratch.path().canonicalize().unwrap();
+        const CHILD_ROOT: &str = "ORCH_RESTACK_PROOF_TEST_ROOT";
+        const ROW: &str = "proof::tests::a_recorded_restack_skip_requires_the_matching_snapshot_and_prior_branch_coverage";
+        let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().canonicalize().unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", ROW])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env(CHILD_ROOT, &root)
+                .output()
+                .unwrap();
+            let stdout = host::stdout_text(&out);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{ROW} in its isolated child:\n{stdout}\n{}",
+                host::stderr_text(&out)
+            );
+            return;
+        };
         git(&root, &["init", "-q", "-b", "topic"]);
         git(&root, &["config", "gc.auto", "0"]);
         git(&root, &["config", "maintenance.auto", "false"]);

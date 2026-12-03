@@ -703,9 +703,9 @@ fn compare_restack(
         path: path.map(str::to_owned),
         diagnostic: None,
     };
-    let unreadable = |cause, diagnostic| RestackComparison::Different {
+    let unreadable = |cause, path: Option<&str>, diagnostic| RestackComparison::Different {
         cause,
-        path: None,
+        path: path.map(str::to_owned),
         diagnostic: Some(diagnostic),
     };
     let scratch = crate::validate::Scratch::new(env)?;
@@ -722,8 +722,8 @@ fn compare_restack(
         &mut log,
     ) {
         Ok(Some(objects)) => objects,
-        Ok(None) => return Ok(unreadable("object-missing", log)),
-        Err(error) => return Ok(unreadable("object-missing", error.to_string())),
+        Ok(None) => return Ok(unreadable("object-missing", None, log)),
+        Err(error) => return Ok(unreadable("object-missing", None, error.to_string())),
     };
     let private = scratch.0.join("objects");
     std::fs::create_dir(&private).map_err(|e| files::unreadable("objects", e))?;
@@ -765,19 +765,29 @@ fn compare_restack(
             ),
         }
     };
-    let git = |args: &[&str], allow_conflicts| {
-        let out = call("git", Path::new("git"), args, None)
-            .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
+    let checked = |program,
+                   args: &[&str],
+                   result: agent_runtime::Result<std::process::Output>,
+                   allow_conflicts| {
+        let out = result.map_err(|error| format!("{program} {}: {error}", args.join(" ")))?;
         if out.status.success() || (allow_conflicts && out.status.code() == Some(1)) {
             Ok(out)
         } else {
             Err(format!(
-                "git {} exited {}: {}",
+                "{program} {}: {}: {}",
                 args.join(" "),
                 out.status,
                 host::stderr_text(&out),
             ))
         }
+    };
+    let git = |args: &[&str], allow_conflicts| {
+        checked(
+            "git",
+            args,
+            call("git", Path::new("git"), args, None),
+            allow_conflicts,
+        )
     };
     let validated = match git(
         &[
@@ -791,7 +801,7 @@ fn compare_restack(
         false,
     ) {
         Ok(out) => host::stdout_text(&out),
-        Err(diagnostic) => return Ok(unreadable("object-missing", diagnostic)),
+        Err(diagnostic) => return Ok(unreadable("object-missing", None, diagnostic)),
     };
     let merged = match git(
         &[
@@ -807,7 +817,7 @@ fn compare_restack(
         true,
     ) {
         Ok(out) => out,
-        Err(diagnostic) => return Ok(unreadable("merge-failed", diagnostic)),
+        Err(diagnostic) => return Ok(unreadable("merge-failed", None, diagnostic)),
     };
     let (tree, conflicts) = match merge_output(&merged.stdout) {
         Ok(out) => out,
@@ -825,7 +835,7 @@ fn compare_restack(
         false,
     ) {
         Ok(out) => out,
-        Err(diagnostic) => return Ok(unreadable("diff-failed", diagnostic)),
+        Err(diagnostic) => return Ok(unreadable("diff-failed", None, diagnostic)),
     };
     let tokens: Vec<_> = diff
         .stdout
@@ -858,14 +868,22 @@ fn compare_restack(
         return Ok(RestackComparison::Equivalent(Vec::new()));
     }
     let classifier = worktree.join(".agents/skills/commit-guards/scripts/changelog-entries");
+    let classify = |args: &[&str], input: Option<&[u8]>, path: Option<&str>| {
+        let result = call("changelog-entries", &classifier, args, input);
+        let cause =
+            if input.is_none() && matches!(&result, Err(agent_runtime::Error::NotStarted { .. })) {
+                "classifier-missing"
+            } else {
+                "classifier-failed"
+            };
+        checked("changelog-entries", args, result, false)
+            .map_err(|diagnostic| unreadable(cause, path, diagnostic))
+    };
     let mut args = vec!["--classify"];
     args.extend(conflicts.iter().map(|(p, _)| p.as_str()));
-    let kinds = match call("changelog-entries", &classifier, &args, None) {
-        Ok(out) if out.status.success() => host::stdout_text(&out),
-        Err(agent_runtime::Error::NotStarted { .. }) => {
-            return Ok(different("classifier-missing", None));
-        }
-        _ => return Ok(different("classifier-failed", None)),
+    let kinds = match classify(&args, None, None) {
+        Ok(out) => host::stdout_text(&out),
+        Err(refusal) => return Ok(refusal),
     };
     let kinds: Vec<_> = kinds.lines().collect();
     if kinds.len() != conflicts.len() {
@@ -883,7 +901,7 @@ fn compare_restack(
         }
         let entry = match git(&["ls-tree", "--full-tree", head, "--", path], false) {
             Ok(out) => out,
-            Err(diagnostic) => return Ok(unreadable("path-shape", diagnostic)),
+            Err(diagnostic) => return Ok(unreadable("path-shape", Some(path), diagnostic)),
         };
         if host::stdout_text(&entry).split_whitespace().next() != Some(mode.as_str()) {
             return Ok(different("path-shape", Some(path)));
@@ -893,30 +911,24 @@ fn compare_restack(
         let (merged, current) = match (merged, current) {
             (Ok(merged), Ok(current)) => (merged, current),
             (Err(diagnostic), _) | (_, Err(diagnostic)) => {
-                return Ok(unreadable("object-missing", diagnostic));
+                return Ok(unreadable("object-missing", Some(path), diagnostic));
             }
         };
         if kind == "version" {
             let unversion = |bytes: &[u8]| {
-                call(
-                    "changelog-entries",
-                    &classifier,
-                    &["--unversion"],
-                    Some(bytes),
-                )
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| o.stdout)
+                classify(&["--unversion"], Some(bytes), Some(path)).map(|out| out.stdout)
             };
-            let Some(current) = unversion(&current.stdout) else {
-                return Ok(different("classifier-failed", Some(path)));
+            let current = match unversion(&current.stdout) {
+                Ok(current) => current,
+                Err(refusal) => return Ok(refusal),
             };
             for side in [1, 2] {
                 let Some(merged) = merged_side(&merged.stdout, side) else {
                     return Ok(different("hunk", Some(path)));
                 };
-                let Some(merged) = unversion(&merged) else {
-                    return Ok(different("classifier-failed", Some(path)));
+                let merged = match unversion(&merged) {
+                    Ok(merged) => merged,
+                    Err(refusal) => return Ok(refusal),
                 };
                 if merged != current {
                     return Ok(different("hunk", Some(path)));
