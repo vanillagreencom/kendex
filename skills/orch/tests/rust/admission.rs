@@ -1548,6 +1548,53 @@ fn items_naming_their_renders_hold_each_files_render_and_disjoint_ones_both_laun
     end(&mut harness);
 }
 
+#[test]
+fn bare_agents_in_a_location_names_skill_renders() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    for (location, expected) in [
+        (
+            "`skills/a/x.rs` with their `.agents/` renders",
+            json!([".agents/skills/a/x.rs", "skills/a/x.rs"]),
+        ),
+        (
+            "`skills/a/x.rs` with their `.agents` renders",
+            json!([".agents/skills/a/x.rs", "skills/a/x.rs"]),
+        ),
+        ("`.agents/`", json!([".agents/skills/"])),
+        (
+            "`skills/a/x.rs` and `.agents/**`",
+            json!([".agents/", "skills/a/x.rs"]),
+        ),
+    ] {
+        fleet.item("KEN-A", location, 0, &[]);
+        let out = fleet.admit(&json!({"item": "KEN-A", "tracker": "linear"}));
+        let answer = reply(&out);
+        assert_eq!(answer["ok"], true, "{location}: {}", stderr(&out));
+        assert_eq!(answer["result"]["touched"], expected, "{location}");
+    }
+}
+
+#[test]
+fn a_bare_agents_render_mention_launches_beside_an_unrelated_render_holder() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let mut hosted = holder("KEN-H", "running", None, Some(&[".agents/skills/b/y.rs"]));
+    hosted["host"] = json!("/w/provider");
+    hosted["kind"] = json!("ssh");
+    fleet.write_lanes(vec![hosted]);
+    fleet.item(
+        "KEN-A",
+        "`skills/a/x.rs` with their `.agents/` renders",
+        0,
+        &[],
+    );
+
+    let out = fleet.op(&launch("KEN-A", &fleet.checkout("a", None)));
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", answer["refusal"]);
+}
+
 /// A container, by children or by the `agent:multi` label, is refused from
 /// its body before any record or intent; a GitHub item is read through gh,
 /// launched from a checkout of its repository.
