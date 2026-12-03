@@ -170,6 +170,7 @@ fn project_with_renderers(
     mode: &str,
     direct: bool,
     predecessor_effects: bool,
+    harnesses: &[&str],
 ) -> PathBuf {
     let project = home.join("dev/app");
     let catalog = project.join("catalog/skills");
@@ -211,7 +212,7 @@ fn project_with_renderers(
     write(
         &project.join("kendex.toml"),
         &format!(
-            "schema = 8\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\
+            "schema = 8\n[install]\nharnesses = {harnesses:?}\nmethod = \"copy\"\n\
          [sources.cat]\npath = \"catalog\"\n[skills.bot-instructions]\nsource = \"cat\"\n\
          [skills.{selected}]\nsource = \"cat\"\n[bot-instructions]\nschema = 1\n\
          [bot-instructions.repo]\nname = \"Fixture\"\nsummary = \"Review file fixture.\"\n\
@@ -265,7 +266,7 @@ fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp).join("home");
         let sources = test_util::checkout_root().join("skills");
-        let project = project_with_renderers(&home, &sources, mode, direct, true);
+        let project = project_with_renderers(&home, &sources, mode, direct, true, &["claude"]);
         let install = project.join(".claude/skills");
         for name in [SUCCESSOR, PREDECESSOR] {
             assert!(install.join(name).join("SKILL.md").is_file());
@@ -376,22 +377,40 @@ fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn removal_uses_the_planned_predecessor_install_and_protects_local_pointers() {
-    for (mode, output, remove_both) in [
-        ("on", "full", false),
-        ("on", "full", true),
-        ("off", "local", false),
+    for (mode, output, remove_both, harnesses) in [
+        ("on", "full", false, &["claude"][..]),
+        ("on", "full", true, &["claude"][..]),
+        ("off", "local", false, &["claude", "codex"][..]),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp).join("home");
         let sources = test_util::checkout_root().join("skills");
-        let project = project_with_renderers(&home, &sources, mode, true, false);
+        let project = project_with_renderers(&home, &sources, mode, true, false, harnesses);
         let adopted = render_library(&project, SUCCESSOR, "adopt", output);
         assert!(
             adopted.status.success(),
             "{}",
             String::from_utf8_lossy(&adopted.stderr)
         );
-        let rendered = kendex(&home, &project, &["bot-instructions-render"]);
+        let rendered = if output == "local" {
+            // Undo loads the declaration from the canonical .agents copy.
+            // Render the pointer from the independent Claude copy instead.
+            assert_ne!(
+                project
+                    .join(".agents/skills")
+                    .join(SUCCESSOR)
+                    .canonicalize()
+                    .unwrap(),
+                project
+                    .join(".claude/skills")
+                    .join(SUCCESSOR)
+                    .canonicalize()
+                    .unwrap()
+            );
+            render_library(&project, SUCCESSOR, "render", output)
+        } else {
+            kendex(&home, &project, &["bot-instructions-render"])
+        };
         assert!(
             rendered.status.success(),
             "{}",
@@ -414,6 +433,7 @@ fn removal_uses_the_planned_predecessor_install_and_protects_local_pointers() {
         let removed = kendex_command(&home, &project, &args)
             .env("KENDEX_BOT_INSTRUCTIONS_INSTALLED", "off")
             .env("KENDEX_BOT_INSTRUCTIONS_RECOVERY", "on")
+            .env("KENDEX_BOT_INSTRUCTIONS_REMOVED_PATHS", "[]")
             .output()
             .unwrap();
 
@@ -439,6 +459,38 @@ fn removal_uses_the_planned_predecessor_install_and_protects_local_pointers() {
                 assert_eq!(fs::read(&doctrine).unwrap(), doctrine_before);
             } else {
                 assert!(diagnostics.contains("github-repository-settings: core-retire-failed="));
+                let other_skills = project.join(".agents/skills");
+                assert!(other_skills.join(SUCCESSOR).is_dir());
+                assert!(
+                    fs::read_to_string(&agents)
+                        .unwrap()
+                        .contains(&format!(".claude/skills/{SUCCESSOR}/SKILL.md#doctrine"))
+                );
+
+                let redirected = render_library(&project, PREDECESSOR, "render", output);
+                assert!(
+                    redirected.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&redirected.stderr)
+                );
+                let pointer = fs::read(&agents).unwrap();
+                assert!(
+                    fs::read_to_string(&agents)
+                        .unwrap()
+                        .contains(&format!(".claude/skills/{PREDECESSOR}/SKILL.md#doctrine"))
+                );
+
+                let retried = kendex(&home, &project, &args);
+                assert!(
+                    retried.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&retried.stderr)
+                );
+                for directory in [skills, other_skills] {
+                    assert!(directory.join(PREDECESSOR).is_dir());
+                    assert!(!directory.join(SUCCESSOR).exists());
+                }
+                assert_eq!(fs::read(&agents).unwrap(), pointer);
             }
         }
     }

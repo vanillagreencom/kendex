@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::test_util::rooted;
+use kendex_core::apply::Plan;
 use kendex_core::bot_instructions;
 use kendex_core::commit_offer::{self, Before, Staleness};
 use kendex_core::engine::GeneratedPaths;
@@ -1231,8 +1232,8 @@ fn removing_the_successor_preserves_output_with_a_predecessor_in_another_harness
         let planned =
             kendex_core::lock::load(&kendex_core::lock::lock_path(&fixture.env, &fixture.scope))
                 .unwrap();
-        kendex_core::repo_effects::undo(&fixture.scope, &[declared], &planned, &mut |_| {})
-            .unwrap();
+        let plan = Plan::landed(fixture.scope.clone(), Vec::new()).unwrap();
+        kendex_core::repo_effects::undo(&plan, &[declared], &planned, &mut |_| {}).unwrap();
         for (path, before) in files {
             assert_eq!(fs::read(&path).unwrap(), before, "{}", path.display());
         }
@@ -1253,9 +1254,10 @@ fn removal_revokes_automatic_rendering_before_a_declined_reinstall() {
             .expect("the declaration reads")
             .expect("the package declares its effect");
     let mut said = Vec::new();
+    let plan = Plan::landed(fixture.scope.clone(), Vec::new()).expect("the removal plan lands");
 
     kendex_core::repo_effects::undo(
-        &fixture.scope,
+        &plan,
         std::slice::from_ref(&declared),
         &Lock::default(),
         &mut |line| said.push(line.into_line()),

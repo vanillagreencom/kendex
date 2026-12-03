@@ -3,7 +3,9 @@ one place they cannot fail — it holds only what the current TOML produces, and
 its bytes are the fresh render `drift` compares against.
 """
 
+import json
 import os
+from pathlib import Path
 import shlex
 
 from .constants import AGENTS_DIRECTIVE, CODE_REVIEW_TREE, EXCLUSION_PROSE_COLUMNS
@@ -98,15 +100,46 @@ def review_pointers(tree):
                     yield line[len(prefix):-len(suffix)]
 
 
-def points_to_doctrine(tree, package):
-    """Whether a marked directive names doctrine in the departing package."""
-    directory = os.path.realpath(package)
+def _doctrine_paths(tree, root):
     for pointer in review_pointers(tree):
         path, _, fragment = pointer.rpartition("#")
         if fragment == "doctrine" and os.path.basename(path) in spec.doctrine_names():
-            parent = os.path.dirname(os.path.join(tree.root, path))
-            if os.path.realpath(parent) == directory:
-                return True
+            yield root / path
+
+
+def _covered_by_removal(path, targets):
+    return path in targets or not targets.isdisjoint(path.parents)
+
+
+def points_to_departing_doctrine(tree, package, plan):
+    root = Path(tree.root).resolve()
+    if plan is None:
+        # Older hosts can only protect the copy running this uninstaller.
+        directory = os.path.realpath(package)
+        return any(os.path.realpath(path.parent) == directory for path in _doctrine_paths(tree, root))
+
+    try:
+        paths = json.loads(plan)
+        if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+            raise ValueError("expected an array of repository-relative path strings")
+        targets = set()
+        for entry in paths:
+            path = Path(entry)
+            if not path.parts or path.anchor or ".." in path.parts or "\0" in entry:
+                raise ValueError(f"expected a repository-relative path, got {entry!r}")
+            # Core moves the landed entry to trash. Resolving its final
+            # component would mistake removal of a link for removal of its target.
+            targets.add((root / path.parent).resolve() / path.name)
+    except ValueError as error:
+        raise RenderError(f"KENDEX_BOT_INSTRUCTIONS_REMOVED_PATHS: {error}") from error
+
+    if not targets:
+        return False
+    for path in _doctrine_paths(tree, root):
+        # The marked path retains the installation link. Its destination can
+        # also be a checkout copy that the plan removes independently.
+        if _covered_by_removal(path, targets) or _covered_by_removal(path.resolve(), targets):
+            return True
     return False
 
 

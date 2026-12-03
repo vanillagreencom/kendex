@@ -472,6 +472,18 @@ def settings(root):
 
 
 def standalone(root):
+    shutil.copytree(skills / "bot-instructions", root / "catalog/bot-instructions",
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    # An install left in the working tree can be used to check an unrelated
+    # commit. The unconfigured candidate has no marked output to compare.
+    (root / "kendex.toml").write_text("schema = 7\n")
+    git = ["git", "-C", str(root)]
+    subprocess.run([*git, "rm", "-qrf", "--cached", "--", "catalog", "AGENTS.md"],
+                   env=environment, check=True)
+    subprocess.run([*git, "add", "--", "kendex.toml"], env=environment, check=True)
+    result = invoke(root, "check", "--staged", setting=None)
+    assert result.returncode == 0 and "bot-instructions: renders=none" in result.stdout.splitlines(), result
+
     # Expected bytes and reports come from executing the standalone package
     # directly, independent of the wrapper's routing.
     for verb, review, disabled in (("render", None, False), ("render", "", True), ("setup-install", None, False)):
@@ -513,13 +525,25 @@ def standalone(root):
                 expected = direct("check", "--json", *args)
                 assert result.returncode == expected.returncode == (1 if stale else 0), (args, result, expected)
                 assert result.stdout == expected.stdout, (args, result, expected)
+                assert stale or json.loads(result.stdout)["paths"], result
+            if disabled and not stale:
+                # A parked doctrine can be missing on disk after staging it.
+                # Only the direct check must refuse while the index has it.
+                parked = doctrine.with_suffix(".md.disabled")
+                parked_bytes = parked.read_bytes()
+                parked.unlink()
+                result = invoke(sample, "check", "--json", setting=review)
+                assert result.returncode == 2 and result.stderr.startswith("bot-instructions: spec="), result
+                result = invoke(sample, "check", "--staged", "--json", setting=review)
+                assert (result.returncode, result.stdout) == (0, expected.stdout), result
+                parked.write_bytes(parked_bytes)
         if disabled:
             parked = doctrine.with_suffix(".md.disabled")
             parked.unlink()
             subprocess.run(["git", "-C", str(sample), "add", "-A"], env=environment, check=True)
             for args in ((), ("--staged",)):
                 result = invoke(sample, "check", *args, setting=review)
-                assert result.returncode == 2 and "legacy-doctrine-failed=" in result.stderr, result
+                assert result.returncode == 2 and result.stderr.startswith("bot-instructions: spec="), result
         before = snapshot(sample)
         result = invoke(sample, "adopt", "--dry-run", setting=review)
         assert result.returncode == 2 and "setting=GITHUB_STANDARD_BOT_REVIEW\n" in result.stderr, result
@@ -712,13 +736,33 @@ def preserve_predecessor(root):
         assert snapshot(root) == before
         result = invoke(root, "setup-retire", extra_env=dict(present, KENDEX_BOT_INSTRUCTIONS_RECOVERY="on"))
         assert result.returncode == 0 and snapshot(root) == before, result
+    # Core runs one uninstaller even when its removal plan trashes copies
+    # under multiple harnesses. Render from the parked Copilot copy.
+    second = root / ".github/skills/github-repository-settings"
+    shutil.copytree(successor.parent, second)
+    result = subprocess.run([bash, str(second / "scripts/github-repository-settings"),
+                             "setup-install", "--repo", str(root)], cwd=scratch,
+                            env=dict(environment, GITHUB_STANDARD_BOT_REVIEW="off"),
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result
+    parked_pointer = ".github/skills/github-repository-settings/SKILL.md.disabled"
+    assert f"{parked_pointer}#doctrine" in (root / "AGENTS.md").read_text()
+    targets = [parked_pointer, ".github/skills/github-repository-settings"]
+    plans = [dict(present, KENDEX_BOT_INSTRUCTIONS_REMOVED_PATHS=json.dumps(
+        [successor.parent.relative_to(root).as_posix(), target])) for target in targets]
+    before = snapshot(root)
+    for plan in plans:
+        result = invoke(root, "setup-retire", extra_env=plan)
+        assert result.returncode == 2 and result.stderr.startswith("github-repository-settings: core-retire-failed="), result
+        assert snapshot(root) == before
     redirected = subprocess.run([str(predecessor / "scripts/bot-instructions"), "render", "--repo", str(root),
                                  "--output", "local"], env=environment, capture_output=True, text=True)
     assert redirected.returncode == 0, redirected
     assert "separate-installation/SKILL.md.disabled#doctrine" in (root / "AGENTS.md").read_text()
     before = snapshot(root)
-    result = invoke(root, "setup-retire", extra_env=present)
-    assert result.returncode == 0 and snapshot(root) == before, result
+    for extra_env in (present, *plans):
+        result = invoke(root, "setup-retire", extra_env=extra_env)
+        assert result.returncode == 0 and snapshot(root) == before, result
 
 
 class RecoveryFailed(AssertionError):

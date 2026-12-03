@@ -430,7 +430,7 @@ fn relay(report: &kendex_core::guard::GuardReport) {
 /// as they came, and everything else is a line to read.
 pub fn undo(report: &EngineReport) -> CliResult {
     kendex_core::repo_effects::undo(
-        &report.plan.scope,
+        &report.plan,
         &report.repo_effects_leaving,
         &report.record,
         &mut |spoken| match spoken {

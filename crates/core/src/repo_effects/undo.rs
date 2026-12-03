@@ -5,6 +5,10 @@
 //! account — a second spelling of this would be a second answer to "was
 //! that repository disarmed".
 
+use std::path::Path;
+
+use crate::apply::{Op, Plan};
+use crate::error::CoreError;
 use crate::lock::Lock;
 use crate::model::{ItemKind, Scope};
 use crate::process::{Hardened, ScriptEnvironment};
@@ -111,12 +115,13 @@ impl From<crate::error::CoreError> for UndoError {
 /// The planned install record identifies packages that will still be present
 /// after the removal, including skills with no repository-effect declaration.
 pub fn undo(
-    scope: &Scope,
+    plan: &Plan,
     leaving: &[DeclaredEffects],
     planned: &Lock,
     spoke: &mut dyn FnMut(Spoken),
 ) -> std::result::Result<(), UndoError> {
     use crate::names::shown;
+    let scope = &plan.scope;
     let Scope::Project { root } = scope else {
         return Ok(());
     };
@@ -159,7 +164,7 @@ pub fn undo(
                     .values()
                     .any(|entry| entry.kind == ItemKind::Skill && entry.name == previous)
                 {
-                    Predecessor::Installed
+                    Predecessor::Installed(plan)
                 } else {
                     Predecessor::Absent
                 }
@@ -200,9 +205,9 @@ pub fn undo(
     Ok(())
 }
 
-pub(super) enum Predecessor {
+pub(super) enum Predecessor<'a> {
     Absent,
-    Installed,
+    Installed(&'a Plan),
     Recovering,
 }
 
@@ -210,17 +215,23 @@ pub(super) fn run_uninstaller(
     scope: &Scope,
     declared: &DeclaredEffects,
     uninstaller: &str,
-    predecessor: Option<Predecessor>,
+    predecessor: Option<Predecessor<'_>>,
 ) -> crate::error::Result<crate::guard::GuardReport> {
     let Some(predecessor) = predecessor else {
         return run_script(scope, &declared.root, uninstaller);
     };
     let (repo, program, argv) = resolve_script(scope, &declared.root, uninstaller)?;
-    let script = Hardened::package_script(&program, argv, repo, ScriptEnvironment::Installed)?;
+    let mut script = Hardened::package_script(&program, argv, repo, ScriptEnvironment::Installed)?;
     // The package knows its markers. The host knows where installed skills land.
     let (installed, recovery) = match predecessor {
         Predecessor::Absent => ("off", "off"),
-        Predecessor::Installed => ("on", "off"),
+        Predecessor::Installed(plan) => {
+            script = script.env(
+                "KENDEX_BOT_INSTRUCTIONS_REMOVED_PATHS",
+                &planned_removals(repo, plan)?,
+            );
+            ("on", "off")
+        }
         Predecessor::Recovering => ("on", "on"),
     };
     script_report(
@@ -228,4 +239,31 @@ pub(super) fn run_uninstaller(
             .env("KENDEX_BOT_INSTRUCTIONS_INSTALLED", installed)
             .env("KENDEX_BOT_INSTRUCTIONS_RECOVERY", recovery),
     )
+}
+
+/// The successor compares this evidence with the pointer it will leave for
+/// the surviving predecessor. The relative spelling keeps the checkout
+/// root's native filesystem encoding out of the environment value.
+fn planned_removals(repo: &Path, plan: &Plan) -> crate::error::Result<String> {
+    let root = crate::paths::canonical(repo).map_err(|error| CoreError::io(repo, error))?;
+    let paths = plan.ops.iter().filter_map(|planned| match &planned.op {
+        Op::Trash {
+            path,
+            absent_is_done: true,
+            ..
+        } => path.strip_prefix(&root).ok(),
+        _ => None,
+    });
+    let paths = paths
+        .map(|path| {
+            // A Unicode pointer can still reach this target through a symlink.
+            path.to_str().ok_or_else(|| {
+                super::err(format!(
+                    "cannot pass planned bot instructions removal path to the uninstaller: {} is not Unicode",
+                    crate::names::shown(&path.display().to_string())
+                ))
+            })
+        })
+        .collect::<crate::error::Result<serde_json::Value>>()?;
+    Ok(paths.to_string())
 }

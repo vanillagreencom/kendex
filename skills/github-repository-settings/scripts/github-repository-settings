@@ -115,13 +115,9 @@ def main():
         sys.path.insert(0, scripts)
         from lib import tree, validators_repo
         if operation == "legacy-doctrine":
-            from lib import cli, spec
-            sibling, staged = args
-            root = os.path.realpath(root)
-            staged = staged == "true"
-            source, paths = cli._spec_source(root, os.path.realpath(sibling),
-                                              tree.open_tree(root, staged), staged)
-            if spec.read_doctrine(source, paths[0]) is None:
+            from lib import spec
+            sibling, = args
+            if spec.read_doctrine(tree.Worktree(os.path.realpath(sibling))) is None:
                 raise OSError(f"{sibling}: the installed bot-instructions checker has no doctrine source")
             return 0
         work = tree.Worktree(root)
@@ -136,8 +132,11 @@ def main():
                 # A transfer rollback immediately rerenders with the predecessor.
                 # Preserve the marker that its renderer needs to take over.
                 recovery = os.environ.get("KENDEX_BOT_INSTRUCTIONS_RECOVERY") == "on"
-                if not recovery and validators_repo.points_to_doctrine(work, os.path.dirname(scripts)):
-                    raise OSError("AGENTS.md still points to github-repository-settings doctrine. "
+                plan = os.environ.get("KENDEX_BOT_INSTRUCTIONS_REMOVED_PATHS")
+                if not recovery and validators_repo.points_to_departing_doctrine(
+                    work, os.path.dirname(scripts), plan
+                ):
+                    raise OSError("The removal would break the doctrine pointer in AGENTS.md. "
                                   "Use Set up on bot-instructions if it declares repository changes. "
                                   "For an older installation, update bot-instructions and use Set up, "
                                   "or run its installed scripts/bot-instructions render from the project root. "
@@ -278,8 +277,8 @@ case "$verb:$review" in
   *:on) mode=(--output full) ;;
   render:|setup-install:|check:)
     if [ -x "$standalone/scripts/bot-instructions" ]; then
-      effects legacy-doctrine "$repo" "$script_dir" "$standalone" "$staged" || exit 2
       if [ -n "$spec" ]; then
+        effects legacy-doctrine "$repo" "$script_dir" "$standalone" || exit 2
         fail legacy-checker-required bot-instructions 'Supply a trusted standalone checker for the installed sibling.'
       fi
       library="$standalone/scripts/bot-instructions"
