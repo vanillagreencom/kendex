@@ -428,10 +428,11 @@ fn relay(report: &kendex_core::guard::GuardReport) {
 /// account. This side is only which channel each line goes out on: the
 /// package's stdout is what a caller pipes for, so those bytes are relayed
 /// as they came, and everything else is a line to read.
-pub fn undo(scope: &Scope, report: &EngineReport) -> CliResult {
+pub fn undo(report: &EngineReport) -> CliResult {
     kendex_core::repo_effects::undo(
-        scope,
+        &report.plan,
         &report.repo_effects_leaving,
+        &report.record,
         &mut |spoken| match spoken {
             Spoken::Stdout(line) => answer(&line),
             Spoken::Note(line) | Spoken::Stderr(line) => ui::report::notice(&line),

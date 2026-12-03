@@ -638,8 +638,8 @@ The CI contract below applies to consumers with product CI.
 
 Except for the CodeQL pull-request scan below, a non-product guard job skips on `render` only when the render proof covers what it checks, or, in a composite-action or CI-template consumer, when it is a declared lane whose default-branch globs claim no path the render changes.
 
-- The proof covers the bot instruction files comparison through the trusted sibling `bot-instructions` checker only when `kendex verify --help` advertises `--bot-instructions-from`. Every release since v1.12.2 advertises this option.
-- A consumer may skip its bot-instructions check on `render` when the selected verifier advertises this option. A consumer that pins a verifier older than v1.12.2 keeps that check running.
+- The render proof can cover whole review files when the trusted checkout provides a checker for the selected package and `kendex verify --help` advertises its option. Use `--github-repository-settings-from` for `github-repository-settings` and `--bot-instructions-from` for the standalone `bot-instructions` package. The successor proof reads the committed review mode and grants no ownership of the shared `AGENTS.md` region.
+- Keep the review-file check running when the verifier lacks the selected package's option or the render proof leaves any paths the check covers unproved.
 - A repository may skip its CodeQL scan on a render-only pull request when CodeQL is not a required check and the push to the default branch scans the same paths.
 - Such a repository's advanced CodeQL setup leaves `.github/workflows/kendex-refresh.yml` and `.kendex-lock.json` out of its `push` and `pull_request` `paths`, through `paths-ignore` or through `!` patterns after the include globs of a `paths` filter, so a refresh pull request that changes only those files starts no scan.
 - GitHub's default CodeQL setup cannot filter paths, so such a repository on it moves to advanced setup to leave those files out.

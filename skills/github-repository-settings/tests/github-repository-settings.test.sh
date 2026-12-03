@@ -28,6 +28,7 @@ scratch = Path(sys.argv[2])
 bash = sys.argv[3]
 environment = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "MSYS") if key in os.environ}
 environment["PYTHONDONTWRITEBYTECODE"] = "1"
+environment["GIT_CEILING_DIRECTORIES"] = str(scratch)
 agents_bytes = b"# Local rules\n\nKeep this prefix.\n\n## Code Review Rules\n\nHand edit.\n\n## Other rules\n\nKeep this suffix.\n"
 
 
@@ -174,12 +175,12 @@ def assert_not_adopted(result):
 
 
 def adoption(root):
-    rendered(root, "on")
-    # Full output differs from the local default even before the stale edit.
+    rendered(root, "off")
+    # A previous local render does not stand in for an explicitly chosen mode.
     path = root / "AGENTS.md"
     original = path.read_text()
-    assert original.count(".github/instructions/code-review.md") == 1
-    path.write_text(original.replace(".github/instructions/code-review.md", "missing.md"))
+    assert original.count("SKILL.md#doctrine") == 1
+    path.write_text(original.replace("SKILL.md#doctrine", "missing.md"))
     assert path.read_text() != original
     subprocess.run(["git", "-C", str(root), "add", "-A"], env=environment, check=True)
     # A leftover GITHUB_STANDARD_CHECK_LOCATION, which earlier setups
@@ -194,6 +195,144 @@ def adoption(root):
             else:
                 assert result.returncode == status, (review, result)
             assert snapshot(root) == before
+
+def declared_check(root):
+    record = root / ".git/kendex/armed/github-repository-settings/-record"
+    record.unlink()
+    manifest = root / "kendex.toml"
+    original = manifest.read_text()
+    manifest.write_text("is_source_catalog = true\n")
+    project_manifest = root / "kendex-local.toml"
+    project_manifest.write_text(original + '\n[skills.github-repository-settings]\nsource = "cat"\n')
+    settings_file = root / "kendex.settings.toml"
+    for mode, edited in (("off", "AGENTS.md"), ("on", ".github/copilot-instructions.md")):
+        settings_file.write_text(f'[env]\nGITHUB_STANDARD_BOT_REVIEW = "{mode}"\n')
+        result = invoke(root, "setup-install", setting=None)
+        assert result.returncode == 0, result
+        subprocess.run(["git", "-C", str(root), "add", "-A"], env=environment, check=True)
+        result = invoke(root, "check", "--json", setting=None)
+        assert result.returncode == 0, (mode, result)
+        assert bool(json.loads(result.stdout)["paths"]) == (mode == "on"), result
+        path = root / edited
+        before = path.read_bytes()
+        if mode == "on":
+            path.write_bytes(before + b"\nHand edit.\n")
+        else:
+            assert b"SKILL.md#doctrine" in before
+            path.write_bytes(before.replace(b"SKILL.md#doctrine", b"missing.md"))
+        settings_file.write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = ""\n')
+        assert_not_adopted(invoke(root, "check", "--json", setting=None))
+        clean = invoke(root, "check", "--staged", "--json", setting=None)
+        assert (clean.returncode, clean.stdout) == (0, result.stdout), clean
+        assert invoke(root, "check", setting=mode).returncode == 1
+        path.write_bytes(before)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], env=environment, check=True)
+    project_manifest.write_text("[invalid")
+    refused = invoke(root, "check", setting="on")
+    assert refused.returncode != 0 and "kendex-local.toml: not valid TOML" in refused.stderr, refused
+    assert not record.exists()
+
+
+def explicit_full_check(root):
+    config = root / "kendex.toml"
+    config.write_text(config.read_text().replace("copilot = true", "copilot = false"))
+    rendered(root, "on")
+    subprocess.run(["git", "-C", str(root), "add", "-A"], env=environment, check=True)
+    commit = ["git", "-C", str(root), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+              "commit", "-qam", "full review output"]
+    subprocess.run(commit, env=environment, check=True)
+    doctrine = root / ".github/instructions/code-review.md"
+    for change in ("whole-file", "orphan", "remove"):
+        subprocess.run(["git", "-C", str(root), "restore", "--source=HEAD", "--staged", "--worktree", "--", "."],
+                       env=environment, check=True)
+        if change == "orphan":
+            config.write_text('[skills.github-repository-settings]\nsource = "cat"\n')
+            finding = "orphan:"
+        else:
+            if change == "remove":
+                (root / "AGENTS.md").write_bytes(agents_bytes)
+            doctrine.unlink()
+            finding = "drift:"
+        subprocess.run(["git", "-C", str(root), "add", "-A"], env=environment, check=True)
+        for args in ((), ("--staged",)):
+            assert_not_adopted(invoke(root, "check", "--json", *args, setting=None))
+            result = invoke(root, "check", "--json", *args, setting="on")
+            assert result.returncode == 1 and finding in result.stderr, (change, args, result)
+
+
+def isolated_imports(root):
+    rendered(root, "on")
+    # Invalid Python source fails an import without executing any candidate code.
+    for name in ("pathlib.py", "sitecustomize.py"):
+        (root / name).write_text("[[[\n")
+    subprocess.run(["git", "-C", str(root), "add", "-A"], env=environment, check=True)
+    for args in ((), ("--staged",)):
+        result = invoke(root, "check", "--json", *args, setting="on", extra_env={"PYTHONPATH": str(root)})
+        assert result.returncode == 0 and not result.stderr and json.loads(result.stdout)["paths"], result
+
+
+def trusted_check(root):
+    enclosing = scratch / "trusted-enclosing"
+    enclosing.mkdir()
+    root.rename(enclosing / root.name)
+    root = enclosing / root.name
+    (root / ".git").rename(enclosing / ".git")
+    (enclosing / "kendex.settings.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n')
+    trusted = scratch / "trusted-packages/github-repository-settings"
+    shutil.copytree(skills / "github-repository-settings", trusted,
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    spec = root / "catalog/github-repository-settings"
+    legacy = root / "catalog/bot-instructions"
+    shutil.copytree(skills / "bot-instructions", legacy,
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    (legacy / "SKILL.md").rename(legacy / "SKILL.md.disabled")
+    planted = b"#!/bin/sh\nprintf 'candidate executable ran\\n' >&2\nexit 42\n"
+    for path in (launcher(root), spec / "scripts/bot-instructions",
+                 legacy / "scripts/bot-instructions"):
+        path.write_bytes(planted)
+
+    def check():
+        return subprocess.run([bash, str(trusted / "scripts/github-repository-settings"),
+                               "check", "--repo", str(root), "--spec", str(spec), "--json"],
+                              cwd=trusted, env=dict(environment, GITHUB_STANDARD_BOT_REVIEW="on", PYTHONPATH=str(root)),
+                              capture_output=True, text=True)
+
+    settings_file = root / "kendex.settings.toml"
+    settings_file.write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "off"\n')
+    render = subprocess.run([str(trusted / "scripts/bot-instructions"), "render", "--repo", str(root),
+                             "--spec", str(spec), "--output", "local"], env=environment,
+                            capture_output=True, text=True)
+    assert render.returncode == 0, render
+    for command in (("add", "-A"), ("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                                   "commit", "-qm", "trusted settings")):
+        subprocess.run(["git", "-C", str(enclosing), *command], env=environment, check=True)
+    # Candidate executables above must stay planted for trusted reads. Run
+    # the staged comparison through the same trusted source via its local copy.
+    for name in ("github-repository-settings", "bot-instructions"):
+        path = spec / "scripts" / name
+        path.write_bytes((trusted / "scripts" / name).read_bytes())
+    assert invoke(root, "check", "--staged", "--json", setting=None).returncode == 0
+    for name in ("github-repository-settings", "bot-instructions"):
+        (spec / "scripts" / name).write_bytes(planted)
+    settings_file.write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n')
+    subprocess.run(["git", "-C", str(root), "add", "kendex.settings.toml"], env=environment, check=True)
+    result = check()
+    assert result.returncode == 0 and json.loads(result.stdout) == {"version": 1, "paths": []}, result
+    agents = root / "AGENTS.md"
+    agents.write_bytes(agents.read_bytes().replace(b"SKILL.md#doctrine", b"missing.md"))
+    result = check()
+    assert result.returncode == 1 and "drift:" in result.stderr, result
+    settings_file.write_text("")
+    (root / "pathlib.py").write_text("[[[\n")
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qam", "choose standalone output"], env=environment, check=True)
+    result = check()
+    assert result.returncode == 2 and not result.stdout, result
+    assert result.stderr.splitlines()[0] == "github-repository-settings: legacy-checker-required=bot-instructions", result
+    (legacy / "SKILL.md.disabled").write_bytes(b"\xff")
+    result = check()
+    assert result.returncode == 2 and result.stderr.startswith("github-repository-settings: legacy-doctrine-failed="), result
+
 
 def staged(root):
     # Expected output and exit classes are independent of the wrapper's selection.
@@ -333,9 +472,21 @@ def settings(root):
 
 
 def standalone(root):
+    shutil.copytree(skills / "bot-instructions", root / "catalog/bot-instructions",
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    # An install left in the working tree can be used to check an unrelated
+    # commit. The unconfigured candidate has no marked output to compare.
+    (root / "kendex.toml").write_text("schema = 7\n")
+    git = ["git", "-C", str(root)]
+    subprocess.run([*git, "rm", "-qrf", "--cached", "--", "catalog", "AGENTS.md"],
+                   env=environment, check=True)
+    subprocess.run([*git, "add", "--", "kendex.toml"], env=environment, check=True)
+    result = invoke(root, "check", "--staged", setting=None)
+    assert result.returncode == 0 and "bot-instructions: renders=none" in result.stdout.splitlines(), result
+
     # Expected bytes and reports come from executing the standalone package
     # directly, independent of the wrapper's routing.
-    for verb, review in (("render", None), ("render", ""), ("setup-install", None)):
+    for verb, review, disabled in (("render", None, False), ("render", "", True), ("setup-install", None, False)):
         sample = fixture(f"{root.name}-{verb}-{review}")
         shutil.copytree(skills / "bot-instructions", sample / "catalog/bot-instructions",
                         ignore=shutil.ignore_patterns("tests", "__pycache__"))
@@ -347,6 +498,8 @@ def standalone(root):
         assert text.count(heading) == 1, heading
         planted = "Standalone doctrine line private to this case.\n\n"
         doctrine.write_text(text.replace(heading, heading + planted), newline="")
+        if disabled:
+            doctrine.rename(doctrine.with_suffix(".md.disabled"))
         legacy = sample / "catalog/bot-instructions/scripts/bot-instructions"
 
         def direct(*args):
@@ -372,6 +525,25 @@ def standalone(root):
                 expected = direct("check", "--json", *args)
                 assert result.returncode == expected.returncode == (1 if stale else 0), (args, result, expected)
                 assert result.stdout == expected.stdout, (args, result, expected)
+                assert stale or json.loads(result.stdout)["paths"], result
+            if disabled and not stale:
+                # A parked doctrine can be missing on disk after staging it.
+                # Only the direct check must refuse while the index has it.
+                parked = doctrine.with_suffix(".md.disabled")
+                parked_bytes = parked.read_bytes()
+                parked.unlink()
+                result = invoke(sample, "check", "--json", setting=review)
+                assert result.returncode == 2 and result.stderr.startswith("bot-instructions: spec="), result
+                result = invoke(sample, "check", "--staged", "--json", setting=review)
+                assert (result.returncode, result.stdout) == (0, expected.stdout), result
+                parked.write_bytes(parked_bytes)
+        if disabled:
+            parked = doctrine.with_suffix(".md.disabled")
+            parked.unlink()
+            subprocess.run(["git", "-C", str(sample), "add", "-A"], env=environment, check=True)
+            for args in ((), ("--staged",)):
+                result = invoke(sample, "check", *args, setting=review)
+                assert result.returncode == 2 and result.stderr.startswith("bot-instructions: spec="), result
         before = snapshot(sample)
         result = invoke(sample, "adopt", "--dry-run", setting=review)
         assert result.returncode == 2 and "setting=GITHUB_STANDARD_BOT_REVIEW\n" in result.stderr, result
@@ -528,6 +700,71 @@ def core_cleanup(root):
     assert not (partial / ".git/kendex/armed/github-repository-settings/-record").exists()
 
 
+def preserve_predecessor(root):
+    rendered(root, "on")
+    predecessor = root / "catalog/bot-instructions"
+    shutil.copytree(skills / "bot-instructions", predecessor,
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    for purpose, extra_env in (("unarmed sibling", {}), ("disabled sibling", {}),
+                               ("host-located installation", {"KENDEX_BOT_INSTRUCTIONS_INSTALLED": "on"})):
+        if purpose == "disabled sibling":
+            (predecessor / "SKILL.md").rename(predecessor / "SKILL.md.disabled")
+        if extra_env:
+            predecessor = predecessor.rename(root / "separate-installation")
+        before = snapshot(root)
+        result = invoke(root, "setup-retire", extra_env=extra_env)
+        assert result.returncode == 0, (purpose, result)
+        assert result.stdout == "github-repository-settings: cleanup-preserved=bot-instructions\n", result
+        assert snapshot(root) == before
+    # An older engine has no evidence input for a different-harness install.
+    (root / ".kendex-lock.json").write_text("{}\n")
+    before = snapshot(root)
+    result = invoke(root, "setup-retire")
+    assert result.returncode == 2 and "Update kendex" in result.stderr and "Set up" in result.stderr, result
+    assert snapshot(root) == before
+    present = {"KENDEX_BOT_INSTRUCTIONS_INSTALLED": "on"}
+    successor = launcher(root).parent.parent / "SKILL.md"
+    for filename in ("SKILL.md", "SKILL.md.disabled"):
+        if filename != successor.name:
+            successor.rename(successor.with_name(filename))
+        rendered(root, "off")
+        assert f"github-repository-settings/{filename}#doctrine" in (root / "AGENTS.md").read_text()
+        before = snapshot(root)
+        result = invoke(root, "setup-retire", extra_env=present)
+        assert result.returncode == 2 and "Use Set up on bot-instructions" in result.stderr, result
+        assert "installed scripts/bot-instructions render" in result.stderr, result
+        assert snapshot(root) == before
+        result = invoke(root, "setup-retire", extra_env=dict(present, KENDEX_BOT_INSTRUCTIONS_RECOVERY="on"))
+        assert result.returncode == 0 and snapshot(root) == before, result
+    # Core runs one uninstaller even when its removal plan trashes copies
+    # under multiple harnesses. Render from the parked Copilot copy.
+    second = root / ".github/skills/github-repository-settings"
+    shutil.copytree(successor.parent, second)
+    result = subprocess.run([bash, str(second / "scripts/github-repository-settings"),
+                             "setup-install", "--repo", str(root)], cwd=scratch,
+                            env=dict(environment, GITHUB_STANDARD_BOT_REVIEW="off"),
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result
+    parked_pointer = ".github/skills/github-repository-settings/SKILL.md.disabled"
+    assert f"{parked_pointer}#doctrine" in (root / "AGENTS.md").read_text()
+    targets = [parked_pointer, ".github/skills/github-repository-settings"]
+    plans = [dict(present, KENDEX_BOT_INSTRUCTIONS_REMOVED_PATHS=json.dumps(
+        [successor.parent.relative_to(root).as_posix(), target])) for target in targets]
+    before = snapshot(root)
+    for plan in plans:
+        result = invoke(root, "setup-retire", extra_env=plan)
+        assert result.returncode == 2 and result.stderr.startswith("github-repository-settings: core-retire-failed="), result
+        assert snapshot(root) == before
+    redirected = subprocess.run([str(predecessor / "scripts/bot-instructions"), "render", "--repo", str(root),
+                                 "--output", "local"], env=environment, capture_output=True, text=True)
+    assert redirected.returncode == 0, redirected
+    assert "separate-installation/SKILL.md.disabled#doctrine" in (root / "AGENTS.md").read_text()
+    before = snapshot(root)
+    for extra_env in (present, *plans):
+        result = invoke(root, "setup-retire", extra_env=extra_env)
+        assert result.returncode == 0 and snapshot(root) == before, result
+
+
 class RecoveryFailed(AssertionError):
     pass
 
@@ -571,6 +808,52 @@ def lifecycle_environment(home):
                 XDG_DATA_HOME=str(home / ".local/share"), XDG_CACHE_HOME=str(home / ".cache"),
                 KENDEX_UI="plain", KENDEX_BACKGROUND_REFRESH="off", GIT_CONFIG_NOSYSTEM="1",
                 GIT_CEILING_DIRECTORIES=str(home))
+
+
+def released_retirement(binary):
+    capability = subprocess.run([binary, "verify", "--help"], env=environment, cwd=scratch,
+                                capture_output=True, text=True, check=True)
+    if "--github-repository-settings-from" in capability.stdout:
+        return False
+    home = scratch / "released-retirement"
+    root = home / "project"
+    lifecycle_catalog(root)
+    (root / "AGENTS.md").write_bytes(agents_bytes)
+    (root / "kendex.toml").write_text('''schema = 7
+[install]
+harnesses = ["codex"]
+method = "copy"
+[sources.cat]
+path = "catalog"
+[bot-instructions]
+schema = 1
+[bot-instructions.repo]
+name = "fixture"
+summary = "Early release retirement fixture."
+[bot-instructions.bots]
+codex = true
+''')
+    env = lifecycle_environment(home)
+    for cmd in (("init", "-q"), ("config", "gc.auto", "0"), ("config", "maintenance.auto", "false")):
+        subprocess.run(["git", "-C", str(root), *cmd], env=env, check=True, capture_output=True)
+
+    def cli(*args):
+        return subprocess.run([binary, *args], cwd=root, env=env, capture_output=True, text=True)
+
+    result = cli("add", "cat", "--skill", "github-repository-settings", "--yes", "--leave", "--throwaway")
+    assert result.returncode == 0, result
+    package = root / ".agents/skills/github-repository-settings"
+    result = subprocess.run([bash, str(package / "scripts/bot-instructions"), "adopt", "--output", "local"], cwd=root,
+                            env=env, capture_output=True, text=True)
+    assert result.returncode == 1 and "agents-region:" in result.stderr, result
+    result = subprocess.run([bash, str(package / "scripts/github-repository-settings"), "setup-install"], cwd=root,
+                            env=dict(env, GITHUB_STANDARD_BOT_REVIEW="off"), capture_output=True, text=True)
+    assert result.returncode == 0, result
+    before = (root / "AGENTS.md").read_bytes()
+    result = cli("remove", "--kind", "skill", "--leave", "--sweep", "github-repository-settings")
+    assert result.returncode != 0 and "Update kendex" in result.stderr and "Set up" in result.stderr, result
+    assert package.is_dir() and (root / "AGENTS.md").read_bytes() == before
+    return True
 
 
 def report_dependency(binary, name, copied=None, mutation=None):
@@ -627,9 +910,9 @@ def core_recovery(binary, name, break_cleanup=False):
     if break_cleanup:
         target = catalog / "github-repository-settings/scripts/github-repository-settings"
         source = target.read_text()
-        original = 'if operation == "core-retire" and armed(root, "bot-instructions"):'
+        original = 'if installed:'
         assert source.count(original) == 1
-        changed = source.replace(original, 'if False and armed(root, "bot-instructions"):')
+        changed = source.replace(original, 'if False and installed:')
         assert changed != source
         target.write_text(changed, newline="")
     # Record the actual old render exit, including core's recovery invocation.
@@ -651,10 +934,10 @@ def core_recovery(binary, name, break_cleanup=False):
     (legacy / "scripts/github-repository-settings").unlink()
     old = legacy / "scripts/bot-instructions"
     source = old.read_text()
-    original = 'exec python3 -B "$here/lib/main.py" "$@"'
+    original = 'exec python3 -IB "$here/lib/main.py" "$@"'
     assert source.count(original) == 1
     changed = source.replace(original, '''status=0
-python3 -B "$here/lib/main.py" "$@" || status=$?
+python3 -IB "$here/lib/main.py" "$@" || status=$?
 if [ "${1:-}" = render ]; then printf '%s\\n' "$status" > old-render.exit; fi
 exit "$status"''')
     assert changed != source
@@ -752,10 +1035,14 @@ def renderer_parity():
     # c28ea5bc) removes the duplicate and this row.
     merged, legacy = skills / "github-repository-settings", skills / "bot-instructions"
     deltas = {
+        "scripts/bot-instructions": "isolates the successor interpreter from project import paths",
         "scripts/lib/cli.py": "the hidden --require-output-mode flag the wrapper's unset mode passes",
         "scripts/lib/errors.py": "OutputModeRequired, the refusal that flag selects",
         "scripts/lib/run.py": "raises OutputModeRequired for a configured repository with no mode",
         "scripts/lib/repo_toml.py": "its trust note names the merged package's checker route",
+        "scripts/lib/spec.py": "shares installed doctrine selection with standalone dispatch and retirement",
+        "scripts/lib/tree.py": "reads staged nested-project paths",
+        "scripts/lib/validators_repo.py": "checks whether retirement would leave a dangling doctrine pointer",
     }
     def renderer_files(package):
         names = {"scripts/bot-instructions"}
@@ -792,7 +1079,7 @@ def renderer_parity():
     assert names == legacy_names, names ^ legacy_names
     shared = legacy_names - set(deltas)
     assert set(deltas) <= legacy_names, set(deltas) - legacy_names
-    assert {"scripts/bot-instructions", "scripts/lib/render.py", "scripts/lib/spec.py"} <= shared
+    assert {"scripts/lib/render.py", "scripts/lib/config.py"} <= shared
     unequal = sorted(name for name in shared
                      if (merged / name).read_bytes() != (legacy / name).read_bytes())
     assert not unequal, unequal
@@ -808,6 +1095,9 @@ contracts = {"arming-states": arming_states,
              "automatic-render": automatic_render, "region-bounds": region_bounds,
              "core-cleanup": core_cleanup, "write-boundary": write_boundary, "retirement": retirement, "preview": preview, "symlink": symlink, "selection": selection,
              "equality": equality, "checking": checking, "adoption": adoption,
+             "declared-check": declared_check, "trusted-check": trusted_check,
+             "explicit-full-check": explicit_full_check, "isolated-imports": isolated_imports,
+             "preserve-predecessor": preserve_predecessor,
              "staged": staged, "settings": settings, "standalone": standalone}
 completed = 0
 renderer_parity()
@@ -890,6 +1180,9 @@ finally:
 
 binary = lifecycle_engine()
 if binary is not None:
+    if released_retirement(binary):
+        completed += 1
+        print("pass: released engine refuses removal with package and effects intact")
     # Each control's red result is the refusal's stable diagnostic key. A
     # physical `cd -P` restores lookup through the link's target directory.
     for name, copied, mutation, key in (

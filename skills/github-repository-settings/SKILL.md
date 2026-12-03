@@ -50,7 +50,7 @@ Render and check review files using the shared doctrine below and the repository
 - Configure review files in the [bot-instructions manifest table](schemas/repo-toml.md).
 - `render` writes the selected outputs.
 - `check` compares them without writes.
-- `check --staged` reads tracked settings and review files from the index.
+- `check --staged` reads the effective manifest, tracked settings and review files from the index.
   - Process and private-file settings keep their working values and normal precedence.
   - A nested settings file keeps its working values only when it is absent from HEAD and the index.
   - A staged deletion stays absent, even if its working file remains.
@@ -59,12 +59,12 @@ Render and check review files using the shared doctrine below and the repository
 
 ## Setup
 
-1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW` in the `[env]` table of `kendex.settings.toml` at the repository root. `off` selects the library's local output, and `on` selects its full output and the bots the manifest enables. Adoption requires an explicit mode. Without one, rendering configured review files runs the standalone `bot-instructions` package's full render where that package is installed beside this one, and refuses otherwise. An unconfigured repository with no marked review files can refresh without a mode.
+1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW` in the `[env]` table of `kendex.settings.toml` at the repository root. `off` selects the library's local output, and `on` selects its full output and the bots the manifest enables. Adoption requires an explicit mode. See [the mode and fallback rules](schemas/renders.md#local-output).
 2. Use Set up on this package's desktop page, or run the `kendex add` or `kendex apply` that installs this package with `--allow-repo-effects`, with kendex 1.25.0 or later.
 
 - Local output requires the manifest's `codex` flag and an installed copy of this package inside the checkout.
 - The [settings example](kendex.settings.toml.example) declares the setting.
-- When `GITHUB_STANDARD_BOT_REVIEW` is empty or absent, `check` and `check --staged` run the standalone `bot-instructions` package's full check where that package is installed beside this one. Otherwise `check` reports not adopted and exits 0 without a comparison report. A completed comparison can report an empty set of whole files.
+- The selected mode can be checked in a fresh checkout without Set up. See [the mode and fallback rules](schemas/renders.md#local-output).
 - This package installs no hosted CI.
 - Core selects one owner and never falls back from an unarmed new owner, with one exception. If this package is installed only as another package's dependency, an installed bot-instructions stays the owner until this package's setup runs here or in the main checkout.
 
@@ -73,9 +73,9 @@ Render and check review files using the shared doctrine below and the repository
 - Armed `adopt` takes unmanaged content over and reports divergence. Run `render` after it.
 - `retire` removes the shared library's marked review files and the owned region body. It keeps the region's heading and surroundings.
 - Core runs the separate declared `setup-retire` operation for package removal and for failed-install cleanup.
-  - While bot-instructions remains armed in this worktree, that cleanup keeps every shared-marker output for core's recovery render of the old owner.
-  - Otherwise it removes only the shared library's marked outputs and region, partial writes made before arming included.
-  - The recovery render regenerates the old owner's full output from current inputs. It does not keep earlier edits to marked content.
+  - If bot-instructions remains installed, keep the shared marked outputs. If the marked review region points to this package's doctrine, use Set up on bot-instructions to redirect it before retrying removal. For an older predecessor without repository effects, update it and use Set up, or run its installed `scripts/bot-instructions render` from the project root.
+  - If an older kendex cannot confirm whether bot-instructions remains and marked output still exists, update kendex and use Set up on the package that should own review files before retrying.
+  - If no predecessor remains, cleanup removes the marked outputs and region, including partial writes made before arming. During a failed transfer, core can keep the markers and re-render through an armed predecessor using current inputs.
 - A direct `retire` does not change the arming record.
 
 ## Read when
@@ -90,7 +90,7 @@ Render and check review files using the shared doctrine below and the repository
 - The renderer reads the manifest and doctrine, validates the output and replaces only marked files or regions. Run `adopt` to take over hand-written content.
 - Output behavior and ownership markers are in [schemas/renders.md](schemas/renders.md). Exit codes and refusal records are in [schemas/validators.md](schemas/validators.md).
 - In the source catalog, compare the canonical full render with `scripts/bot-instructions check --repo <checkout> --spec <package>`. For an installed project, the wrapper's `check` selects the configured output mode.
-- Use the installed wrapper's `check` or `check --staged` to compare the merged package's selected outputs. Released trusted ownership proof still covers the standalone `bot-instructions` installation.
+- Use the installed wrapper's `check` or `check --staged` to compare the selected outputs. The trusted CI comparison reads the committed mode and the checked installation's doctrine as data.
 
 ## What reads what
 

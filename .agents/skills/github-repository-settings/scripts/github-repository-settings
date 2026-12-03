@@ -10,8 +10,8 @@ fail() {
 }
 
 effects() {
-  python3 -B - "$@" <<'PY_EFFECTS'
-"""Private write boundary for the package launcher; core alone changes arming."""
+  python3 -IB - "$@" <<'PY_EFFECTS'
+"""Read repository state and retire outputs. Core alone changes arming."""
 
 import os
 from pathlib import Path
@@ -56,13 +56,11 @@ def armed(root, name):
     return True
 
 
-def retire(root, scripts):
+def retire(root, findings):
     # Keep marker discovery, ownership and region parsing in the shared library.
-    sys.path.insert(0, scripts)
-    from lib import marker, render, tree, validators_repo, writer
+    from lib import marker, render, writer
     from lib.errors import RenderError
 
-    findings = validators_repo.unconfigured_orphans(tree.Worktree(root), "retire")
     for finding in findings:
         path = finding.path
         if os.path.islink(os.path.join(root, path)):
@@ -83,8 +81,30 @@ def retire(root, scripts):
             print(f"removed {path}")
 
 
+def predecessor_installed(root, scripts):
+    from lib import spec, tree
+
+    # New hosts use the installed tree, including non-sibling layouts.
+    # Older hosts can still recognize a sibling install or their own record.
+    present = os.environ.get("KENDEX_BOT_INSTRUCTIONS_INSTALLED")
+    if present is not None:
+        if present not in ("on", "off"):
+            raise OSError("KENDEX_BOT_INSTRUCTIONS_INSTALLED must be on or off")
+        return present == "on"
+    sibling = os.path.realpath(Path(scripts) / "../../bot-instructions")
+    if spec.read_doctrine(tree.Worktree(sibling)) is not None or armed(root, "bot-instructions"):
+        return True
+    # An older host with an install record can carry a predecessor in a
+    # different harness. Leave its output when the host cannot confirm absence.
+    try:
+        (Path(root) / ".kendex-lock.json").lstat()
+    except FileNotFoundError:
+        return False
+    return None
+
+
 def main():
-    operation, root, scripts = sys.argv[1:]
+    operation, root, scripts, *args = sys.argv[1:]
     try:
         if operation == "armed":
             if armed(root, "github-repository-settings"):
@@ -92,12 +112,38 @@ def main():
             print("github-repository-settings: not-set-up=github-repository-settings", file=sys.stderr)
             print("Use Set up on the github-repository-settings package page before writing.", file=sys.stderr)
             return 2
-        # Core recovery re-renders the still-armed predecessor. Both packages
-        # use its marker, so preserve all shared outputs until core revokes it.
-        if operation == "core-retire" and armed(root, "bot-instructions"):
-            print("github-repository-settings: cleanup-preserved=bot-instructions")
+        sys.path.insert(0, scripts)
+        from lib import tree, validators_repo
+        if operation == "legacy-doctrine":
+            from lib import spec
+            sibling, = args
+            if spec.read_doctrine(tree.Worktree(os.path.realpath(sibling))) is None:
+                raise OSError(f"{sibling}: the installed bot-instructions checker has no doctrine source")
             return 0
-        retire(root, scripts)
+        work = tree.Worktree(root)
+        findings = validators_repo.unconfigured_orphans(work, "retire")
+        if operation == "core-retire":
+            installed = predecessor_installed(root, scripts)
+            if installed is None and findings:
+                raise OSError("Could not confirm whether bot-instructions remains installed. "
+                              "Update kendex before removing this package. Use Set up on the "
+                              "package that should supply this repository's review files.")
+            if installed:
+                # A transfer rollback immediately rerenders with the predecessor.
+                # Preserve the marker that its renderer needs to take over.
+                recovery = os.environ.get("KENDEX_BOT_INSTRUCTIONS_RECOVERY") == "on"
+                plan = os.environ.get("KENDEX_BOT_INSTRUCTIONS_REMOVED_PATHS")
+                if not recovery and validators_repo.points_to_departing_doctrine(
+                    work, os.path.dirname(scripts), plan
+                ):
+                    raise OSError("The removal would break the doctrine pointer in AGENTS.md. "
+                                  "Use Set up on bot-instructions if it declares repository changes. "
+                                  "For an older installation, update bot-instructions and use Set up, "
+                                  "or run its installed scripts/bot-instructions render from the project root. "
+                                  "Then remove github-repository-settings.")
+                print("github-repository-settings: cleanup-preserved=bot-instructions")
+                return 0
+        retire(root, findings)
         return 0
     except Exception as error:
         print(f"github-repository-settings: {operation}-failed={root}", file=sys.stderr)
@@ -115,13 +161,15 @@ usage() {
 Usage: github-repository-settings <adopt|render|retire|setup-install|setup-retire|region-bounds|check [--staged]> [options]
 
 Options: --repo PATH, --dry-run, --discover, --json, --help
+Trusted check: check --repo ABS --spec ABS --json
 region-bounds forwards --input PATH to the shared library without repository settings.
 The bot-instructions library owns render, preview and check semantics.
 Exit codes: 0 clean, 1 findings, 2 could not complete.
 When review mode is unset and an installed bot-instructions package stands
 beside this one, render, setup-install and check run its full output.
-Otherwise check exits 0 with empty stdout, and its first stderr line is
-github-repository-settings: not-adopted=unset.
+A trusted check in that case asks kendex to use a trusted standalone checker.
+With the mode unset and no installed standalone checker, check reports
+not-adopted=unset. A configured render needs a mode.
 A completed check --json emits a report even when it verifies zero whole files.
 EOF
 }
@@ -140,8 +188,10 @@ if [ "$verb" = region-bounds ]; then
   exec "$library" "$@"
 fi
 repo=.
+spec=''
 preview=false
 staged=false
+json=false
 args=("$verb")
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -161,13 +211,30 @@ while [ "$#" -gt 0 ]; do
       preview=true; args+=("$1"); shift ;;
     --json)
       [ "$verb" = check ] || fail usage --json 'Only check accepts --json.'
+      json=true
       args+=("$1"); shift ;;
+    --spec)
+      [ "$verb" = check ] && [ "$#" -ge 2 ] && [ -n "$2" ] || fail usage --spec 'Supply a spec path for check.'
+      spec=$2
+      shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) fail usage "$1" 'Use --help for supported options.' ;;
   esac
 done
 
-cd -- "$repo" || fail repository "$repo" 'Could not open the repository.'
+if [ -n "$spec" ]; then
+  case "$repo" in /*|[A-Za-z]:[\\/]*) ;; *) fail usage --repo 'Trusted check requires an absolute repository path.' ;; esac
+  case "$spec" in /*|[A-Za-z]:[\\/]*) ;; *) fail usage --spec 'Trusted check requires an absolute spec path.' ;; esac
+  [ "$json" = true ] || fail usage --json 'Trusted check requires --json.'
+  [ "$staged" = false ] || fail usage --staged 'Trusted check reads committed settings.'
+  # Keep child executable lookup beside the trusted checker, including on
+  # Windows where the current directory can precede PATH.
+  cd -- "$script_dir"
+  args+=(--spec "$spec")
+else
+  cd -- "$repo" || fail repository "$repo" 'Could not open the repository.'
+  repo=$PWD
+fi
 # Core owns consent and arming. Ordinary writes only read its existing record;
 # setup-install is the declared operation core licenses before recording setup.
 if [ "$preview" = false ] && { [ "$verb" = render ] || [ "$verb" = adopt ] || [ "$verb" = retire ]; }; then
@@ -184,23 +251,37 @@ fi
 settings_lib="$script_dir/lib/settings.sh"
 [ -r "$settings_lib" ] || fail settings-load "$settings_lib" 'Could not load the settings library.'
 # shellcheck source=lib/settings.sh
-source "$settings_lib" || exit 2
-if [ "$staged" = true ]; then
+source "$script_dir/lib/settings.sh" || exit 2
+if [ "$staged" = true ] || [ -n "$spec" ]; then
   staged_settings="$(mktemp -d)" || fail scratch settings 'Could not create the staged settings copies.'
   trap 'rm -rf -- "$staged_settings"' EXIT
-  rg_settings_index_sources "$staged_settings" || exit 2
+  settings_source=index
+  if [ -n "$spec" ]; then
+    unset REVIEW_GATE_SETTINGS_FILE GITHUB_STANDARD_BOT_REVIEW
+    settings_source=committed
+  fi
+  rg_settings_git_sources "$staged_settings" "$repo" "$settings_source" || exit 2
 fi
-review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
+if [ -n "$spec" ]; then
+  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '' '')" || exit 2
+else
+  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
+fi
 # A consumer that has not chosen a mode keeps the standalone package's full
 # output while that package stands beside this one. Its retirement (KEN-2362
 # proposal c28ea5bc) removes this route together with the package.
-standalone="$script_dir/../../bot-instructions/scripts/bot-instructions"
+package_dir="${spec:-${script_dir%/*}}"
+standalone="$package_dir/../bot-instructions"
 case "$verb:$review" in
   *:off) mode=(--output local) ;;
   *:on) mode=(--output full) ;;
   render:|setup-install:|check:)
-    if [ -x "$standalone" ]; then
-      library=$standalone
+    if [ -x "$standalone/scripts/bot-instructions" ]; then
+      if [ -n "$spec" ]; then
+        effects legacy-doctrine "$repo" "$script_dir" "$standalone" || exit 2
+        fail legacy-checker-required bot-instructions 'Supply a trusted standalone checker for the installed sibling.'
+      fi
+      library="$standalone/scripts/bot-instructions"
       mode=()
     elif [ "$verb" = check ]; then
       printf '%s\n' 'github-repository-settings: not-adopted=unset' \
@@ -217,9 +298,9 @@ esac
 [ "$verb" != setup-install ] || args[0]=render
 if [ "$verb" = adopt ] && [ "$preview" = false ]; then
   status=0
-  "$library" adopt --dry-run --repo "$PWD" "${mode[@]}" || status=$?
+  "$library" adopt --dry-run --repo "$repo" "${mode[@]}" || status=$?
   [ "$status" -le 1 ] || exit "$status"
 fi
 status=0
-"$library" "${args[@]}" --repo "$PWD" ${mode[@]+"${mode[@]}"} || status=$?
+"$library" "${args[@]}" --repo "$repo" ${mode[@]+"${mode[@]}"} || status=$?
 exit "$status"

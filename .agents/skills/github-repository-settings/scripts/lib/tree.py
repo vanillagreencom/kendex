@@ -94,7 +94,7 @@ class Index:
     def read(self, rel):
         self._ensure_repo()
         done = subprocess.run(
-            ["git", "-C", self.root, "cat-file", "blob", f":{rel}"],
+            ["git", "-C", self.root, "cat-file", "blob", f":./{rel}"],
             capture_output=True, check=False,
         )
         if done.returncode != 0:

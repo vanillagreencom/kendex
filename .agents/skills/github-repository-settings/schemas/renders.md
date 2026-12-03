@@ -11,7 +11,9 @@ One section per output. Each names the exact path, what the generator owns insid
 
 Read when selecting `--output local` for `render`, `check` or `adopt`.
 
-- The installed wrapper reads `GITHUB_STANDARD_BOT_REVIEW`. `on` selects full mode and `off` selects local mode. An empty or absent setting runs the standalone `bot-instructions` package's full `render` and `check` where that package is installed beside this one, and otherwise makes `check` report not adopted without a comparison.
+- The installed wrapper reads `GITHUB_STANDARD_BOT_REVIEW`. `on` selects full mode and `off` selects local mode. A staged check reads settings from the index at the checked project's path in Git. A trusted check reads committed settings at that same project path.
+- When the mode is unset and a standalone `bot-instructions` sibling is installed, ordinary `render` and `check` use its full output. A trusted check asks kendex to compare that output through a supplied trusted standalone checker. The installed sibling supplies doctrine from `SKILL.md` or `SKILL.md.disabled`.
+- With neither a mode nor an executable standalone sibling checker, `check` reports `not-adopted=unset` without a comparison. A configured render in that state requires a mode. With an explicit mode, the checker compares that mode's outputs and can report an empty set of whole files.
 - Local mode limits those commands to the `AGENTS.md` review region.
 - A direct renderer call defaults to `--output full`, which keeps every enabled bot output.
 - The doctrine loader selects `SKILL.md` or `SKILL.md.disabled`.

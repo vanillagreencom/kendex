@@ -55,11 +55,12 @@ review-gate now requires github-repository-settings. In an installation containi
 
 | Consumer refresh state | What the run does |
 | --- | --- |
-| This package is selected and review files are configured | Renders in the committed `GITHUB_STANDARD_BOT_REVIEW` mode. If the mode is unset, refresh renders the standalone bot-instructions package's full output where that package is installed beside this one, and otherwise stops with `refresh-error=bot-instructions-render`. |
+| This package is selected and review files are configured | Renders in the committed `GITHUB_STANDARD_BOT_REVIEW` mode. An unset mode follows the [render fallback rules](../schemas/renders.md#local-output) or stops with `refresh-error=bot-instructions-render` if the repository needs a mode. |
 | A retained bot-instructions installation is selected and review files are configured | Renders the predecessor's full output. Choose `on` when migrating to this package to keep that output. |
 | No `[bot-instructions]` table and no marked review files | Logs `refresh-render=skipped package=bot-instructions cause=unconfigured` and continues, including a dependency-only installation with no mode set. |
+| Mode unset, no `[bot-instructions]` table, and marked review files remain | Stops the render with an orphan finding. |
 
-To configure review files, follow the [add-repository workflow](../workflows/add-repository.md). Choose the mode and use **Set up** while the bot flags are off, then enable and adopt each capability before rendering it.
+To migrate review files in a consumer refresh, declare `[skills.github-repository-settings]` in the effective manifest and set `GITHUB_STANDARD_BOT_REVIEW` under `[env]` in `kendex.settings.toml` in the same change. Commit the mode while bot-instructions is still installed. Once refresh renders the selected mode, run the installed wrapper's `check` before removing the predecessor. For a new repository, follow the [add-repository workflow](../workflows/add-repository.md).
 
 A setup is recorded only in the clone that ran it. To set this package up:
 

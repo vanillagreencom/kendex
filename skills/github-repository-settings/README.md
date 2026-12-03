@@ -22,7 +22,7 @@ Needs kendex 1.25.0 or later and Python 3.11 or later.
 
 ## How it works
 
-Set up takes over review files from an installed legacy bot-instructions owner. Until Set up runs, the write commands refuse and name Set up. Removing the package removes its marked review files and the review region, unless bot-instructions is still set up. Edits to marked content do not survive removal.
+Set up takes over review files from an installed legacy bot-instructions owner. Until Set up runs, the write commands refuse and name Set up. Removing this package cleans up its marked review files and region when no predecessor remains. If a surviving predecessor needs to redirect the review pointer, use the recovery steps in [Takeover and removal](SKILL.md#takeover-and-removal).
 
 ## Setup
 

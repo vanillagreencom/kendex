@@ -37,6 +37,7 @@ use specta::Type;
 use crate::model::Scope;
 
 use super::DeclaredEffects;
+use super::undo::Predecessor;
 
 /// The operation that failed while moving a configuration effect's licence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +92,7 @@ pub fn apply(
         .ok_or_else(|| super::err("selected configuration owner has no record directory"))?;
     let mut step = TransferStep::Retire;
     let result = (|| {
-        checked_script(scope, &previous, retire)?;
+        checked_uninstaller(scope, &previous, retire, None)?;
         step = TransferStep::Install;
         let report = super::arm(scope, declared)?;
         step = TransferStep::Record;
@@ -104,7 +105,9 @@ pub fn apply(
         // arm keeps no pre-image. The packages own their file grammar, so
         // their declared uninstaller and installer are the compensation.
         if step != TransferStep::Retire {
-            if let Err(error) = checked_script(scope, declared, cleanup) {
+            if let Err(error) =
+                checked_uninstaller(scope, declared, cleanup, Some(Predecessor::Recovering))
+            {
                 recovery.push(error.to_string());
             }
             if let Err(error) = super::armed::disarm(&selected_dir, &declared.name) {
@@ -139,12 +142,13 @@ fn uninstaller(declared: &DeclaredEffects) -> Result<&str, super::ArmError> {
     })
 }
 
-fn checked_script(
+fn checked_uninstaller(
     scope: &Scope,
     declared: &DeclaredEffects,
     script: &str,
+    predecessor: Option<Predecessor>,
 ) -> Result<crate::guard::GuardReport, super::ArmError> {
-    let report = super::run_script(scope, &declared.root, script)?;
+    let report = super::undo::run_uninstaller(scope, declared, script, predecessor)?;
     if report.code != 0 {
         return Err(super::ArmError::Failed {
             name: declared.name.clone(),

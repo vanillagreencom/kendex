@@ -180,7 +180,7 @@ To disable every capability while keeping the package installed:
 3. Set every flag false.
 4. Render with `GITHUB_STANDARD_BOT_REVIEW = "on"` if marked GitHub review files remain.
 
-Keep the table through the cleanup render. A render without it removes nothing. See [validators.md § `orphan`](validators.md#orphan) for what it reports, and [Takeover and removal](../SKILL.md#takeover-and-removal) for package removal and the armed predecessor exception.
+Keep the table through the cleanup render. A render without it removes nothing. See [validators.md § `orphan`](validators.md#orphan) for what it reports, and [Takeover and removal](../SKILL.md#takeover-and-removal) for package removal alongside an installed predecessor.
 
 ### `[bot-instructions.cadence]`
 

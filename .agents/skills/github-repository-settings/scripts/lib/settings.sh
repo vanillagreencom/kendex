@@ -44,49 +44,57 @@ unset rg_settings_script_dir
 rg_settings_nested_source=.kendex/settings.toml
 rg_settings_root_source=kendex.settings.toml
 
-# github-repository-settings supplies an owned scratch directory for a staged
-# check. Keep local-only nested settings live; a staged deletion stays absent.
-rg_settings_index_sources() { # DIR: snapshots for subsequent rg_setting calls
-  local dir="$1" file snapshot entries entry previous head status=0
+# github-repository-settings supplies an owned scratch directory. Staged
+# reads keep local-only nested settings live. Trusted reads use only HEAD.
+rg_settings_git_sources() { # DIR REPO index|committed: snapshots for rg_setting
+  local dir="$1" repo="$2" source="$3" file snapshot entries entry ref previous head status=0
   local nested="$dir/nested.toml" root="$dir/root.toml"
   [ -z "${REVIEW_GATE_SETTINGS_FILE:-}" ] || return 0
-  head="$(git rev-parse --verify -q HEAD)" || status=$?
-  if [ "$status" -gt 1 ]; then
+  head="$(git -C "$repo" rev-parse --verify -q HEAD)" || status=$?
+  if [ "$status" -gt 1 ] || { [ "$source" = committed ] && [ "$status" -ne 0 ]; }; then
     rg_message error settings-index HEAD 'Could not read the settings base.' >&2
     return 1
   fi
   for file in .kendex/settings.toml kendex.settings.toml; do
     case "$file" in .kendex/*) snapshot=$nested ;; *) snapshot=$root ;; esac
-    if ! entries="$(git ls-files --stage -- ":(top)$file")"; then
+    if [ "$source" = committed ]; then
+      ref="$head:./$file"
+      if ! entries="$(git -C "$repo" ls-tree "$head" -- "$file")"; then
+        rg_message error settings-index "$file" 'Could not read the committed settings entry.' >&2
+        return 1
+      fi
+    elif ! entries="$(git -C "$repo" ls-files --stage -- "$file")"; then
       rg_message error settings-index "$file" 'Could not read the settings index entry.' >&2
       return 1
+    else
+      ref=":./$file"
     fi
     if [ -n "$entries" ]; then
       # Git records a tracked symlink's target path as its blob, not TOML.
       # Only one regular stage-zero entry can supply a settings snapshot.
       entry="${entries%%$'\t'*}"
-      case "$entry" in
-        "100644 "*" 0"|"100755 "*" 0") ;;
+      case "$source:$entry" in
+        index:"100644 "*" 0"|index:"100755 "*" 0"|committed:"100644 blob "*|committed:"100755 blob "*) ;;
         *) entry='' ;;
       esac
       if [ "$entries" != "$entry"$'\t'"$file" ]; then
-        rg_message error settings-index-mode "$file" 'Staged settings must be a regular file.' >&2
+        rg_message error settings-index-mode "$file" 'Settings in Git must be a regular file.' >&2
         return 1
       fi
-      if ! git show ":$file" > "$snapshot"; then
-        rg_message error settings-index "$file" 'Could not read the staged settings.' >&2
+      if ! git -C "$repo" show "$ref" > "$snapshot"; then
+        rg_message error settings-index "$file" 'Could not read the settings from Git.' >&2
         return 1
       fi
-    else
+    elif [ "$source" = index ]; then
       previous=''
       if [ -n "$head" ]; then
-        if ! previous="$(git ls-tree --name-only "$head" -- "$file")"; then
+        if ! previous="$(git -C "$repo" ls-tree --name-only "$head" -- "$file")"; then
           rg_message error settings-index "$file" 'Could not read the settings base entry.' >&2
           return 1
         fi
       fi
       if [ "$file" = .kendex/settings.toml ] && [ -z "$previous" ]; then
-        nested=$file
+        nested="$repo/$file"
       else
         : > "$snapshot" || return 1
       fi

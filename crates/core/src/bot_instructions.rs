@@ -127,6 +127,10 @@ pub(crate) fn is_configuration_package(name: &str) -> bool {
     ORDER.contains(&name)
 }
 
+pub(crate) fn standalone_predecessor(name: &str) -> Option<&'static str> {
+    (name == CONFIGURATION_PACKAGE).then_some(PACKAGE)
+}
+
 /// The configuration setup one action takes among the effects it brings.
 pub struct ConfigurationSetup<'a> {
     /// The successor-most configuration package among them, the one set
@@ -209,85 +213,209 @@ pub(crate) fn commit_owner(
     Ok(configuration_owner(env, scope)?.unwrap_or_else(|| declared.clone()))
 }
 
-/// Compare bot files through a trusted package supplied for this invocation.
+/// Compare the installed standalone package's files through a trusted checker.
+pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Position>>> {
+    let scope = scope.canonical();
+    let Scope::Project { root } = &scope else {
+        return Ok(None);
+    };
+    let Some(installed) = crate::engine::installed_declaration(env, &scope, PACKAGE)? else {
+        return Ok(None);
+    };
+    let report = check_files(&scope, root, PACKAGE, &installed.root, trusted)?;
+    checked_positions(root, PACKAGE, &report)
+}
+
+pub struct Verified {
+    pub package: String,
+    pub positions: Vec<Position>,
+}
+
+/// Compare review files through a trusted copy of the selected package.
 ///
 /// The installed package supplies doctrine as data through `--spec`. Its code
 /// and its declared commands never run. The caller licenses only the supplied
 /// checker, which must sit outside the project under judgement. A clean check
 /// reports whole files from the package's own render; shared regions grant no
-/// whole-file ownership here.
-pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Position>>> {
-    let Scope::Project { root } = scope.canonical() else {
+/// whole-file ownership here. A successor's request for a standalone check
+/// uses the recorded sibling's doctrine and needs its own trusted checker.
+pub fn verify_selected(
+    env: &Env,
+    scope: &Scope,
+    trusted_standalone: Option<&Path>,
+    trusted_successor: &Path,
+) -> Result<Option<Verified>> {
+    let scope = scope.canonical();
+    let Scope::Project { root } = &scope else {
         return Ok(None);
     };
-    let Some(installed) = crate::engine::installed_declaration(env, scope, PACKAGE)? else {
+    let Some(installed) = configuration_owner(env, &scope)? else {
         return Ok(None);
+    };
+    let trusted = if installed.name == CONFIGURATION_PACKAGE {
+        Some(trusted_successor)
+    } else {
+        trusted_standalone
+    };
+    let Some(trusted) = trusted else {
+        return Ok(None);
+    };
+    let mut package = installed.name.as_str();
+    let run = |package: &str, spec: &Path, trusted: &Path| {
+        check_files(&scope, root, package, spec, trusted).map_err(|error| match error {
+            CoreError::Guard { ref check, .. } if check == package => error,
+            error => CoreError::Guard {
+                check: package.to_owned(),
+                message: error.to_string(),
+            },
+        })
+    };
+    let mut report = run(package, &installed.root, trusted)?;
+    if package == CONFIGURATION_PACKAGE
+        && report.code == 2
+        && report.stdout.is_empty()
+        && report.stderr.first().map(String::as_str)
+            == Some("github-repository-settings: legacy-checker-required=bot-instructions")
+    {
+        let trusted = trusted_standalone
+            .ok_or_else(|| verify_error(root, package, said(&report.stdout, &report.stderr)))?;
+        let sibling = installed_standalone_sibling(env, &scope, root, &installed.root)?;
+        package = PACKAGE;
+        report = run(package, &sibling, trusted)?;
+    }
+    let positions = checked_positions(root, package, &report)?;
+    Ok(positions.map(|positions| Verified {
+        package: package.to_owned(),
+        positions,
+    }))
+}
+
+fn installed_standalone_sibling(
+    env: &Env,
+    scope: &Scope,
+    root: &Path,
+    successor: &Path,
+) -> Result<PathBuf> {
+    let sibling = successor.join("..").join(PACKAGE);
+    let sibling =
+        crate::paths::canonical(&sibling).map_err(|error| CoreError::io(&sibling, error))?;
+    let installed = crate::repo_effects::recorded_roots(env, scope, PACKAGE)?;
+    if installed
+        .iter()
+        .any(|path| crate::paths::canonical(path).is_ok_and(|canonical| canonical == sibling))
+    {
+        return Ok(sibling);
+    }
+    Err(verify_error(
+        root,
+        CONFIGURATION_PACKAGE,
+        format!(
+            "{} does not match a recorded bot-instructions installation",
+            crate::paths::slashed(&sibling),
+        ),
+    ))
+}
+
+fn check_files(
+    scope: &Scope,
+    root: &Path,
+    package: &str,
+    spec: &Path,
+    trusted: &Path,
+) -> Result<crate::guard::GuardReport> {
+    let program = if package == CONFIGURATION_PACKAGE {
+        "scripts/github-repository-settings"
+    } else {
+        "scripts/bot-instructions"
     };
     let trusted =
         crate::paths::canonical(trusted).map_err(|error| CoreError::io(trusted, error))?;
-    if trusted.starts_with(&root) || root.starts_with(&trusted) {
+    if trusted.starts_with(root) || root.starts_with(&trusted) {
         return Err(verify_error(
-            &root,
+            root,
+            package,
             "the trusted package overlaps the checked project",
         ));
     }
-    let report = crate::repo_effects::run_trusted_script_program(
+    crate::repo_effects::run_trusted_script_program(
         scope,
         &trusted,
-        "scripts/bot-instructions",
+        program,
         vec![
             "check".into(),
             "--repo".into(),
             root.as_os_str().to_owned(),
             "--spec".into(),
-            installed.root.as_os_str().to_owned(),
+            spec.as_os_str().to_owned(),
             "--json".into(),
         ],
-    )?;
-    if report.code == 2
-        && report
-            .stderr
-            .first()
-            .is_some_and(|line| line.starts_with("bot-instructions: unconfigured="))
-    {
+    )
+}
+
+fn checked_positions(
+    root: &Path,
+    package: &str,
+    report: &crate::guard::GuardReport,
+) -> Result<Option<Vec<Position>>> {
+    let first_error = report.stderr.first().map(String::as_str);
+    let legacy_unconfigured = package == PACKAGE
+        && report.code == 2
+        && first_error.is_some_and(|line| line.starts_with("bot-instructions: unconfigured="));
+    let successor_unadopted = package == CONFIGURATION_PACKAGE
+        && report.code == 0
+        && report.stdout.is_empty()
+        && first_error == Some("github-repository-settings: not-adopted=unset");
+    if legacy_unconfigured || successor_unadopted {
         return Ok(None);
     }
     if report.code != 0 {
-        return Err(verify_error(&root, said(&report.stdout, &report.stderr)));
+        return Err(verify_error(
+            root,
+            package,
+            said(&report.stdout, &report.stderr),
+        ));
     }
     let checked: Checked = serde_json::from_str(&report.stdout.join("\n"))
-        .map_err(|error| verify_error(&root, format!("invalid check report: {error}")))?;
+        .map_err(|error| verify_error(root, package, format!("invalid check report: {error}")))?;
     if checked.version != 1 {
-        return Err(verify_error(&root, "unsupported check report version"));
+        return Err(verify_error(
+            root,
+            package,
+            "unsupported check report version",
+        ));
     }
     let positions = checked
         .paths
         .into_iter()
         .map(|relative| {
-            project_path(&root, &relative)
+            project_path(root, &relative)
                 .map(|path| Position {
                     path,
                     owns: Owns::File,
                 })
                 .ok_or_else(|| {
-                    verify_error(&root, "the checker reported a path outside its project")
+                    verify_error(
+                        root,
+                        package,
+                        "the checker reported a path outside its project",
+                    )
                 })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(positions))
 }
 
+fn verify_error(root: &Path, package: &str, detail: impl std::fmt::Display) -> CoreError {
+    CoreError::Guard {
+        check: package.to_owned(),
+        message: format!("verify-failed={}\n{detail}", crate::paths::slashed(root)),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct Checked {
     version: u32,
     paths: Vec<String>,
-}
-
-fn verify_error(root: &Path, detail: impl std::fmt::Display) -> CoreError {
-    CoreError::Guard {
-        check: PACKAGE.to_owned(),
-        message: format!("verify-failed={}\n{detail}", crate::paths::slashed(root)),
-    }
 }
 
 /// Re-render the selected configuration owner's outputs in this project.

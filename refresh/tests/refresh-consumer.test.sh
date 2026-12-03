@@ -4,6 +4,8 @@
 # Held-render rows use a
 # real kendex, an isolated HOME and a local catalog.
 # Inputs: skills/github/, skills/github-repository-settings/scripts/,
+# skills/bot-instructions/scripts/, skills/bot-instructions/SKILL.md,
+# skills/bot-instructions/schemas/renders.md, skills/harness-ci/SKILL.md,
 # skills/github-repository-settings/SKILL.md, skills/github-repository-settings/schemas/renders.md,
 # skills/github-repository-settings/schemas/repo-toml.md,
 # skills/github-repository-settings/tests/lib/.
@@ -2965,6 +2967,112 @@ fi
 REAL_KENDEX_SH
   file_edit "$TMP/bin" kendex 1 '@REAL_KENDEX@' "s|@REAL_KENDEX@|$REAL_KENDEX|"
   REAL_MANIFEST_SCHEMA="$(real_manifest_schema)"
+  for mode in on off dependency migrated; do
+    real_refresh_fixture "review-mode-$mode"
+    file_edit "$repo" .agents/skills/probe/SKILL.md 1 '^Hand edit\.$' '/^Hand edit\.$/d'
+    # The generic sandbox vendors review-gate by hand. This fixture lets the
+    # real CLI install the dependency from its own catalog.
+    rm -rf -- "${repo:?}/.agents/skills/review-gate"
+    review_catalog="$real_root/git/owner/catalog"
+    for package in bot-instructions github-repository-settings; do
+      cp -R "$SKILLS_DIR/$package" "$review_catalog/skills/$package"
+    done
+    for package in reviewer review-gate; do
+      mkdir -p "$review_catalog/skills/$package"
+      printf '%s\n' '---' "name: $package" 'description: fixture dependency' '---' >"$review_catalog/skills/$package/SKILL.md"
+    done
+    file_edit "$review_catalog" skills/github-repository-settings/SKILL.md 1 '^### rounds$' \
+      's/^### rounds$/### rounds\n\nSuccessor fixture doctrine./'
+    printf '\n%s\n' "$bot_table" >>"$repo/kendex.toml"
+    if [ "$mode" = on ] || [ "$mode" = off ]; then
+      printf '[skills.bot-instructions]\nsource = "cat"\n' >>"$repo/kendex.toml"
+    fi
+    if [ "$mode" = dependency ]; then
+      # Exercise the shipped dependency list through the real engine. The
+      # fixture classifier keeps the publication inputs the same as other rows.
+      cp -R "$SKILLS_DIR/harness-ci" "$review_catalog/skills/harness-ci"
+      cp "$TMP/stub-change-class" "$review_catalog/skills/harness-ci/scripts/change-class"
+      rm -rf -- "${repo:?}/.agents/skills/harness-ci" "$repo/.agents/skills/change-scope"
+      for package in change-scope commit-guards; do
+        mkdir -p "$review_catalog/skills/$package"
+        printf '%s\n' '---' "name: $package" 'description: fixture dependency' '---' >"$review_catalog/skills/$package/SKILL.md"
+      done
+      printf '[skills.harness-ci]\nsource = "cat"\n' >>"$repo/kendex.toml"
+      : >"$repo/kendex.settings.toml"
+    elif [ "$mode" = migrated ]; then
+      file_edit "$review_catalog" skills/probe/SKILL.md 1 '^description: fixture skill$' \
+        's/^description: fixture skill$/description: fixture skill\ndependencies:\n  required: [github-repository-settings, bot-instructions]/'
+      : >"$repo/kendex.settings.toml"
+    else
+      printf '[skills.github-repository-settings]\nsource = "cat"\n' >>"$repo/kendex.toml"
+      printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "%s"\n' "$mode" >"$repo/kendex.settings.toml"
+    fi
+    commit "$review_catalog"
+    printf '# fixture\n\n## Code Review Rules\n\n' >"$repo/AGENTS.md"
+    (cd -- "$repo" && env -i PATH="$PATH" HOME="$real_root/home" KENDEX_REAL_HOME=1 \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+      KENDEX_GIT_BASE="file://$real_root/git" KENDEX_UI=plain "$REAL_KENDEX" refresh --scope project --yes --leave) || exit 1
+    if [ "$mode" = dependency ] && [ ! -x "$repo/.agents/skills/bot-instructions/scripts/bot-instructions" ]; then
+      bad 'harness-ci installs the standalone checker with review mode unset' ''
+      continue
+    fi
+    adopt_status=0
+    "$repo/.agents/skills/bot-instructions/scripts/bot-instructions" adopt --repo "$repo" \
+      >"$real_root/adopt-review" 2>&1 || adopt_status=$?
+    [ "$adopt_status" -le 1 ] || { cat "$real_root/adopt-review" >&2; exit 1; }
+    "$repo/.agents/skills/bot-instructions/scripts/bot-instructions" render --repo "$repo" \
+      >"$real_root/seed-review" 2>&1 || { cat "$real_root/seed-review" >&2; exit 1; }
+    cp "$repo/.github/instructions/code-review.md" "$real_root/before-doctrine"
+    # A changed summary forces a refresh even when the legacy mode remains.
+    file_edit "$repo" kendex.toml 1 '^summary = "A fixture repository\."' \
+      's/A fixture repository\./Current fixture summary./'
+    if [ "$mode" = migrated ]; then
+      # Commit the legacy output mode while the predecessor is still installed.
+      printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n' >"$repo/kendex.settings.toml"
+      commit "$repo"
+      git -C "$repo" cat-file -e HEAD:.agents/skills/bot-instructions/SKILL.md
+      file_edit "$review_catalog" skills/probe/SKILL.md 1 'github-repository-settings, bot-instructions' \
+        's/github-repository-settings, bot-instructions/github-repository-settings/'
+      commit "$review_catalog"
+    fi
+    publish_real_fixture
+    run_real_refresh
+    review_ref=refs/heads/kendex/refresh
+    if [ "$RC" -eq 0 ] && [ -s "$TMP/state/creates" ] &&
+      [ ! -e "$repo/.git/kendex/armed/bot-instructions/-record" ] &&
+      [ ! -e "$repo/.git/kendex/armed/github-repository-settings/-record" ] &&
+      git --git-dir="$real_root/remote" show "$review_ref:AGENTS.md" >"$real_root/review-agents" &&
+      git --git-dir="$real_root/remote" show "$review_ref:.github/instructions/code-review.md" >"$real_root/review-doctrine"; then
+      case "$mode" in
+        on) if grep -qF 'Successor fixture doctrine.' "$real_root/review-doctrine" &&
+              grep -qF '.github/instructions/code-review.md' "$real_root/review-agents"; then
+              ok 'one-run refresh with both packages installs successor full output without arming'; continue
+            fi ;;
+        off) if cmp -s "$real_root/before-doctrine" "$real_root/review-doctrine" &&
+               grep -qF 'github-repository-settings/SKILL.md#doctrine' "$real_root/review-agents"; then
+               ok 'one-run refresh with both packages updates the successor local region without arming'; continue
+             fi ;;
+        dependency)
+          candidate="$real_root/pushed-review"
+          if head="$(git --git-dir="$real_root/remote" rev-parse "$review_ref")" &&
+              git -C "$repo" worktree add -q --detach "$candidate" "$head" &&
+              check_out="$("$candidate/.agents/skills/github-repository-settings/scripts/github-repository-settings" \
+                check --repo "$candidate" --staged --json)" &&
+              jq -e '.version == 1 and (.paths | contains([".github/copilot-instructions.md", ".github/instructions/code-review.md"]))' \
+                <<<"$check_out" >/dev/null &&
+              grep -qF 'Current fixture summary.' "$candidate/.github/copilot-instructions.md" &&
+              ! grep -qF 'Successor fixture doctrine.' "$real_root/review-doctrine"; then
+            ok 'one-run refresh checks whole review files with harness-ci dependencies and review mode unset'
+            continue
+          fi ;;
+        migrated) if ! git --git-dir="$real_root/remote" cat-file -e "$review_ref:.agents/skills/bot-instructions/SKILL.md" 2>/dev/null &&
+                    grep -qF 'Successor fixture doctrine.' "$real_root/review-doctrine"; then
+                    ok 'one-run refresh uses the committed full mode after the standalone dependency leaves'; continue
+                  fi ;;
+      esac
+    fi
+    bad "one-run review render mode=$mode" "$OUT"
+  done
   # Live rows test engine migration. Legacy refusal rows reach the shell fallback
   # with the same byte assertion for its passing baselines and runner controls.
   for row in previous older unsupported newer missing current source-catalog legacy-previous legacy-source-catalog step-control distance-control table-control manifest-control; do
