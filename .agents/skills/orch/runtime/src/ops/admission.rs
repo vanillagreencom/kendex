@@ -2583,29 +2583,15 @@ pub(super) fn judge_launch<'a>(
             ..*a
         };
         let common = bound(path, &a, checkout, host)?;
-        if tracker == Some("linear")
-            && a.heartbeat.is_none()
-            && let Some(decision) = a.triage_decisions.and_then(|rows| rows.get(a.item))
-            && !decision.is_null()
-        {
-            let uuid = decision["uuid"].as_str();
+        if tracker == Some("linear") && a.heartbeat.is_none() {
             let unreadable = |cause| Error::TouchedUnreadable {
                 item: a.item.to_owned(),
                 read: "triage-decision",
                 cause,
             };
-            if let Some(TriageLaunch::Approved {
-                ask, answer, body, ..
-            }) = triage_launch(a.triage_decisions, a.item, uuid, a.repo).map_err(unreadable)?
+            if let Some(approved) =
+                approved_relaunch_scope(a.triage_decisions, a.item, a.repo).map_err(unreadable)?
             {
-                let approved = ApprovedBrief {
-                    uuid: uuid
-                        .expect("the recorded decision supplied its UUID")
-                        .to_owned(),
-                    ask,
-                    answer,
-                    body,
-                };
                 let brief = a
                     .brief_file
                     .map(std::fs::read_to_string)
@@ -4060,7 +4046,7 @@ enum TriageLaunch {
 
 /// The approved body travels in the fleet-generated launch brief so the
 /// lane and its delegate use the same body that supplied admitted paths.
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ApprovedBrief {
     uuid: String,
@@ -4069,11 +4055,13 @@ struct ApprovedBrief {
     body: String,
 }
 
+const APPROVED_TRIAGE_SCOPE: &str = "Approved Triage scope: ";
+
 impl ApprovedBrief {
     fn in_brief(&self, brief: &str) -> bool {
         let mut scopes = brief
             .lines()
-            .filter_map(|line| line.strip_prefix("Approved Triage scope: "));
+            .filter_map(|line| line.strip_prefix(APPROVED_TRIAGE_SCOPE));
         scopes
             .next()
             .and_then(|scope| serde_json::from_str::<Self>(scope).ok())
@@ -4081,6 +4069,53 @@ impl ApprovedBrief {
             == Some(self)
             && scopes.next().is_none()
     }
+}
+
+/// A recovery keeps the admitted lane's item and repository. Use the same
+/// fleet binding to prepare its brief and to judge the locked relaunch.
+fn approved_relaunch_scope(
+    decisions: Option<&Value>,
+    item: &str,
+    repo: Option<&str>,
+) -> std::result::Result<Option<ApprovedBrief>, ReadFailure> {
+    let uuid = decisions
+        .and_then(|rows| rows.get(item))
+        .and_then(|decision| decision["uuid"].as_str());
+    match triage_launch(decisions, item, uuid, repo)? {
+        Some(TriageLaunch::Approved {
+            ask, answer, body, ..
+        }) => Ok(Some(ApprovedBrief {
+            uuid: uuid
+                .expect("the approved decision supplied its UUID")
+                .to_owned(),
+            ask,
+            answer,
+            body,
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// Compose the scope before recovery can prepare the predecessor's close.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the relaunch composer reads the same fleet record as locked admission before preparing a close"
+)]
+pub(crate) fn bind_relaunch_brief(
+    fleet: &Path,
+    item: &str,
+    repo: Option<&str>,
+    brief: String,
+) -> std::result::Result<String, ReadFailure> {
+    let snapshot = state::load(fleet)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "triage-fleet-record-missing".to_owned())?;
+    let Some(approved) = approved_relaunch_scope(snapshot.doc.get("triage_decisions"), item, repo)?
+    else {
+        return Ok(brief);
+    };
+    let scope = serde_json::to_string(&approved).map_err(|error| error.to_string())?;
+    Ok(format!("{brief}\n{APPROVED_TRIAGE_SCOPE}{scope}\n"))
 }
 
 #[allow(

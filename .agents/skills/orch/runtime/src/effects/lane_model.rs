@@ -152,6 +152,7 @@ fn recover(
             ground: RecoveryReason::ModelSwitch,
         },
         &settings.state_dir,
+        path,
     )
     .map_err(|cause| unprepared(&cause))?;
     let mark = |mark: Mark| {

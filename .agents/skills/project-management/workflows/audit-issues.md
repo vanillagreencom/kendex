@@ -420,7 +420,7 @@ Order per issue: relations first, then priority and labels, then project/state, 
   ```
 
   Omit `--project` for `project_needed`. If the issue is already in Backlog, first verify the saved fields and resume only the recorded Todo positioning if owed. If it is already in the intended Todo state, verify the saved effects without rewriting it. A mismatch after it left Triage waits for reconciliation. A failed or unread write remains pending through the heartbeat resume route.
-- **Decline.** Check the kept item's live identity and state if this is a duplicate. Post the recorded reason using `linear.sh comments create [ID] --body-file [FILE]`, then set Canceled. Bind the comment to this decision by its author ID and a unique marker. On replay, complete the cancellation only if the reason comment is confirmed and the issue still stands in Triage. If Canceled already stands, verify both effects.
+- **Decline.** Check the kept item's live identity and state if this is a duplicate. Post the recorded reason using `linear.sh comments create [ID] --body-file [FILE]`. Use § 7.5's actor-aware read to confirm the reason comment's ID, author and unique decision marker before setting Canceled. On replay, complete the cancellation only if the reason comment is confirmed and the issue still stands in Triage. If Canceled already stands, verify both effects.
 - Apply § 7.5. Return the verified effects or name each outstanding operation. Never file a new issue or write the comparison set from a Triage disposition.
 
 A Linear create:
@@ -581,7 +581,9 @@ GitHub, per issue:
 gh issue view [N] --repo [OWNER/REPO] --json number,title,body,labels,state,url
 ```
 
-For Triage compare the live UUID, destination state, project, complete label set and priority against the bound acceptance. When Todo was owed, also confirm its saved sort order. For a decline, confirm Canceled and re-read the exact bound reason comment with `linear.sh comments list [ID] --format=safe`. Report failed or mismatched reads in § 8 and keep the durable decision pending. Count only outcomes verified here.
+For Triage compare the live UUID, destination state, project, complete label set and priority against the bound acceptance. When Todo was owed, also confirm its saved sort order. For a decline, confirm Canceled and the bound reason comment.
+
+Read Triage reason and Location comments with `linear.sh comments bulk-list [ID] --format=safe`. In the list keyed by the requested issue, match the exact comment ID and decision marker. For an app write, match `bot_actor_id` to the bound credential's author ID. For a human write, require explicit null in `bot_actor_id` and match `user_id`. Verify the expected reason or Location. Report failed reads, missing actor provenance or mismatches in § 8 and keep the durable decision pending. Count only outcomes verified here.
 
 ---
 

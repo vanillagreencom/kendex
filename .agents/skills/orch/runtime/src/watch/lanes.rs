@@ -87,6 +87,7 @@ use crate::effects::relaunch::{Close as RecordClose, Relaunch as RecordRelaunch}
 use crate::effects::start_brief;
 use crate::mailbox::Refusal;
 use crate::marker;
+use crate::ops::admission::bind_relaunch_brief;
 use crate::ops::lane::RecoveryReason;
 use crate::ops::wall::{self, RecordWallPauses, WallObservation, WallReading};
 use crate::ops::{CLOUD_KIND, admit_launch_key};
@@ -3469,6 +3470,7 @@ fn relaunch_request(
             ground,
         },
         pass.state_dir,
+        pass.fleet_path,
     )?;
     Ok(Recovery {
         cwd,
@@ -3644,7 +3646,8 @@ pub(crate) struct Composed {
 /// keeps the record's pair and would refuse once the close had retired the
 /// predecessor), whose checkout is gone, or whose provider is spelled
 /// relative to nothing, refuses before anything is stopped. `Err` is the
-/// cause word.
+/// cause word. An approved Triage mirror's bound scope is read and rendered
+/// before the close request is written.
 #[allow(
     clippy::disallowed_methods,
     reason = "a relaunch's request and brief files, beside the state, written before the detached relaunch starts"
@@ -3654,6 +3657,7 @@ pub(crate) fn compose_relaunch(
     harness: Harness,
     how: &Composition,
     state_dir: &Path,
+    fleet_path: &Path,
 ) -> Result<Composed, String> {
     if is_reading_lane(&lane.item) {
         return Err("reading-lane".to_owned());
@@ -3689,12 +3693,18 @@ pub(crate) fn compose_relaunch(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let permission = recorded_permission(lane);
+    let brief_text = (how.brief)(lane, harness)?;
+    let brief_text = if tracker == Some("linear") {
+        bind_relaunch_brief(fleet_path, &lane.item, lane.repo.as_deref(), brief_text)?
+    } else {
+        brief_text
+    };
     let stem = state_dir
         .join(format!("{}-{}", how.stem, lane.item))
         .display()
         .to_string();
     let brief = PathBuf::from(format!("{stem}.md"));
-    std::fs::write(&brief, (how.brief)(lane, harness)?)
+    std::fs::write(&brief, brief_text)
         .map_err(|e| format!("brief-unwritten path={} cause={e}", brief.display()))?;
     let close = PathBuf::from(format!("{stem}.close.json"));
     let retire = json!({
