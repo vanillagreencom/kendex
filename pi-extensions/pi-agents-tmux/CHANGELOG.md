@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 3.5.3
+
+- Stopping the Pi process closes its delegated tmux panes, including a pane the tmux server opened before the client timed out. Reloading Pi or switching sessions keeps delegated panes running.
+
 ### 3.5.2
 
 - Pi pane agents inherit their lane's `ORCH_STATE_DIR`. Agents in linked worktrees can write hand-over receipts to the lane's workflow state without passing `--state-dir`.

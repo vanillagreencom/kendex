@@ -75,6 +75,7 @@ import {
 export interface ExecCaptureOptions { cwd?: string; timeoutMs?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; input?: string }
 type ExecCaptureResult = { code: number; stdout: string; stderr: string; error?: unknown; interruption?: "timeout" | "aborted" };
 type ExecCaptureFn = (command: string, args: string[], options?: ExecCaptureOptions) => Promise<ExecCaptureResult>;
+const COMMAND_CAPTURE_LIMIT = 1024 * 1024;
 let resolvedPiBridgeCommand: string | undefined;
 let latestPiBridgeLookup = 0;
 let latestSettledPiBridgeLookup = 0;
@@ -140,8 +141,8 @@ async function defaultExecCapture(command: string, args: string[], options: Exec
 		signal?.addEventListener("abort", abort, { once: true });
 		if (signal?.aborted) abort();
 		// Bridge and tmux output is diagnostic data, not an unbounded stream.
-		proc.stdout?.on("data", (data) => { stdout = (stdout + data.toString()).slice(-1024 * 1024); });
-		proc.stderr?.on("data", (data) => { stderr = (stderr + data.toString()).slice(-1024 * 1024); });
+		proc.stdout?.on("data", (data) => { stdout = (stdout + data.toString()).slice(-COMMAND_CAPTURE_LIMIT); });
+		proc.stderr?.on("data", (data) => { stderr = (stderr + data.toString()).slice(-COMMAND_CAPTURE_LIMIT); });
 		proc.on("close", (code) => finish(code ?? 1, inputError));
 		proc.on("error", (error) => finish(1, error));
 		proc.stdin?.on("error", (error) => { inputError = error; });
@@ -185,8 +186,164 @@ export async function probeTmux(): Promise<TmuxReach> {
 
 async function killPane(paneId: string): Promise<void> {
 	childSignal()?.throwIfAborted();
+	const owner = paneOwner();
+	const launch = owner && [...owner.launches].find((candidate) => candidate.pane?.id === paneId);
 	const result = await tmux(["kill-pane", "-t", paneId]);
 	if (result.code !== 0) throw new Error(`Failed to kill tmux pane ${paneId}: ${result.stderr || result.stdout}`);
+	if (owner && launch && !owner.cancel.signal.aborted) await discardPaneLaunch(owner, launch);
+}
+
+type OwnedPane = { id: string; serverPid: string; pid: string };
+type PaneLaunch = { directory: string; revoked: boolean; pane?: OwnedPane };
+type PaneOwner = {
+	pending: Set<Promise<string>>;
+	launches: Set<PaneLaunch>;
+	cancel: AbortController;
+	shutdown?: Promise<void>;
+};
+// Pi reloads the extension module while keeping its process and panes.
+const PANE_OWNER = Symbol.for("kendex.pi-agents-tmux.pane-owner.v1");
+const processOwners = globalThis as typeof globalThis & { [PANE_OWNER]?: PaneOwner };
+const PANE_IDENTITY_FORMAT = "#{pane_id}|#{pid}|#{pane_pid}";
+const PANE_LAUNCH_DIR_ENV = "PI_SUBAGENT_PANE_LAUNCH_DIR";
+
+function paneOwner(): PaneOwner | undefined {
+	return processOwners[PANE_OWNER];
+}
+
+function readPaneIdentity(line: string): OwnedPane | undefined {
+	const identity = /^(%\d+)\|([1-9]\d*)\|([1-9]\d*)$/.exec(line);
+	if (!identity) return undefined;
+	const [, id, serverPid, pid] = identity;
+	return { id, serverPid, pid };
+}
+
+// agent-runtime process stop gives Pi ten seconds before SIGKILL. A split
+// receipt and the parallel pane stops each leave two seconds for the
+// command and up to two more for its termination, leaving time for Pi.
+const PANE_STOP_STEP_MS = 2_000;
+
+export function startPaneOwner(): void {
+	processOwners[PANE_OWNER] ??= { pending: new Set(), launches: new Set(), cancel: new AbortController() };
+}
+
+async function revokePaneLaunch(launch: PaneLaunch): Promise<void> {
+	if (!launch.revoked) {
+		const revoked = `${launch.directory}.revoked`;
+		await fs.promises.rename(launch.directory, revoked);
+		launch.directory = revoked;
+		launch.revoked = true;
+	}
+	if (launch.pane) return;
+	const receipt = await fs.promises.readFile(path.join(launch.directory, "receipt"), "utf8").catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		throw error;
+	});
+	if (receipt === undefined) return;
+	const pane = receipt.endsWith("\n") ? readPaneIdentity(receipt.trimEnd()) : undefined;
+	if (!pane) throw new Error("Invalid launcher pane receipt");
+	launch.pane = pane;
+}
+
+async function discardPaneLaunch(owner: PaneOwner, launch: PaneLaunch): Promise<void> {
+	if (!owner.launches.delete(launch)) return;
+	try {
+		await fs.promises.rm(launch.directory, { recursive: true, force: true });
+	} catch (error) {
+		console.warn(`pi-agents-tmux pane-receipt-remove-failed ${String(error)}`);
+	}
+}
+
+async function splitOwnedPane(owner: PaneOwner, args: string[], launcherFile: string): Promise<string> {
+	const cancelled = childSignal();
+	cancelled?.throwIfAborted();
+	owner.cancel.signal.throwIfAborted();
+	const split = (async () => {
+		const launchers = await fs.promises.realpath(path.dirname(launcherFile));
+		const directory = await fs.promises.mkdtemp(path.join(launchers, ".pane-"));
+		const launch: PaneLaunch = { directory, revoked: false };
+		owner.launches.add(launch);
+		try {
+			const signal = AbortSignal.any([owner.cancel.signal, AbortSignal.timeout(PANE_STOP_STEP_MS), ...(cancelled ? [cancelled] : [])]);
+			signal.throwIfAborted();
+			const result = await execCaptureImpl("tmux", [...args, "-e", `${PANE_LAUNCH_DIR_ENV}=${directory}`, "bash", launcherFile], { signal });
+			// tmux can print a complete receipt before an after-split-window hook
+			// delays the client. Keep it even when that client is interrupted.
+			const complete = result.stdout.endsWith("\n") || (result.code === 0 && !result.error);
+			launch.pane = complete ? readPaneIdentity(result.stdout.trim()) : undefined;
+			if (result.error) throw result.error;
+			if (result.code !== 0) throw new Error(result.stderr || result.stdout);
+			signal.throwIfAborted();
+			if (!launch.pane) throw new Error("tmux did not return the new pane's identity");
+			return launch.pane.id;
+		} catch (error) {
+			try {
+				// The launcher verifies the receipt through the original path before
+				// exec. Revocation seals any receipt and prevents late startup.
+				await revokePaneLaunch(launch);
+				if (!launch.pane) await discardPaneLaunch(owner, launch);
+			} catch (cause) {
+				console.warn(`pi-agents-tmux pane-launch-revoke-failed ${String(cause)}`);
+			}
+			throw error;
+		}
+	})();
+	owner.pending.add(split);
+	try {
+		return await split;
+	} finally {
+		owner.pending.delete(split);
+	}
+}
+
+export async function stopPaneOwner(): Promise<void> {
+	const owner = paneOwner();
+	if (!owner) return;
+	owner.shutdown ??= closeOwnedPanes(owner);
+	await owner.shutdown;
+	if (paneOwner() === owner) delete processOwners[PANE_OWNER];
+}
+
+async function closeOwnedPanes(owner: PaneOwner): Promise<void> {
+	owner.cancel.abort();
+	await Promise.allSettled(owner.pending);
+	await Promise.all([...owner.launches].map(async (launch) => {
+		try {
+			await revokePaneLaunch(launch);
+		} catch (error) {
+			console.warn(`pi-agents-tmux pane-launch-revoke-failed ${String(error)}`);
+		}
+		if (launch.pane) await closeOwnedPane(launch.pane);
+		if (launch.revoked) await discardPaneLaunch(owner, launch);
+	}));
+}
+
+async function closeOwnedPane({ id, serverPid, pid }: OwnedPane): Promise<void> {
+	const signal = AbortSignal.timeout(PANE_STOP_STEP_MS);
+	try {
+		// tmux tests the server and process identity in the same command
+		// that kills the pane. A replacement in this slot stays alive.
+		const result = await execCaptureImpl("tmux", [
+			"if-shell", "-F", "-t", id,
+			`#{&&:#{==:#{pid},${serverPid}},#{==:#{pane_pid},${pid}}}`,
+			`kill-pane -t ${id} ; display-message -p ${id}`,
+		], { signal });
+		if (result.error) throw result.error;
+		if (result.code !== 0) throw new Error(result.stderr || result.stdout);
+		if (result.stdout.trim() !== id) return;
+		for (;;) {
+			try {
+				process.kill(Number(pid), 0);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+				throw error;
+			}
+			signal.throwIfAborted();
+			await delay(25);
+		}
+	} catch (error) {
+		console.warn(`pi-agents-tmux shutdown-pane-failed pane=${id} ${String(error)}`);
+	}
 }
 
 async function ensureTmux(): Promise<void> {
@@ -336,10 +493,30 @@ async function processHasAncestor(pid: number, ancestorPid: number): Promise<boo
 	return false;
 }
 
-async function paneContainingProcess(pid: number): Promise<string | undefined> {
+async function paneContainingProcess(pid: number, owner?: PaneOwner): Promise<string | undefined> {
+	const opened = owner ? [...owner.launches].filter((launch) => launch.pane !== undefined) : [];
+	const tracksPanes = opened.length > 0;
+	const format = tracksPanes ? PANE_IDENTITY_FORMAT : "#{pane_id}\t#{pane_pid}";
 	// tmux -u preserves the field separator even for a non-UTF-8 locale.
-	const result = await tmux(["-u", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}"]);
+	const result = await tmux(["-u", "list-panes", "-a", "-F", format]);
 	if (result.code !== 0) return undefined;
+	if (owner && tracksPanes) {
+		const rows = result.stdout.trimEnd().split(/\r?\n/).map(readPaneIdentity);
+		const serverPid = rows[0]?.serverPid;
+		// Never prune from a partial listing or from a listing for a different server.
+		if (result.stdout.length < COMMAND_CAPTURE_LIMIT && result.stdout.endsWith("\n")
+			&& serverPid && rows.every((row) => row?.serverPid === serverPid)) {
+			const live = new Map(rows.flatMap((row) => row ? [[row.id, row.pid] as const] : []));
+			if (!owner.cancel.signal.aborted) {
+				await Promise.all(opened.filter(({ pane }) => pane?.serverPid === serverPid && live.get(pane.id) !== pane.pid)
+					.map((launch) => discardPaneLaunch(owner, launch)));
+			}
+		}
+		for (const row of rows) {
+			if (row && await processHasAncestor(pid, Number(row.pid))) return row.id;
+		}
+		return undefined;
+	}
 	for (const line of result.stdout.split(/\r?\n/)) {
 		const [paneId, panePidText] = line.split("\t");
 		const panePid = Number.parseInt(panePidText ?? "", 10);
@@ -349,9 +526,9 @@ async function paneContainingProcess(pid: number): Promise<string | undefined> {
 	return undefined;
 }
 
-async function getPrimaryPaneId(): Promise<string> {
+async function getPrimaryPaneId(owner?: PaneOwner): Promise<string> {
 	// TMUX_PANE can be stale; prefer the pane whose subtree contains us.
-	const currentPane = await paneContainingProcess(process.pid);
+	const currentPane = await paneContainingProcess(process.pid, owner);
 	if (currentPane && (await paneExists(currentPane))) return currentPane;
 	if (process.env.TMUX_PANE && (await paneExists(process.env.TMUX_PANE))) return process.env.TMUX_PANE;
 	const result = await tmux(["display-message", "-p", "#{pane_id}"]);
@@ -887,6 +1064,19 @@ if [ -z "\${OP_SERVICE_ACCOUNT_TOKEN:-}" ] && [ -r "/run/user/\$(id -u)/op-servi
     [ -n "\$__op_tok" ] && export OP_SERVICE_ACCOUNT_TOKEN="\$__op_tok"
     unset __op_tok
 fi
+# Publish the original pane process before starting Pi. A revoked directory
+# cannot authorize a launch after its tmux client has returned.
+if [ -n "\${${PANE_LAUNCH_DIR_ENV}:-}" ]; then
+    launch_dir="\${${PANE_LAUNCH_DIR_ENV}}"
+    unset ${PANE_LAUNCH_DIR_ENV}
+    tmux_prefix="\${TMUX%,*}"
+    pane_identity="\${TMUX_PANE:?}|\${tmux_prefix##*,}|$$"
+    pending="$launch_dir/receipt.$$"
+    (umask 077; set -o noclobber; printf '%s\\n' "$pane_identity" > "$pending")
+    ln "$pending" "$launch_dir/receipt"
+    IFS= read -r published < "$launch_dir/receipt"
+    [ "$published" = "$pane_identity" ]
+fi
 exec ${command}
 `;
 	await atomicWriteFile(launcherFile, script, 0o700);
@@ -904,6 +1094,7 @@ export async function ensurePersistentPane(
 	activeTools?: string[],
 	modelRegistry?: AgentModelRegistry,
 ): Promise<PaneRegistryEntry> {
+	const owner = paneOwner();
 	await ensureTmux();
 
 	let entry: PaneRegistryEntry | undefined;
@@ -927,7 +1118,7 @@ export async function ensurePersistentPane(
 		const selectedEffort = selectedEffortForAgent(agent, selectedModelForAgent(agent, parentModel, cwd), selectedThinking);
 		const paths = await writeLauncher(runtimeRoot, parentSessionId, cwd, agent, selectedModel, selectedEffort, activeTools);
 		const windowName = `agent:${agent.name}`;
-		primaryPaneId = await getPrimaryPaneId();
+		primaryPaneId = await getPrimaryPaneId(owner);
 		layoutGroup = nextLayoutGroup(registry);
 		const groupEntries = groupedPaneEntries(registry).get(layoutGroup) ?? [];
 		const splitHorizontally = groupEntries.length === 0;
@@ -936,13 +1127,13 @@ export async function ensurePersistentPane(
 		// Pass the lane's state directory across the tmux session boundary. tmux treats a trailing semicolon as a command separator.
 		const orchStateDir = process.env.ORCH_STATE_DIR;
 		const paneStateDir = orchStateDir?.endsWith(";") ? `${orchStateDir.slice(0, -1)}\\;` : orchStateDir;
-		const result = await tmux([
+		const args = [
 			"split-window",
 			splitHorizontally ? "-h" : "-v",
 			"-d",
 			"-P",
 			"-F",
-			"#{pane_id}",
+			owner ? PANE_IDENTITY_FORMAT : "#{pane_id}",
 			"-p",
 			splitPercent,
 			"-t",
@@ -950,11 +1141,19 @@ export async function ensurePersistentPane(
 			"-c",
 			cwd,
 			...(paneStateDir === undefined ? [] : ["-e", `ORCH_STATE_DIR=${paneStateDir}`]),
-			"bash",
-			paths.launcherFile,
-		]);
-		if (result.code !== 0) throw new Error(`Failed to launch tmux pane for ${agent.name}: ${result.stderr || result.stdout}`.trim());
-		const paneId = result.stdout.trim();
+		];
+		let paneId: string;
+		try {
+			if (owner) {
+				paneId = await splitOwnedPane(owner, args, paths.launcherFile);
+			} else {
+				const result = await tmux([...args, "bash", paths.launcherFile]);
+				if (result.code !== 0) throw new Error(result.stderr || result.stdout);
+				paneId = result.stdout.trim();
+			}
+		} catch (error) {
+			throw new Error(`Failed to launch tmux pane for ${agent.name}: ${String(error)}`, { cause: error });
+		}
 		await tmux(["select-pane", "-t", paneId, "-T", windowName]);
 		await tmux(["set-window-option", "-t", paneId, "pane-border-status", "top"]);
 		await tmux([

@@ -180,7 +180,7 @@ test("command capture bounds each retained output stream", async () => {
 			assert.equal(result[stream].length, 1024 * 1024, "retained command output must be bounded");
 		};
 		await bounded(execCapture);
-		const mutant = await importRuntimeCopy("pane.ts", `${stream} = (${stream} + data.toString()).slice(-1024 * 1024);`, `${stream} = (${stream} + data.toString());`) as typeof import("../extensions/subagent/pane.js");
+		const mutant = await importRuntimeCopy("pane.ts", `${stream} = (${stream} + data.toString()).slice(-COMMAND_CAPTURE_LIMIT);`, `${stream} = (${stream} + data.toString());`) as typeof import("../extensions/subagent/pane.js");
 		await assert.rejects(bounded(mutant.execCapture), /retained command output must be bounded/);
 	}
 });

@@ -89,6 +89,8 @@ import {
 	runPersistentPaneAgent,
 	setCurrentTmuxPaneTitle,
 	drainCurrentTmuxPaneTitle,
+	startPaneOwner,
+	stopPaneOwner,
 	tmux,
 	hasSavedPaneSession,
 } from "./pane.js";
@@ -1394,6 +1396,7 @@ export default function (pi: ExtensionAPI) {
 
 		const runtimeRoot = runtimeDirForContext(ctx);
 		retryMarkerRuntimeRoot = runtimeRoot;
+		startPaneOwner();
 		// Transcripts and saved full outputs follow the lane retention rule. The
 		// session that owns the runtime root is the one writer of each lane's
 		// record: it records every lane here, before a child agent sharing the
@@ -1655,7 +1658,7 @@ export default function (pi: ExtensionAPI) {
 
 	registerSettledHandler(pi, handleChildSettled);
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event) => {
 		resetModelWarning();
 		// Every poller stops before the first await: a tick during a stalled
 		// drain could otherwise claim and deliver work after shutdown began.
@@ -1667,6 +1670,7 @@ export default function (pi: ExtensionAPI) {
 		completionPoller = undefined;
 		childInboxPoller = undefined;
 		runtimeLaneRefresh = undefined;
+		if (event.reason === "quit") await stopPaneOwner();
 		await drainCurrentTmuxPaneTitle();
 		await drainSessionPersistences();
 		if (dashboardCtx) setMiniDashboardWidget(dashboardCtx, SUBAGENT_WIDGET_KEY, MINI_DASHBOARD_RANK.AGENTS, undefined);
