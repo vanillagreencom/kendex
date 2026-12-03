@@ -1137,16 +1137,30 @@ enum StateOp {
         #[arg(long, requires = "start_controller_pane")]
         socket: Option<String>,
     },
-    /// An item's close-out: every entry of the state directory named for
-    /// the item leaves but its mailbox and its record's lock file, after one
-    /// archive of them, the mailbox and each standing `--archive` path, which
-    /// the caller removes after. With no fleet state the directory's
-    /// retention runs too, since no watch runs it there.
+    /// Close out an item. In a worker, record the launch's attempt identity
+    /// along with the verified pull request supplied by --merged.
+    /// A confined lane stamps its live state or writes its verified receipt.
+    /// Elsewhere, archive and remove the item's state while keeping its
+    /// mailbox, record lock and close-out receipt. With no fleet state,
+    /// the directory's retention runs here.
     Remove {
         #[arg(long)]
         item: String,
         #[arg(long)]
         archive: Vec<PathBuf>,
+        /// The verified merge, as OWNER/REPO#NUMBER.
+        #[arg(long)]
+        merged: Option<String>,
+    },
+    /// Select the single merged pull request on a close-out handoff's branch.
+    CloseOutDelivery {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        branch: String,
+        /// All PR numbers from the handoff's merged list.
+        #[arg(required = true)]
+        pulls: Vec<u64>,
     },
     /// Create a state file with the init object, refusing a standing file.
     Init {
@@ -3418,6 +3432,7 @@ fn remove_item(
     archive: &[PathBuf],
     locking: Locking,
     now: u64,
+    close: orch_runtime::archive::CloseOutDelivery,
 ) -> Result<serde_json::Value> {
     let project = &settings.roots.project;
     let cwd = std::env::current_dir()
@@ -3436,7 +3451,7 @@ fn remove_item(
         item,
         &archive,
         locking,
-        now,
+        close,
     )?;
     let fleet = record::fleet_path(&settings.state_dir);
     let fleet_stands = match std::fs::metadata(&fleet) {
@@ -3814,25 +3829,37 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 Write::StandingExpire,
             ),
         },
-        StateOp::Remove { item, archive } => {
+        StateOp::CloseOutDelivery {
+            repo,
+            branch,
+            pulls,
+        } => watch::github::close_out_delivery(&settings.roots.project, &repo, &branch, &pulls),
+        StateOp::Remove {
+            item,
+            archive,
+            merged,
+        } => {
             let env = Env::system()?;
-            // A confined lane's close-out stamps its own record, the one
-            // close-out write its grants hold, so the overseer's
-            // close can tell that merge-pr's verification passed and this
-            // step ran: the archive and removals lie outside those grants.
+            let delivery = merged
+                .as_deref()
+                .map(watch::github::parse_close_out_delivery)
+                .transpose()?;
+            let attempt = std::env::var(state::LANE_ATTEMPT_ENV).ok().filter(|id| {
+                id.strip_prefix("launch-session:")
+                    .and_then(|id| id.split_once(':'))
+                    .is_some_and(|(target, nonce)| target == item && !nonce.is_empty())
+            });
+            let close =
+                orch_runtime::archive::CloseOutDelivery::new(env.now_secs, delivery, attempt);
             if confine::confined() {
-                write(
-                    &item_target(item),
-                    Write::Set {
-                        pointer: format!("/{}", state::CLOSED_OUT_AT),
-                        value: serde_json::Value::String(agent_runtime::clock::iso_utc(
-                            env.now_secs,
-                        )),
-                    },
+                close.stamp_confined(
+                    &state::item_path(&settings.state_dir, &item),
+                    &item,
+                    locking,
                 )?;
                 left_to_overseer("state-remove");
             }
-            remove_item(&settings, &item, &archive, locking, env.now_secs)
+            remove_item(&settings, &item, &archive, locking, env.now_secs, close)
         }
         StateOp::NewLocalKey => {
             let key = store::local_key(&Env::system()?, std::process::id());

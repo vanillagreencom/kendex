@@ -442,9 +442,117 @@ pub struct CloseOut {
     pub removed: Vec<PathBuf>,
 }
 
+/// The close-out time and the optional pull request that the verified workflow
+/// completed. Plain state cleanup supplies only its time.
+pub struct CloseOutDelivery {
+    now: u64,
+    stamp: state::CloseOutStamp,
+}
+
+impl CloseOutDelivery {
+    pub fn new(now: u64, delivery: Option<state::BoxDelivery>, attempt: Option<String>) -> Self {
+        let mut stamp = state::CloseOutStamp::from(now);
+        stamp.close_out_delivery = delivery;
+        stamp.close_out_attempt = attempt;
+        Self { now, stamp }
+    }
+
+    fn missing_receipt(&self, item: &str) -> crate::Error {
+        refused("close-out-receipt-missing", &[("item", item)])
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the receipt snapshot under the item lock decides whether this close-out needs to write"
+    )]
+    fn needs_receipt_without_state(&self, receipt: &Path, item: &str) -> Result<bool> {
+        let Some(expected) = self.stamp.close_out_delivery.as_ref() else {
+            return Ok(false);
+        };
+        let prior = state::load(receipt)?
+            .map(|snapshot| serde_json::from_value::<state::CloseOutStamp>(snapshot.doc.into()))
+            .transpose()?;
+        if let Some(prior) = prior
+            && prior.close_out_attempt == self.stamp.close_out_attempt
+        {
+            if prior
+                .close_out_delivery
+                .is_some_and(|found| found.same_pull(expected))
+            {
+                return Ok(false);
+            }
+            return Err(self.missing_receipt(item));
+        }
+        if self.stamp.close_out_attempt.is_none() {
+            return Err(self.missing_receipt(item));
+        }
+        Ok(true)
+    }
+
+    /// A confined lane can write its own completion under the item lock.
+    /// If its prior attempt removed the live file, write a verified receipt
+    /// at the same place an unconfined close would leave it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the verified close-out writes only its existing state or receipt under the item lock"
+    )]
+    pub fn stamp_confined(&self, path: &Path, item: &str, locking: Locking) -> Result<()> {
+        records_locked(&[path.to_path_buf()], locking, |unlocked| {
+            if let Some((_, cause)) = unlocked.into_iter().next() {
+                return Err(cause);
+            }
+            let Some(snapshot) = state::load(path)? else {
+                let receipt = close_out_receipt(path);
+                if self.stamp.close_out_delivery.is_none() {
+                    return Err(self.missing_receipt(item));
+                }
+                if self.needs_receipt_without_state(&receipt, item)? {
+                    record::replace_atomically(&receipt, &serde_json::to_value(&self.stamp)?)?;
+                }
+                return Ok(());
+            };
+            let mut doc = snapshot.doc;
+            // Compare the bound pair first so replay keeps its timestamp.
+            if self.stamp.close_out_attempt.is_some()
+                && doc.get(state::CLOSE_OUT_ATTEMPT)
+                    == Some(&serde_json::to_value(&self.stamp.close_out_attempt)?)
+                && doc.get(state::CLOSE_OUT_DELIVERY)
+                    == Some(&serde_json::to_value(&self.stamp.close_out_delivery)?)
+                && doc
+                    .get(state::CLOSED_OUT_AT)
+                    .and_then(Value::as_str)
+                    .is_some()
+            {
+                return Ok(());
+            }
+            let stamp = serde_json::to_value(&self.stamp)?;
+            for key in [
+                state::CLOSED_OUT_AT,
+                state::CLOSE_OUT_DELIVERY,
+                state::CLOSE_OUT_ATTEMPT,
+            ] {
+                record::set(&mut doc, key, stamp[key].clone());
+            }
+            record::replace_atomically(path, &Value::Object(doc))?;
+            Ok(())
+        })
+    }
+}
+
+impl From<u64> for CloseOutDelivery {
+    fn from(now: u64) -> Self {
+        Self::new(now, None, None)
+    }
+}
+
+/// One receipt per item, kept beside its retained lock across no-op retries.
+pub(crate) fn close_out_receipt(record: &Path) -> PathBuf {
+    record.with_file_name("close-out.json")
+}
+
 /// An item's close-out, its explicit end: every entry [`lane_paths`] names
-/// leaves, whatever its age, but the record's lock file
-/// ([`without_record_locks`]); the archive holds them, the lane mailbox,
+/// leaves, whatever its age, except the receipt and the record's locks
+/// ([`without_record_locks`]). The archive holds the removed entries, the lane mailbox,
 /// which no close-out removes, and each `extra` path that stands, which the
 /// caller removes after. The archive's `records.json` declares each path
 /// it packs as `members`, role `state` for the item's record and `along`
@@ -454,8 +562,8 @@ pub struct CloseOut {
 /// the item's next close-out.
 ///
 /// The snapshot and the removal run under the item record's lock
-/// ([`records_locked`]); with neither the record nor its lock standing no
-/// writer has a record to write, and no lock file is made.
+/// ([`records_locked`]). A close of an existing state directory takes the
+/// item lock before enumerating files, including when the live state is absent.
 pub fn close_out(
     root: &ArchiveRoot,
     project: &Path,
@@ -463,18 +571,35 @@ pub fn close_out(
     item: &str,
     extra: &[PathBuf],
     locking: Locking,
-    now: u64,
+    close: impl Into<CloseOutDelivery>,
 ) -> Result<CloseOut> {
-    let record = state::item_path(state_dir, item);
-    let held = if stands(&record)? || stands(&agent_runtime::record::lock_path(&record))? {
-        vec![record.clone()]
+    let close = close.into();
+    let paths = if stands(state_dir)? {
+        Some(Paths::of(&record::fleet_path(state_dir))?)
     } else {
-        Vec::new()
+        None
     };
+    let state_dir = paths
+        .as_ref()
+        .map_or(state_dir, |paths| paths.dir.as_path());
+    let record = state::item_path(state_dir, item);
+    let held = paths
+        .as_ref()
+        .map(|_| record)
+        .into_iter()
+        .collect::<Vec<_>>();
     records_locked(&held, locking, |unlocked| {
         match unlocked.into_iter().next() {
             Some((_, cause)) => Err(cause),
-            None => close_out_held(root, project, state_dir, item, extra, now),
+            None => close_out_held(
+                root,
+                project,
+                state_dir,
+                paths.as_ref(),
+                item,
+                extra,
+                &close,
+            ),
         }
     })
 }
@@ -621,21 +746,28 @@ fn lane_paths(paths: &Paths, item: &str) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the receipt is written under the held item lock by the operation removing its state"
+)]
 fn close_out_held(
     root: &ArchiveRoot,
     project: &Path,
     state_dir: &Path,
+    paths: Option<&Paths>,
     item: &str,
     extra: &[PathBuf],
-    now: u64,
+    close: &CloseOutDelivery,
 ) -> Result<CloseOut> {
     let mut evidence = Vec::new();
     let mut targets = Vec::new();
-    let mut own = Vec::new();
-    if stands(state_dir)? {
-        let paths = Paths::of(&record::fleet_path(state_dir))?;
-        own.push(state::item_path(&paths.dir, item));
-        for path in without_record_locks(lane_paths(&paths, item)?, &own) {
+    let record = state::item_path(state_dir, item);
+    let receipt = close_out_receipt(&record);
+    if let Some(paths) = paths {
+        for path in without_record_locks(lane_paths(paths, item)?, std::slice::from_ref(&record)) {
+            if path == receipt {
+                continue;
+            }
             targets.push(path.clone());
             evidence.push(path);
         }
@@ -643,6 +775,11 @@ fn close_out_held(
         if std::fs::symlink_metadata(&mailbox).is_ok() {
             evidence.push(mailbox);
         }
+    }
+    let live = targets.contains(&record);
+    let write_receipt = live || close.needs_receipt_without_state(&receipt, item)?;
+    if write_receipt && paths.is_none() {
+        return Err(close.missing_receipt(item));
     }
     let mut standing = 0;
     for path in extra {
@@ -657,7 +794,7 @@ fn close_out_held(
         let members: Vec<Value> = evidence
             .iter()
             .map(|path| {
-                let role = if own.contains(path) { "state" } else { "along" };
+                let role = if *path == record { "state" } else { "along" };
                 serde_json::json!({"path": relative(path), "role": role})
             })
             .collect();
@@ -665,12 +802,27 @@ fn close_out_held(
             root,
             project,
             state_dir,
-            &format!("close-{item}-{now}"),
+            &format!("close-{item}-{}", close.now),
             Some(&serde_json::json!({ "members": members })),
             &evidence,
         )?
     };
-    if let Err(e) = remove(&targets) {
+    let state = targets.iter().position(|path| *path == record);
+    if let Some(index) = state {
+        targets.remove(index);
+    }
+    let removed = remove(&targets).and_then(|()| {
+        if write_receipt {
+            record::replace_atomically(&receipt, &serde_json::to_value(&close.stamp)?)?;
+        }
+        if state.is_some() {
+            // Keep the unlink last so a crash leaves either the state or its receipt.
+            remove(std::slice::from_ref(&record))?;
+            targets.push(record);
+        }
+        Ok(())
+    });
+    if let Err(e) = removed {
         let kept = archive
             .as_ref()
             .map_or_else(|| "none".to_owned(), |a| a.display().to_string());
@@ -693,6 +845,33 @@ fn close_out_held(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_out_uses_the_resolved_item_record_and_keeps_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        let alias = root.join("alias");
+        let item = "KEN-1";
+        let record = state::item_path(&real, item);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let removed = close_out(
+            &ArchiveRoot::Unplaced,
+            dir.path(),
+            &alias,
+            item,
+            &[],
+            Locking::FLOCK,
+            1_790_000_000,
+        )
+        .unwrap();
+        assert_eq!(removed.removed.as_slice(), std::slice::from_ref(&record));
+        assert!(!record.exists());
+        assert!(agent_runtime::record::lock_path(&record).exists());
+        assert!(close_out_receipt(&record).exists());
+    }
 
     /// A path that does not stand yet resolves through the links of the
     /// prefix that does, so a configured root under a linked state

@@ -744,7 +744,7 @@ fn merge_items(lanes: &[Lane]) -> Vec<MergeItem<'_>> {
 
 /// A lane's recorded pull request as `(repo, number)`: its park, else its
 /// pending pull request, else its cycle's, the first record naming both.
-pub(super) fn recorded(lane: &Lane) -> Option<(String, u64)> {
+pub(crate) fn recorded(lane: &Lane) -> Option<(String, u64)> {
     ["parked", "pending_pr", "cycle"].iter().find_map(|key| {
         let record = lane.extra.get(*key)?;
         let repo = record.get("repo")?.as_str()?;
@@ -972,6 +972,113 @@ fn pull_by_number(gh: &Gh, repo: &str, pr: u64) -> Result<Pull> {
     let path = format!("repos/{repo}/pulls/{pr}");
     gh.object("merged", &path)?
         .ok_or_else(|| refused("github-read-failed", &[("read", "merged"), ("path", &path)]))
+}
+
+/// A close-out's explicit repository and pull request.
+pub fn parse_close_out_delivery(value: &str) -> Result<state::BoxDelivery> {
+    let (repo, pr) = value
+        .rsplit_once('#')
+        .and_then(|(repo, n)| Some((repo, n.parse::<u64>().ok()?)))
+        .filter(|(_, pr)| *pr > 0)
+        .ok_or_else(|| refused("close-out-delivery-invalid", &[("delivery", value)]))?;
+    verify::validate_repo(repo)?;
+    Ok(state::BoxDelivery {
+        repo: repo.to_ascii_lowercase(),
+        pr,
+    })
+}
+
+fn project_reader(project: &Path) -> Result<Gh<'static>> {
+    let credential = select_sign_in(project, &renewed_credential())?;
+    Ok(Gh::with_env(Path::new("gh"), credential)
+        .tagged(TAG)
+        .in_dir(project))
+}
+
+/// Read every candidate the handoff names. A missing or failed lookup
+/// leaves the selection unread; two merged PRs on the branch are ambiguous.
+pub fn close_out_delivery(
+    project: &Path,
+    repo: &str,
+    branch: &str,
+    pulls: &[u64],
+) -> Result<Value> {
+    verify::validate_repo(repo)?;
+    let gh = project_reader(project)?;
+    let mut found = Vec::new();
+    for pr in pulls.iter().copied().collect::<BTreeSet<_>>() {
+        let pull = pull_by_number(&gh, repo, pr)?;
+        if pull.number != pr {
+            return Err(refused(
+                "close-out-delivery-unread",
+                &[("repo", repo), ("pr", &pr.to_string())],
+            ));
+        }
+        if pull.state == "closed" && merged_at(&pull, None).is_some() && pull.head.branch == branch
+        {
+            found.push(pull);
+        }
+    }
+    match found.as_slice() {
+        [pull] => Ok(serde_json::json!({
+            "repo": repo, "pr": pull.number, "branch": pull.head.branch, "title": pull.title,
+        })),
+        [] => Err(refused(
+            "close-out-delivery-missing",
+            &[("repo", repo), ("branch", branch)],
+        )),
+        _ => Err(refused(
+            "close-out-delivery-ambiguous",
+            &[("repo", repo), ("branch", branch)],
+        )),
+    }
+}
+
+pub(crate) fn recovery_recorded(lane: &Lane) -> Option<(String, u64)> {
+    recorded(lane).or_else(|| {
+        let repo = lane.repo.as_ref()?;
+        ["parked", "pending_pr", "cycle"].iter().find_map(|key| {
+            Some((
+                repo.to_ascii_lowercase(),
+                lane.extra.get(*key)?.get("pr")?.as_u64()?,
+            ))
+        })
+    })
+}
+
+/// Authenticate the selected PR through the project's GitHub reader. A
+/// recorded delivery binds its identity. A directive or handoff can supply
+/// an unrecorded delivery only when the lane owns that PR in its own repo.
+pub(crate) fn recovered_merge_at(
+    project: &Path,
+    lane: &Lane,
+    delivery: &state::BoxDelivery,
+) -> Result<Option<u64>> {
+    let state::BoxDelivery { repo, pr } = delivery;
+    verify::validate_repo(repo)?;
+    let original = recovery_recorded(lane);
+    let in_lane_repo = lane
+        .repo
+        .as_deref()
+        .is_some_and(|own| own.eq_ignore_ascii_case(repo));
+    if original
+        .as_ref()
+        .is_some_and(|(own, n)| *n != *pr || !own.eq_ignore_ascii_case(repo))
+        || ((original.is_none() || lane.tracker.as_deref() == Some("github")) && !in_lane_repo)
+    {
+        return Ok(None);
+    }
+    let gh = project_reader(project)?;
+    let pull = pull_by_number(&gh, repo, *pr)?;
+    let (owner, _) = repo.split_once('/').expect("validated repo");
+    if pull.number == *pr
+        && pull.state == "closed"
+        && (original.is_some() || lane_own(&pull, &lane.item, owner, None))
+    {
+        Ok(merged_at(&pull, None))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Each item's merged pull requests at or after its floor as `<repo>#<n>`
