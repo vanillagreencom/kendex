@@ -159,9 +159,10 @@ fn active_group(group: Pid) -> Vec<i32> {
         .filter_map(|line| {
             let mut row = line.split_whitespace();
             let pid = row.next().unwrap().parse().unwrap();
-            let pgid: i32 = row.next().unwrap().parse().unwrap();
+            // ps can print out-of-range PGIDs for processes outside the test group.
+            let pgid: i64 = row.next().unwrap().parse().unwrap();
             let state = row.next().unwrap();
-            (pgid == group.as_raw_pid() && !state.starts_with('Z')).then_some(pid)
+            (pgid == i64::from(group.as_raw_pid()) && !state.starts_with('Z')).then_some(pid)
         })
         .collect()
 }
