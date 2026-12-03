@@ -720,9 +720,8 @@ refresh_emitted_paths() { # FILE
 # consumer still cites, which the render proof does not read, so it keeps
 # the pull request too; a removal inside a position the lock still emits
 # lands. No token, a held run, a class other than render, such a removal,
-# an unread lock, that coverage, and a merge queue that could not be read
-# keep the pull request route. A merge queue that holds an entry defers
-# the render below instead.
+# an unread lock, that coverage, and an unread or busy default-branch merge
+# queue keep the rolling pull request route.
 # Sets land_check to try, to unconfigured where the caller set neither
 # landing name, or to unavailable:CAUSE or skipped:CAUSE for the first
 # precondition the run does not meet. The one reporter below prints every
