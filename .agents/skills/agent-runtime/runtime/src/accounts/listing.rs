@@ -1901,6 +1901,13 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         "excluded": excluded(ctx.accounts, e.alias, e.dir),
         "retired": retired,
     });
+    if codex_inventory {
+        row["plan"] = buckets["plan"].clone();
+        row["available_full_resets"] = buckets["available_full_resets"].clone();
+    }
+    if matches!(ctx.view, View::Inventory) && e.harness == Harness::Claude {
+        row["extra_usage"] = buckets["extra_usage"].clone();
+    }
     if matches!(e.harness, Harness::Copilot | Harness::Pi) {
         row["credits_used"] = buckets.get("credits_used").cloned().unwrap_or(Value::Null);
     }

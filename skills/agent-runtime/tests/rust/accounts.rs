@@ -2802,6 +2802,141 @@ fn an_unreadable_percentage_reads_unmeasured_never_zero() {
 }
 
 #[test]
+fn roster_projects_provider_allowances_from_one_usage_request_per_account() {
+    let mut world = World::new(&[]);
+    let codex_window = json!({"primary_window": {
+        "used_percent": 20, "reset_at": now() + 86_400, "limit_window_seconds": 604_800,
+    }, "secondary_window": null});
+    let claude_window = json!({"utilization": 83, "resets_at": stamp(now() + 86_400)});
+    let cases = [
+        // Usage excerpts from https://github.com/tddworks/ClaudeBar/blob/main/docs/providers/codex/design.md#findings-since
+        // and https://github.com/openai/codex/issues/28837. The windows use
+        // test times. The last two Codex rows vary presence.
+        (
+            "reset-ready",
+            "codex",
+            json!({"rate_limit": codex_window, "plan_type": "pro",
+                   "rate_limit_reset_credits": {"available_count": 1, "applicable_available_count": 0}}),
+            json!({"plan": "pro", "available_full_resets": 1}),
+        ),
+        (
+            "reset-empty",
+            "codex",
+            json!({"rate_limit": codex_window, "plan_type": "pro",
+                   "rate_limit_reset_credits": {"available_count": 0}}),
+            json!({"plan": "pro", "available_full_resets": 0}),
+        ),
+        // Plus response excerpt from https://github.com/tddworks/ClaudeBar/blob/main/docs/providers/codex/design.md#response-body
+        (
+            "plus-without-reset-summary",
+            "codex",
+            json!({"plan_type": "plus", "rate_limit": {
+                "primary_window": {"used_percent": 25.5, "reset_at": now() + 3_600},
+                "secondary_window": {"used_percent": 45, "reset_at": now() + 432_000},
+            }}),
+            json!({"plan": "plus", "available_full_resets": null}),
+        ),
+        (
+            "reset-omitted",
+            "codex",
+            json!({"rate_limit": codex_window}),
+            json!({"plan": null, "available_full_resets": null}),
+        ),
+        (
+            "reset-null",
+            "codex",
+            json!({"rate_limit": codex_window, "plan_type": null, "rate_limit_reset_credits": null}),
+            json!({"plan": null, "available_full_resets": null}),
+        ),
+        // Allowance and cloud-credit excerpts from vgshell's
+        // scripts/fixtures/ai-usage/claude-usage-{credits,missing,weekly-only}.json.
+        (
+            "allowance-and-cloud",
+            "claude",
+            json!({"seven_day": claude_window,
+                   "extra_usage": {"is_enabled": true, "monthly_limit": 50000, "used_credits": 12345,
+                                   "utilization": 24.69, "currency": "USD", "decimal_places": 2},
+                   "iguana_necktie": {"limit_dollars": 250, "used_dollars": 20.42, "remaining_dollars": 229.58}}),
+            json!({"extra_usage": {"is_enabled": true, "monthly_limit": 50000, "used_credits": 12345,
+                                   "utilization": 24.69, "currency": "USD", "decimal_places": 2}}),
+        ),
+        (
+            "allowance-omitted",
+            "claude",
+            json!({"seven_day": claude_window}),
+            json!({"extra_usage": null}),
+        ),
+        (
+            "allowance-disabled",
+            "claude",
+            json!({"seven_day": claude_window,
+                   "extra_usage": {"is_enabled": false, "monthly_limit": null, "used_credits": null,
+                                   "utilization": null, "currency": null, "decimal_places": null}}),
+            json!({"extra_usage": {"is_enabled": false, "monthly_limit": null, "used_credits": null,
+                                   "utilization": null, "currency": null, "decimal_places": null}}),
+        ),
+        // Anonymized zero-spend excerpt from https://github.com/GooddyLife/claude-usage-monitor-plus/blob/main/docs/api-reference.md#apioauthusage
+        (
+            "allowance-unspent",
+            "claude",
+            json!({"seven_day": claude_window,
+                   "iguana_necktie": null,
+                   "extra_usage": {"is_enabled": true, "monthly_limit": 1000, "used_credits": 0.0,
+                                   "utilization": null}}),
+            json!({"extra_usage": {"is_enabled": true, "monthly_limit": 1000, "used_credits": 0,
+                                   "utilization": null, "currency": null, "decimal_places": null},
+                   "credits": null}),
+        ),
+    ];
+    let rows: Vec<Value> = cases
+        .iter()
+        .map(|(alias, harness, _, _)| {
+            let mut row = measured(alias, 20, 10);
+            row["harness"] = json!(harness);
+            row
+        })
+        .collect();
+    world.plant_listing(&rows);
+    let mut expected_requests = Vec::new();
+    for (alias, harness, body, _) in &cases {
+        std::fs::remove_file(world.record_path(harness, alias)).unwrap();
+        let token = format!("token-{alias}");
+        world.plant_answer(&token, "usage", body, None);
+        expected_requests.push(format!("usage {token}"));
+        if *harness == "claude" {
+            expected_requests.push(format!("usage-grants {token}"));
+        }
+    }
+
+    let roster = world.roster();
+    let rows = roster["rows"].as_array().unwrap();
+    for (alias, _, _, expected) in &cases {
+        let record = &rows
+            .iter()
+            .find(|row| row["alias"] == json!(alias))
+            .unwrap()["record"];
+        assert_eq!(record["status"], json!("ok"), "{alias}: {record}");
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(record.get(field), Some(value), "{alias}: {field}");
+        }
+    }
+    let cloud = rows
+        .iter()
+        .find(|row| row["alias"] == "allowance-and-cloud")
+        .unwrap();
+    assert_eq!(cloud["record"]["credits"]["unit"], json!("usd"));
+    assert_eq!(
+        cloud["record"]["credits"]["remaining_dollars"],
+        json!(229.58)
+    );
+
+    let mut requests = world.curl_log();
+    requests.sort();
+    expected_requests.sort();
+    assert_eq!(requests, expected_requests);
+}
+
+#[test]
 fn codex_inventory_reports_the_binding_observed_window() {
     let mut world = World::new(&[("AGENT_RUNTIME_USAGE_TTL", "0")]);
     let session_reset = now() + 3_600;
