@@ -48,25 +48,63 @@ orch_arm_lock_signals() {
   trap 'orch_release_lock; exit 143' TERM
 }
 
-file_lock_ms_left() {
+file_lock_wait_budget() { # DEADLINE_NS [MUTEX_DIR]
   # Older macOS Python monotonic_ns() does not share an origin with callers.
-  python3 -I -c 'import sys, time
+  # An attempt with MUTEX_DIR needs the mkdir errno. Empty stdout means it
+  # acquired the mutex, while a number reports the remaining wait budget.
+  python3 -I -c 'import os, stat, sys, time
+
+def refuse(error):
+    # The shell owns the diagnostic and can pass it through a fast read.
+    print(error)
+    sys.exit(1)
+
+vanished = None
+if len(sys.argv) == 3:
+    mutex = sys.argv[2]
+    try:
+        os.mkdir(mutex)
+    except FileExistsError as error:
+        try:
+            mode = os.lstat(mutex).st_mode
+        except FileNotFoundError:
+            vanished = error
+        except OSError as cause:
+            refuse(cause)
+        else:
+            if not stat.S_ISDIR(mode):
+                refuse(error)
+    except OSError as error:
+        refuse(error)
+    else:
+        sys.exit(0)
 now = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
-print(max(0, (int(sys.argv[1]) - now) // 1_000_000))' "$1"
+left_ms = max(0, (int(sys.argv[1]) - now) // 1_000_000)
+if left_ms == 0 and vanished is not None:
+    refuse(vanished)
+print(left_ms)' "$@"
 }
 
 # FD is already open on LOCK_FILE at the caller's redirection, which is what
 # flock locks; the mutex arm ignores it and locks the path. Failure to take
 # the lock is a non-zero return the caller reports — never an unguarded write.
 orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
-  local fd="$1" lock_file="$2" wait_s="$3" deadline="${4:-}" tries=0 limit left_ms sleep_s=0.1
+  local fd="$1" lock_file="$2" wait_s="$3" deadline="${4:-}" tries=0 limit left_ms sleep_s=0.1 status=0
   if [ -n "$deadline" ]; then
-    left_ms="$(file_lock_ms_left "$deadline")" || return 1
+    ORCH_LOCK_DEADLINE_EXPIRED=0
+    ORCH_LOCK_ERROR=""
+    left_ms="$(file_lock_wait_budget "$deadline")" || return 1
     printf -v wait_s '%d.%03d' "$((left_ms / 1000))" "$((left_ms % 1000))"
   fi
   if command -v flock >/dev/null 2>&1; then
     if [ -n "$deadline" ]; then
-      LC_ALL=C flock -w "$wait_s" "$fd"
+      # flock(1) reserves the -E status for contention at this wait's timeout.
+      LC_ALL=C flock -E 200 -w "$wait_s" "$fd" || status=$?
+      if [ "$status" -eq 200 ]; then
+        ORCH_LOCK_DEADLINE_EXPIRED=1
+        return 1
+      fi
+      return "$status"
     else
       flock -w "$wait_s" "$fd"
     fi
@@ -93,22 +131,30 @@ orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
   orch_arm_lock_signals
   trap orch_release_lock EXIT
   while :; do
-    if mkdir -- "$lock_file.d" 2>/dev/null; then
-      ORCH_LOCK_MUTEX_DIR="$lock_file.d"
-      return 0
-    fi
     if [ -n "$deadline" ]; then
-      left_ms="$(file_lock_ms_left "$deadline")" || return 1
+      if ! left_ms="$(file_lock_wait_budget "$deadline" "$lock_file.d")"; then
+        ORCH_LOCK_ERROR="$left_ms"
+        [ -z "$ORCH_LOCK_ERROR" ] || printf '%s\n' "$ORCH_LOCK_ERROR" >&2
+        return 1
+      fi
+      if [ -z "$left_ms" ]; then
+        ORCH_LOCK_MUTEX_DIR="$lock_file.d"
+        return 0
+      fi
       [ "$left_ms" -gt 0 ] || break
       [ "$left_ms" -le 100 ] || left_ms=100
       printf -v sleep_s '0.%03d' "$left_ms"
       LC_ALL=C sleep "$sleep_s"
+    elif mkdir -- "$lock_file.d" 2>/dev/null; then
+      ORCH_LOCK_MUTEX_DIR="$lock_file.d"
+      return 0
     else
       tries=$((tries + 1))
       [ "$tries" -lt "$limit" ] || break
       sleep "$sleep_s"
     fi
   done
+  [ -z "$deadline" ] || ORCH_LOCK_DEADLINE_EXPIRED=1
   file_lock_message lock-timeout "$@" >&2
   return 1
 }

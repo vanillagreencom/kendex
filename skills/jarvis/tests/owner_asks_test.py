@@ -3,6 +3,7 @@ import argparse
 import base64
 import copy
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+import errno
 import io
 import itertools
 import json
@@ -752,8 +753,8 @@ class OwnerAsksContract(unittest.TestCase):
                 # The command quoted through the host's login shell, the
                 # route a host read took before it went to bash -s.
                 ("jarvis/scripts/lib/owner_asks.py",
-                 'result = execute(argv, data=command + "\\n" + payload,',
-                 'result = execute(watch.host_args(target, "bash -c " + shlex.quote(command)), data=payload,',
+                 'data = command + "\\n" + payload',
+                 'argv = watch.host_args(target, "bash -c " + shlex.quote(command))\n                    data = payload',
                  "PublicOwnerAsks.test_remote_read_answers_alike_under_each_login_shell", "(login='fish')"),
                 ("jarvis/scripts/lib/owner_asks.py", 'phases.setdefault(phase, time.monotonic())', 'phases.setdefault("ssh-start", time.monotonic())',
                  "OwnerAsksContract.test_mailbox_deadline_names_the_last_complete_phase", "(phase='mailbox-read')"),
@@ -1284,6 +1285,79 @@ os.execvp(argv[0], argv)
         self.assertIn("SSH startup warning", record["detail"])
         self.assertIn("trace: built-in: git", record["detail"])
         self.assertNotIn("owner-asks: phase=", record["detail"])
+
+    def test_delivery_traces_expiry_of_a_held_mailbox_lock(self):
+        origin, _, notice = self.owner_presentation(stable=True)
+        reply = self.queue_notice_reply(notice, 2)
+        with self.held_mailbox(origin), patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "7"}):
+            result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
+                         (1, [], [notice]), result.stderr)
+        failure, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                    if line.startswith("jarvis-session: owner-asks-failure=")]
+        self.assertEqual(failure["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
+        self.assertEqual(failure["phase"], "mailbox-lock-wait")
+        trace, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                  if line.startswith("jarvis-session: owner-asks-timeout=")]
+        self.assertLess(trace["duration_s"], trace["deadline_s"])
+        read, = [row for row in trace["steps"] if row["step"] == "read-mailboxes"]
+        self.assertEqual((read["destination"], read["deadline_s"]), ("local", trace["origin_deadline_s"]))
+
+        result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
+                         (0, [reply], []), result.stderr)
+
+    def test_delivery_distinguishes_directory_mutex_contention_from_creation_error(self):
+        origin, _, notice = self.owner_presentation(stable=True)
+        reply = self.queue_notice_reply(notice, 2)
+        mailbox = origin / "tmp/lane-mail/overseer"
+        mutex = mailbox / "to-overseer.jsonl.d"
+        startup = self.root / "no-flock.sh"
+        startup.write_text('command() {\n'
+                           '  if [ "$#" -eq 2 ] && [ "$1:$2" = -v:flock ]; then return 1; fi\n'
+                           '  builtin command "$@"\n'
+                           '}\n')
+        prefix = "jarvis-session: owner-asks-timeout="
+
+        def refused_delivery():
+            result, deliveries = self.run_cli("deliver")
+            self.assertEqual((result.returncode, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
+                             (1, [], [notice]), result.stderr)
+            failure, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                        if line.startswith("jarvis-session: owner-asks-failure=")]
+            self.assertEqual(failure["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
+            return result.stderr, failure
+
+        with patch.dict(self.env, {"BASH_ENV": str(startup), "JARVIS_OWNER_ASK_BUDGET": "7"}):
+            with self.subTest(lock="creation-error"):
+                mode = mailbox.stat().st_mode & 0o777
+                mailbox.chmod(0o555)
+                try:
+                    # Root can bypass the permission check. A file at the
+                    # mutex path is also a real creation error on that host.
+                    writable = os.access(mailbox, os.W_OK)
+                    if writable:
+                        mutex.touch()
+                    stderr, failure = refused_delivery()
+                    cause = errno.EEXIST if writable else errno.EACCES
+                    self.assertIn(f"[Errno {cause}]", failure["detail"])
+                    self.assertNotIn(prefix, stderr)
+                finally:
+                    mailbox.chmod(mode)
+                    if mutex.is_file():
+                        mutex.unlink()
+            with self.subTest(lock="held-directory"):
+                mutex.mkdir()
+                try:
+                    stderr, _ = refused_delivery()
+                    self.assertIn(prefix, stderr)
+                finally:
+                    mutex.rmdir()
+
+            result, deliveries = self.run_cli("deliver")
+            self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
+                             (0, [reply], []), result.stderr)
+            self.assertNotIn(prefix, result.stderr)
 
     def test_slow_destination_keeps_list_render_and_healthy_action(self):
         local = self.mail(self.home, "ask", "Local question", "--to", "owner", "--options", "a,b", "--reserved")
@@ -1843,18 +1917,21 @@ sys.exit(result.returncode)
                                                             destination="ssh:healthy")
         registry = self.root / "healthy-registry"
         self.register(registry, healthy)
-        self.env["HEALTHY_REGISTRY"] = str(registry)
+        remote_registry = self.root / "remote-registry"
+        self.register(remote_registry, remote)
+        self.env.update(HEALTHY_REGISTRY=str(registry), REMOTE_REGISTRY=str(remote_registry))
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture healthy"\n')
         self.ssh('#!/bin/sh\n'
-                 'if [ "$1" = fixture ]; then exec sleep 30; fi\n'
-                 '[ "$1" = healthy ] || exit 96\n'
-                 'case "$2" in\n'
-                 '  "kendex project list --json") exec cat "$HEALTHY_REGISTRY" ;;\n'
-                 '  "bash -s") sleep 2.5 ;;\n'
+                 'case "$1:$2" in\n'
+                 '  "fixture:kendex project list --json")\n'
+                 '    if [ "${STALL_ORIGIN:-}" = 1 ]; then exec sleep 30; fi\n'
+                 '    exec cat "$REMOTE_REGISTRY" ;;\n'
+                 '  "healthy:kendex project list --json") exec cat "$HEALTHY_REGISTRY" ;;\n'
+                 '  "healthy:bash -s") sleep 2.5 ;;\n'
                  'esac\nexec bash -c "$2"\n')
         replies = [self.queue_notice_reply(notice, index) for index, notice in enumerate((failed_notice, good_notice), start=2)]
 
-        with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "6"}):
+        with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "6", "STALL_ORIGIN": "1"}):
             result, deliveries = self.run_cli("deliver")
         self.assertEqual((result.returncode, deliveries["delivered"], [item["id"] for item in deliveries["undelivered"]]),
                          (1, replies[1:], [failed_notice]), result.stderr)
@@ -1862,9 +1939,38 @@ sys.exit(result.returncode)
                    if line.startswith("jarvis-session: owner-asks-failure=")]
         self.assertEqual((record["destination"], record["key"][:2], record["presentation"]),
                          ("ssh:fixture", ["project-list", "timeout"], failed_notice))
+        prefix = "jarvis-session: owner-asks-timeout="
+        trace, = [line.removeprefix(prefix) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        for private in (str(self.home), str(remote), "Which option?", "Choose a.", failed_notice, replies[0],
+                        "JARVIS_REMOTE_HOSTS"):
+            self.assertNotIn(private, trace)
+        timing = json.loads(trace)
+        self.assertAlmostEqual(timing["deadline_s"] - timing["origin_deadline_s"], 2.0, places=5)
+        steps = timing["steps"]
+        starts = [row["start_s"] for row in steps]
+        self.assertEqual(starts, sorted(starts))
+        by_step = {(row["step"], row["destination"]): row for row in steps}
+        for phase in ("session-init", "settings", "session-lock", "deliver-presented", "presented-outcomes"):
+            self.assertIn((phase, "local"), by_step)
+        wait = by_step["project-list", "ssh:fixture"]
+        self.assertEqual(wait["deadline_s"], timing["origin_deadline_s"])
+        self.assertAlmostEqual(wait["start_s"] + wait["duration_s"], wait["deadline_s"], delta=0.5)
+        healthy_read = by_step["read-mailboxes", "ssh:healthy"]
+        self.assertEqual(healthy_read["deadline_s"], timing["origin_deadline_s"])
+        phases = [row for row in steps if row["destination"] == "ssh:healthy" and "subprocess_deadline_s" in row]
+        self.assertEqual([row["step"] for row in phases], ["ssh-start", "package-start", "mailbox-read"])
+        self.assertGreaterEqual(phases[0]["start_s"], healthy_read["start_s"])
+        self.assertGreater(phases[-1]["duration_s"], 0)
+        self.assertGreaterEqual(phases[-1]["subprocess_deadline_s"], healthy_read["deadline_s"])
+        self.assertEqual(by_step["lane-mail/send", "ssh:healthy"]["deadline_s"], timing["deadline_s"])
         answer, = [entry for entry in self.box(healthy, "to-lane") if entry["kind"] == "answer"]
         self.assertEqual((answer["re"], answer["delivery_id"]), (ask, "C123:1.000003"))
         self.assertFalse(any(entry["kind"] == "answer" for entry in self.box(remote, "to-lane")))
+
+        result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
+                         (0, replies[:1], []), result.stderr)
+        self.assertNotIn(prefix, result.stderr)
 
     def test_moved_reply_precedes_a_later_reply_to_the_same_mailbox(self):
         old, first, moved_notice = self.owner_presentation(stable=True, destination="ssh:healthy")
