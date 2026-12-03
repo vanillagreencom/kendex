@@ -328,9 +328,8 @@ impl HeadRecord {
     }
 }
 
-/// `resent` marks a `requested` sent once more, its first POST answered by
-/// no Copilot work or work that ended with no review of the head: a miss
-/// after it falls back as `unconfirmed`.
+/// `resent` marks a request sent once more. An `existing-run` uses `exit`
+/// to remember a refused POST while Copilot's work stands for the request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RequestRecord {
     outcome: String,
@@ -387,12 +386,20 @@ impl RequestRecord {
         self.outcome == EXISTING && self.reason.as_deref() == Some(EXISTING_RUN)
     }
 
+    fn stood_for_refused_post(&self) -> bool {
+        self.stood_for_run() && self.exit.is_some()
+    }
+
     fn report(&self, recorded_now: bool) -> RequestReport {
         RequestReport {
             outcome: self.outcome.clone(),
             reason: self.reason.clone(),
             cause: self.cause.clone(),
-            exit: self.exit,
+            exit: if self.stood_for_run() {
+                None
+            } else {
+                self.exit
+            },
             recorded_now,
         }
     }
@@ -443,8 +450,8 @@ type Step<T> = std::result::Result<T, Stop>;
 
 /// What the locked read of an unconfirmed request found.
 enum Unconfirmed {
-    /// An `existing-run` whose work ended: claimed as `requested`, its
-    /// POST owed.
+    /// An `existing-run` whose work ended: changed to `requested`, with
+    /// its first POST or resend owed.
     Claim,
     /// Its first miss: the `resent` mark written, the POST owed again.
     Resend,
@@ -632,8 +639,8 @@ impl Gate<'_> {
             // The organization's workflow skips a draft and never runs on its
             // ready mark, so a head the gate's own mark made ready asks
             // Copilot until a request is recorded: a call whose reads failed
-            // leaves it to the next. No approval waits on that request: the
-            // hold reads Copilot's work as it stood before the call's own POST.
+            // leaves it to the next. The hold uses the work already visible
+            // before the call's POST, plus any work found after a refusal.
             self.off = true;
             let verdict = self.permit(Verdict::new(OFF, "gate off".into()), record.as_ref());
             let owed = record.as_ref().is_some_and(|head| {
@@ -641,7 +648,16 @@ impl Gate<'_> {
                     && (head.request.is_none() || head.held_as_draft() || head.held_as_quick())
             });
             if owed && self.review.copilot_requests {
-                self.request(record, true)?;
+                let head = self.request(record, true)?;
+                if verdict.as_ref().is_ok_and(|verdict| verdict.word == OFF)
+                    && head
+                        .request
+                        .as_ref()
+                        .is_some_and(RequestRecord::stood_for_refused_post)
+                    && let Some(remaining) = self.hold(Some(&head))?
+                {
+                    return Err(Stop::Pending(self.copilot_pending(remaining)));
+                }
             }
             return verdict;
         }
@@ -792,14 +808,10 @@ impl Gate<'_> {
         Ok(true)
     }
 
-    /// The head's request, claimed once and read after: a standing
-    /// `requested` that drew no Copilot work, or whose work ended with no
-    /// review of the head, is sent once more, then falls back
-    /// `unconfirmed`; an `existing-run` whose run ended so is claimed and
-    /// sent (`confirm_request`). A `draft` fallback lapses once the gate's mark
-    /// made the draft ready, or once the view and `pulls/N` both read it
-    /// ready, so a call where the two reads disagree records and notifies
-    /// nothing again.
+    /// Claim the head's request or reconcile its standing request against
+    /// GitHub's evidence (`confirm_request`). A `draft` fallback lapses
+    /// once the gate's mark makes it ready, or once the view and `pulls/N`
+    /// both read it ready. When those reads disagree, the fallback stands.
     fn request(&mut self, record: Option<HeadRecord>, marked: bool) -> Step<HeadRecord> {
         let mut ready = marked;
         if !ready && !self.view.draft && record.as_ref().is_some_and(HeadRecord::held_as_draft) {
@@ -954,10 +966,10 @@ impl Gate<'_> {
     /// request among it, or a Copilot review on the head confirms it. If an
     /// existing run ended with a no-files review, record that fallback. Work
     /// that ended with no review of the head, its check completed or
-    /// cancelled or the request removed, confirms nothing: an
-    /// `existing-run` is claimed as `requested` and sent, a `requested` is
-    /// sent once more under its `resent` mark, and a miss after that falls
-    /// back `unconfirmed` so the fallback notice goes out. The request is
+    /// cancelled or the request removed, confirms nothing. An
+    /// `existing-run` keeps any POST already spent. A miss
+    /// takes the next available POST or falls back `unconfirmed` after the
+    /// resend, so the fallback notice goes out. The request is
     /// sent at most twice per head; Copilot's error answer takes its own
     /// retry, sent at most twice (`retry`). A claim and a resend are
     /// requests, so each waits on the head's eligibility (`eligible`): a
@@ -994,20 +1006,23 @@ impl Gate<'_> {
         let path = self.path;
         let (head, read) = self.update_head(|standing| {
             let mut head = standing.ok_or_else(|| shape(path, "heads"))?;
-            let read = match &mut head.request {
-                Some(request) if request.stood_for_run() => {
-                    *request = RequestRecord::new(REQUESTED, None, None, None);
-                    Unconfirmed::Claim
-                }
-                Some(request) if request.outcome == REQUESTED && !request.resent => {
-                    request.resent = true;
-                    Unconfirmed::Resend
-                }
-                Some(request) if request.outcome == REQUESTED => {
-                    *request = RequestRecord::fallback("unconfirmed", None);
-                    Unconfirmed::FellBack
-                }
-                Some(_) | None => Unconfirmed::Moved,
+            let read = if head.request.as_ref() != Some(&request) {
+                Unconfirmed::Moved
+            } else if request.resent {
+                head.request = Some(RequestRecord::fallback("unconfirmed", None));
+                Unconfirmed::FellBack
+            } else if request.stood_for_run() {
+                head.request = Some(RequestRecord {
+                    resent: request.stood_for_refused_post(),
+                    ..RequestRecord::new(REQUESTED, None, None, None)
+                });
+                Unconfirmed::Claim
+            } else {
+                head.request = Some(RequestRecord {
+                    resent: true,
+                    ..request.clone()
+                });
+                Unconfirmed::Resend
             };
             if matches!(read, Unconfirmed::FellBack) {
                 head.owe(owed.as_ref());
@@ -1155,7 +1170,17 @@ impl Gate<'_> {
         self.work = None;
         let running = self.work()?.is_some();
         let (request, owed) = if running {
-            (RequestRecord::existing(EXISTING_RUN), None)
+            (
+                RequestRecord {
+                    exit: Some(exit),
+                    resent: claimed
+                        .request
+                        .as_ref()
+                        .is_some_and(|request| request.resent),
+                    ..RequestRecord::existing(EXISTING_RUN)
+                },
+                None,
+            )
         } else {
             (
                 RequestRecord::fallback("refused", Some(exit)),

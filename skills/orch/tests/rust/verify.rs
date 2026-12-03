@@ -6023,23 +6023,38 @@ fn a_refused_request_falls_back_only_without_work_in_flight() {
     let rows = [
         (
             true,
-            json!({"outcome": "existing", "reason": "existing-run"}),
+            json!({"outcome": "existing", "reason": "existing-run", "exit": 1}),
+            json!({"review_id": 11, "outcome": "existing"}),
             "pending",
             0,
         ),
         (
             false,
             json!({"outcome": "fallback", "cause": "refused", "exit": 1}),
+            json!({"review_id": 11, "outcome": "fallback", "cause": "refused", "exit": 1}),
             "complete",
             1,
         ),
     ];
-    for (in_flight, request, status, notices) in rows {
+    for (in_flight, request, retry, status, notices) in rows {
         let mut gh = Github::review_world();
         let post = format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers");
         gh.answer(
             &format!("pr view {PR}"),
-            review_view("APPROVED", &[("colleague", "APPROVED")], false),
+            review_view(
+                "APPROVED",
+                &[("colleague", "APPROVED"), (COPILOT, "COMMENTED")],
+                false,
+            ),
+        )
+        .answer(
+            &reviews_path(),
+            json!([copilot_review(
+                11,
+                "COMMENTED",
+                COPILOT_ERROR,
+                "2026-01-01T00:00:00Z"
+            )]),
         )
         .refused(&post, 422, "Validation Failed");
         // Replay the PR timeline request first visible after the refusal.
@@ -6048,11 +6063,14 @@ fn a_refused_request_falls_back_only_without_work_in_flight() {
         let lane = LaneWorld::new(&gh, true);
         let result = lane.review(&gh, &lane.root, &[]);
         assert_eq!(gh.head_record()["request"], request, "{result}");
+        assert_eq!(gh.head_record()["retry"], retry, "{result}");
         assert_eq!(result["status"], status, "{result}");
         assert_eq!(result["request"]["outcome"], request["outcome"], "{result}");
         assert_eq!(result["request"]["recorded_now"], true, "{result}");
         assert_eq!(lane.box_notices(&lane.root).len(), notices, "{result}");
         if in_flight {
+            assert_eq!(result["request"]["reason"], "existing-run", "{result}");
+            assert_eq!(result["request"]["exit"], Value::Null, "{result}");
             assert_eq!(key(&result), "copilot-pending", "{result}");
             assert_eq!(result["copilot"]["state"], "pending", "{result}");
             assert_eq!(gh.head_record()["notices"], Value::Null, "{result}");
@@ -6065,6 +6083,42 @@ fn a_refused_request_falls_back_only_without_work_in_flight() {
         assert_eq!(gh.requests(), 1, "{:?}", gh.log());
         assert_eq!(lane.calls(), notices, "{repeated}");
     }
+}
+
+#[test]
+fn existing_runs_preserve_the_two_post_budget() {
+    let mut gh = Github::review_world();
+    gh.answer(
+        &check_runs(HEAD, 1),
+        check_runs_page(1, vec![copilot_check(31, "queued")]),
+    );
+    let before_any_post = ok_result(&gh.review(false, &[]));
+    assert_eq!(before_any_post["request"]["reason"], "existing-run");
+    assert_eq!(gh.requests(), 0);
+
+    let post = format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers");
+    gh.answer(&check_runs(HEAD, 1), check_runs_page(0, vec![]))
+        .refused(&post, 422, "Validation Failed");
+    gh.replies.get_mut(&post).unwrap()["landed"] = json!(true);
+    let acts_path = gh.dir.path().join("replies.acts.json");
+    for sent in 1..=2 {
+        let held = ok_result(&gh.review(false, &[]));
+        assert_eq!(held["request"]["reason"], "existing-run", "{held}");
+        assert_eq!(key(&held), "copilot-pending", "{held}");
+        assert_eq!(gh.requests(), sent, "{:?}", gh.log());
+
+        // The active request vanished without a review of the head.
+        let mut acts: Value = serde_json::from_slice(&fs::read(&acts_path).unwrap()).unwrap();
+        let events = acts["events"][PR.to_string()].as_array_mut().unwrap();
+        let created_at = events.last().unwrap()["created_at"].clone();
+        events.push(json!({"event": "review_request_removed", "id": sent, "created_at": created_at, "requested_reviewer": {"login": COPILOT_REST}}));
+        fs::write(&acts_path, acts.to_string()).unwrap();
+    }
+
+    let exhausted = ok_result(&gh.review(false, &[]));
+    assert_eq!(exhausted["request"]["outcome"], "fallback", "{exhausted}");
+    assert_eq!(exhausted["request"]["cause"], "unconfirmed", "{exhausted}");
+    assert_eq!(gh.requests(), 2, "{:?}", gh.log());
 }
 
 const REQUESTS_OFF: &[(&str, &str)] = &[("PR_COPILOT_REQUESTS", "off")];
@@ -8379,7 +8433,8 @@ fn a_refused_ready_mark_is_sent_again_and_its_request_follows() {
 /// The organization's workflow skips a draft and never runs on its ready
 /// mark, so under the `off` gate the call that marks a lane's draft ready
 /// asks Copilot once and still answers `complete off`: nothing waits on
-/// the request, and a refused one owes the lane no notice. A repeated call
+/// the successful POST. A refusal holds for work it discovers, and owes
+/// the lane no notice. A repeated call
 /// on the head, `PR_COPILOT_REQUESTS=off` and a pull request already ready
 /// send nothing.
 #[test]
@@ -8456,22 +8511,28 @@ fn under_the_off_gate_the_calls_own_ready_mark_requests_copilot_once() {
     assert!(!gh.log().contains(&ready), "{:?}", gh.log());
     assert_eq!(gh.requests(), 0, "{:?}", gh.log());
 
-    // A refused request in a lane falls back and owes the lane nothing.
-    let mut gh = off_draft();
-    gh.refused(
-        &format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers"),
-        422,
-        "Validation Failed",
-    );
-    let lane = LaneWorld::new(&gh, true);
-    let cli = lane.cli.display().to_string();
-    let refused = ok_result(&gh.review_in(&lane.root, true, &[("LANE_MAIL_CLI", &cli)]));
-    off(&refused);
-    assert_eq!(refused["request"]["cause"], "refused", "{refused}");
-    assert_eq!(refused["notices"], Value::Null, "{refused}");
-    assert_eq!(gh.head_record()["notices"], Value::Null);
-    assert_eq!(lane.calls(), 0);
-    assert_eq!(gh.requests(), 1, "{:?}", gh.log());
+    for in_flight in [false, true] {
+        let mut gh = off_draft();
+        let post = format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers");
+        gh.refused(&post, 422, "Validation Failed");
+        gh.replies.get_mut(&post).unwrap()["landed"] = json!(in_flight);
+        let lane = LaneWorld::new(&gh, true);
+        let cli = lane.cli.display().to_string();
+        let refused = ok_result(&gh.review_in(&lane.root, true, &[("LANE_MAIL_CLI", &cli)]));
+        if in_flight {
+            assert_eq!(refused["status"], "pending", "{refused}");
+            assert_eq!(key(&refused), "copilot-pending", "{refused}");
+            assert_eq!(refused["copilot"]["state"], "pending", "{refused}");
+            assert_eq!(refused["request"]["reason"], "existing-run", "{refused}");
+        } else {
+            off(&refused);
+            assert_eq!(refused["request"]["cause"], "refused", "{refused}");
+        }
+        assert_eq!(refused["notices"], Value::Null, "{refused}");
+        assert_eq!(gh.head_record()["notices"], Value::Null);
+        assert_eq!(lane.calls(), 0);
+        assert_eq!(gh.requests(), 1, "{:?}", gh.log());
+    }
 }
 
 /// Under the `off` gate the request is owed by the head the gate's own
