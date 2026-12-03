@@ -4,10 +4,11 @@ Read when attaching a file, recording a relation, setting an option on an issue 
 
 ## Attachments
 
-`issues create`, `issues update`, and `comments create` take repeatable `--attach PATH`.
+`issues create`, `issues update`, `comments create`, and `comments update` take repeatable `--attach PATH`.
 
 - Images embed as markdown appended to the description or body being written.
 - An `issues update` without `--description` appends the image to the stored description.
+- A `comments update` appends the new links to its replacement body. Pass any existing links to keep in that body.
 - Other files become issue attachments or comment links.
 
 Issue results report `attachments_requested` and ordered `{url, repo_path}` receipts in `attachments` after all bindings succeed.
@@ -15,7 +16,7 @@ Issue results report `attachments_requested` and ordered `{url, repo_path}` rece
 - Creates and field updates need default JSON for receipts.
 - A successful `--format=ids` create prints only the ID.
 
-A failed `issues create` or `issues update` upload or binding exits nonzero with JSON naming what to resume. `issues --help` gives the resume route. A failed upload writes no issue fields. A `comments create` upload failure only exits nonzero with its stderr cause.
+A failed `issues create` or `issues update` upload or binding exits nonzero with JSON naming what to resume. `issues --help` gives the resume route. A failed upload writes no issue fields. A failed comment upload exits nonzero with its stderr cause before the comment mutation.
 
 ## Blocked Label vs Issue Relations
 

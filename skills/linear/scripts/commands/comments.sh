@@ -82,6 +82,8 @@ React:
 Update Options:
   --body <text>         New comment body (required unless --body-file is set)
   --body-file <path>    Read new comment body from file
+  --attach <path>       Upload a file and append its link to the replacement
+                        body (repeatable). Include any links to keep in the body.
 
 Examples:
   comments.sh list PROJ-42
@@ -317,6 +319,27 @@ comment_attribution() {
     printf '> Posted by Agent: %s, Model: %s, Effort: %s' "$agent" "$model" "$effort"
 }
 
+# Each upload becomes a Markdown link in the body. Finish every upload
+# before the caller sends the comment mutation.
+append_comment_attachments() {
+    local text="$1" attach_path attach_info attach_sep=$'\n\n'
+    shift
+    for attach_path in "$@"; do
+        attach_info=$(attach_upload_file "$attach_path") || return 1
+        local attach_url attach_name attach_type attach_label
+        attach_url=$(jq -er '.assetUrl' <<<"$attach_info") || return 1
+        attach_name=$(jq -er '.filename' <<<"$attach_info") || return 1
+        attach_type=$(jq -er '.contentType' <<<"$attach_info") || return 1
+        attach_label=$(attach_markdown_label "$attach_name") || return 1
+        if [[ "$attach_type" == image/* ]]; then
+            text="${text:+${text}${attach_sep}}![${attach_label}](${attach_url})"
+        else
+            text="${text:+${text}${attach_sep}}[${attach_label}](${attach_url})"
+        fi
+    done
+    printf '%s' "$text"
+}
+
 create_comment() {
     local issue_id="$1"
     shift
@@ -362,8 +385,6 @@ create_comment() {
     # strand files without a comment to link them.
     if [ ${#attach_paths[@]} -gt 0 ]; then
         attach_preflight_files "${attach_paths[@]}" || return 1
-    fi
-    if [ ${#attach_paths[@]} -gt 0 ]; then
         local issue_result
         issue_result=$(graphql_query 'query GetIssue($id: String!) { issue(id: $id) { id } }' \
             "$(jq -cn --arg id "$issue_id" '{id: $id}')") || return 1
@@ -381,25 +402,9 @@ create_comment() {
     local attribution=""
     [[ "$attributed" -eq 0 ]] || attribution=$(comment_attribution)
 
-    # Upload --attach files and reference them from the comment body: images
-    # embed as markdown, other files get a markdown link (comments have no
-    # attachmentCreate surface, so the link IS the attachment). An upload
-    # failure refuses here, before the comment exists — nothing partial.
-    local attach_path attach_info attach_sep=$'\n\n'
-    for attach_path in ${attach_paths[@]+"${attach_paths[@]}"}; do
-        attach_info=$(attach_upload_file "$attach_path") || return 1
-        local attach_url attach_name attach_type
-        attach_url=$(echo "$attach_info" | jq -r '.assetUrl')
-        attach_name=$(echo "$attach_info" | jq -r '.filename')
-        attach_type=$(echo "$attach_info" | jq -r '.contentType')
-        local attach_label
-        attach_label="$(attach_markdown_label "$attach_name")"
-        if [[ "$attach_type" == image/* ]]; then
-            body="${body:+${body}${attach_sep}}![${attach_label}](${attach_url})"
-        else
-            body="${body:+${body}${attach_sep}}[${attach_label}](${attach_url})"
-        fi
-    done
+    if [ ${#attach_paths[@]} -gt 0 ]; then
+        body=$(append_comment_attachments "$body" "${attach_paths[@]}") || return 1
+    fi
 
     # Escape body for JSON (handle newlines and quotes), under the one
     # attribution line, which replaces any copy the caller wrote.
@@ -467,11 +472,21 @@ update_comment() {
 
     local body=""
     local body_file=""
+    local attach_paths=()
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --body) body="$2"; shift 2 ;;
             --body-file) body_file="$2"; shift 2 ;;
+            --attach)
+                if [ -z "${2-}" ]; then
+                    echo '{"error": "--attach requires a path argument"}' >&2
+                    return 1
+                fi
+                attach_paths+=("$2")
+                shift 2
+                ;;
+            --attach=*) attach_paths+=("${1#*=}"); shift ;;
             --) shift; break ;;
             -*) echo "{\"error\": \"Unknown option: $1. Run --help for valid options.\"}" >&2; return 1 ;;
             *) break ;;
@@ -491,8 +506,10 @@ update_comment() {
         return 1
     fi
 
-    local escaped_body
-    escaped_body=$(echo "$body" | jq -Rs '.')
+    if [ ${#attach_paths[@]} -gt 0 ]; then
+        attach_preflight_files "${attach_paths[@]}" || return 1
+        body=$(append_comment_attachments "$body" "${attach_paths[@]}") || return 1
+    fi
 
     local mutation='
     mutation UpdateComment($id: String!, $input: CommentUpdateInput!) {
@@ -509,8 +526,9 @@ update_comment() {
         }
     }'
 
-    local result
-    result=$(graphql_query "$mutation" "{\"id\": \"$comment_id\", \"input\": {\"body\": $escaped_body}}")
+    local variables result
+    variables=$(printf '%s\n' "$body" | jq -cRs --arg id "$comment_id" '{id: $id, input: {body: .}}') || return 1
+    result=$(graphql_query "$mutation" "$variables") || return 1
     normalize_mutation_response "$result" "commentUpdate" "comment"
 }
 

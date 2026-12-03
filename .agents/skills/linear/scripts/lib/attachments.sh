@@ -22,7 +22,7 @@ attach_issue_title() {
 }
 
 # -----------------------------------------------------------------------------
-# Upload path (issues create/update --attach, comments create --attach)
+# Upload path (issues and comments create/update --attach)
 # -----------------------------------------------------------------------------
 # Linear's upload flow:
 #   1. fileUpload(contentType, filename, size) returns uploadUrl, assetUrl and

@@ -428,10 +428,10 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
      - `[ENVELOPE_ID]` is the id of the envelope in the lane's inbox that answers the lane's `lane-question` for this step, or of an owner's directive the overseer relayed to the lane. A launch ruling, a fleet-log row or a session id is never that id.
      - Only this workflow writes the field.
 
-   After the close, the runtime creates the item's comment headed `## Completion Summary` through the tracker CLI, with one `--attach` per `attachments` path:
+   After the close, the runtime creates or updates the item's comment headed `## Completion Summary` through the tracker CLI.
 
-   - It records the comment's id and attachment links as `summary_comment`.
-   - Every later acceptance updates that one comment in place, with the recorded links rendered under the summary.
+   - It uploads the round's screenshot paths on create or update and keeps earlier links when it replaces the body.
+   - [Workflow state § Field Definitions](../schemas/workflow-state.md#field-definitions) describes recovery and how a repeat keeps existing links.
    - A failed post, which the reply's `summary.posted` names, leaves the acceptance standing.
    - A repeated close closes nothing again and reports the recorded end and word; it takes no other authorization.
 

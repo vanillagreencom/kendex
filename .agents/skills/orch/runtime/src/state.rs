@@ -453,6 +453,19 @@ pub struct SummaryComment {
     pub at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Rounds whose files the tracker confirmed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_rounds: Vec<String>,
+}
+
+/// The draft saved before sending a comment mutation. Its body ends where
+/// the tracker CLI will append any uploads. It is stored separately from
+/// the posted comment so the comment record stays readable during recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAttachments {
+    pub round: String,
+    pub body: String,
+    pub count: usize,
 }
 
 /// One attachment of the summary comment: the link line the tracker CLI

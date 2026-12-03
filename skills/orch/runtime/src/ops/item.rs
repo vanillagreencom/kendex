@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::state::{
-    self, Authorization, AuthorizedBy, Exception, ItemState, Record, RoundGroup, Stage, StageKind,
-    StageOutcome, SummaryComment, ValidateJob,
+    self, Authorization, AuthorizedBy, Exception, ItemState, PendingAttachments, Record,
+    RoundGroup, Stage, StageKind, StageOutcome, SummaryComment, ValidateJob,
 };
 use agent_runtime::effects::{JobHandle, SidecarRead};
 use agent_runtime::journal::Env;
@@ -143,17 +143,19 @@ pub struct AcceptResult {
     /// `ops::accept`.
     #[serde(default)]
     pub summary_file: Option<PathBuf>,
-    /// The files to attach to the summary comment where this acceptance
-    /// creates it, the round's screenshots as the dev return artifact names
-    /// them; an update keeps the links
-    /// the record carries instead.
+    /// The round's screenshots as the dev return artifact names them.
+    /// Acceptance attaches them on create or appends them on update.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PathBuf>,
     /// The comment the post earned, recorded as the item's
     /// `summary_comment` by the acceptance's own repeat of its request. A
     /// caller names the file, never the comment.
     #[serde(default)]
-    pub summary_comment: Option<SummaryComment>,
+    pub summary_comment: Option<Box<SummaryComment>>,
+    /// The draft accepted internally before the tracker mutation. Requests
+    /// from callers cannot supply it.
+    #[serde(skip)]
+    pub pending_summary_attachments: Option<Box<PendingAttachments>>,
 }
 
 /// Where a stage's end is read from: the file whose modification time the
@@ -357,7 +359,11 @@ pub struct ResultAccepted {
     /// The item's recorded Completion Summary comment, after this
     /// request's own record of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_comment: Option<SummaryComment>,
+    pub summary_comment: Option<Box<SummaryComment>>,
+    /// The unresolved mutation read in the same transition as the posted
+    /// comment. Only the acceptance's tracker effect uses this draft.
+    #[serde(skip)]
+    pub(super) pending_summary_attachments: Option<Box<PendingAttachments>>,
     /// How this acceptance's summary post ended, where a file was named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<super::accept::SummaryPost>,
@@ -989,7 +995,8 @@ pub(super) fn accept_result_at(
         (true, None) => None,
         (false, _) => stage.authorization.clone(),
     };
-    let summary_comment = record_summary_comment(path, doc, r.summary_comment.as_ref())?;
+    let summary_comment = record_summary_comment(path, doc, r.summary_comment.as_deref())?;
+    let pending_summary_attachments = record_pending_summary_attachments(path, doc, r)?;
     Ok(ResultAccepted {
         round_id: r.round_id.clone(),
         kind: stage.kind,
@@ -1000,6 +1007,7 @@ pub(super) fn accept_result_at(
         closed_now: closed.closed_now,
         authorization,
         summary_comment,
+        pending_summary_attachments,
         summary: None,
         issue: None,
     })
@@ -1016,12 +1024,12 @@ fn record_summary_comment(
     path: &Path,
     doc: &mut Document,
     given: Option<&SummaryComment>,
-) -> Result<Option<SummaryComment>> {
-    let recorded: Option<SummaryComment> = record::field(path, doc, SUMMARY_COMMENT_KEY)?;
+) -> Result<Option<Box<SummaryComment>>> {
+    let recorded: Option<Box<SummaryComment>> = record::field(path, doc, SUMMARY_COMMENT_KEY)?;
     let Some(given) = given else {
         return Ok(recorded);
     };
-    if let Some(recorded) = &recorded
+    if let Some(recorded) = recorded.as_deref()
         && recorded.id != given.id
     {
         return Err(Error::SummaryCommentDiffers {
@@ -1031,7 +1039,27 @@ fn record_summary_comment(
         });
     }
     record::set(doc, SUMMARY_COMMENT_KEY, serde_json::to_value(given)?);
-    Ok(Some(given.clone()))
+    Ok(Some(Box::new(given.clone())))
+}
+
+/// Keep the draft beside the posted comment in the acceptance transaction.
+/// A confirmed or reconciled comment clears the draft unless this write
+/// records the next draft.
+fn record_pending_summary_attachments(
+    path: &Path,
+    doc: &mut Document,
+    r: &AcceptResult,
+) -> Result<Option<Box<PendingAttachments>>> {
+    const KEY: &str = "pending_summary_attachments";
+    if let Some(draft) = &r.pending_summary_attachments {
+        record::set(doc, KEY, serde_json::to_value(draft)?);
+        return Ok(Some(draft.clone()));
+    }
+    if r.summary_comment.is_some() {
+        record::delete(doc, KEY);
+        return Ok(None);
+    }
+    Ok(record::field(path, doc, KEY)?)
 }
 
 /// The modification time of the artifact an acceptance rests on, in epoch

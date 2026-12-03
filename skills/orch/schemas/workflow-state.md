@@ -68,7 +68,8 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `validate_rounds` | object[] | `dev-return check`, `record-push` | One `{round_id, receipt, kind, mode, seconds, lanes?, selection?}` row per schema-valid dev receipt with validation time. |
 | `round_prunes` | object | `prune-round` | Round id to `{action, used_pct, mark_pct, bytes}` for the round's Cargo cleanup. |
 | `recovery_round_id`, `round_recovery` | string, object | `orch-runtime round recover` | The round a recovery minted for a stalled round, and `{from, to, reason}`. |
-| `summary_comment` | object | `accept-result` with `summary_file` | `{id, at, attachments}`: the item's `## Completion Summary` comment on the tracker. |
+| `summary_comment` | object | `accept-result` with `summary_file` | `{id, at, attachments?, attachment_rounds?}` for the posted summary. |
+| `pending_summary_attachments` | object | `accept-result` with `summary_file` | `{round, body, count}` for an unresolved tracker mutation. |
 | `verification` | object | `record-verification`, through `verify-head` and `verify-pr` | `{head, verdict, reason, source, at}` for a published head. |
 | `fixed_items`, `escalated_items`, `declined_items` | object[] | `record-disposition`, `state bucket`; `record-push` rewrites `commit` | The disposition buckets, each entry keyed by `location` and `description`. |
 | `pr_comment_review` | object | `record-comment-ledger`; `record-round` step `counted` with `counter: external` | The comment triage ledger. |
@@ -129,6 +130,8 @@ The members' rules, in the table's order:
 - `recovery_round_id`, `round_recovery`: a repeated recovery of the same round gives the same answer.
 - `summary_comment`: the comment is created once and updated in place by its id.
 - `summary_comment`: `attachments` is `{name, url, image}` per link the body carries, rendered on every update.
+- `summary_comment`: `attachment_rounds` holds the round IDs whose uploads the tracker confirmed. A repeated acceptance for a recorded round keeps its links.
+- `pending_summary_attachments`: Acceptance saves this before an attachment-bearing create or update. An update keeps the posted `summary_comment` and reads it by ID before another replacement. A create confirms its round when exactly one listed summary has the draft body plus the expected links. An unread or ambiguous result leaves the draft in place. If a complete list has no summary, the next create replaces the draft even when it carries no files. Confirmation records the posted comment and clears the draft in the same transition. The reply carries the posted comment only.
 - `verification`: `verdict` is `pass`, `fail` or `none`. `none` holds only where `reason` gives affirmative evidence of absence.
 - `verification`: a newer head's record replaces the older one.
 - `verification`: [submit-pr.md](../workflows/submit-pr.md) reads it before the merge step.
@@ -191,7 +194,7 @@ A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `out
 - `accept-result`'s `outcome` is required: `pass`, `fail`, `no-verdict`, `lost`, `stopped`, `no-change`, `handed-over` or `pass-excused`.
 - On a stage with `checkpoint_base`, a successful close at a different HEAD requires a confirmed `record-push` checkpoint for that HEAD at the round's recovery ref on `origin`. Acceptance reads the ref live. A successful close at the baseline needs no push.
 - `accept-result`'s `end: {from_artifact: PATH}` takes the file's modification time, bounded to `[start, now]`; without it, the entry ends now.
-- A repeat `accept-result` changes nothing and reports the recorded close.
+- A repeat `accept-result` reports the recorded close. If the request names a summary file, the tracker comment can still be updated.
 - A superseded entry cannot be accepted.
 - `reconcile-round {round_id}` closes each open `validate` entry of the round whose run will not end itself.
 - `reconcile-round`'s outcome is the run's sentinel word; `stopped` for a run never started or one a `stop` stands on; `lost` for a gone run with no sentinel and no `stop`.
