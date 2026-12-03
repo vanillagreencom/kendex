@@ -846,11 +846,15 @@ PATH="$NOCARGO" SETUP_DENY_CLAIM_LINK=1 run "$DC" bash -euc '
 assert_eq "$RC|$OUT" '69|' 'exact-key reader reports the refused fetch-only handoff'
 assert_contains "$ERR" "setup detail: agent-runtime-setup: cache-unwritable path=$CLAIM.lock.update/claim operation=ln" \
   'exact-key reader relays the new startup error'
+SETUP_DENY_CLAIM_LINK=1 run "$DC" "$SETUP" --detach --fetch --retry-build
+assert_eq "$RC|$OUT" '1|' 'detach: a Cargo-enabled retry refuses before announcing a build'
+assert_contains "$ERR" "agent-runtime-setup: cache-unwritable path=$CLAIM.lock.update/claim operation=ln" \
+  'detach: a Cargo-enabled retry identifies the failed claim link'
 if cmp -s "$CLAIM.failed" "$TMP_ROOT/prior.failed" && cmp -s "$CLAIM.log" "$TMP_ROOT/prior.log" &&
   [ ! -L "$CLAIM.lock" ] && [ ! -L "$CLAIM/.owner" ]; then
-  pass 'detach: a refused fetch-only handoff keeps the previous records and releases both claims'
+  pass 'detach: refused retries preserve both previous records and release both claims'
 else
-  fail 'detach: a refused fetch-only handoff keeps the previous records and releases both claims'
+  fail 'detach: refused retries preserve both previous records and release both claims'
 fi
 
 # A failed build holds a mailbox once per root and cause, then passes; it is

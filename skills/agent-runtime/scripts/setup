@@ -598,7 +598,8 @@ if [ "$detach" -eq 1 ]; then
       unbuilt cargo-missing
     fi
     build_scratch
-    exec 3>"$worker_log" || refuse cache-unwritable "path=$worker_log" "operation=open-log"
+    # Keep the previous diagnostic until the worker owns the claim.
+    exec 3>>"$worker_log" || refuse cache-unwritable "path=$worker_log" "operation=open-log"
     prepare() {
       if [ "$fetch" -eq 1 ]; then
         if agent_runtime_fetch "$tmp"; then return 0; fi
@@ -674,6 +675,10 @@ if [ "$detach" -eq 1 ]; then
       me="$(exec sh -c 'echo "$PPID"')"
       build_claim="$start $cap $me"
       trap clean_build EXIT
+      if [ "$fetch_only" -eq 0 ] && ! exec >"$worker_log" 2>&1; then
+        record_failure build-failed
+        refuse cache-unwritable "path=$worker_log" "operation=open-log"
+      fi
       detached_build
     ) </dev/null >&3 2>&1 3>&- &
     worker=$!
