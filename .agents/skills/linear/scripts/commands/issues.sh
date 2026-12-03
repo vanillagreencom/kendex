@@ -196,11 +196,13 @@ Create Options:
   action line (`**Name, what you do:** ...`), with an unquoted blank line
   between the blocks and before the first heading, if any. A header line over
   500 characters prints one `linear: advisory=issue-header-length line=N
-  length=N` line on stderr, and the write proceeds. A quoted opening holding
-  a file path, a Slack message ts, a mailbox id or a UTC time stamp prints one
-  `linear: advisory=issue-opening-detail line=N kinds=KIND[,KIND]` line naming
-  the description template and the reader rule, and the write proceeds; the
-  body below the opening is not read for it.
+  length=N` line on stderr, and the write proceeds. An opening with a code span,
+  file path, flag, file name, snake_case or camelCase word refuses with
+  `issue-opening-code` and the affected line. Rewrite the sentence in everyday
+  words for a non-engineer. Removing formatting leaves code-shaped words in
+  the sentence. A Slack message ts, mailbox id or UTC time stamp in the opening
+  still prints an `issue-opening-detail` advisory. These checks read only the
+  opening.
   Unfilled placeholders count as empty. Authors and reviewers
   judge the prose. Update judges the body after it reads the issue: a body
   equal to the stored one apart from a leading owner action line, which it

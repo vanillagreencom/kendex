@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # bash-runtime: 4
-# Surface: the filing bar on authored descriptions. Missing quoted openings
-# and invalid post-merge box fields refuse; header length and machine detail
-# in the opening remain advisory.
+# Surface: the filing bar on authored descriptions. Missing quoted openings,
+# code in the opening and invalid post-merge box fields refuse. Header length,
+# timestamps and machine IDs in the opening remain advisory.
 # An owner action placed on a stored legacy body is judged on its own length.
 # Inputs: linear scripts, this suite, and its assertion library.
 # Create and update routes share the guard. Completion and metadata keep
@@ -278,51 +278,64 @@ done
 detail_advisory() {
   sed -n 's/^linear: advisory=issue-opening-detail line=\([0-9]*\) kinds=\([^ ]*\) .*$/\1 \2/p' <<<"$ERR"
 }
-# Machine detail in the opening is advised on and written; the plain rows are
-# prose that shares a shape with a pattern.
+assert_code_refused() { # DESC LINE KINDS_JSON
+  assert_ne "$1 exits nonzero" "$RC" 0
+  # The refusal must tell the issue author what to rewrite and why unformatting is insufficient.
+  assert_jq "$1 names the code refusal and rewrite request" "$ERR" \
+    ".rule == \"issue-opening-code\" and .line == $2 and .kinds == $3 and (.fix | contains(\"everyday words\") and contains(\"formatting\"))"
+}
+
 PLAIN_WHY='The owner can use the updated instructions.'
-while IFS='|' read -r shape story why kinds; do
+while IFS='|' read -r shape story why line kinds; do
   candidate="> **Story:** $story"$'\n\n'"> **Why this matters:** ${why:-$PLAIN_WHY}"$'\n\n## Context'
   run_header_guard "$candidate"
-  assert_eq "opening detail $shape files" "$RC" 0
-  if [[ -z "$kinds" ]]; then
+  if [[ -n "$line" ]]; then
+    assert_code_refused "opening detail $shape" "$line" "$kinds"
+  elif [[ -z "$kinds" ]]; then
+    assert_eq "opening detail $shape files" "$RC" 0
     assert_eq "opening detail $shape prints no diagnostic" "$ERR" ""
   else
+    assert_eq "opening detail $shape files" "$RC" 0
     assert_eq "opening detail $shape names its kinds" "$(detail_advisory)" "1 $kinds"
   fi
 done <<'ROWS'
-plain|The owner reads the item and knows what changes.||
-url|The owner opens https://linear.app/x/issue/a.md to read it.||
-fractions|Agents and/or owners work 24/7 on version 1.5/2.0.||
-date-only|It ran on 2026-11-11 and again on Nov 10.||
-relative-path|The owner sees skills/linear/SKILL.md in the item.||file-path
-root-path|It writes /home/dev/x without asking.||file-path
-home-path|It writes ~/.cargo/bin/kendex.||file-path
-slack-ts|The owner said so in Slack 1794379603.893169.||slack-ts
-mailbox-id|Directive 1794379719-3476856-13832 asked for it.||mailbox-id
-utc-z|It ran at 2026-11-11T06:49:47.079Z.||utc-time
-utc-word|It ran at 2026-11-11 06:49 UTC.||utc-time
-why-block|The owner reads the item.|It costs a read of tmp/notes.md.|file-path
-several|At 2026-11-11T06:49:47Z it read tmp/a.md.||file-path,utc-time
+plain|The owner reads the item and knows what changes.|||
+product-names|The owner uses GitHub, Daytona, Linear and macOS.|||
+url|The owner opens https://linear.app/x/issue/a.md to read it.|||
+fractions|Agents and/or owners work 24/7 on version 1.5/2.0.|||
+date-only|It ran on 2026-11-11 and again on Nov 10.|||
+relative-path|The owner sees tools/guard in the item.||1|["file-path"]
+dot-directory|It writes .github/workflows without asking.||1|["file-path"]
+root-path|It writes /home/dev/x without asking.||1|["file-path"]
+home-path|It writes ~/.cargo/bin/kendex.||1|["file-path"]
+flag|The owner can use --x here.||1|["flag"]
+file-name|The owner can read 10-notes.md.||1|["file-name"]
+snake-case|The owner checks current_status.||1|["snake-case"]
+camel-case|The owner checks currentStatus.||1|["camel-case"]
+acronym|The owner checks userID.||1|["camel-case"]
+code-span|The owner checks `currentStatus`.||1|["code-span","camel-case"]
+slack-ts|The owner said so in Slack 1794379603.893169.|||slack-ts
+mailbox-id|Directive 1794379719-3476856-13832 asked for it.|||mailbox-id
+utc-z|It ran at 2026-11-11T06:49:47.079Z.|||utc-time
+utc-word|It ran at 2026-11-11 06:49 UTC.|||utc-time
+why-block|The owner reads the item.|It costs a read of tmp/notes.md.|3|["file-path","file-name"]
 ROWS
 
-echo "=== opening detail: each authored-description route writes and advises ==="
-DETAIL_OPENING="$(printf '%s\n\n%s\n\n%s' '> **Story:** The owner sees skills/linear/SKILL.md in the item.' "$WHY" '## Context')"
-while IFS='|' read -r operation expected; do
+echo "=== opening code: each authored-description route refuses before saving ==="
+DETAIL_OPENING="$(printf '%s\n\n%s\n\n%s' '> **Story:** The owner sees tools/guard in the item.' "$WHY" '## Context')"
+for operation in create update bulk-update; do
   case "$operation" in
     create) detail_args=(issues create --title 'Opening detail'); mutation=issueCreate ;;
     update) detail_args=(issues update CC-1); mutation=issueUpdate ;;
     bulk-update) detail_args=(issues bulk-update CC-1 CC-2); mutation=issueUpdate ;;
   esac
-  run_linear "${detail_args[@]}" --description "$DETAIL_OPENING"$'\n\n'"$REACH_LINE"$'\n'"$SUPERSESSION_LINE"
-  assert_written "$operation with machine detail in the opening" "$mutation"
-  assert_eq "$operation advises once per written issue" "$(detail_advisory)" "$(printf "$expected")"
-done <<'ROWS'
-create|1 file-path
-update|1 file-path
-bulk-update|1 file-path\n1 file-path
-ROWS
-
+  filing_tail=$'\n\n'"$REACH_LINE"$'\n'"$SUPERSESSION_LINE"
+  run_linear "${detail_args[@]}" --description "$DETAIL_OPENING$filing_tail"
+  assert_code_refused "$operation with a path in the opening" 1 '["file-path"]'
+  assert_unwritten "$operation with a path in the opening"
+  run_linear "${detail_args[@]}" --description "$OUTCOME$filing_tail"
+  assert_written "$operation with an everyday opening" "$mutation"
+done
 
 # The body keeps its paths, ids and times.
 run_header_guard "$OUTCOME"$'\n\nRead skills/linear/SKILL.md, Slack 1794379603.893169 at 2026-11-11T06:49:47Z.'

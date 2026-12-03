@@ -443,6 +443,34 @@ issue_supersession_valid() {
 	[ "$seen" = true ]
 }
 
+readonly LINEAR_ISSUE_OPENING_JQ='
+	# The issue template produces the quoted blocks. Keep their body text
+	# separate from the rest of the description, where code is useful.
+	def opening_parts:
+		capture("^> \\*\\*Story:\\*\\*(?<story>[^\\n]*(?:\\n>[^\\n]*)*)(?<gap>\\n[ \\t]*\\n(?:[ \\t]*\\n)*)> \\*\\*Why this matters:\\*\\*(?<why>[^\\n]*(?:\\n>[^\\n]*)*)(?:\\n[ \\t]*\\n(?:[ \\t]*\\n)*(?:#{1,6}[ \\t]+[\\s\\S]*)?|\\n?)$") // null;
+	def opening_value:
+		gsub("\n> ?"; " ") | gsub("^\\s+|\\s+$"; "")
+		| length > 0 and (test("^(\\[[^]\\r\\n]+\\]\\s*)+$") | not);
+	def opening_code_kinds:
+		# Links, ratios and the conjunction and/or share punctuation with
+		# paths. Keep macOS, the product name used in KEN openings, readable.
+		gsub("\\b[A-Za-z][A-Za-z0-9+.-]*://[^\\s<>`]+"; " ")
+		| gsub("\\band/or\\b"; " "; "i") as $text
+		| [{kind: "code-span", pattern: "`[^`]+`"},
+		   {kind: "file-path", pattern: "(?<![\\w:/.~-])(?:(?:~|\\.{1,2})?/[\\w.-]+|[[:alpha:]_.][\\w.-]*/[\\w.-]*[[:alpha:]_])"},
+		   {kind: "flag", pattern: "(?<![\\w-])--[[:alpha:]][\\w-]*"},
+		   {kind: "file-name", pattern: "(?<![\\w.@-])[[:alnum:]_][\\w.-]*\\.[A-Za-z][A-Za-z0-9]*(?![\\w@-])"},
+		   {kind: "snake-case", pattern: "(?<!\\w)[[:alpha:]][[:alnum:]]*(?:_[[:alnum:]]+)+\\b"},
+		   {kind: "camel-case", pattern: "(?<!\\w)(?!macOS\\b)[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+[A-Za-z0-9]*|[A-Z]{2,})\\b"}]
+		| map(.pattern as $p | select($text | test($p)) | .kind);
+	def opening_code($line):
+		. as $opening
+		| ($opening.story | split("\n")) as $story
+		| ($line + ($story | length) + ($opening.gap | split("\n") | length) - 2) as $why_line
+		| [($story | to_entries[] | {line: ($line + .key), kinds: (.value | opening_code_kinds)}),
+		   ($opening.why | split("\n") | to_entries[] | {line: ($why_line + .key), kinds: (.value | opening_code_kinds)})
+		   | select(.kinds | length > 0)];'
+
 # require_issue_header_shape DESCRIPTION [STORED] — 0 to proceed, 1 + a JSON
 # error on stderr for the caller to return on. A checkbox outside `## Done
 # when` is refused, since no completion reader numbers it. A post-merge
@@ -452,9 +480,8 @@ issue_supersession_valid() {
 # action line: overseer create calls that capture stdout can miss a stderr
 # advisory and file no explanation.
 # Linear accepts arbitrary text, so this caller holds the opening requirement.
-# A header over ISSUE_HEADER_MAX characters prints one advisory on stderr and
-# the write proceeds, as does an opening holding machine detail: the
-# communication package keeps message-format checks advisory.
+# Code-shaped words in those blocks refuse. Long headers and machine timestamps
+# or IDs in the opening remain advisory.
 # A refused body prints the refusal alone. The reach guard's setting turns the
 # filing bar on or off.
 #
@@ -472,29 +499,19 @@ require_issue_header_shape() {
 	parsed=$(done_when_parse "$1" '[]') || return 1
 	# One line per advisory, or the refusal alone as one JSON line.
 	verdict=$(jq -rn --arg desc "$1" --arg stored "${2-}" --argjson has_stored "$has_stored" \
-		--argjson max "$ISSUE_HEADER_MAX" --argjson parsed "$parsed" '
+		--argjson max "$ISSUE_HEADER_MAX" --argjson parsed "$parsed" "$LINEAR_ISSUE_OPENING_JQ"'
 		def header: test("^(\\*\\*[^*]+(\\*\\*:|:\\*\\*)|[Rr]eached [Bb]y:)");
 		def owner_action: test("^\\*\\*[^*\\s]+, what you do:\\*\\* [^\\r\\n]*$");
 		def without_owner_action: gsub("\r\n"; "\n") | split("\n")
 			| if (.[0] // "" | owner_action) then .[1:] | if .[0] == "" then .[1:] else . end else . end
 			| join("\n");
-		# Project-management templates produce the two quoted blocks. This checks
-		# their boundaries and values; authors and reviewers judge their prose.
-		def opening_value:
-			gsub("\n> ?"; " ") | gsub("^\\s+|\\s+$"; "")
-			| length > 0 and (test("^(\\[[^]\\r\\n]+\\]\\s*)+$") | not);
-		def opening_parts:
-			(try capture("^> \\*\\*Story:\\*\\*(?<story>[^\\n]*(?:\\n>[^\\n]*)*)\\n[ \\t]*\\n(?:[ \\t]*\\n)*> \\*\\*Why this matters:\\*\\*(?<why>[^\\n]*(?:\\n>[^\\n]*)*)(?:\\n[ \\t]*\\n(?:[ \\t]*\\n)*(?:#{1,6}[ \\t]+[\\s\\S]*)?|\\n?)$") catch null) // null;
-		def opening: opening_parts | . != null and (.story | opening_value) and (.why | opening_value);
 		def long_header($max): "linear: advisory=issue-header-length line=\(.line) length=\(.length) max=\($max) fix=Keep each header to one short sentence and move the detail under a section.";
 		# Machine detail the owner, who reads only the opening, cannot use. Only
 		# the opening is read: the body keeps its paths and ids. A slack-ts is a
 		# message ts, epoch seconds and six digits (docs.slack.dev
 		# messaging/retrieving-messages); a mailbox-id is what lane-mail mints,
-		# epoch seconds, pid and $RANDOM. A file path has a slash and a
-		# letter-led extension, or starts at a root; a URL is not one.
+		# epoch seconds, pid and $RANDOM.
 		def opening_detail: [
-			{kind: "file-path", pattern: "(?<![\\w:/.~-])(?:(?:~|\\.{1,2})?/[\\w.-]+(?:/[\\w.-]+)*|(?:[\\w.-]+/)+[\\w.-]*\\w\\.[A-Za-z][A-Za-z0-9]{0,7}\\b)"},
 			{kind: "slack-ts", pattern: "(?<![\\w.])[0-9]{10}\\.[0-9]{6}(?!\\w|\\.[0-9])"},
 			{kind: "mailbox-id", pattern: "(?<![\\w-])[0-9]{10}-[0-9]+-[0-9]+(?![\\w-])"},
 			{kind: "utc-time", pattern: "\\b[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\\.[0-9]+)?)?(?:Z|[ ]?UTC)\\b"}];
@@ -530,13 +547,21 @@ require_issue_header_shape() {
 			| . + {error: (.rule + " line=\(.line) box=\(.box)\nfix=" + .fix)} | tojson
 		  elif $post != null then
 			$post + {error: ($post.rule + " box=\($post.box)\nfix=" + $post.fix)} | tojson
-		  elif ($lines | map(select($first != null and .line >= $first.line) | .text) | join("\n") | opening | not) then
-			{rule: "issue-header-opening", line: ($first.line // 1),
-			 fix: "Open with nonempty quoted Story and Why this matters blocks, separated by an unquoted blank line, before a blank line and the first heading."}
-			| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
 		  else
-			($lines | map(select(.line >= $first.line) | .text) | join("\n") | opening_parts | opening_detail_advice($first.line)),
-			($long[] | long_header($max))
+			($lines | map(select($first != null and .line >= $first.line) | .text) | join("\n") | opening_parts) as $opening
+			| if ($opening == null or ($opening.story | opening_value | not) or ($opening.why | opening_value | not)) then
+				{rule: "issue-header-opening", line: ($first.line // 1),
+				 fix: "Open with nonempty quoted Story and Why this matters blocks, separated by an unquoted blank line, before a blank line and the first heading."}
+				| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
+			  else
+				($opening | opening_code($first.line) | first) as $code
+				| if $code != null then
+					$code + {rule: "issue-opening-code", fix: "Rewrite the sentence in everyday words for a non-engineer. The words themselves need to change even if you remove the formatting."}
+					| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
+				  else
+					($opening | opening_detail_advice($first.line)), ($long[] | long_header($max))
+				  end
+			  end
 		  end') || return 1
 	[[ -n $verdict ]] || return 0
 	printf '%s\n' "$verdict" >&2

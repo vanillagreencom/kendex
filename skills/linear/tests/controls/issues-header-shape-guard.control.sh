@@ -2,8 +2,8 @@
 control_expect "a create opening with a **Source**: line exits nonzero"
 control_expect "a create whose first non-empty line is Reached by: exits nonzero"
 control_replace scripts/lib/issue-validation.sh 1 \
-	'		  elif ($lines | map(select($first != null and .line >= $first.line) | .text) | join("\n") | opening | not) then' \
-	'		  elif false then'
+	'			| if ($opening == null or ($opening.story | opening_value | not) or ($opening.why | opening_value | not)) then' \
+	'			| if $opening == null then empty elif ($opening.story | opening_value | not) or ($opening.why | opening_value | not) then'
 
 # Advisory, not refusal. Refusing on any advisory stops a body the filing bar
 # only advises on from being written.
@@ -22,9 +22,9 @@ control_replace scripts/lib/issue-validation.sh 1 \
 	'	[[ $verdict != "{"* ]]' \
 	'	true'
 
-# Without the opening-detail advisory a machine-detail opening files unadvised.
-control_expect "opening detail relative-path names its kinds"
-control_expect "create advises once per written issue"
+# Without the refusal an issue with a code-shaped word in the opening is saved.
+control_expect "opening detail relative-path exits nonzero"
+control_expect "create with a path in the opening refuses before any API call"
 control_replace scripts/lib/issue-validation.sh 1 \
-	'			($lines | map(select(.line >= $first.line) | .text) | join("\n") | opening_parts | opening_detail_advice($first.line)),' \
-	'			empty,'
+	'				| if $code != null then' \
+	'				| if false then'
