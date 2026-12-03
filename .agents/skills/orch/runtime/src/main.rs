@@ -957,6 +957,9 @@ enum CycleOp {
 #[derive(Subcommand)]
 enum WatchOp {
     /// Claim the fleet state and run the duties until `watch stop`.
+    #[command(
+        after_help = "EVENT triage <id> is emitted for each item in the team's Triage state without a held row."
+    )]
     Run {
         #[command(flatten)]
         target: Target,

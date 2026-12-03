@@ -78,6 +78,9 @@ case "$query" in
     printf '%s' '{"data":{"issueLabels":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"label-uuid"}]}}}___HTTP_CODE___200'
   fi
   ;;
+*"query GetState("*)
+  printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-backlog","type":"backlog"}]}}}___HTTP_CODE___200'
+  ;;
 *"issueCreate(input:"*)
   title_in="$(jq -r '.variables.input.title // empty' <<<"$payload")"
   if [ "$title_in" = "REJECT-CREATE" ]; then

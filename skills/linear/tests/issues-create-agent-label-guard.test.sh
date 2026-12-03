@@ -53,6 +53,9 @@ case "$query" in
     printf '%s' '{"data":{"issueLabels":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"label-uuid"}]}}}___HTTP_CODE___200'
   fi
   ;;
+*"query GetState("*)
+  printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-backlog","type":"backlog"}]}}}___HTTP_CODE___200'
+  ;;
 *"issueCreate(input:"*)
   printf '%s' '{"data":{"issueCreate":{"success":true,"issue":{"id":"issue-uuid","identifier":"TEAM-1","title":"t","description":"","state":{"name":"Todo","type":"unstarted"},"assignee":null,"project":null,"projectMilestone":null,"cycle":null,"parent":null,"team":{"name":"Configured"},"labels":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"priority":3,"estimate":null,"sortOrder":1.0,"url":"https://linear.app/x/issue/TEAM-1","createdAt":"2026-08-08T00:00:00Z","updatedAt":"2026-08-08T00:00:00Z","archivedAt":null,"trashed":null,"relations":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"inverseRelations":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}___HTTP_CODE___200'
   ;;
@@ -146,14 +149,14 @@ bare create is refused|agent:generalist, agent:rust|err|--title "Unrouted follow
 a create with only non-agent labels is refused|agent:generalist, agent:rust|err|--title "Unrouted follow-up" --labels "bug,docs"|unrouted agent:generalist, agent:rust
 a typoed agent label is refused, naming it and the declared set|agent:generalist, agent:rust|err|--title Typo --labels "agent:generalst"|unknown agent:generalst~agent:generalist, agent:rust
 two typoed agent labels are both named|agent:generalist, agent:rust|err|--title Typo --labels "agent:generalst,agent:rustt"|unknown agent:generalst, agent:rustt~agent:generalist, agent:rust
-a declared agent label passes and every label resolves onto the create|agent:generalist, agent:rust|err|--title Routed --labels "bug,agent:rust"|created GetLabel(name="bug"),GetLabel(name="agent:rust"),CreateIssue(input.title="Routed",input.labelIds.0="label-uuid",input.labelIds.1="label-uuid")
-a declared agent label passes through --label|agent:generalist, agent:rust|err|--title "Routed single" --label "agent:generalist"|created GetLabel(name="agent:generalist"),CreateIssue(input.title="Routed single",input.labelIds.0="label-uuid")
---no-agent-label permits a deliberate bare create|agent:generalist, agent:rust|err|--title "Intake mirror" --no-agent-label|created CreateIssue(input.title="Intake mirror")
---no-agent-label permits a non-agent-labeled create|agent:generalist, agent:rust|err|--title "Intake mirror" --no-agent-label --labels bug|created GetLabel(name="bug"),CreateIssue(input.title="Intake mirror",input.labelIds.0="label-uuid")
-no declaration: a bare create is unaffected|none|err|--title "Bare repo create"|created CreateIssue(input.title="Bare repo create")
-no declaration: an unresolvable agent label warn-skips|none|err|--title "Undeclared skip" --labels "agent:ghost"|created GetLabel(name="agent:ghost"),CreateIssue(input.title="Undeclared skip") warn agent:ghost
-an empty declaration: a bare create is unaffected|empty|err|--title "Empty declaration create"|created CreateIssue(input.title="Empty declaration create")
-comma-space labels reach the guard and the resolver trimmed|agent:generalist, agent:rust|err|--title "Natural input" --labels "bug, agent:rust"|created GetLabel(name="bug"),GetLabel(name="agent:rust"),CreateIssue(input.title="Natural input",input.labelIds.0="label-uuid",input.labelIds.1="label-uuid")
+a declared agent label passes and every label resolves onto the create|agent:generalist, agent:rust|err|--title Routed --labels "bug,agent:rust"|created GetLabel(name="bug"),GetLabel(name="agent:rust"),GetTeam(name="team-uuid"),GetState(name="Backlog"),CreateIssue(input.title="Routed",input.labelIds.0="label-uuid",input.labelIds.1="label-uuid")
+a declared agent label passes through --label|agent:generalist, agent:rust|err|--title "Routed single" --label "agent:generalist"|created GetLabel(name="agent:generalist"),GetTeam(name="team-uuid"),GetState(name="Backlog"),CreateIssue(input.title="Routed single",input.labelIds.0="label-uuid")
+--no-agent-label permits a deliberate bare create|agent:generalist, agent:rust|err|--title "Intake mirror" --no-agent-label|created GetTeam(name="team-uuid"),GetState(name="Backlog"),CreateIssue(input.title="Intake mirror")
+--no-agent-label permits a non-agent-labeled create|agent:generalist, agent:rust|err|--title "Intake mirror" --no-agent-label --labels bug|created GetLabel(name="bug"),GetTeam(name="team-uuid"),GetState(name="Backlog"),CreateIssue(input.title="Intake mirror",input.labelIds.0="label-uuid")
+no declaration: a bare create is unaffected|none|err|--title "Bare repo create"|created GetTeam(name="team-uuid"),GetState(name="Backlog"),CreateIssue(input.title="Bare repo create")
+no declaration: an unresolvable agent label warn-skips|none|err|--title "Undeclared skip" --labels "agent:ghost"|created GetLabel(name="agent:ghost"),GetTeam(name="team-uuid"),GetState(name="Backlog"),CreateIssue(input.title="Undeclared skip") warn agent:ghost
+an empty declaration: a bare create is unaffected|empty|err|--title "Empty declaration create"|created GetTeam(name="team-uuid"),GetState(name="Backlog"),CreateIssue(input.title="Empty declaration create")
+comma-space labels reach the guard and the resolver trimmed|agent:generalist, agent:rust|err|--title "Natural input" --labels "bug, agent:rust"|created GetLabel(name="bug"),GetLabel(name="agent:rust"),GetTeam(name="team-uuid"),GetState(name="Backlog"),CreateIssue(input.title="Natural input",input.labelIds.0="label-uuid",input.labelIds.1="label-uuid")
 a declared label missing in Linear hard-fails the create|agent:generalist, agent:rust, agent:ghost|err|--title "Stale declared label" --labels "agent:ghost"|unresolved agent:ghost
 --help never trips the guard|agent:generalist, agent:rust|out|--help|help
 '

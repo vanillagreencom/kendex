@@ -17,7 +17,7 @@ Analyze issues and projects for relations, labels, hierarchy, placement, duplica
 | `--project <name>` / `--project` | `project` | Every issue in the named or active project |
 | `--team` | `team` | Every Backlog/Todo/In Progress/In Review issue on the team |
 | `--issues <file>` | `issues` | Items from [audit-issues-input.md](../schemas/audit-issues-input.md) |
-| `--single <file>` | `single` | The one item in an [audit-issues-input.md](../schemas/audit-issues-input.md) file |
+| `--single <file>` | `single` | One proposed item or a batch of existing Triage items in an [audit-issues-input.md](../schemas/audit-issues-input.md) file |
 | `--project-order` | `project-order` | All projects and initiatives |
 
 `--inventory <file>` accompanies `--team` or `--issues` on Linear: the pass inventory the brief hands over, read per § 1.1.2.
@@ -764,11 +764,11 @@ File: tmp/audit-[MODE]-YYYYMMDD-HHMMSS.json
 
 ## 14. Single-Item Mode
 
-One filing: the creation bar, a title-level duplicate check, explicit supersession and relation confirmation, the label set and the placement, then § 12 and § 13. No other section runs: no contracts, no inferred relation or hierarchy analysis, no comparison-set bodies, and no § 6 cancellation sweep.
+One filing or one Triage batch: the creation bar, a title-level duplicate check, explicit supersession and relation confirmation, the label set and the placement, then § 12 and § 13. No other section runs: no contracts, no inferred relation or hierarchy analysis, no comparison-set bodies, and no § 6 cancellation sweep.
 
 1. **Input.** Read the file as § 1.1 reads `issues` mode.
-   - It holds exactly one `items[]` entry and no `hierarchy_contract`.
-   - Any other shape halts naming the item count, and the caller runs `--issues`.
+   - It holds one proposed entry, or for `source: "triage"`, one or more distinct existing Linear identifiers. Neither form takes a `hierarchy_contract`.
+   - Refuse an invalid shape. For Triage, fetch the live entries through § 1.4. Report any that have already left Triage with their live state, and return no disposition for them. An unread item stops the pass.
 2. **Scope and labels.** § 1.1.1, then § 1.2.
 3. **Placement.**
    - Linear: use the § 1.6 project read and [project-map.md § Routing](../references/project-map.md#routing):
@@ -793,6 +793,8 @@ One filing: the creation bar, a title-level duplicate check, explicit supersessi
    - Another title naming the item's problem makes the item `skip` with that issue as `target` and reason `covered by [ISSUE_ID]`.
    - Read a matched issue's body (`issues get [ISSUE_ID]`, or `gh issue view [N] --repo [REPOSITORY] --json body`) only when its title alone leaves the match open. Read no other body.
 
+   For Triage, also compare the batch against itself. If two inputs describe the same problem and both clear the bar, choose one to accept and name it as the duplicate target. A duplicate must point to an active kept issue or a batch entry that will be accepted.
+
    This same read gives a `create` its `create_fields.supersession` in the § 6.1 form: each confirmed `supersedes[]` entry by its `when`, else `none found; searched: [TERMS]`, naming the title terms checked against the open titles.
 
 5. **Action.** § 10.1, then `create` or `skip`. No other action.
@@ -800,6 +802,13 @@ One filing: the creation bar, a title-level duplicate check, explicit supersessi
    - The create's `hierarchy` is `{"action": "make_child", "parent": null}` when the input's `parent_issue` names a container whose one deliverable the item is a part of, or when the input's `in_pr_bundle` is true and its `parent_issue` is the issue being worked (§ 7.1's in-PR bundle case). Otherwise it is `{"action": "none", "parent": null}`.
    - When the input `description` has `## Owner directive (verbatim)`, copy its block unchanged into `create_fields.description`. Restated Requirements and Done when may add detail, never replace, shorten or reorder it.
 
-Return per § 13: `mode: "single"` in the issue-mode shape of [audit-output.md](../schemas/audit-output.md), one `issues[]` row.
+**Triage entries.** Apply the installed skill's Intake rules where defined, and § 10.1 including finding-disposition Step 0 for every source. Use the live issue and linked report to establish the reach and evidence.
+
+- Preserve the input index and identifier in each current row. Use `create` to accept the existing item. Fill the full label set, priority and project placement, and give its target state (Backlog or Todo under [audit-issues § 7.2.1](audit-issues.md#721-position-in-the-active-project)) in the reason.
+- Use `skip` for a decline with its specific reason. For a duplicate set `target` to the kept issue and name it in the reason. Set `target` to null for any other decline.
+- For an outside-contribution mirror, include the label, priority, project and target-state fields for a possible take-over even on a `skip` row. The owner's contribution ask decides whether the overseer uses them.
+- An accept carries no new description, hierarchy or supersession writes. Do not sweep or make dispositions for the comparison set.
+
+Return per § 13 with `mode: "single"` in the issue-mode shape of [audit-output.md](../schemas/audit-output.md). Return one `issues[]` row per current input.
 
 For an authorized single filing, [audit-issues § 4.1](audit-issues.md#41-delegate) runs this section in the filing session: the row goes straight to its § 5, and no file is written.

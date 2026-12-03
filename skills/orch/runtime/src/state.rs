@@ -1451,8 +1451,7 @@ where
     Ok(())
 }
 
-/// The verdict words the watch rebuilds its acknowledged triage keys from.
-pub const ACKNOWLEDGED_VERDICTS: &[&str] = &["kept", "canceled"];
+pub(crate) const HELD_TRIAGE_VERDICT: &str = "held";
 
 /// The fleet state: the fields the lane, overseer and intent operations
 /// read. `triaged` rows stay untyped: a row may be a string or carry an
@@ -1470,19 +1469,12 @@ pub struct FleetState {
 }
 
 impl FleetState {
-    /// The issue keys the watch reads as acknowledged: `issue` of every
-    /// object row whose verdict is `kept` or `canceled`. A string row or an
-    /// `item`-keyed row names no key and is skipped.
-    pub fn acknowledged_issues(&self) -> Vec<String> {
+    /// The issues waiting on an owner ask, which the watch skips in Triage.
+    pub fn held_triage_issues(&self) -> std::collections::BTreeSet<&str> {
         self.triaged
             .iter()
-            .filter_map(|row| {
-                let verdict = row.get("verdict")?.as_str()?;
-                if !ACKNOWLEDGED_VERDICTS.contains(&verdict) {
-                    return None;
-                }
-                row.get("issue")?.as_str().map(str::to_owned)
-            })
+            .filter(|row| row["verdict"] == HELD_TRIAGE_VERDICT)
+            .filter_map(|row| row["issue"].as_str())
             .collect()
     }
 
@@ -2098,7 +2090,7 @@ mod tests {
         );
         assert!(fleet.triaged[1].get("item").is_some());
         assert!(fleet.triaged[2].is_string());
-        assert_eq!(fleet.acknowledged_issues(), vec!["KEN-4411".to_owned()]);
+        assert!(fleet.held_triage_issues().is_empty());
         inspect(&path).unwrap();
     }
 

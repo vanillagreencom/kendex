@@ -135,7 +135,7 @@ Create Options:
   --description-file <path>  Read description from file (preferred for markdown)
   --label(s) <a,b,c>    Comma-separated label names
   --project <name|uuid> Project (name or UUID, auto-resolved)
-  --state <name>        Initial state (case-sensitive, fails with available list)
+  --state <name>        Initial state (default Backlog; case-sensitive, fails with available list)
   --priority <0-4>      Priority: 0=None, 1=Urgent, 2=High, 3=Normal, 4=Low
   --estimate <1-5>      Effort estimate (points)
   --assignee <name|me|email|id>  Assignee: a name matches as a substring, an
@@ -1521,7 +1521,7 @@ create_issue() {
     local description_file=""
     local labels=""
     local project=""
-    local state=""
+    local state="Backlog"
     local priority=""
     local assignee=""
     local delegate=""
@@ -1583,7 +1583,12 @@ create_issue() {
             shift 2
             ;;
         --state | --status)
+            linear_require_option_value "$@" || return 1
             state="$2"
+            if [ -z "$state" ]; then
+                printf '{"error":"--state requires a nonempty value"}\n' >&2
+                return 1
+            fi
             shift 2
             ;;
         --priority)
@@ -1775,6 +1780,11 @@ create_issue() {
         done
     fi
 
+    local state_id=""
+    if [ -n "$state" ]; then
+        state_id=$(resolve_state_id "$state" "$team_id") || return 1
+    fi
+
     # Uploads run only after the routing guard and the resolvers above.
     if [ ${#attach_paths[@]} -gt 0 ]; then
         upload_attach_paths "${attach_paths[@]}" || return $?
@@ -1820,13 +1830,7 @@ create_issue() {
         input_parts+=("\"projectId\": \"$project_id\"")
     fi
 
-    # Handle state (fail fast with available states on miss)
-    if [ -n "$state" ]; then
-        local state_id
-        state_id=$(resolve_state_id "$state" "$team_id")
-        if [ -z "$state_id" ]; then
-            return 1
-        fi
+    if [ -n "$state_id" ]; then
         input_parts+=("\"stateId\": \"$state_id\"")
     fi
 

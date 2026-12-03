@@ -32,7 +32,7 @@
 //! Beside the claim, the runner that holds it records the flags it was
 //! started with ([`StartFlags`]), so a start from that record (`watch start
 //! --foreground`, what a service manager restarts) runs with the same
-//! triage floor and repositories. The record outlives the claim: a stop
+//! merge discovery floor and repositories. The record outlives the claim: a stop
 //! releases the claim and leaves the flags for the next start.
 
 use agent_runtime::record::FLEET_FILE_NAME;

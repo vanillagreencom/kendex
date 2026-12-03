@@ -109,6 +109,7 @@ Run this on each [`heartbeat`](#heartbeat) and on each [`owner-ask-resolved`](#o
 3. Read `.agents/skills/orch/scripts/orch-runtime state log audit --fleet` before taking a ruling. If it refuses, leave the affected decisions pending. A `ruling` whose text starts `owner-ask [ASK_ID] answer=[ANSWER_ID] ` records a settled outcome. Reuse that ruling and its answer ID. For an already-closed ask, the ruling must match the exact bound answer ID. Otherwise apply the answering gate, including [§ Outside contributions](#outside-contributions) for a contribution. Once the outcome stands, record the ruling under [communication-modes.md § Recording](communication-modes.md#recording) with the same prefix and selected answer ID. On an unconfirmed append, read the log before closing or acting again.
 4. Once the ruling stands, confirm its final notice before closing a still-open ask. Read the outbound events for an owner notice with this ask's `ref`, the recorded ruling's outcome and no `progress: true`. If none stands, send it under [communication-modes.md § Closing](communication-modes.md#closing) and require the sent receipt for this ask. On a repeat refusal, confirm that the named notice meets the same tests. If the named notice belongs to another ask or is a progress update, send distinct final text that identifies this question. On an unread or unconfirmed result, report the cause and leave a still-open ask pending.
 5. Once the notice is confirmed, close a still-open ask with `lane-mail resolve --item overseer --id [ASK_ID] --answer-id [ANSWER_ID]`. If close refuses, reuse the ruling and notice on the next reconciliation. An event whose exact bound close was verified in step 2 takes no close here.
+   - On close, release any Triage hold bound to this ask as [§ `triage`](#triage) specifies. On a heartbeat, also reconcile any remaining Triage holds whose exact mailbox close and ruling already stand. This recovers a release interrupted after close.
 
 ### Lane proposals
 
@@ -116,12 +117,12 @@ A lane posts each proposal as a tracker comment and reports it with a `Proposal 
 
 1. Record each `Proposal comment:` notice in the fleet log: the tracker, the repository, the issue, and the comment's ID or URL.
 2. Group the pending comments by tracker and by the source pull request's repository. A proposal whose source pull request has not merged waits for the next sweep.
-3. For each group, launch one fresh one-shot canonical `tpm` subagent on the surface's lowest-cost model, by the launch call § `triage` names, with `tpm` in place of `maintainer`.
+3. For each group, launch one fresh one-shot canonical `tpm` subagent on the surface's lowest-cost model, using the surface's generated-agent call ([SKILL.md § Runtime Notes](../SKILL.md#runtime-notes)).
    - Send it the project-management skill's `workflows/proposal-sweep.md`.
    - The brief names a checkout of the source repository on this host as its worktree, the group's tracker, tracker repository and source repository, the fleet's issue IDs, and the group's comment bindings.
    - The sweep creates no carrier item and starts no lane.
    - Its analysis never runs in the overseer.
-4. Capture its single final return, then retire it as § `triage` says.
+4. Capture its [single final return](skill-rules.md#single-return-message), then retire it through that surface's shut-down call. Retire it on a capture failure as well.
 5. Accept the return only when all of these hold:
    - It holds no other text and parses as one issue-mode audit object.
    - Its `tracker`, and for GitHub its `repository`, equal the group's.
@@ -881,6 +882,7 @@ For the overseer, the watch tells the owner on its next pass, once per unread st
    - The rendered body is the report's whole read of the fleet.
    - Read a record from its home by item only where a row needs explaining, and print no state file.
 2. Write the work's outcomes to `[PATH]` with the communication skill's [summary template](../../communication/references/reports.md#summary-template).
+   - For a Linear team, include the [Triage Blocked line](heartbeat-audit.md#progress-report).
 3. Run `.agents/skills/orch/scripts/orch-runtime report write --state [OVERSEE_STATE] --repo [REPO] --summary-file [PATH]` with the same values.
 4. Give the chat the summary in `[PATH]`.
    - Never paste the reply's `result.body` into the chat: the rendered body stays in the report file at `result.path`, which the owner's notice attaches.
@@ -934,52 +936,18 @@ Before judging launch holds, run [§ Reconcile answered owner asks](#reconcile-a
    - `launch-queue unread` reports a failed queue or capacity read.
 5. Run each of these:
    - Run § Lane proposals over every fleet issue in its tracker and repository group.
-   - Apply [heartbeat-audit.md](heartbeat-audit.md), apart from the proposal sweep and the `triage` verifier.
+   - Apply [heartbeat-audit.md](heartbeat-audit.md).
    - Apply [design-review.md](design-review.md)'s `heartbeat` entry to every `running` lane.
-6. Run the triage pass:
-   1. Run [oversee-reads.md § Bounded issue reads](oversee-reads.md#bounded-issue-reads).
-   2. Drop the IDs the fleet state's `triaged` already records, and send the rest through § `triage`.
-   3. Judge only issues a fleet lane filed. They are the created-issue records in each lane item's workflow state (`audit_issues_created`, `pr_comment_review.issues_created`), and each lane pull request body's Created Issues section. For a tracker with no such state, the created-since listing is the backstop.
-   4. Leave every other issue alone.
 
 ### `triage`
 
-`EVENT triage [ID]`: an issue the triage pass owes a verdict. The watch prints it every pass until the fleet state's `triaged` list records one.
+`EVENT triage [ID]` carries a Triage item for acceptance. Triage is for GitHub-synced intake only. A team with no GitHub-synced issues keeps it off.
 
-1. Run [oversee-reads.md § Bounded issue reads](oversee-reads.md#bounded-issue-reads), and set `[ISSUES]` to the identifiers it prints. Take out each Linear mirror that [§ Outside contributions](#outside-contributions) judges on GitHub, recorded as it says.
-2. Cross-check `gh issue list --repo [REPO] --state open` for the first repository.
-   - An open GitHub issue whose Linear mirror is Done is residue: close it on GitHub, naming the pull request that fixed it.
-   - One with no mirror and no `outside-contribution` line means the GitHub-to-Linear sync broke: send the owner one notice naming the issue.
-3. Read each issue team's whole live project inventory once. Reuse it for project selection and validation. Where a project read fails or comes back incomplete, stop without writing `triaged`.
-4. Launch one fresh canonical `maintainer` verifier on the source repository, on the surface's lowest-cost model, by the surface's generated-agent call ([SKILL.md § Runtime Notes](../SKILL.md#runtime-notes) gives Codex's).
-   - On the terminal surface, call it from the overseer session.
-   - On the managed-session surface, use that surface's own call.
-   - In sequential mode, make the same call and wait for it.
-5. Send it the team project inventories and this task: `Verify only these Linear issues: [ISSUES]. For each issue, read its full body and source. Does its opening satisfy rule 6 in the project-management skill's templates/issue-description-template.md? If either block fails, supply the plain-words opening triage should write. Answer question 3 under Judge the approach in the project-management skill's references/filing.md in your one return line for every issue, including owner-authorized issues. Reached by: in the Filing record names the behavior the item reaches. If Owner: in the Filing record names a decision that authorizes the work (the owner's note or ask, or a Jarvis decision), skip the filing bar and check for duplication, project and agent. Otherwise, apply the filing bar, including to items from a review, a worker's proposal or discovered work. Follow the Verifier returns contract in .agents/skills/orch/references/skill-rules.md under Coordination for evidence, project and agent selection, and the final return.` That contract ([skill-rules.md § Verifier returns](skill-rules.md#verifier-returns)) governs the task and its acceptance.
-6. Capture only its single final return ([skill-rules.md § Single Return Message](skill-rules.md#single-return-message)).
-   - Once it is captured, or on any failure after the launch, retire the verifier through the surface's own shut-down call before any further launch.
-7. Validate the return against that contract. On a launch, capture, parse or validation failure, stop without writing `triaged`.
-8. For each valid kept item, read its current description, project and labels with `linear.sh issues get [ID]`. Read comments for items that need a rewrite or the synced comment route below. Use `linear.sh comments list [ID] --format=safe` for one item or `linear.sh comments bulk-list [ID ...] --format=safe` for multiple items. Read the replacement opening from the verifier's referenced comment on that item. A missing comment or replacement block is a failed read. Apply the needed fields in one `linear.sh issues update [ID]`:
-   - `--project` only where the team inventory is nonempty and the item has none.
-   - `--labels` only where `LINEAR_AGENT_LABELS` is nonempty and the item has no agent label. Merge the chosen agent label with every current label under the linear skill's `--labels` rule.
-   - For a Linear-native item, pass `--description-file tmp/triage-description-[ID].md` when the opening needs a rewrite or the description lacks a Location line. Use the `syncedWith` read under [§ Outside contributions](#outside-contributions) to identify GitHub-synced items.
-     - For a rewrite, put the verifier's replacement opening after any existing owner action line. Use it for missing or incomplete blocks and for present blocks that fail rule 6. Keep the quoted blocks in order with an unquoted blank line between them and before the first heading, as the Linear Reach guard requires.
-     - For a rewrite, put `## Original report` after the new opening, then keep the original description under it unchanged and in order, with any owner action line kept at the top only. When adding only Location, keep the existing opening and add a heading before the report if it starts without one.
-     - Add the verifier's `**Location**:` line below a heading only when the description lacks one.
-
-   A GitHub-synced item keeps its description. When it needs a rewritten opening or its description lacks a Location line, read its newest comment whose first line is `Triage contract:`. Preserve that comment's `**Location**:` line. If neither the description nor the comment has a Location line, use the verifier's paths. If the newest contract already supplies what the item needs, reuse it. Otherwise post one comment with `linear.sh comments create [ID] --body-file tmp/triage-contract-[ID].md`. Start it with `Triage contract:`, add the rewritten quoted blocks when needed, and include the existing or newly supplied `**Location**:` line when available. [lane-launch.md § Item Tier](lane-launch.md#item-tier) reads the newest contract for Location.
-
-   Leave an existing Location, project and agent label alone. With an empty `LINEAR_AGENT_LABELS`, keep every current label. If a required read, Location check, update or comment fails, write no `triaged` record for that item.
-
-9. Route each item in this triage pass before recording its final verdict.
-   - Read the verifier's answer to question 3 as prose. If it names a source the item does not fix, decide go, change or drop under the project-management skill's `references/filing.md` § Judge the approach before changing the item's tracker state or recording its verdict. Record the decision in the item's triage reason in your own words.
-   - Use the verifier's verdict when no new decision is needed. A verifier's canceled verdict stays canceled, including on go or change. For an item the verifier kept, go keeps it, change revises it into the fix at the source before keeping it, and drop uses the cancel action below.
-   - For a kept verdict, read the item's live `state_type` with `linear.sh issues get [ID]` after the project and agent placement in step 8. Leave its state alone if the type is readable and already outside `triage`.
-   - If the type is `triage`, read the issue team's live states with `linear.sh statuses list --team "[TEAM]"`. Choose a state of type `unstarted` (Todo), falling back to type `backlog` if the team has no `unstarted` state. Run `linear.sh issues update [ID] --state "[STATE_NAME]" --format compact` with the chosen state name. Require the response to show that state and type.
-   - For a canceled verdict, cancel the item.
-   - Leave the verdict unrecorded if a required read or update fails, a required state is unreadable, or neither destination type is available for a kept item in `triage`.
-   - After the required routing succeeds, record the verdict. Write `{"issue":"[ID]","verdict":"[kept|canceled]","reason":"[ONE_LINE]"}` to `tmp/triage-verdict-[ID].json` with the harness file-write tool, and run `.agents/skills/orch/scripts/orch-runtime op --fleet --request-json '{"op":"record-overseer-ledger","entry":"triage","file":"tmp/triage-verdict-[ID].json"}'`.
-   - The write reads the item's live state for a kept verdict. It refuses `triage-kept-in-triage` while the state type is still `triage`, and `triage-state-unreadable` where it cannot read the item. Route the item, then record again.
+1. Collect the identifiers in this event block. Read their live GitHub sync links as [§ Outside contributions](#outside-contributions) specifies. Cross-check `gh issue list --repo [REPO] --state open` for the first repository. When an open issue has no mirror and no outside-contribution event, send the owner one notice naming the issue and its broken sync. Reuse the notice for that GitHub issue on later passes.
+2. Write one audit-issues input file with `source: "triage"`, `parent_issue: null`, the Linear tracker and one existing-issue entry per event identifier. Run the project-management skill's `workflows/audit-issues.md` once as `audit-issues --single [FILE]`. The wrapper returns an acceptance or decline for each still-current input, and applies the authorized rows through § 7.2.
+3. Batch proposed declines of items carrying an `Owner:` line or owner hold into one owner ask. Give the proposed reason and choices for each item. Hold outside-contribution mirrors for their contribution ask, using the same ask for the contribution and its mirror. Priority, live lanes and open pull requests do not delay acceptance or field writes. A failed input or write stays unverified and is reported for retry.
+4. For a held item, verify the ask exists and is pending. Append `{"issue":"[ID]","verdict":"held","reason":"[ONE_LINE]","ask":"[ASK_ID]"}` using a file and `orch-runtime op --fleet --request-json '{"op":"record-overseer-ledger","entry":"triage","file":"tmp/triage-hold-[ID].json"}'`. Reuse a confirmed row for the same issue and ask on retry. Confirm the appended row live before reporting the hold.
+5. In [§ Reconcile answered owner asks](#reconcile-answered-owner-asks), apply an authorized decline through audit-issues § 7.2 and a contribution decision as specified below. After the ruling, required live effects and mailbox close are confirmed, re-read `/triaged`, remove only the rows with that issue and resolved ask ID using `orch-runtime state set-file --fleet /triaged [FILE]`, and verify their removal. Leave any other pending hold in place.
 
 ### `outside-contribution`
 
@@ -991,11 +959,12 @@ The overseer owns each contribution the watch reports as `outside-contribution` 
 
 Leave a Linear mirror of a reported GitHub issue untouched.
 
-- Under [§ `triage`](#triage), take an item out of `[ISSUES]` when its live `syncedWith[].metadata` (`owner`, `repo`, `number`) names a `[REPO]#[N]` that an `outside-contribution` event in the same block, or its step 1 fleet-log row, names.
-- Read that metadata with `linear.sh graphql --query 'query { issue(id: "[ID]") { syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } } } }'`.
-- Post nothing on the mirror, change none of its fields, and record it in `triaged` as `kept` with the reason `mirror of [REPO]#[N]`.
-  - Record the contribution's step 1 `ruling` row in the fleet log first. The write records a kept mirror still in Triage only where one of its GitHub links names that row's `[REPO]#[N]`, and otherwise refuses `triage-kept-in-triage`.
-- Every other item goes to the verifier.
+- Match the mirror's live `syncedWith[].metadata` (`owner`, `repo`, `number`) to the reported `[REPO]#[N]` in the event block or its fleet-log ruling. Read it with `linear.sh graphql --query 'query { issue(id: "[ID]") { syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } } } }'`.
+- When the outside-contribution watch is enabled and a first-repository issue has no ruling yet, use the [watch's author and permission rule](../runtime/src/watch/outside.rs) to determine whether it is outside. Route an outside report to its contribution ask before executing acceptance. An unread GitHub decision leaves the item unverified for retry.
+- Include the mirror in the Triage analysis. Park its execution and record the pending contribution ask using [§ `triage`](#triage)'s held row. Keep its fields until the owner answers.
+- If the sync covers this issue and its mirror is absent or unreadable at decision time, leave the decision open for reconciliation. A separate follow-up would duplicate the mirror when sync catches up.
+- On `take-over`, use that mirror as the follow-up. Pass the acceptance fields from the original Triage analysis through audit-issues § 7.2 and verify them through § 7.5. File no second item for the same GitHub issue.
+- On `close`, close the GitHub issue through step 3 and let GitHub sync cancel the mirror. Confirm the live mirror reaches Canceled. If sync is pending or unreadable, keep the outcome open for reconciliation. Remove the hold through [§ `triage`](#triage) after the answer and its outcome are confirmed.
 
 A SKILL.md frontmatter `source:` names the repository that owns the asset, never its install path.
 
@@ -1038,14 +1007,15 @@ A fix, take-over or closure follows only the owner's answer to its one ask, neve
    - For a text reply, first look in the fleet-log audit for a `ruling` starting `outside-contribution [ASK_ID] answer=[ANSWER_ID] action=[OPTION] `. For a still-open ask, reuse that binding before considering a newer answer. Carry the bound answer ID through each outcome below.
    - For an event with a verified mailbox close, compare its exact answer ID with the earlier action binding before using the binding. If they differ, preserve the earlier binding and evidence. Return an outcome for the exact closed answer that identifies the conflict and says what the earlier evidence confirms or leaves unread. Take no contribution action or re-ask on that reply.
    - Before acting on an answer or a deadline close, read the item's state: `gh pr view [N] --repo [REPO] --json state,headRefOid` for a pull request, `gh issue view [N] --repo [REPO] --json state` for an issue. The watch drops a closed or merged item with no event, so only this read sees it.
-   - A closed or merged contribution takes no new action or ask. Return its live state to [§ Reconcile answered owner asks](#reconcile-answered-owner-asks), which records the outcome and completes the selected ask. For the same `[REPO]#[N]`, close any other unanswered pending ask and send its closing reason. Leave other answered asks to the shared procedure.
+   - A closed or merged contribution takes no new action or ask. If an issue has a held mirror, verify the mirror cancellation before returning the outcome. Return the live state to [§ Reconcile answered owner asks](#reconcile-answered-owner-asks), which records the outcome and completes the selected ask. For the same `[REPO]#[N]`, close any other unanswered pending ask and send its closing reason. Leave other answered asks to the shared procedure.
    - A pull request whose live `headRefOid` differs returns that outcome to the shared procedure without an action. Its new head goes back to step 1 when the watch reports it.
    - For a deadline's `owner-ask-resolved` with `by=default`, send the ask again as step 2 on the open item at its original head. Use `--delivery-id outside-contribution-deadline:[ASK_ID]` so a retry reuses the same ask. Return that outcome to the shared procedure.
    - For a text reply from [§ Reconcile answered owner asks](#reconcile-answered-owner-asks), append the binding once if none stands. Name the reviewed contribution and head and, for a comment, the GitHub account that will send it. Confirm the binding before any action. Read each effect at its existing source, including after a refused final ruling write. Reuse a confirmed effect. Act only when the source confirms the effect is absent, and hold unread results. Return the bound answer ID and confirmed outcome to the shared procedure for its final ruling and close.
      - `merge-as-is`: read the exact head's [merge-attempt record](merge-attempt.md#record-the-merge-decision), [queue wait](merge-contracts.md#queue-wait) outcome and live GitHub state. Resume a live arm or queue entry through the queue wait. Route an observed ejection or disarm through that wait's verdict and [Re-queue rule](merge-contracts.md#re-queue-rule) before any further arm. Hold on an unread outcome. A missing live arm and queue entry alone grant no re-arm. Where the merge route calls for an arm, use [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 1 only where `[PREPARED_HEAD]` is the head the ask named. Any other head arms nothing and goes back to step 1.
      - `request-changes`: read the pull request's paginated issue comments for a comment by the bound GitHub account with an HTML comment containing `outside-contribution [ASK_ID] answer=[ANSWER_ID]`. Reuse it if found. Otherwise post the changes with that marker from the same account. The watch reports the contributor's next push again on its new head.
-     - `take-over`: read the destination tracker for the follow-up naming this contribution and reviewed head, including closed items. Include that binding in a new follow-up's body. File only when a complete read finds no matching follow-up. Reuse the matched item and read its fleet lane record and tracker state before launching it through [oversee.md § 3](../workflows/oversee.md#3-launch). If launch refuses, the next pass resumes from that item. Its lane adds what is missing, bookkeeping included, and merges by the normal route.
-       - For an issue, the follow-up item is the take-over.
+     - `take-over` for an issue with a Linear mirror: accept the mirror as above, then take the accepted item through ordinary live lane selection.
+     - `take-over` for a pull request or an issue without a mirror: read the destination tracker for the follow-up naming this contribution and reviewed head, including closed items. Include that binding in a new follow-up's body. File only when a complete read finds no matching follow-up. Reuse the matched item and read its fleet lane record and tracker state before launching it through [oversee.md § 3](../workflows/oversee.md#3-launch). If launch refuses, the next pass resumes from that item. Its lane adds what is missing, bookkeeping included, and merges by the normal route.
+       - For an issue without a mirror, the follow-up item is the take-over.
        - For a pull request, the item names the pull request and the head the ask named.
        - The lane's branch starts from the contributor's commits up to that head: `git fetch origin pull/[N]/head`, then a merge of that head. A head the fetch does not bring back is a new ask.
        - Close the contributor's pull request with a thank-you and a link to the one that merged.
@@ -1062,7 +1032,7 @@ Before routing the attention lines, reconcile any open [independent approval tas
 - A `refresh-ready` line takes [copilot-head-notices.md § Consumer refresh approval](copilot-head-notices.md#consumer-refresh-approval) at once.
   - It needs no owning lane and no quiet period.
   - That route owns the proof, review and same-head approval.
-- Any other line on a pull request that no `lanes[]` record or triaged item owns is no wake. The exception is an approved, green `kendex/refresh` pull request in a fleet repository:
+- Any other line on a pull request that no `lanes[]` record owns is no wake. The exception is an approved, green `kendex/refresh` pull request in a fleet repository:
   - The refresh workflow arms every class itself.
   - The overseer arms one that a dequeue or a failed arm left unarmed, by the queue route of [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 1.
 - A line on a pull request that a parked record's `parked.pr` names is a resume, whatever its kind.

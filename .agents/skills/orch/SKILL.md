@@ -103,7 +103,7 @@ Get the issue → dev implements → publication, review and fixes in the order 
   - Lanes keep their launch models and launch no lanes.
 - **Item work stays in lanes.** A fleet is hosted when `orch-runtime host resolve` prints anything but `local`. Its overseers share the control VM for coordination.
   - Every tracker item's round goes to its branch's lane. No worktree, item branch, dev, review or fix agent, validation, build, install or test runs on the control host. The one exception is an owner-directed small change, `directive-[ID]` ([directed-change.md](references/directed-change.md) § Who makes it).
-  - A control-host subagent (sweep, triage verifier, measurement or research) reads without bulk writes.
+  - A control-host subagent (sweep, measurement or research) reads without bulk writes.
   - It streams archives, or extracts each into its own scratch subdirectory and removes the extraction before the next.
   - Before an extraction it reads the uncompressed size and the volume's free space. Where less than 3 GB would remain, it stops and reports to the overseer without extracting.
   - It runs no history-wide content read: no `git log -S` or `-G`, no `--all -p`, no command that reads every blob. It searches through `gh search code`, the GitHub API or a lane.

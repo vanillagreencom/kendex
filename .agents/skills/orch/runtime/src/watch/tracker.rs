@@ -7,9 +7,8 @@
 //! duty's next run repeats. Owner effects reported before a failed read stand.
 //!
 //! One body runs the reads in order: the tracker's own (the team's
-//! statuses, its open items once, the lane items' terminal states, the
-//! owner answers pass and due tracker asks through the mailbox, and the
-//! comments the triage key needs),
+//! statuses, its open inventory, the lane items' terminal states, owner
+//! answers and due tracker asks through the mailbox, and Triage items),
 //! the GitHub-tracked lane items' ends
 //! (the tracker of those items is GitHub), then the closes the terminal
 //! verdicts call for, last so a refused read never discards a close's
@@ -19,10 +18,8 @@
 //! held as a typed record in the baseline, it stops the tracker reads until
 //! its reset and nothing else; the GitHub duty and the mail thread go on.
 //!
-//! Baselines: the triage row keys an item on its state and its newest
-//! comment time; an item whose key is unchanged since the line that raised
-//! it prints nothing, and a moved key raises it once more. The owner-ask
-//! rows distinguish the standing causes of unconfirmed tracker effects.
+//! Owner-ask baseline rows distinguish the standing causes of unconfirmed
+//! tracker effects.
 //!
 //! The results the heartbeat and verification duties read (the owed
 //! items, the Verifying items, the open unblocked items no lane holds) are
@@ -69,7 +66,6 @@ const TAG: &str = "tracker";
 
 /// Baseline row kinds this duty owns.
 pub const QUOTA_ROW: &str = "tracker-quota";
-pub const TRIAGE_ROW: &str = "triage";
 pub const TERMINAL_CLOSE_ROW: &str = "terminal-close";
 /// An owner ask's standing tracker cause, keyed by ask, issue and step.
 pub const OWNER_MARK_ROW: &str = "owner-ask-mark";
@@ -680,11 +676,10 @@ struct ChildNode {
     state: StateType,
 }
 
-/// `comments bulk-list --format=safe`: `{ID: [comment_safe]}`
-/// (`lib/formatters.sh`'s `COMMENT_SAFE_JQ`).
-#[derive(Debug, Clone, Deserialize)]
-struct CommentRow {
-    created_at: String,
+/// Identity from the Linear CLI's `issues list --select triage` shape.
+#[derive(Deserialize)]
+struct TriageItem {
+    id: String,
 }
 
 /// The terminal verdict reads the section's ticks. The completion parser's
@@ -1125,8 +1120,8 @@ pub struct Context {
     /// The fleet state file.
     pub fleet: PathBuf,
     pub settings: Settings,
-    /// The discovery floor the run was started with (`--since`), as an
-    /// epoch second; none disables triage.
+    /// The merge discovery floor the run was started with (`--since`), as an
+    /// epoch second.
     pub since: Option<u64>,
     /// The `gh` program the GitHub-tracked items' ends are read through;
     /// `gh` on `PATH` in production.
@@ -1147,7 +1142,7 @@ pub fn body<'a>(ctx: Context) -> Body<'a> {
 }
 
 /// Register the duty on `runner` for the fleet at `path`: `--since` is one
-/// UTC stamp (`since-invalid` otherwise), read here as the discovery floor;
+/// UTC stamp (`since-invalid` otherwise), read here as the merge discovery floor;
 /// `gh` is found on `PATH`. The slot the heartbeat, verification and GitHub
 /// duties read is returned.
 pub fn register(
@@ -1202,8 +1197,7 @@ fn load_fleet(path: &Path) -> Result<FleetState> {
 /// What the tracker reads settle in one pass.
 struct TrackerRead {
     inventory: TrackerInventory,
-    /// The triage rows as they should stand after this pass, keyed by id.
-    triage: BTreeMap<String, String>,
+    triage: Vec<String>,
     /// The tracker's terminal state of each linear-tracked lane item.
     terminal: BTreeMap<String, TerminalState>,
     supersessions: BTreeMap<String, ReplayEligibility>,
@@ -1273,26 +1267,9 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     let mut terminal: BTreeMap<String, TerminalState> = BTreeMap::new();
     if let Some(read) = &tracker {
         terminal.extend(read.terminal.iter().map(|(k, v)| (k.clone(), *v)));
-        // The triage rows: a line for a new or moved key, the row set; a
-        // row for an item no longer a candidate cleared.
-        for (id, key) in &read.triage {
-            if tick.baseline.get(TRIAGE_ROW, id) != Some(key.as_str()) {
-                produced.events.push(Event::Triage { id: id.clone() });
-                produced.changes.push(Change::Set {
-                    kind: TRIAGE_ROW.to_owned(),
-                    identity: id.clone(),
-                    value: key.clone(),
-                });
-            }
-        }
-        for id in tick.baseline.identities(TRIAGE_ROW) {
-            if !read.triage.contains_key(&id) {
-                produced.changes.push(Change::Clear {
-                    kind: TRIAGE_ROW.to_owned(),
-                    identity: id,
-                });
-            }
-        }
+        produced
+            .events
+            .extend(read.triage.iter().cloned().map(|id| Event::Triage { id }));
     }
     // The GitHub-tracked lane items' ends: their tracker is GitHub. A
     // refused read leaves its item with no verdict, so no close, and is
@@ -1373,12 +1350,12 @@ pub(super) fn verifying_read(
     let linear = Linear {
         cli: &settings.reads.tracker_cli,
     };
-    let (_, inventory) = quota!(read_list(&linear, team, &fleet, now)?);
+    let inventory = quota!(read_list(&linear, team, &fleet, now)?);
     Ok(Answered::Value(inventory))
 }
 
-/// Read the team's open items and lane terminal states, reconcile owner
-/// asks through the mailbox, and read the triage candidates' comments.
+/// Read the team's open inventory, Triage items and lane terminal states,
+/// and reconcile owner asks through the mailbox.
 fn read_tracker(
     linear: &Linear,
     fleet: &FleetState,
@@ -1386,12 +1363,10 @@ fn read_tracker(
     tick: &Tick,
     owner: &mut OwnerPass,
 ) -> Result<Answered<Option<TrackerRead>>> {
-    let (items, inventory) = match ctx.settings.linear_team.as_deref() {
-        Some(team) => {
-            let (items, inventory) = quota!(read_list(linear, team, fleet, tick.wall)?);
-            (items, Some(inventory))
-        }
-        None => (Vec::new(), None),
+    let team = ctx.settings.linear_team.as_deref();
+    let inventory = match team {
+        Some(team) => Some(quota!(read_list(linear, team, fleet, tick.wall)?)),
+        None => None,
     };
     // The lane items' terminal states, one batch (`close-lane`'s
     // `terminal-state`), for every parked or stopped lane's linear-tracked
@@ -1451,33 +1426,30 @@ fn read_tracker(
         }
     }
     quota!(reconcile_owner_tracker(ctx, tick, owner));
-    // The triage candidates: open items created at or after the floor
-    // whose verdict is not kept or canceled, keyed on state and newest
-    // comment.
-    let mut triage = BTreeMap::new();
-    if let Some(since) = ctx.since {
-        let acknowledged = fleet.acknowledged_issues();
-        let candidates: Vec<&OpenItem> = items
-            .iter()
-            .filter(|i| !i.owner_ask && stamp_epoch(&i.created_at).is_some_and(|at| at >= since))
-            .filter(|i| !acknowledged.contains(&i.id))
-            .collect();
-        if !candidates.is_empty() {
-            let mut args = vec!["comments", "bulk-list"];
-            args.extend(candidates.iter().map(|i| i.id.as_str()));
-            args.push("--format=safe");
-            let comments: BTreeMap<String, Vec<CommentRow>> =
-                quota!(linear.json("comments", &args)?);
-            for item in candidates {
-                let Some(rows) = comments.get(&item.id) else {
-                    return Err(invalid("comments", "issue", &item.id));
-                };
-                let newest = rows
-                    .iter()
-                    .map(|r| r.created_at.as_str())
-                    .max()
-                    .unwrap_or("-");
-                triage.insert(item.id.clone(), format!("{}|{newest}", item.state));
+    let mut triage = Vec::new();
+    if let Some(team) = team {
+        let items: Vec<TriageItem> = quota!(linear.json(
+            "triage",
+            &[
+                "issues",
+                "list",
+                "--team",
+                team,
+                "--state",
+                "Triage",
+                "--select",
+                "triage",
+                "--max",
+                "--format=safe",
+            ]
+        )?);
+        let held = fleet.held_triage_issues();
+        for item in items {
+            if !is_word(&item.id) {
+                return Err(invalid("triage", "id", &item.id));
+            }
+            if !held.contains(item.id.as_str()) {
+                triage.push(item.id);
             }
         }
     }
@@ -1498,7 +1470,7 @@ fn read_list(
     team: &str,
     fleet: &FleetState,
     read_at: u64,
-) -> Result<Answered<(Vec<OpenItem>, TrackerInventory)>> {
+) -> Result<Answered<TrackerInventory>> {
     let statuses: Vec<StatusRow> = quota!(linear.json(
         "statuses",
         &["statuses", "list", "--team", team, "--format=safe"]
@@ -1591,7 +1563,7 @@ fn read_list(
         .collect();
     let roles = linear.roles()?;
     let inventory = inventory_of(&items, &containers, &parents, &roles, fleet, read_at);
-    Ok(Answered::Value((items, inventory)))
+    Ok(Answered::Value(inventory))
 }
 
 /// Whether every Done-when box of `description` is checked, through the
@@ -2214,8 +2186,8 @@ fn close_one(
     Ok((Closed::Failed(note.to_owned()), observation))
 }
 
-pub fn row_kinds() -> [&'static str; 4] {
-    [QUOTA_ROW, TRIAGE_ROW, TERMINAL_CLOSE_ROW, OWNER_MARK_ROW]
+pub fn row_kinds() -> [&'static str; 3] {
+    [QUOTA_ROW, TERMINAL_CLOSE_ROW, OWNER_MARK_ROW]
 }
 
 #[cfg(test)]

@@ -1,10 +1,10 @@
 # Audit Issues Input Schema
 
-Input file for `audit-issues --issues` and `audit-issues --single`, written by the caller at `[worktree-path]/tmp/audit-{source}-YYYYMMDD-HHMMSS.json`. A `--single` file holds exactly one `items[]` entry and no `hierarchy_contract` ([tpm-audit](../workflows/tpm-audit.md) § 14).
+Input file for `audit-issues --issues` and `audit-issues --single`, written by the caller at `[worktree-path]/tmp/audit-{source}-YYYYMMDD-HHMMSS.json`. A `--single` file holds one proposed item or a nonempty batch of existing Triage items and no `hierarchy_contract` ([tpm-audit](../workflows/tpm-audit.md) § 14).
 
 ```json
 {
-  "source": "review|pr-comments|local-review|research-complete|roadmap-create|oversee",
+  "source": "review|pr-comments|local-review|research-complete|roadmap-create|oversee|triage",
   "parent_issue": "PROJ-456",
   "in_pr_bundle": true,
   "tracker": {"type": "linear|github", "repository": "owner/repo"},
@@ -76,7 +76,7 @@ An existing-issue entry is `{"index": 1, "identifier": "PROJ-123"}` (or `issue-N
 - Its index is sequential and 1-based.
 - The TPM resolves the identifier through [tpm-audit § 1.4](../workflows/tpm-audit.md#14-fetch-input-issues), retaining the index and identifier in its output.
 - The proposed-item fields below do not apply to that entry.
-- `--single` accepts proposed items only.
+- In `--single` with `source: "triage"`, set `tracker.type: "linear"` and `parent_issue: null` and supply only existing-issue entries.
 
 | Field | Required | Description |
 |-------|----------|-------------|

@@ -262,8 +262,8 @@ a blank configured value stays unset|blank|-|err|issues create --title "Blank te
 an exported empty LINEAR_TEAM shadows the project file and refuses|Configured||err|issues create --title "Empty export"|refused
 issues --help needs no team, whatever the action (issues answers it before the gate)|none|-|out|issues update --help|help
 the --help of a guarded action passes the dispatcher gate to its own parser|none|-|err|cycles update --help|ok-parse
-an explicit --team resolves that team and creates under it|none|-|err|issues create --title "Explicit target" --team Explicit|inactive create GetTeam(name="Explicit"),CreateIssue(input.title="Explicit target",input.teamId="team-uuid")
-a configured LINEAR_TEAM is the team resolved|Configured|-|err|issues create --title "Configured target"|ok GetTeam(name="Configured"),CreateIssue(input.title="Configured target",input.teamId="team-uuid")
+an explicit --team resolves that team and creates under it|none|-|err|issues create --title "Explicit target" --team Explicit|inactive create GetTeam(name="Explicit"),GetTeam(name="team-uuid"),GetState(name="Backlog",teamId="team-uuid",inline-team),CreateIssue(input.title="Explicit target",input.teamId="team-uuid")
+a configured LINEAR_TEAM is the team resolved|Configured|-|err|issues create --title "Configured target"|ok GetTeam(name="Configured"),GetTeam(name="team-uuid"),GetState(name="Backlog",teamId="team-uuid",inline-team),CreateIssue(input.title="Configured target",input.teamId="team-uuid")
 comments create reaches the API with a configured team|Configured|-|err|comments create TEAM-1 --body hello|ok CreateComment(input.body="> Posted by Agent: unknown, Model: unknown, Effort: unknown\n\nhello\n")
 a --team-shaped body is written verbatim under a configured team|Configured|-|err|comments create TEAM-1 --body "--team=CC"|ok CreateComment(input.body="> Posted by Agent: unknown, Model: unknown, Effort: unknown\n\n--team=CC\n")
 projects create --team resolves its target after parsing|none|-|err|projects create --name P --team Explicit|ok GetTeam(name="Explicit"),CreateProject(input.teamIds.0="team-uuid")

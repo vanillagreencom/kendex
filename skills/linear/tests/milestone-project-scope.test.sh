@@ -87,6 +87,9 @@ case "$query" in
 *"fileUpload"*)
   printf '%s' '{"data":{"fileUpload":{"success":false}}}___HTTP_CODE___200'
   ;;
+*"query GetState("*)
+  printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-backlog","type":"backlog"}]}}}___HTTP_CODE___200'
+  ;;
 *"issueCreate(input:"*)
   printf '%s' '{"data":{"issueCreate":{"success":true,"issue":{"id":"child-uuid","identifier":"CC-900","title":"t","description":"d","state":{"name":"Todo","type":"unstarted"},"assignee":null,"project":{"id":"live-uuid","name":"Dup"},"projectMilestone":null,"cycle":null,"parent":null,"team":{"key":"ISS","name":"TestTeam"},"labels":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"name":"agent:rust"}]},"priority":3,"estimate":null,"sortOrder":1.0,"url":"https://linear.app/test/issue/CC-900","createdAt":"2026-09-02T00:00:00Z","updatedAt":"2026-09-02T00:00:00Z","archivedAt":null,"trashed":null,"relations":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"inverseRelations":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}___HTTP_CODE___200'
   ;;
@@ -134,7 +137,7 @@ run() {
 CREATE='issues create --title t --team ISS --labels agent:rust --priority 3 --description d'
 printf 'x' >"$TMP_ROOT/asset.bin"
 ROWS='
-issues create files the issue under the project own milestone|$CREATE --project Dup --milestone Alpha|0|GetTeam(name=ISS),GetProject(name=Dup),GetMilestone(name=Alpha,projectId=live-uuid),GetLabel(name=agent:rust),CreateIssue(input.projectMilestoneId=alpha-here)
+issues create files the issue under the project own milestone|$CREATE --project Dup --milestone Alpha|0|GetTeam(name=ISS),GetProject(name=Dup),GetMilestone(name=Alpha,projectId=live-uuid),GetLabel(name=agent:rust),GetTeam(name=team-uuid),GetState(name=Backlog),CreateIssue(input.projectMilestoneId=alpha-here)
 --project wins over the project the issue is already in|issues update ISS-1 --project Dup --milestone Alpha|0|IssueTeam(),GetTeam(name=ISS),GetIssue(),GetProject(name=Dup),GetMilestone(name=Alpha,projectId=live-uuid),UpdateIssue(input.projectMilestoneId=alpha-here)
 two milestones of that name in the project is a refusal, not a pick|$CREATE --project Dup --milestone Twin|1|GetTeam(name=ISS),GetProject(name=Dup),GetMilestone(name=Twin,projectId=live-uuid)
 a failed milestone lookup refuses before mutation|$CREATE --project Dup --milestone Boom|1|GetTeam(name=ISS),GetProject(name=Dup),GetMilestone(name=Boom,projectId=live-uuid)

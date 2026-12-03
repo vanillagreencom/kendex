@@ -102,7 +102,24 @@ if [ "${1:-}" = graphql ]; then
   [ "${2:-}" = --query ] && [[ "${3:-}" =~ ^query\ ([_A-Za-z][_A-Za-z0-9]*) ]] || { echo "linear-fake: unnamed graphql read" >&2; exit 64; }
   key="graphql ${BASH_REMATCH[1]}"
 fi
+# The intake list is distinct from the owed inventory and closed-item report.
+if [[ "$key" == 'issues list' && " $* " == *' --select triage '* &&
+      " $* " != *' --completed-since '* && " $* " != *' --canceled-since '* ]]; then
+  key='issues list triage'
+  floor=""
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == --created-since ]]; then floor="$2"; shift; fi
+    shift
+  done
+  reply=$(jq -c --arg k "$key" --arg floor "$floor" '
+    (.[$k] // {body: []})
+    | if $floor != "" and has("body") then
+        .body |= map(select(.created_at >= $floor))
+      else . end
+  ' -- "$LINEAR_FAKE_REPLIES") || exit 65
+else
 reply=$(jq -c --arg k "$key" '.[$k] // empty' -- "$LINEAR_FAKE_REPLIES") || { echo "linear-fake: replies-unreadable" >&2; exit 65; }
+fi
 if [ -z "$reply" ]; then
   echo "linear-fake: no reply for [$key]" >&2
   exit 1
