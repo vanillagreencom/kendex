@@ -34,7 +34,8 @@ started='{name:"In Review",type:"started"}'
 case "$(jq -r '.query' <<<"$payload")" in
 *"teams(filter:"*) printf '%s' '{"data":{"teams":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"7d1e4b2a-9c3f-4a68-b5e0-2f8c6d1a9e47","key":"CC","name":"Claude"}]}}}' ;;
 *"workflowStates(filter:"*)
-  jq -cj '.variables.name as $n | {data:{workflowStates:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:$n,type:(if $n == "Done" then "completed" else "started" end)}]}}}' <<<"$payload" ;;
+  jq -cj '.variables.name as $n | {data:{workflowStates:{pageInfo:{hasNextPage:false,endCursor:null},
+    nodes:[{id:$n,type:(if $n == "Done" then "completed" elif $n == "Backlog" then "backlog" else "started" end)}]}}}' <<<"$payload" ;;
 *"commentCreate(input:"*) printf '%s' '{"data":{"commentCreate":{"success":true,"comment":{"id":"c-1","body":"ok","createdAt":"2026-11-11T00:00:00Z","updatedAt":"2026-11-11T00:00:00Z","user":{"name":"Test"},"issue":{"identifier":"CC-1","updatedAt":"2026-11-11T00:00:00Z"}}}}}' ;;
 *"issueCreate(input:"*) jq -cj --argjson d "$description" "($started) as \$s | {data:{issueCreate:{success:true,issue:$issue}}}" <<<'null' ;;
 *"issueUpdate(id:"*)
