@@ -16794,7 +16794,7 @@ fn write_pi_transcript_stub(path: &Path, script: &str) {
     write_executable(
         path,
         format!(
-            "{shebang}\nif [ \"${{1:-}}\" = --help ]; then\n  echo '  --claude-transcript-grant     Use kendex checkout transcripts'\n  exit 0\nfi\n{body}"
+            "{shebang}\nif [ \"${{1:-}}\" = --help ]; then\n  echo '  --claude-transcript-grant     Use kendex checkout transcripts'\n  exit 0\nfi\nif [ \"${{1:-}}\" = --mode ] && [ \"${{2:-}}\" = rpc ]; then\n  read -r request\n  [ \"$request\" = '{{\"id\":\"kendex-start-model\",\"type\":\"get_state\"}}' ] || exit 2\n  echo '{{\"type\":\"response\",\"id\":\"kendex-start-model\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"model\":{{\"provider\":\"pi-claude\",\"id\":\"fable\"}}}}}}'\n  exit 0\nfi\n{body}"
         ),
     );
 }
@@ -18179,7 +18179,10 @@ fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
     let pi = transcript_recording_pi(&outside);
     let probe_pi = outside.join("probe/pi");
     std::fs::create_dir(probe_pi.parent().unwrap()).unwrap();
-    write_executable(&probe_pi, probe_script(&pi));
+    write_executable(
+        &probe_pi,
+        probe_script(&pi).replace("--version|--help)", "--version|--help|--mode)"),
+    );
     world.runner.env.extend([
         (
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
@@ -18201,6 +18204,36 @@ fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
     assert_eq!(std::fs::read_to_string(&foreign).unwrap(), canary);
     std::fs::remove_file(foreign).unwrap();
 
+    let delegated = physical.join("delegated");
+    std::fs::create_dir(&delegated).unwrap();
+    let child_row = neighbour_row("user", &delegated);
+    let transcript = owned.join("delegated.jsonl");
+    std::fs::write(&transcript, &child_row).unwrap();
+    let tools = outside.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let node = std::process::Command::new("sh")
+        .args(["-c", "command -v node"])
+        .output()
+        .unwrap();
+    assert!(node.status.success());
+    write_executable(
+        &tools.join("node"),
+        format!(
+            "#!/usr/bin/env bash\n[ \"$0\" = '{}' ] || exit 8\nexec '{}' \"$@\"\n",
+            tools.join("node").display(),
+            String::from_utf8_lossy(&node.stdout).trim()
+        ),
+    );
+    let mut path_prefix = vec![tools.as_path()];
+    path_prefix.extend(world.runner.tools.as_deref());
+    world
+        .runner
+        .env
+        .push(("PATH".to_owned(), tool_path(&path_prefix)));
+    world.probe_env("CLAUDE_CONFIG_DIR", seat.to_str().unwrap());
+    request["model"] = json!("fable");
+    request.as_object_mut().unwrap().remove("account");
+
     world.probe_env("PROBE_RUN", &format!(
         "printf 'grant=%s\\n' \"$KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT\"\nprintf 'native-key=%s\\n' \"${{CLAUDE_CODE_PROJECT_DIR_NAME:-}}\"\ntouch '{}' 2>/dev/null\ntouch '{}' 2>/dev/null\ntouch '{}' 2>/dev/null",
         owned.join("probe").display(), legacy.join("probe").display(), sibling_project.join("probe").display()
@@ -18216,6 +18249,7 @@ fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
     )
     .unwrap();
     assert_eq!(grant["checkout"], json!(physical));
+    assert_eq!(grant["seat"], json!(seat));
     assert_eq!(grant["physicalProject"], json!(owned));
     assert_eq!(
         grant["project"],
@@ -18223,6 +18257,7 @@ fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
     );
     assert!(output.lines().any(|line| line == "native-key="));
     assert!(owned.join("probe").exists());
+    assert_eq!(std::fs::read_to_string(transcript).unwrap(), child_row);
     assert!(!legacy.join("probe").exists());
     assert!(!sibling_project.join("probe").exists());
 }
@@ -18252,7 +18287,8 @@ fn a_confined_pi_lane_refuses_an_old_selected_claude_bridge_before_opening() {
     let mut request = launch_request("KEN-2212", cwd);
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
-    request["account"] = json!(seat);
+    request.as_object_mut().unwrap().remove("account");
+    world.probe_env("CLAUDE_CONFIG_DIR", seat.to_str().unwrap());
     let panes = world.server.panes();
     let refused = effect_report(&world.runner.op_fleet(&request));
     let observation = &refused["intent"]["observation"];
@@ -18263,6 +18299,21 @@ fn a_confined_pi_lane_refuses_an_old_selected_claude_bridge_before_opening() {
     assert!(observation["recovery"].as_str().unwrap().contains("5.0.8"));
     assert_eq!(world.server.panes(), panes);
     assert!(!cwd.join("worker-ran").exists());
+
+    write_executable(
+        &pi,
+        "#!/bin/bash\nif [ \"$1\" = --help ]; then echo 'Failed to load extension: private-diagnostic-fixture' >&2; exit 0; fi\ntouch worker-ran\n",
+    );
+    let refused = effect_report(&world.runner.op_fleet(&request));
+    let observation = &refused["intent"]["observation"];
+    assert_eq!(
+        observation["cause"], "pi-claude-transcript-bridge",
+        "{refused}"
+    );
+    assert_eq!(observation["detail"], "extension-load-failed", "{refused}");
+    assert!(observation.get("recovery").is_none(), "{refused}");
+    assert!(!refused.to_string().contains("private-diagnostic-fixture"));
+    assert_eq!(world.server.panes(), panes);
 }
 
 /// The Claude project projection preserves host transcript readback even

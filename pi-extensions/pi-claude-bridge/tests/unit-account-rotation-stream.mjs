@@ -5,7 +5,8 @@ import { waitFor } from "./lib/wait-for.mjs";
 import "./lib/debug-env.mjs";
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -261,6 +262,52 @@ describe("legacy sessions (no account router)", () => {
 });
 
 describe("managed account stream rotation", () => {
+	it("keeps the provider limit and reset when the launch grants only the current seat", async (t) => {
+		const root = realpathSync(diagDir);
+		const seat = join(root, "seat");
+		const key = createHash("sha256").update(root).digest("hex");
+		const project = join(seat, "projects", key);
+		mkdirSync(project, { recursive: true });
+		const dir = join(root, "agent");
+		mkdirSync(dir);
+		const cli = join(dir, "claude");
+		writeFileSync(cli, "#!/bin/sh\necho '2.1.234 (Claude Code)'\n", { mode: 0o755 });
+		writeFileSync(join(dir, "claude-bridge.json"), JSON.stringify({ provider: { pathToClaudeCodeExecutable: cli } }));
+		for (const [name, value] of Object.entries({
+			AGENT_RUNTIME_CONFINED: "1", CLAUDE_CONFIG_DIR: seat, PI_CODING_AGENT_DIR: dir, CLAUDE_BRIDGE_ISOLATED: "1",
+			KENDEX_PI_BRIDGE_TRANSCRIPT_PROTOCOL: "1",
+			KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT: JSON.stringify({ checkout: root, seat, project, physicalProject: project, projectKey: key, minimumClaudeVersion: "2.1.234" }),
+		})) {
+			const previous = process.env[name];
+			process.env[name] = value;
+			t.after(() => previous === undefined ? delete process.env[name] : process.env[name] = previous);
+		}
+		const observed = observedState();
+		const router = makeRouter(observed);
+		globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = {
+			...router,
+			acquire(input) {
+				const profile = router.acquire(input);
+				return profile.profileId === "a" ? { ...profile, configDir: seat } : profile;
+			},
+		};
+		const reset = Date.now() + 600_000;
+		__testSetSdkQueryFactory(({ options }) => {
+			observed.queryEnvs.push(options.env);
+			return fakeSdkQuery([
+				{ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt: new Date(reset).toISOString() } },
+				{ type: "result", subtype: "error_during_execution", errors: ["You've hit your session limit"] },
+			], "a", observed);
+		});
+		const events = await collect(streamClaudeAgentSdk(model, context, { sessionId: "granted-account", cwd: root }));
+		const failure = events.find((event) => event.type === "error")?.error;
+		assert.equal(failure?.errorMessage, "five_hour rate limit");
+		assert.equal(failure.resetAtMs, reset);
+		assert.equal(failure.rateLimitType, "five_hour");
+		assert.equal(observed.acquires.length, 1);
+		assert.deepEqual(observed.queryEnvs.map((env) => env.CLAUDE_CONFIG_DIR), [seat]);
+	});
+
 	it("retries a rejected pre-output request on the next profile without leaking the first attempt", async () => {
 		const observed = observedState();
 		globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = makeRouter(observed);

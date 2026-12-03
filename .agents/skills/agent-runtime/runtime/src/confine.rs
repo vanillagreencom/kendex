@@ -370,16 +370,7 @@ fn linux_words_with_masks(
     }
     // Mask host credentials after the grants so a bind of a parent folder
     // cannot cover one of these mounts.
-    for mask in masks {
-        words.extend([
-            plain("--tmpfs"),
-            plain(&mask.directory.display().to_string()),
-        ]);
-        if mask.preserve_harness {
-            // Bubblewrap takes the bind source from the host even after the parent is masked.
-            pair(&mut words, "--ro-bind", &mask.directory.join("harness"));
-        }
-    }
+    mask_credentials(&mut words, masks);
     for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
         words.extend([plain("--unsetenv"), plain(name)]);
     }
@@ -387,47 +378,73 @@ fn linux_words_with_masks(
     words
 }
 
-/// Run the bundled resolver without exposing the checkout contents, the
-/// account, the network or the operator's environment to its interpreter.
-pub(crate) fn pi_resolver_words<'a>(
-    node: &'a str,
-    checkout: &'a str,
-    seat: &'a str,
-    project_key: &'a str,
-) -> Vec<&'a str> {
-    const NODE: &str = "/resolver/node";
-    let mut words = vec![
-        "--unshare-all",
-        "--die-with-parent",
-        "--clearenv",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-    ];
-    for lib in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
-        words.extend(["--ro-bind-try", lib, lib]);
+fn mask_credentials(words: &mut Vec<Word>, masks: impl IntoIterator<Item = CredentialMask>) {
+    for mask in masks {
+        words.extend([
+            plain("--tmpfs"),
+            plain(&mask.directory.display().to_string()),
+        ]);
+        if mask.preserve_harness {
+            // Bubblewrap takes the bind source from the host even after the parent is masked.
+            pair(words, "--ro-bind", &mask.directory.join("harness"));
+        }
     }
-    if node.starts_with("/nix/store/") {
-        words.extend(["--ro-bind", "/nix/store", "/nix/store"]);
+}
+
+/// The bundled resolver needs the selected Node shim at its original path
+/// and the shim's install tree and configuration. Neither writes nor network
+/// access are needed to resolve a checkout directory.
+pub(crate) fn pi_resolver_words(
+    checkout: &str,
+    seat: &str,
+    project_key: &str,
+) -> Result<Vec<String>> {
+    let mut words: Vec<Word> = BASE.iter().map(|word| plain(word)).collect();
+    mask_credentials(&mut words, checked_credential_masks()?);
+    if Path::new(checkout).starts_with("/tmp") {
+        pair(&mut words, "--ro-bind", Path::new(checkout));
     }
-    words.extend([
-        "--dir",
-        checkout,
-        "--ro-bind",
-        node,
-        NODE,
-        "--chdir",
-        "/",
-        "--",
-        NODE,
-        "--input-type=module",
-        "-",
-        checkout,
-        seat,
-        project_key,
-    ]);
-    words
+    words.extend([plain("--unshare-all"), plain("--clearenv")]);
+    for key in [
+        "HOME",
+        "PATH",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "ASDF_DATA_DIR",
+        "ASDF_CONFIG_FILE",
+        "MISE_DATA_DIR",
+        "MISE_CONFIG_DIR",
+        "MISE_CACHE_DIR",
+        "VOLTA_HOME",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            words.extend([plain("--setenv"), plain(key), Word::Plain(value)]);
+        }
+    }
+    words.extend(
+        [
+            "--chdir",
+            checkout,
+            "--",
+            "node",
+            "--input-type=module",
+            "-",
+            checkout,
+            seat,
+            project_key,
+        ]
+        .map(plain),
+    );
+    Ok(words
+        .into_iter()
+        .map(|word| match word {
+            Word::Plain(value) => value,
+            Word::Display(_) | Word::Text(_) => {
+                unreachable!("the resolver uses only plain wrapper words")
+            }
+        })
+        .collect())
 }
 
 struct CredentialMask {

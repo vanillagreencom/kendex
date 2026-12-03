@@ -679,7 +679,7 @@ export function syncSharedSession(
 	let session: Session;
 	if (grant) {
 		const sessionId = preserveId ? previousSessionId : randomUUID();
-		session = new Session({ sessionId, projectPath: grant.checkout, jsonlPath: join(grant.project, `${sessionId}.jsonl`), cwd: grant.checkout, model: modelId });
+		session = new Session({ sessionId, projectPath: grant.checkout, jsonlPath: join(grant.project, `${sessionId}.jsonl`), cwd, model: modelId });
 		if (preserveId) session.clear();
 	} else {
 		if (preserveId) {

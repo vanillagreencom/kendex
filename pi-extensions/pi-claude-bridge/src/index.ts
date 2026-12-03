@@ -38,12 +38,12 @@ export {
 export { connectorCachePath, connectorCacheScopeKey, readCachedConnectors, scopeKeyFor, writeCachedConnectors } from "./connector-cache.js";
 export { connectorServersSnapshot, primeConnectorServers } from "./connector-runtime.js";
 import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
-import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
+import { preflightClaudeExecutable, requireClaudeProjectVersion, resolveClaudeExecutable } from "./claude-executable.js";
 import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, extensionApi, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, safeNotify, safeToolCallSummary, setExtensionApi, setPiUI, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { primeConnectorServers } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
-import { confinedTranscriptGrant, TRANSCRIPT_GRANT_MESSAGE } from "./transcript-project.js";
+import { confinedTranscriptGrant, PROJECT_NAME_VAR, TRANSCRIPT_GRANT_MESSAGE } from "./transcript-project.js";
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
 import { RATE_LIMIT_TOKEN, formatResetTimestamp } from "./rate-limit.js";
 import { mapToolArgs } from "./tool-mapping.js";
@@ -59,6 +59,7 @@ import {
 	resolveClaudeAccountRouter,
 	RetryEventBuffer,
 	safeRouterCall,
+	subscriberProfileEnv,
 	type ClaudeAccountRoute,
 } from "./account-router.js";
 import { BRIDGE_ACCOUNT_HOST } from "./account-host.js";
@@ -66,7 +67,7 @@ import { BRIDGE_BILLING_IDENTITY, CLAUDE_BILLING_IDENTITY_SYMBOL, beginBillingId
 import { registerBridgeCommands } from "./bridge-commands.js";
 import { consumeQuery, emitRateLimitEvent, type ClaudeAttemptFailure, type ConsumeQueryResult } from "./consume-query.js";
 import { buildClaudeQueryOptions } from "./query-options.js";
-import { sdkQueryFactory } from "./sdk-query.js";
+import { sdkQueryFactory, selectedClaudeSpawn } from "./sdk-query.js";
 import { currentRequestLaneId, runInRequestLane } from "./request-lane.js";
 
 // Re-exports: the module decomposition must not change the bundle entry's
@@ -1038,7 +1039,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	}
 	const grant = confinedTranscriptGrant(cwd, account && (account.configDir || claudeDirForProfile({})));
 	if (grant === null) return failFreshQuery(failedTurnOutput(model, "error", TRANSCRIPT_GRANT_MESSAGE));
-	if (grant) cwd = grant.checkout;
+	if (grant) cwd = grant.cwd;
 	const queryModel = account?.modelId && account.modelId !== model.id
 		? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) }
 		: model;
@@ -1088,7 +1089,16 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	// session file is still intact.
 	const bridgeConfig = loadConfig(cwd);
 	const providerSettings = bridgeConfig.provider ?? {};
-	const claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
+	let claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
+	if (grant) {
+		try {
+			const env = { ...(account ? subscriberProfileEnv(account) : process.env), CLAUDE_CONFIG_DIR: grant.seat, [PROJECT_NAME_VAR]: grant.projectKey };
+			const selected = selectedClaudeSpawn(cwd, env, claudeExecutable);
+			claudeExecutable = requireClaudeProjectVersion(selected, grant.minimumClaudeVersion, claudeExecutable);
+		} catch (error) {
+			return failFreshQuery(failedTurnOutput(model, "error", error instanceof Error ? error.message : String(error)));
+		}
+	}
 	const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : undefined;
 
 	const accountScope = accountSessionScope(account);
@@ -1268,6 +1278,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	// the completion/error handlers below.
 	const requestRotation = (failure: ClaudeAttemptFailure): boolean => {
 		recordAttemptFailure(failure);
+		if (grant) return false;
 		const committed = abortCtx.committedOutput || attemptBuffer?.hasCommittedOutput === true;
 		// Rotation retries re-enter streamClaudeAgentSdk from the outer promise
 		// chain — an outermost-only path. A reentrant (subagent) query that fails
@@ -1387,8 +1398,12 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 			const info = failure.rateLimitInfo;
 			const resetAt = rateLimitResetFromInfo(info);
 			const resetAtMs = rateLimitResetMs(info);
+			const rateLimitType = rateLimitTypeFromInfo(info);
+			if (abortCtx.turnOutput && Number.isFinite(resetAtMs)) {
+				Object.assign(abortCtx.turnOutput, { resetAtMs, rateLimitType });
+			}
 			emitRateLimitEvent({
-				model: queryModel.id, provider: queryModel.provider, rateLimitType: rateLimitTypeFromInfo(info),
+				model: queryModel.id, provider: queryModel.provider, rateLimitType,
 				reason: failure.message, resetAt,
 				...(Number.isFinite(resetAtMs) ? { resetAtMs } : {}),
 				source: "claude-bridge", status: "rejected",

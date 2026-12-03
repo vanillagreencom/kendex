@@ -29,7 +29,7 @@ function getProjectDir(projectPath, claudeDir) {
 }
 
 // src/transcript-project.ts
-import { dirname, isAbsolute, join as join2 } from "node:path";
+import { dirname, isAbsolute, join as join2, relative, sep } from "node:path";
 function transcriptProject(cwd, claudeDir, projectKey2) {
   if (!/^[a-f0-9]{64}$/.test(projectKey2)) throw new Error("Invalid Claude project key.");
   return join2(dirname(getProjectDir(cwd, claudeDir)), projectKey2);

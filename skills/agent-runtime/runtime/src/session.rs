@@ -353,6 +353,44 @@ pub fn claude_owned_project(home: &Path, cwd: &Path) -> PathBuf {
 /// Check any standing transcript before lending its whole project writable.
 /// A link at the owned key could alias a different checkout's directory.
 pub fn check_claude_project(project: &Path, cwd: &Path) -> Result<()> {
+    check_claude_transcripts(project, cwd, |recorded| Ok(same_directory(cwd, recorded)))
+}
+
+pub(crate) fn check_pi_claude_project(project: &Path, checkout: &Path) -> Result<()> {
+    check_claude_transcripts(project, checkout, |recorded| {
+        if same_directory(checkout, recorded) {
+            return Ok(true);
+        }
+        // The bridge records physical working directories. A removed scratch
+        // directory still belongs to the checkout of its nearest standing parent.
+        if !recorded.starts_with(checkout)
+            || recorded
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Ok(false);
+        }
+        for ancestor in recorded.ancestors() {
+            match fs::canonicalize(ancestor) {
+                Ok(path) => {
+                    return Ok(path.starts_with(checkout)
+                        && same_directory(checkout, &crate::settings::roots(&path)?.project));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Error::io("resolve Claude transcript cwd", ancestor, error));
+                }
+            }
+        }
+        Ok(false)
+    })
+}
+
+fn check_claude_transcripts(
+    project: &Path,
+    cwd: &Path,
+    belongs: impl Fn(&Path) -> Result<bool>,
+) -> Result<()> {
     let refuse = |path: &Path, reason: &str| {
         Error::refused(
             "claude-project-owner",
@@ -383,7 +421,7 @@ pub fn check_claude_project(project: &Path, cwd: &Path) -> Result<()> {
             return Err(refuse(&file, "expected-transcript-file"));
         }
         match identify(Harness::Claude, &file, None, Written::Opened)? {
-            Some(session) if same_directory(cwd, &session.cwd) => {}
+            Some(session) if belongs(&session.cwd)? => {}
             Some(session) => return Err(refuse(&file, &session.cwd.display().to_string())),
             None if meta.len() == 0 => {}
             None if project.ends_with(claude_owned_key(cwd)) && claude_permission_only(&file)? => {}

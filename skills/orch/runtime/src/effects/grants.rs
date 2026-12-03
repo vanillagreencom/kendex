@@ -51,6 +51,7 @@ const PI_BRIDGE_FOLDER: &str = "pi-bridge";
 const PI_BRIDGE_VAR: &str = "PI_BRIDGE_DIR";
 
 pub(super) const PI_TRANSCRIPT_GRANT_VAR: &str = "KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT";
+pub(super) const PI_TRANSCRIPT_PROTOCOL_VAR: &str = "KENDEX_PI_BRIDGE_TRANSCRIPT_PROTOCOL";
 
 /// The user's runtime folder, whose sockets the wrapper hides.
 const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
@@ -457,9 +458,10 @@ impl SeatViews {
     ) -> Result<Value> {
         let project_key = claude_owned_key(checkout);
         let project = operation.pi_claude_transcript_path(checkout, seat, &project_key)?;
-        let source = seat_folder(seat.join(CLAUDE_PROJECTS), &mut self.shared_dirs)?;
-        let target = source.join(&project_key);
-        operation.check_claude_project(&target, checkout)?;
+        let parent = project.parent().expect("validated project has a parent");
+        let source = seat_folder(parent.to_path_buf(), &mut self.shared_dirs)?;
+        let target = source.join(project.file_name().expect("validated project has a name"));
+        operation.check_pi_claude_project(&target, checkout)?;
         let mounted = seat_folder(target.clone(), &mut self.shared_dirs)?;
         if mounted != target {
             return Err(refused(
@@ -467,10 +469,12 @@ impl SeatViews {
                 &[("path", &target.display().to_string())],
             ));
         }
+        self.bind(source.clone(), source, false);
         self.bind(target.clone(), target.clone(), true);
         Ok(
             json!({"checkout": checkout, "seat": seat, "project": project,
-            "physicalProject": target, "projectKey": project_key}),
+            "physicalProject": target, "projectKey": project_key,
+            "minimumClaudeVersion": agent_runtime::harness::claude_project_minimum()}),
         )
     }
 
@@ -601,12 +605,13 @@ fn check_copilot_stores(
 pub(super) fn of(
     operation: &Operation,
     settings: &Settings,
-    mail_root: &Path,
     harness: Harness,
     request: &LaunchLane,
     homes: &LaunchHome,
     lane: &Lane,
+    pi_claude_seat: Option<&Path>,
 ) -> Result<Granted> {
+    let mail_root = Path::new(&request.mail_root);
     let account = request.account.as_deref().map(Path::new);
     let item = crate::marker::item_name(&lane.item)?;
     // The display and the read-only checkout are the record's: a relaunch
@@ -699,6 +704,7 @@ pub(super) fn of(
         (homes.sessions.as_deref(), harness),
         (account, billed),
         (homes.account.as_deref(), billed),
+        (pi_claude_seat, Harness::Claude),
     ] {
         if let Some(home) = home.and_then(resolved) {
             seats.push((home, kind));
@@ -844,22 +850,12 @@ pub(super) fn of(
         answer
     };
     let mut views = SeatViews::default();
-    let pi_transcript = if answer == Answer::Confined
-        && harness == Harness::Pi
-        && harness.billed(request.model.as_deref().unwrap_or_default()) == Some(Harness::Claude)
-    {
-        let seat = homes.account.as_deref().and_then(resolved).ok_or_else(|| {
-            refused(
-                "pi-claude-transcript-grant",
-                &[("cause", "claude-seat-unavailable")],
-            )
-        })?;
-        Some(views.pi_claude_project(operation, &root, &seat)?)
-    } else {
-        None
-    };
+    let pi_transcript = pi_claude_seat
+        .filter(|_| answer == Answer::Confined)
+        .map(|seat| views.pi_claude_project(operation, &root, seat))
+        .transpose()?;
     let mut claude_key = None;
-    let mut implicit_claude_home = None;
+    let mut implicit_claude_home = pi_claude_seat.map(Path::to_path_buf);
     if answer == Answer::Confined && seat_views {
         let repository = if checkout.common != checkout.git_dir {
             checkout.common.parent().unwrap_or(&root)

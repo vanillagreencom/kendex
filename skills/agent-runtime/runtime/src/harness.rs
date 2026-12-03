@@ -751,6 +751,11 @@ fn probe_executable(harness: Harness, executable: &OsStr) -> Result<(Installed, 
 /// https://code.claude.com/docs/en/sessions#name-the-project-directory-yourself
 const CLAUDE_PROJECT_MINIMUM: (u32, u32, u32) = (2, 1, 234);
 
+pub fn claude_project_minimum() -> String {
+    let (major, minor, patch) = CLAUDE_PROJECT_MINIMUM;
+    format!("{major}.{minor}.{patch}")
+}
+
 fn release_number(word: &str) -> Option<(u32, u32, u32)> {
     let mut parts = word.splitn(3, '.');
     let number = |part: &str| {
@@ -782,8 +787,7 @@ pub(crate) fn require_claude_project_version(binary: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let (major, minor, patch) = CLAUDE_PROJECT_MINIMUM;
-    let minimum = format!("{major}.{minor}.{patch}");
+    let minimum = claude_project_minimum();
     let binary = binary.display().to_string();
     let mut fields = vec![("minimum", minimum.as_str()), ("binary", binary.as_str())];
     if let Some(version) = version {

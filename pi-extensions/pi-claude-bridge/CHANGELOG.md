@@ -4,7 +4,7 @@
 
 ### 5.0.8
 
-- Confined Pi workers and Claude Code now use the transcript directory assigned to the physical checkout. Existing Pi sessions rebuild their Claude context from Pi history when the old transcript lives in a shared directory. Update the bridge selected by Pi before starting a worker on the new launcher.
+- Confined Pi workers and Claude Code 2.1.234 or later use the transcript directory assigned to the physical checkout. Existing Pi sessions rebuild their Claude context from Pi history when the old transcript lives in a shared directory. Update the bridge selected by Pi before starting a worker on the new launcher. This bridge also works with earlier launchers.
 
 ### 5.0.7
 

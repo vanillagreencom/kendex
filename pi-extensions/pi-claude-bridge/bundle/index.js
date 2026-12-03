@@ -24332,50 +24332,50 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative, options, skipNormalization) {
+    function resolveComponent(base, relative2, options, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
         base = parse4(serialize(base, options), options);
-        relative = parse4(serialize(relative, options), options);
+        relative2 = parse4(serialize(relative2, options), options);
       }
       options = options || {};
-      if (!options.tolerant && relative.scheme) {
-        target.scheme = relative.scheme;
-        target.userinfo = relative.userinfo;
-        target.host = relative.host;
-        target.port = relative.port;
-        target.path = removeDotSegments(relative.path || "");
-        target.query = relative.query;
+      if (!options.tolerant && relative2.scheme) {
+        target.scheme = relative2.scheme;
+        target.userinfo = relative2.userinfo;
+        target.host = relative2.host;
+        target.port = relative2.port;
+        target.path = removeDotSegments(relative2.path || "");
+        target.query = relative2.query;
       } else {
-        if (relative.userinfo !== void 0 || relative.host !== void 0 || relative.port !== void 0) {
-          target.userinfo = relative.userinfo;
-          target.host = relative.host;
-          target.port = relative.port;
-          target.path = removeDotSegments(relative.path || "");
-          target.query = relative.query;
+        if (relative2.userinfo !== void 0 || relative2.host !== void 0 || relative2.port !== void 0) {
+          target.userinfo = relative2.userinfo;
+          target.host = relative2.host;
+          target.port = relative2.port;
+          target.path = removeDotSegments(relative2.path || "");
+          target.query = relative2.query;
         } else {
-          if (!relative.path) {
+          if (!relative2.path) {
             target.path = base.path;
-            if (relative.query !== void 0) {
-              target.query = relative.query;
+            if (relative2.query !== void 0) {
+              target.query = relative2.query;
             } else {
               target.query = base.query;
             }
           } else {
-            if (relative.path[0] === "/") {
-              target.path = removeDotSegments(relative.path);
+            if (relative2.path[0] === "/") {
+              target.path = removeDotSegments(relative2.path);
             } else {
               const baseHasAuthority = base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0;
               if (baseHasAuthority && !base.path) {
-                target.path = "/" + relative.path;
+                target.path = "/" + relative2.path;
               } else if (!base.path) {
-                target.path = relative.path;
+                target.path = relative2.path;
               } else {
-                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative.path;
+                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative2.path;
               }
               target.path = base.scheme === void 0 && !baseHasAuthority && target.path[0] !== "/" ? removeDotSegmentsRelative(target.path) : removeDotSegments(target.path);
             }
-            target.query = relative.query;
+            target.query = relative2.query;
           }
           target.userinfo = base.userinfo;
           target.host = base.host;
@@ -24383,7 +24383,7 @@ var require_fast_uri = __commonJS({
         }
         target.scheme = base.scheme;
       }
-      target.fragment = relative.fragment;
+      target.fragment = relative2.fragment;
       return target;
     }
     function equal(uriA, uriB, options) {
@@ -45621,10 +45621,10 @@ function isChildExecutedTool(name) {
 }
 function isConnectorWriteTool(name) {
   if (!isConnectorTool(name)) return false;
-  const sep3 = name.indexOf("__", CONNECTOR_NS_PREFIX2.length);
-  if (sep3 <= CONNECTOR_NS_PREFIX2.length) return true;
-  const server = name.slice(CONNECTOR_NS_PREFIX2.length, sep3);
-  const words = connectorNameWords(name.slice(sep3 + "__".length));
+  const sep4 = name.indexOf("__", CONNECTOR_NS_PREFIX2.length);
+  if (sep4 <= CONNECTOR_NS_PREFIX2.length) return true;
+  const server = name.slice(CONNECTOR_NS_PREFIX2.length, sep4);
+  const words = connectorNameWords(name.slice(sep4 + "__".length));
   const serverWords = connectorNameWords(server);
   let skipped = 0;
   while (skipped < serverWords.length && words[skipped] === serverWords[skipped] && !CONNECTOR_MUTATION_WORDS.has(words[skipped])) skipped++;
@@ -47249,7 +47249,7 @@ function connectorServersSnapshot(claudeConfigDir) {
 }
 
 // src/claude-executable.ts
-import { spawn as spawnProcess } from "child_process";
+import { spawn as spawnProcess, spawnSync } from "child_process";
 import { accessSync, closeSync, constants as fsConstants, openSync, readSync, realpathSync, statSync } from "fs";
 import { delimiter, join as join6 } from "path";
 function executableFromPath(name) {
@@ -47269,6 +47269,29 @@ function resolveClaudeExecutable(configured) {
   if (trimmed) return trimmed;
   if (isolatedFromEnv()) return void 0;
   return executableFromPath("claude") ?? executableFromPath("claude-code");
+}
+function requireClaudeProjectVersion(selected, minimum, executable) {
+  const cli = executable ?? selected.command;
+  const prefix = cli === selected.command ? [] : selected.args.slice(0, 1);
+  const output2 = spawnSync(selected.command, [...prefix, "--version"], {
+    cwd: selected.cwd,
+    env: selected.env,
+    encoding: "utf8",
+    timeout: 5e3,
+    maxBuffer: 16384,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  const version2 = output2.stdout?.match(/^\s*(\d+\.\d+\.\d+)(?:\s|$)/)?.[1];
+  const installed = version2?.split(".").map(Number);
+  const required2 = minimum.split(".").map(Number);
+  if (output2.status !== 0 || !installed || installed.some((part) => !Number.isSafeInteger(part))) {
+    const cause = output2.error ? output2.error.code : output2.signal ?? (output2.status === 0 ? "invalid version output" : output2.status);
+    throw new Error(`Cannot read the Claude Code version at ${cli} (${cause ?? "invalid version output"}). Use Claude Code ${minimum} or newer.`);
+  }
+  const difference = installed.map((part, index) => part - required2[index]).find((part) => part !== 0) ?? 0;
+  if (difference < 0) throw new Error(`Claude Code ${version2} at ${cli} does not support the checkout transcript grant. Use Claude Code ${minimum} or newer.`);
+  return cli;
 }
 function errnoValue(err) {
   return typeof err?.errno === "number" ? err.errno : void 0;
@@ -50743,23 +50766,45 @@ function classifyClaudeFailure(value) {
 }
 
 // src/transcript-project.ts
+import { execFileSync } from "node:child_process";
 import { realpathSync as realpathSync4 } from "node:fs";
-import { dirname as dirname7, isAbsolute as isAbsolute2, join as join10 } from "node:path";
+import { dirname as dirname7, isAbsolute as isAbsolute2, join as join10, relative, sep as sep3 } from "node:path";
 var PROJECT_NAME_VAR = "CLAUDE_CODE_PROJECT_DIR_NAME";
-var TRANSCRIPT_GRANT_MESSAGE = "Pi Claude needs a transcript grant for this checkout and Claude account. Relaunch Pi with the intended Claude account.";
+var TRANSCRIPT_GRANT_MESSAGE = "Pi Claude needs a transcript grant for this checkout and Claude account. Use a directory in the original checkout and relaunch Pi with the intended Claude account.";
 function transcriptProject(cwd, claudeDir, projectKey) {
   if (!/^[a-f0-9]{64}$/.test(projectKey)) throw new Error("Invalid Claude project key.");
   return join10(dirname7(getProjectDir(cwd, claudeDir)), projectKey);
 }
 function confinedTranscriptGrant(cwd, claudeDir = getClaudeDir()) {
   if (process.env.AGENT_RUNTIME_CONFINED !== "1") return void 0;
+  const protocol = process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_PROTOCOL;
+  const encoded = process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT;
+  if (protocol === void 0 && encoded === void 0) return void 0;
+  if (protocol !== void 0 && protocol !== "1") return null;
   if (!isAbsolute2(claudeDir)) return null;
   try {
-    const grant = JSON.parse(process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT ?? "null");
-    if (typeof grant?.checkout === "string" && grant.checkout === realpathSync4.native(cwd) && typeof grant.seat === "string" && grant.seat === realpathSync4.native(claudeDir) && typeof grant.projectKey === "string" && grant.project === transcriptProject(grant.checkout, grant.seat, grant.projectKey) && grant.physicalProject === realpathSync4.native(grant.project)) return { checkout: grant.checkout, seat: grant.seat, project: grant.project, physicalProject: grant.physicalProject, projectKey: grant.projectKey };
+    const grant = JSON.parse(encoded ?? "null");
+    const physicalCwd = realpathSync4.native(cwd);
+    if (typeof grant?.checkout === "string" && belongsToCheckout(physicalCwd, grant.checkout) && typeof grant.seat === "string" && grant.seat === realpathSync4.native(claudeDir) && typeof grant.projectKey === "string" && typeof grant.minimumClaudeVersion === "string" && /^\d+\.\d+\.\d+$/.test(grant.minimumClaudeVersion) && grant.project === transcriptProject(grant.checkout, grant.seat, grant.projectKey) && grant.physicalProject === realpathSync4.native(grant.project)) return { checkout: grant.checkout, seat: grant.seat, project: grant.project, physicalProject: grant.physicalProject, projectKey: grant.projectKey, minimumClaudeVersion: grant.minimumClaudeVersion, cwd: physicalCwd };
   } catch {
   }
   return null;
+}
+function belongsToCheckout(cwd, checkout) {
+  if (cwd === checkout) return true;
+  const within = relative(checkout, cwd);
+  if (!within || isAbsolute2(within) || within === ".." || within.startsWith(`..${sep3}`)) return false;
+  const env = { ...process.env };
+  for (const name of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES"]) delete env[name];
+  const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd,
+    env,
+    encoding: "utf8",
+    timeout: 5e3,
+    maxBuffer: 4096,
+    stdio: ["ignore", "pipe", "pipe"]
+  }).replace(/\r?\n$/, "");
+  return realpathSync4.native(root) === checkout;
 }
 
 // src/session-persistence.ts
@@ -51107,7 +51152,7 @@ function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account,
   let session;
   if (grant) {
     const sessionId = preserveId ? previousSessionId : randomUUID2();
-    session = new Session({ sessionId, projectPath: grant.checkout, jsonlPath: join11(grant.project, `${sessionId}.jsonl`), cwd: grant.checkout, model: modelId });
+    session = new Session({ sessionId, projectPath: grant.checkout, jsonlPath: join11(grant.project, `${sessionId}.jsonl`), cwd, model: modelId });
     if (preserveId) session.clear();
   } else {
     if (preserveId) {
@@ -51766,6 +51811,27 @@ function processAssistantMessage(message, model, customToolNameToPi, c4 = ctx())
 
 // src/sdk-query.ts
 var sdkQueryFactory = pi3;
+function selectedClaudeSpawn(cwd, env, executable) {
+  const probeComplete = new Error("Claude executable selected");
+  let selected;
+  try {
+    const probe = pi3({ prompt: "", options: {
+      cwd,
+      env,
+      persistSession: false,
+      pathToClaudeCodeExecutable: executable,
+      spawnClaudeCodeProcess(options) {
+        selected = options;
+        throw probeComplete;
+      }
+    } });
+    probe.close();
+  } catch (error62) {
+    if (error62 !== probeComplete) throw error62;
+  }
+  if (!selected) throw new Error("Claude Agent SDK did not select a Claude executable.");
+  return selected;
+}
 function __testSetSdkQueryFactory(factory) {
   sdkQueryFactory = factory ?? pi3;
 }
@@ -52962,7 +53028,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   }
   const grant = confinedTranscriptGrant(cwd, account && (account.configDir || claudeDirForProfile({})));
   if (grant === null) return failFreshQuery(failedTurnOutput(model, "error", TRANSCRIPT_GRANT_MESSAGE));
-  if (grant) cwd = grant.checkout;
+  if (grant) cwd = grant.cwd;
   const queryModel = account?.modelId && account.modelId !== model.id ? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) } : model;
   if (!MODELS.some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
     debug(`model-resolution: unknown=${queryModel.id}`);
@@ -52985,7 +53051,16 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   const resolvedSystemPrompt = getCurrentSystemPrompt(context.messages ?? []) || void 0;
   const bridgeConfig = loadConfig(cwd);
   const providerSettings = bridgeConfig.provider ?? {};
-  const claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
+  let claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
+  if (grant) {
+    try {
+      const env = { ...account ? subscriberProfileEnv(account) : process.env, CLAUDE_CONFIG_DIR: grant.seat, [PROJECT_NAME_VAR]: grant.projectKey };
+      const selected = selectedClaudeSpawn(cwd, env, claudeExecutable);
+      claudeExecutable = requireClaudeProjectVersion(selected, grant.minimumClaudeVersion, claudeExecutable);
+    } catch (error62) {
+      return failFreshQuery(failedTurnOutput(model, "error", error62 instanceof Error ? error62.message : String(error62)));
+    }
+  }
   const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : void 0;
   const accountScope = accountSessionScope(account);
   const cursorBeforeSync = getSharedSession()?.cursor ?? null;
@@ -53090,6 +53165,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   };
   const requestRotation = (failure2) => {
     recordAttemptFailure(failure2);
+    if (grant) return false;
     const committed = abortCtx.committedOutput || attemptBuffer?.hasCommittedOutput === true;
     const eligible = Boolean(!isReentrant && account && router && failure2.kind && !committed && !wasAborted && !options?.signal?.aborted && rotationState.attempts < MAX_ROTATION_ATTEMPTS);
     debug("provider: account rotation decision", () => JSON.stringify({
@@ -53190,10 +53266,14 @@ function streamClaudeAgentSdkInLane(model, context, options) {
       const info = failure2.rateLimitInfo;
       const resetAt = rateLimitResetFromInfo(info);
       const resetAtMs = rateLimitResetMs(info);
+      const rateLimitType = rateLimitTypeFromInfo(info);
+      if (abortCtx.turnOutput && Number.isFinite(resetAtMs)) {
+        Object.assign(abortCtx.turnOutput, { resetAtMs, rateLimitType });
+      }
       emitRateLimitEvent({
         model: queryModel.id,
         provider: queryModel.provider,
-        rateLimitType: rateLimitTypeFromInfo(info),
+        rateLimitType,
         reason: failure2.message,
         resetAt,
         ...Number.isFinite(resetAtMs) ? { resetAtMs } : {},

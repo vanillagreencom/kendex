@@ -52,47 +52,102 @@ impl Operation<'_> {
         if !checkout.is_absolute() || !seat.is_absolute() {
             return Err(refusal("expected-absolute-paths"));
         }
-        let node = std::env::var_os("PATH")
-            .and_then(|path| {
-                std::env::split_paths(&path)
-                    .filter(|dir| dir.is_absolute())
-                    .filter_map(|dir| std::fs::canonicalize(dir.join("node")).ok())
-                    .find(|path| {
-                        path.is_file() && !path.starts_with(checkout) && !path.starts_with(seat)
-                    })
-            })
-            .ok_or_else(|| refusal("node-unavailable"))?;
-        let [node, checkout_word, seat_word] = [node.as_path(), checkout, seat]
-            .map(|path| path.to_str().ok_or_else(|| refusal("path-encoding")));
-        let words =
-            crate::confine::pi_resolver_words(node?, checkout_word?, seat_word?, project_key);
+        let [checkout_word, seat_word] =
+            [checkout, seat].map(|path| path.to_str().ok_or_else(|| refusal("path-encoding")));
+        let words = crate::confine::pi_resolver_words(checkout_word?, seat_word?, project_key)?;
+        let args: Vec<_> = words.iter().map(String::as_str).collect();
         let output = host::run_tagged_fed_own_group(
             "pi-claude-transcript-path",
             crate::confine::WRAPPER,
             Path::new(crate::confine::WRAPPER),
             "resolve Claude bridge transcript directory",
-            &words,
+            &args,
             host::Place::default(),
             include_bytes!("../pi-claude-transcript-path.mjs"),
             None,
             Duration::from_secs(30),
         )
-        .map_err(|error| match error {
-            Error::NotStarted { .. } => refusal("sandbox-not-started"),
-            Error::External { cause, .. } if cause.starts_with("no answer within ") => {
-                refusal("resolver-timeout")
-            }
-            _ => refusal("resolver-unreadable"),
-        })?;
+        .map_err(|error| pi_probe_failed("pi-claude-transcript-resolver", "resolver", &error))?;
         if !output.status.success() {
-            return Err(refusal("resolver-failed"));
+            return Err(pi_probe_exit(
+                "pi-claude-transcript-resolver",
+                "resolver",
+                &output,
+            ));
         }
         let project: PathBuf = serde_json::from_slice(&output.stdout)
             .map_err(|_| refusal("invalid-resolver-answer"))?;
-        if project != seat.join(session::CLAUDE_PROJECTS).join(project_key) {
+        let safe_parent = project
+            .parent()
+            .and_then(|path| path.strip_prefix(seat).ok());
+        if safe_parent.is_none_or(|path| {
+            path.components().count() != 1
+                || path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        }) || project.file_name() != Some(project_key.as_ref())
+        {
             return Err(refusal("unexpected-project"));
         }
         Ok(project)
+    }
+
+    pub fn check_pi_claude_project(&self, project: &Path, checkout: &Path) -> Result<()> {
+        session::check_pi_claude_project(project, checkout)
+    }
+
+    /// Read Pi's native model selection, which includes the current session's
+    /// saved model. A fresh metadata probe uses an in-memory Pi session.
+    pub fn pi_start_model(&self, command: &crate::launch::LaunchCommand) -> Result<Option<String>> {
+        const KEY: &str = "pi-start-model";
+        let mut probe = pi_probe_command(command);
+        if !probe.args.iter().any(|word| word == "--session") {
+            probe.args.insert(0, "--no-session".to_owned());
+        }
+        probe
+            .args
+            .splice(0..0, ["--mode".to_owned(), "rpc".to_owned()]);
+        let line = probe.shell_line();
+        let bound = Duration::from_secs(30);
+        let output = host::run_tagged_fed_own_group(
+            "pi-start-model",
+            "sh",
+            Path::new("/bin/sh"),
+            "read Pi start model",
+            &["-c", &line],
+            host::Place {
+                cwd: Some(&probe.cwd),
+                env: &[],
+            },
+            b"{\"id\":\"kendex-start-model\",\"type\":\"get_state\"}\n",
+            Some(host::Hold {
+                answered: |stdout| pi_state_reply(stdout).is_some(),
+                limit: bound,
+            }),
+            bound,
+        )
+        .map_err(|error| pi_probe_failed(KEY, "pi-rpc", &error))?;
+        if !output.status.success() {
+            return Err(pi_probe_exit(KEY, "pi-rpc", &output));
+        }
+        let Some(reply) = pi_state_reply(&output.stdout) else {
+            return Err(pi_probe_exit(KEY, "pi-rpc", &output));
+        };
+        if reply.get("success") != Some(&Value::Bool(true)) {
+            return Err(Error::refused(KEY, &[("cause", "pi-rpc-rejected-state")]));
+        }
+        match reply.pointer("/data/model") {
+            None | Some(Value::Null) => Ok(None),
+            Some(model) => match (
+                model.get("provider").and_then(Value::as_str),
+                model.get("id").and_then(Value::as_str),
+            ) {
+                (Some(provider), Some(id)) if !provider.is_empty() && !id.is_empty() => {
+                    Ok(Some(format!("{provider}/{id}")))
+                }
+                _ => Err(Error::refused(KEY, &[("cause", "pi-rpc-invalid-model")])),
+            },
+        }
     }
 
     /// Ask Pi itself which extension its current settings loaded, under the
@@ -102,25 +157,21 @@ impl Operation<'_> {
         &self,
         command: &crate::launch::LaunchCommand,
     ) -> Result<()> {
+        const KEY: &str = "pi-claude-transcript-bridge";
         let refusal = |cause: &str| {
             Error::refused(
-                "pi-claude-transcript-bridge",
+                KEY,
                 &[
                     ("cause", cause),
                     (
                         "recovery",
-                        "Update the selected pi-claude-bridge package to 5.0.8 or newer and relaunch",
+                        "Select and enable pi-claude-bridge 5.0.8 or newer in Pi, then relaunch",
                     ),
                 ],
             )
         };
-        let mut help = command.clone();
-        if let Some(index) = help.brief_arg.take() {
-            help.args.remove(index);
-        }
+        let mut help = pi_probe_command(command);
         help.args.insert(0, "--help".to_owned());
-        help.brief_path = None;
-        help.env.insert("NO_COLOR".to_owned(), "1".to_owned());
         let line = help.shell_line();
         let output = host::run_tagged_in_own_group(
             "pi-claude-bridge-probe",
@@ -134,20 +185,109 @@ impl Operation<'_> {
             },
             Duration::from_secs(30),
         )
-        .map_err(|_| refusal("pi-help-unreadable"))?;
+        .map_err(|error| pi_probe_failed(KEY, "pi-help", &error))?;
         if !output.status.success() {
-            return Err(refusal("pi-help-failed"));
+            return Err(pi_probe_exit(KEY, "pi-help", &output));
         }
-        let stdout =
-            std::str::from_utf8(&output.stdout).map_err(|_| refusal("pi-help-unreadable"))?;
+        let stdout = std::str::from_utf8(&output.stdout)
+            .map_err(|_| Error::refused(KEY, &[("cause", "pi-help-unreadable")]))?;
         if !stdout
             .lines()
             .any(|line| line.split_ascii_whitespace().next() == Some("--claude-transcript-grant"))
         {
+            if pi_probe_diagnostic(&output.stderr) != "none" {
+                return Err(pi_probe_exit(KEY, "pi-help", &output));
+            }
             return Err(refusal("selected-bridge-lacks-checkout-transcript"));
         }
         Ok(())
     }
+}
+
+fn pi_probe_command(command: &crate::launch::LaunchCommand) -> crate::launch::LaunchCommand {
+    let mut probe = command.clone();
+    if let Some(index) = probe.brief_arg.take() {
+        probe.args.remove(index);
+    }
+    probe.brief_path = None;
+    probe.env.insert("NO_COLOR".to_owned(), "1".to_owned());
+    probe
+}
+
+fn pi_state_reply(stdout: &[u8]) -> Option<Value> {
+    stdout
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|reply| {
+            reply.get("type").and_then(Value::as_str) == Some("response")
+                && reply.get("id").and_then(Value::as_str) == Some("kendex-start-model")
+                && reply.get("command").and_then(Value::as_str) == Some("get_state")
+        })
+}
+
+fn pi_probe_failed(key: &'static str, operation: &str, error: &Error) -> Error {
+    let (cause, cleanup) = match error {
+        Error::External { cause, .. } if host::reached_deadline(error) => (
+            "deadline",
+            if cause
+                .split(host::STDERR_BEGAN)
+                .next()
+                .is_some_and(|detail| detail.contains("could not kill its"))
+            {
+                "failed"
+            } else {
+                "complete"
+            },
+        ),
+        Error::NotStarted { .. } => ("not-started", "none"),
+        _ => ("unreadable", "unknown"),
+    };
+    Error::refused(
+        key,
+        &[
+            ("operation", operation),
+            ("cause", cause),
+            ("cleanup", cleanup),
+        ],
+    )
+}
+
+fn pi_probe_diagnostic(stderr: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(&stderr[..stderr.len().min(4096)]);
+    for line in text.lines() {
+        if line.contains("Failed to load extension") || line.contains("Error loading extension") {
+            return "extension-load-failed";
+        }
+        if line.starts_with("bwrap:") {
+            return "sandbox-setup";
+        }
+        if line.contains("MODULE_NOT_FOUND") {
+            return "module-not-found";
+        }
+        if line.contains(": node: not found") || line.contains("execvp node:") {
+            return "node-unavailable";
+        }
+    }
+    "none"
+}
+
+fn pi_probe_exit(key: &'static str, operation: &str, output: &std::process::Output) -> Error {
+    let diagnostic = pi_probe_diagnostic(&output.stderr);
+    let cause = if diagnostic != "none" {
+        diagnostic
+    } else if output.status.success() {
+        "reply-missing"
+    } else {
+        "probe-failed"
+    };
+    Error::refused(
+        key,
+        &[
+            ("operation", operation),
+            ("cause", cause),
+            ("status", &output.status.to_string()),
+        ],
+    )
 }
 
 /// The job record of the tmux server a fleet start made, beside the fleet

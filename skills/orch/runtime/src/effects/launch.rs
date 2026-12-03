@@ -39,7 +39,7 @@ use crate::state::{
 };
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
-    Kept, LaunchPurpose, Spec, Unready, accountless_kept, build_launch, build_runtimes,
+    Kept, LaunchHome, LaunchPurpose, Spec, Unready, accountless_kept, build_launch, build_runtimes,
     check_directory, check_program, gate, launch_home, pending_observation, read_brief, up,
 };
 use agent_runtime::effects::{
@@ -531,18 +531,16 @@ fn standing_handoff(run: &Run, item: &str) -> Result<Option<Relaunch>> {
 /// server and session, and the spelled command.
 struct LaunchPrep {
     target: Target,
-    home: Option<PathBuf>,
-    /// The launch names no home (`LaunchHome::cleared`).
-    home_implicit: bool,
+    homes: LaunchHome,
     server: Server,
     session: String,
     command: LaunchCommand,
     floor: SessionFloor,
-    /// How the launch directory came to be trusted, where a home was
-    /// prepared.
-    trust: Option<trust::Prepared>,
     /// What the harness may reach inside its wrapper.
     granted: super::grants::Granted,
+    /// An omitted or unqualified Pi model takes Pi's native selection. Keep
+    /// the intent so a Claude selection can add its specific grant afterward.
+    pi_selection: Option<LaunchIntent>,
     /// The worktree package reused a claim in the launch directory and kept
     /// it on its own head (`tree=unrebased`).
     unrebased: bool,
@@ -726,15 +724,82 @@ fn prepare_launch(
             session_file: None,
         });
     }
-    let granted = super::grants::of(operation, settings, &cwd, harness, r, &homes, lane)?;
+    let confined_pi = harness == Harness::Pi
+        && agent_runtime::confine::answer(agent_runtime::confine::Host::this(), harness)
+            == agent_runtime::confine::Answer::Confined;
+    let pi_selection = confined_pi && r.model.as_deref().is_none_or(|model| !model.contains('/'));
+    let pi_claude_seat = if confined_pi
+        && harness.billed(r.model.as_deref().unwrap_or_default()) == Some(Harness::Claude)
+    {
+        Some(pi_claude_seat(&homes, &fleet.server, &fleet.session)?)
+    } else {
+        None
+    };
+    let granted = super::grants::of(
+        operation,
+        settings,
+        harness,
+        r,
+        &homes,
+        lane,
+        pi_claude_seat.as_deref(),
+    )?;
+    let mut keep_intent = pi_selection.then(|| intent.clone());
+    let command = local_command(operation, harness, &mut intent, &granted, pi_selection)?;
+    if let Some(kept) = &mut keep_intent {
+        kept.program = intent.program;
+    }
+    Ok(LaunchPrep {
+        granted,
+        target: Target::new(&settings.engine.harness_binaries, harness)?,
+        homes,
+        server: fleet.server,
+        session: fleet.session,
+        command,
+        floor,
+        pi_selection: keep_intent,
+        unrebased,
+    })
+}
+
+fn pi_claude_seat(homes: &LaunchHome, server: &Server, session: &str) -> Result<PathBuf> {
+    let seat = match &homes.account {
+        Some(seat) => Some(seat.clone()),
+        None => agent_runtime::effects::server_home(server, session, Harness::Claude)?
+            .or_else(|| agent_runtime::effects::default_home(Harness::Claude)),
+    };
+    let seat = seat.ok_or_else(|| {
+        refused(
+            "pi-claude-transcript-grant",
+            &[("cause", "claude-seat-unavailable")],
+        )
+    })?;
+    let canonical = std::fs::canonicalize(&seat)
+        .map_err(|error| agent_runtime::Error::io("resolve Pi Claude seat", &seat, error))?;
+    check_directory("pi-claude-seat-unavailable", &canonical)?;
+    Ok(canonical)
+}
+
+fn local_command(
+    operation: &Operation,
+    harness: Harness,
+    intent: &mut LaunchIntent,
+    granted: &super::grants::Granted,
+    pi_selection: bool,
+) -> std::result::Result<LaunchCommand, Unready> {
     if harness == Harness::Pi && granted.answer == agent_runtime::confine::Answer::Confined {
         // The bridge gives only its Claude child the owned project key.
         intent.env_remove.extend(
             [
                 CLAUDE_PROJECT_NAME_VAR,
                 super::grants::PI_TRANSCRIPT_GRANT_VAR,
+                super::grants::PI_TRANSCRIPT_PROTOCOL_VAR,
             ]
             .map(str::to_owned),
+        );
+        intent.env.insert(
+            super::grants::PI_TRANSCRIPT_PROTOCOL_VAR.to_owned(),
+            "1".to_owned(),
         );
     }
     for (name, value) in granted.env() {
@@ -743,7 +808,9 @@ fn prepare_launch(
     intent.grants = Some(granted.grants.clone());
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
-    if (needs_project_version || granted.has_pi_transcript()) && intent.program.is_none() {
+    if (needs_project_version || granted.has_pi_transcript() || pi_selection)
+        && intent.program.is_none()
+    {
         // Pin the probed executable across the launcher and pane environments.
         let binary = crate::ready::on_path(harness.binary())
             .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
@@ -753,23 +820,12 @@ fn prepare_launch(
         );
     }
     // A local lane signs in on this machine, so its build decides its tier.
-    let command = operation.build_local(&mut intent)?;
+    let command = operation.build_local(intent)?;
     check_program(&command)?;
     if needs_project_version {
         operation.require_claude_project_version(Path::new(&command.program))?;
     }
-    Ok(LaunchPrep {
-        granted,
-        target: Target::new(&settings.engine.harness_binaries, harness)?,
-        home: homes.sessions,
-        home_implicit: homes.cleared,
-        server: fleet.server,
-        session: fleet.session,
-        command,
-        floor,
-        trust: homes.trust,
-        unrebased,
-    })
+    Ok(command)
 }
 
 /// A preparation refusal as the launch's observation: its key as `cause`
@@ -1176,16 +1232,11 @@ fn local_launch(
     route: &Route,
 ) -> Result<EffectOutcome> {
     let cwd = PathBuf::from(&r.mail_root);
-    let prep = match prepare_launch(&operation, run.settings, r, lane, fleet, route) {
+    let mut prep = match prepare_launch(&operation, run.settings, r, lane, fleet, route) {
         Ok(prep) => prep,
         // A harness, session, directory, program or brief the effect cannot
         // resolve: `failed` before anything opens, never a bare refusal.
-        Err(Unready::Refused(e)) => {
-            return Ok(operation.settle(Word::Failed, refusal_observation(&Error::from(e))));
-        }
-        Err(Unready::Gate(cause)) => {
-            return Ok(operation.settle(Word::Failed, json!({"cause": cause})));
-        }
+        Err(e) => return Ok(operation.settle(Word::Failed, unready_observation(e))),
     };
     // The marker, the mailbox and the refresh record stand before any
     // window opens: the hook judges the lane by them from its first turn,
@@ -1224,11 +1275,12 @@ fn local_launch(
             view.as_deref(),
         ));
     }
-    if prep.granted.has_pi_transcript()
-        && let Err(e) = operation.require_pi_claude_transcript_bridge(&prep.command)
+    if prep.target.harness() == Harness::Pi
+        && prep.granted.answer == agent_runtime::confine::Answer::Confined
+        && let Err(e) = check_pi_transcript_launch(&operation, run.settings, r, lane, &mut prep)
     {
         return Ok(rollback_local_views(
-            operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
+            operation.settle(Word::Failed, unready_observation(e)),
             Some(&cwd),
             &r.item,
             view.as_deref(),
@@ -1245,8 +1297,8 @@ fn local_launch(
         prep.target.harness(),
         &|name| target.owns(name),
         Sessions::Store {
-            home: prep.home.as_deref(),
-            home_implicit: prep.home_implicit,
+            home: prep.homes.sessions.as_deref(),
+            home_implicit: prep.homes.cleared,
             cwd: &cwd,
         },
         |pane| match context {
@@ -1254,7 +1306,7 @@ fn local_launch(
             None => Ok(()),
         },
     )?;
-    if let Some(trust) = prep.trust {
+    if let Some(trust) = prep.homes.trust {
         outcome.annotate("trust", json!(trust.route));
         if trust.screen_reader_seed_skipped {
             outcome.annotate(
@@ -1280,6 +1332,48 @@ fn local_launch(
         &r.item,
         view.as_deref(),
     ))
+}
+
+fn check_pi_transcript_launch(
+    operation: &Operation,
+    settings: &Settings,
+    request: &LaunchLane,
+    lane: &Lane,
+    prep: &mut LaunchPrep,
+) -> std::result::Result<(), Unready> {
+    if let Some(mut intent) = prep.pi_selection.take()
+        && operation
+            .pi_start_model(&prep.command)?
+            .as_deref()
+            .and_then(|model| Harness::Pi.billed(model))
+            == Some(Harness::Claude)
+    {
+        let seat = pi_claude_seat(&prep.homes, &prep.server, &prep.session)?;
+        let granted = super::grants::of(
+            operation,
+            settings,
+            Harness::Pi,
+            request,
+            &prep.homes,
+            lane,
+            Some(&seat),
+        )?;
+        let command = local_command(operation, Harness::Pi, &mut intent, &granted, false)?;
+        granted.write()?;
+        prep.command = command;
+        prep.granted = granted;
+    }
+    if prep.granted.has_pi_transcript() {
+        operation.require_pi_claude_transcript_bridge(&prep.command)?;
+    }
+    Ok(())
+}
+
+fn unready_observation(error: Unready) -> Value {
+    match error {
+        Unready::Refused(error) => refusal_observation(&Error::from(error)),
+        Unready::Gate(cause) => json!({"cause": cause}),
+    }
 }
 
 fn rollback_local_views(
