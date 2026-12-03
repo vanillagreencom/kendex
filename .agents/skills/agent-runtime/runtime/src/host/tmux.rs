@@ -1492,30 +1492,35 @@ case "$3" in
 esac
 "#,
         );
-        let long = format!("%4\t42\t@4\ttrap\t2\t{}hidden-tail\n", "x".repeat(4096));
+        let long_prefix = "%4\t42\t@4\ttrap\t2\t";
+        let long = format!("{long_prefix}{}hidden-tail\n", "x".repeat(4096));
+        let long_escaped = format!(
+            r"%4\t42\t@4\ttrap\t2\t{}",
+            "x".repeat(256 - long_prefix.len())
+        );
         let cases = [
             // Captured from tmux 3.8 in KEN-6210, comment 542bb438.
             (
                 "empty live PID",
                 b"%4\t\t@4\ttrap\t0\tprobe\n".as_slice(),
                 r"%4\t\t@4\ttrap\t0\tprobe\n",
-                false,
+                "\n",
             ),
             (
                 "missing fields",
                 b"%4\t\x1b\xff\n".as_slice(),
                 r"%4\t\x1b\xff\n",
-                false,
+                "\n",
             ),
             (
                 "invalid dead flag",
                 long.as_bytes(),
-                r"%4\t42\t@4\ttrap\t2\t",
-                true,
+                long_escaped.as_str(),
+                " truncated\n",
             ),
         ];
         let exe = std::env::current_exe().unwrap();
-        for (case, reply, escaped, truncated) in cases {
+        for (case, reply, escaped, expected_tail) in cases {
             std::fs::write(&socket, reply).unwrap();
             let output = super::super::run_tagged_alone(
                 "pane-unparsed-test",
@@ -1538,15 +1543,12 @@ esac
             .unwrap();
             assert!(output.status.success(), "{case}: {}", stdout_text(&output));
             let stderr = std::str::from_utf8(&output.stderr).unwrap();
-            assert!(
-                stderr.contains(escaped),
-                "{case}: missing escaped stdout in {stderr:?}"
-            );
-            assert_eq!(stderr.lines().count(), 1, "{case}: {stderr:?}");
-            if truncated {
-                assert!(stderr.ends_with(" truncated\n"), "{case}: {stderr:?}");
-                assert!(!stderr.contains("hidden-tail"), "{case}: {stderr:?}");
-            }
+            let (_, field) = stderr
+                .split_once("stdout=\"")
+                .unwrap_or_else(|| panic!("{case}: missing escaped stdout in {stderr:?}"));
+            let (payload, tail) = field.split_once('"').unwrap();
+            assert_eq!(payload, escaped, "{case}: escaped stdout");
+            assert_eq!(tail, expected_tail, "{case}: truncation marker");
         }
     }
 

@@ -396,13 +396,14 @@ fn laneless_records(
 }
 
 /// The files of an intent's effect that leave with it: the pane's receipt,
-/// a job's request and its job-unit record. The owner notice is not among
-/// them: a reconcile writes it again for a closed intent that still owes
-/// it.
+/// a job's request and its job-unit record, and a transfer's stderr.
+/// The owner notice is not among them: a reconcile writes it again for a
+/// closed intent that still owes it.
 const INTENT_FILES: &[fn(&Path, &str) -> PathBuf] = &[
     record::receipt_path,
     record::job_request_path,
     record::job_record_path,
+    record::job_stderr_path,
 ];
 
 /// The fleetless path has no transition. If a fleet appears between the
@@ -1778,6 +1779,9 @@ mod tests {
         .unwrap();
         let receipt = record::receipt_path(&root, "close-old");
         plant(&receipt, "the old effect\n");
+        let stderr = record::job_stderr_path(&root, "settled-transfer");
+        let diagnostic = "transfer diagnostic\n";
+        plant(&stderr, diagnostic);
         let late = record::receipt_path(&root, "young-receipt");
         plant(&late, "a later effect\n");
         aged_by(&late, 1);
@@ -1807,8 +1811,9 @@ mod tests {
         let doc = state::load(&fleet).unwrap().unwrap().doc;
         assert_eq!(doc["intents"], json!(kept));
         assert_eq!(doc["lanes"], json!([anchor, parked]));
-        assert_eq!(pruned.paths, vec![receipt.clone()]);
+        assert_eq!(pruned.paths, vec![receipt.clone(), stderr.clone()]);
         assert!(!receipt.exists());
+        assert!(!stderr.exists());
         assert!(late.exists());
 
         let archive = pruned.archive.unwrap();
@@ -1823,6 +1828,15 @@ mod tests {
             list.lines()
                 .any(|path| path == receipt.strip_prefix("/").unwrap().to_str().unwrap())
         );
+        let stderr_in_archive = stderr.strip_prefix("/").unwrap();
+        let archived_diagnostic = std::process::Command::new("tar")
+            .arg("-xOzf")
+            .arg(&archive)
+            .arg(stderr_in_archive)
+            .output()
+            .unwrap();
+        assert!(archived_diagnostic.status.success());
+        assert_eq!(archived_diagnostic.stdout, diagnostic.as_bytes());
         let records_path = list
             .lines()
             .find(|path| path.ends_with("/records.json"))
