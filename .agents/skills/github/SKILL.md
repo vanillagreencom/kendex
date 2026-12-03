@@ -86,6 +86,8 @@ CI waiting is the orch skill's:
 
 Contracts: `git-https-auth --help`, `git-diff-summary --help`.
 
+Worker App dispatch uses the assigned Fleet export for GitHub.com. Git selects its effective remote and push URL, converts standard GitHub SSH URLs to HTTPS and accepts the App credential only for the assigned repository. This route requires Git 2.46 or newer. Native `gh` reads the current export for each call. The auth ladder returns empty token assignments in worker mode so callers continue through dispatch.
+
 ### PR Merge Outcomes
 
 `pr-merge --check` reports readiness as JSON on stdout. On stderr it prints a one-word verdict and `head-run: <ids>`, the run scope of the CI classification.

@@ -30,6 +30,11 @@ remote the fallback rewrites, also gets:
 
 The config is per-process only and does not mutate repository or global git
 config.
+
+Worker App mode uses the current Fleet App token through Git's native HTTPS
+credential helper. Git resolves the remote and push URL as usual. Public
+GitHub SSH remotes use HTTPS on this route. Public GitHub operations require
+Git 2.46 or newer for proactive authentication.
 EOF
 }
 
@@ -39,6 +44,11 @@ case "${1:-}" in
     exit 0
     ;;
 esac
+
+if kendex_github_lane_auth; then
+  kendex_github_git "$@"
+  exit $?
+fi
 
 WORK_DIR="$(kendex_github_git_work_dir_from_args "$@")"
 ENV_ROOT="$(cd "$WORK_DIR" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null || true)"
