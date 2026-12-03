@@ -4578,6 +4578,93 @@ fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
     }
 }
 
+#[test]
+fn a_historical_standalone_ci_no_verdict_writes_only_a_no_verdict_receipt() {
+    let w = World::new();
+    let base = w.base_with(&[(INVENTORY, "[]\n")]);
+    let identity = [
+        "--worktree",
+        w.worktree.to_str().unwrap(),
+        "--issue",
+        ITEM_ID,
+        "--round-id",
+        ROUND,
+    ];
+    let mut stamp = vec!["round", "stamp"];
+    stamp.extend(identity);
+    stamp.extend(["--item", "1", "Repair validation", "fix round fixture"]);
+    ok(&w.run(&stamp, &[]));
+    let head = w.commit("source.rs");
+    let selector = "if [ \"$DEV_VALIDATE_CI_ADMISSION\" = admitted ] && [ \"$DEV_VALIDATE_SCOPED\" = false ]; then echo selection=subset; else exit 3; fi";
+    let extra = [
+        ("DEV_VALIDATE_RANGE_CMD", selector),
+        ("DEV_VALIDATE_SELECTION_CMD", selector),
+        ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+    ];
+    let out = w.local(
+        &["--validate-mode", "range", "--base", &base, "--reproduce"],
+        &extra,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let dir = directory(&out);
+    assert_eq!(field(&run_file(&dir, "exit"), "guard-exit"), "3");
+    assert_eq!(run_file(&dir, "cmd"), selector);
+
+    // Use the executor's real command, exit and timing. The scoped CI
+    // writer at f6deb3da6 recorded these start fields for that route.
+    let start = run_file(&dir, "start");
+    assert_eq!(start.matches("validate-mode=range\n").count(), 1);
+    fs::write(
+        Path::new(&dir).join("start"),
+        start.replace(
+            "validate-mode=range\n",
+            "validate-mode=ci\nscoped=true\nselection=subset\nci-event=pull_request\n",
+        ),
+    )
+    .unwrap();
+    let record = read_record(&w, &dir);
+    assert_eq!(field(&record, "validate-mode"), "ci");
+    assert_eq!(field(&record, "verdict"), "no-verdict");
+
+    let mut write = vec!["dev-return", "write"];
+    write.extend(identity);
+    write.extend([
+        "--kind",
+        "fix",
+        "--branch",
+        "main",
+        "--commit",
+        &head,
+        "--validate-run-dir",
+        &dir,
+        "--item",
+        "1",
+        "Applied",
+        "Preserved the selector outcome",
+        "--no-labels",
+        "--no-summary",
+        "--validate",
+    ]);
+    let mut pass = write.clone();
+    pass.push("pass");
+    assert_eq!(refusal(&w.run(&pass, &extra)), "validate-disagrees");
+
+    write.push("no-verdict");
+    assert_eq!(refusal(&w.run(&write, &extra)), "required");
+    let note = "The selector could not run its build check";
+    write.extend(["--validate-note", note]);
+    let result = ok(&w.run(&write, &extra));
+    let file = result["path"].as_str().unwrap();
+    let receipt: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(receipt["validate"], "no-verdict");
+    assert_eq!(receipt["validate_mode"], "ci");
+    assert_eq!(receipt["validate_note"], note);
+    assert_eq!(
+        receipt["validate_time"]["ended_at"],
+        field(&record, "ended-at")
+    );
+}
+
 fn assert_incomplete_ci_cannot_write_a_fix_pass(
     w: &World,
     dir: &Path,
