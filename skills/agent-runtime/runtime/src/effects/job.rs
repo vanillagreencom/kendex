@@ -1315,6 +1315,7 @@ impl Operation<'_> {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt => continue,
             };
             self.discharge(Discharge::Job {
@@ -1380,6 +1381,7 @@ impl Operation<'_> {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt => {}
             }
         }
@@ -1428,6 +1430,7 @@ fn watch_job_of(job: &Obligation) -> WatchJob {
         | Obligation::Pane { .. }
         | Obligation::PaneUnaddressed { .. }
         | Obligation::Window { .. }
+        | Obligation::HerdrTerminal { .. }
         | Obligation::Receipt => WatchJob {
             runner: "unread".to_owned(),
             unit: None,

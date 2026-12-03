@@ -1331,8 +1331,281 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
         "{refused}"
     );
     assert_eq!(read_record()["controller"]["herdr"], binding);
+    let replacement = detail();
+    let mail = root.join("mail");
+    write_executable(
+        &mail,
+        "#!/bin/sh
+exit 0
+",
+    );
+    let stopped = core.cli(
+        &[
+            "controller",
+            "stop",
+            "--mail-program",
+            mail.to_str().unwrap(),
+            "--mail-root",
+            root.to_str().unwrap(),
+        ],
+        &record,
+    );
+    assert_eq!(stopped["ok"], true, "{stopped}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    loop {
+        let intent = &read_record()["intents"][0];
+        if intent["outcome"] == "confirmed" {
+            assert_eq!(
+                intent["observation"]["terminal"], "original-ended",
+                "{intent}"
+            );
+            assert_ne!(intent["obligations"]["signalled"], true, "{intent}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{intent}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(detail()["pid"], replacement["pid"]);
     let transcript = std::fs::read_to_string(&transcript).unwrap();
     assert!(!transcript.contains("sentinel"), "{transcript}");
+}
+
+#[test]
+#[cfg(unix)]
+fn herdr_controller_stop_reconciles_exact_foreground_without_closing_its_shell() {
+    use serde_json::Value;
+    use std::time::{Duration, Instant};
+
+    let Some(path) = std::env::var_os("PATH") else {
+        return;
+    };
+    let Some(hc) = std::env::split_paths(&path)
+        .map(|dir| dir.join("hc"))
+        .find(|file| file.is_file())
+    else {
+        return;
+    };
+    let core = PrivateHerdr::start();
+    core.guard();
+    let root = core.root.path();
+    let home = root.join("home");
+    let program = turns_stub(root, &home, false);
+    let detail = core.engine(&[
+        "run",
+        "--json",
+        "--bg",
+        "--keep",
+        "--cwd",
+        root.to_str().unwrap(),
+        "--",
+        "/bin/bash",
+        "-c",
+        r#""$@"; while :; do sleep 60; done"#,
+        "--",
+        program.to_str().unwrap(),
+        "--session-id",
+        "adopted-stop",
+    ]);
+    let address = detail["address"].as_str().unwrap();
+    let transcript = home
+        .join("projects")
+        .join(agent_runtime::session::claude_slug(root))
+        .join("adopted-stop.jsonl");
+    let wait = |predicate: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "fixture reached its deadline");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(&|| transcript.is_file());
+    let detail = core.engine(&["get", "--json", address]);
+    let record = root.join("workflow-state-oversee.json");
+    std::fs::write(&record, r#"{"intents":[]}"#).unwrap();
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
+    let adopted = core.cli(
+        &[
+            "controller",
+            "adopt",
+            "--terminal",
+            address,
+            "--harness",
+            "claude",
+            "--home",
+            home.to_str().unwrap(),
+            "--cwd",
+            root.to_str().unwrap(),
+            "--session-id",
+            "adopted-stop",
+        ],
+        &record,
+    );
+    assert_eq!(adopted["ok"], true, "{adopted}");
+    let binding = read()["controller"]["herdr"].clone();
+    assert_eq!(binding["original"]["pid"], detail["pid"]);
+    assert_ne!(binding["original"], binding["foreground"], "{binding}");
+    let foreground = serde_json::from_value(binding["foreground"].clone()).unwrap();
+    let foreground_alive = || {
+        matches!(
+            agent_runtime::process::still_runs(&foreground),
+            agent_runtime::reading::Reading::Live(_)
+        )
+    };
+
+    let mail = root.join("mail");
+    write_executable(
+        &mail,
+        "#!/bin/sh
+exit 0
+",
+    );
+    let stop = [
+        "controller",
+        "stop",
+        "--mail-program",
+        mail.to_str().unwrap(),
+        "--mail-root",
+        root.to_str().unwrap(),
+    ];
+    let reconcile = [
+        "controller",
+        "reconcile",
+        "--mail-program",
+        mail.to_str().unwrap(),
+        "--mail-root",
+        root.to_str().unwrap(),
+    ];
+    let second = PrivateHerdr::start();
+    let other = second.engine(&[
+        "run",
+        "--json",
+        "--bg",
+        "--label",
+        "kendex.launch=1",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]);
+    assert_eq!(other["address"], address);
+    wait(&|| second.engine(&["get", "--json", address])["pid"].is_number());
+    let other = second.engine(&["get", "--json", address]);
+    let wait_for_job = |cause| {
+        wait(&|| {
+            let intent = &read()["intents"][0];
+            assert!(
+                foreground_alive(),
+                "the stop signalled a foreground refused for {cause}: {intent}"
+            );
+            intent["observation"]["cause"] == cause
+                && serde_json::from_value(intent["owner"].clone()).is_ok_and(|owner| {
+                    matches!(
+                        agent_runtime::process::still_runs(&owner),
+                        agent_runtime::reading::Reading::Gone
+                    )
+                })
+        })
+    };
+    let wrong_stop = second.cli(&stop, &record);
+    assert_eq!(wrong_stop["ok"], true, "{wrong_stop}");
+    wait_for_job("hc-core-mismatch");
+    assert_ne!(read()["intents"][0]["obligations"]["signalled"], true);
+    assert!(foreground_alive());
+    assert_eq!(
+        second.engine(&["get", "--json", address])["pid"],
+        other["pid"]
+    );
+    core.engine(&["label", "--json", address, "kendex.launch="]);
+    let started = core.cli(&stop, &record);
+    assert_eq!(started["ok"], true, "{started}");
+    wait_for_job("hc-adoption-label-missing");
+    assert_ne!(read()["intents"][0]["obligations"]["signalled"], true);
+    assert!(read()["controller"]["off"].is_null());
+    assert!(foreground_alive());
+    core.engine(&["label", "--json", address, "kendex.launch=1"]);
+
+    // Interrupt the real job only after its exact process stop is durable,
+    // just as it starts to read the terminal's separate disposition.
+    let relay = root.join("stop-relay");
+    std::fs::create_dir(&relay).unwrap();
+    write_executable(
+        &relay.join("hc"),
+        r#"#!/usr/bin/env python3
+import json, os, signal, subprocess, sys
+with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
+    try:
+        for line in sys.stdin.buffer:
+            core.stdin.write(line)
+            core.stdin.flush()
+            reply = core.stdout.readline()
+            if json.loads(line)["method"] == "terminal.get":
+                with open(os.environ["FIXTURE_RECORD"]) as record:
+                    intent = json.load(record)["intents"][0]
+                if any(row["obligation"]["kind"] == "process" for row in intent["obligations"]["discharged"]):
+                    with open(os.environ["FIXTURE_INTERRUPT"], "w") as marker:
+                        marker.write(str(os.getppid()))
+                    os.kill(os.getppid(), signal.SIGKILL)
+                    break
+            sys.stdout.buffer.write(reply)
+            sys.stdout.buffer.flush()
+    finally:
+        core.terminate()
+"#,
+    );
+    let relay_path =
+        std::env::join_paths(std::iter::once(relay).chain(std::env::split_paths(&path))).unwrap();
+    let interrupted = root.join("stop-interrupted");
+    let out = core
+        .command(binary())
+        .env("PATH", relay_path)
+        .env("FIXTURE_HC", hc)
+        .env("FIXTURE_RECORD", &record)
+        .env("FIXTURE_INTERRUPT", &interrupted)
+        .args(stop)
+        .arg("--record")
+        .arg(&record)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", isolation::stderr(&out));
+    wait(&|| interrupted.is_file());
+    let stopped = read();
+    assert!(stopped["controller"]["off"].is_null(), "{stopped}");
+    assert_eq!(
+        stopped["intents"][0]["obligations"]["signalled"], true,
+        "{stopped}"
+    );
+    assert!(!foreground_alive());
+
+    let wrong_core = second.cli(&reconcile, &record);
+    assert_eq!(wrong_core["ok"], true, "{wrong_core}");
+    assert_eq!(
+        read()["intents"][0]["observation"]["cause"],
+        "hc-core-mismatch",
+        "{wrong_core}"
+    );
+    assert!(read()["controller"]["off"].is_null());
+    assert_eq!(
+        second.engine(&["get", "--json", address])["pid"],
+        other["pid"]
+    );
+
+    let recovered = core.cli(&reconcile, &record);
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    let finished = read();
+    assert_eq!(finished["intents"][0]["outcome"], "confirmed", "{finished}");
+    assert_eq!(
+        finished["intents"][0]["observation"]["terminal"],
+        "foreground-ended"
+    );
+    assert_eq!(
+        finished["controller"]["off"]["generation"],
+        adopted["result"]["generation"]
+    );
+    assert_eq!(
+        core.engine(&["get", "--json", address])["pid"],
+        detail["pid"]
+    );
+    let status = second.cli(&["controller", "status"], &record);
+    assert_eq!(status["result"]["live"], false, "{status}");
 }
 
 #[cfg(unix)]

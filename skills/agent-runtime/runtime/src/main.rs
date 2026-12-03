@@ -45,7 +45,7 @@ use agent_runtime::trust;
 const RECORD_VERSION: u64 = 2;
 // scripts/lib/key.sh also reads this declaration. Change it when the
 // controller status command, record shape or identity proof is incompatible.
-const READ_COMPATIBILITY: &str = "2";
+const READ_COMPATIBILITY: &str = "3";
 
 #[derive(Parser)]
 #[command(
@@ -142,6 +142,9 @@ enum Verb {
         /// The controller generation that this delivery targets.
         #[arg(long, requires = "controller_record")]
         controller_generation: Option<u64>,
+        /// The adopted binding captured with a wake receipt.
+        #[arg(long, requires_all = ["controller_record", "session_id"])]
+        controller_binding: Option<String>,
         /// The text to type or match, from a file.
         #[arg(long, conflicts_with = "line")]
         file: Option<PathBuf>,
@@ -688,35 +691,37 @@ impl ReachArgs {
     /// any intent, job or server: `mailbox-unnamed` naming the missing flag,
     /// `tmux-server-unnamed` where neither the call nor the record names a
     /// server.
-    fn named(self, path: &Path) -> Result<agent_runtime::effects::Reach> {
+    fn named(self, path: &Path, allow_herdr: bool) -> Result<agent_runtime::effects::Reach> {
         let missing = |field: &str| Error::refused("mailbox-unnamed", &[("field", field)]);
         let mail_program = self.mail_program.ok_or_else(|| missing("mail_program"))?;
         let mail_root = self.mail_root.ok_or_else(|| missing("mail_root"))?;
         let socket = match self.socket {
-            Some(socket) => socket,
+            Some(socket) => Some(socket),
             None => {
-                recorded_socket(path)?.ok_or_else(|| Error::refused("tmux-server-unnamed", &[]))?
+                let controller = record::read_document(path)?
+                    .map(|doc| {
+                        record::field::<controller::Overseer>(path, &doc, controller::MEMBER)
+                    })
+                    .transpose()?
+                    .flatten();
+                match controller {
+                    Some(overseer) if allow_herdr && overseer.herdr()?.is_some() => None,
+                    controller => Some(
+                        controller
+                            .as_ref()
+                            .and_then(agent_runtime::effects::overseer_socket)
+                            .ok_or_else(|| Error::refused("tmux-server-unnamed", &[]))?,
+                    ),
+                }
             }
         };
         Ok(agent_runtime::effects::Reach {
             mail_program,
             mail_root,
             notice_to: self.notice_to,
-            socket: Some(socket),
+            socket,
         })
     }
-}
-
-/// The server the controller record at `path` names, where it names one.
-fn recorded_socket(path: &Path) -> Result<Option<PathBuf>> {
-    let Some(doc) = record::read_document(path)? else {
-        return Ok(None);
-    };
-    Ok(
-        record::field::<controller::Overseer>(path, &doc, controller::MEMBER)?
-            .as_ref()
-            .and_then(agent_runtime::effects::overseer_socket),
-    )
 }
 
 /// A stop's kind word as `stop::Kind` serializes it.
@@ -2221,7 +2226,38 @@ struct Session {
     pane: RecordedTarget,
     recorded: Option<Identity>,
     file: SessionFile,
-    adopted: bool,
+    controller: Option<ControllerDelivery>,
+}
+
+struct ControllerDelivery {
+    path: PathBuf,
+    generation: u64,
+    binding: host::HerdrController,
+    session_id: Option<String>,
+}
+
+impl Session {
+    fn act(&self, send: impl FnOnce() -> Result<()>) -> Result<()> {
+        let Some(controller) = &self.controller else {
+            return send();
+        };
+        // Only an error after the input call began can leave an unanswered
+        // paste. The record lock covers the last binding read and the call.
+        let mut started = false;
+        let answer = record::locked(&controller.path, record::Locking::FLOCK, || {
+            let (current, binding) = delivery_controller(&controller.path, controller.generation)?;
+            if binding != controller.binding || current.session_id != controller.session_id {
+                return Err(Error::refused("hc-adoption-binding-moved", &[]));
+            }
+            started = true;
+            send()
+        });
+        if started {
+            answer
+        } else {
+            answer.map_err(|error| Error::refused("paste-unsent", &[("cause", error.key())]))
+        }
+    }
 }
 
 /// The session a launch record names, inspected once and healed as
@@ -2248,13 +2284,16 @@ fn recorded_session(path: &Path) -> Result<(Session, Judged)> {
             pane: rec.pane,
             recorded: rec.fields.harness_process,
             file,
-            adopted: false,
+            controller: None,
         },
         judged,
     ))
 }
 
-fn controller_session(path: &Path, generation: u64) -> Result<(Session, Judged)> {
+fn delivery_controller(
+    path: &Path,
+    generation: u64,
+) -> Result<(controller::Overseer, host::HerdrController)> {
     let view = agent_runtime::effects::fleet_view(path)?;
     let controller = view.overseer.ok_or_else(|| Error::OverseerMissing {
         path: path.to_path_buf(),
@@ -2274,12 +2313,26 @@ fn controller_session(path: &Path, generation: u64) -> Result<(Session, Judged)>
     let binding = controller
         .herdr()?
         .ok_or_else(|| Error::refused("hc-adoption-binding-missing", &[]))?;
+    Ok((controller, binding))
+}
+
+fn controller_session(
+    path: &Path,
+    generation: u64,
+    expected: Option<(&host::HerdrController, &str)>,
+) -> Result<(Session, Judged)> {
+    let (controller, binding) = delivery_controller(path, generation)?;
+    if expected.is_some_and(|(wanted, id)| {
+        *wanted != binding || controller.session_id.as_deref() != Some(id)
+    }) {
+        return Err(Error::refused("hc-adoption-binding-moved", &[]));
+    }
     if !binding.live()? {
         return Err(Error::refused("hc-program-mismatch", &[]));
     }
     let word = |field| controller.extra.get(field).and_then(Value::as_str);
     let harness = Harness::named(word("harness").unwrap_or_default())?;
-    let file = match (controller.session_id, word("cwd")) {
+    let file = match (controller.session_id.clone(), word("cwd")) {
         (Some(id), Some(cwd)) if !id.is_empty() && !cwd.is_empty() => SessionFile::ById {
             home: word("home")
                 .map(PathBuf::from)
@@ -2301,12 +2354,17 @@ fn controller_session(path: &Path, generation: u64) -> Result<(Session, Judged)>
             harness,
             program: None,
             pane: RecordedTarget::Herdr {
-                terminal: binding.terminal,
-                original: binding.original,
+                terminal: binding.terminal.clone(),
+                original: binding.original.clone(),
             },
-            recorded: Some(binding.foreground),
+            recorded: Some(binding.foreground.clone()),
             file,
-            adopted: true,
+            controller: Some(ControllerDelivery {
+                path: path.to_path_buf(),
+                generation,
+                binding,
+                session_id: controller.session_id,
+            }),
         },
         judged,
     ))
@@ -2379,6 +2437,8 @@ fn paste_was_unsent(error: &Error) -> bool {
             | "hc-program-mismatch"
             | "hc-foreground-mismatch"
             | "hc-adoption-label-missing"
+            | "hc-adoption-binding-moved"
+            | "hc-adoption-binding-missing"
             | "hc-core-mismatch"
             | "hc-address-mismatch"
             | "hc-terminal-not-found"
@@ -2495,7 +2555,7 @@ fn deliver(
             let Some(ProcessReading::Harness { identity }) = &judged.reading else {
                 return Err(Error::refused("hc-foreground-mismatch", &[]));
             };
-            terminal.send(original, identity, session.adopted, text)
+            session.act(|| terminal.send(original, identity, session.controller.is_some(), text))
         }
     };
     let mut pending = None;
@@ -2731,7 +2791,7 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
             let ProcessReading::Harness { identity } = reading else {
                 unreachable!("foreground was judged above")
             };
-            terminal.press(original, &identity, session.adopted, key)
+            session.act(|| terminal.press(original, &identity, session.controller.is_some(), key))
         }
     }
     .map_err(|e| Error::refused("key-unsent", &[("pane", pane_id), ("cause", e.key())]))?;
@@ -3127,6 +3187,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             record: record_path,
             controller_record,
             controller_generation,
+            controller_binding,
             file,
             line,
             line_digest,
@@ -3168,9 +3229,15 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 (Some(_), Some(_)) => unreachable!("clap refuses --file with --line"),
             };
             let (session, judged) = if let Some(path) = controller_record {
+                let expected = controller_binding
+                    .as_deref()
+                    .map(serde_json::from_str::<host::HerdrController>)
+                    .transpose()
+                    .map_err(|_| Error::refused("hc-adoption-binding-invalid", &[]))?;
                 controller_session(
                     &path,
                     controller_generation.expect("clap requires a generation"),
+                    expected.as_ref().zip(session_id.as_deref()),
                 )?
             } else {
                 match (record_path, harness) {
@@ -3229,7 +3296,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                             pane: RecordedTarget::Tmux(pane.clone()),
                             recorded,
                             file,
-                            adopted: false,
+                            controller: None,
                         };
                         let owns = |name: &str| {
                             session
@@ -3784,7 +3851,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record)?;
+            let reach = reach.named(&record, false)?;
             let r = Request::StartController(Box::new(request_file(&request)?));
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -3796,7 +3863,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record)?;
+            let reach = reach.named(&record, false)?;
             let r = Request::RequestTransfer(Box::new(request_file(&request)?));
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -3807,7 +3874,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record)?;
+            let reach = reach.named(&record, true)?;
             let r = Request::StopController(controller::transition::StopController {});
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -3877,7 +3944,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             })
         }
         ControllerOp::Reconcile { record, reach } => {
-            let reach = reach.named(&record)?;
+            let reach = reach.named(&record, true)?;
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
             let reconciled = controller::run::reconcile(&run)?;
@@ -3976,7 +4043,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             intent,
             reach,
         } => {
-            let reach = reach.named(&record)?;
+            let reach = reach.named(&record, true)?;
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
             let recorded = controller::run::run_job(&run, &intent)?;

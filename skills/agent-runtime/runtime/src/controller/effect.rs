@@ -2607,11 +2607,17 @@ pub fn stop_controller_effect(run: &Run, intent_id: &str) -> Result<EffectOutcom
     let mut operation = open(run, &intent)?;
     operation.await_caller_gone()?;
     let overseer = read_overseer(run.engine.path)?;
-    let target = overseer_target_of(&run.settings.engine.harness_binaries, &overseer)?;
+    if intent.target != overseer_target(overseer.generation.unwrap_or(0)) {
+        return reconcile_stop(run, &intent);
+    }
     operation.begin_retirement(&overseer)?;
+    let target = overseer_target_of(&run.settings.engine.harness_binaries, &overseer)?;
+    let owns = |name: &str| target.as_ref().is_some_and(|t| t.owns(name));
+    if let Some(binding) = overseer.herdr()? {
+        return retire_adopted(operation, &binding, Some(&owns));
+    }
     match crate::effects::predecessor_identity(&overseer) {
         Some(identity) => {
-            let owns = |name: &str| target.as_ref().is_some_and(|t| t.owns(name));
             let Some(token) = operation.standing_process(&identity) else {
                 return stop_without_identity(operation, &overseer, json!({}));
             };
@@ -2637,6 +2643,51 @@ pub fn stop_controller_effect(run: &Run, intent_id: &str) -> Result<EffectOutcom
         }
         None => stop_without_identity(operation, &overseer, json!({})),
     }
+}
+
+/// The same terminal observation settles a fresh stop and a reconcile.
+fn retire_adopted(
+    mut operation: Operation,
+    binding: &crate::host::HerdrController,
+    stop: Option<&dyn Fn(&str) -> bool>,
+) -> Result<EffectOutcome> {
+    use crate::host::HerdrRetirement::Standing;
+    let pending = |cause| json!({"stop": "pending", "terminal": "unconfirmed", "cause": cause});
+    let disposition = match operation.read_herdr_retirement(binding)? {
+        Ok(disposition) => disposition,
+        Err(cause) => return Ok(operation.hold(pending(cause))),
+    };
+    let disposition = match (disposition, stop) {
+        (Standing, Some(owns)) => {
+            let stopped = match operation.stop_adopted_foreground(binding, owns)? {
+                Ok(stopped) => stopped,
+                Err(cause) => return Ok(operation.hold(pending(cause))),
+            };
+            match stopped.answer() {
+                Stop::Stopped { .. } | Stop::AlreadyGone => {}
+                Stop::IdentityStale => return Ok(operation.hold(pending("identity-stale"))),
+                Stop::Timeout { .. } => return Ok(operation.hold(pending("identity-timeout"))),
+                Stop::Unreadable { cause, .. } => {
+                    return Ok(operation.hold(pending(cause.as_str())));
+                }
+            }
+            match operation.read_herdr_retirement(binding)? {
+                Ok(disposition) => disposition,
+                Err(cause) => return Ok(operation.hold(pending(cause))),
+            }
+        }
+        (disposition, _) => disposition,
+    };
+    if operation.standing_process(&binding.foreground).is_some() {
+        operation.read_process(&binding.foreground)?;
+    }
+    if matches!(disposition, Standing) {
+        return Ok(operation.hold(json!({"stop": "pending", "terminal": disposition.word()})));
+    }
+    Ok(operation.settle(
+        Word::Confirmed,
+        json!({"stop": "identity", "terminal": disposition.word(), "retired_by": "identity"}),
+    ))
 }
 
 /// The stop's outcome for a record with no identity: the terminal proof
@@ -2686,14 +2737,29 @@ pub fn reconcile_stop(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     let overseer = read_overseer(run.engine.path)?;
     let generation = overseer.generation.unwrap_or(0);
     let mut operation = open(run, intent)?;
-    operation.read_standing(Some(&overseer))?;
     if intent.target != overseer_target(generation) {
+        operation.read_standing(Some(&overseer))?;
         // The record the stop named has moved on: before any
         // signal it is refused; after one it retries on its own set alone
         // and settles once every handle is read gone,
         // else it holds.
         let observation = json!({"reconcile": "stop-controller", "generation": generation});
+        if intent.obligations.as_ref().is_some_and(|set| {
+            set.standing_obligations()
+                .chain(set.discharged.iter().map(|entry| &entry.obligation))
+                .any(|key| matches!(key, crate::intent::Obligation::HerdrTerminal { .. }))
+        }) {
+            return Ok(if operation.signalled() {
+                operation.settle(Word::Failed, observation)
+            } else {
+                operation.refuse("target-moved", observation)
+            });
+        }
         return moved_target(operation, run, &overseer, observation);
+    }
+    let adopted = overseer.herdr()?;
+    if adopted.is_none() {
+        operation.read_standing(Some(&overseer))?;
     }
     // The outstanding-job predicate, the same both routes apply: a stop
     // handed to a detached job that never claimed stands as that job until it
@@ -2707,8 +2773,11 @@ pub fn reconcile_stop(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     }
     // A stop that never began its retirement acquires the controller's
     // handles now: nothing below closes a window the record does not owe.
-    if !operation.retirement_begun(&overseer) {
+    if !operation.retirement_begun(&overseer)? {
         operation.begin_retirement(&overseer)?;
+    }
+    if let Some(binding) = adopted {
+        return retire_adopted(operation, &binding, None);
     }
     let observation = json!({"reconcile": "stop-controller"});
     match crate::effects::predecessor_identity(&overseer) {
@@ -3036,7 +3105,7 @@ fn judge_resolved(
             // point takes: the runner stopped exactly and the predecessor in
             // control. A pane the host did not answer for is left as it
             // stands, the intent open; one gone has nothing to stop.
-            if operation.retirement_begun(overseer) && unproven.is_none() {
+            if operation.retirement_begun(overseer)? && unproven.is_none() {
                 // The retirement began and the predecessor still reads live:
                 // its stop is run again through the signalling method; one
                 // that ends it lets the succession go on from the runner, any
@@ -3109,7 +3178,7 @@ fn judge_resolved(
     // What retired the predecessor and the handles its record names, settled
     // at the publication or a failure after retirement; an intent recorded
     // before the handles were acquired at retirement acquires them now.
-    if !operation.retirement_begun(overseer) {
+    if !operation.retirement_begun(overseer)? {
         operation.begin_retirement(overseer)?;
         if let Some(prior) = crate::effects::predecessor_identity(overseer) {
             operation.read_process(&prior)?;

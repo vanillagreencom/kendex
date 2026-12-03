@@ -117,11 +117,29 @@ impl<'a> Run<'a> {
         locking: Locking,
         clock: &'a dyn Clock,
     ) -> Result<Run<'a>> {
-        Ok(Run {
-            engine: engine_run(path, settings, fleet_reach(settings)?, env, locking, clock),
+        Ok(Self::with_reach(
+            path,
+            settings,
+            fleet_reach(settings)?,
+            env,
+            locking,
+            clock,
+        ))
+    }
+
+    fn with_reach(
+        path: &'a Path,
+        settings: &'a Settings,
+        reach: agent_runtime::effects::Reach,
+        env: &'a Env,
+        locking: Locking,
+        clock: &'a dyn Clock,
+    ) -> Self {
+        Self {
+            engine: engine_run(path, settings, reach, env, locking, clock),
             settings,
             close_reads: lane_operation::CloseReads::default(),
-        })
+        }
     }
 
     /// The recording boundary an outcome's operation names: a lane
@@ -295,8 +313,8 @@ pub fn send_owed_notices(
     if !has_live_effect(request) {
         return Ok(Vec::new());
     }
-    let run = Run::new(path, settings, env, locking, clock)?;
-    job::send_owed_notices(&run.engine).map_err(Error::from)
+    let run = engine_run(path, settings, fleet_mailbox(settings), env, locking, clock);
+    job::send_owed_notices(&run).map_err(Error::from)
 }
 
 /// Send once more the notices whose send got no answer, the watch
@@ -353,7 +371,22 @@ pub fn run(
     clock: &dyn Clock,
 ) -> Result<Option<Effected>> {
     run_configured(request, report, || {
-        Run::new(path, settings, env, locking, clock)
+        if matches!(request, Request::StopController(_))
+            && agent_runtime::effects::read_overseer(path)?
+                .herdr()?
+                .is_some()
+        {
+            Ok(Run::with_reach(
+                path,
+                settings,
+                fleet_mailbox(settings),
+                env,
+                locking,
+                clock,
+            ))
+        } else {
+            Run::new(path, settings, env, locking, clock)
+        }
     })
 }
 
@@ -1039,16 +1072,36 @@ pub fn reconcile(
     locking: Locking,
     clock: &dyn Clock,
 ) -> Result<ReconcileRun> {
-    let run = Run::new(path, settings, env, locking, clock)?;
+    let fleet = fleet(path)?;
+    let controller = fleet.overseer.as_ref();
+    let herdr = controller
+        .map(agent_runtime::controller::Overseer::herdr)
+        .transpose()?
+        .flatten()
+        .is_some();
     let mut reconciled = Vec::new();
     let mut refused = Vec::new();
     let mut listings = stop::HostListings::new();
-    for intent in fleet(path)?.intents {
+    let mailbox = Run::with_reach(path, settings, fleet_mailbox(settings), env, locking, clock);
+    let tmux = if herdr {
+        Run::new(path, settings, env, locking, clock)
+    } else {
+        Ok(Run::new(path, settings, env, locking, clock)?)
+    };
+    for intent in fleet.intents {
         let outcome = if intent.open() {
-            reconcile_intent(&run, &intent.id, Some(&mut listings))
+            let run = if herdr && intent.op == EffectOp::StopController {
+                Ok(&mailbox)
+            } else {
+                tmux.as_ref().map_err(|error| Error::Artifact {
+                    key: "tmux-reach",
+                    cause: error.to_string(),
+                })
+            };
+            run.and_then(|run| reconcile_intent(run, &intent.id, Some(&mut listings)))
                 .map(|outcome| Some(outcome.applied))
         } else {
-            lane_operation::finish_abandoned_hosted_job(&run, &intent).map(|_| None)
+            lane_operation::finish_abandoned_hosted_job(&mailbox, &intent).map(|_| None)
         };
         match outcome {
             Ok(Some(applied)) => reconciled.push(applied),
@@ -1064,7 +1117,7 @@ pub fn reconcile(
     // too: the continuation a crash between the outcome's write and the
     // send left behind is run once here; a mark the
     // store refused goes into the reply.
-    let notices_unmarked = job::send_owed_notices(&run.engine)?;
+    let notices_unmarked = job::send_owed_notices(&mailbox.engine)?;
     // A directive send whose mark the store refused stands owed with
     // its receipt kept beside the state; it is stamped here, never sent
     // again.
@@ -1072,7 +1125,9 @@ pub fn reconcile(
     let controller = match agent_runtime::effects::heal_controller(
         path,
         &settings.engine,
-        run.engine.reach.socket.as_deref(),
+        tmux.as_ref()
+            .ok()
+            .and_then(|run| run.engine.reach.socket.as_deref()),
         locking,
     ) {
         Ok(None) => None,

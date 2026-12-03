@@ -472,7 +472,7 @@ impl<'a> Operation<'a> {
                 obligations
             }
             Bootstrap::Predecessor => match read_overseer(run.path) {
-                Ok(overseer) => Obligations::of_overseer(&overseer),
+                Ok(overseer) => Obligations::of_overseer(&overseer)?,
                 Err(_) => Obligations::of_phase(None, Role::Predecessor, None),
             },
         })
@@ -554,13 +554,13 @@ impl<'a> Operation<'a> {
     /// Whether the predecessor's handles the overseer record names were
     /// acquired by this intent: retirement begun, on this run or an earlier
     /// one.
-    pub fn retirement_begun(&self, overseer: &Overseer) -> bool {
-        let handles = Obligations::of_overseer(overseer);
+    pub fn retirement_begun(&self, overseer: &Overseer) -> Result<bool> {
+        let handles = Obligations::of_overseer(overseer)?;
         let record = self.obligations.record();
-        handles
+        Ok(handles
             .record()
             .standing_obligations()
-            .any(|handle| record.holds(handle))
+            .any(|handle| record.holds(handle)))
     }
 
     /// Write the intent's progress: the phase where it stands and the set as it
@@ -672,7 +672,7 @@ impl<'a> Operation<'a> {
     /// at the start of its retirement: written
     /// before the stop or the close that follows.
     pub fn begin_retirement(&mut self, overseer: &Overseer) -> Result<()> {
-        self.obligations.extend(Obligations::of_overseer(overseer));
+        self.obligations.extend(Obligations::of_overseer(overseer)?);
         self.write()
     }
 

@@ -183,6 +183,9 @@ fn caller_start(overseer: &Overseer, caller: &CallerKey) -> Option<u64> {
 fn live(overseer: &Overseer, settings: &EngineSettings, named: Option<&Path>) -> Result<bool> {
     let unreadable = |cause: &str| Error::refused("controller-unreadable", &[("cause", cause)]);
     if let Some(binding) = overseer.herdr()? {
+        if overseer.extra.get("off").is_some_and(|off| !off.is_null()) {
+            return Ok(false);
+        }
         return binding.live().map_err(|error| unreadable(error.key()));
     }
     if let Some(identity) = predecessor_identity(overseer) {

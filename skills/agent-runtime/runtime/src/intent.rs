@@ -428,6 +428,10 @@ pub enum Obligation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_start: Option<u64>,
     },
+    /// The adopted controller's foreground relation on its recorded Herdr terminal.
+    HerdrTerminal {
+        binding: crate::host::HerdrController,
+    },
     /// A pane recorded with no server, which a record may carry: this
     /// host cannot address it, and the record does not prove it absent.
     PaneUnaddressed { pane: String },
@@ -650,6 +654,7 @@ impl ObligationRecord {
                 Obligation::Process(_)
                 | Obligation::Pid { .. }
                 | Obligation::Pane { .. }
+                | Obligation::HerdrTerminal { .. }
                 | Obligation::PaneUnaddressed { .. } => true,
                 Obligation::Window { .. }
                 | Obligation::Receipt

@@ -657,7 +657,7 @@ pub fn stop_controller(
     env: &Env,
 ) -> Result<StopRequested> {
     let current = overseer(path, doc)?;
-    current.require_tmux_actions()?;
+    current.herdr()?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
     let intents = intents(path, doc)?;

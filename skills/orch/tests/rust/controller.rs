@@ -2961,6 +2961,29 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         }
         assert_eq!(controller()["herdr"], before["herdr"]);
         assert_eq!(controller()["generation"], before["generation"]);
+
+        let socket = core.root.join("hc.sock");
+        let config = core.root.join("config");
+        let state = core.root.join("state");
+        let stop = runner.op_fleet_env(
+            &json!({"op": "stop-controller"}),
+            &[
+                ("HC_SOCKET", socket.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+                ("XDG_STATE_HOME", state.to_str().unwrap()),
+                ("XDG_RUNTIME_DIR", core.root.to_str().unwrap()),
+                ("HOME", core.root.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(
+            reply(&stop)["result"]["effect"]["started"],
+            "stop-started",
+            "{}",
+            stderr(&stop)
+        );
+        let settled = runner.wait_intent_settled("stop-controller:", SETTLE);
+        assert_eq!(settled["outcome"], "confirmed", "{settled}");
+        assert_eq!(controller()["off"]["generation"], before["generation"]);
     }
 }
 
