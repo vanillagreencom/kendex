@@ -371,6 +371,7 @@ checks_only=0
 release_version=""
 release_list=0
 release_plan_required=false
+release_reach_read=true
 # The release leg's share of its suites: every Nth from the Kth, as --part K/N.
 release_part=1
 release_parts=1
@@ -651,12 +652,29 @@ elif [ "$MODE" != default ]; then
   touched=$(printf '%s\n%s\n' "$branch_touched" "$tree_touched" | sort -u) ||
     { touched=""; say touched-set merge; }
 fi
-# The classifier measures committed endpoints. Use its docs verdict when
-# those endpoints cover this whole range; dirty ranges use ordinary reach.
+release_docs_verdict() ( # committed endpoints only
+  local work verdict paths
+  work=$(mktemp -d) || return 1
+  [ -d "$work" ] && [ ! -L "$work" ] || return 1
+  work=$(cd -- "$work" && pwd -P) || return 1
+  trap 'rm -rf -- "${work:?}"' EXIT
+  verdict=$("$TOOLS_DIR/../skills/change-scope/scripts/harness-only" --mode docs --event merge_group \
+    --base "$suites_base" --output /dev/null --paths-output "$work/paths" --declared-output "$work/declared") || return 1
+  # The classifier emits false on failed reads too. It writes declared-output
+  # only on completed docs discovery, and its paths must match the guard's.
+  [ -f "$work/declared" ] && paths=$(sort -u -- "$work/paths") && [ "$paths" = "${touched#$'\n'}" ] || return 1
+  case "$verdict" in docs_only=true | docs_only=false) printf '%s\n' "$verdict" ;; *) return 1 ;; esac
+)
+# Dirty ranges use ordinary reach because their inputs include working-tree
+# paths outside the classifier's committed endpoints.
 if [ -n "$release_version" ] && [ "$fail" -eq 0 ] && [ -n "$touched" ] && [ -z "$tree_status" ]; then
-  if release_docs=$("$TOOLS_DIR/../skills/change-scope/scripts/harness-only" --mode docs --event merge_group \
-    --base "$suites_base" --output /dev/null) && [ "$release_docs" = docs_only=true ]; then
-    reach_docs_only=true
+  if release_docs=$(release_docs_verdict); then
+    [ "$release_docs" != docs_only=true ] || reach_docs_only=true
+  elif [ "$release_plan_required" = true ]; then
+    refuse scan "release-range operation=docs-classification base=$suites_base"
+  else
+    release_reach_read=false
+    note suites "all reason=unreadable operation=docs-classification base=$suites_base"
   fi
 fi
 # A lane name the selection does not carry is this script's own misspelling,
@@ -3058,19 +3076,21 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
   # it> TAB <path>`: a render reads as the source it renders. plan_rows holds
   # each path's rows until the plan is joined.
   tree_paths=""
+  own_rows=()
   plan_rows=()
   consumer_trees=()
-  # A tree reads another's path through its suites, or through the Rust
-  # targets of its runtime.
-  for consumer in skills/* hooks refresh; do
-    [ -d "$consumer/tests" ] || continue
-    consumer_suites=$(skill_suites "$consumer")
-    [ -n "$consumer_suites" ] || [ -f "$consumer/runtime/Cargo.toml" ] || continue
-    consumer_trees+=("$consumer")
-  done
-  for consumer in pi-extensions/*; do
-    [ ! -f "$consumer/package.json" ] || consumer_trees+=("$consumer")
-  done
+  if [ -z "$release_version" ]; then
+    # A tree reads another's path through its suites or its runtime targets.
+    for consumer in skills/* hooks refresh; do
+      [ -d "$consumer/tests" ] || continue
+      consumer_suites=$(skill_suites "$consumer")
+      [ -n "$consumer_suites" ] || [ -f "$consumer/runtime/Cargo.toml" ] || continue
+      consumer_trees+=("$consumer")
+    done
+    for consumer in pi-extensions/*; do
+      [ ! -f "$consumer/package.json" ] || consumer_trees+=("$consumer")
+    done
+  fi
   inventory_markdown_only=0
   if [ "$scoped_only" -eq 1 ] && grep -Fxq .kendex-generated.json <<<"$touched"; then
     if base_rest=$(inventory_rest "$suites_base") && head_rest=$(inventory_rest ""); then
@@ -3130,6 +3150,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
   fi
   plan_total=$(count_lines "$touched")
   plan_done=0
+  release_packages=$'\n'
   reach_progress plan 0 "$plan_total"
   while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -3183,17 +3204,25 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
         *) [ -d "$tree" ] ;;
       esac && note placed-path "$f"
     fi
-    if [ -n "$release_version" ]; then
-      [ "$tree" != tools ] || continue
-      plan_rows+=("$tree	$rel	$f
-")
-      continue
+    own_rows+=("$tree	$rel	$f")
+    [ -n "$release_version" ] || continue
+    case "$tree" in
+      skills/* | hooks | refresh)
+        if [[ $release_packages != *$'\n'"$tree"$'\n'* ]]; then
+          release_packages+="$tree"$'\n'
+          consumer_trees+=("$tree")
+        fi
+        ;;
+    esac
+  done <<<"$touched"
+  for own_row in ${own_rows[@]+"${own_rows[@]}"}; do
+    IFS=$'\t' read -r tree rel f <<<"$own_row"
+    path_rows=""
+    if [ -z "$release_version" ] || [[ $release_packages == *$'\n'"$tree"$'\n'* ]]; then
+      path_rows="$own_row"$'\n'
     fi
-    path_rows="$tree	$rel	$f
-"
-    if [ "$tree" != tools ]; then
-      path_rows="${path_rows}tools	../$f	$f
-"
+    if [ -z "$release_version" ] && [ "$tree" != tools ]; then
+      path_rows+="tools	../$f	$f"$'\n'
     fi
     for consumer in ${consumer_trees[@]+"${consumer_trees[@]}"}; do
       [ "$consumer" != "$tree" ] || continue
@@ -3201,7 +3230,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
 "
     done
     plan_rows+=("$path_rows")
-  done <<<"$touched"
+  done
   # Joined once: an append to one string copies all of it, so appending per
   # path costs paths times the whole plan.
   [ "${#plan_rows[@]}" -eq 0 ] || printf -v tree_paths '%s' "${plan_rows[@]}"
@@ -3216,7 +3245,6 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
     suite_script=""
     release_policy_read=true
     if [ -n "$release_version" ]; then
-      case "$d" in pi-extensions/*) continue ;; esac
       release_suites=$(skill_suites "$d" shell) || { say scan "$d/tests"; continue; }
       [ -n "$release_suites" ] || continue
       release_inputs=$(skill_files "$d") || { say scan "$d"; continue; }
@@ -3303,7 +3331,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
         [ -d "$d/tests" ] || continue
         run=all
         case "$d" in skills/* | hooks | refresh | tools) run="" ;; esac
-        [ "$release_policy_read" = true ] || run=all
+        [ "$release_policy_read" = true ] && [ "$release_reach_read" = true ] || run=all
         [ "$scoped_only" -eq 0 ] || run=""
         if [ "$run" != all ]; then
           tree_ci=""
@@ -3359,26 +3387,10 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
             run="$run$sel
 "
           done <<<"$tree_rows"
-          [ "$run" = all ] || run=$(sort -u <<<"$run") || run=all
-        fi
-        if [ "$run" = all ]; then
-          suite_selection=all
-          # The whole set of a tree with a runtime holds its Rust targets.
-          [ "$MODE" != suite-reach ] || reach_runtime "$d"
-          [ -n "$release_version" ] || run=$(skill_suites "$d")
-        else
-          selected_count=$(count_lines "$run")
-          total_count=$(count_lines "$(skill_suites "$d")")
-          if [ "$selected_count" -lt "$total_count" ]; then
-            [ "$suite_selection" = all ] || suite_selection=subset
-          else
-            suite_selection=all
-          fi
-          note suites "$selected_count/$total_count reason=mapped tree=$d"
-          [ -n "$run" ] || continue
         fi
         if [ -n "$release_version" ]; then
-          # Preserve checkout policy order so each part sees the same split.
+          # Reach supplies membership. The checkout policy already supplies
+          # the roster and order, so duplicates in reach need no sort.
           release_share=""
           while IFS= read -r t; do
             [ -n "$t" ] || continue
@@ -3388,6 +3400,24 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
           done <<<"$release_suites"
           run=$release_share
           [ -n "$run" ] || continue
+        else
+          [ "$run" = all ] || run=$(sort -u <<<"$run") || run=all
+          if [ "$run" = all ]; then
+            suite_selection=all
+            # The whole set of a tree with a runtime holds its Rust targets.
+            [ "$MODE" != suite-reach ] || reach_runtime "$d"
+            run=$(skill_suites "$d")
+          else
+            selected_count=$(count_lines "$run")
+            total_count=$(count_lines "$(skill_suites "$d")")
+            if [ "$selected_count" -lt "$total_count" ]; then
+              [ "$suite_selection" = all ] || suite_selection=subset
+            else
+              suite_selection=all
+            fi
+            note suites "$selected_count/$total_count reason=mapped tree=$d"
+            [ -n "$run" ] || continue
+          fi
         fi
         preview_suites+="$run"$'\n'
         if [ "$selection_only" -eq 1 ] && [ "$scoped_only" -eq 0 ] && [ -z "$release_version" ]; then continue; fi
