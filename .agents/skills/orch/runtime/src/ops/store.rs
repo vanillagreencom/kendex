@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::clock;
-use agent_runtime::controller::heal::{self, Heal};
+use agent_runtime::controller::heal::{self, Heal, HerdrHeal};
 use agent_runtime::controller::model::{self, Check, Place};
 use agent_runtime::host;
 use serde::Deserialize;
@@ -571,6 +571,7 @@ pub enum Write {
         expected: PathBuf,
     },
     Heal(Heal),
+    HealHerdr(HerdrHeal),
     /// The lane `lane`'s native session rebound to `session`, started by the
     /// harness process `launch` names, while the lane still runs that launch.
     LaneSession {
@@ -770,6 +771,7 @@ fn transition(
             expected,
         } => model_reset(path, doc, env, lane, session, &one_value(expected)?),
         Write::Heal(given) => Ok(heal::heal(doc, given)?),
+        Write::HealHerdr(given) => Ok(heal::heal_herdr(doc, given)?),
         Write::LaneSession {
             lane,
             session,

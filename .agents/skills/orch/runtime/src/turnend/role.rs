@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use agent_runtime::controller::heal::Heal;
+use agent_runtime::controller::heal::{Heal, HerdrHeal};
 use agent_runtime::controller::status::{self, CallerKey};
 use agent_runtime::host;
 use agent_runtime::journal::Env;
@@ -45,6 +45,7 @@ pub(super) struct Key {
 pub(super) struct Role {
     /// `None` outside tmux, or where no pane is named or recovered.
     pub key: Option<Key>,
+    pub herdr: Option<host::HerdrController>,
     /// Why no key was made for the pane `TMUX_PANE` names: the server
     /// `$TMUX` names did not answer.
     pub unkeyed: Option<String>,
@@ -114,6 +115,33 @@ pub(super) struct Jarvis {
 /// told again; a later recovery judges it again.
 pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
     if lane.item.is_some() {
+        return Ok(());
+    }
+    if vars.managed_herdr.is_some() {
+        return Ok(());
+    }
+    if vars.herdr_terminal {
+        if turn.caller != Caller::Subagent {
+            let answer =
+                marks::marks_settings(turn, &lane.root, vars.private_env).and_then(|settings| {
+                    agent_runtime::effects::herdr_caller(
+                        &settings.engine,
+                        agent_runtime::Harness::parse(marks::harness_word(turn.harness)),
+                    )
+                    .map(|caller| caller.map(|(_, binding)| binding))
+                    .map_err(|error| error.to_string())
+                });
+            turn.role = Rc::new(match answer {
+                Ok(herdr) => Role {
+                    herdr,
+                    ..Role::default()
+                },
+                Err(cause) => Role {
+                    unkeyed: Some(cause),
+                    ..Role::default()
+                },
+            });
+        }
         return Ok(());
     }
     let recovers = match &turn.arm {
@@ -289,6 +317,14 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
     if lane.item.is_some() || turn.caller == Caller::Subagent {
         return;
     }
+    if let Some(binding) = turn.role.herdr.clone() {
+        if !payload.session.is_empty()
+            && let Err(cause) = heal_herdr(turn, vars, lane, payload, binding)
+        {
+            turn.note(&Said::ControllerUnjudged("herdr"), &cause);
+        }
+        return;
+    }
     let Some(key) = turn.role.key.clone() else {
         return;
     };
@@ -315,7 +351,58 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
         unkeyed: turn.role.unkeyed.clone(),
         kind,
         binding,
+        herdr: None,
     });
+}
+
+fn heal_herdr(
+    turn: &mut Turn,
+    vars: &Vars,
+    lane: &Lane,
+    payload: &Payload,
+    terminal: host::HerdrController,
+) -> Result<(), String> {
+    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
+    let fleet = record::fleet_path(&settings.state_dir);
+    let binding = match agent_runtime::effects::fleet_view(&fleet) {
+        Ok(view) => view.overseer,
+        Err(agent_runtime::Error::RecordMissing { .. }) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let Some(overseer) = binding else {
+        return Ok(());
+    };
+    if overseer
+        .herdr()
+        .map_err(|error| error.to_string())?
+        .as_ref()
+        != Some(&terminal)
+    {
+        return Ok(());
+    }
+    if !terminal.live().map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    let home = caller_home(turn.harness, vars);
+    if overseer.session_id.as_ref() == Some(&payload.session)
+        && overseer
+            .extra
+            .get("home")
+            .and_then(Value::as_str)
+            .is_some_and(|word| !word.is_empty())
+    {
+        return Ok(());
+    }
+    let write = Write::HealHerdr(HerdrHeal {
+        terminal,
+        harness: marks::harness_word(turn.harness).to_owned(),
+        home,
+        session: payload.session.clone(),
+    });
+    let env = Env::system().map_err(|error| error.to_string())?;
+    store::run_write(&fleet, Locking::FLOCK, &settings.store, &env, &write)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// Whether the bound controller is the Jarvis seat, read at a turn end or a

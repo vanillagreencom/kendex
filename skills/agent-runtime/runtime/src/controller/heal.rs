@@ -23,6 +23,15 @@ pub struct Heal {
     pub session: String,
 }
 
+/// The caller facts for a Herdr controller's native session heal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HerdrHeal {
+    pub terminal: crate::host::HerdrController,
+    pub harness: String,
+    pub home: String,
+    pub session: String,
+}
+
 fn text(value: Option<&Value>) -> String {
     value.and_then(Value::as_str).unwrap_or("").to_owned()
 }
@@ -91,4 +100,30 @@ pub fn heal(doc: &mut Document, heal: &Heal) -> Result<Value> {
         }
     }
     Ok(json!({"controller": Value::Object(record.clone())}))
+}
+
+pub fn heal_herdr(doc: &mut Document, given: &HerdrHeal) -> Result<Value> {
+    let unbound = || {
+        Error::refused(
+            "overseer-native-unbound",
+            &[("terminal", given.terminal.terminal.address.as_str())],
+        )
+    };
+    Harness::named(&given.harness)?;
+    let Some(member) = doc.get_mut(MEMBER) else {
+        return Err(unbound());
+    };
+    if member.get(super::HERDR_BINDING) != Some(&json!(given.terminal))
+        || member.get("off").is_some_and(|off| !off.is_null())
+        || !native_match(member, &given.harness, &given.home, &given.session)
+    {
+        return Err(unbound());
+    }
+    let record = member.as_object_mut().ok_or_else(unbound)?;
+    for (key, value) in [("home", &given.home), ("session_id", &given.session)] {
+        if text(record.get(key)).is_empty() && !value.is_empty() {
+            record.insert(key.to_owned(), json!(value));
+        }
+    }
+    Ok(json!({"controller": member}))
 }

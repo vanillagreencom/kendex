@@ -85,8 +85,8 @@ pub use host::{
     default_home, fixed_file, fixed_id_file, heal_controller, owner,
 };
 pub use host::{Observed, fleet_sockets, overseer_socket, proof_of, server_at};
+pub use host::{herdr_caller, process_var, register_controller};
 pub use host::{poll_until, server_home, session_owner};
-pub use host::{process_var, register_controller};
 pub use job::{Claimant, Companion};
 pub use obligations::{EffectOutcome, Published, Wire, Word};
 pub use obligations::{JobHandle, SidecarRead};
@@ -996,6 +996,9 @@ impl EffectOutcome {
 /// writer wrote it through jq's `--arg`, and a number where the runtime
 /// wrote it. Both are read.
 pub fn predecessor_identity(overseer: &Overseer) -> Option<Identity> {
+    if let Some(binding) = overseer.herdr().ok().flatten() {
+        return Some(binding.foreground);
+    }
     let pid = overseer.extra.get("harness_pid").and_then(pid_value)?;
     let start = overseer
         .extra

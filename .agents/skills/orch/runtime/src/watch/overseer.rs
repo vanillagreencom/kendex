@@ -1469,6 +1469,26 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             None,
         );
     }
+    if let Some(overseer) = pass.fleet.overseer.as_ref() {
+        let verdict = match overseer.herdr() {
+            Ok(Some(binding)) => Some(match binding.live() {
+                Ok(true) => Verdict::Live,
+                Ok(false) => Verdict::Exited {
+                    source: Source::Pane,
+                },
+                Err(error) => Verdict::Unreadable {
+                    cause: error.key().to_owned(),
+                },
+            }),
+            Ok(None) => None,
+            Err(error) => Some(Verdict::Unreadable {
+                cause: error.key().to_owned(),
+            }),
+        };
+        if let Some(verdict) = verdict {
+            return judged(verdict, None);
+        }
+    }
     let Some(record) = Record::read(pass.fleet.overseer.as_ref()) else {
         return judged(
             Verdict::Unwatched {

@@ -1105,6 +1105,12 @@ impl PrivateHerdr {
             .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)))
     }
 
+    fn engine(&self, args: &[&str]) -> serde_json::Value {
+        let output = self.command("hc").args(args).output().unwrap();
+        assert!(output.status.success(), "{}", isolation::stderr(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     fn config(&self, text: &str) {
         std::fs::write(self.root.path().join("config/herdr-core/config.toml"), text).unwrap();
     }
@@ -1118,6 +1124,215 @@ impl PrivateHerdr {
         let words = serde_json::json!([entry]);
         self.config(&format!("shell = {words}\nnotes = false\n"));
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn herdr_controller_adoption_checks_guard_label_identity_and_retries_after_interruption() {
+    use serde_json::Value;
+    let Some(path) = std::env::var_os("PATH") else {
+        return;
+    };
+    let Some(hc) = std::env::split_paths(&path)
+        .map(|dir| dir.join("hc"))
+        .find(|file| file.is_file())
+    else {
+        return;
+    };
+    let core = PrivateHerdr::start();
+    let root = core.root.path();
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let program = turns_stub(root, &home, false);
+    let source = std::fs::read_to_string(&program).unwrap().replacen(
+        "  printf '\\xe2",
+        "  if [ \"$line\" = fixture-terminate ]; then kill -KILL \"$$\"; fi\n  printf '\\xe2",
+        1,
+    );
+    write_executable(&program, source);
+    let address = core.engine(&[
+        "run",
+        "--json",
+        "--bg",
+        "--keep",
+        "--cwd",
+        root.to_str().unwrap(),
+        "--",
+        program.to_str().unwrap(),
+        "--session-id",
+        "adopted",
+    ])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let transcript = home
+        .join("projects")
+        .join(agent_runtime::session::claude_slug(root))
+        .join("adopted.jsonl");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !transcript.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fixture never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let record = root.join("workflow-state-oversee.json");
+    std::fs::write(&record, r#"{"intents":[]}"#).unwrap();
+    let adopt = [
+        "controller",
+        "adopt",
+        "--terminal",
+        &address,
+        "--harness",
+        "claude",
+        "--home",
+        home.to_str().unwrap(),
+        "--cwd",
+        root.to_str().unwrap(),
+        "--session-id",
+        "adopted",
+    ];
+    let detail = || core.engine(&["get", "--json", &address]);
+    let read_record = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
+    for (config, key) in [
+        (None, "hc-entry-missing"),
+        (Some("shell = ["), "hc-entry-unreadable"),
+        (Some("shell = ['/bin/sh']\n"), "hc-entry-ineligible"),
+    ] {
+        if let Some(config) = config {
+            core.config(config);
+        }
+        let reply = core.cli(&adopt, &record);
+        assert_eq!(reply["refusal"]["key"], key, "{reply}");
+        assert!(detail()["labels"]["kendex.launch"].is_null());
+        assert!(read_record()["controller"].is_null());
+    }
+    core.guard();
+
+    // Interrupt the command after the real core makes the label visible,
+    // before the adoption can read it back or write its journal binding.
+    let relay = root.join("adoption-relay");
+    std::fs::create_dir(&relay).unwrap();
+    write_executable(
+        &relay.join("hc"),
+        r#"#!/usr/bin/env python3
+import json, os, signal, subprocess, sys
+with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
+    try:
+        for line in sys.stdin.buffer:
+            core.stdin.write(line)
+            core.stdin.flush()
+            reply = core.stdout.readline()
+            if json.loads(line)["method"] == "terminal.label" and "result" in json.loads(reply):
+                os.kill(os.getppid(), signal.SIGKILL)
+                break
+            sys.stdout.buffer.write(reply)
+            sys.stdout.buffer.flush()
+    finally:
+        core.terminate()
+"#,
+    );
+    let relay_path =
+        std::env::join_paths(std::iter::once(relay).chain(std::env::split_paths(&path))).unwrap();
+    let interrupted = core
+        .command(binary())
+        .env("PATH", relay_path)
+        .env("FIXTURE_HC", hc)
+        .args(adopt)
+        .arg("--record")
+        .arg(&record)
+        .output()
+        .unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        interrupted.status.signal(),
+        Some(9),
+        "{}",
+        isolation::stderr(&interrupted)
+    );
+    assert_eq!(detail()["labels"]["kendex.launch"], "1");
+    assert!(read_record()["controller"].is_null());
+
+    let adopted = core.cli(&adopt, &record);
+    assert_eq!(adopted["result"]["generation"], 1, "{adopted}");
+    let binding = read_record()["controller"]["herdr"].clone();
+    assert_eq!(binding["terminal"]["address"], address);
+    assert_eq!(binding["original"]["pid"], detail()["pid"]);
+    let status = core.cli(&["controller", "status"], &record);
+    assert_eq!(status["result"]["live"], true, "{status}");
+
+    let deliver = |core: &PrivateHerdr, text| {
+        let output = core
+            .command(binary())
+            .args([
+                "deliver",
+                "--controller-generation",
+                "1",
+                "--bound-secs",
+                "4",
+                "--line",
+                text,
+                "--controller-record",
+            ])
+            .arg(&record)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {}", isolation::stderr(&output)))
+    };
+    let delivered = deliver(&core, "guarded adoption turn");
+    assert_eq!(delivered["result"]["delivery"], "confirmed", "{delivered}");
+
+    let second = PrivateHerdr::start();
+    let other = second.engine(&[
+        "run",
+        "--json",
+        "--bg",
+        "--label",
+        "kendex.launch=1",
+        "--",
+        "/bin/sleep",
+        "30",
+    ]);
+    assert_eq!(other["address"], address);
+    let wrong_core = deliver(&second, "wrong-core sentinel");
+    assert_eq!(
+        wrong_core["refusal"]["key"], "hc-core-mismatch",
+        "{wrong_core}"
+    );
+    let neighbour = second.engine(&["get", "--json", &address]);
+    assert_eq!(neighbour["labels"]["kendex.launch"], "1");
+    assert!(neighbour["pid"].is_number());
+
+    core.engine(&["label", "--json", &address, "kendex.launch="]);
+    let before = std::fs::read(&transcript).unwrap();
+    let missing = deliver(&core, "removed-label sentinel");
+    assert_eq!(
+        missing["refusal"]["key"], "hc-adoption-label-missing",
+        "{missing}"
+    );
+    assert_eq!(std::fs::read(&transcript).unwrap(), before);
+    let retry = core.cli(&adopt, &record);
+    assert_eq!(retry["result"]["generation"], 1, "{retry}");
+    assert_eq!(retry["result"]["healed"], true, "{retry}");
+    core.engine(&["send", "--json", &address, "fixture-terminate"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while detail()["pid"] == binding["original"]["pid"] || detail()["pid"].is_null() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fixture did not recover"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let refused = deliver(&core, "replacement sentinel");
+    assert_eq!(
+        refused["refusal"]["key"], "hc-program-mismatch",
+        "{refused}"
+    );
+    assert_eq!(read_record()["controller"]["herdr"], binding);
+    let transcript = std::fs::read_to_string(&transcript).unwrap();
+    assert!(!transcript.contains("sentinel"), "{transcript}");
 }
 
 #[cfg(unix)]

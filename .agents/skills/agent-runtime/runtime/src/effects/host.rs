@@ -26,7 +26,7 @@ use super::{
     Close, Operation, POLL, Pane, Run, Server, Target, fleet_view, overseer_target_of, pid_value,
     predecessor_identity,
 };
-use crate::controller::{AdoptController, AdoptionRead, ControllerAdopted};
+use crate::controller::{AdoptController, AdoptionHostRead, AdoptionRead, ControllerAdopted};
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{BoundSession, Obligation, OpenedPane, Phase, Role};
@@ -1763,7 +1763,14 @@ pub fn adopt_controller(
     settings: &EngineSettings,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
-    adopt_on(path, r, None, Unnamed::Launched, None, settings, locking)
+    let host = match &r.terminal {
+        Some(address) if r.pane.is_empty() && r.socket.is_none() => {
+            AdoptHost::Herdr(host::HerdrTerminal::local(address.clone())?)
+        }
+        Some(_) => return Err(Error::refused("adoption-target-ambiguous", &[])),
+        None => AdoptHost::Tmux(None),
+    };
+    adopt_on(path, r, host, Unnamed::Launched, None, settings, locking)
 }
 
 /// The posture an adoption records where its request names neither the
@@ -1776,56 +1783,60 @@ enum Unnamed {
     Kept,
 }
 
-/// [`adopt_controller`] on `confirmed`, the server a caller already read at
-/// the request's socket through the program of the pid its record names, so
-/// the adoption reaches the server that read did; `None` reads the server at
-/// the socket afresh. `registered` is the Claude home a registration read
-/// for the process in the pane ([`vouched_home`]).
+enum AdoptHost {
+    Tmux(Option<host::Server>),
+    Herdr(host::HerdrTerminal),
+    Caller(host::HerdrController),
+}
+
+/// Both direct and caller-derived adoption run the same guarded store path.
 fn adopt_on(
     path: &Path,
     r: &AdoptController,
-    confirmed: Option<host::Server>,
+    host: AdoptHost,
     unnamed: Unnamed,
     registered: Option<Kept>,
     settings: &EngineSettings,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
-    let overseer = fleet_view(path)?.overseer;
+    crate::journal::journal_kind(path, "adopt-controller")?;
+    let fleet = fleet_view(path)?;
+    let overseer = fleet.overseer;
     let harness = Harness::named(&r.harness)?;
-    if !is_pane_id(&r.pane) {
-        return Err(Error::refused("pane-invalid", &[("pane", &r.pane)]));
-    }
-    let socket = match &r.socket {
-        Some(socket) => socket.clone(),
-        None => caller_socket()?,
-    };
-    let server = match confirmed {
-        Some(server) => server,
-        None => host::server(&socket)?,
-    };
-    let fields = pane_read(&server, &r.pane)?;
-    let target = Target::new(&settings.harness_binaries, harness)?;
-    let identity = match observe::foreground(fields.pid, &|name| target.owns(name), None) {
-        ProcessReading::Harness { identity } => identity,
-        ProcessReading::Unread { cause } => {
-            return Err(Error::refused(
-                "pane-unreadable",
-                &[("pane", &r.pane), ("cause", cause)],
-            ));
+    let (identity, host, pane, same) = match host {
+        AdoptHost::Tmux(confirmed) => {
+            if !is_pane_id(&r.pane) {
+                return Err(Error::refused("pane-invalid", &[("pane", &r.pane)]));
+            }
+            let socket = match &r.socket {
+                Some(socket) => socket.clone(),
+                None => caller_socket()?,
+            };
+            let server = match confirmed {
+                Some(server) => server,
+                None => host::server(&socket)?,
+            };
+            let fields = pane_read(&server, &r.pane)?;
+            let identity = selected_foreground(settings, harness, &r.pane, fields.pid)?;
+            let same = overseer
+                .as_ref()
+                .is_some_and(|o| names_pane(o, server.pid, server.start, &r.pane));
+            let read = AdoptionHostRead::Tmux {
+                server: server.pid as u64,
+                server_start: server.start,
+                socket: socket.display().to_string(),
+                window: fields.pane.window,
+            };
+            (identity, read, r.pane.clone(), same)
         }
-        reading @ (ProcessReading::ShellsOnly
-        | ProcessReading::HarnessUp
-        | ProcessReading::ForegroundShell { .. }
-        | ProcessReading::ForegroundOther { .. }) => {
-            return Err(Error::PaneNotHarness {
-                pane: r.pane.clone(),
-                reading: reading_word(&reading),
-            });
+        AdoptHost::Herdr(terminal) => {
+            let binding = terminal.controller_candidate(|pid| {
+                selected_foreground(settings, harness, terminal.address.as_str(), pid)
+            })?;
+            herdr_adoption(overseer.as_ref(), binding)?
         }
+        AdoptHost::Caller(binding) => herdr_adoption(overseer.as_ref(), binding)?,
     };
-    let same = overseer
-        .as_ref()
-        .is_some_and(|o| names_pane(o, server.pid, server.start, &r.pane));
     if !same && let Some(recorded) = &overseer {
         let live = |pid: u64| Error::OverseerLive {
             path: path.to_path_buf(),
@@ -1844,7 +1855,10 @@ fn adopt_on(
             None => match proof_of(
                 recorded,
                 overseer_target_of(&settings.harness_binaries, recorded)?.as_ref(),
-                Some(&socket),
+                match &host {
+                    AdoptionHostRead::Tmux { socket, .. } => Some(Path::new(socket)),
+                    AdoptionHostRead::Herdr(_) => None,
+                },
             ) {
                 Proof::Standing { pid } => return Err(live(pid as u64)),
                 Proof::Unreadable { cause } => return Err(unreadable(cause)),
@@ -1888,25 +1902,92 @@ fn adopt_on(
         ),
         Harness::Codex | Harness::Copilot | Harness::Pi => (None, None),
     };
+    if let AdoptionHostRead::Herdr(binding) = &host {
+        super::adoption::refuse_open(&fleet.intents)?;
+        binding.label_for_adoption()?;
+    }
     let read = Recorded {
         value: AdoptionRead {
             identity,
             home,
-            server: server.pid as u64,
-            server_start: server.start,
-            socket: socket.display().to_string(),
-            window: fields.pane.window.clone(),
+            host,
             same,
         },
     };
-    let mut adopted =
-        super::adoption::apply_adoption(path, r, &read, &settings.account_state, locking)?;
+    let mut adopted = super::adoption::apply_adoption(
+        path,
+        r,
+        &read,
+        overseer.as_ref(),
+        &settings.account_state,
+        locking,
+    )?;
     if let Some(cause) = home_unread {
         adopted
             .notices
-            .push(format!("home-unread pane={} cause={cause}", r.pane));
+            .push(format!("home-unread pane={pane} cause={cause}"));
     }
     Ok(adopted)
+}
+
+fn herdr_adoption(
+    overseer: Option<&Overseer>,
+    binding: host::HerdrController,
+) -> Result<(Identity, AdoptionHostRead, String, bool)> {
+    let prior = overseer.map(Overseer::herdr).transpose()?.flatten();
+    let same = prior.as_ref() == Some(&binding);
+    let pane = binding.terminal.address.as_str().to_owned();
+    Ok((
+        binding.foreground.clone(),
+        AdoptionHostRead::Herdr(binding),
+        pane,
+        same,
+    ))
+}
+
+fn selected_foreground(
+    settings: &EngineSettings,
+    harness: Harness,
+    pane: &str,
+    root: u32,
+) -> Result<Identity> {
+    harness_in_pane(settings, harness, pane, root)?.map_err(|reading| Error::PaneNotHarness {
+        pane: pane.to_owned(),
+        reading: reading_word(&reading),
+    })
+}
+
+/// Read the engine terminal that serves this caller, for registration and
+/// the SessionStart and native-heal paths. Other processes cannot claim
+/// its native session by carrying the two terminal variables alone.
+pub fn herdr_caller(
+    settings: &EngineSettings,
+    known: Option<Harness>,
+) -> Result<Option<(Harness, host::HerdrController)>> {
+    let Some(terminal) = host::HerdrTerminal::caller()? else {
+        return Ok(None);
+    };
+    let pane = terminal.address.as_str();
+    let mut harness = known;
+    let binding = terminal.controller_candidate(|root| {
+        let (selected, identity) = match known {
+            Some(harness) => (harness, selected_foreground(settings, harness, pane, root)?),
+            None => foreground_harness(settings, pane, root)?,
+        };
+        let binaries = settings.harness_binaries.get()?;
+        let served = crate::rows::served_by_here(identity.pid, &|name| {
+            Harness::ALL
+                .into_iter()
+                .any(|h| h.owns_process_of(binaries.get(&h).map(PathBuf::as_path), name))
+        })
+        .map_err(|unread| Error::refused("hc-caller-unreadable", &[("cause", unread.cause)]))?;
+        if !served {
+            return Err(Error::refused("hc-caller-unproved", &[]));
+        }
+        harness = Some(selected);
+        Ok(identity)
+    })?;
+    Ok(harness.map(|harness| (harness, binding)))
 }
 
 /// The Claude home a record keeps with its mode; `None` where it keeps no
@@ -2085,6 +2166,7 @@ pub fn heal_controller(
     }
     let request = AdoptController {
         pane,
+        terminal: None,
         socket: Some(socket),
         harness: harness_word,
         // The heal binds no session: the recorded binding, an empty one
@@ -2103,7 +2185,7 @@ pub fn heal_controller(
     adopt_on(
         path,
         &request,
-        Some(server),
+        AdoptHost::Tmux(Some(server)),
         Unnamed::Kept,
         None,
         settings,
@@ -2421,15 +2503,31 @@ pub fn register_controller(
     root: &Path,
     locking: Locking,
 ) -> Result<(Value, Harness)> {
-    let pane = caller_var("TMUX_PANE")
-        .ok_or_else(|| Error::refused("tmux-missing", &[("var", "TMUX_PANE")]))?;
-    if !is_pane_id(&pane) {
-        return Err(Error::refused("pane-invalid", &[("pane", &pane)]));
-    }
-    let socket = caller_socket()?;
-    let server = host::server(&socket)?;
-    let fields = pane_read(&server, &pane)?;
-    let rows = crate::rows::session_file(&root.join(crate::rows::OVERSEER_DIR), server.pid, &pane);
+    let herdr = herdr_caller(settings, None)?;
+    let (pane, tmux, resolved) = match herdr {
+        Some((harness, binding)) => (
+            binding.terminal.address.as_str().to_owned(),
+            None,
+            Some((harness, binding)),
+        ),
+        None => {
+            let pane = caller_var("TMUX_PANE")
+                .ok_or_else(|| Error::refused("tmux-missing", &[("var", "TMUX_PANE")]))?;
+            if !is_pane_id(&pane) {
+                return Err(Error::refused("pane-invalid", &[("pane", &pane)]));
+            }
+            let socket = caller_socket()?;
+            let server = host::server(&socket)?;
+            let fields = pane_read(&server, &pane)?;
+            (pane, Some((server, fields)), None)
+        }
+    };
+    let dir = root.join(crate::rows::OVERSEER_DIR);
+    let rows = match (&tmux, &resolved) {
+        (Some((server, _)), _) => crate::rows::session_file(&dir, server.pid, &pane),
+        (_, Some((_, binding))) => crate::rows::herdr_session_file(&dir, binding),
+        (None, None) => unreachable!("registration reads one terminal host"),
+    };
     let given = account.map(str::to_owned);
     let mut notices = Vec::new();
     // A start row is the harness's own statement only where it names the
@@ -2437,29 +2535,40 @@ pub fn register_controller(
     let stated = match crate::rows::start_row(&rows) {
         Reading::Live(crate::rows::StartRow {
             harness: Some(harness),
+            session_id,
             account,
             model,
             cwd: Some(cwd),
             ..
-        }) => Ok((harness, account, model, cwd)),
+        }) => Ok((harness, session_id, account, model, cwd)),
         Reading::Live(_) | Reading::Gone => Err("no-start-row"),
         Reading::Unreadable { .. } => Err("unreadable"),
     };
-    let (harness, identity, row_account, row_model, cwd) = match stated {
-        Ok((row_harness, row_account, row_model, row_cwd)) => {
-            let harness = Harness::named(&row_harness)?;
-            let identity =
-                harness_in_pane(settings, harness, &pane, fields.pid)?.map_err(|reading| {
-                    Error::PaneNotHarness {
-                        pane: pane.clone(),
-                        reading: reading_word(&reading),
-                    }
-                })?;
-            (harness, identity, row_account, row_model, row_cwd)
+    let mut native_id = None;
+    let (harness, identity, row_account, row_model, cwd) = match (stated, &resolved) {
+        (Ok((row_harness, session_id, account, model, cwd)), Some((harness, binding))) => {
+            if Harness::named(&row_harness)? != *harness {
+                return Err(Error::refused("hc-caller-harness-mismatch", &[]));
+            }
+            native_id = session_id;
+            (*harness, binding.foreground.clone(), account, model, cwd)
         }
-        Err(cause) => {
+        (Ok((row_harness, _, account, model, cwd)), None) => {
+            let harness = Harness::named(&row_harness)?;
+            let root = tmux.as_ref().expect("tmux registration").1.pid;
+            let identity = selected_foreground(settings, harness, &pane, root)?;
+            (harness, identity, account, model, cwd)
+        }
+        (Err(cause), host) => {
             notices.push(format!("identity-fallback session={pane} cause={cause}"));
-            let (harness, identity) = foreground_harness(settings, &pane, fields.pid)?;
+            let (harness, identity) = match host {
+                Some((harness, binding)) => (*harness, binding.foreground.clone()),
+                None => foreground_harness(
+                    settings,
+                    &pane,
+                    tmux.as_ref().expect("tmux registration").1.pid,
+                )?,
+            };
             let cwd = std::fs::read_link(format!("/proc/{}/cwd", identity.pid))
                 .or_else(|_| std::env::current_dir())
                 .map_err(|e| Error::io("cwd", Path::new("."), e))?;
@@ -2524,10 +2633,17 @@ pub fn register_controller(
     };
     let effort = spelled.and_then(|s| s.effort);
     let request = AdoptController {
-        pane: pane.clone(),
-        socket: Some(socket),
+        pane: if tmux.is_some() {
+            pane.clone()
+        } else {
+            String::new()
+        },
+        terminal: resolved
+            .as_ref()
+            .map(|(_, binding)| binding.terminal.address.clone()),
+        socket: tmux.as_ref().map(|(server, _)| server.socket.clone()),
         harness: harness.name().to_owned(),
-        session_id: None,
+        session_id: native_id,
         account: account.clone(),
         home,
         model,
@@ -2540,23 +2656,24 @@ pub fn register_controller(
     let adopted = adopt_on(
         path,
         &request,
-        None,
+        match resolved {
+            Some((_, binding)) => AdoptHost::Caller(binding),
+            None => AdoptHost::Tmux(tmux.as_ref().map(|(server, _)| server.clone())),
+        },
         Unnamed::Launched,
         registered,
         settings,
         locking,
     )?;
-    Ok((
-        json!({
-            "adopted": adopted,
-            "pane": pane,
-            "window": fields.pane.window,
-            "server": server.pid,
-            "account": account,
-            "notices": notices,
-        }),
-        harness,
-    ))
+    let mut reply = json!({ "adopted": adopted, "account": account, "notices": notices });
+    if let Some((server, fields)) = tmux {
+        reply["pane"] = json!(pane);
+        reply["window"] = json!(fields.pane.window);
+        reply["server"] = json!(server.pid);
+    } else {
+        reply["terminal"] = json!(pane);
+    }
+    Ok((reply, harness))
 }
 
 /// The file the harness holds the session `id` for `cwd` in under `home`,
@@ -2921,6 +3038,7 @@ mod tests {
         for (permission, extra_args, stated) in rows {
             let request = AdoptController {
                 pane: "%1".to_owned(),
+                terminal: None,
                 socket: None,
                 harness: "claude".to_owned(),
                 session_id: None,
