@@ -89,6 +89,8 @@ import {
 	runPersistentPaneAgent,
 	setCurrentTmuxPaneTitle,
 	drainCurrentTmuxPaneTitle,
+	startPaneSession,
+	stopPaneSession,
 	tmux,
 	hasSavedPaneSession,
 } from "./pane.js";
@@ -1394,6 +1396,7 @@ export default function (pi: ExtensionAPI) {
 
 		const runtimeRoot = runtimeDirForContext(ctx);
 		retryMarkerRuntimeRoot = runtimeRoot;
+		startPaneSession(runtimeRoot);
 		// Transcripts and saved full outputs follow the lane retention rule. The
 		// session that owns the runtime root is the one writer of each lane's
 		// record: it records every lane here, before a child agent sharing the
@@ -1667,6 +1670,7 @@ export default function (pi: ExtensionAPI) {
 		completionPoller = undefined;
 		childInboxPoller = undefined;
 		runtimeLaneRefresh = undefined;
+		await stopPaneSession();
 		await drainCurrentTmuxPaneTitle();
 		await drainSessionPersistences();
 		if (dashboardCtx) setMiniDashboardWidget(dashboardCtx, SUBAGENT_WIDGET_KEY, MINI_DASHBOARD_RANK.AGENTS, undefined);
