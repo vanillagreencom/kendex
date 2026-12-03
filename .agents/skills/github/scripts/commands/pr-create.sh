@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Source shared library for load_bot_token (also sets PROJECT_ROOT)
+# Source shared library for bot auth selection (also sets PROJECT_ROOT)
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/../lib/github-api.sh"
 
@@ -218,14 +218,12 @@ main() {
         echo "⚠ WARNING: --force specified, skipping safety checks" >&2
     fi
 
-    local selection token token_source
-    selection=$(load_bot_token)
-    token="${selection#*=}"
-    token_source="${selection%%=*}"
+    local auth_mode auth_source auth_token
+    select_bot_auth
 
     if [ "$dry_run" = true ]; then
         local token_status="not configured (will use current user)"
-        [ -n "$token" ] && token_status="configured"
+        [ "$auth_mode" = current-user ] || token_status="configured"
         local body_preview="(none)"
         if [ "$body_file_set" = true ]; then
             body_preview="(from file: $body_file)"
@@ -258,13 +256,13 @@ main() {
     [ "$draft" = true ] && cmd+=(--draft)
 
     # Execute with bot token if available
-    if kendex_github_lane_auth; then
+    if [ "$auth_mode" = managed ]; then
         "${cmd[@]}"
-    elif [ -n "$token" ]; then
+    elif [ "$auth_mode" = token ]; then
         local identity
-        identity=$(kendex_github_token_identity "$token")
-        echo "Using $token_source as $identity" >&2
-        GH_TOKEN="$token" "${cmd[@]}"
+        identity=$(kendex_github_token_identity "$auth_token")
+        echo "Using $auth_source as $identity" >&2
+        GH_TOKEN="$auth_token" "${cmd[@]}"
     else
         echo "Warning: GH_BOT_TOKEN not configured, using current user" >&2
         "${cmd[@]}"

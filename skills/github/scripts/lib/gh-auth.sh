@@ -827,9 +827,17 @@ kendex_github_git_collect_https_rewrites() {
 
 kendex_github_git() {
   if kendex_github_lane_auth; then
-    local lane_git
+    local lane_git path_git
     lane_git="$(kendex_github_lane_git_program)" || return
-    "$lane_git" "$@"
+    if declare -F git >/dev/null; then
+      # Worktree installs a deadline wrapper around the PATH executable.
+      # Keep its bound only after verifying that executable is the dispatcher.
+      path_git="$(type -P git)" || path_git=""
+      [[ "$path_git" -ef "$lane_git" ]] || { kendex_github_lane_refuse git-dispatcher-unavailable; return; }
+      git "$@"
+    else
+      "$lane_git" "$@"
+    fi
     return
   fi
   local work_dir rewrite arg git_command="" skip_value=0 read_https=0 rewrite_ssh=0

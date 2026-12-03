@@ -156,6 +156,8 @@ with zipfile.ZipFile(archive, "w") as zipped:
 probe_status = 200
 probe_headers = {}
 probe_answer = {"total_count": 1, "repositories": [{"full_name": "owner/service"}]}
+fleet_case = root / "fleet-case"
+fetch_released = threading.Event()
 
 def run(args, *, expected=0, env=None, data=None):
     result = subprocess.run(args, cwd=checkout if checkout.exists() else root,
@@ -254,6 +256,9 @@ class Forge(http.server.BaseHTTPRequestHandler):
             expected = "Basic " + base64.b64encode(f"x-access-token:{expected_token}".encode()).decode()
             if authorization != expected or self.headers.get("Cookie"):
                 return self.answer(401, {"message": "fixture credential refused"}, {"WWW-Authenticate": 'Basic realm="fixture"'})
+            if callback and fleet_case.exists() and fleet_case.read_text() == "slow-fetch":
+                fetch_released.wait(timeout=45)
+                return
             env = dict(os.environ, GIT_PROJECT_ROOT=str(root / "server"), GIT_HTTP_EXPORT_ALL="1",
                        PATH_INFO=path, REQUEST_METHOD=self.command, REMOTE_USER="fixture",
                        CONTENT_TYPE=self.headers.get("Content-Type", ""), CONTENT_LENGTH=str(len(data)),
@@ -278,6 +283,10 @@ class Forge(http.server.BaseHTTPRequestHandler):
         if host != "api.github.com" or authorization != f"token {expected_token}":
             return self.answer(401, {"message": "fixture credential refused"})
         if path == "/installation/repositories":
+            if callback and fleet_case.exists() and fleet_case.read_text() == "extra-repository":
+                return self.answer(200, {"total_count": 2, "repositories": [
+                    {"full_name": "owner/service"}, {"full_name": "owner/other"},
+                ]})
             return self.answer(probe_status, probe_answer, probe_headers)
         if path == "/graphql":
             request = json.loads(data)
@@ -361,7 +370,7 @@ try:
         env.update(PATH=os.environ["FIXTURE_NATIVE_PATH"], FIXTURE_ROOT=str(root), FIXTURE_REPO="owner/service",
                    FIXTURE_CHECKOUT=str(checkout), FIXTURE_GIT_DIR=str(bare), FIXTURE_RUNTIME_DIR=str(runtime),
                    FIXTURE_TOKEN_FILE=str(token), FIXTURE_PR_URL=new_pr_url, FIXTURE_PR_BODY=pr_body,
-                   FIXTURE_WIRE_LOG=str(wire_log))
+                   FIXTURE_WIRE_LOG=str(wire_log), FIXTURE_FLEET_CASE=str(fleet_case))
         sys.exit(subprocess.run(callback, env=env, timeout=90, check=False).returncode)
 
     run([scripts / "git-https-auth", "push", "-u", "named", "feature"], env=ambient)
@@ -412,10 +421,11 @@ try:
 
     git_config("remote", "set-url", "origin", "lane-ssh-read:owner/service.git")
     git_config("remote", "set-url", "--push", "origin", "lane-ssh-read:owner/service.git")
+    git_config("--git-dir", str(bare), "update-ref", "refs/heads/team/syn-987", "refs/heads/main")
     before = len(requests)
     worktree = scripts.parent.parent / "worktree/scripts/worktree"
-    output, _ = run([worktree, "release-branches", "SYN-987"], env=ambient)
-    assert not output
+    run([worktree, "release-branches", "SYN-987"], env=dict(ambient, WORKTREE_DEFAULT_BRANCH="main"))
+    run([native_git, "--git-dir", str(bare), "show-ref", "--verify", "--quiet", "refs/heads/team/syn-987"], expected=1)
     assert ("github.com", "GET", "/owner/service.git/info/refs?service=git-upload-pack", git_auth, 443) in requests[before:]
 
     run(["git", "--lane-check-version"], env=ambient)
@@ -468,6 +478,9 @@ try:
     certificate = "peer"
     stdout, _ = run([scripts / "gh-auth-ladder", "--project", str(checkout)], env=ambient)
     assert stdout == "GH_TOKEN=\nGITHUB_TOKEN="
+    bot_token = scripts / "commands/bot-token.sh"
+    stdout, _ = run([bot_token], env=ambient)
+    assert json.loads(stdout) == {"configured": True, "valid": True, "source": "ORCH_LANE_GH_TOKEN_FILE"}
     before_tls = len(handshakes)
     _, refusal = run([scripts / "gh-auth-ladder", "--project", str(checkout)], expected=1,
                      env=dict(ambient, ORCH_LANE_GH_DISPATCHER=""))
@@ -488,9 +501,12 @@ try:
     ):
         _, refusal = run(["gh", *arguments], expected=1, env=ambient)
         assert "refused=credential-host" in refusal, refusal
-    run(["git", "ls-remote", "https://github.com:444/owner/service.git"], expected=1, env=ambient)
-    run(["git", "ls-remote", "http://github.com/owner/service.git"], expected=1, env=ambient)
+    for destination in ("https://github.com:444/owner/service.git", "http://github.com/owner/service.git"):
+        _, refusal = run(["git", "ls-remote", destination], expected=1, env=ambient)
+        assert "refused=unsafe-remote" in refusal, refusal
     token.write_text("malformed")
+    stdout, _ = run([bot_token], env=ambient)
+    assert json.loads(stdout) == {"configured": False, "valid": False}
     probe, stderr = run(["gh", "--lane-probe"], expected=1, env=ambient)
     assert not stderr and json.loads(probe) == {"status": "malformed_token"}
     token.unlink()
@@ -508,6 +524,7 @@ try:
     assert all(port == 443 for *_, port in requests)
     print("native Git and gh used both App generations on TLS, with refusal and no owner fallback")
 finally:
+    fetch_released.set()
     server.shutdown()
     worker.join()
     server.server_close()
@@ -852,6 +869,10 @@ else
 fi
 
 if [[ "$(uname -s)" != Linux ]] || ! unshare --user --map-root-user --mount --net -- true 2>/dev/null; then
+  if [[ "${WORKER_NAMESPACE_EVIDENCE_SUITE:-}" == skills/github/tests/git-https-auth.test.sh ]]; then
+    printf 'worker-namespace-evidence-unavailable: standalone GitHub wire proof requires Linux user, mount and network namespaces\n' >&2
+    exit 1
+  fi
   printf '  skip  native lane wire proof requires Linux user, mount and network namespaces\n'
 else
   wire_status=0

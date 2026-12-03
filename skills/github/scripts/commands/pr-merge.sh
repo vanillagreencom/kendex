@@ -1152,9 +1152,9 @@ main() {
             "$(jq -r '.mergedAt // ""' <<<"$PR_STATE_JSON")"
     fi
 
-    local selection
-    selection=$(load_bot_token)
-    local token="${selection#*=}" token_source="${selection%%=*}"
+    local auth_mode auth_source auth_token
+    select_bot_auth
+    local token="$auth_token"
 
     local check_result can_merge checked_state checked_merged_at
     check_result=$(run_checks "$pr_num")
@@ -1264,7 +1264,7 @@ main() {
 
     if [ "$dry_run" = true ]; then
         local token_status="not configured"
-        [ -n "$token" ] && token_status="configured"
+        [ "$auth_mode" = current-user ] || token_status="configured"
         local mode="immediate"
         [ "$auto" = true ] && mode="auto-merge fallback"
         echo "Would merge PR #$pr_num (--$method, mode=$mode, delete_branch=$delete_branch, token=$token_status)"
@@ -1279,15 +1279,14 @@ main() {
     [ "$route" != admin ] || [ "$auto" = true ] || cmd+=(--admin)
 
     local merge_output merge_exit=0
-    if [ -n "$token" ]; then
+    if [ "$auth_mode" = token ]; then
         local identity
         identity=$(kendex_github_token_identity "$token")
-        echo "Using $token_source as $identity" >&2
-        merge_output=$(with_token "$token" gh "${cmd[@]}" 2>&1) || merge_exit=$?
-    else
+        echo "Using $auth_source as $identity" >&2
+    elif [ "$auth_mode" = current-user ]; then
         echo "Warning: GH_BOT_TOKEN not configured, using current user" >&2
-        merge_output=$(with_token "" gh "${cmd[@]}" 2>&1) || merge_exit=$?
     fi
+    merge_output=$(with_token "$token" gh "${cmd[@]}" 2>&1) || merge_exit=$?
 
     # The post-call snapshot decides queue enrollment. gh can exit either way,
     # and its already-queued stderr is version-dependent.

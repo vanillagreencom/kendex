@@ -82,7 +82,7 @@ CI waiting is the orch skill's:
 
 Contracts: `git-https-auth --help`, `git-diff-summary --help`.
 
-Worker App dispatch uses the assigned Fleet export for GitHub.com. Git selects its effective remote and push URL, converts standard GitHub SSH URLs to HTTPS and accepts the App credential only for the assigned repository. This route requires Git 2.46 or newer. Native `gh` reads the current export for each call. The auth ladder returns empty token assignments in worker mode so callers continue through dispatch.
+Worker App dispatch uses the assigned Fleet export for GitHub.com. Git selects its effective remote and push URL, converts standard GitHub SSH URLs to HTTPS and accepts the App credential only for the assigned repository. This route requires Git 2.46 or newer. Native `gh` reads the current export for each call. A successful worker auth probe selects managed dispatch and the auth ladder emits empty token assignments. A failed probe refuses the selection. The lane host enables provider-side bootstrap and holds bound workload activation for FLT-2013.
 
 ### PR Merge Outcomes
 

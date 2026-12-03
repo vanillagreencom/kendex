@@ -246,7 +246,7 @@ dispatch_config=(
 case "${args[leading]:-}" in
   fetch|ls-remote|pull|push)
     adapt_named_helpers "${args[leading]}" ${args[@]+"${args[@]:0:leading}"}
-    if [[ "${args[leading]}" == ls-remote ]]; then
+    if [[ "${args[leading]}" == ls-remote || "${args[leading]}" == fetch ]]; then
       adapt_explicit_aliases
     fi ;;
 esac

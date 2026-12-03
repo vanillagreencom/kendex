@@ -366,14 +366,6 @@ is_resolved_github_token() {
 load_bot_token() {
     local token="" token_source="" caller_source="" token_home="the environment"
 
-    if kendex_github_lane_auth; then
-        kendex_github_auth_status || return
-        # Callers use the nonempty selection to report the managed identity.
-        # The lane's gh dispatcher replaces it with the current App token.
-        printf 'ORCH_LANE_GH_TOKEN_FILE=lane-dispatch\n'
-        return
-    fi
-
     kendex_github_select_auth_token_source bot token_source || token_source=""
     if [[ -z "$token_source" || "${!token_source}" == op://* ]]; then
         # Load public settings, then .env.local, only when the process env
@@ -430,6 +422,25 @@ load_bot_token() {
     [ "$token_source" != GH_TOKEN ] || token_source="${KENDEX_GITHUB_SELECTED_TOKEN_SOURCE:-GH_TOKEN}"
     echo "$token_source=$token"
     return 0
+}
+
+# Set the caller's local auth_mode, auth_source and auth_token together.
+# A managed selection holds no token. Verified gh dispatch renews on each call.
+select_bot_auth() {
+    local selection
+    auth_mode=current-user auth_source="" auth_token=""
+    if kendex_github_lane_auth; then
+        auth_mode=managed
+        kendex_github_auth_status || return
+        auth_source=ORCH_LANE_GH_TOKEN_FILE
+        return
+    fi
+    selection=$(load_bot_token) || return
+    if [[ -n "$selection" ]]; then
+        auth_mode=token
+        auth_source="${selection%%=*}"
+        auth_token="${selection#*=}"
+    fi
 }
 
 # Get formal review verdict from GitHub API (primary source - structured data)
@@ -663,24 +674,24 @@ query($owner: String!, $repo: String!, $pr: Int!, $cursor: String) {
 # format: safe (default), text
 check_bot_token() {
     local format="${1:-safe}"
-    local selection token_source
+    # shellcheck disable=SC2034 # The selector writes all three output variables.
+    local auth_mode auth_source auth_token
     # A read-only status probe keeps its binary contract: a rejected
     # settings load reads as not-configured here rather than aborting —
     # the loud path belongs to the mutating commands.
-    selection=$(load_bot_token 2>/dev/null) || selection=""
-    token_source="${selection%%=*}"
+    select_bot_auth 2>/dev/null || auth_source=""
 
     case "$format" in
     safe | json | true) # "true" for backward compat with old boolean param
-        if [ -n "$selection" ]; then
-            printf '{"configured": true, "valid": true, "source": "%s"}\n' "$token_source"
+        if [ -n "$auth_source" ]; then
+            printf '{"configured": true, "valid": true, "source": "%s"}\n' "$auth_source"
         else
             echo '{"configured": false, "valid": false}'
         fi
         ;;
     text | false) # "false" for backward compat
-        if [ -n "$selection" ]; then
-            echo "configured ($token_source)"
+        if [ -n "$auth_source" ]; then
+            echo "configured ($auth_source)"
         else
             echo "not configured"
         fi
