@@ -49,26 +49,14 @@ case "$query" in
   *'attachmentCreate('*) result='{"attachmentCreate":{"success":true,"attachment":{"id":"attachment-id"}}}' ;;
   *'commentCreate(input:'*)
     if [[ "$CASE_FORM" == approved ]]; then
-      if [[ "${APPROVED_REFUSE_CREATE:-}" == yes ]]; then
-        printf '%s' '{"errors":[{"message":"fixture rejected create"}]}___HTTP_CODE___400'
-        exit
-      fi
-      comment=$(jq -c --arg actor "${APPROVED_ACTOR:-proof-app}" '
-        .variables.input | {id, body, botActor:{id:$actor}, user:{id:"fleet-user"}, issue:{identifier:"PROJ-1"}}' <<<"$payload")
+      comment=$(jq -c --arg id "proof-$(wc -l <"$APPROVED_COMMENTS" | tr -d ' ')" \
+        --arg actor "${APPROVED_ACTOR:-proof-app}" '
+        {id:$id, body:.variables.input.body, botActor:{id:$actor}, user:{id:"fleet-user"}, issue:{identifier:"PROJ-1"}}' <<<"$payload")
       printf '%s\n' "$comment" >>"$APPROVED_COMMENTS"
       result=$(jq -cn --argjson comment "$comment" '{commentCreate:{success:true,comment:$comment}}')
     else
       result='{"commentCreate":{"success":true,"comment":{"id":"comment-id","body":"summary","user":{"name":"Test"},"issue":{"identifier":"PROJ-1"}}}}'
     fi ;;
-  *'query SupersessionComment('*)
-    if [[ "${APPROVED_ID_UNREAD:-}" == yes ]]; then
-      printf '%s' '{"errors":[{"message":"fixture cannot read comment ID"}]}___HTTP_CODE___400'
-      exit
-    fi
-    result=$(jq -cn --arg id "$(jq -r '.variables.id' <<<"$payload")" --arg issue "$APPROVED_UUID" \
-      --slurpfile comments "$APPROVED_COMMENTS" '
-        {comment: ([$comments[] | select(.id == $id) | {id, issue:{id:$issue}}] | first)}')
-    ;;
   *'query IssueRefs('*)
     result=$(jq -cn --argjson issue "$issue" --slurpfile comments "$APPROVED_COMMENTS" '
       {issues:{nodes:[$issue + {comments:{nodes:$comments[:1],pageInfo:{hasNextPage:true,endCursor:"second"}}}],
@@ -216,9 +204,8 @@ if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]
     cd "$TMP_ROOT"
     env -i HOME="$TMP_ROOT" XDG_CONFIG_HOME="$TMP_ROOT/config" XDG_DATA_HOME="$TMP_ROOT/data" \
       XDG_STATE_HOME="$TMP_ROOT/state" XDG_CACHE_HOME="$TMP_ROOT/cache" PATH="$TMP_ROOT/bin:$PATH" \
-      LINEAR_API_KEY_OVERRIDE="${APPROVED_API_KEY:-test-token}" LINEAR_TEAM= LINEAR_REQUIRE_REACH= SYNC_MODE=synced \
+      LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM= LINEAR_REQUIRE_REACH= SYNC_MODE=synced \
       APPROVED_ACTOR="${APPROVED_ACTOR:-proof-app}" APPROVED_FAIL_READBACK_COUNT="${APPROVED_FAIL_READBACK_COUNT:-}" \
-      APPROVED_REFUSE_CREATE="${APPROVED_REFUSE_CREATE:-}" APPROVED_ID_UNREAD="${APPROVED_ID_UNREAD:-}" \
       CASE_FORM=approved APPROVED_UUID="$uuid" APPROVED_COMMENTS="$comments" CURL_PAYLOAD_LOG="$log" \
       "$BASH" "$LINEAR" issues "$@"
   )
@@ -234,60 +221,40 @@ if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]
   printf '%s\n' '1: tested approved branch' >"$TMP_ROOT/approved-branch-proof"
   printf '%s\n' '2: observed approved deployment' >"$TMP_ROOT/approved-live-proof"
   merge_at=2026-12-01T10:00:00Z
-  delivery=$(jq -cn --arg at "$merge_at" '{repo:"reporter/project", pr:8,
-    head:("a"*40), commit:("b"*40), merged_at:$at}')
   branch_args=(complete PROJ-1 --approved-triage-file "$approval" --post-merge-at "$merge_at"
-    --approved-delivery "$delivery" --done-when-met 1 --evidence-file "$TMP_ROOT/approved-branch-proof")
+    --done-when-met 1 --evidence-file "$TMP_ROOT/approved-branch-proof")
   rc=0
-  APPROVED_ACTOR=wrong-app APPROVED_API_KEY=other-test-token approved_linear "${branch_args[@]}" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+  APPROVED_ACTOR=wrong-app approved_linear "${branch_args[@]}" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
   assert_ne "the wrong actor cannot settle the proof" "$rc" 0
   sed -n '/^{/p' "$TMP_ROOT/err" >"$TMP_ROOT/proof-errors"
   wrong_comment=$(jq -ser '.[-1].id' "$comments")
-  assert "actor mismatch identifies the committed comment" jq -se --arg id "$wrong_comment" '
+  assert "actor mismatch identifies the acknowledged comment" jq -se --arg id "$wrong_comment" '
     any(.[]; .error == "approved-triage-proof-committed" and .comment_id == $id and .cause == "actor-or-proof-mismatch")
   ' "$TMP_ROOT/proof-errors"
+
   rc=0
   APPROVED_FAIL_READBACK_COUNT=3 approved_linear "${branch_args[@]}" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
-  assert_ne "bound actor must confirm its write" "$rc" 0
+  assert_ne "a failed readback keeps completion unresolved" "$rc" 0
   sed -n '/^{/p' "$TMP_ROOT/err" >"$TMP_ROOT/proof-errors"
   confirmed_comment=$(jq -ser '.[-1].id' "$comments")
-  assert "committed write with failed readback names the new comment" jq -se --arg id "$confirmed_comment" '
+  assert "unread proof identifies the acknowledged comment" jq -se --arg id "$confirmed_comment" '
     any(.[]; .error == "approved-triage-proof-committed" and .comment_id == $id and .cause == "readback-unavailable")
   ' "$TMP_ROOT/proof-errors"
-  approved_linear "${branch_args[@]}" >/dev/null
-  approved_linear "${branch_args[@]}" >/dev/null
-  assert "retry settles only one proof under the bound actor" jq -se '
-    length == 3 and ([.[] | select(.botActor.id == "proof-app")] | length == 1)
-  ' "$comments"
-  later=$(jq -c '.pr = 9' <<<"$delivery")
-  rc=0
-  approved_linear complete PROJ-1 --approved-triage-file "$approval" --approved-delivery "$later" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
-  assert_ne "completion refuses a later delivery" "$rc" 0
-  assert_file_contains "delivery conflict reports its cause" "$TMP_ROOT/err" 'approved-triage-delivery-conflict'
-  live_args=(complete PROJ-1 --approved-triage-file "$approval" --post-merge-at "$merge_at"
-    --approved-delivery "$delivery" --done-when-met 2 --evidence-file "$TMP_ROOT/approved-live-proof")
-  rc=0
-  APPROVED_REFUSE_CREATE=yes approved_linear "${live_args[@]}" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
-  assert_ne "a refused create leaves the numbered write unconfirmed" "$rc" 0
-  sed -n '/^{/p' "$TMP_ROOT/err" | jq -se '
-    map(select(.error == "approved-triage-proof-write-unconfirmed")) | first' >"$TMP_ROOT/approved-retry.json"
-  rc=0
-  APPROVED_ID_UNREAD=yes approved_linear "${live_args[@]}" --approved-proof-retry-file "$TMP_ROOT/approved-retry.json" \
-    >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
-  assert_ne "the exact comment lookup must confirm absence" "$rc" 0
-  assert "no additional comment while the reserved ID is unread" jq -se 'length == 3' "$comments"
-  approved_linear "${live_args[@]}" --approved-proof-retry-file "$TMP_ROOT/approved-retry.json" >/dev/null
-  assert "the absent write reuses the reserved ID and writes one comment" jq -se --slurpfile retry "$TMP_ROOT/approved-retry.json" '
-    length == 4 and .[-1].id == $retry[0].comment_id
-  ' "$comments"
+  assert "neither refusal changes tracker state" jq -se '
+    all(.[]; (.query | contains("issueUpdate") | not))' "$log"
   readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
-  assert "the attributed read recovers the exact proof" jq -e --slurpfile retry "$TMP_ROOT/approved-retry.json" '
-    .records[$retry[0].comment_id] == $retry[0].patch
-  ' <<<"$readback"
+  assert_jq "the later page attests the bound comment" "$readback" '
+    .merged_at == "2026-12-01T10:00:00Z" and (.description | contains("Evidence: tested approved branch"))'
+  approved_linear "${branch_args[@]}" >/dev/null
+  assert "the read and existing proof leave one attributed branch comment" jq -se '
+    [.[] | select(.botActor.id == "proof-app")] | length == 1' "$comments"
+  approved_linear complete PROJ-1 --approved-triage-file "$approval" --done-when-met 2 \
+    --evidence-file "$TMP_ROOT/approved-live-proof" >/dev/null
+  readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
   assert_jq "both approved proof rows survive live reread" "$readback" '
-    .merged_at == "2026-12-01T10:00:00Z" and .delivery.pr == 8 and .proved_boxes == [1,2] and
+    .merged_at == "2026-12-01T10:00:00Z" and
     (.description | contains("Evidence: tested approved branch") and contains("Evidence: observed approved deployment"))'
   assert "mirror completion wire mutations carry state only" jq -se '
     [.[] | select(.query | contains("issueUpdate")) | .variables.input]
-    | length == 3 and .[0] == {stateId:"state-verifying"} and .[-1] == {stateId:"state-done"}' "$log"
+    | . == [{stateId:"state-verifying"}, {stateId:"state-done"}]' "$log"
 fi

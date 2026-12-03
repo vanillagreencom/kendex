@@ -52,8 +52,7 @@ Write the body to `[WORKTREE_PATH]/tmp/pr-body-[ISSUE_ID]-[TIMESTAMP].md` (`git-
 - If the repository's release policy requires a caller search for a change in the diff, include `## Callers` with the `gh search code` queries and their results. Search the organization's code by old names and by the changed values and fields for output or format changes. Record queries that return no matches and name any unread repositories. Kendex's `changelog.d/README.md` § Release standard provides its rule for changes to outputs, file formats, scripts, checks and fields that other repositories read.
 - Under `## Done-when evidence`, write one `N: text` line for each branch-provable Done-when box. `N` is the box's number in section order from 1. The text is its proving artifact at the head.
 - Keep the `## Done-when evidence` section current on every body update. The runtime's close reads it where the lane cannot complete the item.
-- For each approved mirror carried by the delivery, resolve [start.md § Approved Triage checklist](../workflows/start.md#approved-triage-checklist) and number its proofs against its own approval. Under `## Approved Triage evidence`, write one `Approved Triage delivery: [JSON]` line per mirror. Use the compact object `{uuid, ask, answer, digest, repo, pr, head, boxes}`. Take `uuid`, `ask`, `answer` and `digest` from the approval, with `digest` at `.verification.digest`. Take `repo`, `pr` and `head` from the live delivery, with the destination repository's full name, the PR number and the full head commit. Set `boxes` to an object with one numbered string value per proved branch box, or `{}` when the approval has no branch box. Keep the generic evidence section for ordinary items.
-- When creating a pull request, add these records after GitHub assigns its number and before arming. On a body update or a new head, verify each record against the current head and approval. Rebuild numbered proof for each changed approval or delivery.
+- For an approved mirror, resolve [start.md § Approved Triage checklist](../workflows/start.md#approved-triage-checklist) and number the evidence against that approval. Place one `Approved Triage checklist: [JSON]` line outside the evidence section, with the compact object `{uuid, ask, answer, digest: .verification.digest}` from the approval file. Keep the line through every body update. Before arming, follow [Approved mirror delivery](#approved-mirror-delivery).
 - Include each proposed rule once, and do not perform it.
 - Take decision paths only from `decisions search --issue [ISSUE_ID]`.
 - Check each decision path with `test -f [DECISION_FILE_PATH]`, one command per path. Omit a path that fails.
@@ -72,46 +71,24 @@ git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEA
 - Use the same diff and the repository's release policy to determine whether `## Callers` is required. Report a missing section or missing search evidence as a body defect and correct it before posting.
 - A failed read stops the body build: never post a body that went unchecked.
 
-### Create an approved carrier PR
+## Approved mirror delivery
 
-If a new PR carries an approved mirror, send creation through the fleet
-controller. Identify the carrier by its fleet item and use the branch and
-full head from the push already completed by this publication. Write the
-request with `carrier`, `repo`, `branch`, `base`, `head`, `title`, `body` and
-`draft`. Use the checked base, title, body and draft choice of the submit
-step. The controller runs from its base checkout:
+Before arming or merging a pull request or sending a base push, resolve
+[start.md § Approved Triage checklist](../workflows/start.md#approved-triage-checklist)
+for the Linear item and every Linear item the delivery carries, including
+joined and bundled items. Keep an unread approval unresolved. Where an
+approval exists, hold the delivery with `approved-triage-delivery-unverified`
+until its original identity can be verified. A candidate PR body or branch
+cannot establish that identity. PR creation still uses the GitHub command
+in submit-pr.md.
 
-```bash
-.agents/skills/orch/scripts/orch-runtime state create-approved-pr --request [REQUEST_FILE]
-```
-
-The command verifies the pushed head and records the PR returned by this
-create for every approved item on the fleet carrier. Use that PR number
-when publishing the numbered proof records. An unanswered create stays
-held. Reconcile it with the overseer before another publication attempt.
-
-### Bind approved deliveries
-
-For every approved item carried by this pull request, run the following from
-the fleet control host after publishing its proof record and before any ready
-transition, arm or direct merge of this head:
-
-```bash
-.agents/skills/orch/scripts/orch-runtime state approved-pr --item [ITEM] --repo "[OWNER/REPO]" --pr [PR_NUMBER]
-```
-
-The command accepts the original PR from the controller's create result or
-the exact PR already recorded for that item or its fleet carrier. A member
-joined before review can use the controller's existing pin for its carrier. A
-standalone merge's branch and matching proof body do not establish that
-identity. When recovering an older delivery, keep it held until its
-original PR is corroborated.
-
-A hosted lane sends this step through its existing overseer route. Continue
-only when each reply records the live head. A refusal leaves the PR unarmed.
-On a restack, rebuild the records for the replacement head and repeat this
-step on the same pull request. Recording the delivery does not depend on how
-many numbered boxes the body proves.
+For an already merged approved mirror, read the checklist through its
+approved file. Where its attributed proof reads `completion_state: Done`,
+the existing completion call can reconcile the tracker state with
+`--approved-triage-file [APPROVAL_FILE]` and no new proof or delivery time.
+With incomplete or unread proof, leave the item open. If Linear reports an
+acknowledged comment ID with unverified readback, retain that ID for
+reconciliation and leave completion unresolved.
 
 ## Arm auto-merge
 
@@ -119,6 +96,7 @@ Read when [submit-pr.md § 2](../workflows/submit-pr.md#2-push-and-submit) step 
 
 Submit-pr arms as soon as the pull request exists, on every pass through its § 2, for a pull request that will take the queue. The arm reads the merge route of [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 1, and arms nothing where that route takes the pull request past the queue.
 
+- Apply [Approved mirror delivery](#approved-mirror-delivery) before any arm.
 - Arm only through `github.sh pr-merge --auto`. A raw `gh pr merge --auto` is never the arm.
 - **Skip if** `.agents/skills/orch/scripts/orch-env ORCH_MERGE_AUTONOMY auto` prints anything but `auto`.
 - **Skip if** workflow state `pr_order` reads `open-first` or `push-first`. The internal review of the pull request [start-worktree.md](../workflows/start-worktree.md) § 2.1 opened has not returned. The pass after [review-pr.md](../workflows/review-pr.md) § 9 arms it.

@@ -4743,7 +4743,7 @@ esac
             command
         }
 
-        fn approved_mirror(&self, body: &str) -> Value {
+        fn approved_mirror(&self, body: &str) {
             self.linear_item("KEN-9", Some("## Done when\n- [ ] Outside check\n\n**Supersedes**:\n- KEN-2 (at-completion): outside text"));
             let file = self.root.join("items/KEN-9.json");
             let mut issue: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -4756,10 +4756,9 @@ esac
             self.approved_fleet(&approval);
             fs::write(
                 self.root.join("items/KEN-9.proof"),
-                json!({"description":body,"completion_state":"Done","delivery":null}).to_string(),
+                json!({"description":body,"completion_state":"Done"}).to_string(),
             )
             .unwrap();
-            approval
         }
 
         fn approved_fleet(&self, approval: &Value) {
@@ -4848,7 +4847,7 @@ esac
                 "## Completion Summary\n\nThe comparison found the two equal.\n",
             )
             .unwrap();
-            self.proof_tracker()
+            self.tracked()
                 .args(["dev-return", "--text", "write", "--worktree"])
                 .arg(&self.wt)
                 .args(["--issue", key, "--round-id", "r1", "--kind", kind])
@@ -4909,7 +4908,7 @@ esac
             r#"{"op": "accept-result", "round_id": "r1", "outcome": "no-change"}"#,
         );
         let closed = result(
-            &w.proof_tracker()
+            &w.command()
                 .args(["op", "--item", "KEN-9", "--request"])
                 .arg(&request)
                 .output()
@@ -4932,349 +4931,6 @@ esac
     }
 
     #[test]
-    fn approved_no_change_accepts_only_the_bound_receipt_on_a_local_lane() {
-        let w = World::new();
-        let approval = w.approved_mirror(PERMIT);
-        fs::remove_file(agent_runtime::record::fleet_path(&w.state)).unwrap();
-        let stage = w.wt.join("tmp/approved-triage-scope-KEN-9.json");
-        let file = w.wt.join("tmp/approved-triage-checklist-KEN-9.json");
-        fs::write(&stage, approval.to_string()).unwrap();
-        fs::write(&file, approval.to_string()).unwrap();
-        let out = w.no_change("KEN-9", "implement", "not-run", PERMIT, &[]);
-        assert!(out.status.success(), "{}", stderr(&out));
-        let receipt = w.wt.join("tmp/dev-return-KEN-9-r1.json");
-        let candidate: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
-        assert_eq!(candidate["no_change_approval"]["actor"], "fleet-app");
-        let accept = || {
-            w.proof_tracker()
-                .args([
-                    "op",
-                    "--item",
-                    "KEN-9",
-                    "--request-json",
-                    &json!({"op":"accept-result","round_id":"r1","outcome":"no-change",
-                "end":{"from_artifact":receipt}})
-                    .to_string(),
-                ])
-                .output()
-                .unwrap()
-        };
-        let assert_refused = |out: Output| {
-            assert!(
-                !out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-            assert!(
-                stderr(&out).contains("no-change-unverifiable"),
-                "{}",
-                stderr(&out)
-            );
-        };
-        assert_refused(accept());
-        w.approved_fleet(&approval);
-        let mut forged = candidate.clone();
-        forged["no_change_approval"]["actor"] = json!("different-app");
-        fs::write(&receipt, forged.to_string()).unwrap();
-        assert_refused(accept());
-        let mut outside = candidate.clone();
-        outside["no_change"] = json!("Outside check");
-        fs::write(&receipt, outside.to_string()).unwrap();
-        assert_refused(accept());
-        fs::write(&receipt, candidate.to_string()).unwrap();
-        let out = accept();
-        assert!(out.status.success(), "{}", stderr(&out));
-        assert_eq!(result(&out)["report"]["outcome"], "no-change");
-
-        let fleet = agent_runtime::record::fleet_path(&w.state);
-        let mut hosted: Value = serde_json::from_slice(&fs::read(&fleet).unwrap()).unwrap();
-        hosted["lanes"][0]["host"] = json!("fixture-host");
-        fs::write(&fleet, hosted.to_string()).unwrap();
-        for local_record in [true, false] {
-            if !local_record {
-                fs::remove_file(w.item()).unwrap();
-            }
-            let out = accept();
-            assert!(!out.status.success());
-            assert!(
-                stderr(&out).contains("hosted approved no-change acceptance is unavailable"),
-                "{}",
-                stderr(&out)
-            );
-        }
-    }
-
-    #[test]
-    fn a_verified_location_accepts_ordinary_no_change_on_a_synced_item() {
-        let w = World::new();
-        let approval = w.approved_mirror(PERMIT);
-        w.approved_fleet(&json!({"uuid":approval["uuid"], "kind":"location",
-            "line":"Location: src", "comment":"comment-id", "author":"author-id"}));
-        let out = w
-            .proof_tracker()
-            .args([
-                "op",
-                "--item",
-                "KEN-9",
-                "--request-json",
-                r#"{"op":"accept-result","round_id":"r1","outcome":"no-change"}"#,
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", stderr(&out));
-        assert_eq!(result(&out)["report"]["outcome"], "no-change");
-    }
-
-    #[test]
-    fn approved_publication_binds_the_original_pr_before_partial_settlement() {
-        let w = World::new();
-        let body = "## Done when\n- [ ] First branch box\n- [ ] Second branch box";
-        let approval = w.approved_mirror(body);
-        fs::write(
-            w.root.join("items/KEN-9.proof"),
-            json!({"description":body,"completion_state":null,"delivery":null}).to_string(),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(fixtures().join("gh/gh"), w.root.join("gh")).unwrap();
-        let pull = |pr: u64, state: &str, merged: Value| {
-            let record = json!({"uuid":approval["uuid"],"ask":approval["ask"],"answer":approval["answer"],
-                "digest":approval["verification"]["digest"],"repo":"o/r","pr":pr,"head":"b".repeat(40),
-                "boxes":{"1":"observed"}});
-            json!({"number":pr,"state":state,"title":"Test", "body":format!("## Approved Triage evidence\nApproved Triage delivery: {record}\n"),
-                "merged_at":merged,"merge_commit_sha":"c".repeat(40),"author_association":"MEMBER",
-                "head":{"sha":"b".repeat(40),"ref":"ken-9","repo":{"full_name":"o/r","owner":{"login":"o","type":"User"}}},"base":{"ref":"main","sha":"d".repeat(40)},"user":null})
-        };
-        let plant = |first: Value, second: Value| {
-            fs::write(
-                w.root.join("gh.json"),
-                json!({
-                    "repos/o/r/pulls/8":{"body":first},"repos/o/r/pulls/9":{"body":second},
-                    "repos/o/r/git/ref/heads/ken-9":{"body":{"object":{"sha":"b".repeat(40),"type":"commit"}}},
-                    "POST repos/o/r/pulls":{"body":first}
-                })
-                .to_string(),
-            )
-            .unwrap();
-        };
-        let state_pr = |item: &str, pr: &str, settle: bool| {
-            let mut command = w.proof_tracker();
-            command
-                .env("PATH", support::tool_path(&[w.root.as_path()]))
-                .args([
-                    "state",
-                    "approved-pr",
-                    "--item",
-                    item,
-                    "--repo",
-                    "o/r",
-                    "--pr",
-                    pr,
-                ]);
-            if settle {
-                command.arg("--settle");
-            }
-            command.output().unwrap()
-        };
-        let fleet = agent_runtime::record::fleet_path(&w.state);
-        let mut carrier: Value = serde_json::from_slice(&fs::read(&fleet).unwrap()).unwrap();
-        carrier["lanes"][0]["carried"] =
-            json!([{"item":"KEN-10","tracker":"linear","repo":"o/r","at":"2026-12-01T00:00:00Z"}]);
-        let mut joined = carrier["triage_decisions"]["KEN-9"].clone();
-        joined["uuid"] = json!("uuid-KEN-10");
-        joined["launch"]["uuid"] = json!("uuid-KEN-10");
-        joined["launch"]["number"] = json!(10);
-        carrier["triage_decisions"]["KEN-10"] = joined;
-        fs::write(&fleet, carrier.to_string()).unwrap();
-        fs::copy(
-            w.root.join("items/KEN-9.proof"),
-            w.root.join("items/KEN-10.proof"),
-        )
-        .unwrap();
-        plant(pull(8, "open", Value::Null), pull(9, "open", Value::Null));
-        let candidate = state_pr("KEN-9", "9", false);
-        assert!(!candidate.status.success());
-        assert!(stderr(&candidate).contains("original-publication-not-confirmed"));
-
-        let create = w.root.join("create-approved-pr.json");
-        fs::write(
-            &create,
-            json!({"carrier":"KEN-9","repo":"o/r","branch":"ken-9","base":"main",
-            "head":"b".repeat(40),"title":"Test","body":"Checked draft","draft":true})
-            .to_string(),
-        )
-        .unwrap();
-        let created = w
-            .proof_tracker()
-            .env("PATH", support::tool_path(&[w.root.as_path()]))
-            .args(["state", "create-approved-pr", "--request"])
-            .arg(&create)
-            .output()
-            .unwrap();
-        assert!(created.status.success(), "{}", stderr(&created));
-        assert_eq!(result(&created)["delivery"]["pr"], 8);
-
-        assert_eq!(result(&created)["items"], json!(["KEN-10", "KEN-9"]));
-        let recorded: Value = serde_json::from_slice(&fs::read(&fleet).unwrap()).unwrap();
-        for item in ["KEN-9", "KEN-10"] {
-            assert_eq!(recorded["triage_decisions"][item]["delivery_pr"]["pr"], 8);
-        }
-
-        let bound = state_pr("KEN-9", "8", false);
-        assert!(bound.status.success(), "{}", stderr(&bound));
-        assert_eq!(result(&bound)["delivery"]["pr"], 8);
-
-        let mut joined_late = recorded;
-        let mut approval_late = joined_late["triage_decisions"]["KEN-10"].clone();
-        approval_late.as_object_mut().unwrap().remove("delivery_pr");
-        approval_late["uuid"] = json!("uuid-KEN-11");
-        approval_late["launch"]["uuid"] = json!("uuid-KEN-11");
-        approval_late["launch"]["number"] = json!(11);
-        joined_late["lanes"][0]["carried"].as_array_mut().unwrap()
-            .push(json!({"item":"KEN-11","tracker":"linear","repo":"o/r","at":"2026-12-01T00:00:00Z"}));
-        joined_late["triage_decisions"]["KEN-11"] = approval_late;
-        fs::write(&fleet, joined_late.to_string()).unwrap();
-        fs::copy(
-            w.root.join("items/KEN-9.proof"),
-            w.root.join("items/KEN-11.proof"),
-        )
-        .unwrap();
-        let for_join = |number, state, merged| {
-            let mut pr = pull(number, state, merged);
-            let body = pr["body"].as_str().unwrap();
-            let marker = body
-                .lines()
-                .nth(1)
-                .unwrap()
-                .replace("uuid-KEN-9", "uuid-KEN-11");
-            pr["body"] = json!(format!("{body}{marker}\n"));
-            pr
-        };
-        plant(
-            for_join(8, "open", Value::Null),
-            for_join(9, "open", Value::Null),
-        );
-        assert!(!state_pr("KEN-11", "9", false).status.success());
-        let inherited = state_pr("KEN-11", "8", false);
-        assert!(inherited.status.success(), "{}", stderr(&inherited));
-
-        let restacked = |mut pull: Value| {
-            let head = "e".repeat(40);
-            pull["head"]["sha"] = json!(head);
-            pull["body"] = json!(
-                pull["body"]
-                    .as_str()
-                    .unwrap()
-                    .replace(&"b".repeat(40), &head)
-            );
-            pull
-        };
-        plant(
-            restacked(pull(8, "open", Value::Null)),
-            pull(9, "open", Value::Null),
-        );
-        let rebound = state_pr("KEN-9", "8", false);
-        assert!(rebound.status.success(), "{}", stderr(&rebound));
-        assert_eq!(result(&rebound)["delivery"]["head"], "e".repeat(40));
-
-        let later = state_pr("KEN-9", "9", false);
-        assert!(
-            !later.status.success(),
-            "{}",
-            String::from_utf8_lossy(&later.stdout)
-        );
-        plant(
-            restacked(pull(8, "closed", json!("2026-12-01T00:00:00Z"))),
-            pull(9, "closed", json!("2026-12-02T00:00:00Z")),
-        );
-        let refused = state_pr("KEN-9", "9", true);
-        assert_eq!(result(&refused)["status"], "unsettled");
-        let partial = state_pr("KEN-9", "8", true);
-        assert!(partial.status.success(), "{}", stderr(&partial));
-        assert_eq!(
-            result(&partial)["note"],
-            "boxes-unticked cause=approved-triage-proof-incomplete"
-        );
-        let log = fs::read_to_string(w.root.join("linear.log")).unwrap();
-        let writes: Vec<_> = log
-            .lines()
-            .filter(|line| line.starts_with("issues complete "))
-            .collect();
-        assert_eq!(writes.len(), 1, "{log}");
-        assert!(
-            writes[0].contains("--record-evidence-only") && writes[0].contains("\"pr\":8"),
-            "{log}"
-        );
-    }
-
-    #[test]
-    fn original_legacy_lane_delivery_recovers_before_its_first_proof() {
-        let w = World::new();
-        let body = "## Done when\n- [ ] First branch box";
-        let approval = w.approved_mirror(body);
-        fs::write(
-            w.root.join("items/KEN-9.proof"),
-            json!({"description":body,
-            "completion_state":null,"delivery":null,"merged_at":""})
-            .to_string(),
-        )
-        .unwrap();
-        let fleet = agent_runtime::record::fleet_path(&w.state);
-        let mut record: Value = serde_json::from_slice(&fs::read(&fleet).unwrap()).unwrap();
-        record["lanes"][0]["pending_pr"] = json!({"repo":"o/r","pr":8,"head":"b".repeat(40)});
-        fs::write(fleet, record.to_string()).unwrap();
-        let marker = json!({"uuid":approval["uuid"],"ask":approval["ask"],"answer":approval["answer"],
-            "digest":approval["verification"]["digest"]});
-        let pull = |number| {
-            json!({"number":number,"state":"closed","title":"Test",
-            "body":format!("Approved Triage checklist: {marker}\n\n## Done-when evidence\n1: observed\n"),
-            "merged_at":"2026-12-01T00:00:00Z","merge_commit_sha":"c".repeat(40),
-            "author_association":"MEMBER","head":{"sha":"b".repeat(40),"ref":"ken-9","repo":null},
-            "base":{"ref":"main","sha":"d".repeat(40)},"user":null})
-        };
-        fs::write(
-            w.root.join("gh.json"),
-            json!({"repos/o/r/pulls/8":{"body":pull(8)},
-            "repos/o/r/pulls/9":{"body":pull(9)}})
-            .to_string(),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(fixtures().join("gh/gh"), w.root.join("gh")).unwrap();
-        let settle = |pr| {
-            w.proof_tracker()
-                .env("PATH", support::tool_path(&[w.root.as_path()]))
-                .args([
-                    "state",
-                    "approved-pr",
-                    "--item",
-                    "KEN-9",
-                    "--repo",
-                    "o/r",
-                    "--pr",
-                    pr,
-                    "--settle",
-                ])
-                .output()
-                .unwrap()
-        };
-        assert_eq!(result(&settle("9"))["status"], "unsettled");
-        let progress = w.root.join("items/KEN-9.proof");
-        let mut original: Value = serde_json::from_slice(&fs::read(&progress).unwrap()).unwrap();
-        original["merged_at"] = json!("2026-12-02T00:00:00Z");
-        fs::write(&progress, original.to_string()).unwrap();
-        assert_eq!(result(&settle("8"))["status"], "unsettled");
-        original["merged_at"] = json!("");
-        fs::write(&progress, original.to_string()).unwrap();
-        assert_eq!(result(&settle("8"))["status"], "settled");
-        let log = fs::read_to_string(w.root.join("linear.log")).unwrap();
-        let writes: Vec<_> = log
-            .lines()
-            .filter(|line| line.starts_with("issues complete "))
-            .collect();
-        assert_eq!(writes.len(), 1, "{log}");
-        assert!(writes[0].contains("\"pr\":8"), "{log}");
-    }
-
-    #[test]
     fn terminal_close_reads_attributed_proof_and_never_retries_outside_supersession() {
         let w = World::new();
         w.approved_mirror("## Done when\n- [x] Approved check\n  Evidence: observed");
@@ -5282,23 +4938,29 @@ esac
         let mut node: Value = serde_json::from_slice(&fs::read(&issue).unwrap()).unwrap();
         node["issue"]["state"] = json!({"name":"Done","type":"completed"});
         fs::write(issue, node.to_string()).unwrap();
-        let verdict = || {
-            let out = w
-                .proof_tracker()
+        let close_lane = |mode| {
+            w.proof_tracker()
                 .args([
                     "op",
                     "--fleet",
                     "--request-json",
-                    r#"{"op":"close-lane","item":"KEN-9","mode":"terminal-state"}"#,
+                    &json!({"op":"close-lane","item":"KEN-9","mode":mode}).to_string(),
                 ])
                 .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", stderr(&out));
-            result(&out)
+                .unwrap()
         };
-        assert_eq!(verdict()["state"], "completed");
-        fs::write(w.root.join("items/KEN-9.proof"), json!({"description":"## Done when\n- [ ] Approved check","completion_state":"Verifying","delivery":null}).to_string()).unwrap();
-        assert_eq!(verdict()["state"], "open");
+        let complete = close_lane("terminal-state");
+        assert!(complete.status.success(), "{}", stderr(&complete));
+        assert_eq!(result(&complete)["state"], "completed");
+        fs::write(
+            w.root.join("items/KEN-9.proof"),
+            json!({"description":"## Done when\n- [ ] Approved check","completion_state":null})
+                .to_string(),
+        )
+        .unwrap();
+        let held = close_lane("if-terminal");
+        assert!(!held.status.success(), "{held:?}");
+        assert!(stderr(&held).contains("item-open"), "{}", stderr(&held));
         let fleet = agent_runtime::record::fleet_path(&w.state);
         let mut carrier: Value = serde_json::from_slice(&fs::read(&fleet).unwrap()).unwrap();
         carrier["lanes"][0]["carried"] = json!([{"item":"KEN-10","tracker":"linear","repo":"o/r",
@@ -5319,20 +4981,11 @@ esac
         fs::write(
             w.root.join("items/KEN-9.proof"),
             json!({"description":"## Done when\n- [x] Approved check\n  Evidence: observed",
-                "completion_state":"Done","delivery":null})
+                "completion_state":"Done"})
             .to_string(),
         )
         .unwrap();
-        let close = w
-            .proof_tracker()
-            .args([
-                "op",
-                "--fleet",
-                "--request-json",
-                r#"{"op":"close-lane","item":"KEN-9","mode":"if-terminal"}"#,
-            ])
-            .output()
-            .unwrap();
+        let close = close_lane("if-terminal");
         assert!(close.status.success(), "{}", stderr(&close));
         assert_eq!(result(&close)["word"], "closed");
         assert!(

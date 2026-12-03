@@ -1125,23 +1125,6 @@ enum StateOp {
         #[arg(long)]
         item: String,
     },
-    /// Create and pin an approved carrier PR from the controller.
-    CreateApprovedPr {
-        /// JSON with carrier, repo, branch, base, head, title, body and draft.
-        #[arg(long)]
-        request: PathBuf,
-    },
-    /// Bind a published PR before arming it or settle its approved proof after merge.
-    ApprovedPr {
-        #[arg(long)]
-        item: String,
-        #[arg(long)]
-        repo: String,
-        #[arg(long)]
-        pr: u64,
-        #[arg(long)]
-        settle: bool,
-    },
     /// A read-only snapshot with the file's version and revision.
     Inspect {
         #[command(flatten)]
@@ -3508,38 +3491,6 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 },
             )?;
             Ok(serde_json::json!({"item": item, "approval": scope}))
-        }
-        StateOp::CreateApprovedPr { request } => {
-            if confine::confined() {
-                return Err(agent_runtime::Error::refused(
-                    "approved-triage-overseer-required",
-                    &[],
-                )
-                .into());
-            }
-            let bytes = std::fs::read(&request)
-                .map_err(|error| agent_runtime::Error::io("read-request", &request, error))?;
-            let publication = serde_json::from_slice(&bytes)?;
-            ops::boxes::create_publication(&settings, &publication, locking)
-        }
-        StateOp::ApprovedPr {
-            item,
-            repo,
-            pr,
-            settle,
-        } => {
-            if confine::confined() {
-                return Err(agent_runtime::Error::refused(
-                    "approved-triage-overseer-required",
-                    &[("item", &item)],
-                )
-                .into());
-            }
-            if settle {
-                ops::boxes::settle_publication(&settings, &item, &repo, pr)
-            } else {
-                ops::boxes::bind_publication(&settings, &item, &repo, pr, locking)
-            }
         }
         StateOp::Inspect {
             target,

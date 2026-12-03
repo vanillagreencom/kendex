@@ -2,6 +2,10 @@
 
 Run one verification pass over the items in Verifying, from the consumer's base checkout. A scheduler can start an agent session for `/orch verify` with no overseer or lane running. The package supplies no scheduler.
 
+For an approved mirror, apply the already-merged rule in
+[publication.md § Approved mirror delivery](../references/publication.md#approved-mirror-delivery)
+before taking a box, reading lane or deadline event below.
+
 ## 1. Read open checks
 
 ```bash
@@ -24,15 +28,6 @@ Then:
 
 A `verifying-merge-unread` item is one the reconciliation's search found no merge for. Where such an item has no usable watch box lines:
 
-For an approved mirror, read the delivery from its attributed proof through
-[start.md § Approved Triage checklist](start.md#approved-triage-checklist).
-Use that delivery's merge time and revision. If no exact delivery is recorded,
-run the approved merge settlement in [merge-pr.md § 5](merge-pr.md#5-execute-the-merge)
-for the original PR. Use its recorded approval and merge time to corroborate
-a legacy PR, and leave an ambiguous or unread original delivery unresolved.
-
-For other items:
-
 1. Find its linked merged pull requests in their own repositories, with the linked-PR read of [oversee-events.md § Verification](../references/oversee-events.md#verification).
 2. Run the reconciliation again with one `--merged` per pull request:
 
@@ -50,7 +45,6 @@ The verb reads each named pull request's merge from GitHub and judges the item's
 For every item:
 
 - For acceptance and failed checks, apply [SKILL.md § The Cycle](../SKILL.md#the-cycle), The overseer reads results. It governs a scheduled session's reading too.
-- For an approved mirror with an overdue open box, settle any evidence already recorded before the deadline or follow § 2's approved mirror rule. That rule also governs a reading lane that has yet to return.
 - A merged item never returns to In Progress, also after a failed check: never select that state with `linear.sh issues update`.
 - Read the evidence `Where:` names or follow **Reading lanes** when it names that reader. If evidence is missing, apply § 2. Never run `Where:` text as a command line.
 
@@ -68,15 +62,12 @@ On `idle-after-return` or a recovery event for an existing reading lane, take st
 3. Choose a local terminal or provider-backed terminal placement and its account under [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive). Exclude `claude-cloud`. A standalone hosted pass uses the terminal launch in [handoff.md § 2](handoff.md#2-launch). Before launching, confirm the chosen worker can reach the authorized evidence at the named revision and post to the original item from that placement, including under any confinement. Report a blocked launch with the cause if no compatible placement or evidence route is confirmed. Leave the box open without recording a reading result.
 4. Send one `launch-lane` request with the reading lane key as `item` and as the local worktree key where required. For a GitHub item set `repo` to the original item's `OWNER/REPO`. Omit `tracker`. Set `read_only: true` where [the read-only launch contract](../references/lane-directive.md#a-read-only-launch) admits it. Put the original tracker item, box number, `Post-merge:`, `Where:` and `Why after merge:` text, merge revision and deadline in `brief_file`. Copy the check fields as plain text, preserving their values and dropping Markdown code delimiters so evidence paths make no write claims. The brief tells the lane to perform that reading only, use scratch for its output, and leave code, commits, pull requests, and the item's state and checklist to their owners. Tell the lane to post the artifact or its durable link on the original item in the [verification comment](../references/oversee-events.md#verification-comment) form, with `Reading lane: [LANE_KEY]` under `### Box [N]`. If the reading cannot be made, post an unread result with the cause in that form. Use the existing verification comment route for a GitHub item. Report a launch as started only when its effect confirms the worker started.
    - If the lane can make the event under § 2, include the authorized action and target in its brief. Before launch, confirm the worker can perform that action as well as read and report the result. Instruct it to make the event only if the evidence is missing.
-5. Read the result and its artifact on the original item. Close any still-open reading lane through `close-owned-resources` using its reading key and `ended.source` set to the result comment URL, even if the box has since closed. For an open approved box, read when the passing result was first recorded and compare that time to the box's deadline. If the time is unreadable, keep the box open. If the result was recorded after the deadline, keep its evidence and use § 2's reserved ask for this exact approval, delivery, box and deadline. Apply **Completion** only after the ruling authorizes the proof. An on-time result and a proved ordinary box take **Completion** directly. A failed check follows this section's acceptance rules. An inconclusive result follows § 2 at the deadline. Keep a pending reading open even after its deadline passes.
+5. Read the result and its artifact on the original item. Close any still-open reading lane through `close-owned-resources` using its reading key and `ended.source` set to the result comment URL, even if the box has since closed. For open boxes, apply **Completion** to a proved box. A failed check follows this section's acceptance rules. An inconclusive result follows § 2 at the deadline. Keep a pending reading open even after its deadline passes.
 
-### Completion
+**Completion.**
 
-- Post and cite the evidence through [oversee-events.md § Verification](../references/oversee-events.md#verification) steps 1 and 2. Use that reference’s container and parent steps for their closes.
-- For an approved mirror, read [start.md § Approved Triage checklist](start.md#approved-triage-checklist). Use the original attributed delivery's merge time and exact delivery record, including a direct delivery. If it is unread, reconcile the original through [merge-pr.md § 5](merge-pr.md#5-execute-the-merge) before completing. Pass `--approved-triage-file [APPROVAL_FILE] --approved-delivery [DELIVERY_JSON]` on every completion or retirement. Read an unconfirmed proof comment through `linear.sh comments bulk-list [ITEM] --format=safe` with its bound author and preserve the synced description.
-- For an ordinary merged Linear item, read `[MERGED_AT]` from the linked delivery with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [MERGED_PR_URL] --json mergedAt --jq .mergedAt`. A missing time holds completion.
-- Complete a proved box with `.agents/skills/linear/scripts/linear.sh issues complete [ITEM] --post-merge-at [MERGED_AT] --done-when-met [N] --evidence-file [EVIDENCE_FILE]` and the approved flags where required. On `boxes=0`, omit both numbered evidence flags once every checked box carries its proof. Keep the recorded delivery time and approval flags.
-- For a recorded failed check on a Linear item, keep the box open until its repair item is filed. Once filed, write `[N]: [REPAIR_ID] [REASON]` to the evidence file and use `--done-when-failed [N]` in place of `--done-when-met [N]`. Cite the recorded failure in the reason.
+- Complete a proved box, a merged item and a container through the steps of [oversee-events.md § Verification](../references/oversee-events.md#verification): the evidence comment and file, `linear.sh issues complete` with the merge's `--post-merge-at`, `orch-runtime container-close` for a container, and the parent's close.
+- For a recorded failed check on a Linear item, keep the box open until its repair item is filed. Once filed, write `[N]: [REPAIR_ID] [REASON]` to the evidence file and run `.agents/skills/linear/scripts/linear.sh issues complete [ITEM] --post-merge-at [MERGED_AT] --done-when-failed [N] --evidence-file [FILE]`. Cite the recorded failure in the reason.
 - A GitHub item, `[OWNER/REPO]#[N]`, takes that section's GitHub form in their place.
 - Run them from the base checkout, outside any confined lane. In a confined lane `container-close` writes nothing; the overseer's route owns the close.
 
@@ -92,16 +83,6 @@ When an open post-merge box lacks evidence and the authorized reader can produce
 - Record the action, revision, conditions and result in the existing verification comment. Apply § 1's completion or failed-check route to the result. Keep an unread or pending reading open and use the deadline steps below when they apply.
 
 When a box's deadline arrives with no evidence and no proved defect:
-
-**Approved mirror.** Go directly to § 3 for a reserved owner ask. Include the
-approval's UUID, digest, ask and answer IDs, the selected box number, its
-recorded delivery and the expired deadline. Keep the box open until an
-explicit owner reply to that ask. Record the reply with the same binding
-before using a new date or evidence source. At the owner's date or event,
-make the authorized reading using the unchanged numbered criterion and cite
-the ruling in its evidence. A waiver uses the bound answer as its authority
-and takes the approved completion command. Preserve the synced description
-and do not take the rewrite steps below.
 
 - Read the item's comments for an earlier rewrite of this box.
 - A recorded fail is a [verification comment](../references/oversee-events.md#verification-comment) whose `### Box [N]` for this box reads `- **Result**: fail`.
@@ -153,11 +134,9 @@ and do not take the rewrite steps below.
 
 - Select the reader through [communication-modes.md § Owner-only verification](../references/communication-modes.md#owner-only-verification). With no overseer, this pass takes an accessible tool reading and a delegate reading follows the delegate notice route.
 - For an owner-only reading or § 2's ask on a GitHub item, `[OWNER/REPO]#[N]`, use the [GitHub owner ask form in oversee-events.md § Verification](../references/oversee-events.md#github-owner-asks).
-- Read `lane-mail pending --item overseer --to owner`. For an approved missed deadline, reuse only a reserved ask for the exact approval, delivery, box and expired deadline. If the box has an ordinary reading ask, use the mailbox replacement route or send the reserved ask for the deadline under [communication-modes.md § Owner asks](../references/communication-modes.md#owner-asks). Only an explicit owner answer to the reserved ask resolves it.
-- For other readings, reuse a pending ask for the same box or record one under the same owner-ask rule. Name the box, check, source and evidence required.
+- Read `lane-mail pending --item overseer --to owner` for an ask covering the same box. If none exists, record one under [communication-modes.md § Owner asks](../references/communication-modes.md#owner-asks). Name the box, the check, where to run it and the evidence you need.
 - On a later pass without an overseer, run `lane-mail owner-answers --item overseer` to import Linear answers. Read the answer bound to the ask ID in `lane-mail events --item overseer`. Leave the box open if the evidence is still owed.
-- Apply § 2's approved mirror rule to its bound deadline answer. Keep the ask open while its reading or waiver is still owed.
-- Apply § 2 step 3 to other choices. For a reading, record its evidence on the item and complete a passing check under § 1. Close the owner ask once its outcome is recorded.
+- Apply § 2 step 3 to a choice. For a reading, record its evidence on the item and complete a passing check under § 1. Close the owner ask once its outcome is known.
 
 ## 4. Record the pass
 

@@ -220,8 +220,6 @@ A round whose item permits ending it with no change, and whose comparison finds 
 - No `--validate-run-dir` or `--validate-record` is named, and a summary is. The summary is the comparison, which the acceptance posts as the item's Completion Summary.
 - The authoritative work body holds `TEXT`, with runs of whitespace folded. For a mirror take-over this is the fleet-approved body verified against the live Linear UUID. A missing or mismatched expected approval refuses the receipt. For ordinary items the writer reads the description through the Linear CLI's `issues get ID --format=safe` or `gh issue view N --repo R --json body,labels`. A failed tracker read refuses `item-unread`.
 
-An approved mirror's receipt also carries `no_change_approval`, the UUID, ask, answer, checklist digest, verification actor and actor kind. The controller rechecks this binding and the quoted sentence against the trusted fleet approval at acceptance. A hosted receipt is a candidate until that check passes.
-
 The writer proves only that the sentence is the item's. The acceptance in [dev-start.md § 3](../workflows/dev-start.md#3-accept-the-round) judges whether it permits the end.
 
 The check answers `no-change` for a valid receipt. It answers `retry` with reason `head_moved` where the receipt's `commit` is no longer the worktree's HEAD.

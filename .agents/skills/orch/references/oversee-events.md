@@ -1129,6 +1129,9 @@ The merge route stays the lane's (§ Lanes merge their own pull requests).
 
 Each `verifying [ITEM] box=[N] ...` line names an open post-merge box on a merged item, or an unproved box beside a container's "Every child Done or cancelled" box; a container's line has `trigger="outcome"`. `verifying-deadline` prints a box only when its due or overdue key changes; the heartbeat and `orch-runtime reconcile-items` (`result.lines`) print every box.
 
+Approved mirrors take the already-merged rule in
+[publication.md § Approved mirror delivery](publication.md#approved-mirror-delivery).
+
 The watch itself completes a box that reads `met`, with its Evidence line. It comments once on a box that reads `failed` or `inconclusive`.
 
 A GitHub item's line names it `[OWNER/REPO]#[N]`: an open issue the fleet wrote, whose own merged pull request left it open with a post-merge box. One an outside author wrote takes [`verifying-unjudged`](#verifying-unjudged) instead. The watch judges a GitHub item by the same rule and writes on the issue itself. No `linear.sh` tracker read or write runs on it ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)):
@@ -1151,7 +1154,12 @@ For each proved box:
 
 1. Post an evidence comment on the item in the [verification comment](#verification-comment) form.
 2. Write one `N: text` line per proved box to `[EVIDENCE_FILE]` under the checkout's `tmp/`, the text citing the evidence comment. Include an already-ticked box whose Evidence line is missing, citing the comment already posted for it.
-3. For any merged Linear item, including `boxes=0`, follow [verify.md § Completion](../workflows/verify.md#completion) to select its delivery time and complete it.
+3. A merged item:
+   1. Read `[MERGED_AT]` from the item's linked merged pull request with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [MERGED_PR_URL] --json mergedAt --jq .mergedAt`. An absent or unreadable time is a completion failure.
+   2. Then run `.agents/skills/linear/scripts/linear.sh issues complete [ITEM] --post-merge-at [MERGED_AT] --done-when-met [N] --evidence-file [EVIDENCE_FILE]`.
+   3. A merged item's `verifying [ITEM] boxes=0` line completes the same way, with the same pull request's time.
+   4. Leave both evidence flags out only where every checked box already carries its Evidence line.
+   5. For a takeover mirror, use [start.md § Approved Triage checklist](../workflows/start.md#approved-triage-checklist) before reading criteria or completing the item. Write proof with that approval so the synced description stays intact.
 4. A container is due once every child is Done or Canceled.
    1. Its `boxes=0` line runs `env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime container-close [MAIN_REPO_ROOT] [ITEM]`. A container uses no `--post-merge-at`.
    2. Hold a `held [ITEM] [RESET]` answer per the linear skill's `patterns/workflow-actions.md` § Quota Holds.

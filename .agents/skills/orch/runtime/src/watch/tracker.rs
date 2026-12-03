@@ -936,11 +936,19 @@ impl<'a> CloseRead<'a> {
             if node.state.kind.is_empty() {
                 return Err(invalid("terminal-supersessions", "state_type", key));
             }
+            if !dropped(&node.state.kind)
+                && let Some(approval) = boxes::approved_checklist(settings, key)
+                    .map_err(|cause| approval_unread(key, &cause))?
+            {
+                if *item != self.item {
+                    approval
+                        .require_complete(settings, key)
+                        .map_err(|cause| approval_unread(key, &cause))?;
+                }
+                continue;
+            }
             if node.may_owe_supersession()
                 && let Nullable::Present(description) = &node.description
-                && boxes::approved_checklist(settings, key)
-                    .map_err(|cause| approval_unread(key, &cause))?
-                    .is_none()
             {
                 candidates.push((
                     key.as_str(),
@@ -972,12 +980,20 @@ fn approval_unread(item: &str, cause: &str) -> Error {
     )
 }
 
-fn approved_terminal(progress: &boxes::ApprovedProgress) -> TerminalState {
-    if progress.completion_state.as_deref() == Some("Done") {
+fn approved_terminal(settings: &Settings, item: &str) -> Result<Option<TerminalState>> {
+    let Some(approval) =
+        boxes::approved_checklist(settings, item).map_err(|cause| approval_unread(item, &cause))?
+    else {
+        return Ok(None);
+    };
+    let complete = approval
+        .complete(settings, item)
+        .map_err(|cause| approval_unread(item, &cause))?;
+    Ok(Some(if complete {
         TerminalState::Completed
     } else {
         TerminalState::Open
-    }
+    }))
 }
 
 /// One lane's item judged for the close (`close-lane`): its retained pull
@@ -1031,15 +1047,10 @@ pub(crate) fn lane_verdict(
                 "" => Err(VerdictUnread::Cause("no-state-type")),
                 kind if dropped(kind) => Ok(TerminalState::Canceled),
                 "completed" => {
-                    match boxes::approved_progress(read.settings, &node.identifier) {
-                        Ok(Some(progress)) => return Ok(approved_terminal(&progress)),
-                        Ok(None) => {}
-                        Err(cause) => {
-                            return Err(VerdictUnread::Linear(approval_unread(
-                                &node.identifier,
-                                &cause,
-                            )));
-                        }
+                    if let Some(verdict) = approved_terminal(read.settings, &node.identifier)
+                        .map_err(VerdictUnread::Linear)?
+                    {
+                        return Ok(verdict);
                     }
                     if !boxes {
                         return Ok(TerminalState::Completed);
@@ -1433,11 +1444,8 @@ fn read_tracker(
             let state = match node.state.kind.as_str() {
                 kind if dropped(kind) => TerminalState::Canceled,
                 "completed" => {
-                    if let Some(progress) =
-                        boxes::approved_progress(&ctx.settings, &node.identifier)
-                            .map_err(|cause| approval_unread(&node.identifier, &cause))?
-                    {
-                        terminal.insert((*item).to_owned(), approved_terminal(&progress));
+                    if let Some(verdict) = approved_terminal(&ctx.settings, &node.identifier)? {
+                        terminal.insert((*item).to_owned(), verdict);
                         continue;
                     }
                     // Done at merge before the lane's close-out ticked its
@@ -2232,22 +2240,6 @@ pub fn row_kinds() -> [&'static str; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn terminal_close_requires_the_approved_completion_verdict() {
-        for (completion_state, want) in [
-            ("Done", TerminalState::Completed),
-            ("Verifying", TerminalState::Open),
-        ] {
-            let progress: boxes::ApprovedProgress = serde_json::from_value(serde_json::json!({
-                "description": "## Done when\n- [x] Branch proof",
-                "completion_state": completion_state,
-                "delivery": null,
-            }))
-            .unwrap();
-            assert_eq!(approved_terminal(&progress), want);
-        }
-    }
 
     /// The keys `issues bulk-get` reads, as the linear package's
     /// `linear_issue_refs refs` answered each one when run.

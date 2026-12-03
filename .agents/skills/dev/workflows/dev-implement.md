@@ -106,7 +106,7 @@ For a missing planning or research path in a brief, find it by the route the pro
 - If the issue description contradicts a decision, report back with the reference.
 - Optimization work with no `baseline` label takes the label now, before any code change.
 
-**No change needed.** A Linear item whose authoritative work body permits ending with no change, by a sentence such as "if no change is needed, record the comparison and make no commit", takes the no-change route when the comparison that sentence names finds no change needed:
+**No change needed.** A Linear item whose description permits ending with no change, by a sentence such as "if no change is needed, record the comparison and make no commit", takes the no-change route when the comparison that sentence names finds no change needed:
 
 - Make no edit and no commit, and run no check.
 - Write the comparison as § 9.1's summary.
@@ -448,19 +448,13 @@ With every applicable section above complete, write the artifact per [dev SKILL.
 .agents/skills/orch/scripts/orch-runtime dev-return --text write --worktree [WORKTREE_PATH] --kind implement --issue [ARTIFACT_KEY] --round-id [DEV_ROUND_ID] --branch [BRANCH] --commit [HEAD_SHA_AFTER_COMMIT] --validate [pass|no-verdict|handed-over|"FAILING: check1,check2"] [--validate-run-dir [RUN_DIR] | --validate-record [FILE]] [--exception-file [FILE]] [--validate-note [TEXT]] [--label [LABEL]]... [--no-labels] [--qa-label [LABEL]]... [--screenshot [PATH]]... --near-ceiling-base origin/[BASE_BRANCH]
 ```
 
-On § 2.3's no-change route, write this receipt in its place, `[HEAD_SHA]` being the HEAD the round started at and `[ITEM_SENTENCE]` the item's sentence that permits the route, quoted as the authoritative work body holds it:
-
-For a hosted approved mirror, obtain the full approval through the existing
-overseer route in the orch start workflow's Approved Triage checklist section.
-Match its UUID, ask, answer and body to the delegated scope file and match the
-UUID to the live issue. Save the approval object under the worktree at
-`tmp/approved-triage-checklist-[ISSUE_ID].json` for the receipt writer.
+On § 2.3's no-change route, write this receipt in its place, `[HEAD_SHA]` being the HEAD the round started at and `[ITEM_SENTENCE]` the item's sentence that permits the route, quoted as the description holds it:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime dev-return --text write --worktree [WORKTREE_PATH] --kind implement --issue [ARTIFACT_KEY] --round-id [DEV_ROUND_ID] --branch [BRANCH] --commit [HEAD_SHA] --validate not-run --no-change "[ITEM_SENTENCE]" --summary-file tmp/completion-summary-[ISSUE_ID].md [--label [LABEL]]... [--no-labels] --near-ceiling-base origin/[BASE_BRANCH]
 ```
 
-The writer refuses it where the authoritative work body does not hold the sentence, HEAD moved, the tree is dirty or a run is named ([dev-return.md § No-change receipt](../../orch/schemas/dev-return.md#no-change-receipt)). Report a refusal's line in the return; never rewrite the round as a pass.
+The writer refuses it where the item's description does not hold the sentence, HEAD moved, the tree is dirty or a run is named ([dev-return.md § No-change receipt](../../orch/schemas/dev-return.md#no-change-receipt)). Report a refusal's line in the return; never rewrite the round as a pass.
 
 - `[RUN_DIR]` is the `run-dir=` value the validation entry printed.
 - A `pass` needs that run to have passed, a `no-verdict` a run that recorded that result. Omit the flag when validation failed before any run started or when an interrupted run on [validation.md § Foreground route](../references/validation.md#foreground-route) has no completed record.

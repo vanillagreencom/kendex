@@ -1075,62 +1075,6 @@ impl Close<'_> {
         }
         let mut refresh_primary = false;
         let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
-        let mut carried_failures = Vec::new();
-        if let Some((cause, done)) = boxes_cause(
-            ground,
-            named_pr,
-            legacy_running || approved_close || !self.lane.carried.is_empty(),
-            host_absent,
-        ) && (completed
-            || matches!(ground, Ground::Ended("merged"))
-            || (named_pr && landing.cycle.is_some()))
-        {
-            let delivery = match &self.r.delivery {
-                Some(ops::Delivery::Pr { pr, repo }) => Some((*pr, repo.as_deref())),
-                Some(ops::Delivery::Commit { .. }) => None,
-                None => recorded_pr.map(|pr| (pr, None)),
-            };
-            for carried in &self.lane.carried {
-                let item = &carried.item;
-                let settle = || -> std::result::Result<Option<String>, String> {
-                    let Some(approval) = boxes::approved_checklist(self.settings, item)? else {
-                        return Ok(None);
-                    };
-                    if boxes::dropped_item(self.settings, item)? {
-                        return Ok(None);
-                    }
-                    let Some((pr, repo)) = delivery else {
-                        approval.require_complete(self.settings, item)?;
-                        return Ok(None);
-                    };
-                    let repo = repo
-                        .or(self.who.repo.as_deref())
-                        .ok_or_else(|| "repo-missing".to_owned())?;
-                    let merged = boxes::Merged {
-                        repo,
-                        pr,
-                        explicit: named_pr,
-                    };
-                    match boxes::complete(
-                        self.settings,
-                        Path::new("gh"),
-                        item,
-                        &merged,
-                        cause,
-                        done,
-                    ) {
-                        boxes::Completion::Settled(note) => Ok(note),
-                        boxes::Completion::Unsettled { note, .. }
-                        | boxes::Completion::ReportedGap { note, .. } => Err(note),
-                        boxes::Completion::Supersession(retry) => Err(retry.cause),
-                    }
-                };
-                match settle() {
-                    Ok(note) => landing.notes.extend(note),
-                    Err(cause) => carried_failures.push(format!("item={item} {cause}")),
-                }
-            }
-        }
         if let Some((cause, done)) = boxes_cause(
             ground,
             named_pr,
@@ -1183,15 +1127,10 @@ impl Close<'_> {
                     let cause = words
                         .find_map(|w| w.strip_prefix("cause="))
                         .unwrap_or("unread");
-                    let mut fields =
-                        vec![("item", self.item()), ("state", state), ("cause", cause)];
-                    if let Some(comment_id) = note
-                        .split_whitespace()
-                        .find_map(|w| w.strip_prefix("comment_id="))
-                    {
-                        fields.push(("comment_id", comment_id));
-                    }
-                    return Err(refused("boxes-unsettled", &fields));
+                    return Err(refused(
+                        "boxes-unsettled",
+                        &[("item", self.item()), ("state", state), ("cause", cause)],
+                    ));
                 }
             };
             if landing.box_gap.is_some() {
@@ -1199,20 +1138,6 @@ impl Close<'_> {
             }
             if checked {
                 landing.box_check_delivery = delivery;
-            }
-        }
-        if !carried_failures.is_empty() {
-            if disposal.is_some_and(|d| d.of.boxes()) {
-                landing.notes.extend(carried_failures);
-                open = true;
-            } else {
-                return Err(refused(
-                    "boxes-unsettled",
-                    &[
-                        ("item", self.item()),
-                        ("cause", &carried_failures.join("; ")),
-                    ],
-                ));
             }
         }
         if !matches!(ground, Ground::Keep(_))

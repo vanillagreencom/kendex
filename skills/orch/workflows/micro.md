@@ -202,7 +202,7 @@ Under `ORCH_DELIVERY=push-base`, that range's entry takes [base-publication.md](
 - For a quick change, take the directive escape before § 4 would run range validation or enter a restack on a publication refusal.
 - If the direct delivery succeeds, restore the main checkout as below. Report `[PUSHED_SHA]` and `[BASE]` in place of the pull request and merge rows. Skip § 4 and go to § 5.
 
-On the pull-request route, use the three lines below and any `## Callers` section required by [publication.md § PR body](../references/publication.md#pr-body). An approved mirror also takes that section's per-item proof record, checked against the current delivery before arming.
+On the pull-request route, use only the three lines below and any `## Callers` section required by [publication.md § PR body](../references/publication.md#pr-body).
 
 - A directed change has no item to close. Its third line is `Directive [ID]`.
 - A GitHub item's third line takes `Refs` or `Closes`, as [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution) classifies its live body.

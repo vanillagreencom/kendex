@@ -334,9 +334,8 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    `[ALREADY_MERGED]=true` skips to step 2. It keeps the recorded merge decision in the status file and the PR body.
 
-   Before any merge attempt or arm on an open pull request, follow
-   [Bind approved deliveries](../references/publication.md#bind-approved-deliveries)
-   at the head being merged. A replacement head takes this step again.
+   Before the merge attempt or arm, apply
+   [publication.md § Approved mirror delivery](../references/publication.md#approved-mirror-delivery).
 
    **Thread read.** Run § 3.3 on every entry to this step, and on every return from the cycles of [merge-contracts.md](../references/merge-contracts.md). Then read the endpoints:
 
@@ -444,7 +443,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    - Give every development remainder from a cut its own issue.
    - Keep post-merge boxes on `[ISSUE]` in the form the project-management skill's `references/filing.md` § Done when states.
-   - Resolve [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a Linear item. Preserve an approved mirror's synced description and use its approved numbered criteria and verification record.
+   - Resolve [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for the item and each carried or bundled Linear child before completing it. An approved mirror takes the already-merged rule in [publication.md § Approved mirror delivery](../references/publication.md#approved-mirror-delivery) in place of the numbered completion below.
 
    Linear's GitHub integration can set `[ISSUE]` Done when the PR merges.
 
@@ -463,33 +462,15 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    That live UTC timestamp is `[MERGED_AT]`. An absent or unreadable timestamp is a tracker-completion failure.
 
-   For each approved mirror on a pull-request delivery, including each joined
-   mirror this delivery carries, run the tracker-only settlement on the
-   fleet control host:
+   On a pull-request delivery, read the PR body:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime state approved-pr --item [ITEM] --repo "[OWNER/REPO]" --pr [PR_NUMBER] --settle
-   ```
-
-   A hosted lane routes the request through its overseer. Use only this
-   result for the approved item's boxes. Record a `settled` result and
-   retain an `unsettled` result with its item and diagnostic. Partial proof
-   stays recorded while the item remains open. Settle each item independently,
-   including when another carried item is unresolved. A comment ID in the
-   diagnostic identifies the write to reconcile with the bound actor. Preserve
-   that comment. Continue with the ordinary completion below only for ordinary
-   items or a direct delivery.
-
-   On an ordinary pull-request delivery, read the PR body:
-
-   ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --repo "[OWNER/REPO]" --json body --jq .body
+   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json body --jq .body
    ```
 
    Write `[EVIDENCE_FILE]` under the checkout's `tmp/`: one `N: text` line per selected box, the text citing the recorded proof.
 
-   - On an ordinary pull-request delivery, take `[MET_BOXES]` and lines from `## Done-when evidence`.
-   - For an approved mirror on a direct delivery, verify the item and approval binding on the proof against the published head. Keep mismatched proof unresolved.
+   - On a pull-request delivery, take `[MET_BOXES]` and those lines from the body's `## Done-when evidence` section.
    - A direct delivery ([base-publication.md](base-publication.md)) creates no pull request and reads no body.
    - Include an already-ticked box whose Evidence line needs adding, from the attached evidence file that holds its proof.
    - Select `[MET_BOXES]` under the acceptance rule. Write `all` only where that rule accepts every box. Otherwise list the box numbers in section order from 1, comma-separated.
@@ -500,9 +481,6 @@ Use `-C` and absolute paths, never `cd &&` chains.
    [MAIN_REPO_ROOT]/.agents/skills/linear/scripts/linear.sh issues complete [ISSUE] --post-merge-at [MERGED_AT] --done-when-met [MET_BOXES] --evidence-file [EVIDENCE_FILE]
    ```
 
-   For an approved direct delivery, add `--approved-triage-file [APPROVAL_FILE]` and `--approved-delivery [JSON]` from the [pinned publication receipt](base-publication.md#61-linear), including when the evidence flags are omitted.
-
-   - A proof readback refusal names the comment ID. Reconcile that comment on the same item with the bound verification actor, then repeat the same completion call. Preserve the committed comment.
    - Hold a rate-limited completion under the linear skill's `patterns/workflow-actions.md` § Quota Holds. Never record it as a failed step.
    - A required supersession that fails stays a tracker-completion failure after Done.
      - Keep the transition and its structured `supersession-incomplete` diagnostic.

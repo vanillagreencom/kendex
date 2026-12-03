@@ -1353,25 +1353,18 @@ fn near_ceiling(r: &WriteReturn) -> (Value, Value) {
     }
 }
 
+pub(super) fn approved_scope_expected(worktree: &Path, issue: &str) -> bool {
+    !matches!(
+        fs::metadata(worktree.join(format!("tmp/approved-triage-scope-{issue}.json"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// The worker quotes the item's sentence; the item's live description,
 /// read as the launch gate reads it, proves the sentence is the item's.
 /// Whether it permits the end is the acceptance's judgement, never the
 /// worker's. `Some` is the quoted sentence, which the receipt records.
-struct NoChange<'a> {
-    clause: &'a str,
-    approval: Option<super::boxes::ApprovalBinding>,
-}
-
-fn holds_clause(body: &str, clause: &str) -> bool {
-    let folded = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    !clause.trim().is_empty() && folded(body).contains(&folded(clause))
-}
-
-fn no_change<'a>(
-    settings: &Settings,
-    r: &'a WriteReturn,
-    commit: &str,
-) -> Result<Option<NoChange<'a>>> {
+fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Result<Option<&'a str>> {
     let clause = match (r.validate.as_str(), r.no_change.as_deref()) {
         ("not-run", Some(clause)) if nonempty(clause) => clause,
         ("not-run", _) => return Err(refuse("required", "no-change")),
@@ -1459,26 +1452,7 @@ fn no_change<'a>(
     } else {
         None
     };
-    let hosted;
-    let approved = match approved.as_ref() {
-        None if linear => {
-            let scope_path = worktree.join(format!("tmp/approved-triage-scope-{issue}.json"));
-            let scope = match fs::read(&scope_path) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == ErrorKind::NotFound => None,
-                Err(error) => return Err(refuse("no-change-unverifiable", error.to_string())),
-            };
-            if let Some(scope) = scope {
-                let evidence = worktree.join(format!("tmp/approved-triage-checklist-{issue}.json"));
-                hosted = hosted_approval(&scope, &evidence)?;
-                Some(&hosted)
-            } else {
-                None
-            }
-        }
-        approval => approval,
-    };
-    let body = match approved {
+    let body = match approved.as_ref() {
         Some(approved) if item.uuid.as_deref() == Some(approved.uuid.as_str()) => &approved.body,
         Some(_) => {
             return Err(refuse(
@@ -1486,117 +1460,19 @@ fn no_change<'a>(
                 "approved Triage UUID changed",
             ));
         }
+        None if linear && approved_scope_expected(worktree, issue) => {
+            return Err(refuse(
+                "no-change-unverifiable",
+                "approved Triage fleet binding unread",
+            ));
+        }
         None => &item.body,
     };
-    if let Some(approved) = approved {
-        approved
-            .read(settings, issue)
-            .map_err(|cause| refuse("no-change-unverifiable", cause))?;
-    }
-    if !holds_clause(body, clause) {
+    let folded = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !folded(body).contains(&folded(clause)) {
         return Err(refuse("no-change-unpermitted", format!("item={issue}")));
     }
-    Ok(Some(NoChange {
-        clause,
-        approval: approved.map(super::boxes::ApprovedChecklist::binding),
-    }))
-}
-
-pub(super) fn verify_approved_no_change(
-    settings: &Settings,
-    item: &str,
-    round: &str,
-    receipt: Option<&Path>,
-) -> Result<()> {
-    let unread = |cause: &str| refuse("no-change-unverifiable", cause);
-    use super::boxes::TriageLaunch;
-
-    let (launch, hosted) =
-        super::boxes::launch_context(settings, item, true).map_err(|cause| unread(&cause))?;
-    let approval = match launch {
-        TriageLaunch::Approved(approval) => approval,
-        TriageLaunch::Ordinary => return Ok(()),
-        TriageLaunch::Unrecorded => {
-            if super::boxes::synced_mirror(settings, item).map_err(|cause| unread(&cause))? {
-                return Err(unread("trusted approval is absent"));
-            }
-            return Ok(());
-        }
-    };
-    if hosted {
-        return Err(unread(
-            "hosted approved no-change acceptance is unavailable",
-        ));
-    }
-    if agent_runtime::confine::confined() {
-        return Err(unread("approved acceptance belongs to the overseer"));
-    }
-    let file = receipt.ok_or_else(|| unread("approved receipt is required"))?;
-    let candidate = json_file(file, "no-change-unverifiable")?;
-    if candidate["issue"] != item
-        || candidate["round_id"] != round
-        || candidate["validate"] != "not-run"
-        || !scalars(&candidate)
-        || candidate["no_change_approval"] != serde_json::to_value(approval.binding())?
-        || !candidate["no_change"]
-            .as_str()
-            .is_some_and(|clause| holds_clause(&approval.body, clause))
-    {
-        return Err(unread("approved receipt binding changed"));
-    }
-    approval
-        .read(settings, item)
-        .map_err(|cause| unread(&cause))?;
-    Ok(())
-}
-
-fn hosted_approval(scope: &[u8], file: &Path) -> Result<super::boxes::ApprovedChecklist> {
-    let unread = |cause: String| {
-        refuse(
-            "no-change-unverifiable",
-            format!("approved Triage fleet binding: {cause}"),
-        )
-    };
-    let scope: Value = serde_json::from_slice(scope).map_err(|e| unread(e.to_string()))?;
-    let bytes = fs::read(file).map_err(|e| unread(e.to_string()))?;
-    let approval: super::boxes::ApprovedChecklist =
-        serde_json::from_slice(&bytes).map_err(|e| unread(e.to_string()))?;
-    if !approval.matches_launch(&scope) {
-        return Err(unread("launch scope changed".to_owned()));
-    }
-    Ok(approval)
-}
-
-#[cfg(test)]
-#[test]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "write recovered approval files in an isolated receipt fixture"
-)]
-fn hosted_no_change_uses_the_approval_that_matches_its_launch() {
-    let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("approval.json");
-    let scope = json!({
-        "uuid": "live-uuid", "ask": "owner-ask", "answer": "owner-answer",
-        "body": "If no change is needed, record the comparison and make no commit."
-    });
-    let mut approval = scope.clone();
-    approval["repo"] = json!("owner/repo");
-    approval["number"] = json!(17);
-    approval["verification"] =
-        json!({"kind": "bot", "actor": "fleet-app", "digest": "a".repeat(64)});
-    fs::write(&file, serde_json::to_vec(&approval).unwrap()).unwrap();
-    let launch = serde_json::to_vec(&scope).unwrap();
-    assert_eq!(
-        hosted_approval(&launch, &file).unwrap().body,
-        scope["body"].as_str().unwrap()
-    );
-    approval["body"] = json!("Use the outside checklist.");
-    fs::write(&file, serde_json::to_vec(&approval).unwrap()).unwrap();
-    assert_eq!(
-        hosted_approval(&launch, &file).err().unwrap().key(),
-        "no-change-unverifiable"
-    );
+    Ok(Some(clause))
 }
 
 /// A group that is not the last passes its committed work and its item
@@ -1856,11 +1732,8 @@ pub fn write(settings: &Settings, r: &WriteReturn) -> Result<Answer> {
     if !screenshots.is_empty() {
         record["screenshots"] = json!(screenshots);
     }
-    if let Some(no_change) = no_change {
-        record["no_change"] = json!(no_change.clause);
-        if let Some(binding) = no_change.approval {
-            record["no_change_approval"] = json!(binding);
-        }
+    if let Some(clause) = no_change {
+        record["no_change"] = json!(clause);
     }
     if let Some(exception) = &exception {
         record["exception"] = serde_json::to_value(exception)?;

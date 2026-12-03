@@ -90,25 +90,27 @@ pub fn accept(
     env: &Env,
     locking: Locking,
 ) -> Result<Applied> {
-    if r.outcome == StageOutcome::NoChange
-        && r.run_dir.is_none()
-        && let Some(item) = state::item_of(path)
-        && item.split_once('-').is_some_and(|(team, n)| {
-            team.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
-                && team
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                && !n.is_empty()
-                && n.bytes().all(|b| b.is_ascii_digit())
-        })
-    {
-        super::artifact::verify_approved_no_change(
-            settings,
-            item,
-            &r.round_id,
-            r.end.as_ref().map(|end| end.from_artifact.as_path()),
-        )?;
-    }
+    let linear = state::item_of(path).filter(|item| {
+        r.outcome == StageOutcome::NoChange
+            && r.run_dir.is_none()
+            && crate::watch::tracker::linear_identifier(item)
+    });
+    let no_change_held = |item: &str, cause: &str| {
+        agent_runtime::Error::refused(
+            "no-change-unverifiable",
+            &[("item", item), ("cause", cause)],
+        )
+    };
+    let unbound = if let Some(item) = linear {
+        let (approved, hosted) = super::boxes::no_change_approval(settings, item)
+            .map_err(|cause| no_change_held(item, &cause))?;
+        if hosted {
+            return Err(no_change_held(item, "hosted-approved-no-change-unavailable").into());
+        }
+        (!approved).then_some(item)
+    } else {
+        None
+    };
     let issue = completed_issue(path, r, settings)?;
     let mut applied = super::apply_request(
         path,
@@ -118,6 +120,15 @@ pub fn accept(
         None,
         &|| {},
         |doc| {
+            if let Some(item) = unbound {
+                let worktree = doc
+                    .get("worktree")
+                    .and_then(Value::as_str)
+                    .map_or(settings.roots.project.as_path(), Path::new);
+                if super::artifact::approved_scope_expected(worktree, item) {
+                    return Err(no_change_held(item, "approved-triage-fleet-binding-unread").into());
+                }
+            }
             let verified = if let Some(stage) = super::item::checkpoint_stage(path, doc, r)? {
                 let base = stage
                     .checkpoint_base
