@@ -3758,11 +3758,10 @@ fn a_merged_item_in_the_teams_renamed_verification_state_closes_with_no_box_work
 /// A merged hosted lane whose clone left its host closes all the same: the
 /// shipped provider over a host holding no clone refuses `status` and
 /// `stop` `<verb>-unowned` with status 75 and answers its `close`
-/// `closed=absent`, its own word that no sandbox stands, so no `list` is
-/// asked; the close skips
-/// the stop it cannot make, ends the lane `done` with that line, and the
-/// item's files leave once the archive under the configured root holds
-/// them.
+/// `closed=absent`, its own word that no sandbox stands. The close checks
+/// the close-out receipt and the worktree's absence, reports the skipped
+/// stop, and archives the item's files before removing them. No `list` is
+/// asked.
 #[test]
 fn a_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_archived_and_removed() {
     let archive_root = tempfile::tempdir().unwrap();
@@ -3820,6 +3819,13 @@ fn a_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_archived_and_
                 "cat --item KEN-1 {}/tmp/items/KEN-1/workflow-state-KEN-1.json",
                 fleet.host().worktree().display()
             ),
+            "touch --item KEN-1".to_owned(),
+            format!(
+                "cat --item KEN-1 {}/tmp/items/KEN-1/close-out.json",
+                fleet.host().worktree().display()
+            ),
+            "touch --item KEN-1".to_owned(),
+            format!("cat --item KEN-1 {}", fleet.host().worktree().display()),
             "touch --item KEN-1".to_owned(),
             "stop --item KEN-1 --harness claude".to_owned(),
             "close --item KEN-1 --merged".to_owned(),
@@ -3966,6 +3972,28 @@ fn a_hosted_lane_whose_merge_landed_and_worktree_left_ends_with_its_items_files_
     assert_eq!(row["disposition"], "ended", "{row}");
 }
 
+fn remove_verified_hosted_item_state(
+    fleet: &Fleet,
+    state_dir: &Path,
+    merged: Option<&str>,
+    attempt: Option<&str>,
+) -> Value {
+    let mut command = isolated();
+    if let Some(attempt) = attempt {
+        command.env("KENDEX_LANE_ATTEMPT", attempt);
+    }
+    command
+        .current_dir(fleet.state_dir())
+        .env("ORCH_ARCHIVE_ROOT", "")
+        .arg("--state-dir")
+        .arg(state_dir)
+        .args(["state", "remove", "--item", "KEN-1"]);
+    if let Some(merged) = merged {
+        command.args(["--merged", merged]);
+    }
+    reply(&command.output().unwrap())
+}
+
 /// A merged hosted lane whose worktree stands is done once its item's
 /// close-out removed the item's live record from the clone the worktree's
 /// `.git` names, both read on the provider's disk: with the record
@@ -3978,24 +4006,24 @@ fn a_hosted_lane_whose_merge_landed_and_worktree_left_ends_with_its_items_files_
 #[test]
 fn a_merged_hosted_lane_whose_worktree_stands_is_done_once_its_items_record_left_the_clone() {
     const RECORD: &str = "/w/clone/tmp/items/KEN-1/workflow-state-KEN-1.json";
-    for (case, standing, cat_status, refused) in [
-        ("record standing", true, None, Some(("pane-missing", None))),
+    for (case, close_out, cat_status, refused) in [
+        ("record standing", false, None, Some(("pane-missing", None))),
         (
             "record unreadable",
-            true,
+            false,
             Some("1"),
             Some(("worktree-read-failed", Some("cat exit=1"))),
         ),
         (
             "record read capped",
-            true,
+            false,
             Some("held"),
             Some((
                 "host-busy",
                 Some("cat host-busy count=1 cap=1 verb=cat item=KEN-1"),
             )),
         ),
-        ("record removed", false, None, None),
+        ("record removed", true, None, None),
     ] {
         let mut fleet = Fleet::hosted(4);
         let disk = fleet.state_dir().join("provider-disk");
@@ -4006,10 +4034,18 @@ fn a_merged_hosted_lane_whose_worktree_stands_is_done_once_its_items_record_left
             "gitdir: /w/clone/.git/worktrees/ken-1\n",
         )
         .unwrap();
-        if standing {
-            let record = disk.join(RECORD.trim_start_matches('/'));
-            std::fs::create_dir_all(record.parent().unwrap()).unwrap();
-            std::fs::write(&record, "{}").unwrap();
+        let record = disk.join(RECORD.trim_start_matches('/'));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        if close_out {
+            git_checkout(fleet.state_dir());
+            let removed = remove_verified_hosted_item_state(
+                &fleet,
+                &disk.join("w/clone/tmp"),
+                Some("o/r#7"),
+                Some(OUTGOING_ATTEMPT),
+            );
+            assert_eq!(removed["ok"], true, "{case}: {removed}");
         }
         match cat_status {
             Some("held") => {
@@ -4022,7 +4058,9 @@ fn a_merged_hosted_lane_whose_worktree_stands_is_done_once_its_items_record_left
             }
             None => {}
         }
-        fleet.write_lanes(vec![hosted_lane("KEN-1")]);
+        let mut lane = hosted_lane("KEN-1");
+        lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+        fleet.write_lanes(vec![lane]);
         fleet.plant_tracker("KEN-1", "started");
         let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
         let calls = fleet.provider_calls();
@@ -4096,7 +4134,16 @@ fn a_merged_hosted_lane_in_verifying_closes_once_after_its_close_out() {
     let mut remove = isolated();
     remove
         .args(["--state-dir", &worktree.join("tmp").display().to_string()])
-        .args(["state", "remove", "--item", "KEN-1", "--archive"])
+        .env("KENDEX_LANE_ATTEMPT", OUTGOING_ATTEMPT)
+        .args([
+            "state",
+            "remove",
+            "--item",
+            "KEN-1",
+            "--merged",
+            "o/r#7",
+            "--archive",
+        ])
         .arg(worktree.join("tmp"))
         .current_dir(fleet.state_dir());
     for (name, value) in &fleet.env {
@@ -4111,7 +4158,9 @@ fn a_merged_hosted_lane_in_verifying_closes_once_after_its_close_out() {
     assert!(std::fs::symlink_metadata(&lock).is_ok(), "the lock stays");
 
     fleet.answer("LIST", "o/r/KEN-1\tstarted\t-\tlane.example");
-    fleet.write_lanes(vec![hosted_lane("KEN-1")]);
+    let mut lane = hosted_lane("KEN-1");
+    lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+    fleet.write_lanes(vec![lane]);
     fleet.plant_tracker("KEN-1", "started");
     let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
     assert_eq!(answer["result"]["word"], "closed", "{answer}");
@@ -4451,6 +4500,14 @@ fn a_cloud_close_ends_the_record_keeps_the_session_and_writes_its_close_row() {
     })]);
     fleet.plant_tracker("KEN-1", "completed");
     let item_state = plant(fleet.state_dir(), "items/KEN-1/workflow-state-KEN-1.json");
+    let refused = fleet.close(json!({"op": "close-lane", "item": "KEN-1", "require_merge": true}));
+    assert_eq!(
+        refused["refusal"]["key"], "merge-proof-missing",
+        "{refused}"
+    );
+    assert_eq!(fleet.lane("KEN-1")["status"], "running");
+    assert!(item_state.exists());
+
     let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
     let result = &answer["result"];
     assert_eq!(result["word"], "closed", "{answer}");
@@ -6686,6 +6743,113 @@ fn a_windowed_copilot_lane_is_typed_exit_before_its_provider_stop() {
     );
 }
 
+/// A terminal close can exit the window before the provider answers its stop.
+/// Fresh merge proof on retry keeps that stop owed until the provider runs it.
+#[test]
+fn a_held_terminal_copilot_close_keeps_its_owed_stop_after_merge_proof() {
+    let (fleet, _server) = copilot_window();
+    let _harness = fleet.host().lead("KEN-1", "copilot");
+    fleet.plant_tracker("KEN-1", "completed");
+    let mut lane = fleet.lane("KEN-1");
+    lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+    fleet.write_lanes(vec![lane]);
+
+    let provider = PathBuf::from(fleet.host().provider());
+    let original = provider.with_extension("real");
+    let stop_once = provider.with_extension("stop-once");
+    let close_once = provider.with_extension("close-once");
+    let capabilities_once = provider.with_extension("capabilities-once");
+    std::fs::rename(&provider, &original).unwrap();
+    std::fs::write(&stop_once, "").unwrap();
+    write_executable(
+        &provider,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  stop) fault='{}';;\n  close) fault='{}';;\n  capabilities) fault='{}';;\n  *) fault=;;\nesac\nif [ -n \"$fault\" ] && [ -e \"$fault\" ]; then\n  rm -f \"$fault\"\n  printf '%s\\n' \"provider-$1-refused item=KEN-1\" >&2\n  exit 1\nfi\nexec '{}' \"$@\"\n",
+            stop_once.display(),
+            close_once.display(),
+            capabilities_once.display(),
+            original.display()
+        ),
+    );
+    let state = fleet.host().clone_of("KEN-1").join("tmp");
+    let record = support::item_record(&state, "KEN-1");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, "{}\n").unwrap();
+
+    let held = fleet.close(json!({"op":"close-lane","item":"KEN-1"}));
+    assert_eq!(held["result"]["word"], "unconfirmed", "{held}");
+    assert_eq!(
+        held["result"]["observation"]["host_stop"], "stop-failed",
+        "{held}"
+    );
+    assert!(fleet.host().worktree().is_dir());
+
+    let merged = json!({"op":"close-lane","item":"KEN-1","require_merge":true});
+    let before = fleet.host().calls().len();
+    let refused = fleet.close(merged.clone());
+    assert_eq!(
+        refused["refusal"]["key"], "merge-proof-missing",
+        "{refused}"
+    );
+    assert!(fleet.host().calls()[before..].iter().all(|call| {
+        !call.contains(" stop --item KEN-1") && !call.contains(" close --item KEN-1")
+    }));
+
+    let removed =
+        remove_verified_hosted_item_state(&fleet, &state, Some("o/r#7"), Some(OUTGOING_ATTEMPT));
+    assert_eq!(removed["ok"], true, "{removed}");
+
+    std::fs::write(&stop_once, "").unwrap();
+    let bound = fleet.close(merged.clone());
+    let intent = &bound["result"]["effect"]["report"]["intent"];
+    assert_eq!(intent["close_attempt"]["stop_host"], true, "{bound}");
+    assert_eq!(intent["observation"]["host_stop"], "stop-failed", "{bound}");
+
+    let before = fleet.host().calls().len();
+    std::fs::write(&capabilities_once, "").unwrap();
+    let unread = reply(&fleet.op(&terminal_close("KEN-1")));
+    let intent = &unread["result"]["effect"]["report"]["intent"];
+    assert_eq!(intent["outcome"], "unconfirmed", "{unread}");
+    assert_eq!(
+        intent["observation"]["host_close"], "capabilities-unread",
+        "{unread}"
+    );
+    assert!(fleet.host().calls()[before..].iter().all(|call| {
+        !call.contains(" stop --item KEN-1") && !call.contains(" close --item KEN-1")
+    }));
+
+    let before = fleet.host().calls().len();
+    std::fs::write(&close_once, "").unwrap();
+    let pending = fleet.close(merged.clone());
+    assert_eq!(pending["result"]["word"], "unconfirmed", "{pending}");
+    let stopped = &pending["result"]["observation"]["host_stop"];
+    assert_eq!(stopped, "stopped processes=1", "{pending}");
+
+    let closed = fleet.close(merged);
+    assert_eq!(&closed["result"]["observation"]["host_stop"], stopped);
+    let calls = fleet.host().calls();
+    assert_eq!(
+        calls[before..]
+            .iter()
+            .filter(|line| line.contains(" stop --item KEN-1 --harness copilot"))
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    let stop = calls[before..]
+        .iter()
+        .position(|line| line.contains(" stop --item KEN-1 --harness copilot"))
+        .unwrap_or_else(|| {
+            panic!("merge-proof retry skipped the owed provider stop: {closed}, {calls:?}")
+        });
+    let close = calls[before..]
+        .iter()
+        .position(|line| line.contains(" close --item KEN-1"))
+        .unwrap_or_else(|| panic!("provider close is owed after stop: {closed}, {calls:?}"));
+    assert!(stop < close, "{calls:?}");
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+}
+
 /// The keep of a hosted Copilot lane in its window, on a host that holds no
 /// lane of the item: its provider's stop, asked after the exit, answers 75
 /// `stop-unowned`, so the close stands `unconfirmed` and says why, with the
@@ -8493,11 +8657,12 @@ fn a_rejected_tracker_comment_does_not_report_posted_on_a_confirmed_close() {
 /// intent and fleet log, with the comment explicitly unattempted.
 #[test]
 fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
-    for (delivery_on_repeat, restore_history, restore_update) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (delivery_on_repeat, restore_history, restore_update, bind_attempt) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, true, false, true),
     ] {
         let recover = restore_history || restore_update;
         let body = if recover {
@@ -8524,10 +8689,16 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         fleet.answer("CLOSE_STATUS", "1");
         let mut lane = fleet.lane("KEN-1");
         lane.as_object_mut().unwrap().remove("cycle");
+        if bind_attempt {
+            lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+        }
         fleet.write_lanes(vec![lane]);
         let bare = json!({"op": "close-lane", "item": "KEN-1"});
         let mut request = bare.clone();
         request["delivery"] = json!({"pr": {"pr": 7}});
+        if bind_attempt {
+            request["require_merge"] = json!(true);
+        }
         let mut initial = if delivery_on_repeat {
             bare.clone()
         } else {
@@ -8545,6 +8716,7 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
             "{first}"
         );
         let first_intent = &first["result"]["effect"]["report"]["intent"];
+        assert_eq!(first_intent["close_attempt"].is_object(), bind_attempt);
         let held = if delivery_on_repeat {
             assert!(first_intent["box_gap"].is_null(), "{first}");
             let repeat = fleet.close(request.clone());
@@ -8582,6 +8754,32 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         }
         let confirmed_gap = if recover {
             std::fs::write(&issue_file, initial_issue.to_string()).unwrap();
+            if bind_attempt {
+                let gh = fleet.state_dir().join("bin/gh.json");
+                let mut pulls: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&gh).unwrap()).unwrap();
+                let mut competing = pulls["repos/o/r/pulls/7"].clone();
+                competing["body"]["number"] = json!(8);
+                pulls["repos/o/r/pulls/8"] = competing;
+
+                let mut other = request.clone();
+                other["delivery"] = json!({"pr": {"repo": "o/r", "pr": 8}});
+                for timeline_available in [false, true] {
+                    if timeline_available {
+                        let mut timeline = pulls["graphql number=7 cursor="].clone();
+                        timeline["body"]["data"]["repository"]["pullRequest"]["number"] = json!(8);
+                        pulls["graphql number=8 cursor="] = timeline;
+                    }
+                    std::fs::write(&gh, pulls.to_string()).unwrap();
+
+                    let refused = fleet.close(other.clone());
+                    assert_eq!(
+                        refused["refusal"]["key"], "merge-delivery-mismatch",
+                        "{refused}"
+                    );
+                    assert!(fleet.sent("issueUpdate").is_empty());
+                }
+            }
             let rechecked = fleet.close(request.clone());
             assert_eq!(rechecked["result"]["word"], "unconfirmed", "{rechecked}");
             let renewed = &rechecked["result"]["effect"]["report"]["intent"];
@@ -8986,6 +9184,15 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         let answer = fleet.close(request);
         assert_eq!(answer["result"]["word"], "closed", "{case}: {answer}");
         assert_eq!(fleet.sent("commentCreate").len(), 1, "{case}: {answer}");
+        assert_eq!(
+            fleet
+                .provider_calls()
+                .iter()
+                .filter(|call| call.starts_with("stop "))
+                .count(),
+            1,
+            "{case}: the held close already has its stop receipt"
+        );
     }
 }
 
@@ -9163,19 +9370,264 @@ fn a_close_preserves_a_failed_tracker_read_before_box_repair() {
 /// its screen reads: on a provider that captures its own pane drawn at the
 /// harness's working hint, or failing its capture, the lane ends on its
 /// merge (`disposition: ended`, item files kept on its open item) with its
-/// harness stopped through the provider; with its item's record standing in
-/// the clone the same screen refuses `lane-live state=working` and stops
-/// nothing.
+/// harness stopped through the provider. While the state stands or before
+/// its first write, the same screen refuses and the sandbox remains.
+const OUTGOING_ATTEMPT: &str = "launch-session:KEN-1:1769700000-1-old";
+const REPLACEMENT_ATTEMPT: &str = "launch-session:KEN-1:1769700000-2-new";
+
+fn recovered_pull(number: u64, branch: &str, owner: &str) -> Value {
+    json!({"body": {
+        "number": number, "state": "closed", "title": "fix: improve behavior", "body": "",
+        "merged_at": "2026-01-29T16:20:00Z", "merge_commit_sha": "m1",
+        "head": {"sha": "h2", "ref": branch, "repo": {"full_name": format!("{owner}/r"), "owner":{"login": owner, "type": "User"}}},
+        "base": {"sha": "b1", "ref": "main"}, "user": null, "author_association": "OWNER",
+    }})
+}
+
 #[test]
 fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_reads() {
     const RECORD: &str = "/w/clone/tmp/items/KEN-1/workflow-state-KEN-1.json";
+    const SAVED: &str = "/w/clone/tmp/cycle-state/workflow-state-pr-7.json";
+    #[derive(Clone, Copy)]
+    enum CloseOut {
+        Absent,
+        Live,
+        Receipt,
+        UnnamedReceipt,
+        WrongReceipt(&'static str),
+        OutgoingReceipt(&'static str),
+        Saved(&'static str),
+    }
+    enum Merge {
+        CurrentCycle,
+        PriorCycle,
+        CurrentPr(&'static str),
+        MissingRepo,
+        PriorPr,
+        OrdinaryExit,
+        LegacyNamed {
+            exited: bool,
+        },
+        Moved {
+            terminal: bool,
+        },
+        Recovery {
+            phase: &'static str,
+            original: Option<(&'static str, u64)>,
+            exited: bool,
+        },
+    }
+    use CloseOut::*;
+    use Merge::*;
     let working = "❯ do the thing\n✻ Working… (esc to interrupt)\n";
-    for (case, capture_fails, standing) in [
-        ("working, its record standing", false, true),
-        ("working, its record left", false, false),
-        ("its capture failing, its record left", true, false),
+    let phase = "2026-01-29T15:00:00Z";
+    let replacement = "2026-01-29T16:30:00Z";
+    let recovery = |phase, original, exited| Recovery {
+        phase,
+        original,
+        exited,
+    };
+    let original = Some(("o/r", 7));
+    for (case, capture_fails, close_out, merge, closes) in [
+        (
+            "current merge before the first state write",
+            false,
+            Absent,
+            CurrentCycle,
+            false,
+        ),
+        (
+            "working, its record standing",
+            false,
+            Live,
+            CurrentCycle,
+            false,
+        ),
+        (
+            "a receipt with the right attempt and no named pull request",
+            false,
+            UnnamedReceipt,
+            CurrentPr("o/r"),
+            false,
+        ),
+        (
+            "a bare pull request with no repository still requires named proof",
+            false,
+            UnnamedReceipt,
+            MissingRepo,
+            false,
+        ),
+        (
+            "its prior attempt merged",
+            false,
+            Receipt,
+            PriorCycle,
+            false,
+        ),
+        (
+            "the watch names a prior merge",
+            false,
+            Receipt,
+            PriorPr,
+            false,
+        ),
+        (
+            "ordinary exit with an earlier delivery",
+            false,
+            Live,
+            OrdinaryExit,
+            true,
+        ),
+        (
+            "a tokenless worker can leave an exact receipt yet still be working",
+            false,
+            Receipt,
+            LegacyNamed { exited: false },
+            false,
+        ),
+        (
+            "a tokenless worker with the same receipt can close after its own exit",
+            false,
+            Receipt,
+            LegacyNamed { exited: true },
+            true,
+        ),
+        (
+            "working, its close-out complete",
+            false,
+            Receipt,
+            CurrentCycle,
+            true,
+        ),
+        (
+            "its capture failing, its close-out complete",
+            true,
+            Receipt,
+            CurrentCycle,
+            true,
+        ),
+        (
+            "cycle copy alone gives no close-out",
+            false,
+            Saved("KEN-1"),
+            CurrentPr("o/r"),
+            false,
+        ),
+        (
+            "an ordinary close rejects another pull request's receipt",
+            false,
+            WrongReceipt("o/r#8"),
+            CurrentPr("o/r"),
+            false,
+        ),
+        (
+            "an ordinary close rejects a same-number receipt in another repository",
+            false,
+            WrongReceipt("other/r#7"),
+            CurrentPr("o/r"),
+            false,
+        ),
+        (
+            "recovered close-out of this phase",
+            false,
+            Receipt,
+            recovery(phase, original, false),
+            true,
+        ),
+        (
+            "exited replacement with proof",
+            false,
+            Receipt,
+            recovery(phase, original, true),
+            true,
+        ),
+        (
+            "exited replacement without proof",
+            false,
+            Live,
+            recovery(phase, original, true),
+            false,
+        ),
+        (
+            "merged-event recovery without a fleet delivery or handoff",
+            false,
+            Receipt,
+            recovery(phase, None, true),
+            true,
+        ),
+        (
+            "a replacement's receipt names another pull request",
+            false,
+            WrongReceipt("o/r#8"),
+            recovery(phase, None, true),
+            false,
+        ),
+        (
+            "the outgoing receipt names the same PR at the replacement's start",
+            false,
+            OutgoingReceipt(replacement),
+            recovery(phase, None, false),
+            false,
+        ),
+        (
+            "the outgoing worker's clock was one second ahead",
+            false,
+            OutgoingReceipt("2026-01-29T16:30:01Z"),
+            recovery(phase, None, false),
+            false,
+        ),
+        (
+            "a merge at the exact replacement start belongs to the current attempt",
+            false,
+            Receipt,
+            recovery(phase, Some(("o/r", 7)), false),
+            false,
+        ),
+        (
+            "recovery on a new phase",
+            false,
+            Receipt,
+            recovery(replacement, original, false),
+            false,
+        ),
+        (
+            "recovery names another PR",
+            false,
+            Receipt,
+            recovery(phase, Some(("o/r", 8)), false),
+            false,
+        ),
+        (
+            "recovery names another repository's PR",
+            false,
+            Receipt,
+            recovery(phase, Some(("other/r", 7)), false),
+            false,
+        ),
+        (
+            "recovery has only the original saved copy",
+            false,
+            Saved("KEN-1"),
+            recovery(phase, original, true),
+            false,
+        ),
+        (
+            "merge proof read before a replacement",
+            false,
+            Receipt,
+            Moved { terminal: false },
+            false,
+        ),
+        (
+            "terminal disposition still binds the attempt",
+            false,
+            Receipt,
+            Moved { terminal: true },
+            false,
+        ),
     ] {
         let mut fleet = Fleet::verb_pane(working);
+        git_checkout(fleet.state_dir());
         if capture_fails {
             fleet.answer("CAPTURE_STATUS", "1");
         }
@@ -9187,34 +9639,219 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             "gitdir: /w/clone/.git/worktrees/ken-1\n",
         )
         .unwrap();
-        if standing {
+        if matches!(
+            close_out,
+            Live | Receipt | UnnamedReceipt | WrongReceipt(_) | OutgoingReceipt(_)
+        ) {
             let record = disk.join(RECORD.trim_start_matches('/'));
             std::fs::create_dir_all(record.parent().unwrap()).unwrap();
             std::fs::write(&record, "{}").unwrap();
         }
+        if matches!(
+            close_out,
+            Receipt | UnnamedReceipt | WrongReceipt(_) | OutgoingReceipt(_)
+        ) {
+            let delivery = match close_out {
+                WrongReceipt(delivery) => Some(delivery),
+                UnnamedReceipt => None,
+                _ => Some("o/r#7"),
+            };
+            let attempt = match (close_out, &merge) {
+                (OutgoingReceipt(_), _) => Some(OUTGOING_ATTEMPT),
+                (_, Recovery { .. }) => Some(REPLACEMENT_ATTEMPT),
+                (_, LegacyNamed { .. }) => None,
+                _ => Some(OUTGOING_ATTEMPT),
+            };
+            let removed = remove_verified_hosted_item_state(
+                &fleet,
+                &disk.join("w/clone/tmp"),
+                delivery,
+                attempt,
+            );
+            assert_eq!(removed["ok"], true, "{case}: {removed}");
+            if let OutgoingReceipt(stamp) = close_out {
+                let receipt = disk.join("w/clone/tmp/items/KEN-1/close-out.json");
+                let mut doc: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+                doc["closed_out_at"] = json!(stamp);
+                std::fs::write(receipt, doc.to_string()).unwrap();
+            }
+        }
+        if let Saved(item) = close_out {
+            fleet.disk(SAVED, &json!({"issue_id": item}).to_string());
+        }
         fleet.answer("STOP_ENDS", "1");
-        fleet.write_lanes(vec![hosted_lane("KEN-1")]);
-        fleet.plant_tracker("KEN-1", "started");
-        let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+        let exited = matches!(
+            merge,
+            PriorPr | OrdinaryExit | Recovery { exited: true, .. } | LegacyNamed { exited: true }
+        );
+        if exited {
+            std::fs::write(fleet.state_dir().join("provider-harness-state"), "exited\n").unwrap();
+        }
+        if matches!(merge, Recovery { .. } | LegacyNamed { .. }) {
+            fleet.answer(
+                "CAPABILITIES",
+                &format!("{VERB_PANE_LINE}\tpreserve-branch=verb"),
+            );
+            fleet.answer("CLOSE_LINE", &format!("preserved={MERGE_SHA}\nkept=none"));
+        }
+        let mut lane = hosted_lane("KEN-1");
+        if !matches!(merge, LegacyNamed { .. }) {
+            lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+        }
+        let mut request = json!({"op": "close-lane", "item": "KEN-1"});
+        if matches!(merge, MissingRepo) {
+            lane.as_object_mut().unwrap().remove("repo");
+            request["require_merge"] = json!(true);
+            request["delivery"] = json!({"pr": {"pr": 7}});
+        }
+        if matches!(merge, PriorCycle | PriorPr | OrdinaryExit | Recovery { .. }) {
+            lane["session_since"] = json!(replacement);
+        }
+        if matches!(
+            merge,
+            CurrentPr(_)
+                | PriorPr
+                | OrdinaryExit
+                | Recovery { .. }
+                | Moved { .. }
+                | LegacyNamed { .. }
+        ) {
+            lane.as_object_mut().unwrap().remove("cycle");
+            let mut replies = json!({"graphql number=7 cursor=": merged_timeline()});
+            if let Recovery {
+                phase, original, ..
+            } = merge
+            {
+                lane["phase_since"] = json!(phase);
+                lane["launch_attempt"] = json!(REPLACEMENT_ATTEMPT);
+                request["recover_close_out"] = json!(true);
+                if let Some((repo, pr)) = original {
+                    lane["pending_pr"] = json!({"repo": repo, "pr": pr});
+                }
+                replies["repos/o/r/pulls/7"] = recovered_pull(7, "ken-1", "o");
+                if case == "a merge at the exact replacement start belongs to the current attempt" {
+                    replies["repos/o/r/pulls/7"]["body"]["merged_at"] = json!(replacement);
+                }
+                replies["sign-in"] = json!({});
+            }
+            if matches!(
+                merge,
+                PriorPr | CurrentPr(_) | Moved { .. } | LegacyNamed { .. }
+            ) {
+                request["require_merge"] = json!(true);
+            }
+            let project = fleet.state_dir().to_path_buf();
+            std::os::unix::fs::symlink(
+                orch_package().parent().unwrap().join("github"),
+                project.join(".agents/skills/github"),
+            )
+            .unwrap();
+            let bin = project.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            if matches!(merge, Moved { .. }) {
+                std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh-fixture"))
+                    .unwrap();
+                write_executable(
+                    &bin.join("gh"),
+                    format!(
+                        r#"#!/bin/sh
+set -eu
+if [ "${{1:-}} ${{2:-}}" = 'api graphql' ] && [ ! -f '{moved}.seen' ]; then
+  jq '.lanes[0].launch_attempt = "{REPLACEMENT_ATTEMPT}"' '{fleet}' > '{moved}'
+  mv '{moved}' '{fleet}'
+  : > '{moved}.seen'
+fi
+exec '{fixture}' "$@"
+"#,
+                        moved = project.join("replacement.json").display(),
+                        fleet = fleet.fleet_path().display(),
+                        fixture = bin.join("gh-fixture").display(),
+                    ),
+                );
+            } else {
+                std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
+            }
+            std::fs::write(bin.join("gh.json"), replies.to_string()).unwrap();
+            fleet
+                .env
+                .push(("PATH".to_owned(), tool_path(&[bin.as_path()])));
+            if matches!(merge, Recovery { original: None, .. }) {
+                std::fs::write(
+                    project.join("kendex.settings.toml"),
+                    "[env]\nGH_BOT_TOKEN = \"fixture-token\"\n",
+                )
+                .unwrap();
+            } else {
+                fleet
+                    .env
+                    .push(("GH_TOKEN".to_owned(), "fixture-token".to_owned()));
+            }
+            let repo = match merge {
+                CurrentPr(repo) => repo,
+                _ => "o/r",
+            };
+            request["delivery"] = json!({"pr": {"pr": 7, "repo": repo}});
+        }
+        fleet.write_lanes(vec![lane]);
+        let tracker = if matches!(merge, Moved { terminal: true }) {
+            "completed"
+        } else {
+            "started"
+        };
+        fleet.plant_tracker("KEN-1", tracker);
+        let answer = fleet.close(request);
         let calls = fleet.provider_calls();
-        if standing {
-            assert_eq!(answer["refusal"]["key"], "lane-live", "{case}: {answer}");
-            assert_eq!(refusal_fields(&answer)["state"], "working", "{case}");
+        if !closes {
+            let key = match merge {
+                Moved { .. } => "lane-moved",
+                PriorPr | CurrentPr(_) | MissingRepo | Recovery { .. } | LegacyNamed { .. } => {
+                    "merge-proof-missing"
+                }
+                _ => "lane-live",
+            };
+            assert_eq!(answer["refusal"]["key"], key, "{case}: {answer}");
+            if matches!(merge, Moved { .. }) {
+                assert_eq!(
+                    fleet.lane("KEN-1")["launch_attempt"],
+                    REPLACEMENT_ATTEMPT,
+                    "{case}"
+                );
+            }
             assert!(
-                !calls.iter().any(|l| l.starts_with("stop ")),
+                !calls
+                    .iter()
+                    .any(|l| l.starts_with("stop ") || l.starts_with("close ")),
                 "{case}: {calls:?}"
             );
             assert_eq!(fleet.lane("KEN-1")["status"], "running", "{case}");
+            assert!(worktree.exists(), "{case}: the working folder remains");
             continue;
         }
         assert_eq!(answer["result"]["word"], "closed", "{case}: {answer}");
-        assert!(
-            calls.contains(&"stop --item KEN-1 --harness claude".to_owned()),
+        assert_eq!(
+            calls
+                .iter()
+                .any(|call| call == "stop --item KEN-1 --harness claude"),
+            !exited,
             "{case}: {calls:?}"
         );
+        if matches!(merge, Recovery { .. } | LegacyNamed { .. }) {
+            assert!(
+                calls
+                    .iter()
+                    .any(|call| call == "close --item KEN-1 --preserve-branch"),
+                "{case}: {calls:?}"
+            );
+            assert_eq!(fleet.lane("KEN-1")["cycle"]["pr"], 7);
+        }
         assert_eq!(fleet.lane("KEN-1")["status"], "done", "{case}");
         let log = fleet.fleet()["fleet_log"].as_array().unwrap().clone();
         let row = log.iter().rev().find(|r| r["kind"] == "close").unwrap();
+        if exited {
+            assert!(row.get("source").is_none(), "{case}: {row}");
+            continue;
+        }
         assert_eq!(
             (&row["disposition"], &row["source"]),
             (&json!("ended"), &json!("merged")),

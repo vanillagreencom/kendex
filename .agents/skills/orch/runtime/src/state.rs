@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use agent_runtime::controller::Overseer;
 use agent_runtime::controller::transition::target_generation;
 use agent_runtime::controller::views::number;
-use agent_runtime::intent::{EffectOp, Intent, LaunchIdentity, Notice, Phase};
+use agent_runtime::intent::{EffectOp, Intent, LaunchIdentity, Notice, Phase, PrincipalKeys};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Document, FLEET_FILE_NAME, field};
 use serde::de::DeserializeOwned;
@@ -64,6 +64,32 @@ pub fn item_path(dir: &Path, item: &str) -> PathBuf {
 /// but not run it. The close reads a stamp of the lane's current attempt as
 /// it reads a removed record.
 pub const CLOSED_OUT_AT: &str = "closed_out_at";
+pub const CLOSE_OUT_DELIVERY: &str = "close_out_delivery";
+pub const CLOSE_OUT_ATTEMPT: &str = "close_out_attempt";
+pub const LANE_ATTEMPT_ENV: &str = "KENDEX_LANE_ATTEMPT";
+pub(crate) const LAUNCH_ATTEMPT: &str = "launch_attempt";
+
+/// The verified merge workflow writes these members together.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CloseOutStamp {
+    pub closed_out_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_out_delivery: Option<BoxDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_out_attempt: Option<String>,
+}
+
+impl From<u64> for CloseOutStamp {
+    fn from(now: u64) -> Self {
+        Self {
+            closed_out_at: agent_runtime::clock::iso_utc(now),
+            close_out_delivery: None,
+            close_out_attempt: None,
+        }
+    }
+}
+
+pub(crate) const PHASE_SINCE: &str = "phase_since";
 
 /// The state directory a state file of [`item_path`]'s stands in, its
 /// inverse; `None` for a path outside that layout.
@@ -880,6 +906,10 @@ pub struct Lane {
 
 // The one reading of a lane's channel the runtime makes.
 impl Lane {
+    pub(crate) fn launch_attempt(&self) -> Option<&str> {
+        self.extra.get(LAUNCH_ATTEMPT)?.as_str()
+    }
+
     /// The line naming the paths the admission judged the lane to touch,
     /// its `touched`, which every message that opens or changes the lane's
     /// work carries: the lane renders the set into each dev delegation, so
@@ -1120,6 +1150,8 @@ pub struct DoneSandbox {
     host: String,
     repo: Option<String>,
     session_since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_attempt: Option<String>,
     launch: Option<agent_runtime::intent::LaunchIdentity>,
     read_only: bool,
 }
@@ -1134,6 +1166,7 @@ impl DoneSandbox {
             host: host.to_owned(),
             repo: lane.repo.clone(),
             session_since: lane.session_since.clone(),
+            launch_attempt: lane.launch_attempt().map(str::to_owned),
             launch: lane.launch.clone(),
             read_only: lane.read_only,
         })
@@ -1240,6 +1273,10 @@ impl CloseKind {
 }
 
 impl CloseGround {
+    pub(crate) fn merged(&self) -> bool {
+        matches!(self, Self::Ended { source } if source == "merged")
+    }
+
     pub(crate) fn done_sandbox(&self) -> Option<&DoneSandbox> {
         match self {
             Self::DoneCleanup { target } => Some(target),
@@ -1388,6 +1425,8 @@ pub struct LaneMembers {
     /// and on a close recorded without one, which ends the lane
     /// as done.
     pub close: Option<CloseGround>,
+    /// The attempt whose merge or exit authorized the close.
+    pub(crate) close_attempt: Option<CloseAttempt>,
     /// Check unanswered asks under this intent before its stopped-mail recovery.
     pub mail_guard: Option<bool>,
     /// The merge cycle a close writes on its lane when it confirms.
@@ -1415,6 +1454,7 @@ impl LaneMembers {
             selection: field(path, row, "selection")?,
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
+            close_attempt: field(path, row, "close_attempt")?,
             mail_guard: field(path, row, "close_mail_guard")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
@@ -1433,12 +1473,139 @@ impl LaneMembers {
         put(row, "selection", self.selection.as_ref())?;
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
+        put(row, "close_attempt", self.close_attempt.as_ref())?;
         put(row, "close_mail_guard", self.mail_guard.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
         put(row, "box_gap", self.box_gap.as_ref())?;
         put(row, "box_check_delivery", self.box_check_delivery.as_ref())?;
         put(row, "observed_status", self.observed_status.as_ref())
+    }
+}
+
+/// The attempt whose observed state authorized a close and provider stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CloseAttempt {
+    keys: PrincipalKeys,
+    status: LaneStatus,
+    session_id: Option<String>,
+    phase_since: Option<String>,
+    launch_attempt: Option<String>,
+    mail_root: Option<String>,
+    host: Option<String>,
+    authorization: CloseAuthorization,
+    pub(crate) stop_host: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "basis")]
+enum CloseAuthorization {
+    Merge {
+        recovering: bool,
+        original_delivery: Option<(String, u64)>,
+        delivery: crate::ops::Delivery,
+        implicit: bool,
+    },
+    LegacyExit,
+}
+
+impl CloseAttempt {
+    fn observe(lane: &Lane, authorization: CloseAuthorization) -> Self {
+        Self {
+            keys: PrincipalKeys {
+                since: lane.session_since.clone(),
+                keys: agent_runtime::intent::launch_obligations(lane.launch.as_ref()),
+            },
+            status: lane.status,
+            session_id: lane.session_id.clone(),
+            phase_since: lane
+                .extra
+                .get(PHASE_SINCE)
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            launch_attempt: lane.launch_attempt().map(str::to_owned),
+            mail_root: lane.mail_root.clone(),
+            host: lane.host.clone(),
+            authorization,
+            stop_host: false,
+        }
+    }
+
+    pub(crate) fn merged(
+        lane: &Lane,
+        delivery: crate::ops::Delivery,
+        recovering: bool,
+        implicit: bool,
+    ) -> Self {
+        Self::observe(
+            lane,
+            CloseAuthorization::Merge {
+                recovering,
+                original_delivery: recovering
+                    .then(|| crate::watch::github::recovery_recorded(lane))
+                    .flatten(),
+                delivery,
+                implicit,
+            },
+        )
+    }
+
+    pub(crate) fn legacy_exit(lane: &Lane) -> Self {
+        Self::observe(lane, CloseAuthorization::LegacyExit)
+    }
+
+    pub(crate) fn matches(&self, lane: &Lane) -> bool {
+        !crate::ops::lane_moved(lane, &self.keys)
+            && self.keys.keys == agent_runtime::intent::launch_obligations(lane.launch.as_ref())
+            && self.status == lane.status
+            && self.session_id == lane.session_id
+            && self.phase_since.as_deref() == lane.extra.get(PHASE_SINCE).and_then(Value::as_str)
+            && self.launch_attempt.as_deref() == lane.launch_attempt()
+            && self.mail_root == lane.mail_root
+            && self.host == lane.host
+            && match &self.authorization {
+                CloseAuthorization::Merge {
+                    recovering,
+                    original_delivery,
+                    delivery,
+                    implicit,
+                } => {
+                    (!implicit
+                        || crate::ops::Delivery::from_cycle(lane).is_some_and(|recorded| {
+                            recorded.with_repo(lane.repo.as_deref()) == *delivery
+                        }))
+                        && (!recovering
+                            || (self.launch_attempt.is_some()
+                                && *original_delivery
+                                    == crate::watch::github::recovery_recorded(lane)))
+                }
+                CloseAuthorization::LegacyExit => !lane.extra.contains_key(LAUNCH_ATTEMPT),
+            }
+    }
+
+    pub(crate) fn merge_recovery(&self) -> Option<bool> {
+        match self.authorization {
+            CloseAuthorization::Merge { recovering, .. } => Some(recovering),
+            CloseAuthorization::LegacyExit => None,
+        }
+    }
+
+    pub(crate) fn recorded_merge(&self) -> bool {
+        matches!(
+            self.authorization,
+            CloseAuthorization::Merge {
+                implicit: true,
+                recovering: false,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn proven_delivery(&self) -> Option<&crate::ops::Delivery> {
+        match &self.authorization {
+            CloseAuthorization::Merge { delivery, .. } => Some(delivery),
+            CloseAuthorization::LegacyExit => None,
+        }
     }
 }
 

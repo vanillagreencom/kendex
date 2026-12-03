@@ -617,7 +617,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    **The close-out in a confined lane.** Skip the copy and the archived close-out below. Where the verification passed, run the close-out with no `--archive` pair:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY]
+   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]"
    ```
 
    - A successful call stamps the item's record and answers `state-remove: left cause=confined owner=overseer`. The stamp completes close-out.
@@ -630,7 +630,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Read its path, the reply's `result.path`, with `orch-runtime state path --item [STATE_KEY]` from `[MAIN_REPO_ROOT]`.
    - Create `[MAIN_REPO_ROOT]/tmp/cycle-state/` if needed.
    - Copy the record once to `[MAIN_REPO_ROOT]/tmp/cycle-state/workflow-state-pr-[PR_NUMBER].json`, named by the merged PR whatever `[STATE_KEY]` is.
-   - If an earlier close-out removed the record and the saved copy reads as a JSON object, keep the saved copy. The close-out is complete. Go to **The worktree**.
+   - If an earlier close-out removed the record, keep the saved copy for the cycle. Run the close-out below so the replacement records its own verified delivery. A repeat of the same attempt and delivery keeps the existing receipt.
    - Where neither reads as a JSON object, report the failure and keep the worktree.
 
    Close the item out before any worktree removal, whatever the item's tracker state: Done, Verifying, or In Review with a box still open.
@@ -641,7 +641,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Where § 4 found an issue worktree, name its `tmp/` for the close-out's archive. Otherwise drop the `--archive` pair:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --archive [WORKTREE_PATH]/tmp
+   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]" --archive [WORKTREE_PATH]/tmp
    ```
 
    - A successful call completes close-out. Use its `result.kept` on § 6's `tmp/ close-out` line. [schemas/workflow-state.md § Item close-out](../schemas/workflow-state.md#item-close-out) owns the archive and reply.
@@ -671,11 +671,19 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
 ### Resume Close-out
 
-For a start handoff at close-out, results or return, select the merged pull request for the handoff's `branch` from its `merged` entries. Read each recorded PR number through the github skill's `pr-view [N] --json number,state,headRefName,title` in the current repository. Bind `[PR_NUMBER]`, `[PR_BRANCH]` and `[TITLE]` from the one reply with state `MERGED` and the handoff's branch. If a read fails or the match is missing or ambiguous, report the cause and take § 7's unfinished close-out route.
+For a merged-event directive, use its repository and pull request as `[MERGE_REPO_SLUG]` and `[PR_NUMBER]` in step 6. Take the merge verification and close-out in that step before presenting the results.
+
+For a start handoff at close-out, results or return, read `[MERGE_REPO_SLUG]` from the checkout as § 5 directs. Pass the handoff's `branch` and every PR number in its `merged` list:
+
+```bash
+.agents/skills/orch/scripts/orch-runtime state close-out-delivery --repo [MERGE_REPO_SLUG] --branch [HANDOFF_BRANCH] [HANDOFF_PR_NUMBERS]
+```
+
+Bind `[PR_NUMBER]`, `[PR_BRANCH]` and `[TITLE]` from the reply's `result.pr`, `result.branch` and `result.title`. If the read fails or the match is missing or ambiguous, report the cause and take § 7's unfinished close-out route.
 
 Bind `[ISSUE]` and `[STATE_KEY]` from the caller's `[ISSUE_ID]`. Use § 1's common-root read for `[MAIN_REPO_ROOT]` and § 4's worktree lookup for `[WORKTREE_PATH]`. Use § 3's state-path read for `[ITEM_DIR]` when presenting results. A failed context read takes § 7's unfinished close-out route.
 
-When resuming at results or return, establish close-out success from the confined stamp accepted by [lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged) or step 6's saved-record recovery. Run any remaining work of step 6 before presenting results. Use the handoff's existing facts for completed steps and report unread results as unread. Present § 6 only if it is still owed or the resumed close-out changes its result. Then run § 7 with the close-out outcome.
+When resuming at results or return, establish close-out success under [lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged). A replacement session completing its phase's earlier merge needs a stamp or receipt that identifies its launch and verified delivery. Run any remaining work of step 6 before presenting results. Use the handoff's existing facts for completed steps and report unread results as unread. Present § 6 only if it is still owed or the resumed close-out changes its result. Then run § 7 with the close-out outcome.
 
 ## 6. Present Results
 

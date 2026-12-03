@@ -522,6 +522,11 @@ pub struct CloseIdentity {
     pub(crate) done_sandbox: Option<DoneSandbox>,
     #[serde(skip)]
     pub(crate) mail_guard: bool,
+    /// The attempt whose merge or exit the close read before acting.
+    #[serde(skip)]
+    pub(crate) close_attempt: Option<state::CloseAttempt>,
+    #[serde(skip)]
+    pub(crate) retry_close: Option<String>,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -541,6 +546,12 @@ pub struct CloseLane {
     /// records, and the delivery a merged-and-gone close rests on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
+    /// An explicit recovery of an already merged phase after a relaunch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recover_close_out: bool,
+    /// The caller needs a current merge and close-out to authorize teardown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_merge: bool,
     /// What the caller decided of a landing the close could not record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
@@ -626,6 +637,37 @@ pub enum Delivery {
     Commit {
         commit: String,
     },
+}
+
+impl Delivery {
+    pub(crate) fn from_cycle(lane: &Lane) -> Option<Self> {
+        Self::from_cycle_value(lane.extra.get("cycle")?)
+    }
+
+    pub(crate) fn from_cycle_value(cycle: &Value) -> Option<Self> {
+        if let Some(pr) = cycle["pr"].as_u64() {
+            return Some(Self::Pr {
+                pr,
+                repo: cycle["repo"].as_str().map(str::to_owned),
+            });
+        }
+        let commit = cycle["commit"]
+            .as_str()
+            .filter(|commit| !commit.is_empty())?;
+        Some(Self::Commit {
+            commit: commit.to_owned(),
+        })
+    }
+
+    pub(crate) fn with_repo(self, fallback: Option<&str>) -> Self {
+        match self {
+            Self::Pr { repo, pr } => Self::Pr {
+                repo: repo.as_deref().or(fallback).map(str::to_ascii_lowercase),
+                pr,
+            },
+            commit => commit,
+        }
+    }
 }
 
 /// Record a hosted lane parked: its clean merge wait ended with its disk
@@ -813,6 +855,7 @@ fn new_lane_record(
         "permission": r.permission_recorded(),
         "session_id": Value::Null,
         "session_since": at,
+        (state::PHASE_SINCE): at,
         "launched_at": at,
         "running_at": Value::Null,
         "status": LaneStatus::Preparing.word(),
@@ -1865,6 +1908,12 @@ pub(super) fn launch_lane(
             if relaunch.is_none() {
                 record::set(lane, "tier", tier.tier);
                 record::set(lane, "tier_inputs", tier.inputs());
+                record::set(lane, state::PHASE_SINCE, at.as_str());
+            } else if !lane.contains_key(state::PHASE_SINCE)
+                && let Some(since) = previous.get("session_since").and_then(Value::as_str)
+            {
+                // A legacy row's last session is known to be in this phase.
+                record::set(lane, state::PHASE_SINCE, since);
             }
             record::set(lane, "launch", Value::Null);
             record::delete(lane, "session_rows_at_launch");
@@ -1913,6 +1962,11 @@ pub(super) fn launch_lane(
         }
     };
     let mut intent = new_intent(EffectOp::LaunchSession, &r.item, env)?;
+    record::set(
+        lane_doc_mut(path, doc, index)?,
+        state::LAUNCH_ATTEMPT,
+        intent.id.as_str(),
+    );
     LaneMembers {
         lane_since: Some(at),
         selection: Some(r.selection(position.is_some(), class)),
@@ -2221,6 +2275,14 @@ pub(super) fn close_owned_resources(
         .ok_or_else(|| Error::LaneMissing {
             item: r.item.clone(),
         })?;
+    if let Some(proof) = r
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.close_attempt.as_ref())
+        && !proof.matches(&lane)
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
     if let Some(target) = r
         .identity
         .as_ref()
@@ -2234,7 +2296,7 @@ pub(super) fn close_owned_resources(
         // its provider teardown is confirmed.
         let open = journal::intents_matching(path, doc, Intent::open)?;
         let effect = match journal::open_intent(&open, EffectOp::CloseResources, &r.item)? {
-            Some(intent) => {
+            Some(mut intent) => {
                 if LaneMembers::of(path, &intent)?
                     .close
                     .as_ref()
@@ -2245,12 +2307,22 @@ pub(super) fn close_owned_resources(
                         agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
                     );
                 }
+                update_close_on_repeat(path, doc, &mut intent, r, &lane)?;
                 Effect::Reconciled { intent }
             }
             None => {
+                if r.identity
+                    .as_ref()
+                    .is_some_and(|id| id.retry_close.is_some())
+                {
+                    return Err(
+                        agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
+                    );
+                }
                 let mut intent = new_intent(EffectOp::CloseResources, &r.item, env)?;
                 LaneMembers {
                     lane_since: lane.session_since.clone(),
+                    close_attempt: r.identity.as_ref().and_then(|id| id.close_attempt.clone()),
                     close: Some(CloseGround::DoneCleanup {
                         target: target.clone(),
                     }),
@@ -2273,13 +2345,21 @@ pub(super) fn close_owned_resources(
     match open_intent(&open, EffectOp::CloseResources, &r.item)? {
         Standing::Clear => {}
         Standing::Same(mut intent) => {
-            update_close_on_repeat(path, doc, &mut intent, r)?;
+            update_close_on_repeat(path, doc, &mut intent, r, &lane)?;
             return Ok(CloseRequested {
                 lane,
                 effect: Effect::Reconciled { intent },
             });
         }
         Standing::Supersedable(intent) => {
+            if r.identity
+                .as_ref()
+                .is_some_and(|id| id.retry_close.is_some())
+            {
+                return Err(
+                    agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
+                );
+            }
             reserve_wall_slot(
                 path,
                 doc,
@@ -2295,11 +2375,29 @@ pub(super) fn close_owned_resources(
             });
         }
     }
+    if r.identity
+        .as_ref()
+        .and_then(|id| id.retry_close.as_deref())
+        .is_some()
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
     let lane = match &r.identity {
         Some(identity) => fill_identity(path, doc, &lane, identity)?,
         None => lane,
     };
     let ground = close_ground(&lane, r, host)?;
+    if ground.merged()
+        && r.identity
+            .as_ref()
+            .and_then(|id| id.close_attempt.as_ref())
+            .and_then(state::CloseAttempt::merge_recovery)
+            .is_none()
+    {
+        return Err(
+            agent_runtime::Error::refused("merge-proof-missing", &[("item", &r.item)]).into(),
+        );
+    }
     // A recovery ground retires the lane for the record's own relaunch,
     // which meets the holders of its paths standing now: judged here, by
     // every caller's close, a relaunch they refuse leaves the lane as it
@@ -2332,6 +2430,7 @@ pub(super) fn close_owned_resources(
     LaneMembers {
         lane_since: lane.session_since.clone(),
         close: Some(ground),
+        close_attempt: r.identity.as_ref().and_then(|id| id.close_attempt.clone()),
         mail_guard: r
             .identity
             .as_ref()
@@ -2356,8 +2455,31 @@ fn update_close_on_repeat(
     doc: &mut Document,
     intent: &mut Intent,
     r: &CloseOwnedResources,
+    lane: &Lane,
 ) -> Result<()> {
     let mut members = LaneMembers::of(path, intent)?;
+    let incoming = r.identity.as_ref();
+    let close_attempt = incoming.and_then(|id| id.close_attempt.as_ref());
+    if incoming
+        .and_then(|id| id.retry_close.as_deref())
+        .is_some_and(|expected| expected != intent.id)
+        || members
+            .close_attempt
+            .as_ref()
+            .is_some_and(|held| !held.matches(lane))
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
+    let bind_attempt = members.close_attempt.is_none() && close_attempt.is_some();
+    if bind_attempt
+        && (incoming.and_then(|id| id.retry_close.as_deref()) != Some(intent.id.as_str())
+            || !matches!(
+                intent_lane(path, doc, intent, None)?,
+                IntentTarget::Current { .. }
+            ))
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
     let cycle = members.cycle.is_none() && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
     let same_check = r.box_check_delivery.as_ref().is_some_and(|incoming| {
@@ -2370,11 +2492,14 @@ fn update_close_on_repeat(
         || (same_check && members.box_gap != r.box_gap);
     let mail_guard =
         members.mail_guard != Some(true) && r.identity.as_ref().is_some_and(|id| id.mail_guard);
-    if !(cycle || disposed || box_gap || mail_guard) {
+    if !(cycle || disposed || box_gap || mail_guard || bind_attempt) {
         return Ok(());
     }
     if mail_guard {
         members.mail_guard = Some(true);
+    }
+    if bind_attempt {
+        members.close_attempt = close_attempt.cloned();
     }
     if cycle {
         members.cycle = r.cycle.clone();
@@ -2719,7 +2844,11 @@ pub(super) fn intent_lane(
     let moved = match keys.or(recorded.as_ref()) {
         Some(keys) => lane_moved(lane, keys),
         None => lane.session_since != since,
-    } || (intent.op == EffectOp::LaunchSession && lane.status == LaneStatus::Done);
+    } || members
+        .close_attempt
+        .as_ref()
+        .is_some_and(|proof| !proof.matches(lane))
+        || (intent.op == EffectOp::LaunchSession && lane.status == LaneStatus::Done);
     if moved {
         return Ok(IntentTarget::Moved {
             observed: Some(lane.status),
@@ -3628,6 +3757,7 @@ mod tests {
                 "permission",
                 "session_id",
                 "session_since",
+                "phase_since",
                 "launched_at",
                 "running_at",
                 "status",
@@ -3637,7 +3767,8 @@ mod tests {
                 "tier_inputs",
                 "launch",
                 "touched",
-                "in_scope"
+                "in_scope",
+                state::LAUNCH_ATTEMPT
             ]
         );
         assert_eq!(record["kind"], Value::from("local"));
@@ -3679,11 +3810,10 @@ mod tests {
             (LaneStatus::Done, None),
         ];
         for (status, refusal) in rows {
-            fs::write(
-                &path,
-                fleet_fixture().replacen("\"done\"", &format!("\"{}\"", status.word()), 1),
-            )
-            .unwrap();
+            let mut before: Value = serde_json::from_str(&fleet_fixture()).unwrap();
+            before["lanes"][0]["status"] = json!(status.word());
+            before["lanes"][0]["phase_since"] = json!("2026-01-29T15:00:00Z");
+            fs::write(&path, before.to_string()).unwrap();
             let result = run(&path, &launch("KEN-4437"));
             match refusal {
                 Some(key) => {
@@ -3697,6 +3827,12 @@ mod tests {
                     let body = fleet(&path);
                     assert_eq!(body.lanes.len(), 1, "{}", status.word());
                     assert_eq!(body.lanes[0].status, LaneStatus::Preparing);
+                    let expected = if status == LaneStatus::Done {
+                        "2026-01-29T15:20:00Z"
+                    } else {
+                        "2026-01-29T15:00:00Z"
+                    };
+                    assert_eq!(body.lanes[0].extra[state::PHASE_SINCE], expected);
                     assert_eq!(body.intents.len(), 1);
                 }
             }
@@ -4557,8 +4693,11 @@ mod tests {
         let expected: Vec<String> = keys(&before)
             .into_iter()
             .filter(|k| k != "prepare")
+            .chain([state::PHASE_SINCE, state::LAUNCH_ATTEMPT].map(str::to_owned))
             .collect();
         assert_eq!(keys(&after), expected, "kept keys keep their sequence");
+        assert_eq!(after.get(state::PHASE_SINCE), before.get("session_since"));
+        assert_eq!(view.launch_attempt(), Some(id.as_str()));
         // The confirmed launch writes the whole selection: the harness and
         // model it was asked for, and null for the account and effort the
         // request left out. A claude session after a codex one carries no
@@ -4773,6 +4912,49 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_merged_close_cannot_persist_on_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let item = "KEN-4468";
+        let mut original = record(item, "running", None);
+        original["session_since"] = json!("2026-01-29T15:20:00Z");
+        original["launch"] = json!({"pid": 100, "start": "ticks:80"});
+        fleet_with(&path, &[original.clone()]);
+        let observed = lane(&path, item);
+        let Request::CloseOwnedResources(mut request) = close(item) else {
+            panic!("a close request");
+        };
+        request.ended = Some(Ended {
+            source: "merged".into(),
+        });
+        request.identity = Some(CloseIdentity {
+            close_attempt: Some(state::CloseAttempt::merged(
+                &observed,
+                Delivery::Pr {
+                    pr: 7,
+                    repo: Some("o/r".into()),
+                },
+                false,
+                false,
+            )),
+            ..CloseIdentity::default()
+        });
+        let request = Request::CloseOwnedResources(request);
+
+        for (field, change) in [
+            ("session_since", json!("2026-01-29T15:21:00Z")),
+            ("launch", json!({"pid": 100, "start": "ticks:90"})),
+        ] {
+            let mut replacement = original.clone();
+            replacement[field] = change;
+            fleet_with(&path, &[replacement]);
+            let before = object(&path);
+            assert_eq!(run(&path, &request).unwrap_err().key(), "lane-moved");
+            assert_eq!(object(&path), before);
+        }
     }
 
     #[test]

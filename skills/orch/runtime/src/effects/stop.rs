@@ -94,6 +94,8 @@ pub(super) fn stop_effect(
             .map(|h| Target::new(&run.settings.engine.harness_binaries, h))
             .transpose()?,
         ground: members.close.as_ref(),
+        close_attempt: members.close_attempt.as_ref(),
+        progress: close_progress(&members, &intent),
         cycle: members.cycle.as_ref().map(|row| &row.cycle),
         overseer: overseer.as_ref(),
         mail_guard: members.mail_guard == Some(true),
@@ -102,7 +104,11 @@ pub(super) fn stop_effect(
     // (the one judgement the store applies too): before any signal the close
     // refuses with no effect; after one it retries on the recorded set alone
     // and never acts on the new session.
-    if operation.lane_moved(&lane) {
+    if operation.lane_moved(&lane)
+        || close
+            .close_attempt
+            .is_some_and(|proof| !proof.matches(&lane))
+    {
         return moved_lane(run, operation, close.overseer, close.observed(json!({})));
     }
     operation.seed_close_reads(run.close_reads.for_lane(&lane));
@@ -127,7 +133,7 @@ pub(super) fn stop_effect(
         // provider's reading of the lane answers; a close with no stated
         // ground goes on only where that reading is the harness gone.
         if lane.viewer() {
-            let provider = provider_stops(close.ground, &lane);
+            let provider = close.provider_stops();
             let stop = if provider { "provider" } else { "window-only" };
             let mut observation = json!({"identity": "none", "stop": stop});
             if provider && let Err((cause, fields)) = close.guard_hosted(run, &mut operation) {
@@ -306,9 +312,10 @@ fn hosted_teardown(
             Some(proof)
         }
         FailedLaunchClose::Ordinary(root) => {
-            if lane.close_mail() == CloseMail::Read {
+            if lane.close_mail() == CloseMail::Read && observation["host_mail_drained"] != true {
                 match operation.last_mail(lane, root.as_deref())? {
                     Ok(mail) => {
+                        observation["host_mail_drained"] = json!(true);
                         operation.close_step_answered(CloseStep::Mail);
                         if let Some(mail) = mail {
                             observation["mail"] = json!(mail);
@@ -559,7 +566,7 @@ fn done_writer_ended(
                 );
                 return Ok(false);
             }
-            stop_host_harness(operation, lane, harness.name(), true, observation)
+            stop_host_harness(operation, lane, harness.name(), true, true, observation)
         }
         Err(cause) => {
             operation.close_step_failed(
@@ -572,6 +579,52 @@ fn done_writer_ended(
     }
 }
 
+/// Provider steps already confirmed by this admitted close. Keep the
+/// receipts on held outcomes so a later retry can finish local obligations.
+#[derive(Default)]
+struct CloseProgress<'a> {
+    mail_drained: bool,
+    mail: Option<&'a Value>,
+    stop: Option<&'a str>,
+    close: Option<&'a str>,
+}
+
+impl CloseProgress<'_> {
+    fn carry(&self, observation: &mut Value) {
+        if self.mail_drained {
+            observation["host_mail_drained"] = json!(true);
+            if let Some(mail) = self.mail {
+                observation["mail"] = mail.clone();
+            }
+        }
+        for (key, value) in [("host_stop", self.stop), ("host_close", self.close)] {
+            if let Some(value) = value {
+                observation[key] = json!(value);
+            }
+        }
+    }
+}
+
+fn close_progress<'a>(members: &LaneMembers, intent: &'a Intent) -> CloseProgress<'a> {
+    let Some(prior) = intent
+        .observation
+        .as_ref()
+        .filter(|_| members.close_attempt.is_some())
+    else {
+        return CloseProgress::default();
+    };
+    CloseProgress {
+        mail_drained: prior["host_mail_drained"] == true,
+        mail: prior.get("mail"),
+        stop: prior["host_stop"].as_str().filter(|line| {
+            line.starts_with("stopped processes=") || line.starts_with("stop-skipped ")
+        }),
+        close: prior["host_close"]
+            .as_str()
+            .filter(|line| hosted::close_receipt(&intent.target, line)),
+    }
+}
+
 /// One close in progress: the lane, its recorded harness and the ground the
 /// close stands on.
 struct Close<'a> {
@@ -581,6 +634,8 @@ struct Close<'a> {
     seat_view: Option<&'a Path>,
     target: Option<Target>,
     ground: Option<&'a CloseGround>,
+    close_attempt: Option<&'a crate::state::CloseAttempt>,
+    progress: CloseProgress<'a>,
     /// The merge cycle this close records on the lane when it confirms.
     cycle: Option<&'a Value>,
     /// The controller record, whose tmux socket the lane's pane is looked
@@ -590,6 +645,16 @@ struct Close<'a> {
 }
 
 impl Close<'_> {
+    fn provider_stops(&self) -> bool {
+        if self.progress.stop.is_some() || self.progress.close.is_some() {
+            return false;
+        }
+        self.close_attempt.map_or_else(
+            || provider_stops(self.ground, self.lane),
+            |proof| proof.stop_host,
+        )
+    }
+
     fn owns(&self, name: &str) -> bool {
         self.target.as_ref().is_some_and(|t| t.owns(name))
     }
@@ -603,9 +668,16 @@ impl Close<'_> {
     }
 
     fn current_attempt_landed(&self) -> bool {
+        let independent_cycle = self.lane.extra.get("cycle");
+        if let Some(attempt) = self.close_attempt {
+            return attempt.merge_recovery().is_some_and(|recovering| {
+                !recovering
+                    || independent_cycle.is_some_and(|cycle| attempt_landed(self.lane, cycle))
+            });
+        }
         self.cycle
-            .or_else(|| self.lane.extra.get("cycle"))
-            .is_some_and(|cycle| hosted_attempt_landed(self.lane, cycle))
+            .or(independent_cycle)
+            .is_some_and(|cycle| attempt_landed(self.lane, cycle))
     }
 
     /// Whether the provider's close takes `--merged`, which lets it cut the
@@ -652,6 +724,7 @@ impl Close<'_> {
 
     fn observed(&self, mut observation: Value) -> Value {
         observation["item"] = json!(self.item);
+        self.progress.carry(&mut observation);
         observation
     }
 
@@ -748,6 +821,9 @@ impl Close<'_> {
         run: &Run,
         operation: &mut LaneOperation,
     ) -> std::result::Result<(), (&'static str, Value)> {
+        if self.close_attempt.is_some() || self.ground.is_some_and(CloseGround::merged) {
+            return self.no_ask(operation);
+        }
         let state = self.hosted_state(run);
         match &state {
             LaneState::Exited | LaneState::Gone => {
@@ -864,11 +940,65 @@ impl Close<'_> {
     /// nothing).
     fn host_stopped(&self, operation: &mut LaneOperation, observation: &mut Value) -> Result<bool> {
         let harness = self.lane.harness.as_deref().unwrap_or_default();
+        let bound_pane =
+            if self.close_attempt.is_some() || self.ground.is_some_and(CloseGround::merged) {
+                match operation.host_capabilities(self.lane) {
+                    Ok(caps) => {
+                        operation.close_step_answered(CloseStep::Ownership);
+                        Some(caps.pane)
+                    }
+                    Err(cause) => {
+                        operation.close_step_failed(
+                            CloseStep::Ownership,
+                            observation,
+                            json!({"host_close": "capabilities-unread", "cause": cause}),
+                        );
+                        return Ok(false);
+                    }
+                }
+            } else {
+                None
+            };
+        if harness == "copilot" && bound_pane == Some(hosted::PaneKind::Verb) {
+            match operation.host_status(self.lane, harness) {
+                Ok(hosted::HostStatus::Exited) => {
+                    operation.close_step_answered(CloseStep::Stop);
+                    observation["host_stop"] = json!("stopped processes=0");
+                    return Ok(true);
+                }
+                Ok(hosted::HostStatus::Running) => {
+                    if operation.host_copilot_exit(self.lane)?
+                        && matches!(operation.host_exited(self.lane, harness)?, Ok(true))
+                    {
+                        operation.close_step_answered(CloseStep::Stop);
+                        observation["host_stop"] = json!("stopped processes=0");
+                        return Ok(true);
+                    }
+                }
+                Err(cause) => {
+                    operation.close_step_failed(
+                        CloseStep::Stop,
+                        observation,
+                        json!({"host_stop": "pane-read-failed", "cause": cause}),
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+        // A merge close with neither a local pane nor a provider pane has
+        // no exit screen to wait on after the provider confirms the stop.
+        let await_exit = bound_pane.is_none_or(|pane| pane == hosted::PaneKind::Verb)
+            || self
+                .lane
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.pane.is_some());
         stop_host_harness(
             operation,
             self.lane,
             harness,
             self.no_landing(),
+            await_exit,
             observation,
         )
     }
@@ -957,7 +1087,8 @@ impl Close<'_> {
         operation: &mut LaneOperation,
         observation: &mut Value,
     ) -> Result<bool> {
-        let asked = if self.mail_guard {
+        self.progress.carry(observation);
+        let asked = if self.mail_guard && !self.progress.mail_drained {
             let mut asked = match operation.failed_launch_close(self.lane) {
                 Ok(asked) => asked,
                 Err(unread) => {
@@ -988,6 +1119,12 @@ impl Close<'_> {
         } else {
             None
         };
+        if self.close_attempt.is_some()
+            && self.provider_stops()
+            && !self.host_stopped(operation, observation)?
+        {
+            return Ok(false);
+        }
         if !self.no_landing()
             && let Err(cause) = operation.stop_validations(self.lane)?
         {
@@ -1005,7 +1142,13 @@ impl Close<'_> {
             .cycle
             .and_then(|cycle| cycle["commit"].as_str())
             .filter(|sha| {
-                !self.no_landing() && sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                !self.no_landing()
+                    && !self
+                        .close_attempt
+                        .and_then(crate::state::CloseAttempt::merge_recovery)
+                        .unwrap_or(false)
+                    && sha.len() == 40
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
             });
         if ends_item || delivered.is_some() {
             match operation.close_out_files(self.lane, ends_item, delivered)? {
@@ -1023,10 +1166,13 @@ impl Close<'_> {
                 }
             }
         }
-        if provider_stops(self.ground, self.lane) && !self.host_stopped(operation, observation)? {
+        if self.close_attempt.is_none()
+            && self.provider_stops()
+            && !self.host_stopped(operation, observation)?
+        {
             return Ok(false);
         }
-        if !provider_closes(self.ground, self.lane) {
+        if !provider_closes(self.ground, self.lane) || self.progress.close.is_some() {
             return Ok(true);
         }
         let asked = match asked {
@@ -1235,14 +1381,17 @@ fn owes_close_out(ground: Option<&CloseGround>, lane: &Lane) -> bool {
 
 /// Whether the close's effect asks the provider's stop: a lane that exits
 /// in its window ([`Lane::exits_in_window`]), on any ground but a
-/// host-absent close, which has no host to ask; and a hosted viewer's lane
-/// on the `no-landing` ground, whose kept sandbox the provider's close
-/// never ends and whose window runs no harness.
-fn provider_stops(ground: Option<&CloseGround>, lane: &Lane) -> bool {
+/// host-absent close, which has no host to ask. A hosted merge close also
+/// stops through the effect, after the transition binds the proven attempt.
+/// A hosted viewer's no-landing close stops the harness its window never
+/// ran, leaving the sandbox standing.
+pub(super) fn provider_stops(ground: Option<&CloseGround>, lane: &Lane) -> bool {
     let kept_viewer = lane.viewer()
         && lane.provider_hosted()
         && matches!(ground, Some(CloseGround::NoLanding { .. }));
-    (lane.exits_in_window() || kept_viewer) && !ground.is_some_and(CloseGround::host_absent)
+    let merged = lane.provider_hosted() && ground.is_some_and(CloseGround::merged);
+    (lane.exits_in_window() || kept_viewer || merged)
+        && !ground.is_some_and(CloseGround::host_absent)
 }
 
 /// Whether the close's effect needs a hosted viewer's harness read gone
@@ -1281,22 +1430,26 @@ fn cycle_merged(cycle: &Value) -> bool {
                 .is_some_and(|m| !m.is_empty()))
 }
 
-/// A hosted row keeps its previous cycle across launches. A landing counts
-/// for the current attempt at or after that attempt began.
-fn hosted_attempt_landed(lane: &Lane, cycle: &Value) -> bool {
+/// A resumed row can keep a delivery from an earlier session.
+pub(super) fn attempt_landed(lane: &Lane, cycle: &Value) -> bool {
     let started = lane
         .session_since
         .as_deref()
         .or(lane.launched_at.as_deref())
         .and_then(agent_runtime::clock::epoch_secs);
-    let delivered = cycle
+    started
+        .zip(merge_epoch(cycle))
+        .is_some_and(|(start, end)| end >= start)
+}
+
+pub(super) fn merge_epoch(cycle: &Value) -> Option<u64> {
+    if !cycle_merged(cycle) {
+        return None;
+    }
+    cycle
         .pointer("/stamps/merged")
         .and_then(Value::as_str)
-        .and_then(agent_runtime::clock::epoch_secs);
-    cycle_merged(cycle)
-        && started
-            .zip(delivered)
-            .is_some_and(|(start, end)| end >= start)
+        .and_then(agent_runtime::clock::epoch_secs)
 }
 
 /// `observation` with the pane the set records under the harness role.
@@ -1352,6 +1505,7 @@ fn stop_host_harness(
     lane: &Lane,
     harness: &str,
     require_stop: bool,
+    await_exit: bool,
     observation: &mut Value,
 ) -> Result<bool> {
     let answer = operation.host_stop(lane, harness)?;
@@ -1374,7 +1528,12 @@ fn stop_host_harness(
             return Ok(false);
         }
     };
-    match operation.host_exited(lane, harness)? {
+    let exited = if await_exit {
+        operation.host_exited(lane, harness)?
+    } else {
+        Ok(true)
+    };
+    match exited {
         Ok(true) => {
             operation.close_step_answered(CloseStep::Stop);
             observation["host_stop"] = json!(format!("stopped processes={processes}"));
@@ -1420,21 +1579,28 @@ pub(super) fn reconcile_close(
     observed: &mut Option<hosted::ListedSandbox>,
 ) -> Result<EffectOutcome> {
     let (lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
-    if let Some(target) = LaneMembers::of(run.engine.path, intent)?
-        .close
-        .as_ref()
-        .and_then(CloseGround::done_sandbox)
-    {
+    let members = LaneMembers::of(run.engine.path, intent)?;
+    if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
         return reconcile_done(run, intent, &lane, target, listings, observed);
     }
     let overseer = fleet(run.engine.path)?.overseer;
     let overseer = overseer.as_ref();
     let mut operation = LaneOperation::open_close(run, intent, &lane)?;
+    let progress = close_progress(&members, intent);
+    let hold = |operation: LaneOperation, mut observation: Value| {
+        progress.carry(&mut observation);
+        operation.hold(reconcile_observation(&item, observation))
+    };
     // Every standing handle is read by its own key first: a wake the lane's
     // writer replaced, or a replacement foreground whose pane is gone, is read
     // here whatever the lane record names now.
     operation.engine().read_standing(overseer)?;
-    if operation.lane_moved(&lane) {
+    if operation.lane_moved(&lane)
+        || members
+            .close_attempt
+            .as_ref()
+            .is_some_and(|proof| !proof.matches(&lane))
+    {
         return moved_lane(
             run,
             operation,
@@ -1442,9 +1608,6 @@ pub(super) fn reconcile_close(
             reconcile_observation(&item, json!({})),
         );
     }
-    let hold = |operation: LaneOperation, observation: Value| {
-        operation.hold(reconcile_observation(&item, observation))
-    };
     if operation.owes_mail_power() {
         return Ok(hold(operation, json!({"close_out": "owed"})));
     }

@@ -1510,6 +1510,18 @@ impl<'a> LaneOperation<'a> {
         hosted::status(&scripts, hosted::host_of(lane), &lane.item, harness)
     }
 
+    /// Ask the hosted Copilot harness to save its totals and exit.
+    pub(super) fn host_copilot_exit(&mut self, lane: &Lane) -> Result<bool> {
+        let _signalled = self.engine.signal()?;
+        let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
+        Ok(hosted::send_copilot_exit(
+            &scripts,
+            hosted::host_of(lane),
+            &lane.item,
+            &self.run.settings.state_dir,
+        ))
+    }
+
     /// The provider's stop of a hosted lane's harness (its `stop --item
     /// ITEM --harness H`), signalled before it runs: what it answered, or
     /// `Err` with the cause of a stop that refused at the dispatcher or gave

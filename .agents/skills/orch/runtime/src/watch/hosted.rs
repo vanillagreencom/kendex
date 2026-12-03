@@ -977,6 +977,11 @@ pub fn send_key(scripts: &Path, host: &str, item: &str, key: &str) -> Result<(),
     }
 }
 
+pub(crate) fn send_copilot_exit(scripts: &Path, host: &str, item: &str, state_dir: &Path) -> bool {
+    send_key(scripts, host, item, "C-c").is_ok()
+        && send_text(scripts, host, item, state_dir, "/exit").is_ok()
+}
+
 /// `send --item ITEM --file FILE` of `text`, the one way a text reaches a
 /// hosted harness, through a file of the state directory's own written for
 /// the call and removed after it. A `Failed` cause of [`SEND_INPUT_UNWRITTEN`]
@@ -1813,6 +1818,7 @@ fn close_request(pass: &Pass, lane: &Lane, reason: &str) -> Value {
         && let FinishedMerge::Eligible { repo, pr } = finished_merge(pass.baseline, lane)
     {
         request["delivery"] = serde_json::json!({"pr": {"pr": pr, "repo": repo}});
+        request["require_merge"] = Value::Bool(true);
     }
     request
 }
@@ -3034,10 +3040,7 @@ fn clone_of(gitfile: &str) -> Option<PathBuf> {
     marker::git_dirs_of(gitfile).and_then(|(_, common)| common.parent().map(Path::to_path_buf))
 }
 
-/// What a hosted lane's work leaves on its host, the proof a merged lane is
-/// done. The configured state directory and the worktree's `tmp` are the
-/// same places the handoff reads. A record in either means the close-out
-/// may still be running. Absence must be confirmed in both places.
+/// Whether the hosted lane still owns checklist repair through its live record.
 pub fn record_left(scripts: &Path, lane: &Lane) -> Answer<()> {
     record_left_with(scripts, lane, |_| ())
 }
@@ -3104,7 +3107,179 @@ pub fn left_locally(state_dir: &Path, lane: &Lane) -> Answer<()> {
             cause: format!("{}: no JSON object", path.display()),
         };
     };
-    if closed_out_this_attempt(&doc, lane) {
+    let stamped = doc
+        .get(state::CLOSED_OUT_AT)
+        .and_then(Value::as_str)
+        .and_then(clock::epoch_secs);
+    if stamped.is_some_and(|stamp| closed_out_this_attempt(stamp, lane)) {
+        Answer::Gone
+    } else {
+        Answer::Live(())
+    }
+}
+
+fn closed_out_this_attempt(stamp: u64, lane: &Lane) -> bool {
+    lane.session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .and_then(clock::epoch_secs)
+        .is_some_and(|began| stamp >= began)
+}
+
+/// A running lane can leave its worktree or prove its close-out. Recovery
+/// needs the replacement's own close-out stamp or receipt.
+#[derive(Clone, Copy)]
+pub(crate) enum CloseOutProof<'a> {
+    Named(&'a state::BoxDelivery),
+    Unnamed,
+    Replacement(&'a state::BoxDelivery),
+}
+
+pub(crate) fn record_left_for(scripts: &Path, lane: &Lane, proof: CloseOutProof<'_>) -> Answer<()> {
+    let root = match file_root(lane) {
+        Ok(root) => root,
+        Err(answer) => return answer,
+    };
+    let configured = match configured_state_dir(scripts, lane, root) {
+        Ok(configured) => configured,
+        Err(cause) => return Answer::Unreadable { cause },
+    };
+    let fallback = Path::new(root).join("tmp");
+    let dir = configured.as_ref().map_or(&fallback, |(dir, _)| dir);
+    let places = handoff_places(dir, &lane.item, Some(Path::new(root)));
+    let fetch = |path: &Path| fetch(scripts, host_of(lane), &lane.item, &path.to_string_lossy());
+    let mut stamped_live = false;
+    for place in &places {
+        match fetch(place) {
+            Answer::Live(text) => match close_out_stamp(place, &text, lane, proof) {
+                Answer::Gone => stamped_live = true,
+                Answer::Live(()) => return Answer::Live(()),
+                Answer::Unreadable { cause } => return Answer::Unreadable { cause },
+            },
+            Answer::Gone => {}
+            Answer::Unreadable { cause } => return Answer::Unreadable { cause },
+        }
+    }
+    if stamped_live {
+        return Answer::Gone;
+    }
+    for place in places {
+        let receipt = crate::archive::close_out_receipt(&place);
+        match fetch(&receipt) {
+            Answer::Live(text) => match close_out_stamp(&receipt, &text, lane, proof) {
+                Answer::Gone => return Answer::Gone,
+                Answer::Live(()) => {}
+                Answer::Unreadable { cause } => return Answer::Unreadable { cause },
+            },
+            Answer::Gone => {}
+            Answer::Unreadable { cause } => return Answer::Unreadable { cause },
+        }
+    }
+    if configured.is_none() && matches!(proof, CloseOutProof::Named(_) | CloseOutProof::Unnamed) {
+        // The linked Git file and the live state can both be absent in a
+        // standing directory. The provider reports a missing path through
+        // cat; reading an existing directory can also refuse.
+        return match fetch(Path::new(root)) {
+            Answer::Gone => Answer::Gone,
+            Answer::Live(_) => Answer::Live(()),
+            Answer::Unreadable { cause } => Answer::Unreadable { cause },
+        };
+    }
+    Answer::Live(())
+}
+
+/// The local teardown proof. A confined lane stamps its live state. An
+/// unconfined lane leaves a receipt beside the removed state.
+pub(crate) fn left_locally_for(
+    project: &Path,
+    fleet_state_dir: &Path,
+    lane: &Lane,
+    proof: CloseOutProof<'_>,
+) -> Answer<()> {
+    let root = lane.mail_root.as_deref().unwrap_or("");
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match proof {
+                CloseOutProof::Named(_) | CloseOutProof::Unnamed => Answer::Gone,
+                CloseOutProof::Replacement(_) => Answer::Live(()),
+            };
+        }
+        Err(e) => {
+            return Answer::Unreadable {
+                cause: format!("{root}: {e}"),
+            };
+        }
+    }
+    let worktree = Path::new(root);
+    let state_dir = match super::lanes::local_state_dir(worktree, project, fleet_state_dir) {
+        Ok(dir) => dir,
+        Err(cause) => return Answer::Unreadable { cause },
+    };
+    let path = state::item_path(&state_dir, &lane.item);
+    match local_text(&path) {
+        Answer::Live(text) => return close_out_stamp(&path, &text, lane, proof),
+        Answer::Gone => {}
+        Answer::Unreadable { cause } => return Answer::Unreadable { cause },
+    }
+    let receipt = crate::archive::close_out_receipt(&path);
+    match local_text(&receipt) {
+        Answer::Live(text) => close_out_stamp(&receipt, &text, lane, proof),
+        Answer::Gone => Answer::Live(()),
+        Answer::Unreadable { cause } => Answer::Unreadable { cause },
+    }
+}
+
+fn local_text(path: &Path) -> Answer<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Answer::Live(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Answer::Gone,
+        Err(e) => Answer::Unreadable {
+            cause: format!("path={} {e}", path.display()),
+        },
+    }
+}
+
+fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_>) -> Answer<()> {
+    let Some(doc) = doc_of(text) else {
+        return Answer::Unreadable {
+            cause: format!("{}: no JSON object", path.display()),
+        };
+    };
+    if !doc.contains_key(state::CLOSED_OUT_AT) {
+        return Answer::Live(());
+    }
+    let stamp: state::CloseOutStamp = match serde_json::from_value(serde_json::Value::Object(doc)) {
+        Ok(stamp) => stamp,
+        Err(error) => {
+            return Answer::Unreadable {
+                cause: format!("{}: {error}", path.display()),
+            };
+        }
+    };
+    let Some(stamped) = clock::epoch_secs(&stamp.closed_out_at) else {
+        return Answer::Live(());
+    };
+    let bound = match (
+        lane.launch_attempt(),
+        stamp.close_out_attempt.as_deref(),
+        proof,
+    ) {
+        (Some(current), Some(written), _) => current == written,
+        (None, None, CloseOutProof::Unnamed) if !lane.extra.contains_key(state::LAUNCH_ATTEMPT) => {
+            legacy_close_out_this_attempt(stamped, lane)
+        }
+        _ => false,
+    };
+    let delivery_matches = match (proof, stamp.close_out_delivery.as_ref()) {
+        (CloseOutProof::Replacement(expected) | CloseOutProof::Named(expected), Some(found)) => {
+            found.same_pull(expected)
+        }
+        (CloseOutProof::Replacement(_) | CloseOutProof::Named(_), None)
+        | (CloseOutProof::Unnamed, Some(_)) => false,
+        (CloseOutProof::Unnamed, None) => true,
+    };
+    if bound && delivery_matches {
         Answer::Gone
     } else {
         Answer::Live(())
@@ -3115,19 +3290,19 @@ pub fn left_locally(state_dir: &Path, lane: &Lane) -> Answer<()> {
 /// attempt began: `session_since`, else `launched_at`. A relaunch keeps the
 /// record, and with it an earlier attempt's stamp, which says nothing of
 /// this one; an attempt with no time read cannot show its stamp is its own.
-fn closed_out_this_attempt(doc: &Document, lane: &Lane) -> bool {
-    let stamped = doc
-        .get(state::CLOSED_OUT_AT)
-        .and_then(Value::as_str)
-        .and_then(clock::epoch_secs);
-    let began = lane
+fn legacy_close_out_this_attempt(stamp: u64, lane: &Lane) -> bool {
+    let begun = lane
         .session_since
         .as_deref()
-        .or(lane.launched_at.as_deref())
-        .and_then(clock::epoch_secs);
-    stamped
-        .zip(began)
-        .is_some_and(|(stamped, began)| stamped >= began)
+        .or(lane.launched_at.as_deref());
+    let phase = lane
+        .extra
+        .get(state::PHASE_SINCE)
+        .and_then(serde_json::Value::as_str)
+        .or(lane.launched_at.as_deref());
+    // Where the legacy row records a relaunch, a timestamp alone cannot
+    // identify its writer across overlapping worker clocks.
+    (phase.is_none() || begun == phase) && closed_out_this_attempt(stamp, lane)
 }
 
 /// The clone [`CLONE_ROW`] keeps for `item` in the watch's baseline beside
@@ -3680,6 +3855,90 @@ fn park_result(item: &str, closed: &Closed) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the fixture creates a live state in its own temporary checkout"
+    )]
+    fn a_local_close_out_receipt_proves_only_the_attempt_that_removed_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut lane: Lane = serde_json::from_value(serde_json::json!({
+            "item": "KEN-1", "status": "running", "mail_root": root,
+            "session_since": "2026-01-29T15:00:00Z"
+        }))
+        .unwrap();
+        let record = state::item_path(&root, &lane.item);
+        let proof = CloseOutProof::Unnamed;
+        assert_eq!(
+            left_locally_for(&root, &root, &lane, proof),
+            Answer::Live(())
+        );
+
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}\n").unwrap();
+        let teardown = |stamp| {
+            crate::archive::close_out(
+                &crate::archive::ArchiveRoot::Unplaced,
+                &root,
+                &root,
+                "KEN-1",
+                &[],
+                agent_runtime::record::Locking::FLOCK,
+                clock::epoch_secs(stamp).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(teardown("2026-01-29T15:10:00Z").removed, [record]);
+        assert_eq!(left_locally_for(&root, &root, &lane, proof), Answer::Gone);
+
+        lane.session_since = Some("2026-01-29T15:20:00Z".into());
+        assert!(teardown("2026-01-29T15:30:00Z").removed.is_empty());
+        assert_eq!(
+            left_locally_for(&root, &root, &lane, proof),
+            Answer::Live(())
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plants the linked checkout and close-out receipt in the connected repository"
+    )]
+    fn a_local_connected_lane_reads_its_own_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("fleet");
+        let clone = root.join("connected");
+        let worktree = root.join("lane");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}/.git/worktrees/lane\n", clone.display()),
+        )
+        .unwrap();
+        let lane: Lane = serde_json::from_value(serde_json::json!({
+            "item": "KEN-1", "status": "running", "mail_root": worktree,
+            "session_since": "2026-01-29T15:00:00Z"
+        }))
+        .unwrap();
+        let connected = state::item_path(&clone.join("tmp"), &lane.item);
+        let fleet = state::item_path(&project.join("overridden"), &lane.item);
+        std::fs::create_dir_all(connected.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(fleet.parent().unwrap()).unwrap();
+        std::fs::write(&fleet, "{}").unwrap();
+        std::fs::write(
+            crate::archive::close_out_receipt(&connected),
+            r#"{"closed_out_at":"2026-01-29T15:10:00Z"}"#,
+        )
+        .unwrap();
+        let proof = CloseOutProof::Unnamed;
+        assert_eq!(
+            left_locally_for(&project, &project.join("overridden"), &lane, proof),
+            Answer::Gone
+        );
+    }
 
     #[test]
     fn ownership_proof_binds_the_item_repo_and_unstarted_generation() {
