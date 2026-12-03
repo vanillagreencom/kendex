@@ -92,6 +92,7 @@ disallowed-methods = [
     { path = "agent_runtime::record::read_document", reason = "a record file is read only by the state module's load" },
     { path = "agent_runtime::record::flock_on_path", reason = "the lock tool is looked up only where the command resolves its locking" },
     { path = "agent_runtime::record::write", reason = "a record is written only by the state module's store" },
+    { path = "agent_runtime::record::edit", reason = "a record is written only by the state module's store" },
     { path = "agent_runtime::record::replace_atomically", reason = "a record is written only by the state module's store" },
     { path = "agent_runtime::record::lock", reason = "a record's lock is taken only by the state module's store" },
     { path = "agent_runtime::record::mutex_lock", reason = "the `mkdir` mutex is taken only by the state module's store" },

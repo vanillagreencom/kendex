@@ -414,35 +414,77 @@ pub fn write<T: Serialize>(
                 });
             }
         }
-        let next = current_revision.map(|r| r + 1).unwrap_or(1);
-        let mut map = match serde_json::to_value(body).map_err(|source| Error::Json {
-            path: path.to_path_buf(),
-            source,
-        })? {
-            Value::Object(map) => map,
-            _ => {
-                return Err(Error::RecordShape {
-                    path: path.to_path_buf(),
-                    field: String::new(),
-                    reason: ShapeReason::NotObject,
-                    cause: "a record body must serialize to a JSON object".to_owned(),
-                });
-            }
-        };
-        for (key, value) in extra {
-            map.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-        let mut ordered = Map::new();
-        ordered.insert(RECORD_VERSION_KEY.to_owned(), Value::from(version));
-        ordered.insert(REVISION_KEY.to_owned(), Value::from(next));
-        for (key, value) in map {
-            if key != RECORD_VERSION_KEY && key != REVISION_KEY {
-                ordered.insert(key, value);
-            }
-        }
-        replace_atomically(path, &Value::Object(ordered))?;
-        Ok(next)
+        write_versioned(path, version, body, extra, current_revision.unwrap_or(0))
     })
+}
+
+/// A typed change made while the versioned record's lock still holds.
+pub enum Edit<T> {
+    Keep,
+    Replace(T),
+    Remove,
+}
+
+pub fn edit<const VERSION: u64, T: DeserializeOwned + Serialize, U: Serialize>(
+    path: &Path,
+    decide: impl FnOnce(&Loaded<T>) -> Result<Edit<U>>,
+) -> Result<()> {
+    let mut guard = lock(path)?;
+    guard.with(|| {
+        let current = read(path, &[VERSION])?.ok_or_else(|| Error::RecordMissing {
+            path: path.to_path_buf(),
+        })?;
+        match decide(&current)? {
+            Edit::Keep => Ok(()),
+            Edit::Replace(body) => {
+                write_versioned(path, VERSION, &body, &current.extra, current.revision)?;
+                Ok(())
+            }
+            Edit::Remove => fs::remove_file(path).map_err(|error| Error::io("remove", path, error)),
+        }
+    })
+}
+
+fn write_versioned<T: Serialize>(
+    path: &Path,
+    version: u64,
+    body: &T,
+    extra: &Map<String, Value>,
+    revision: u64,
+) -> Result<u64> {
+    let next = revision.checked_add(1).ok_or_else(|| {
+        Error::refused(
+            "record-revision-exhausted",
+            &[("path", &path.display().to_string())],
+        )
+    })?;
+    let mut map = match serde_json::to_value(body).map_err(|source| Error::Json {
+        path: path.to_path_buf(),
+        source,
+    })? {
+        Value::Object(map) => map,
+        _ => {
+            return Err(Error::RecordShape {
+                path: path.to_path_buf(),
+                field: String::new(),
+                reason: ShapeReason::NotObject,
+                cause: "a record body must serialize to a JSON object".to_owned(),
+            });
+        }
+    };
+    for (key, value) in extra {
+        map.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    let mut ordered = Map::new();
+    ordered.insert(RECORD_VERSION_KEY.to_owned(), Value::from(version));
+    ordered.insert(REVISION_KEY.to_owned(), Value::from(next));
+    for (key, value) in map {
+        if key != RECORD_VERSION_KEY && key != REVISION_KEY {
+            ordered.insert(key, value);
+        }
+    }
+    replace_atomically(path, &Value::Object(ordered))?;
+    Ok(next)
 }
 
 /// Write `value` to a fresh temporary file beside `path`, created

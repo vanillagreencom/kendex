@@ -850,6 +850,9 @@ impl LaunchCommand {
             Some(Confinement::Unconfined { .. }) | None => None,
         };
         if let Some(wrapper) = wrapper {
+            if terminal_var.is_some() {
+                line.push_str(&wrapper.herdr_socket_directory_check());
+            }
             line.push_str(&format!(
                 "printf '%s\\n' {} > {} && ",
                 shell_quote(&wrapper.text),
@@ -899,13 +902,8 @@ impl LaunchCommand {
             line.push_str(&shell_quote(&wrapper.program));
             for (index, word) in wrapper.words.iter().enumerate() {
                 if terminal_var.is_some() && index + 1 == wrapper.words.len() {
-                    // The core sets this to its actual socket, including
-                    // overrides outside the grant's hidden runtime folder.
-                    line.push_str(" --ro-bind /dev/null \"${HC_TERMINAL_SOCKET:?}\"");
-                    // A non-directory parent also prevents hc from
-                    // starting a second core inside the sandbox.
-                    line.push_str(" --setenv HC_SOCKET /dev/null/herdr.sock");
-                    line.push_str(" --unsetenv HC_TERMINAL_SOCKET");
+                    // The mask follows every grant that could expose the directory.
+                    line.push_str(crate::confine::Wrapper::HERDR_SOCKET_MASK);
                 }
                 line.push(' ');
                 line.push_str(&word.shell());

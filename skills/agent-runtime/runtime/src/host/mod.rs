@@ -742,8 +742,15 @@ mod herdr {
         expected: Option<&Core>,
         operation: impl FnOnce(&mut Rpc, Core) -> Result<T>,
     ) -> Result<T> {
-        let (_child, socket) = start_hc_connect()?;
-        checked(socket, expected, operation)
+        let (mut child, socket) = start_hc_connect()?;
+        match checked(socket, expected, operation) {
+            Err(
+                error @ Error::External {
+                    operation: "hello", ..
+                },
+            ) => Err(child.connect_error(error)),
+            result => result,
+        }
     }
 
     fn checked<T>(
@@ -800,6 +807,35 @@ mod herdr {
         started: Instant,
     }
 
+    fn refusal_key(method: &str, kind: &str, message: &str, hint: &str) -> &'static str {
+        match (method, kind) {
+            ("terminal.get", "not_found") => "hc-terminal-not-found",
+            // Herdr v0.1.21–0.1.22 api/run.rs rejects these before allocation.
+            ("terminal.run", "invalid_params" | "name_taken" | "invalid_template" | "config") => {
+                "hc-launch-refused"
+            }
+            // run.rs::start uses these pairs before allocation. The same kind
+            // from runtime.rs::flush_saved can follow a successful spawn.
+            ("terminal.run", "unavailable")
+                if (message.starts_with("no holder: ")
+                    && hint.starts_with("run hc server restart on this machine, then retry;"))
+                    || (message
+                        == "no holder: the holder disconnected before the terminal could start"
+                        && hint.starts_with("retry; if it keeps failing,"))
+                    || (message == "the core is stopping"
+                        && hint == "run it again once it has stopped") =>
+            {
+                "hc-launch-refused"
+            }
+            ("terminal.send", "blocked") => "hc-input-blocked",
+            ("terminal.send", "finished" | "unavailable" | "not_found") => "hc-input-unsent",
+            ("terminal.keys", "invalid_params" | "finished" | "not_found") => "hc-input-unsent",
+            ("terminal.keys", _) => "hc-key-unconfirmed",
+            ("hello", "unsupported_generation") => "hc-generation-unsupported",
+            _ => "hc-request-refused",
+        }
+    }
+
     impl Rpc {
         fn call<T: DeserializeOwned>(&mut self, method: &'static str, params: Value) -> Result<T> {
             self.id += 1;
@@ -808,12 +844,22 @@ mod herdr {
             )
             .expect("a JSON value encodes");
             request.push(b'\n');
-            let reply = self.exchange(&request).map_err(|e| Error::External {
+            let external = |e: io::Error| Error::External {
                 program: "hc",
                 operation: method,
                 cause: e.to_string(),
-            })?;
-            let invalid = || Error::refused("hc-reply-invalid", &[("method", method)]);
+            };
+            self.write_request(&request).map_err(external)?;
+            // api.rs::terminal_keys types before persistence and the reply.
+            let unanswered = |error: Error| {
+                if method == "terminal.keys" {
+                    Error::refused("hc-key-unconfirmed", &[("cause", error.key())])
+                } else {
+                    error
+                }
+            };
+            let reply = self.read_reply().map_err(|e| unanswered(external(e)))?;
+            let invalid = || unanswered(Error::refused("hc-reply-invalid", &[("method", method)]));
             let reply: Value = serde_json::from_slice(&reply).map_err(|_| invalid())?;
             if reply["jsonrpc"] != "2.0" || reply["id"] != self.id {
                 return Err(invalid());
@@ -821,48 +867,50 @@ mod herdr {
             match (reply.get("result"), reply.get("error")) {
                 (Some(result), None) => T::deserialize(result).map_err(|_| invalid()),
                 (None, Some(error)) => {
-                    let key = match (method, error["data"]["kind"].as_str()) {
-                        ("terminal.get", Some("not_found")) => "hc-terminal-not-found",
-                        // These are rejected before the holder is asked.
-                        // A spawn failure can name an unacknowledged child.
-                        (
-                            "terminal.run",
-                            Some("invalid_params" | "name_taken" | "invalid_template" | "config"),
-                        ) => "hc-launch-refused",
-                        ("terminal.send", Some("blocked")) => "hc-input-blocked",
-                        ("terminal.send", Some("finished" | "unavailable" | "not_found")) => {
-                            "hc-input-unsent"
-                        }
-                        ("hello", Some("unsupported_generation")) => "hc-generation-unsupported",
-                        _ => "hc-request-refused",
-                    };
-                    Err(Error::refused(key, &[("method", method)]))
+                    let kind = error["data"]["kind"].as_str().unwrap_or_default();
+                    let message = error["message"].as_str().unwrap_or_default();
+                    let hint = error["data"]["hint"].as_str().unwrap_or_default();
+                    Err(Error::refused(
+                        refusal_key(method, kind, message, hint),
+                        &[
+                            ("method", method),
+                            ("kind", &super::hc_diagnostic(kind)),
+                            ("message", &super::hc_diagnostic(message)),
+                            ("hint", &super::hc_diagnostic(hint)),
+                        ],
+                    ))
                 }
                 _ => Err(invalid()),
             }
         }
 
-        fn exchange(&mut self, mut request: &[u8]) -> io::Result<Vec<u8>> {
-            let remaining = || {
-                READ_TIMEOUT
-                    .checked_sub(self.started.elapsed())
-                    .filter(|time| !time.is_zero())
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::TimedOut, "Herdr request timed out")
-                    })
-            };
+        fn remaining(&self) -> io::Result<Duration> {
+            READ_TIMEOUT
+                .checked_sub(self.started.elapsed())
+                .filter(|time| !time.is_zero())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Herdr request timed out"))
+        }
+
+        fn write_request(&mut self, mut request: &[u8]) -> io::Result<()> {
             while !request.is_empty() {
+                let remaining = self.remaining()?;
                 let stream = self.stream.get_mut();
-                stream.set_write_timeout(Some(remaining()?))?;
+                stream.set_write_timeout(Some(remaining))?;
                 let written = stream.write(request)?;
                 if written == 0 {
                     return Err(io::ErrorKind::WriteZero.into());
                 }
                 request = &request[written..];
             }
+            Ok(())
+        }
+
+        fn read_reply(&mut self) -> io::Result<Vec<u8>> {
             let mut reply = Vec::new();
             loop {
-                self.stream.get_ref().set_read_timeout(Some(remaining()?))?;
+                self.stream
+                    .get_ref()
+                    .set_read_timeout(Some(self.remaining()?))?;
                 let buffer = self.stream.fill_buf()?;
                 if buffer.is_empty() {
                     return Err(io::ErrorKind::UnexpectedEof.into());
@@ -1875,14 +1923,47 @@ pub fn exec(executable: &OsStr, args: &[std::ffi::OsString], new_group: bool) ->
     std::os::unix::process::CommandExt::exec(&mut command)
 }
 
-/// The transport owns this child for the entire request. An early refusal
-/// or timeout also closes the relay before the caller can try again.
-struct HcConnect(std::process::Child);
+/// The transport kills its relay when the request ends. Reaping stays off
+/// the request path so a stuck child cannot hold the controller's lock.
+struct HcConnect {
+    child: Option<Child>,
+    stderr: std::os::unix::net::UnixStream,
+}
+
+fn hc_diagnostic(text: &str) -> String {
+    text.chars()
+        .take(1024)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+impl HcConnect {
+    fn connect_error(&mut self, error: Error) -> Error {
+        use std::io::Read;
+
+        let mut bytes = [0; 1024];
+        let Ok(len) = self.stderr.read(&mut bytes) else {
+            return error;
+        };
+        let diagnostic = hc_diagnostic(&String::from_utf8_lossy(&bytes[..len]));
+        if diagnostic.is_empty() {
+            return error;
+        }
+        Error::refused(
+            error.key(),
+            &[("operation", "hc connect"), ("cause", &diagnostic)],
+        )
+    }
+}
 
 impl Drop for HcConnect {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            reap_when_exited(child);
+        }
     }
 }
 
@@ -1897,6 +1978,8 @@ fn start_hc_connect() -> Result<(HcConnect, std::os::unix::net::UnixStream)> {
     };
     let start_failed = |error| Failed::Spawn(error).into_error(CALLER);
     let (local, relay) = UnixStream::pair().map_err(start_failed)?;
+    let (stderr, relay_stderr) = UnixStream::pair().map_err(start_failed)?;
+    stderr.set_nonblocking(true).map_err(start_failed)?;
     let input = OwnedFd::from(relay.try_clone().map_err(start_failed)?);
     let output = OwnedFd::from(relay);
     let mut command = Command::new(CALLER.program);
@@ -1909,11 +1992,17 @@ fn start_hc_connect() -> Result<(HcConnect, std::os::unix::net::UnixStream)> {
         .arg(CALLER.operation)
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output))
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(relay_stderr)))
         .spawn()
         .map_err(start_failed)?;
     count_start(OsStr::new(CALLER.program), CALLER.tag);
-    Ok((HcConnect(child), local))
+    Ok((
+        HcConnect {
+            child: Some(child),
+            stderr,
+        },
+        local,
+    ))
 }
 
 /// The one spawn site. `alone`: the child's environment is `place.env`

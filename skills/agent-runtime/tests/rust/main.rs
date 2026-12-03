@@ -1060,6 +1060,10 @@ impl PrivateHerdr {
         };
         std::fs::create_dir_all(core.root.path().join("config/herdr-core")).unwrap();
         std::fs::create_dir_all(core.root.path().join(".local/bin")).unwrap();
+        let sockets = core.socket().parent().unwrap().to_owned();
+        std::fs::create_dir(&sockets).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(sockets, std::fs::Permissions::from_mode(0o700)).unwrap();
         let output = core
             .command("hc")
             .args(["server", "start"])
@@ -1073,6 +1077,10 @@ impl PrivateHerdr {
         core
     }
 
+    fn socket(&self) -> PathBuf {
+        self.root.path().join("sockets/hc.sock")
+    }
+
     fn command(&self, executable: impl AsRef<std::ffi::OsStr>) -> Command {
         let root = self.root.path();
         let mut command = Command::new(executable);
@@ -1080,9 +1088,11 @@ impl PrivateHerdr {
             .envs([
                 ("HOME", root.to_path_buf()),
                 ("XDG_CONFIG_HOME", root.join("config")),
+                ("XDG_DATA_HOME", root.join("data")),
+                ("XDG_CACHE_HOME", root.join("cache")),
                 ("XDG_STATE_HOME", root.join("state")),
                 ("XDG_RUNTIME_DIR", root.to_path_buf()),
-                ("HC_SOCKET", root.join("hc.sock")),
+                ("HC_SOCKET", self.socket()),
             ])
             .env_remove("HC_TERMINAL_ID")
             .env_remove("HC_TERMINAL_SOCKET")
@@ -1928,21 +1938,30 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
             method = req["method"]
             if method == "terminal.run" and mode == "refuse":
                 sys.stdout.write(json.dumps({"jsonrpc":"2.0", "id":req["id"],
-                    "error":{"code":-32000, "message":"fixture pre-spawn config refusal", "data":{"kind":"config"}}}) + "\n")
+                    "error":{"code":-32000, "message":"no holder: fixture holder startup failed",
+                    "data":{"kind":"unavailable", "hint":"run hc server restart on this machine, then retry; see holder.log and core.log in the state directory"}}}) + "\n")
                 sys.stdout.flush()
                 break
+            if method == "terminal.send":
+                Path(os.environ["FIXTURE_SENT"]).write_bytes(line)
             core.stdin.write(line)
             core.stdin.flush()
             reply = core.stdout.readline()
             result = json.loads(reply).get("result")
             if method == "server.status":
                 guarded = True
-            if method == "terminal.run" and mode == "drop":
+            if method == "terminal.keys" and mode == "drop-key" and result is not None:
+                Path(os.environ["FIXTURE_SEEN"]).write_bytes(reply)
+                break
+            if method == "terminal.run" and mode in ("drop", "save-failed"):
                 with Path(os.environ["FIXTURE_SEEN"]).open("a") as seen:
                     seen.write(json.dumps(result) + "\n")
+                if mode == "save-failed":
+                    sys.stdout.write(json.dumps({"jsonrpc":"2.0", "id":req["id"],
+                        "error":{"code":-32000, "message":"cannot save terminals: fixture write failed; the operation may already have completed",
+                        "data":{"kind":"unavailable", "hint":"check the terminal and disk before retrying"}}}) + "\n")
+                    sys.stdout.flush()
                 break
-            if method == "terminal.send":
-                Path(os.environ["FIXTURE_SENT"]).write_bytes(reply)
             pause = (mode == "foreground" and method == "terminal.get" and guarded
                      or mode == "accepted" and method == "terminal.send")
             if pause and result is not None:
@@ -2223,6 +2242,18 @@ fn standalone_herdr_keeps_engine_acceptance_separate_from_the_transcript_after_l
         &record,
     );
     assert_eq!(replay["refusal"]["key"], "pane-gone", "{replay}");
+    std::fs::remove_file(&relay.sent).unwrap();
+    let fresh_line = "fresh delivery after recovery";
+    let fresh = standalone_reply(
+        &mut relay.command(&core, "observe"),
+        &["deliver", "--line", fresh_line],
+        &record,
+    );
+    assert_eq!(fresh["refusal"]["key"], "pane-gone", "{fresh}");
+    assert!(
+        !relay.sent.exists(),
+        "the fresh delivery dispatched terminal.send"
+    );
     let stopped = core.cli(&["stop"], &record);
     assert_eq!(
         stopped["result"]["stop"]["outcome"], "already-gone",
@@ -2242,7 +2273,9 @@ fn standalone_herdr_keeps_engine_acceptance_separate_from_the_transcript_after_l
     assert_eq!(detail["pid"], replacement_pid, "{detail}");
     let screen = core.command("hc").args(["read", address]).output().unwrap();
     assert!(screen.status.success(), "{}", isolation::stderr(&screen));
-    assert!(!String::from_utf8_lossy(&screen.stdout).contains(line));
+    let screen = String::from_utf8_lossy(&screen.stdout);
+    assert!(!screen.contains(line));
+    assert!(!screen.contains(fresh_line));
 }
 
 #[test]
@@ -2300,12 +2333,45 @@ fn standalone_herdr_distinguishes_unreadable_detail_from_a_normal_exit() {
 
 #[test]
 #[cfg(unix)]
+fn standalone_herdr_reports_an_unanswered_key_as_unconfirmed() {
+    if !herdr_available() {
+        return;
+    }
+    let core = PrivateHerdr::start();
+    core.guard();
+    let cwd = core.root.path().canonicalize().unwrap();
+    let relay = HerdrRelay::new(&cwd).unwrap();
+    let home = cwd.join("home");
+    let typed = cwd.join("dialog-input");
+    let id = "herdr-key-unconfirmed";
+    let (program, _) = standalone_claude_program(&cwd, &home, id, &recording(DIALOG, &typed));
+    let record = cwd.join("record.json");
+    let pane = standalone_herdr_launch(&core, &cwd, &program, &home, id, &record);
+    let address = pane["terminal"]["address"].as_str().unwrap();
+    standalone_wait("the original process displays its dialog", || {
+        let screen = core.command("hc").args(["read", address]).output().unwrap();
+        String::from_utf8_lossy(&screen.stdout)
+            .contains("Do you want to proceed?")
+            .then_some(())
+    });
+    let reply = standalone_reply(
+        &mut relay.command(&core, "drop-key"),
+        &["deliver", "--key", "Enter"],
+        &record,
+    );
+    assert_eq!(reply["refusal"]["key"], "key-unconfirmed", "{reply}");
+    assert!(relay.paused_reply()["result"].is_object());
+    assert_eq!(typed_lines(&typed, "[]\n"), "[]\n");
+}
+
+#[test]
+#[cfg(unix)]
 fn standalone_herdr_checks_the_guard_core_and_original_process() {
-    if !Command::new("hc")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    use agent_runtime::launch::shell_quote;
+
+    let required = std::env::var_os("AGENT_RUNTIME_REQUIRE_HERDR_CONFINEMENT").is_some();
+    if !herdr_available() {
+        assert!(!required, "the Linux confinement fixture requires hc");
         return;
     }
     let core = PrivateHerdr::start();
@@ -2322,7 +2388,7 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
     let proof = root.join("launch-env");
     let socket_probe = root.join("socket-probe");
     let source = source.replacen("#!/bin/bash\n", &format!(
-        "#!/bin/bash\nprintf '%s %s %s %s\\n' \"${{AGENT_RUNTIME_TERMINAL-unset}}\" \"${{AGENT_RUNTIME_MANAGED-unset}}\" \"${{CLAUDE_CODE_CHILD_SESSION-unset}}\" \"$(umask)\" > '{}'\nif hc ls >/dev/null 2>&1; then echo open; else echo hidden; fi > '{}'\n", proof.display(), socket_probe.display()
+        "#!/bin/bash\nprintf '%s %s %s %s\\n' \"${{AGENT_RUNTIME_TERMINAL-unset}}\" \"${{AGENT_RUNTIME_MANAGED-unset}}\" \"${{CLAUDE_CODE_CHILD_SESSION-unset}}\" \"$(umask)\" > '{}'\n{{ if hc ls >/dev/null 2>&1; then echo open; else echo hidden; fi\nif [ -S {} ]; then echo socket; else echo masked; fi\nholder=$(find {} -maxdepth 1 -type s ! -name hc.sock -print -quit) || exit 1\nif [ -n \"$holder\" ]; then echo holder; else echo 'no holder'; fi; }} > '{}'\n", proof.display(), shell_quote(&core.socket().display().to_string()), shell_quote(&core.socket().parent().unwrap().display().to_string()), socket_probe.display()
     ), 1);
     write_executable(&program, source);
     let intent = root.join("intent.json");
@@ -2354,6 +2420,41 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
     );
     assert!(!record.exists());
     core.guard();
+    let bad_selector = standalone_reply(
+        core.command(binary())
+            .env("HC_SOCKET", root.join("x".repeat(200))),
+        &launch,
+        &record,
+    );
+    assert_eq!(
+        refusal_field(&bad_selector, "operation").as_deref(),
+        Some("hc connect"),
+        "{bad_selector}"
+    );
+    assert!(
+        refusal_field(&bad_selector, "cause")
+            .is_some_and(|cause| cause.contains("socket") && cause.contains("HC_SESSION")),
+        "{bad_selector}"
+    );
+    let guard_config = std::fs::read_to_string(root.join("config/herdr-core/config.toml")).unwrap();
+    core.config(&format!("{guard_config}headless = 'bogus'\n"));
+    let invalid_config = core.cli(&launch, &record);
+    assert_eq!(
+        invalid_config["refusal"]["key"], "hc-launch-refused",
+        "{invalid_config}"
+    );
+    assert_eq!(
+        refusal_field(&invalid_config, "kind").as_deref(),
+        Some("config"),
+        "{invalid_config}"
+    );
+    assert!(
+        refusal_field(&invalid_config, "message")
+            .is_some_and(|message| message.contains("headless")),
+        "{invalid_config}"
+    );
+    assert!(!record.exists());
+    core.config(&guard_config);
 
     let opened = core.cli(&launch, &record);
     assert_eq!(opened["ok"], true, "{opened}");
@@ -2376,7 +2477,10 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         std::fs::read_to_string(&proof).unwrap(),
         format!("{core_id}/{address} unset unset 0027\n")
     );
-    assert_eq!(std::fs::read_to_string(&socket_probe).unwrap(), "open\n");
+    assert_eq!(
+        std::fs::read_to_string(&socket_probe).unwrap(),
+        "open\nsocket\nholder\n"
+    );
     let forced = core.cli(&["deliver", "--line", "do not send", "--force"], &record);
     assert_eq!(forced["refusal"]["key"], "hc-force-unsupported", "{forced}");
     core.config("shell = ['/bin/sh']\n");
@@ -2411,11 +2515,17 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
     assert_eq!(value["pane"]["original"], *original);
 
     #[cfg(target_os = "linux")]
-    if Command::new("bwrap")
+    let confinement_available = Command::new("bwrap")
         .args(["--ro-bind", "/", "/", "--", "/bin/true"])
         .status()
-        .is_ok_and(|status| status.success())
-    {
+        .is_ok_and(|status| status.success());
+    #[cfg(target_os = "linux")]
+    assert!(
+        !required || confinement_available,
+        "the Linux confinement fixture requires a working bwrap"
+    );
+    #[cfg(target_os = "linux")]
+    if confinement_available {
         let mut confined: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&intent).unwrap()).unwrap();
         // This intentionally binds the parent of the core socket into the
@@ -2430,7 +2540,7 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let probe = loop {
             if let Ok(probe) = std::fs::read_to_string(&socket_probe)
-                && !probe.is_empty()
+                && probe.lines().count() == 3
             {
                 break probe;
             }
@@ -2448,7 +2558,7 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
         };
-        assert_eq!(probe, "hidden\n");
+        assert_eq!(probe, "hidden\nmasked\nno holder\n");
         let stopped = core.cli(&["stop"], &confined_record);
         assert_eq!(stopped["result"]["stop"]["outcome"], "stopped", "{stopped}");
     }
@@ -2469,11 +2579,12 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     std::fs::create_dir(&home).unwrap();
     plant_login(&home);
     let program = turns_stub(root, &home, false);
+    std::fs::create_dir(root.join("nested")).unwrap();
     let intent = root.join("intent.json");
     std::fs::write(
         &intent,
         serde_json::json!({
-            "harness": "claude", "home": home, "cwd": root, "program": program,
+            "harness": "claude", "home": home, "cwd": "nested", "program": program,
             "session_id": "herdr-receipt",
         })
         .to_string(),
@@ -2487,18 +2598,33 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
         "--window-name",
         "fixture",
     ];
-    let relay = |mode| standalone_reply(&mut fixture_relay.command(&core, mode), &launch, &record);
+    let relay = |mode| {
+        standalone_reply(
+            fixture_relay.command(&core, mode).current_dir(root),
+            &launch,
+            &record,
+        )
+    };
     let refusal = relay("refuse");
     assert_eq!(refusal["refusal"]["key"], "hc-launch-refused", "{refusal}");
     assert!(!record.exists());
-    let lost = relay("drop");
+    assert_eq!(
+        refusal["refusal"]["fields"][1],
+        serde_json::json!(["kind", "unavailable"])
+    );
+    let lost = relay("save-failed");
     assert_eq!(lost["refusal"]["key"], "hc-launch-unconfirmed", "{lost}");
     let opened_once = std::fs::read_to_string(opened).unwrap();
     let observed: serde_json::Value = serde_json::from_str(&opened_once).unwrap();
     let pending = std::fs::read(&record).unwrap();
     let mut saved: serde_json::Value = serde_json::from_slice(&pending).unwrap();
     assert_eq!(saved["pane"]["host"], "herdr-opening");
-    let attempt = saved["pane"]["attempt"].as_str().unwrap().to_owned();
+    assert_eq!(
+        saved["intent"]["cwd"],
+        serde_json::json!(root.canonicalize().unwrap().join("nested"))
+    );
+    assert!(saved["pane"].get("attempt").is_none());
+    let attempt = saved["herdr_attempt"].as_str().unwrap().to_owned();
     let receipt = agent_runtime::record::receipt_path(root, &attempt);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while !receipt.exists() {
@@ -2552,7 +2678,6 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     // Matching metadata and a local address alone do not identify the
     // original program. The running core still holds its original argv.
     let bad_attempt = "1-1";
-    saved["pane"]["attempt"] = bad_attempt.into();
     saved["herdr_attempt"] = bad_attempt.into();
     let mut stale: serde_json::Value = serde_json::from_slice(&original_receipt).unwrap();
     stale["intent"] = bad_attempt.into();
@@ -2597,6 +2722,10 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
         second.engine(&["get", "--json", address])["pid"],
         neighbour["pid"]
     );
+    let mut legacy: serde_json::Value = serde_json::from_slice(&pending).unwrap();
+    legacy["pane"]["attempt"] = attempt.clone().into();
+    legacy["future_field"] = "preserved".into();
+    std::fs::write(&record, legacy.to_string()).unwrap();
     let recovered = relay("drop");
     assert_eq!(recovered["ok"], true, "{recovered}");
     assert_eq!(
@@ -2609,6 +2738,12 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     );
     assert_eq!(std::fs::read_to_string(opened).unwrap(), opened_once);
     assert!(!receipt.exists());
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(published["herdr_attempt"], attempt);
+    assert_eq!(published["future_field"], "preserved");
+    assert!(published["pane"].get("attempt").is_none());
+    assert!(recovered["result"].get("herdr_attempt").is_none());
     let inspected = core.cli(&["inspect"], &record);
     assert_eq!(
         inspected["result"]["herdr_program"]["program"], "live",
@@ -3700,6 +3835,7 @@ fn a_launch_whose_line_never_reached_its_window_closes_it_and_one_whose_paste_we
             .arg("--socket")
             .arg(&pane.socket)
             .args(["--session", &pane.session, "--window-name", "launched"])
+            .env("AGENT_RUNTIME_HOST", "hc")
             .env("PATH", &path)
             .output()
             .unwrap();

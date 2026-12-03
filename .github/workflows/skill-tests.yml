@@ -2119,6 +2119,14 @@ jobs:
         if: steps.runtime-selection.outputs.packages != ''
         env: *pane-hc-env
         run: *pane-hc
+      - name: Require Bubblewrap for the Herdr confinement fixture
+        if: contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/test/integration') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/*')
+        run: |
+          if ! command -v bwrap >/dev/null; then
+            APT_IMAGE_FIRST=1 tools/apt-install bubblewrap
+          fi
+          bwrap --ro-bind / / -- /bin/true
+          echo 'AGENT_RUNTIME_REQUIRE_HERDR_CONFINEMENT=1' >>"$GITHUB_ENV"
 
       # The package runtimes' lockfiles, held by cargo-deny to the one policy
       # skills/agent-runtime/runtime/deny.toml names: advisories, licenses,
