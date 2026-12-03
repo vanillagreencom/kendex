@@ -82,7 +82,7 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 const TRIAL: Duration = Duration::from_secs(30);
 
 /// The installed launcher and the worker's base view. The provider record
-/// supplies any assignment-scoped Fleet export.
+/// supplies the native seat and Fleet export authorized for the assignment.
 pub struct WorkerView<'a> {
     pub bwrap: &'a Path,
     pub image: &'a Path,
@@ -146,7 +146,7 @@ impl WorkerView<'_> {
         );
         args.extend([self.checkout.as_os_str(), OsStr::new("/workspace")].map(OsString::from));
         #[cfg(target_os = "linux")]
-        let github = self.github_mount(provider, record, &mut args)?;
+        let github = self.assignment_mounts(provider, record, &mut args)?;
         #[cfg(not(target_os = "linux"))]
         let github = false;
         let path = if github {
@@ -179,7 +179,7 @@ impl WorkerView<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn github_mount(
+    fn assignment_mounts(
         &self,
         provider: &Path,
         process: &Path,
@@ -202,7 +202,7 @@ impl WorkerView<'_> {
         if self.checkout.file_name() != Some(OsStr::new(&format!("{stem}.checkout"))) {
             return Ok(false);
         }
-        let unread = || Error::refused("worker-github-assignment", &[]);
+        let unread = || Error::refused("worker-view-assignment", &[]);
         let path = provider.join(format!("{item}.json"));
         let entry = match std::fs::symlink_metadata(&path) {
             Ok(entry) => entry,
@@ -219,11 +219,10 @@ impl WorkerView<'_> {
             return Err(unread());
         }
         let raw = std::fs::read(&path).map_err(|_| unread())?;
-        let assignment: WorkerGitHubAssignment =
-            serde_json::from_slice(&raw).map_err(|_| unread())?;
-        let Some(grant) = assignment.github else {
+        let assignment: WorkerAssignment = serde_json::from_slice(&raw).map_err(|_| unread())?;
+        if assignment.github.is_none() && assignment.seat.is_none() {
             return Ok(false);
-        };
+        }
         if assignment.version != 1
             || assignment.item != item
             || assignment.assignment != generation
@@ -232,12 +231,49 @@ impl WorkerView<'_> {
         {
             return Err(unread());
         }
+        if let Some(seat) = &assignment.seat {
+            let harness = seat.check(assignment.uid)?;
+            if paths_overlap(&seat.path, provider)
+                || paths_overlap(&seat.path, self.image)
+                || assignment
+                    .github
+                    .as_ref()
+                    .is_some_and(|grant| paths_overlap(&seat.path, &grant.export))
+                || !worker_protected_path(self.bwrap, assignment.uid)
+            {
+                return Err(Error::refused("worker-seat-untrusted", &[]));
+            }
+            let destination = "/run/kendex-seat";
+            args.extend(
+                [
+                    OsStr::new("--bind"),
+                    seat.path.as_os_str(),
+                    OsStr::new(destination),
+                    OsStr::new("--setenv"),
+                    OsStr::new(harness.home_var()),
+                    OsStr::new(destination),
+                ]
+                .map(OsString::from),
+            );
+        }
+        let Some(grant) = assignment.github else {
+            return Ok(false);
+        };
         grant.check(&assignment.repo, assignment.uid)?;
+        self.github_mount(&grant, &assignment.repo, assignment.uid, args)?;
+        Ok(true)
+    }
 
+    #[cfg(target_os = "linux")]
+    fn github_mount(
+        &self,
+        grant: &WorkerGitHubGrant,
+        repo: &str,
+        uid: u32,
+        args: &mut Vec<OsString>,
+    ) -> Result<()> {
         let kit = self.image.join("opt/kendex/github");
-        if !worker_protected_path(self.bwrap, assignment.uid)
-            || !worker_protected_path(&kit, assignment.uid)
-        {
+        if !worker_protected_path(self.bwrap, uid) || !worker_protected_path(&kit, uid) {
             return Err(Error::refused("worker-github-kit", &[]));
         }
         for command in [
@@ -249,9 +285,7 @@ impl WorkerView<'_> {
             "exec/git-remote-https",
         ] {
             if !kit.join(command).canonicalize().is_ok_and(|path| {
-                path.starts_with(&kit)
-                    && executable(&path)
-                    && worker_protected_path(&path, assignment.uid)
+                path.starts_with(&kit) && executable(&path) && worker_protected_path(&path, uid)
             }) {
                 return Err(Error::refused("worker-github-kit", &[]));
             }
@@ -259,7 +293,7 @@ impl WorkerView<'_> {
         let ca = kit.join("ca.pem");
         if !kit.join("native/git-core").is_dir()
             || !ca.is_file()
-            || !worker_protected_path(&ca, assignment.uid)
+            || !worker_protected_path(&ca, uid)
         {
             return Err(Error::refused("worker-github-kit", &[]));
         }
@@ -276,7 +310,7 @@ impl WorkerView<'_> {
         );
         for (name, value) in [
             ("ORCH_LANE_GH_MODE", "worker"),
-            ("ORCH_LANE_GH_REPO", assignment.repo.as_str()),
+            ("ORCH_LANE_GH_REPO", repo),
             ("ORCH_LANE_GH_TOKEN_FILE", "/run/kendex-fleet/token"),
             ("ORCH_LANE_NATIVE_GIT", "/opt/kendex/github/native/git"),
             (
@@ -298,13 +332,13 @@ impl WorkerView<'_> {
         ] {
             args.extend(["--setenv", name, value].map(OsString::from));
         }
-        Ok(true)
+        Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Deserialize)]
-struct WorkerGitHubAssignment {
+struct WorkerAssignment {
     version: u8,
     item: String,
     assignment: String,
@@ -312,6 +346,56 @@ struct WorkerGitHubAssignment {
     repo: String,
     phase: String,
     github: Option<WorkerGitHubGrant>,
+    seat: Option<WorkerSeat>,
+}
+
+#[cfg(target_os = "linux")]
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct WorkerSeat {
+    path: PathBuf,
+    harness: String,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerSeat {
+    fn check(&self, uid: u32) -> Result<Harness> {
+        use std::os::unix::fs::MetadataExt;
+
+        let refused = || Error::refused("worker-seat-untrusted", &[]);
+        let harness = Harness::parse(&self.harness).ok_or_else(refused)?;
+        let parent = self.path.parent().ok_or_else(refused)?;
+        if parent.file_name() != Some(OsStr::new(harness.name()))
+            || !worker_protected_path(parent, uid)
+            || !worker_directory(&self.path)
+        {
+            return Err(refused());
+        }
+        let entry = std::fs::symlink_metadata(&self.path).map_err(|_| refused())?;
+        if entry.uid() != uid
+            || entry.mode() & 0o777 != 0o700
+            || (entry.dev(), entry.ino()) != (self.device, self.inode)
+        {
+            return Err(refused());
+        }
+        let home = self.path.to_str().ok_or_else(refused)?;
+        let file = crate::accounts::usage::credential_path(harness, home);
+        let credential = std::fs::symlink_metadata(file).map_err(|_| refused())?;
+        if !credential.is_file()
+            || credential.uid() != uid
+            || credential.nlink() != 1
+            || credential.mode() & 0o077 != 0
+        {
+            return Err(refused());
+        }
+        Ok(harness)
+    }
 }
 
 #[cfg(target_os = "linux")]

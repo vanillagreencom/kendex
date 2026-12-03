@@ -4774,7 +4774,7 @@ def worker_fleet_fixture(runtime):
     git_core = Path(subprocess.check_output([native_git, "--exec-path"], text=True).strip())
     http = (git_core / "git-remote-http").resolve()
     interpreter = Path("/bin/bash").resolve()
-    auxiliary = tuple(Path(shutil.which(name)).resolve() for name in ("env", "dirname", "readlink"))
+    auxiliary = tuple(Path(shutil.which(name)).resolve() for name in ("env", "dirname", "readlink", "mv"))
     image = SshHostTests.worker_image(SimpleNamespace(root=fixture, env={"REAL_GIT": str(native_git)}),
                                      extra=(native_gh, http, interpreter, *auxiliary))
     (image / "usr/bin").mkdir(parents=True)
@@ -4833,7 +4833,7 @@ os.execv({str(bwrap)!r}, [{str(bwrap)!r}, *args])
 """)
     network.chmod(0o755)
 
-    def command(verb, item="worker", *, grant=True, workload=None, selected_export=directory):
+    def command(verb, item="worker", *, grant=True, workload=None, selected_export=directory, seat=None):
         words = [
             shutil.which("setpriv"), "--reuid", "1", "--regid", "1", "--clear-groups",
             sys.executable, entry, "--root", pool, "--uid", "1", "--repo", repo,
@@ -4842,6 +4842,9 @@ os.execv({str(bwrap)!r}, [{str(bwrap)!r}, *args])
         ]
         if grant:
             words.extend(["--fleet-export", selected_export, "--fleet-publisher-uid", "0", "--github-kit", host_kit])
+        if seat is not None:
+            harness, path = seat
+            words.extend(["--seat-harness", harness, "--seat-dir", path])
         if workload is not None:
             words.extend(["--bwrap", network, "--image", image, "--", "/bin/bash", "-ec", workload])
         return words
@@ -4854,18 +4857,70 @@ os.execv({str(bwrap)!r}, [{str(bwrap)!r}, *args])
             assert result.returncode == 0, result.stderr
         return result.stdout
 
+    provider = json.loads(call("task-status", "seat-probe", grant=False))["provider"]
+    seats = fixture / "seats" / provider
+    native_seats = {
+        "claude": ("CLAUDE_CONFIG_DIR", ".credentials.json"),
+        "codex": ("CODEX_HOME", "auth.json"),
+        "copilot": ("COPILOT_HOME", "config.json"),
+        "pi": ("PI_CODING_AGENT_DIR", "auth.json"),
+    }
+
+    def enroll(harness, name):
+        seat = seats / harness / name
+        seat.mkdir(parents=True)
+        for parent in (seat.parent, seats, seats.parent):
+            parent.chmod(0o755)
+        auth = seat / native_seats[harness][1]
+        auth.write_text(name + "\n")
+        os.chown(auth, 1, 1)
+        auth.chmod(0o600)
+        os.chown(seat, 1, 1)
+        seat.chmod(0o700)
+        return harness, seat
+
+    def seat_workload(harness, name, other):
+        variable, filename = native_seats[harness]
+        unused = "".join("${" + key + ":-}" for key, _ in native_seats.values() if key != variable)
+        return f"""
+test "${variable}" = /run/kendex-seat
+test -z "{unused}"
+test ! -e {shlex.quote(str(other))} || {{ printf '%s\n' 'another native seat backing is visible' >&2; exit 43; }}
+read -r current < "${variable}/{filename}"
+test "$current" = {shlex.quote(name)}
+printf '%s\n' {shlex.quote(name + "-renewed")} > "${variable}/next"
+mv "${variable}/next" "${variable}/{filename}"
+"""
+
+    parent_seat = enroll("codex", "parent")
+    sibling_seat = enroll("pi", "delegate")
+    malformed = enroll("claude", "malformed")
+    bad_file = malformed[1] / ".credentials.json"
+    bad_file.unlink()
+    bad_file.symlink_to(parent_seat[1] / "auth.json")
+    call("create", "bad-seat", grant=False, seat=malformed, refused="worker-seat-untrusted")
+    call("create", "wrong-seat", grant=False, seat=("pi", parent_seat[1]), refused="worker-seat-enrollment")
+    task = command("task-launch", "wrong-harness", grant=False, seat=parent_seat)
+    task.extend(["--provider", provider, "--bwrap", network, "--image", image, "--task-program", "/bin/sh"])
+    request = {"harness": "pi", "model": "fixture", "effort": "default", "brief": "", "inputs": []}
+    rejected = subprocess.run(task, input=json.dumps(request), capture_output=True, text=True, timeout=10)
+    assert rejected.returncode == 1
+    assert json.loads(rejected.stdout)["refusal"]["key"] == "worker-seat-harness"
+    assert not (pool / "wrong-harness.json").exists()
+
     directory.parent.chmod(0o777)
-    call("create", refused="worker-github-export")
+    call("create", seat=parent_seat, refused="worker-github-export")
     directory.parent.chmod(0o755)
     call("create", selected_export=sibling_export, refused="worker-github-export")
-    prepared = json.loads(call("create"))
+    prepared = json.loads(call("create", seat=parent_seat))
     checkout = Path(prepared["checkout"])
     assert (checkout / ".git/refs/remotes/origin/main").is_file()
     record = json.loads((pool / "worker.json").read_text())
     assert record["repo"] == repo and record["github"]["inode"] == directory.stat().st_ino
     assert "token" not in record["github"]
+    assert set(record["seat"]) == {"path", "harness", "device", "inode"}
 
-    script = f"""
+    script = seat_workload("codex", "parent", sibling_seat[1]) + f"""
 test "$ORCH_LANE_GH_REPO" = {shlex.quote(repo)}
 test -z "${{GH_TOKEN:-}}${{GITHUB_TOKEN:-}}${{SSH_AUTH_SOCK:-}}"
 test ! -e {shlex.quote(str(sibling_export / "token"))}
@@ -4890,7 +4945,7 @@ for generation in first second; do
     read -r continue_work
 done
 """
-    child = subprocess.Popen(command("exec", workload=script), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    child = subprocess.Popen(command("exec", workload=script, seat=parent_seat), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
     try:
         def read_generation(name):
@@ -4901,9 +4956,16 @@ done
                 raise AssertionError((name, observed, child.stderr.read()))
 
         read_generation("first")
-        call("create", "sibling", grant=False)
-        call("exec", "sibling", grant=False, workload='test -z "${ORCH_LANE_GH_MODE:-}" && test ! -e /run/kendex-fleet')
-        call("close", "sibling", grant=False)
+        call("create", "duplicate-seat", grant=False, seat=parent_seat, refused="worker-seat-in-use")
+        for harness in ("claude", "copilot", "pi"):
+            sibling = sibling_seat if harness == "pi" else enroll(harness, harness)
+            name = sibling[1].name
+            offline = 'test -z "${ORCH_LANE_GH_MODE:-}"; test ! -e /run/kendex-fleet\n'
+            call("create", harness, grant=False, seat=sibling)
+            call("exec", harness, grant=False, seat=sibling,
+                 workload=offline + seat_workload(harness, name, parent_seat[1]))
+            call("close", harness, grant=False, seat=sibling)
+            assert (sibling[1] / native_seats[harness][1]).read_text() == name + "-renewed\n"
         successor = directory / "next"
         successor.write_text("ghs_fixture_second")
         successor.chmod(0o644)
@@ -4913,15 +4975,27 @@ done
         read_generation("second")
 
         shutil.rmtree(checkout)
-        call("close")
+        call("close", seat=parent_seat)
         assert child.wait(timeout=10) != 0
         assert token.read_text() == "ghs_fixture_second"
+        assert (parent_seat[1] / "auth.json").read_text() == "parent-renewed\n"
+        assert not (pool / "worker.json").exists() and not Path(prepared["process"]).exists()
     finally:
         if child.poll() is None:
             child.stdin.close()
             child.wait(timeout=10)
         for stream in (child.stdin, child.stdout, child.stderr):
             stream.close()
+
+    call("create", "seat-replacement", grant=False, seat=parent_seat)
+    original_seat = parent_seat[1].with_name("prior-parent")
+    parent_seat[1].rename(original_seat)
+    enroll("codex", "parent")
+    call("exec", "seat-replacement", grant=False, seat=parent_seat,
+         workload="exit 0", refused="worker-seat-untrusted")
+    call("close", "seat-replacement", grant=False, seat=parent_seat)
+    assert (original_seat / "auth.json").read_text() == "parent-renewed\n"
+    assert (parent_seat[1] / "auth.json").read_text() == "parent\n"
 
     call("create", "replacement")
     previous = directory.with_name("previous")
