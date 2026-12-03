@@ -27,7 +27,28 @@ cp -R "$SRC/runtime/src" "$PKG/runtime/src"
 SETUP="$PKG/scripts/setup"
 WRAPPER="$PKG/scripts/agent-runtime"
 
-ln -s "$SRC/tests/setup/cargo" "$TMP_ROOT/bin/cargo"
+export FAKE_CARGO_BUILD="$SRC/tests/setup/cargo"
+cat >"$TMP_ROOT/bin/cargo" <<'SHIM'
+#!/usr/bin/env bash
+set -eu
+[ -n "${CARGO_TARGET_DIR:-}" ] || exec "$FAKE_CARGO_BUILD" "$@"
+args=("$@")
+while [ "$1" != --manifest-path ]; do shift; done
+runtime="${2%/*}"
+release="$CARGO_TARGET_DIR/release"
+mkdir -p "$release/deps" "$release/build" "$release/.fingerprint" "$release/incremental"
+: >"$CARGO_TARGET_DIR/.rustc_info.json"
+: >"$release/deps/object.rlib"
+: >"$release/build/output"
+: >"$release/.fingerprint/mark"
+: >"$release/incremental/mark"
+"$FAKE_CARGO_BUILD" "${args[@]}"
+for artifact in "$release"/*; do
+  [ -f "$artifact" ] && [[ "$artifact" != *.d ]] || continue
+  printf '%s: %s/src/main.rs %s/src/lib.rs\n' "$artifact" "${runtime// /\\ }" "${runtime// /\\ }" >"$artifact.d"
+done
+SHIM
+chmod 755 "$TMP_ROOT/bin/cargo"
 ln -s "$SRC/tests/setup/rustup" "$TMP_ROOT/bin/rustup"
 ln -s "$SRC/tests/setup/rustup" "$TMP_ROOT/bin/rustc"
 export FAKE_TOOLCHAINS=1.96.1
@@ -87,6 +108,21 @@ assert_eq "$RC" 0 'premise: the chmod shim passes a -- before the mode to the re
 export FAKE_CARGO_LOG="$TMP_ROOT/cargo.log"
 : >"$FAKE_CARGO_LOG"
 
+# A failed attempt to claim an occupied lock acknowledges the waiting setup.
+REAL_LN="$(command -v ln)"
+export REAL_LN
+cat >"$TMP_ROOT/bin/ln" <<'SHIM'
+#!/bin/sh
+status=0
+"$REAL_LN" "$@" || status=$?
+if [ "$status" -ne 0 ] && [ -n "${SETUP_CLAIM_WAIT_MARK:-}" ] && [ "$1" = -s ]; then
+  printf '%s\n' "$4" >"$SETUP_CLAIM_WAIT_MARK.tmp"
+  mv -- "$SETUP_CLAIM_WAIT_MARK.tmp" "$SETUP_CLAIM_WAIT_MARK"
+fi
+exit "$status"
+SHIM
+chmod 755 "$TMP_ROOT/bin/ln"
+
 run() { # CACHE CMD ARGS... — stdout to $OUT, stderr to $ERR, status to $RC
   local cache="$1"
   shift
@@ -103,27 +139,29 @@ key_of() { # OUT — the key the success line names
 }
 
 concurrent_placement() {
-  local cache="$TMP_ROOT/cache-race" hold="$TMP_ROOT/race-hold" pid binary="" status=0 OUT=""
+  local cache="$TMP_ROOT/cache-race" hold="$TMP_ROOT/race-hold" claim="$TMP_ROOT/race-wait"
+  local pid waiter key before status=0 waiter_status=0
+  before="$(calls)"
   : >"$hold"
   FAKE_CARGO_HOLD="$hold" AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/race-out" 2>"$TMP_ROOT/race-err" &
   pid=$!
-  # Cargo acknowledges the hold after setup has checked the empty cache.
-  if await_marker "$hold.pid"; then
-    run "$cache" "$SETUP"
-    assert_eq "$RC" 0 'concurrent setup: first placement succeeds' "$TMP_ROOT/err"
-    binary="$cache/bin/agent-runtime-$(key_of "$OUT")"
-    ln -- "$binary" "$TMP_ROOT/first-placement" || fail 'concurrent setup: retain the first inode'
-  else
-    fail 'concurrent setup: the held build reaches cargo'
-  fi
+  await_marker "$hold.pid" || fail 'concurrent setup: the held build reaches cargo'
+  SETUP_CLAIM_WAIT_MARK="$claim" AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/wait-out" 2>"$TMP_ROOT/wait-err" &
+  waiter=$!
+  await_marker "$claim" || fail 'concurrent setup: the second setup reaches the held claim'
+  key="$(cat "$claim")"
+  key="${key##*/}"
+  key="${key%.lock}"
+  run "$cache" "$SETUP" --detach
+  assert_eq "$RC|$OUT" "0|agent-runtime-setup: runtime-building key=$key log=$cache/build/agent-runtime/$key.log" \
+    'concurrent setup: detached setup sees the live foreground build'
   rm -- "$hold"
   wait "$pid" || status=$?
-  assert_eq "$status|$(cat "$TMP_ROOT/race-out")" "0|$OUT" 'concurrent setup: second placement reports success for the same binary' "$TMP_ROOT/race-err"
-  if [ "$binary" -ef "$TMP_ROOT/first-placement" ]; then
-    pass 'concurrent setup keeps the first inode'
-  else
-    fail 'concurrent setup keeps the first inode'
-  fi
+  wait "$waiter" || waiter_status=$?
+  assert_eq "$status|$waiter_status|$(cat "$TMP_ROOT/race-out")|$(cat "$TMP_ROOT/wait-out")" \
+    "0|0|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key" \
+    'concurrent setup: both foreground callers get the same binary' "$TMP_ROOT/wait-err"
+  assert_eq "$(calls)" "$((before + 1))" 'concurrent setup: the claim prevents a second Cargo call before trim'
 }
 
 if [ "${1:-}" = placement-race ]; then
@@ -131,15 +169,11 @@ if [ "${1:-}" = placement-race ]; then
   exit "$((FAIL != 0))"
 fi
 
-RC=0
-python3 -B "$SRC/tests/setup/wrapper-timeout.py" "$WRAPPER" "$PKG/scripts/lib/key.sh" "$TMP_ROOT" 2>"$TMP_ROOT/err" || RC=$?
-assert_eq "$RC" 0 'wrapper timeout during a build leaves the keyed binary ready' "$TMP_ROOT/err"
-if [ "${1:-}" = wrapper-timeout ]; then
-  exit "$((FAIL != 0))"
-fi
-: >"$FAKE_CARGO_LOG"
-
 CACHE="$TMP_ROOT/cache"
+
+build_tree() (
+  cd -- "$1" && find . -mindepth 1 -print | LC_ALL=C sort
+)
 
 # --- first setup builds once and places the keyed binary ------------------
 # Under the chmod shim above: a placement whose chmod puts `--` after the
@@ -155,12 +189,24 @@ assert_eq "$(calls)" 1 'one cargo call'
 assert_contains "$(cat "$FAKE_CARGO_LOG")" "build --release --locked --manifest-path $PKG/runtime/Cargo.toml" 'cargo builds the locked release of the package manifest'
 assert_not_contains "$(cat "$FAKE_CARGO_LOG")" '--offline' 'no --offline without the flag'
 assert_eq "$(ls -A "$CACHE/bin")" "agent-runtime-$KEY" 'bin/ holds the binary and no temporary'
+assert_eq "$(build_tree "$CACHE/build/agent-runtime/$KEY")" "$(printf './release\n./release/agent-runtime.d\n')" \
+  'setup keeps only dep-info in the successful build folder'
 
 # --- the same key again builds nothing ------------------------------------
 run "$CACHE" "$SETUP"
 assert_eq "$RC" 0 'repeated setup exits 0' "$TMP_ROOT/err"
 assert_eq "$OUT" "agent-runtime-setup: key=$KEY binary=$CACHE/bin/agent-runtime-$KEY" 'repeated setup prints the same line'
 assert_eq "$(calls)" 1 'repeated setup calls cargo no second time'
+if [ "${1:-}" = trim ]; then
+  exit "$((FAIL != 0))"
+fi
+
+RC=0
+python3 -B "$SRC/tests/setup/wrapper-timeout.py" "$WRAPPER" "$PKG/scripts/lib/key.sh" "$TMP_ROOT" 2>"$TMP_ROOT/err" || RC=$?
+assert_eq "$RC" 0 'wrapper timeout during a build leaves the keyed binary ready' "$TMP_ROOT/err"
+if [ "${1:-}" = wrapper-timeout ]; then
+  exit "$((FAIL != 0))"
+fi
 
 concurrent_placement
 
@@ -408,7 +454,16 @@ runtime_copy "$BUILDING" building
 printf '[{"folder":"%s","state":"ok","worktree":null},{"folder":"%s","state":"ok","worktree":null},{"folder":"%s","state":"ok","worktree":null},{"folder":"%s","state":"folder-not-found","worktree":null}]\n' \
   "$REPO" "$PLAIN" "$TMP_ROOT/checkouts/package" "$TMP_ROOT/gone" >"$FAKE_KENDEX_REGISTRY"
 assert_eq "$(key_at "$PACKAGE")" "$KEY" 'premise: the registered copy of the package resolves to its key'
-REPO_KEY="$(key_at "$REPO/.agents/skills/agent-runtime/runtime")"
+run "$PC" "$SETUP" --runtime "$REPO/.agents/skills/agent-runtime/runtime"
+assert_eq "$RC" 0 'prune: setup builds a checkout key that still has a user' "$TMP_ROOT/err"
+REPO_KEY="$(key_of "$OUT")"
+: >"$PB/$REPO_KEY.log"
+run "$PC" "$SETUP" --runtime "$PLAIN/skills/agent-runtime/runtime"
+assert_eq "$RC" 0 'prune: setup builds a key before its checkout changes' "$TMP_ROOT/err"
+UNUSED="$(key_of "$OUT")"
+: >"$PB/$UNUSED.log"
+: >"$PB/$UNUSED.told-0-build-failed"
+printf '// plain checkout moves to another key\n' >>"$PLAIN/skills/agent-runtime/runtime/src/lib.rs"
 LANE_KEY="$(key_at "$LANE/.agents/skills/agent-runtime/runtime")"
 COPY_KEY="$(key_at "$REPO/.claude/skills/agent-runtime/runtime")"
 PLAIN_KEY="$(key_at "$PLAIN/skills/agent-runtime/runtime")"
@@ -420,14 +475,11 @@ CHECKOUT_KEYS="$REPO_KEY $LANE_KEY $COPY_KEY $PLAIN_KEY $HOME_KEY $PI_KEY $BUILD
 # shellcheck disable=SC2086 # the keys, one word each
 assert_eq "$(printf '%s\n' "$KEY" $CHECKOUT_KEYS "$CLONE_KEY" | grep -c -E '^[0-9a-f]{64}$' | tr -d ' ')|$(printf '%s\n' "$KEY" $CHECKOUT_KEYS "$CLONE_KEY" | sort -u | wc -l | tr -d ' ')" '9|9' 'premise: each checkout resolves to a key of its own'
 for checkout_key in $CHECKOUT_KEYS; do
-  [ "$checkout_key" = "$BUILDING_KEY" ] || built "$checkout_key"
+  case "$checkout_key" in
+    "$BUILDING_KEY" | "$REPO_KEY") ;;
+    *) built "$checkout_key" ;;
+  esac
 done
-# A build of a key no checkout holds now, its dep-info naming a recorded
-# checkout that has since moved to another key.
-UNUSED="$(hex a)"
-built "$UNUSED"
-built_from "$UNUSED" "$PLAIN/skills/agent-runtime/runtime"
-: >"$PB/$UNUSED.told-0-build-failed"
 # A finished build whose dep-info names no source proves no builder.
 UNRECORDED="$(hex 3)"
 built "$UNRECORDED"
@@ -507,8 +559,9 @@ wait "$holder" "$runner" "$cargo_pid" 2>/dev/null || :
 PC="$TMP_ROOT/cache-prune-clone"
 PB="$PC/build/agent-runtime"
 mkdir -p "$PB" "$PC/bin"
-built "$CLONE_KEY"
-built_from "$CLONE_KEY" "$CLONE"
+run "$PC" "$SETUP" --runtime "$CLONE"
+assert_eq "$RC|$(key_of "$OUT")" "0|$CLONE_KEY" 'prune: setup builds an unrecorded checkout key' "$TMP_ROOT/err"
+: >"$PB/$CLONE_KEY.log"
 built "$UNUSED"
 run "$PC" "$SETUP" --runtime "$PACKAGE"
 assert_eq "$RC|$OUT|$ERR" "0|agent-runtime-setup: key=$KEY binary=$PC/bin/agent-runtime-$KEY|agent-runtime-setup: prune-skipped cause=checkout-unrecorded runtime=$CLONE" 'prune: a binary built in an unrecorded checkout passes the build and names the skip'
@@ -608,11 +661,16 @@ if [ -x "$DC/bin/agent-runtime-$KEY" ]; then pass 'detach: a caller with no hold
 
 # A failed build holds a mailbox once per root and cause, then passes; it is
 # never started again by --detach, and a setup without it clears the record.
+FAILED_TREE="$(printf '%s\n' ./.rustc_info.json ./release ./release/.fingerprint ./release/.fingerprint/mark \
+  ./release/build ./release/build/output ./release/deps ./release/deps/object.rlib \
+  ./release/incremental ./release/incremental/mark)"
 DC="$TMP_ROOT/cache-failed-detach"
 before="$(calls)"
 FAKE_CARGO_EXIT=1 run "$DC" "$SETUP" --detach --hold "$MAIL"
 assert_eq "$RC|$OUT" "3|$(building_line "$DC")" 'detach: the failing build is held while it runs'
 until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the failed build released its claim'
+assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY")" "$FAILED_TREE" 'detach: failure keeps the entire Cargo target'
+assert_eq "$(cat "$DC/build/agent-runtime/$KEY.failed")" build-failed 'detach: failure keeps its recorded cause'
 FAKE_CARGO_EXIT=1 run "$DC" "$SETUP" --detach --hold "$MAIL"
 assert_eq "$RC|$OUT" "3|$(unbuilt_line "$DC" build-failed)" 'detach: a failed build holds a mailbox once with its cause'
 FAKE_CARGO_EXIT=1 run "$DC" "$SETUP" --detach --hold "$MAIL"
@@ -624,7 +682,10 @@ run "$DC" "$SETUP" --detach --hold "$TMP_ROOT/other-mailbox"
 assert_eq "$RC" 3 'detach: another root is held once for the same failure'
 run "$DC" "$SETUP"
 assert_eq "$RC" 0 'detach: a setup without --detach builds the failed key' "$TMP_ROOT/err"
-assert_eq "$(ls -A "$DC/build/agent-runtime" | grep -c -e '\.failed$' -e '\.told-' || :)" 0 'detach: the build clears the failure and its notices'
+assert_eq "$(ls -A "$DC/build/agent-runtime" | grep -c '\.failed$' || :)" 0 'detach: successful retry clears the failure'
+assert_eq "$(ls -A "$DC/build/agent-runtime" | grep -c '\.told-')" 2 'detach: successful retry keeps the failure notices'
+assert_contains "$(cat "$DC/build/agent-runtime/$KEY.log")" "agent-runtime-setup: build-failed status=1 key=$KEY" \
+  'detach: successful foreground retry keeps the prior build log'
 
 # A build past its cap is ended, its group with it, and read as unbuilt. The
 # cap is four seconds: the clock is whole seconds, and the build keys the
@@ -636,6 +697,9 @@ FAKE_CARGO_HOLD="$HOLD" run "$DC" "$SETUP" --detach --cap 4 --hold "$MAIL"
 assert_eq "$RC" 3 'detach: a capped build is held while it runs'
 until_there "$HOLD.pid" || fail 'detach: the capped build reached cargo'
 until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the capped build released its claim'
+assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY")" "$FAILED_TREE" 'detach: the cap keeps the entire Cargo target'
+assert_eq "$(cat "$DC/build/agent-runtime/$KEY.failed")" build-capped 'detach: the cap keeps its recorded cause'
+if [ -f "$DC/build/agent-runtime/$KEY.log" ]; then pass 'detach: the cap keeps the build log'; else fail 'detach: the cap keeps the build log'; fi
 read -r cargo_pid cargo_group <"$HOLD.pid"
 n=0
 while kill -0 "$cargo_pid" 2>/dev/null && [ "$n" -lt 20 ]; do n=$((n + 1)); sleep 0.1; done

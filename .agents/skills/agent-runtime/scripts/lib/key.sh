@@ -16,8 +16,10 @@
 #
 # agent_runtime_cache prints the cache root: $AGENT_RUNTIME_CACHE, else
 # $XDG_CACHE_HOME/kendex/agent-runtime, else ~/.cache/kendex/agent-runtime.
-# A binary sits at <cache>/bin/<name>-<key>, its build at
-# <cache>/build/<name>/<key>; setup and every wrapper read that layout here.
+# A binary sits at <cache>/bin/<name>-<key>. A successful local build keeps
+# only release/<name>.d under <cache>/build/<name>/<key> for setup's removal
+# pass. An unfinished build keeps its full folder for retry. The key's
+# .lock, .log, .failed and .told-* records sit beside that folder.
 #
 # Sourced by scripts/setup, scripts/agent-runtime and the wrappers of crates
 # that depend on this one, never executed. Wrappers also share the
