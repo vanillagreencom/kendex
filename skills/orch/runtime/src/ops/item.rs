@@ -143,10 +143,8 @@ pub struct AcceptResult {
     /// `ops::accept`.
     #[serde(default)]
     pub summary_file: Option<PathBuf>,
-    /// The files to attach to the summary comment where this acceptance
-    /// creates it, the round's screenshots as the dev return artifact names
-    /// them; an update keeps the links
-    /// the record carries instead.
+    /// The round's screenshots as the dev return artifact names them.
+    /// Acceptance attaches them on create or appends them on update.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PathBuf>,
     /// The comment the post earned, recorded as the item's

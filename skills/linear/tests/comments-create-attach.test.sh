@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bash-runtime: 4
-# `comments create <ID> --attach <PATH>`. Files upload through
+# `comments create/update <ID> --attach <PATH>`. Files upload through
 # Linear's fileUpload flow and are referenced from the comment body: images
 # embed as ![name](assetUrl), other files append a [name](assetUrl) markdown
 # link (comments have no attachmentCreate surface). --attach composes with
@@ -43,6 +43,10 @@ if grep -q '^upload-file = ' <<<"$config"; then
   headers="$(sed -n 's/^header = //p' <<<"$config" | jq -s .)"
   jq -cn --arg url "$url" --arg file "$file" --argjson headers "$headers" \
     '{put: {url: $url, file: $file, headers: $headers}}' >>"${CURL_LOG:?}"
+  if [[ "$url" == */refused.png ]]; then
+    printf '403'
+    exit 0
+  fi
   printf '200'
   exit 0
 fi
@@ -70,6 +74,11 @@ case "$query" in
 *"commentCreate("*)
   body="$(jq -c '.variables.input.body' <<<"$payload")"
   printf '%s' "{\"data\":{\"commentCreate\":{\"success\":true,\"comment\":{\"id\":\"comment-uuid\",\"body\":$body,\"createdAt\":\"2026-08-08T00:00:00Z\",\"updatedAt\":\"2026-08-08T00:00:00Z\",\"user\":{\"name\":\"tester\"},\"issue\":{\"identifier\":\"TEAM-1\",\"updatedAt\":\"2026-08-08T00:00:00Z\"}}}}}___HTTP_CODE___200"
+  ;;
+*"commentUpdate("*)
+  body="$(jq -c '.variables.input.body' <<<"$payload")"
+  id="$(jq -c '.variables.id' <<<"$payload")"
+  printf '%s' "{\"data\":{\"commentUpdate\":{\"success\":true,\"comment\":{\"id\":$id,\"body\":$body,\"issue\":{\"identifier\":\"TEAM-1\"}}}}}___HTTP_CODE___200"
   ;;
 *)
   printf '%s' '{"data":{}}___HTTP_CODE___200'
@@ -202,3 +211,31 @@ missing identifier|TEAM-404|missing
 missing UUID|00000000-0000-0000-0000-000000000404|missing
 inaccessible UUID|00000000-0000-0000-0000-000000000403|inaccessible
 CASES
+
+echo "=== update carries existing links and appends newly uploaded files ==="
+
+printf 'Replacement.\n\n![previous.png](https://uploads.linear.app/asset/previous.png)\n' >"$TMP_ROOT/body.md"
+run_linear comments update comment-uuid --body-file "$TMP_ROOT/body.md" \
+  --attach "$TMP_ROOT/shot.png" --attach "$TMP_ROOT/notes.pdf"
+assert_eq "update with attachments exits zero" "$RC" 0
+assert_log "update uploads both files then sends one mutation to the existing comment" \
+  'length == 5 and .[1].put != null and .[3].put != null
+    and (.[4].query | contains("commentUpdate("))
+    and .[4].variables.id == "comment-uuid"'
+assert "the normalized update answer carries the old and new links in order" jq -e \
+  '.data.comment.body == "Replacement.\n\n![previous.png](https://uploads.linear.app/asset/previous.png)\n\n![shot.png](https://uploads.linear.app/asset/shot.png)\n\n[notes.pdf](https://uploads.linear.app/asset/notes.pdf)\n"' \
+  <<<"$OUT"
+
+echo "=== update with an unavailable attachment sends no mutation ==="
+
+run_linear comments update comment-uuid --body-file "$TMP_ROOT/body.md" \
+  --attach "$TMP_ROOT/shot.png" --attach "$TMP_ROOT/missing.png"
+assert_ne "a missing update path refuses" "$RC" 0
+assert_eq "a missing update path prevents even the first upload" "$(api_calls)" "0"
+
+printf 'PNG' >"$TMP_ROOT/refused.png"
+run_linear comments update comment-uuid --body-file "$TMP_ROOT/body.md" \
+  --attach "$TMP_ROOT/shot.png" --attach "$TMP_ROOT/refused.png"
+assert_ne "a refused upload fails the update" "$RC" 0
+assert_log "the refused second upload prevents the comment mutation" \
+  'length == 4 and .[1].put != null and .[3].put != null'

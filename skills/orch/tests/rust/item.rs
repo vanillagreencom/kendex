@@ -7650,85 +7650,108 @@ fn two_acceptances_of_one_item_post_one_summary_comment_the_second_an_update_by_
     assert_eq!(lines(&log).len(), 7);
 }
 
-/// The round's screenshots reach the item through the
-/// acceptance's own post. The request's `attachments` are each an
-/// `--attach` on the create; the links the CLI appended under the body
-/// are read back from its answer and recorded beside the id; and every
-/// later update renders them under the summary in a body file beside the
-/// summary file, since the CLI's update replaces the body whole and takes
-/// no `--attach`. A later request's attachments are not attached: the
-/// create is the one upload. The defect: a captured screenshot never
-/// reaching the item, which the dev agent posts no comment to, or an update
-/// dropping the links the create carried.
+/// Later acceptances send new screenshots to the same summary, including
+/// when the recorded comment predates any attachments. A failed tracker
+/// update keeps the record unchanged, and retry adds the approved screenshot
+/// once the tracker confirms it.
 #[test]
-fn an_acceptance_with_attachments_creates_the_comment_with_each_and_every_update_keeps_their_links()
-{
-    let dir = tempfile::tempdir().unwrap();
-    let path = write(dir.path(), "workflow-state-KEN-4687.json", ITEM);
-    let log = dir.path().join("linear.log");
-    let written = "## Completion Summary\n\n### Screenshots\n- `tmp/ui-shots/a.png` - Settings, after, dark\n";
-    let summary = write(dir.path(), "completion-summary-KEN-4687.md", written);
-    let a = write(dir.path(), "a.png", "PNG");
-    let b = write(dir.path(), "b.png", "PNG");
-    let (link_a, record_a) = fixture_link("a.png");
-    let (link_b, record_b) = fixture_link("b.png");
-    let out = accept_posting(&path, &log, &summary, &[&a, &b], ROUND, "first.json", &[]);
-    let report = accepted_report(&out);
-    assert_eq!(report["summary"]["posted"], "created");
-    assert_eq!(report["summary"]["id"], "cmt-1");
-    assert_eq!(
-        report["summary_comment"]["attachments"],
-        json!([record_a, record_b])
-    );
-    let state = record_of(&path);
-    assert_eq!(
-        state["summary_comment"]["attachments"],
-        json!([record_a, record_b])
-    );
-    assert_eq!(
-        lines(&log),
-        [
-            "comments list KEN-4687".to_owned(),
+fn an_acceptance_appends_screenshots_to_the_recorded_summary_comment() {
+    for with_prior in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "workflow-state-KEN-4687.json", ITEM);
+        let log = dir.path().join("linear.log");
+        let summary = write(
+            dir.path(),
+            "completion-summary-KEN-4687.md",
+            "## Completion Summary\n\nround one\n",
+        );
+        let a = write(dir.path(), "a.png", "PNG");
+        let (link_a, record_a) = fixture_link("a.png");
+        let old_files = [a.as_path()];
+        let old_files: &[&Path] = if with_prior { &old_files } else { &[] };
+        let out = accept_posting(&path, &log, &summary, old_files, ROUND, "first.json", &[]);
+        let report = accepted_report(&out);
+        assert_eq!(report["summary"]["posted"], "created");
+        assert_eq!(report["summary"]["id"], "cmt-1");
+        let mut links = Vec::new();
+        if with_prior {
+            links.push(record_a);
+        }
+        let before = record_of(&path)["summary_comment"].clone();
+        assert_eq!(
+            before["attachments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            links
+        );
+
+        let second = next_round(dir.path(), &path);
+        let b = write(dir.path(), "b.png", "PNG");
+        let (_, record_b) = fixture_link("b.png");
+        let rewritten = "## Completion Summary\n\nround two\n";
+        fs::write(&summary, rewritten).unwrap();
+
+        let out = accept_posting(
+            &path,
+            &log,
+            &summary,
+            &[&b],
+            &second,
+            "refused.json",
+            &[("LINEAR_STATUS", "5")],
+        );
+        let report = accepted_report(&out);
+        assert_eq!(report["closed_now"], true);
+        assert_eq!(report["summary"]["posted"], "failed");
+        assert_eq!(record_of(&path)["summary_comment"], before);
+
+        let log_start = lines(&log).len();
+        let out = accept_posting(&path, &log, &summary, &[&b], &second, "second.json", &[]);
+        let report = accepted_report(&out);
+        assert_eq!(report["closed_now"], false);
+        assert_eq!(report["summary"]["posted"], "updated");
+        assert_eq!(report["summary"]["id"], "cmt-1");
+        let body = if with_prior {
+            summary.with_extension("linear.md")
+        } else {
+            summary.clone()
+        };
+        let mut calls = vec![
             format!(
-                "comments create KEN-4687 --body-file {} --attach {} --attach {}",
-                summary.display(),
-                a.display(),
+                "comments update cmt-1 --body-file {} --attach {}",
+                body.display(),
                 b.display()
             ),
             "body ## Completion Summary".to_owned(),
-        ]
-    );
-    // The next round's acceptance: the update's body is the summary with
-    // the recorded links under it; the round's own attachment is not sent.
-    let second = next_round(dir.path(), &path);
-    let c = write(dir.path(), "c.png", "PNG");
-    let rewritten = "## Completion Summary\n\nround two\n";
-    fs::write(&summary, rewritten).unwrap();
-    let out = accept_posting(&path, &log, &summary, &[&c], &second, "second.json", &[]);
-    let report = accepted_report(&out);
-    assert_eq!(report["summary"]["posted"], "updated");
-    assert_eq!(report["summary"]["id"], "cmt-1");
-    let body = summary.with_extension("linear.md");
-    assert_eq!(
-        lines(&log)[3..],
-        [
-            format!("comments update cmt-1 --body-file {}", body.display()),
-            "body ## Completion Summary".to_owned(),
-            format!("link {link_a}"),
-            format!("link {link_b}"),
-        ]
-    );
-    assert_eq!(
-        fs::read_to_string(&body).unwrap(),
-        format!("{}\n\n{link_a}\n\n{link_b}\n", rewritten.trim_end())
-    );
-    let state = record_of(&path);
-    assert_eq!(
-        state["summary_comment"]["attachments"],
-        json!([record_a, record_b])
-    );
-    assert_eq!(state["summary_comment"]["at"], report["summary"]["at"]);
-    assert_eq!(state["stages"][1]["outcome"], "pass");
+        ];
+        if with_prior {
+            calls.push(format!("link {link_a}"));
+            assert_eq!(
+                fs::read_to_string(&body).unwrap(),
+                format!("{}\n\n{link_a}\n", rewritten.trim_end())
+            );
+        }
+        assert_eq!(lines(&log)[log_start..], calls);
+        links.push(record_b);
+        let state = record_of(&path);
+        assert_eq!(state["summary_comment"]["attachments"], json!(links));
+        assert_eq!(state["summary_comment"]["at"], report["summary"]["at"]);
+        assert_eq!(state["stages"][1]["outcome"], "pass");
+
+        let log_start = lines(&log).len();
+        let out = accept_posting(&path, &log, &summary, &[&b], &second, "repeat.json", &[]);
+        assert_eq!(accepted_report(&out)["summary"]["posted"], "updated");
+        let body = summary.with_extension("linear.md");
+        assert_eq!(
+            lines(&log)[log_start],
+            format!("comments update cmt-1 --body-file {}", body.display())
+        );
+        assert_eq!(
+            record_of(&path)["summary_comment"]["attachments"],
+            json!(links)
+        );
+    }
 }
 
 /// A record written with an `origin` word names the comment the acceptance

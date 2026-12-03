@@ -5,14 +5,14 @@
 # $LINEAR_COMMENTS_MORE, a second page, appended to it where set, as the CLI
 # merges every page before it renders; it exits $LINEAR_LIST_STATUS, 0 when
 # unset, answering nothing then. `comments create ITEM --body-file F
-# [--attach P]...` and `comments update ID --body-file F` are each followed
+# [--attach P]...` and `comments update ID --body-file F [--attach P]...` are each followed
 # in the log by a `body` line with the file's first line and one `link` line
 # per whole-line markdown link in the file, and answered in the CLI's own
 # shape (`commands/comments.sh`, `normalize_mutation_response`): the
 # comment's id is $LINEAR_COMMENT_ID, `cmt-1` unset, on a create and the
 # given id on an update; the body is the file's, with one
 # `![NAME](https://uploads.linear.app/fixture/NAME)` paragraph appended per
-# `--attach` on a create, as the CLI appends each upload's link. With
+# `--attach`, as the CLI appends each upload's link. With
 # $LINEAR_SNAPSHOT set, the state file $LINEAR_STATE names is copied there at
 # the first post and never a later one: what the record held when the
 # comment first went out. With $LINEAR_KILL naming the action (`create`),
@@ -68,6 +68,6 @@ id="$target"
 [ "$action" != create ] || id="${LINEAR_COMMENT_ID:-cmt-1}"
 body=""
 [ -z "$file" ] || body="$(cat -- "$file")"
-[ "$action" != create ] || body="$body$links"
+body="$body$links"
 printf '{"success": true, "identifier": null, "url": null, "data": {"success": true, "comment": {"id": "%s", "body": %s}}}\n' \
   "$id" "$(printf '%s' "$body" | jq -Rs .)"
