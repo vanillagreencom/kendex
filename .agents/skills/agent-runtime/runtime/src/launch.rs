@@ -478,7 +478,18 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
             }
         }
     }
-    args.extend(h.settings_words().into_iter().map(str::to_owned));
+    let full_bypass = full_bypass(h, intent.permission, &intent.extra_args);
+    let claude_consent = hosted_claude_consent && h == Harness::Claude && full_bypass;
+    // Claude reads one overlay. Compaction and hosted consent merge with the
+    // common settings below when either applies.
+    if h != Harness::Claude || (intent.compaction == Compaction::Native && !claude_consent) {
+        args.extend(h.settings_words().into_iter().map(str::to_owned));
+    }
+    env.extend(
+        h.settings_env()
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned())),
+    );
     let copilot_model_list_unavailable = match (&intent.context_tier, h) {
         (tier, Harness::Copilot) => match tier.copilot_words() {
             Ok(words) => {
@@ -508,7 +519,6 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
     // it is never doubled under an alias such as `--yolo`. The prompt
     // switches and the Copilot trust grant ride a full bypass alone: the
     // provider gives the switches no effect outside bypassPermissions mode.
-    let full_bypass = full_bypass(h, intent.permission, &intent.extra_args);
     if full_bypass && h.permission_word_in(&intent.extra_args).is_none() {
         args.extend(h.bypass_words().into_iter().map(str::to_owned));
     }
@@ -559,13 +569,8 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
         QuestionTool::Off => args.extend(h.question_off_words().into_iter().map(str::to_owned)),
         QuestionTool::Keep => {}
     }
-    match (
-        intent.compaction,
-        hosted_claude_consent && h == Harness::Claude && full_bypass,
-    ) {
+    match (intent.compaction, claude_consent) {
         (Compaction::Native | Compaction::Off, true) => {
-            // Claude takes one --settings value. Keep the lane's
-            // compaction setting in the same per-launch overlay.
             let overlay =
                 crate::harness::claude_settings(intent.compaction == Compaction::Off, true);
             args.extend(["--settings".to_owned(), overlay]);
@@ -1142,6 +1147,8 @@ mod tests {
                 Some("--dangerously-bypass-approvals-and-sandbox"),
                 &[
                     "-c",
+                    "tui.animations=false",
+                    "-c",
                     "check_for_update_on_startup=false",
                     "-c",
                     "features.daemon_auto_start=false",
@@ -1159,13 +1166,20 @@ mod tests {
                     "--max-autopilot-continues",
                     "3",
                     "--no-auto-update",
+                    "--stream=off",
                 ],
                 &["--no-ask-user"],
             ),
-            (Harness::Pi, None, &[], &["--exclude-tools", "question"]),
+            (
+                Harness::Pi,
+                None,
+                &["--approve"],
+                &["--exclude-tools", "question"],
+            ),
         ];
         for (h, word, settings, question) in rows {
-            let args = build(&bare(h)).unwrap().args;
+            let cmd = build(&bare(h)).unwrap();
+            let args = cmd.args;
             match word {
                 Some(word) => assert_eq!(
                     args.iter().filter(|a| *a == word).count(),
@@ -1181,6 +1195,55 @@ mod tests {
             assert!(
                 args.windows(question.len()).any(|w| w == question),
                 "{h}: the question-tool words: {args:?}"
+            );
+            assert_eq!(
+                cmd.env.get("PI_SKIP_VERSION_CHECK").map(String::as_str),
+                (h == Harness::Pi).then_some("1"),
+                "{h}: only Pi reads the startup version-check setting"
+            );
+            if h == Harness::Copilot {
+                assert!(
+                    args.iter().all(|word| !word.starts_with("--screen-reader")),
+                    "Copilot's screen-reader flag can prompt: {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_launch_combines_display_and_compaction_settings_in_one_overlay() {
+        for (compaction, expected_env) in [
+            (
+                Compaction::Native,
+                serde_json::json!({"DISABLE_AUTOUPDATER": "1"}),
+            ),
+            (
+                Compaction::Off,
+                serde_json::json!({"DISABLE_AUTOUPDATER": "1", "DISABLE_AUTO_COMPACT": "1"}),
+            ),
+        ] {
+            let mut intent = bare(Harness::Claude);
+            intent.compaction = compaction;
+            let command = build(&intent).unwrap();
+            let mut settings = command
+                .args
+                .iter()
+                .filter(|arg| arg.starts_with("--settings"));
+            let overlay = settings
+                .next()
+                .unwrap()
+                .strip_prefix("--settings=")
+                .unwrap();
+            assert!(settings.next().is_none(), "{:?}", command.args);
+            let observed: serde_json::Value = serde_json::from_str(overlay).unwrap();
+            assert_eq!(
+                observed,
+                serde_json::json!({
+                    "env": expected_env,
+                    "prefersReducedMotion": true,
+                    "spinnerTipsEnabled": false,
+                }),
+                "{compaction:?}"
             );
         }
     }

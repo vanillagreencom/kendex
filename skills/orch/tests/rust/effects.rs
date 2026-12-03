@@ -9955,6 +9955,8 @@ fn a_hosted_reading_lane_closes_when_the_harness_exits_during_capture() {
 
 #[test]
 fn a_local_close_uses_recorded_exit_over_a_stale_idle_row() {
+    use agent_runtime::reading::Reading;
+
     for item in ["verify-KEN-1-box-2", "KEN-1"] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -10009,10 +10011,21 @@ fn a_local_close_uses_recorded_exit_over_a_stale_idle_row() {
         );
         assert!(respawned.status.success(), "{}", stderr(&respawned));
         await_named(&server, &pane, "pager");
-        assert!(matches!(
-            agent_runtime::process::still_runs(&identity),
-            agent_runtime::reading::Reading::Gone
-        ));
+        // The replacement can start before the old pane process exits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match agent_runtime::process::still_runs(&identity) {
+                Reading::Gone => break,
+                Reading::Live(_) => assert!(
+                    Instant::now() < deadline,
+                    "{item}: the prior Codex process did not exit"
+                ),
+                Reading::Unreadable { cause } => {
+                    panic!("{item}: cannot observe the prior Codex process: {cause}")
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         let observed = reply(&runner.run(&["lane", "status", "--item", item]));
         assert_eq!(observed["result"]["state"], "exited", "{observed}");
@@ -11632,7 +11645,12 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
             assert_eq!(settings[0].1, "--settings");
             assert_eq!(
                 serde_json::from_str::<Value>(args[settings[0].0 + 1].as_str().unwrap()).unwrap(),
-                json!({"skipDangerousModePermissionPrompt": true, "env": {"DISABLE_AUTO_COMPACT": "1"}})
+                json!({
+                    "skipDangerousModePermissionPrompt": true,
+                    "env": {"DISABLE_AUTO_COMPACT": "1", "DISABLE_AUTOUPDATER": "1"},
+                    "prefersReducedMotion": true,
+                    "spinnerTipsEnabled": false,
+                })
             );
             assert!(
                 verbs.contains(&format!("cat --item KEN-2134 {record}")),
@@ -14001,6 +14019,8 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
         ("HOME", home_word.as_str()),
     ];
     let answer = |stdout: &str| json!({"stdout": stdout});
+    let linked_settings = dir.path().join("shared-copilot-settings.json");
+    let linked_contents = r#"{"enabledFeatureFlags":{"EXTENSIONS":true}}"#;
     type Case<'a> = (&'a str, Option<bool>, Value, Option<&'a str>);
     let cases: [Case; 8] = [
         (
@@ -14095,9 +14115,23 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
         if item == "KEN-2156" {
             request.as_object_mut().unwrap().remove("account");
             env.push(("COPILOT_HOME", account_word.as_str()));
+            std::fs::write(&linked_settings, linked_contents).unwrap();
+            let settings = account.join("settings.json");
+            std::fs::remove_file(&settings).unwrap();
+            std::os::unix::fs::symlink(&linked_settings, settings).unwrap();
         }
         let panes_before = server.panes().len();
         let report = effect_report(&runner.op_fleet_env(&request, &env));
+        if item == "KEN-2156" {
+            assert_eq!(
+                report["intent"]["observation"]["copilot_screen_reader_seed_skipped"],
+                "settings-symlink"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&linked_settings).unwrap(),
+                linked_contents
+            );
+        }
         let calls = std::fs::read_to_string(tools.join("kendex.log")).unwrap_or_default();
         match refused {
             Some(reason) => {
@@ -14678,7 +14712,7 @@ fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
 fn a_hosted_copilot_lane_installs_its_context_reader_and_runs_only_where_its_hooks_stand() {
     const EXTENSION: &str =
         include_str!("../../../agent-runtime/runtime/src/copilot-lane-context.mjs");
-    let enabled = r#"{"enabledFeatureFlags": {"EXTENSIONS": true}}"#;
+    let enabled = r#"{"enabledFeatureFlags": {"EXTENSIONS": true}, "screenReader": true}"#;
     let hooks = ["lane-mail-check", "lane-mail-compact", "lane-mail-start"];
     // The shipped provider names the inventory's account as the Copilot
     // home; the default home is a provider's that names none, planted. The
@@ -14703,7 +14737,7 @@ fn a_hosted_copilot_lane_installs_its_context_reader_and_runs_only_where_its_hoo
             r#"{"theme": "dark"}"#,
             true,
             Ok(Some(
-                json!({"theme": "dark", "enabledFeatureFlags": {"EXTENSIONS": true}}),
+                json!({"theme": "dark", "enabledFeatureFlags": {"EXTENSIONS": true}, "screenReader": true}),
             )),
         ),
         (
@@ -14711,7 +14745,7 @@ fn a_hosted_copilot_lane_installs_its_context_reader_and_runs_only_where_its_hoo
             true,
             "gpt-6",
             Some(EXTENSION),
-            enabled,
+            r#"{"enabledFeatureFlags": {"EXTENSIONS": true}, "screenReader": false}"#,
             true,
             Ok(None),
         ),

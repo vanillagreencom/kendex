@@ -26,9 +26,9 @@ use serde_json::{Map, Value, json};
 use super::transition::{PreLaunch, RequestTransfer, StartController, overseer_target};
 use super::{Overseer, TransferCause};
 use crate::effects::prepare::{
-    GATE_REFUSED, Inherited, Kept, LaunchHome, Spec, Unready, accountless_kept, build_launch,
-    build_runtimes, check_directory, check_program, idle, launch_home, pending_observation,
-    read_brief,
+    GATE_REFUSED, Inherited, Kept, LaunchHome, LaunchPurpose, Spec, Unready, accountless_kept,
+    build_launch, build_runtimes, check_directory, check_program, idle, launch_home,
+    pending_observation, read_brief,
 };
 use crate::effects::{
     Binding, Bootstrap, Claimant, Companion, EffectOutcome, Foreground, Identity, Observed,
@@ -526,13 +526,15 @@ impl Successor {
             pending.model.as_deref(),
             kept.as_ref(),
             &cwd,
-            crate::launch::full_bypass(
-                harness,
-                pending
-                    .permission
-                    .map_or_else(|| settings.launch.permission.get(), Ok)?,
-                &pending.extra_args,
-            ),
+            LaunchPurpose::Controller {
+                bypass: crate::launch::full_bypass(
+                    harness,
+                    pending
+                        .permission
+                        .map_or_else(|| settings.launch.permission.get(), Ok)?,
+                    &pending.extra_args,
+                ),
+            },
         )?;
         // The implicit default a resumed session ran on is its store, which
         // the `HOME` its command pins makes the child's.

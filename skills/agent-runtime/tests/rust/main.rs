@@ -41,7 +41,7 @@ fn unattended_words_match_the_runtime_launch_for_each_overseer_harness() {
 
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
-    for harness in [Harness::Copilot, Harness::Codex, Harness::Pi] {
+    for harness in Harness::ALL {
         // Leave out per-launch options so the builder spells just the two
         // groups of arguments the query must return, in launch order.
         let intent: LaunchIntent = serde_json::from_value(serde_json::json!({
@@ -67,11 +67,14 @@ fn unattended_words_match_the_runtime_launch_for_each_overseer_harness() {
             serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reply.protocol, "agent-runtime-v1");
         assert!(reply.ok);
-        assert_eq!(
-            reply.result.unwrap()["words"],
-            serde_json::json!(launch.args),
-            "{harness}"
-        );
+        let result = reply.result.unwrap();
+        assert_eq!(result["words"], serde_json::json!(launch.args), "{harness}");
+        let env = if harness == Harness::Pi {
+            serde_json::json!({"PI_SKIP_VERSION_CHECK": launch.env["PI_SKIP_VERSION_CHECK"]})
+        } else {
+            serde_json::json!({})
+        };
+        assert_eq!(result["env"], env, "{harness}");
     }
 }
 

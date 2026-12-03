@@ -9,6 +9,7 @@
 // Every reading, close and stop outcome is matched variant by variant.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -82,8 +83,9 @@ enum Verb {
     },
     /// Print the settings and question-tool arguments for an unattended launch.
     ///
-    /// The JSON reply's result.words is an argv array. This query starts no
-    /// session and excludes model, account and session options.
+    /// The JSON reply's result.words is an argv array and result.env is
+    /// a map of child environment settings. This query starts no session
+    /// and excludes model, account and session options.
     UnattendedWords {
         #[arg(long)]
         harness: String,
@@ -2205,7 +2207,8 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             let harness = Harness::named(&harness)?;
             let mut words = harness.settings_words();
             words.extend(harness.question_off_words());
-            Ok(serde_json::json!({ "words": words }))
+            let env: BTreeMap<_, _> = harness.settings_env().iter().copied().collect();
+            Ok(serde_json::json!({ "words": words, "env": env }))
         }
         Verb::Launch {
             intent,

@@ -72,6 +72,9 @@ pub struct Prepared {
     pub route: Route,
     /// The account home, or the private Codex home built under it.
     pub home: PathBuf,
+    /// A local Copilot lane left its linked settings alone for screen-reader setup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screen_reader_seed_skipped: bool,
 }
 
 /// Make the trust entry for `launch_dir` exist in the config a launch of
@@ -83,10 +86,20 @@ pub struct Prepared {
 /// that exists and cannot be read or parsed, and the write's own failure
 /// otherwise.
 pub fn prepare(harness: Harness, home: &Path, launch_dir: &Path, bypass: bool) -> Result<Prepared> {
+    prepare_launch(harness, home, launch_dir, bypass, false)
+}
+
+pub(crate) fn prepare_launch(
+    harness: Harness,
+    home: &Path,
+    launch_dir: &Path,
+    bypass: bool,
+    lane: bool,
+) -> Result<Prepared> {
     match harness {
         Harness::Codex => codex(home, launch_dir),
         Harness::Claude => claude(home, launch_dir, bypass),
-        Harness::Copilot => copilot(home, pending_dir().as_deref()),
+        Harness::Copilot => copilot(home, pending_dir().as_deref(), lane),
         Harness::Pi => pi(home, launch_dir),
     }
 }
@@ -126,6 +139,7 @@ fn pi(root: &Path, dir: &Path) -> Result<Prepared> {
     Ok(Prepared {
         route,
         home: root.to_path_buf(),
+        screen_reader_seed_skipped: false,
     })
 }
 
@@ -378,6 +392,7 @@ fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
         return Ok(Prepared {
             route: Route::Preapproved,
             home: account.to_path_buf(),
+            screen_reader_seed_skipped: false,
         });
     }
     private_dir(&home, "home-create", h)?;
@@ -446,6 +461,7 @@ fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
     Ok(Prepared {
         route: Route::LaunchHome,
         home,
+        screen_reader_seed_skipped: false,
     })
 }
 
@@ -585,6 +601,7 @@ fn claude(lane: &Path, dir: &Path, bypass: bool) -> Result<Prepared> {
     Ok(Prepared {
         route,
         home: lane.to_path_buf(),
+        screen_reader_seed_skipped: false,
     })
 }
 
@@ -796,13 +813,12 @@ fn reader_refused(detail: &str, file: &Path, cause: Option<&str>) -> Error {
 
 /// Make `home` run the context reader: the extension copied into
 /// `extensions/kendex-lane-context/`, rewritten only where its content
-/// differs, and `enabledFeatureFlags.EXTENSIONS` set true in settings.json,
-/// written through a link to its target so the link stays; then the pending
-/// directory made and proved writable. An `EXTENSIONS` flag set false is the
-/// operator's choice, never overridden: the launch is admitted only where
-/// the home's status line writes the fallback session record, else refused
-/// with that reader's own cause.
-fn copilot(home: &Path, pending: Option<&Path>) -> Result<Prepared> {
+/// differs, and `enabledFeatureFlags.EXTENSIONS` set true where unset. A
+/// lane can also seed the screen-reader preference in its own settings.
+/// Then the pending directory is made and proved writable. Where the
+/// operator set `EXTENSIONS` to false, launch needs the home's status line
+/// to write the fallback session record.
+fn copilot(home: &Path, pending: Option<&Path>, lane: bool) -> Result<Prepared> {
     if !home.is_absolute() {
         return Err(Error::refused(
             "home-relative",
@@ -815,16 +831,24 @@ fn copilot(home: &Path, pending: Option<&Path>) -> Result<Prepared> {
     let settings = home.join("settings.json");
     let target =
         link_target(&settings).ok_or_else(|| reader_refused("unreadable", &settings, None))?;
+    let screen_reader = if !lane {
+        ScreenReaderSeed::Keep
+    } else if settings == target {
+        ScreenReaderSeed::Seed
+    } else {
+        ScreenReaderSeed::SkipSymlink
+    };
     let write = |path: &Path, text: &str| {
         fs::create_dir_all(path.parent().unwrap_or(home))
             .map_err(|e| ("unwritable", Some(e.to_string())))?;
         install(path, text).map_err(|(_, e)| ("unwritable", Some(e.to_string())))
     };
-    let flag = context_reader(
+    let (flag, screen_reader_seed_skipped) = context_reader(
         &home.join(EXTENSION_FILE),
         &target,
         &|path| read_file(path, "unreadable"),
         &write,
+        screen_reader,
     )
     .map_err(|(file, (detail, cause))| reader_refused(detail, &file, cause.as_deref()))?;
     if let Flag::Off = flag {
@@ -832,6 +856,7 @@ fn copilot(home: &Path, pending: Option<&Path>) -> Result<Prepared> {
             Ok(()) => Ok(Prepared {
                 route: Route::AllowAllEnv,
                 home: home.to_path_buf(),
+                screen_reader_seed_skipped,
             }),
             Err(cause) => Err(reader_refused("disabled", &target, Some(cause))),
         };
@@ -861,6 +886,7 @@ fn copilot(home: &Path, pending: Option<&Path>) -> Result<Prepared> {
     Ok(Prepared {
         route: Route::AllowAllEnv,
         home: home.to_path_buf(),
+        screen_reader_seed_skipped,
     })
 }
 
@@ -873,6 +899,12 @@ enum Flag {
     On,
     /// Set false: the operator's choice, never overridden.
     Off,
+}
+
+enum ScreenReaderSeed {
+    Keep,
+    Seed,
+    SkipSymlink,
 }
 
 /// A hosted Copilot lane's context reader made to stand in its Copilot
@@ -893,13 +925,14 @@ pub fn hosted_copilot_reader(
             &[("harness", "copilot"), ("file", file), ("detail", detail)],
         )
     };
-    let flag = context_reader(
+    let (flag, _) = context_reader(
         Path::new(&format!("{home}/{EXTENSION_FILE}")),
         Path::new(&settings),
         &|path| read(&path.display().to_string()).map_err(|cause| ("unreadable", Some(cause))),
         &|path, text| {
             write(&path.display().to_string(), text).map_err(|cause| ("unwritable", Some(cause)))
         },
+        ScreenReaderSeed::Seed,
     )
     .map_err(|(file, failed)| refusal(&file.display().to_string(), failed))?;
     match flag {
@@ -910,16 +943,15 @@ pub fn hosted_copilot_reader(
 
 /// The context reader made to stand: the extension at `extension`,
 /// rewritten only where its content differs, and
-/// `enabledFeatureFlags.EXTENSIONS` set true in the settings.json at
-/// `settings` where absent, every other key kept. The refusal names its file
-/// and its detail: the extension `unwritable`, the settings `unreadable` or
-/// `unwritable`.
+/// the settings for an enabled reader, with every other key kept. A
+/// refusal names the extension or settings file and the failed operation.
 fn context_reader(
     extension: &Path,
     settings: &Path,
     read: ReadFile,
     write: WriteFile,
-) -> std::result::Result<Flag, (PathBuf, Refusal)> {
+    screen_reader: ScreenReaderSeed,
+) -> std::result::Result<(Flag, bool), (PathBuf, Refusal)> {
     let at = |file: &Path, detail: &'static str| {
         let file = file.to_path_buf();
         move |(_, cause): Refusal| (file, (detail, cause))
@@ -938,29 +970,39 @@ fn context_reader(
     let Value::Object(mut object) = doc else {
         return Err(unreadable("the document is not an object".to_owned()));
     };
-    match object
+    let enable_extensions = match object
         .get("enabledFeatureFlags")
         .and_then(|f| f.get("EXTENSIONS"))
     {
-        Some(Value::Bool(true)) => Ok(Flag::On),
-        Some(Value::Bool(false)) => Ok(Flag::Off),
-        None | Some(Value::Null) => {
-            let flags = object
-                .entry("enabledFeatureFlags")
-                .or_insert_with(|| Value::Object(Map::new()));
-            let Some(flags) = flags.as_object_mut() else {
-                return Err(unreadable(
-                    "`enabledFeatureFlags` is not an object".to_owned(),
-                ));
-            };
-            flags.insert("EXTENSIONS".to_owned(), Value::Bool(true));
-            let text = serde_json::to_string_pretty(&Value::Object(object))
-                .map_err(|e| (settings.to_path_buf(), ("unwritable", Some(e.to_string()))))?;
-            write(settings, &format!("{text}\n")).map_err(at(settings, "unwritable"))?;
-            Ok(Flag::On)
-        }
-        Some(_) => Err(unreadable("`EXTENSIONS` is not a boolean".to_owned())),
+        Some(Value::Bool(true)) => false,
+        Some(Value::Bool(false)) => return Ok((Flag::Off, false)),
+        Some(Value::Null) | None => true,
+        Some(_) => return Err(unreadable("`EXTENSIONS` is not a boolean".to_owned())),
+    };
+    if enable_extensions {
+        let flags = object
+            .entry("enabledFeatureFlags")
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(flags) = flags.as_object_mut() else {
+            return Err(unreadable(
+                "`enabledFeatureFlags` is not an object".to_owned(),
+            ));
+        };
+        flags.insert("EXTENSIONS".to_owned(), Value::Bool(true));
     }
+    let preference_unset = matches!(object.get("screenReader"), None | Some(Value::Null));
+    let seed = preference_unset && matches!(screen_reader, ScreenReaderSeed::Seed);
+    if seed {
+        // The equivalent CLI flag prompts before the unattended composer opens.
+        object.insert("screenReader".to_owned(), Value::Bool(true));
+    }
+    if enable_extensions || seed {
+        let text = serde_json::to_string_pretty(&Value::Object(object))
+            .map_err(|e| (settings.to_path_buf(), ("unwritable", Some(e.to_string()))))?;
+        write(settings, &format!("{text}\n")).map_err(at(settings, "unwritable"))?;
+    }
+    let skipped = preference_unset && matches!(screen_reader, ScreenReaderSeed::SkipSymlink);
+    Ok((Flag::On, skipped))
 }
 
 /// Whether a session starting on the Copilot home `home` loads a context
@@ -1536,7 +1578,7 @@ mod tests {
         let pending = root.path().join("cache/copilot-usage");
         let home = root.path().join(".1copilot");
         fs::create_dir_all(&home).unwrap();
-        let prepared = copilot(&home, Some(&pending)).unwrap();
+        let prepared = copilot(&home, Some(&pending), true).unwrap();
         assert_eq!(prepared.route, Route::AllowAllEnv);
         assert_eq!(prepared.home, home);
         let dest = home.join("extensions/kendex-lane-context/extension.mjs");
@@ -1547,9 +1589,29 @@ mod tests {
             settings["enabledFeatureFlags"]["EXTENSIONS"],
             Value::Bool(true)
         );
+        assert_eq!(settings["screenReader"], Value::Bool(true));
         assert!(fs::metadata(&pending).unwrap().is_dir());
-        // A stale copy is replaced; other settings stay; a linked settings
-        // file is written through and the link stands.
+        for (before, after) in [(Value::Null, true), (Value::Bool(false), false)] {
+            let path = home.join("settings.json");
+            fs::write(
+                &path,
+                serde_json::json!({
+                    "theme": "dark",
+                    "screenReader": before,
+                    "enabledFeatureFlags": {"EXTENSIONS": true},
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let prepared = copilot(&home, Some(&pending), true).unwrap();
+            assert!(!prepared.screen_reader_seed_skipped);
+            let settings: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(settings["screenReader"], Value::Bool(after), "{before}");
+            assert_eq!(settings["theme"], "dark");
+        }
+        // The reader replaces its stale extension even when it skips the
+        // new preference on shared settings.
         let linked = root.path().join(".2copilot");
         fs::create_dir_all(linked.join("extensions/kendex-lane-context")).unwrap();
         fs::write(
@@ -1558,14 +1620,13 @@ mod tests {
         )
         .unwrap();
         let shared = root.path().join("shared-settings.json");
-        fs::write(
-            &shared,
-            "{\"theme\": \"dark\", \"enabledFeatureFlags\": {\"OTHER\": true}}\n",
-        )
-        .unwrap();
+        let shared_settings =
+            r#"{"theme": "dark", "enabledFeatureFlags": {"EXTENSIONS": true, "OTHER": true}}"#;
+        fs::write(&shared, shared_settings).unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&shared, linked.join("settings.json")).unwrap();
-        copilot(&linked, Some(&pending)).unwrap();
+        let prepared = copilot(&linked, Some(&pending), true).unwrap();
+        assert!(prepared.screen_reader_seed_skipped);
         assert_eq!(
             fs::read_to_string(linked.join("extensions/kendex-lane-context/extension.mjs"))
                 .unwrap(),
@@ -1577,17 +1638,11 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        let settings: Value = serde_json::from_str(&fs::read_to_string(&shared).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&shared).unwrap(), shared_settings);
         assert_eq!(
             fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
             0o600,
             "the operator's private settings stay private"
-        );
-        assert_eq!(settings["theme"], "dark");
-        assert_eq!(settings["enabledFeatureFlags"]["OTHER"], Value::Bool(true));
-        assert_eq!(
-            settings["enabledFeatureFlags"]["EXTENSIONS"],
-            Value::Bool(true)
         );
         // The operator's `false`: admitted on a working status line alone,
         // and never overridden.
@@ -1598,7 +1653,7 @@ mod tests {
             "{\"enabledFeatureFlags\": {\"EXTENSIONS\": false}}\n",
         )
         .unwrap();
-        let e = copilot(&off, Some(&pending)).unwrap_err();
+        let e = copilot(&off, Some(&pending), true).unwrap_err();
         assert_eq!(
             (key(&e), field(&e, "detail"), field(&e, "cause")),
             ("no-context-reader", "disabled", "no-status-line")
@@ -1615,7 +1670,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            copilot(&off, Some(&pending)).unwrap().route,
+            copilot(&off, Some(&pending), true).unwrap().route,
             Route::AllowAllEnv
         );
         let settings: Value =
@@ -1624,11 +1679,12 @@ mod tests {
             settings["enabledFeatureFlags"]["EXTENSIONS"],
             Value::Bool(false)
         );
+        assert!(settings.get("screenReader").is_none());
         // Settings that are no object refuse as unreadable.
         let odd = root.path().join(".4copilot");
         fs::create_dir_all(&odd).unwrap();
         fs::write(odd.join("settings.json"), "[]\n").unwrap();
-        let e = copilot(&odd, Some(&pending)).unwrap_err();
+        let e = copilot(&odd, Some(&pending), true).unwrap_err();
         assert_eq!(
             (key(&e), field(&e, "detail")),
             ("no-context-reader", "unreadable")
@@ -1638,7 +1694,7 @@ mod tests {
         let sealed = root.path().join(".5copilot");
         fs::create_dir_all(&sealed).unwrap();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o500)).unwrap();
-        let e = copilot(&sealed, Some(&pending)).unwrap_err();
+        let e = copilot(&sealed, Some(&pending), true).unwrap_err();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             (key(&e), field(&e, "detail")),
@@ -1653,13 +1709,13 @@ mod tests {
         );
         let blocked = root.path().join("blocked-pending");
         fs::write(&blocked, "").unwrap();
-        let e = copilot(&home, Some(&blocked)).unwrap_err();
+        let e = copilot(&home, Some(&blocked), true).unwrap_err();
         assert_eq!(
             (key(&e), field(&e, "detail")),
             ("no-context-reader", "pending-unwritable")
         );
         assert_eq!(
-            key(&copilot(Path::new("rel/.copilot"), Some(&pending)).unwrap_err()),
+            key(&copilot(Path::new("rel/.copilot"), Some(&pending), true).unwrap_err()),
             "home-relative"
         );
     }

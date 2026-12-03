@@ -39,8 +39,8 @@ use crate::state::{
 };
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
-    Kept, Spec, Unready, accountless_kept, build_launch, build_runtimes, check_directory,
-    check_program, gate, launch_home, pending_observation, read_brief, up,
+    Kept, LaunchPurpose, Spec, Unready, accountless_kept, build_launch, build_runtimes,
+    check_directory, check_program, gate, launch_home, pending_observation, read_brief, up,
 };
 use agent_runtime::effects::{
     Binding, EffectOutcome, Foreground, Observed, OpenRefusal, Operation, Pane, Polled,
@@ -540,7 +540,7 @@ struct LaunchPrep {
     floor: SessionFloor,
     /// How the launch directory came to be trusted, where a home was
     /// prepared.
-    trust: Option<trust::Route>,
+    trust: Option<trust::Prepared>,
     /// What the harness may reach inside its wrapper.
     granted: super::grants::Granted,
     /// The worktree package reused a claim in the launch directory and kept
@@ -676,7 +676,13 @@ fn prepare_launch(
         r.model.as_deref(),
         kept.as_ref(),
         &cwd,
-        agent_runtime::launch::full_bypass(harness, settings.launch.permission.get()?, &permission),
+        LaunchPurpose::Lane {
+            bypass: agent_runtime::launch::full_bypass(
+                harness,
+                settings.launch.permission.get()?,
+                &permission,
+            ),
+        },
     )?;
     let floor = match (route, &homes.sessions) {
         (Route::Resume { session_id, .. }, _) => SessionFloor::Fixed(session_id.clone()),
@@ -1237,8 +1243,14 @@ fn local_launch(
             None => Ok(()),
         },
     )?;
-    if let Some(route) = prep.trust {
-        outcome.annotate("trust", json!(route));
+    if let Some(trust) = prep.trust {
+        outcome.annotate("trust", json!(trust.route));
+        if trust.screen_reader_seed_skipped {
+            outcome.annotate(
+                "copilot_screen_reader_seed_skipped",
+                json!("settings-symlink"),
+            );
+        }
     }
     if prep.unrebased {
         outcome.annotate("tree", json!("unrebased"));
