@@ -1046,7 +1046,13 @@ fn launch_job(
     let argv: Vec<&str> = std::iter::once(exe.as_str())
         .chain(words.iter().map(String::as_str))
         .collect();
-    let launched = operation.launch(op.job_name(), &record_path, &argv, None)?;
+    // Transfer stderr carries pane-read evidence for the operator even
+    // after close removes the request and launcher record.
+    let stderr = match op {
+        Op::Transfer => Some(record::job_stderr_path(&run.state_dir, id)),
+        Op::Stop => None,
+    };
+    let launched = operation.launch(op.job_name(), &record_path, &argv, stderr.as_deref())?;
     // The job's identity is read into the set before the claim wait begins,
     // so a contender and a reconcile find the job by its own identity, not
     // the unread sidecar, and the launcher-side handle writes nothing more
@@ -2359,6 +2365,111 @@ mod tests {
         // A caller's own name reaches the unit only in what a unit name
         // can carry.
         assert_eq!(unit_name("a b/c", "7"), "orch-a_b_c-7");
+    }
+
+    #[test]
+    fn a_detached_transfer_keeps_its_stderr_after_close() {
+        const DIR: &str = "AGENT_RUNTIME_TEST_TRANSFER_STDERR_DIR";
+        const TEST: &str = "effects::job::tests::a_detached_transfer_keeps_its_stderr_after_close";
+        const ID: &str = "request-transfer:overseer:3:1-1";
+        const DIAGNOSTIC: &str = "transfer stderr fixture";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let path = std::env::var_os("PATH").unwrap();
+            // Keep the fallback selection local to this test's subprocess.
+            let output = host::run_tagged_alone(
+                "transfer-stderr-test",
+                "test",
+                &exe,
+                "transfer-stderr",
+                &["--exact", TEST],
+                host::Place {
+                    cwd: None,
+                    env: &[
+                        ("PATH", &path),
+                        (DIR, dir.path().as_os_str()),
+                        (crate::confine::CONFINED_VAR, std::ffi::OsStr::new("1")),
+                    ],
+                },
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            assert!(output.status.success(), "{}", host::stdout_text(&output));
+            return;
+        };
+
+        let path = record::fleet_path(&dir);
+        let job_record = record::job_record_path(&dir, ID);
+        let settings = super::super::testing::settings(&dir);
+        let env = crate::journal::Env::system().unwrap();
+        let clock: &dyn crate::clock::Clock = &crate::clock::SystemClock;
+        let mut run = super::super::testing::run(
+            &path,
+            &settings,
+            &env,
+            &dir,
+            PathBuf::from("/bin/false"),
+            clock,
+        );
+        let wait_for = |condition: &dyn Fn() -> bool, awaiting: &str| {
+            let deadline = clock.now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(clock.now() < deadline, "awaiting {awaiting}");
+                clock.sleep(POLL);
+            }
+        };
+        // The launcher writes the intent before spawning the same test as
+        // its job. The job lets the launcher publish its group before
+        // taking the lease and closing the intent through the engine.
+        if path.exists() {
+            use std::io::Write;
+            wait_for(
+                &|| {
+                    matches!(
+                        read_handle(&job_record),
+                        SidecarRead::Present(JobHandle::Group(_))
+                    )
+                },
+                "the detached job's process group",
+            );
+            claim(&run, ID).unwrap();
+            let current = read_intent(&path, ID).unwrap();
+            let operation =
+                Operation::open(&run, &current, Bootstrap::controller(current.op).unwrap())
+                    .unwrap();
+            writeln!(std::io::stderr(), "{DIAGNOSTIC}").unwrap();
+            let closed = operation.settle(Word::Confirmed, json!({"retired": true}));
+            super::super::apply_outcome(&run, closed).unwrap();
+            return;
+        }
+
+        let intent: Intent = serde_json::from_value(json!({
+            "id": ID, "op": "request-transfer", "target": "overseer:3",
+            "created_at": env.iso(), "outcome": "not-started", "owner": env.owner,
+            "obligations": {"standing": [], "discharged": [], "signalled": false}
+        }))
+        .unwrap();
+        let mut fleet: Value = serde_json::from_str(super::super::testing::FLEET).unwrap();
+        fleet["intents"] = json!([intent]);
+        std::fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
+        run.job_words = |_, _| vec!["--exact".to_owned(), TEST.to_owned()];
+        start(
+            &run,
+            &intent,
+            &json!({"op": "request-transfer"}),
+            Start::First,
+        )
+        .unwrap();
+
+        wait_for(
+            &|| !read_intent(&path, ID).unwrap().open() && !job_record.exists(),
+            "the transfer to close and release its job record",
+        );
+        let stderr = dir.join("intents/request-transfer:overseer:3:1-1.stderr");
+        let text = std::fs::read_to_string(&stderr)
+            .unwrap_or_else(|e| panic!("missing transfer stderr {}: {e}", stderr.display()));
+        assert_eq!(text, format!("{DIAGNOSTIC}\n"));
     }
 
     /// The launcher's record names a unit or the setsid group the launcher

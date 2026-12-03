@@ -17,6 +17,7 @@
 //! by its pid runs that server's own program ([`Client`]).
 
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
@@ -889,8 +890,27 @@ pub fn pane_state(server: &Server, id: &str) -> Reading<PaneState> {
         };
     }
     let text = stdout_text(&output);
-    let unparsed = Reading::Unreadable {
-        cause: "pane-fields-unparsed",
+    let unparsed = || {
+        // The first 256 bytes cover ordinary pane fields and bound the
+        // escaped payload to 1024 bytes even if every byte needs \xNN.
+        const REPLY_LIMIT: usize = 256;
+        let raw = &output.stdout;
+        let shown = &raw[..raw.len().min(REPLY_LIMIT)];
+        let suffix = if shown.len() < raw.len() {
+            " truncated"
+        } else {
+            ""
+        };
+        // This detail accompanies the caller's keyed refusal. A failed
+        // stderr write must leave the original cause available to it.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "tmux pane-fields stdout=\"{}\"{suffix}",
+            shown.escape_ascii()
+        );
+        Reading::Unreadable {
+            cause: "pane-fields-unparsed",
+        }
     };
     let mut parts = text.splitn(6, '\t');
     let (Some(pane), Some(pid), Some(window), Some(command), Some(dead), Some(session)) = (
@@ -901,7 +921,7 @@ pub fn pane_state(server: &Server, id: &str) -> Reading<PaneState> {
         parts.next(),
         parts.next(),
     ) else {
-        return unparsed;
+        return unparsed();
     };
     if pane.is_empty() {
         return Reading::Gone;
@@ -910,9 +930,9 @@ pub fn pane_state(server: &Server, id: &str) -> Reading<PaneState> {
         "1" => None,
         "0" => match pid.parse() {
             Ok(pid) => Some(pid),
-            Err(_) => return unparsed,
+            Err(_) => return unparsed(),
         },
-        _ => return unparsed,
+        _ => return unparsed(),
     };
     if pane != id {
         return Reading::Unreadable {
@@ -1439,6 +1459,98 @@ impl Drop for Private {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unparsed_pane_reads_report_the_escaped_stdout() {
+        const SOCKET: &str = "AGENT_RUNTIME_TEST_UNPARSED_PANE_SOCKET";
+        if let Some(socket) = std::env::var_os(SOCKET) {
+            let server = Server {
+                socket: PathBuf::from(socket),
+                pid: u32::MAX,
+                start: 1,
+            };
+            assert_eq!(
+                pane_state(&server, "%4"),
+                Reading::Unreadable {
+                    cause: "pane-fields-unparsed"
+                }
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("reply");
+        // The private fixture supplies the confirmed identity on the first
+        // call and replays tmux stdout with exit zero on the pane read.
+        super::super::write_executable(
+            &dir.path().join("tmux"),
+            r#"#!/bin/sh
+case "$3" in
+    display-message) printf '4294967295 1\n' ;;
+    -u) /bin/cat "$2" ;;
+    *) exit 2 ;;
+esac
+"#,
+        );
+        let long_prefix = "%4\t42\t@4\ttrap\t2\t";
+        let long = format!("{long_prefix}{}hidden-tail\n", "x".repeat(4096));
+        let long_escaped = format!(
+            r"%4\t42\t@4\ttrap\t2\t{}",
+            "x".repeat(256 - long_prefix.len())
+        );
+        let cases = [
+            // Captured from tmux 3.8 in KEN-6210, comment 542bb438.
+            (
+                "empty live PID",
+                b"%4\t\t@4\ttrap\t0\tprobe\n".as_slice(),
+                r"%4\t\t@4\ttrap\t0\tprobe\n",
+                "\n",
+            ),
+            (
+                "missing fields",
+                b"%4\t\x1b\xff\n".as_slice(),
+                r"%4\t\x1b\xff\n",
+                "\n",
+            ),
+            (
+                "invalid dead flag",
+                long.as_bytes(),
+                long_escaped.as_str(),
+                " truncated\n",
+            ),
+        ];
+        let exe = std::env::current_exe().unwrap();
+        for (case, reply, escaped, expected_tail) in cases {
+            std::fs::write(&socket, reply).unwrap();
+            let output = super::super::run_tagged_alone(
+                "pane-unparsed-test",
+                "test",
+                &exe,
+                "pane-unparsed",
+                &[
+                    "--exact",
+                    "host::tmux::tests::unparsed_pane_reads_report_the_escaped_stdout",
+                ],
+                Place {
+                    cwd: None,
+                    env: &[
+                        ("PATH", dir.path().as_os_str()),
+                        (SOCKET, socket.as_os_str()),
+                    ],
+                },
+                TIMEOUT,
+            )
+            .unwrap();
+            assert!(output.status.success(), "{case}: {}", stdout_text(&output));
+            let stderr = std::str::from_utf8(&output.stderr).unwrap();
+            let (_, field) = stderr
+                .split_once("stdout=\"")
+                .unwrap_or_else(|| panic!("{case}: missing escaped stdout in {stderr:?}"));
+            let (payload, tail) = field.split_once('"').unwrap();
+            assert_eq!(payload, escaped, "{case}: escaped stdout");
+            assert_eq!(tail, expected_tail, "{case}: truncation marker");
+        }
+    }
 
     #[test]
     fn pane_reads_keep_their_fields_under_both_locales() {

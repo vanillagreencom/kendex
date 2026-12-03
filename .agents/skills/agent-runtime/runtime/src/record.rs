@@ -588,6 +588,11 @@ pub fn job_record_path(dir: &Path, intent_id: &str) -> PathBuf {
     dir.join("intents").join(format!("{intent_id}.job"))
 }
 
+/// A detached transfer's stderr, kept beside its intent after the job closes.
+pub fn job_stderr_path(dir: &Path, intent_id: &str) -> PathBuf {
+    job_record_path(dir, intent_id).with_extension("stderr")
+}
+
 /// How a write takes the file's lock. `wait` bounds the acquisition, the
 /// flock and the mutex together; with `mkdir_mutex` the file is also
 /// written under the `mkdir` mutex the shell writers take where the
