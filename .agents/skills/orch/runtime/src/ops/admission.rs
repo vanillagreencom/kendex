@@ -11,6 +11,11 @@
 //! A stopped or parked lane that yields can record additions before its
 //! relaunch, whose holder check then uses the updated set.
 //!
+//! A Location or brief can name `.agents` or `.agents/skills`, with or
+//! without a trailing slash, beside paths under `skills/`. That claims the
+//! render of each source path. With no `skills/` path to render, it claims
+//! the whole installed skills directory, as a render-engine change might.
+//!
 //! | Holder's lane reads (`occupancy::lane_charge`) | Judgement |
 //! |---|---|
 //! | `live`, `wake` or `preparing`, before its review | a first launch joins it where [`join_checkout`] allows; a running lane's added path, and a relaunch's recorded set, block: `launch-overlap holder=<item>` |
@@ -1173,19 +1178,19 @@ const SKILLS_RENDER: &str = ".agents/skills/";
 /// The paths `text` names: its backticked tokens that read as a path
 /// ([`is_path`]). Item text names files in prose beside flags and function
 /// names, so the form is the rule; the touched set reaches change-scope
-/// as `--path` values, which refuses one that reads as an option. Text
-/// that names the bare render directory beside paths under `skills/`
-/// ("with their `.agents/skills` renders") names the render of each of
-/// those paths in place of the directory, which no file of a branch meets.
-/// With no `skills/` path to render, the directory stays, spelled
-/// [`SKILLS_RENDER`] so it meets every render under it: it is then the only
-/// claim on the renders the item writes, such as those a `kendex-local.toml`
-/// instruction or a render-engine change rewrites.
+/// as `--path` values, which refuses one that reads as an option.
 fn named_paths(text: &str, source: PathSource) -> Vec<String> {
     let mut paths: Vec<String> = ticks(text, source)
         .into_iter()
         .filter(|t| is_path(t))
-        .map(|t| reserved(&t))
+        .map(|t| {
+            // Match the raw token so `.agents/**` still reserves its folder.
+            if matches!(t.as_str(), ".agents" | ".agents/") {
+                SKILLS_RENDER.to_owned()
+            } else {
+                reserved(&t)
+            }
+        })
         .collect();
     let is_render_root = |p: &str| p.trim_end_matches('/') == SKILLS_RENDER.trim_end_matches('/');
     if paths.iter().any(|p| is_render_root(p)) {
