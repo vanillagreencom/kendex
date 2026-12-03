@@ -661,8 +661,8 @@ class Sources:
         return next((self.shaped(local, record, True)
                      for record in self.mailboxes(local, [self.session.home])), None)
 
-    def home_threads(self, outward):
-        if any((row.get("presentation") or {}).get("thread_ts") for row in outward["rows"]):
+    def home_threads(self, outward, *, include_skipped=False):
+        if include_skipped or any((row.get("presentation") or {}).get("thread_ts") for row in outward["rows"]):
             try:
                 return self.caller("slack", "slack", ["listen", "--root", self.session.home, "--presentation-threads"])
             except Unavailable as error:
@@ -1129,19 +1129,26 @@ class Sources:
                 route = (row.get("presentation") or {}).get("route")
                 if route and presentation_route_key(route) in successor_keys:
                     successor_rows.append(row)
-        posted = self.home_threads({"rows": open_rows + successor_rows})
-        replacements = {}
+        observed = self.home_threads({"rows": open_rows + successor_rows}, include_skipped=bool(successor_rows))
+        skipped_presentations = set(observed.get("skipped", ()))
+        replacements, skipped = {}, set()
         for row in successor_rows:
             presentation = row["presentation"]
-            binding = matching_thread(presentation, posted.get(row["id"]))
-            replacements[presentation_route_key(presentation["route"])] = binding["url"] if binding else None
+            route_key = presentation_route_key(presentation["route"])
+            binding = matching_thread(presentation, observed.get(row["id"]))
+            if row["id"] in skipped_presentations and not presentation.get("thread_ts") and not presentation.get("thread"):
+                skipped.add(route_key)
+            else:
+                replacements[route_key] = binding["url"] if binding else None
         for key, (presentation, ask, close) in notices.items():
             if not PRESENTATION_ID.fullmatch(key):
                 continue
             if close:
                 routes = successors.get(key, [])
                 url = next((replacements[route] for route in routes if replacements.get(route)), None)
+                withdrawn = False
                 if routes and url is None and not any(route in replacements for route in routes):
+                    withdrawn = close["terminal_closed"] and routes[-1] in skipped
                     terminal = close["terminal_presentation"]
                     route = presentation["route"]
                     origin = route.get("origin") or [route["destination"], route["root"]]
@@ -1150,9 +1157,9 @@ class Sources:
                     if close["terminal_closed"] or other_presenter:
                         issue = close.get("terminal_issue")
                         url = issue if http(issue) else ""
-                follow_up(key, presentation_outcomes(ask, close, presentation, url))
+                follow_up(key, presentation_outcomes(ask, close, presentation, url, withdrawn=withdrawn))
                 continue
-            binding = matching_thread(presentation, posted.get(key))
+            binding = matching_thread(presentation, observed.get(key))
             original = ask.get("presentation") or {}
             if binding and (original.get("thread"), original.get("thread_ts")) != (binding["url"], binding["ts"]):
                 try:
@@ -1272,10 +1279,12 @@ def replacement_lineage(ask, links):
         ask = links.get(ask)
 
 
-def presentation_outcomes(ask, close, presentation, replacement_url=None):
+def presentation_outcomes(ask, close, presentation, replacement_url=None, *, withdrawn=False):
     if close:
         if not close.get("replaced_by"):
             yield "resolution", close["id"], "This ask is complete."
+        elif withdrawn:
+            yield "replacement", close["id"], "This ask was replaced, then the new question was withdrawn."
         elif replacement_url is not None:
             text = (f"This ask was replaced by [the new question]({replacement_url})." if replacement_url
                     else "This ask was replaced by a newer question.")

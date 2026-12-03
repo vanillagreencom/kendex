@@ -2595,6 +2595,74 @@ exec "$BASH" -c "$2"
                 self.assertEqual(len(originals), int(accepted))
                 self.assertEqual(post(replacement_text).get("thread_ts"), originals[0] if accepted else None)
 
+    def test_closed_replacement_waits_for_post_outcome_before_settling_original(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        relay, control, channel = self.slack_fixture()
+        status_path = self.home / "tmp/slack/status.json"
+
+        def question(text, *args):
+            return self.mail(origin, "ask", text, "--to", "owner", "--options", "yes,no", "--reserved", *args)
+
+        def present(ask):
+            result, receipt = self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask)
+            self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+            return receipt["presentation"]["presenter"]
+
+        def deliver():
+            result, receipt = self.run_cli("deliver")
+            self.assertEqual((result.returncode, receipt["undelivered"]), (0, []), result.stderr)
+            return receipt["followups"]
+
+        for accepted in (False, True):
+            with self.subTest(post_accepted=accepted):
+                original_text = f"Use the original setting for {accepted}?"
+                original = question(original_text)
+                presenter = present(original)
+                relay("listen", "--once")
+                initial, = [message for message in control("state")["messages"][channel] if original_text in message["text"]]
+                root = initial["ts"]
+
+                replacement_text = f"Use the revised setting for {accepted}?"
+                replacement = question(replacement_text, "--replaces", original)
+                successor = present(replacement)
+                if accepted:
+                    control("fault", {"method": "chat.postMessage", "accepted": True, "error": "internal_error"})
+                    relay("listen", "--once")
+                self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", replacement], origin).check_returncode()
+                resolution, = deliver()
+                self.assertEqual([row["ref"] for row in self.box(self.home, "to-overseer") if row["id"] == resolution],
+                                 [successor])
+
+                if accepted:
+                    control("fault", {"method": "conversations.replies", "ts": root, "error": "not_in_channel"})
+                relay("listen", "--once")
+                status = json.loads(status_path.read_text())
+                self.assertIn(presenter, status["open_asks"])
+                self.assertNotIn(successor, status["open_asks"])
+                self.assertEqual(successor in status["unknown"], accepted)
+                if accepted:
+                    self.assertEqual(deliver(), [])
+                    relay("listen", "--once")
+
+                self.assertEqual(len(deliver()), 1)
+                relay("listen", "--once")
+                self.assertEqual(deliver(), [])
+                relay("listen", "--once")
+                messages = control("state")["messages"][channel]
+                thread = [message for message in messages if message.get("thread_ts") == root]
+                posts = [message for message in messages if replacement_text in message["text"]]
+                self.assertEqual([message.get("thread_ts") for message in posts], [root] if accepted else [])
+                update, = [message for message in thread if "This ask was replaced" in message["text"]]
+                if accepted:
+                    stamp = posts[0]["ts"].replace(".", "")
+                    self.assertIn(f"/archives/{channel}/p{stamp}?thread_ts={root}&cid={channel}", update["text"])
+                else:
+                    self.assertIn("the new question was withdrawn", update["text"])
+                open_asks = json.loads(status_path.read_text())["open_asks"]
+                self.assertNotIn(presenter, open_asks)
+                self.assertNotIn(successor, open_asks)
+
     def test_projection_pending_replacement_waits_for_its_close_before_posting(self):
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home, origin)

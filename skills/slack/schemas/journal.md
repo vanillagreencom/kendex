@@ -31,7 +31,7 @@ What one checkout keeps under `tmp/slack/`. The journal holds identifiers and bo
 
 - Repeat setup and owner changes retain `bound_at`. Only a journal reset starts a new time.
 - A relay whose `SLACK_OWNERS` differs from `owners` re-resolves the ids and rewrites the binding before it delivers anything more.
-- `listen --presentation-threads` gives Jarvis the current presentation stamps and Slack permalinks for the configured channel. A missing thread has no entry. Jarvis matches a stamp and presenter to the mailbox receipt before using the relay's link.
+- `listen --presentation-threads` gives Jarvis presentation outcomes. A confirmed presentation in the configured channel has a stamp, presenter and Slack permalink keyed by envelope id. Jarvis matches the stamp and presenter to its mailbox receipt before using the link. When the relay skips a presentation because it closed before posting, the optional `skipped` list contains its envelope id. A missing thread or an unconfirmed post or permalink gives no outcome.
 - Direct asks use presentation receipts when the bound mailbox's installed compactor retains them. An older compactor keeps the pre-presentation direct Slack route until the mailbox package is upgraded.
 - Delegated presentation is on hold. Previously posted notices can still be confirmed and their replies delivered.
 - An established presentation keeps its original binding through a cleanup-check failure, including when Slack deletes its root and the overdue reminder replaces it. A bound reply advances its journal delivery and Slack read mark only after its mailbox accepts it.
@@ -177,6 +177,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 
 - `reason` is the refusal key: `secret-value`, `file-unreadable`, `text-too-long`, `text-not-literal` or `continuation-changed`.
 - `overdue-history-unknown` suppresses a historical reminder when the mailbox confirms the ask's thread but the journal has lost its posting history. The relay omits this deliberate suppression from its failed-post status.
+- `presentation-closed-before-post` records a closed presentation with no post in flight or recorded. The relay returns this outcome to Jarvis through `--presentation-threads` and omits it from failed-post status.
 
 **`resolved`**
 
