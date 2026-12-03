@@ -422,6 +422,16 @@ The entry passes the assignment to `agent-runtime process lead --worker-view`. T
 
 The SSH route stays disabled. The host-local route can initialize an empty Git repository and exercise the boundary. Authenticated fetch, native account views and production worker dispatch require activation.
 
+#### Worker tasks
+
+Jarvis uses `lane-host-ssh task launch|status|result|close --item ROW --task-id ID --assignment GENERATION [--provider IDENTITY]`. This command refuses on static rows. It refuses worker rows before SSH while activation is disabled.
+
+The trusted local entry takes `task-launch`, `task-status`, `task-result` and `task-close` with the task id as its item. A task reserves one launch per generation. Enrollment supplies `--image`, `--bwrap` and `--task-program` for launch. The program is an absolute path inside the image. Agent-runtime starts it inside the assignment, with `/workspace/task` as its argument. It reads `task.md`, `inputs/` and `request.json` under that directory and writes `/workspace/result`.
+
+- A successful operation returns one JSON object with protocol `worker-task-v1`, its item, assignment, provider identity, limit in bytes and state. Jarvis pins the provider identity from the initial absent status. The host-side entry checks that identity before reading or changing a bound assignment. A launch acknowledges the recorded process group. Native readiness is a separate check.
+- Launch reads a JSON request of at most the reported limit. The request has string fields `harness`, `model`, `effort` and `brief`, and an `inputs` array of objects with `name` and `data`. The brief and input data are base64. Input names are unique file names.
+- Result requires a confirmed successful exit. It returns state `result` and base64 `data` from the assigned regular result file. The decoded bytes are at most the reported limit. Close confirms stop through agent-runtime before releasing the assignment.
+
 ## Test provider
 
 `tests/fixtures/lane-host` implements the protocol with fixed answers and a call log, for suites that run without SSH or a provider account.

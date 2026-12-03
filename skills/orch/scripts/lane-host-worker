@@ -2,7 +2,9 @@
 """Host-local ownership for an enrolled worker's Git assignment."""
 
 import argparse
+import base64
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+
+
+TASK_LIMIT = 1024 * 1024
+TASK_START_WAIT = 10
 
 
 class Refusal(Exception):
@@ -70,6 +77,8 @@ class Assignment:
         self.process = self.root / f"{stem}.process"
         self.binding = {"version": 1, "uid": self.uid, "repo": self.repo,
                         "item": self.item, "assignment": self.generation}
+        if args.verb.startswith("task-"):
+            self.binding["kind"] = "task"
 
     def phase(self):
         if not self.private_file(self.record):
@@ -83,9 +92,15 @@ class Assignment:
         phase = record.pop("phase", None)
         if record != self.binding:
             raise Refusal("assignment-mismatch")
-        if phase not in ("preparing", "prepared", "stopping", "stopped", "closing"):
+        if phase not in ("preparing", "prepared", "task", "task-succeeded", "task-failed",
+                         "stopping", "stopped", "closing"):
             raise Refusal("assignment-unreadable")
         return phase
+
+    def provider_identity(self):
+        root = os.fstat(self.root_fd)
+        evidence = (os.uname().nodename, str(self.root), self.uid, self.repo, root.st_dev, root.st_ino)
+        return hashlib.sha256(json.dumps(evidence).encode("utf-8")).hexdigest()
 
     def private_file(self, path):
         entry = metadata(path)
@@ -127,7 +142,7 @@ class Assignment:
             if not self.checkout_exists():
                 raise Refusal("checkout-missing")
             return "prepared"
-        if phase in ("stopping", "stopped", "closing"):
+        if phase in ("task", "task-succeeded", "task-failed", "stopping", "stopped", "closing"):
             raise Refusal(f"assignment-{phase}")
         if phase is None:
             if metadata(self.checkout) is not None or metadata(self.process) is not None:
@@ -162,9 +177,15 @@ class Assignment:
         raise Refusal(failure)
 
     def status(self, phase):
-        if phase != "prepared":
+        if phase == "task-succeeded":
+            return "stopped"
+        if phase == "task-failed":
+            return "failed"
+        if phase not in ("prepared", "task"):
             return phase or "absent"
         if not self.private_file(self.process):
+            if phase == "task":
+                raise Refusal("task-start-unconfirmed")
             return "prepared" if self.checkout_exists() else "checkout-missing"
         reading = self.process_result("group").get("reading")
         if reading == "live":
@@ -173,22 +194,103 @@ class Assignment:
             return "stopped"
         raise Refusal("process-group-unconfirmed")
 
+    def workload(self, bwrap, image, command):
+        if not self.checkout_exists():
+            raise Refusal("checkout-missing")
+        self.private_file(self.process)
+        return [self.runtime, "process", "lead", "--file", self.process,
+                "--worker-view", bwrap, image, self.checkout, "--", *command]
+
     def exec(self, phase, bwrap, image, command):
         if phase != "prepared":
             raise Refusal("assignment-not-prepared")
-        if not self.checkout_exists():
-            raise Refusal("checkout-missing")
         if any(os.isatty(fd) for fd in (0, 1, 2)):
             raise Refusal("worker-terminal")
-        self.private_file(self.process)
+        argv = self.workload(bwrap, image, command)
         os.chdir(self.root)
         # The existing process owner records the group before exec drops
         # the lease. The workload itself must never inherit it.
         os.set_inheritable(self.root_fd, True)
-        os.execve(self.runtime, [
-            self.runtime, "process", "lead", "--file", self.process,
-            "--worker-view", bwrap, image, self.checkout, "--", *command,
-        ], installed_environment())
+        os.execve(self.runtime, argv, installed_environment())
+
+    def task_launch(self, phase, args):
+        request, files = read_task()
+        if phase in ("task", "task-succeeded", "task-failed"):
+            # The process record is the acknowledgment for this generation.
+            return self.status(phase)
+        image = args.image.resolve(strict=True)
+        launcher = (image / args.task_program.relative_to("/")).resolve(strict=True)
+        replaced = ("dev", "proc", "run", "tmp", "workspace")
+        if (image not in launcher.parents or not launcher.is_file() or not os.access(launcher, os.X_OK)
+                or args.task_program.parts[1] in replaced or launcher.relative_to(image).parts[0] in replaced):
+            raise Refusal("task-program-untrusted")
+        self.create(phase)
+        stage = self.checkout / "task"
+        if stage.exists() or stage.is_symlink():
+            raise Refusal("task-stage-occupied")
+        with tempfile.TemporaryDirectory(dir=self.checkout, prefix=".task-") as work:
+            incoming = Path(work) / "input"
+            incoming.mkdir()
+            (incoming / "inputs").mkdir()
+            for name, content in files:
+                (incoming / name).write_bytes(content)
+            (incoming / "request.json").write_text(json.dumps(request), encoding="utf-8")
+            incoming.rename(stage)
+        self.write_phase("task")
+        argv = self.workload(args.bwrap, args.image, [args.task_program, "/workspace/task"])
+        # The supervisor remains Bubblewrap's parent after this request
+        # returns. Only agent-runtime records and stops the workload group.
+        supervisor = os.fork()
+        if supervisor == 0:
+            try:
+                os.setsid()
+                with open(os.devnull, "r+b") as null:
+                    for fd in (0, 1, 2):
+                        os.dup2(null.fileno(), fd)
+                child = subprocess.Popen(argv, cwd=self.root, env=installed_environment(),
+                                         pass_fds=(self.root_fd,))
+                os.close(self.root_fd)
+                self.record_task_exit(child.wait())
+            finally:
+                os._exit(0)
+        deadline = time.monotonic() + TASK_START_WAIT
+        while not self.private_file(self.process):
+            if os.waitpid(supervisor, os.WNOHANG)[0]:
+                raise Refusal("task-start-failed")
+            if time.monotonic() >= deadline:
+                raise Refusal("task-start-unconfirmed")
+            time.sleep(0.02)
+        return self.status("task")
+
+    def record_task_exit(self, exit_code):
+        self.root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(self.root_fd, fcntl.LOCK_EX)
+            # A concurrent close owns teardown and may already have
+            # released the record. Never give an ended generation new state.
+            if self.phase() == "task":
+                self.write_phase("task-succeeded" if exit_code == 0 else "task-failed")
+        finally:
+            os.close(self.root_fd)
+
+    def task_result(self, phase):
+        if phase != "task-succeeded":
+            raise Refusal("task-result-not-ready")
+        if not self.checkout_exists():
+            raise Refusal("checkout-missing")
+        result = self.checkout / "result"
+        try:
+            fd = os.open(result, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            raise Refusal("task-result-unreadable") from None
+        with os.fdopen(fd, "rb") as source:
+            entry = os.fstat(source.fileno())
+            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                raise Refusal("task-result-unreadable")
+            data = source.read(TASK_LIMIT + 1)
+        if len(data) > TASK_LIMIT:
+            raise Refusal("task-result-too-large")
+        return base64.b64encode(data).decode("ascii")
 
     def stop(self, phase):
         if phase is None:
@@ -219,6 +321,36 @@ class Assignment:
         return "closed"
 
 
+def read_task():
+    raw = sys.stdin.buffer.read(TASK_LIMIT + 1)
+    if len(raw) > TASK_LIMIT:
+        raise Refusal("task-request-too-large")
+    try:
+        request = json.loads(raw)
+        if set(request) != {"harness", "model", "effort", "brief", "inputs"}:
+            raise ValueError
+        if request["harness"] not in ("claude", "codex", "copilot", "pi"):
+            raise ValueError
+        if not all(isinstance(request[key], str) and request[key] for key in ("model", "effort")):
+            raise ValueError
+        if not isinstance(request["inputs"], list):
+            raise ValueError
+        files = [("task.md", base64.b64decode(request["brief"], validate=True))]
+        names = set()
+        for entry in request["inputs"]:
+            if not isinstance(entry, dict) or set(entry) != {"name", "data"}:
+                raise ValueError
+            name = entry["name"]
+            if (not isinstance(name, str) or name in ("", ".", "..") or name in names
+                    or any(ch in name for ch in "/\\\0")):
+                raise ValueError
+            names.add(name)
+            files.append((f"inputs/{name}", base64.b64decode(entry["data"], validate=True)))
+        return {key: request[key] for key in ("harness", "model", "effort")}, files
+    except (ValueError, TypeError, KeyError):
+        raise Refusal("task-request-invalid") from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", type=Path, required=True, help="enrolled provider state directory")
@@ -228,7 +360,10 @@ def main():
     parser.add_argument("--agent-runtime", type=Path, required=True, help="trusted installed agent-runtime")
     parser.add_argument("--bwrap", type=Path, help="trusted installed Bubblewrap for exec")
     parser.add_argument("--image", type=Path, help="enrolled read-only runtime image for exec")
-    parser.add_argument("verb", choices=("create", "status", "exec", "stop", "close"))
+    parser.add_argument("--task-program", type=Path, help="enrolled task launcher inside the runtime image")
+    parser.add_argument("--provider", help="pinned provider identity for a bound task")
+    parser.add_argument("verb", choices=("create", "status", "exec", "stop", "close",
+                                         "task-launch", "task-status", "task-result", "task-close"))
     parser.add_argument("--item", required=True)
     parser.add_argument("--assignment", required=True, help="controller's opaque assignment generation")
     words = sys.argv[1:]
@@ -238,8 +373,19 @@ def main():
     if args.verb == "exec":
         if not command or args.bwrap is None or args.image is None:
             raise Refusal("worker-exec-arguments")
+    elif args.verb == "task-launch":
+        if (boundary != len(words) or args.bwrap is None or args.image is None
+                or args.task_program is None or not args.task_program.is_absolute()
+                or ".." in args.task_program.parts):
+            raise Refusal("worker-task-arguments")
     elif boundary != len(words) or args.bwrap is not None or args.image is not None:
         raise Refusal("worker-exec-arguments")
+    if args.task_program is not None and args.verb != "task-launch":
+        raise Refusal("worker-task-arguments")
+    task = args.verb.startswith("task-")
+    if (args.provider is None and task and args.verb != "task-status"
+            or args.provider is not None and not task):
+        raise Refusal("worker-task-arguments")
     if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", args.repo) or args.repo.split("/")[1] in (".", ".."):
         raise Refusal("repo-invalid")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", args.item):
@@ -262,9 +408,28 @@ def main():
         except BlockingIOError:
             raise Refusal("assignment-busy") from None
         assignment = Assignment(args, root_fd)
+        provider = assignment.provider_identity() if task else None
+        if args.provider is not None and args.provider != provider:
+            raise Refusal("provider-mismatch")
         phase = assignment.phase()
         if args.verb == "exec":
             assignment.exec(phase, args.bwrap, args.image, command)
+        if task:
+            if args.provider is None and phase is not None:
+                raise Refusal("provider-required")
+            result = {"protocol": "worker-task-v1", "item": assignment.item,
+                      "assignment": assignment.generation, "provider": provider,
+                      "limit": TASK_LIMIT}
+            if args.verb == "task-launch":
+                result["state"] = assignment.task_launch(phase, args)
+            elif args.verb == "task-status":
+                result["state"] = assignment.status(phase)
+            elif args.verb == "task-close":
+                result["state"] = assignment.close(phase)
+            else:
+                result.update(state="result", data=assignment.task_result(phase))
+            print(json.dumps(result))
+            return
         operation = {"create": assignment.create, "status": assignment.status,
                      "stop": assignment.stop, "close": assignment.close}[args.verb]
         state = operation(phase)

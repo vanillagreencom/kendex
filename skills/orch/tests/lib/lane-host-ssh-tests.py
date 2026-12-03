@@ -4546,11 +4546,12 @@ exec {shlex.quote(self.env["REAL_GIT"])} "$@"
         self.assertFalse(Path(assignment["process"]).exists())
         self.assertEqual(self.worker_answer("status")["state"], "prepared")
 
-    def worker_image(self):
+    def worker_image(self, extra=()):
         image = self.root / "image"
         for name in ("bin", "dev", "proc", "run", "tmp", "workspace"):
             (image / name).mkdir(parents=True)
-        for program in (Path("/bin/sh"), Path(shutil.which("readlink")), Path(self.env["REAL_GIT"])):
+        programs = (Path("/bin/sh"), Path(shutil.which("readlink")), Path(self.env["REAL_GIT"]), *extra)
+        for program in programs:
             shutil.copy2(program, image / "bin" / program.name)
             libraries = subprocess.check_output(["ldd", program], text=True, timeout=10)
             for library in re.findall(r"(/[^\s]+)\s+\(", libraries):

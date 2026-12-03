@@ -1894,6 +1894,12 @@ capabilities prints the static ssh host kind's one capability line
     peer = sub.add_parser("peer-append")
     peer.add_argument("--item", required=True, choices=("overseer",))
     peer.add_argument("--repo", required=True)
+    task = sub.add_parser("task", help="Jarvis task on an enrolled worker")
+    task.add_argument("action", choices=("launch", "status", "result", "close"))
+    task.add_argument("--item", required=True, help="worker enrollment row")
+    task.add_argument("--task-id", required=True)
+    task.add_argument("--assignment", required=True)
+    task.add_argument("--provider", help="pinned worker provider identity")
     sub.add_parser("read-many")
     sub.add_parser("list")
     sub.add_parser("capabilities")
@@ -1950,6 +1956,9 @@ capabilities prints the static ssh host kind's one capability line
         notice("item-unconfigured", item=args.item)
         raise SystemExit(1 if args.item == "overseer" else 2)
     row = matches[0]
+    if args.verb == "task" and not is_worker(row):
+        notice("worker-mode-required", item=args.item)
+        raise SystemExit(1)
     require_static(row)
     if args.verb in ("create", "status", "stop", "close"):
         with ownership_lock(row) as locked:
