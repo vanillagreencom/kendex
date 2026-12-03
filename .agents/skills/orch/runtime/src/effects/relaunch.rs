@@ -99,7 +99,7 @@ pub fn composed<'a>(
             },
             Some(item),
             host,
-            time.into().snapshot,
+            time.into(),
         )?;
     }
     let brief: Brief = match handoff_standing(&settings.state_dir, &lane) {

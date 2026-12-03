@@ -40,7 +40,7 @@ use crate::state::{
     self, CloseGround, CloseKind, DoneSandbox, FleetState, Lane, LaneMembers, LaneStatus,
     ModelClass, Reservation, Selection, TerminalVerdict,
 };
-use agent_runtime::accounts::{Naming, PickAnswer, PickRequest};
+use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime};
 use agent_runtime::intent::Intent;
 use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
 use agent_runtime::journal::{self, Env, RecordOutcome, intents};
@@ -1145,7 +1145,7 @@ fn room(
         },
         replaces,
         host,
-        env.now_secs,
+        env.now_secs.into(),
     )
 }
 
@@ -1171,7 +1171,7 @@ pub(crate) fn named_account_room(
     named: &NamedAccount,
     replaces: Option<&str>,
     host: &Host,
-    now: u64,
+    time: ReadTime<'_>,
 ) -> Result<()> {
     let &NamedAccount {
         item,
@@ -1198,7 +1198,7 @@ pub(crate) fn named_account_room(
     // included, so a cloud session meets the cloud rule on any fleet.
     let lane_host = lane_host.filter(|h| !h.is_empty());
     match accounts::pick_fleet(
-        settings, path, host, lane_host, replaces, &request, naming, now,
+        settings, path, host, lane_host, replaces, &request, naming, time,
     ) {
         PickAnswer::Lane(_) | PickAnswer::NoRecord => Ok(()),
         PickAnswer::Walled(judged) => {
