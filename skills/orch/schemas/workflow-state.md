@@ -445,7 +445,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 
 | Record | Readers | Retention |
 |---|---|---|
-| Fleet log rows, `fleet_log[]` | The successor overseer, audits and `orch-runtime report render`. | A row whose `at` is past the retention moves into the prune archive unless [§ Prune](#prune) keeps it for delivery or phase evidence. |
+| Fleet log rows, `fleet_log[]` | The successor overseer, audits and `orch-runtime report render`. | A row whose `at` is past the retention moves into the prune archive. |
 | Standing instructions, `standing[]` | The [successor overseer](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) and `orch-runtime report render`. | A row leaves when the overseer lifts it or expires its date. |
 | Overseer handoff file, `handoffs/OVERSEER-HANDOFF.md` | The successor overseer, at [oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff). | None. |
 | Lane records, `lanes[]` | The watch, the close, the overseer, and every rollup of a lane's times. | Judged by the record's recorded end. |
@@ -512,7 +512,7 @@ The duty removes only these:
 - An owner progress report last written past the retention and sent. `report write` keeps its delivery attempt, `MM-DD-HH-MM.notice.json`, beside the report until the owner's notice is sent or none is owed; a report with its attempt standing stays.
 - At the watch's duty only, a scratch entry nothing uses, as [§ Scratch](#scratch) states.
 - A session rows file whose pane is gone: the tmux server answering at the ambient socket is that pid and holds no such pane. A file that `controller.session_rows`, `controller.pending.session_rows` or `pending.session_rows` names stays, as do a link and a file whose server does not answer.
-- Lane records and fleet-log rows past the retention. A cycle row with a PR delivery in the report window stays. For each item with a delivery in that window or a lane that carries joins, the duty also keeps the confirmed full closes in the window and the latest full close before it.
+- Lane records and fleet-log rows past the retention.
 
 If a fleet record appears before the file-only pass reads the state, that pass leaves its rows in place. The older sidecar rule still applies to files of a closed intent. The file's last write and any readable completion time must be past the retention. A launch job record stays while its caller-bound job cannot be confirmed gone.
 

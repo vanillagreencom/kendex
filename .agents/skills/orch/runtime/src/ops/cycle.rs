@@ -218,13 +218,13 @@ pub fn record(
     })
 }
 
-/// The delivery and joins retained on the confirmed cycle summary.
-#[derive(serde::Deserialize, serde::Serialize)]
-pub(crate) struct PrLanding {
-    pub repo: String,
-    pub pr: u64,
-    pub merged_at: u64,
-    pub carried_items: Vec<String>,
+/// The delivery and joins retained on a confirmed manual terminal close.
+#[derive(serde::Serialize)]
+pub(super) struct PrLanding {
+    repo: String,
+    pr: u64,
+    merged_at: u64,
+    carried_items: Vec<String>,
 }
 
 impl PrLanding {
@@ -254,246 +254,109 @@ impl PrLanding {
     }
 }
 
-pub(crate) fn merged_at(cycle: &Value) -> Option<u64> {
+fn merged_at(cycle: &Value) -> Option<u64> {
     clock::epoch_secs(cycle.pointer("/stamps/merged")?.as_str()?)
 }
 
-/// A confirmed full close ends the admission phase that held its joins.
-pub(crate) fn close_boundary(row: &Value) -> Option<(&str, u64)> {
-    if row["kind"] != "close" || row["disposition"] == "no-landing" {
-        return None;
-    }
-    Some((
-        row["item"].as_str()?,
-        clock::epoch_secs(row["at"].as_str()?)?,
-    ))
-}
-
-pub(crate) fn close_log(doc: &record::Document) -> &[Value] {
+/// A confirmed full close ends the phase that held its joins.
+pub(crate) fn previous_close(doc: &record::Document, item: &str) -> Option<u64> {
     doc.get("fleet_log")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
-}
-
-pub(crate) fn last_close(log: &[Value], item: &str, before: u64) -> Option<u64> {
-    log.iter()
-        .filter_map(close_boundary)
-        .filter_map(|(closed, at)| (closed == item && at < before).then_some(at))
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|row| {
+            row["kind"] == "close" && row["item"] == item && row["disposition"] != "no-landing"
+        })
+        .filter_map(|row| clock::epoch_secs(row["at"].as_str()?))
         .max()
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct PullKey {
-    pub repo: String,
-    pub number: u64,
-}
-
-impl PullKey {
-    pub(crate) fn new(repo: &str, number: u64) -> Self {
-        Self {
-            repo: repo.to_ascii_lowercase(),
-            number,
-        }
-    }
-
-    pub(crate) fn matches(&self, repo: &str, number: u64) -> bool {
-        self.number == number && self.repo.eq_ignore_ascii_case(repo)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct DeliveryWindow {
-    pub since: Option<u64>,
-    pub previous_close: Option<u64>,
-    pub before: Option<u64>,
-}
-
-impl DeliveryWindow {
-    fn floor(self) -> Option<u64> {
-        self.since
-            .max(self.previous_close.map(|at| at.saturating_add(1)))
-    }
-
-    fn in_phase(self, at: u64) -> bool {
-        self.previous_close.is_none_or(|close| at > close) && self.before.is_none_or(|end| at < end)
-    }
-}
-
-pub(crate) fn current_pull(cycle: &Value, window: DeliveryWindow) -> Option<PullKey> {
-    window.in_phase(merged_at(cycle)?).then_some(())?;
-    Some(PullKey::new(cycle["repo"].as_str()?, cycle["pr"].as_u64()?))
-}
-
-enum RepoScope {
-    Exact(PullKey),
-    Dependency { repo: String, own: Option<PullKey> },
-    Bound(String),
-    Discover(Vec<String>),
-}
-
-pub(crate) struct DeliveryPlan {
-    scope: RepoScope,
-    window: DeliveryWindow,
-}
-
-impl DeliveryPlan {
-    pub(crate) fn of(
-        lane: &Lane,
-        effective_repo: Option<&str>,
-        repos: &[String],
-        settings: &Settings,
-        window: DeliveryWindow,
-        saved: Option<PullKey>,
-    ) -> Self {
-        let active = lane
-            .extra
-            .get("parked")
-            .filter(|_| lane.status == crate::state::LaneStatus::Parked)
-            .or_else(|| lane.extra.get("pending_pr"));
-        let binding = active.and_then(|pull| {
-            let repo = pull["repo"].as_str()?.to_ascii_lowercase();
-            let own = pull["pr"]
-                .as_u64()
-                .map(|number| PullKey::new(&repo, number));
-            if pull["until_pr"].as_u64().is_some() {
-                Some(RepoScope::Dependency { repo, own })
-            } else {
-                own.map(RepoScope::Exact)
-            }
-        });
-        let proven = saved
-            .map(RepoScope::Exact)
-            .or(binding)
-            .or_else(|| current_pull(lane.extra.get("cycle")?, window).map(RepoScope::Exact));
-        let scope = if let Some(proven) = proven {
-            proven
-        } else if let Some(repo) = effective_repo.filter(|repo| !repo.is_empty()) {
-            RepoScope::Bound(repo.to_ascii_lowercase())
-        } else {
-            let mut repos = settings.reads.watched(repos.iter().map(String::as_str));
-            repos.retain(|repo| repo.contains('/'));
-            RepoScope::Discover(repos)
-        };
-        Self { scope, window }
-    }
-
-    pub(crate) fn with_project(mut self, settings: &Settings) -> Result<Self> {
-        if let RepoScope::Discover(repos) = &mut self.scope {
-            let project = &settings.roots.project;
-            match crate::repo::of_lane(None, project) {
-                Ok(repo) => {
-                    let repo = repo.to_ascii_lowercase();
-                    repos.retain(|candidate| candidate != &repo);
-                    repos.insert(0, repo);
-                }
-                Err(crate::repo::Unread::Unresolved) if !repos.is_empty() => {}
-                Err(error) => {
-                    return Err(refused("repo-unread", &[("cause", &error.to_string())]));
-                }
-            }
-        }
-        Ok(self)
-    }
-
-    pub(crate) fn exact(&self) -> Option<&PullKey> {
-        match &self.scope {
-            RepoScope::Exact(key) => Some(key),
-            RepoScope::Dependency { own, .. } => own.as_ref(),
-            RepoScope::Bound(_) | RepoScope::Discover(_) => None,
-        }
-    }
-
-    pub(crate) fn repositories(&self) -> &[String] {
-        match &self.scope {
-            RepoScope::Exact(key) => std::slice::from_ref(&key.repo),
-            RepoScope::Bound(repo) | RepoScope::Dependency { repo, .. } => {
-                std::slice::from_ref(repo)
-            }
-            RepoScope::Discover(repos) => repos,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum DeliveryPolicy {
-    Unique,
-    Watch,
-}
-
-pub(crate) enum Ambiguity {
-    OwnedMerges,
-    Replacement,
-}
-
-impl Ambiguity {
-    pub(crate) fn cause(&self) -> &'static str {
-        match self {
-            Self::OwnedMerges => "multiple-owned-merges",
-            Self::Replacement => "replacement-unresolved",
-        }
-    }
-}
-
-pub(crate) struct MergedPr {
-    pub key: PullKey,
-    pub at: u64,
-    pub exact: Option<github::Completion>,
-}
-
-pub(crate) enum MergeChoice {
-    Found(MergedPr),
-    NoDelivery,
-    Ambiguous {
-        kind: Ambiguity,
-        candidates: Vec<(String, u64, u64)>,
-    },
-}
-
-pub(crate) fn resolve_delivery(
-    gh: &crate::verify::Gh,
+/// Find the only confirmed delivery for joined work in this manual close.
+pub(crate) fn joined_delivery(
+    settings: &Settings,
     lane: &Lane,
-    plan: &DeliveryPlan,
-    source: github::TerminalMergeSource<'_>,
-    policy: DeliveryPolicy,
-) -> Result<MergeChoice> {
-    // The dependency reader releases its own recorded key only on a
-    // closed-unmerged read. Exact result filtering would hide the
-    // replacement that this same read is allowed to select.
-    let exact = match &plan.scope {
-        RepoScope::Exact(key) => Some((key.repo.as_str(), key.number)),
-        RepoScope::Dependency { .. } | RepoScope::Bound(_) | RepoScope::Discover(_) => None,
+    effective_repo: Option<&str>,
+    previous_close: Option<u64>,
+) -> Result<Option<Delivery>> {
+    let Some(floor) = lane
+        .carried
+        .iter()
+        .filter_map(|join| clock::epoch_secs(&join.at))
+        .filter(|at| previous_close.is_none_or(|close| *at > close))
+        .min()
+    else {
+        return Ok(None);
     };
+
+    let active = lane
+        .extra
+        .get("parked")
+        .filter(|_| lane.status == crate::state::LaneStatus::Parked)
+        .or_else(|| lane.extra.get("pending_pr"));
+    let active = active.and_then(|row| {
+        let repo = row["repo"].as_str()?;
+        let pr = row["pr"].as_u64();
+        if row["until_pr"].as_u64().is_some() {
+            // The scoped reader owns release of the dependency's old pull.
+            Some((repo, None))
+        } else {
+            Some((repo, Some(pr?)))
+        }
+    });
+    let standing = || {
+        let cycle = lane.extra.get("cycle")?;
+        let at = merged_at(cycle)?;
+        if previous_close.is_some_and(|close| at <= close) {
+            return None;
+        }
+        Some((cycle["repo"].as_str()?, Some(cycle["pr"].as_u64()?)))
+    };
+    let (repo, pr) = active
+        .or_else(standing)
+        .or_else(|| {
+            effective_repo
+                .filter(|repo| !repo.is_empty())
+                .map(|repo| (repo, None))
+        })
+        .map_or((None, None), |(repo, pr)| (Some(repo), pr));
+    let repos = if let Some(repo) = repo {
+        vec![repo.to_ascii_lowercase()]
+    } else {
+        let mut repos = settings.reads.watched(std::iter::empty());
+        repos.retain(|repo| repo.contains('/'));
+        match crate::repo::of_lane(None, &settings.roots.project) {
+            Ok(repo) => {
+                let repo = repo.to_ascii_lowercase();
+                repos.retain(|candidate| candidate != &repo);
+                repos.insert(0, repo);
+            }
+            Err(crate::repo::Unread::Unresolved) if !repos.is_empty() => {}
+            Err(error) => {
+                return Err(refused("repo-unread", &[("cause", &error.to_string())]));
+            }
+        }
+        repos
+    };
+
+    let gh = github::handle(Path::new("gh"));
     let evidence = github::terminal_merge_evidence(
-        gh,
+        &gh,
         lane,
-        plan.repositories(),
-        plan.window.floor(),
-        plan.window.before,
-        exact,
-        source,
+        &repos,
+        Some(floor),
+        None,
+        repo.zip(pr),
+        github::TerminalMergeSource::Live,
     )?;
-    if evidence.replacement == github::TerminalReplacement::Unresolved {
-        return Ok(MergeChoice::Ambiguous {
-            kind: Ambiguity::Replacement,
-            candidates: evidence.rows,
-        });
-    }
-    match policy {
-        DeliveryPolicy::Unique if evidence.rows.len() > 1 => Ok(MergeChoice::Ambiguous {
-            kind: Ambiguity::OwnedMerges,
-            candidates: evidence.rows,
-        }),
-        DeliveryPolicy::Watch | DeliveryPolicy::Unique => Ok(evidence
-            .rows
-            .into_iter()
-            .next()
-            .map_or(MergeChoice::NoDelivery, |(repo, number, at)| {
-                MergeChoice::Found(MergedPr {
-                    key: PullKey::new(&repo, number),
-                    at,
-                    exact: evidence.exact,
-                })
-            })),
+    match evidence.rows.as_slice() {
+        _ if evidence.replacement == github::TerminalReplacement::Unresolved => {
+            Err(refused("replacement-unresolved", &[]))
+        }
+        [] => Ok(None),
+        [(repo, pr, _)] => Ok(Some(Delivery::Pr {
+            pr: *pr,
+            repo: Some(repo.clone()),
+        })),
+        _ => Err(refused("multiple-owned-merges", &[])),
     }
 }
 

@@ -1945,8 +1945,7 @@ fn close_terminal_lanes(
         // cannot be recorded holds the close: its line is said once per
         // cause, and every pass asks again, since a GitHub read can clear on
         // any of them.
-        let previous_close = ops::cycle::last_close(&fleet.fleet_log, &lane.item, u64::MAX);
-        let cycle = match cycle_of(ctx, tick, lane, previous_close) {
+        let cycle = match cycle_of(ctx, tick, lane) {
             Ok(cycle) => cycle,
             Err(cause) => {
                 if tick
@@ -2049,7 +2048,7 @@ fn close_terminal_lanes(
 }
 
 /// An ended lane's merge cycle (`ops::cycle`) for its own pull request.
-/// The shared resolver reads that pull request ([`ops::cycle::resolve_delivery`])
+/// The merged index resolves that pull request ([`github::merge_for_cycle`])
 /// before every terminal close whatever `merged` row stands: the item often
 /// ends at the merge, this duty runs before the GitHub duty on the shared
 /// cadence, and a row an earlier pass wrote can name an earlier pull request
@@ -2063,44 +2062,34 @@ fn cycle_of(
     ctx: &Context,
     tick: &Tick,
     lane: &Lane,
-    previous_close: Option<u64>,
 ) -> std::result::Result<Option<CycleRow>, String> {
     let gh = github::handle(&ctx.gh);
-    let window = ops::cycle::DeliveryWindow {
-        since: ctx.since,
-        previous_close,
-        before: None,
-    };
-    let plan = ops::cycle::DeliveryPlan::of(
-        lane,
-        lane.repo.as_deref(),
-        &ctx.repos,
-        &ctx.settings,
-        window,
-        None,
-    );
-    let choice = ops::cycle::resolve_delivery(
+    let since_iso = ctx.since.map(clock::iso_utc);
+    let own = match github::merge_for_cycle(
         &gh,
         lane,
-        &plan,
-        github::TerminalMergeSource::Live,
-        ops::cycle::DeliveryPolicy::Watch,
-    )
-    .map_err(|error| format!("merged-unread {error}"))?;
-    let ops::cycle::MergeChoice::Found(delivery) = choice else {
+        &ctx.repos,
+        &ctx.settings,
+        ctx.since,
+        since_iso.as_deref(),
+    ) {
+        Ok(own) => own,
+        Err(e) => return Err(format!("merged-unread {e}")),
+    };
+    let Some((repo, pr)) = own else {
         return Ok(None);
     };
-    if lane
+    let cycle_pr = lane
         .extra
         .get("cycle")
-        .and_then(|cycle| ops::cycle::current_pull(cycle, window))
-        .is_some_and(|key| key == delivery.key)
-    {
+        .and_then(|c| c.get("pr"))
+        .and_then(serde_json::Value::as_u64);
+    if cycle_pr == Some(pr) {
         return Ok(None);
     }
     let delivery = Delivery::Pr {
-        pr: delivery.key.number,
-        repo: Some(delivery.key.repo),
+        pr,
+        repo: Some(repo),
     };
     match ops::cycle::recorded(
         &ctx.settings,

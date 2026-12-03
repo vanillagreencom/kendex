@@ -2738,7 +2738,6 @@ pub(super) fn join(
             }
             row.exclusions = union(&row.exclusions, &lifted);
             row.in_scope = union(&row.in_scope, &scope);
-            rejoin_at(row, super::cycle::close_log(doc), &holder.item, env);
             row.at.clone()
         }
         None => {
@@ -2781,16 +2780,6 @@ pub(super) fn join(
         host,
     )?;
     Ok(widened)
-}
-
-fn rejoin_at(join: &mut Carried, log: &[Value], holder: &str, env: &Env) {
-    let prior = super::cycle::last_close(log, holder, u64::MAX);
-    if agent_runtime::clock::epoch_secs(&join.at)
-        .zip(prior)
-        .is_some_and(|(joined, closed)| joined < closed)
-    {
-        join.at = env.iso();
-    }
 }
 
 /// Hand the carried `item` back to the launch queue, once its lane has
@@ -4753,35 +4742,6 @@ mod tests {
 
     use super::super::testing::*;
     use super::*;
-
-    #[test]
-    fn a_rejoin_gets_a_fresh_stamp_only_after_a_full_close() {
-        let mut env = env();
-        env.now_secs = 1_790_000_300;
-        let initial = agent_runtime::clock::iso_utc(env.now_secs - 200);
-        let close = |seconds, disposition| {
-            json!({
-                "kind": "close", "item": "KEN-42",
-                "at": agent_runtime::clock::iso_utc(seconds), "disposition": disposition
-            })
-        };
-        for (log, expected) in [
-            (vec![], initial.clone()),
-            (vec![close(env.now_secs - 250, "ended")], initial.clone()),
-            (
-                vec![close(env.now_secs - 100, "no-landing")],
-                initial.clone(),
-            ),
-            (vec![close(env.now_secs - 100, "ended")], env.iso()),
-        ] {
-            let mut joined: Carried = serde_json::from_value(json!({
-                "item": "KEN-43", "at": initial
-            }))
-            .unwrap();
-            rejoin_at(&mut joined, &log, "KEN-42", &env);
-            assert_eq!(joined.at, expected);
-        }
-    }
 
     /// A test host whose item reads answer from a planted map and whose
     /// identity reads answer a planted reading per pid.

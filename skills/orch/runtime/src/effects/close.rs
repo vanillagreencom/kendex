@@ -30,7 +30,6 @@ use crate::settings::Settings;
 use crate::state::{self, CloseKind, CloseMail, FleetState, Lane, LaneStatus};
 use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
-use crate::watch::github;
 use crate::watch::hosted::{
     self, Answer as HostAnswer, Asked, Capabilities, HostOwnership, HostStopped, PaneKind,
     ParkKind, SandboxProof, Status, StopKind, WorktreeHead,
@@ -281,7 +280,7 @@ fn verdict(
 fn terminal(state: TerminalState) -> Option<Terminal> {
     state.verdict().map(|verdict| Terminal {
         verdict,
-        source: "close-lane".to_owned(),
+        source: ops::lane::CLOSE_LANE_SOURCE.to_owned(),
     })
 }
 
@@ -346,7 +345,7 @@ fn read_lane(path: &Path, item: &str) -> Result<LaneRead> {
                 )?,
                 intents: fleet.intents,
                 valid_mail_root,
-                previous_close: cycle::last_close(cycle::close_log(&snapshot.doc), item, u64::MAX),
+                previous_close: cycle::previous_close(&snapshot.doc, item),
             })
         }
         many => Err(refused(
@@ -1030,53 +1029,6 @@ impl Close<'_> {
         self.persist(ground, landing)
     }
 
-    fn joined_delivery(&self) -> std::result::Result<Option<ops::Delivery>, String> {
-        let Some(floor) = self
-            .lane
-            .carried
-            .iter()
-            .filter_map(|join| agent_runtime::clock::epoch_secs(&join.at))
-            .filter(|at| self.previous_close.is_none_or(|close| *at > close))
-            .min()
-        else {
-            return Ok(None);
-        };
-        let window = cycle::DeliveryWindow {
-            since: Some(floor),
-            previous_close: self.previous_close,
-            before: None,
-        };
-        let plan = cycle::DeliveryPlan::of(
-            self.lane,
-            self.who.repo.as_deref(),
-            &[],
-            self.settings,
-            window,
-            None,
-        )
-        .with_project(self.settings)
-        .map_err(|error| error.to_string())?;
-        let gh = github::handle(Path::new("gh"));
-        match cycle::resolve_delivery(
-            &gh,
-            self.lane,
-            &plan,
-            github::TerminalMergeSource::Live,
-            cycle::DeliveryPolicy::Unique,
-        )
-        .map_err(|error| error.to_string())?
-        {
-            cycle::MergeChoice::NoDelivery => Ok(None),
-            cycle::MergeChoice::Found(delivery) => Ok(Some(ops::Delivery::Pr {
-                pr: delivery.key.number,
-                repo: Some(delivery.key.repo),
-            })),
-            cycle::MergeChoice::Ambiguous { kind, candidates } => {
-                Err(format!("{} candidates={}", kind.cause(), candidates.len()))
-            }
-        }
-    }
-
     /// The landing the close records, read before it acts: the merge cycle
     /// the request's delivery names, and on a ground that completes a
     /// merged item's boxes (`boxes`), their completion. Both are read here
@@ -1133,7 +1085,13 @@ impl Close<'_> {
                     repo: repo.clone().or_else(|| self.who.repo.clone()),
                 })),
                 Some(delivery @ ops::Delivery::Commit { .. }) => Ok(Some(delivery.clone())),
-                None if completed => self.joined_delivery(),
+                None if completed => cycle::joined_delivery(
+                    self.settings,
+                    self.lane,
+                    self.who.repo.as_deref(),
+                    self.previous_close,
+                )
+                .map_err(|error| error.to_string()),
                 None => Ok(None),
             };
             let cycle = delivery.and_then(|delivery| {

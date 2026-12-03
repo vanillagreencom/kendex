@@ -397,6 +397,8 @@ pub struct Terminal {
     pub source: String,
 }
 
+pub(crate) const CLOSE_LANE_SOURCE: &str = "close-lane";
+
 /// An explicit disposition that ends the attempt with no landing while the
 /// item stays open. `interrupt` stops the harness mid-turn, its idle proof
 /// not asked for: the session it runs is unusable, as after a model switch.
@@ -3271,8 +3273,14 @@ pub(super) fn record_close_outcome(
     }
     match r.outcome {
         Outcome::Confirmed => {
-            let previous_close =
-                super::cycle::last_close(super::cycle::close_log(doc), &intent.target, u64::MAX);
+            let manual_terminal = matches!(
+                &members.close,
+                Some(CloseGround::Terminal { verdict: TerminalVerdict::Completed, source })
+                    if source == CLOSE_LANE_SOURCE
+            ) || members.close.as_ref().is_some_and(CloseGround::host_absent);
+            let previous_close = manual_terminal
+                .then(|| super::cycle::previous_close(doc, &intent.target))
+                .flatten();
             let mut row = json!({
                 "at": at,
                 "kind": "close",
@@ -3379,7 +3387,7 @@ pub(super) fn record_close_outcome(
             if let Some(cycle_row) = &members.cycle {
                 record::set(lane, "cycle", cycle_row.cycle.clone());
                 cycles = cycle_row.rows(&intent.target, at);
-                if !matches!(members.close, Some(CloseGround::NoLanding { .. }))
+                if manual_terminal
                     && let Some(summary) = cycles.first_mut()
                     && let Some(delivery) =
                         super::cycle::PrLanding::of(&cycle_row.cycle, &standing, previous_close)

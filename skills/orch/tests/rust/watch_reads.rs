@@ -2500,12 +2500,6 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
         ]}}}));
         quiet_github(&mut world);
-        if hosted && !replacement && !notice {
-            world.gh(
-                "repos/owner/repo/pulls/7",
-                json!({"body": merged_pull(7, "ken-1")}),
-            );
-        }
         // The merged index's reads of the item: its head branch's closed
         // pull requests, the case's merged ones, and its mentions, none.
         let listed: Vec<Value> = pulls.iter().map(|n| merged_pull(*n, "ken-1")).collect();
@@ -2658,10 +2652,6 @@ fn a_parked_lane_whose_item_reads_duplicate_closes_as_a_canceled_one() {
         ]}}}));
         quiet_github(&mut world);
         world.gh(
-            "repos/owner/repo/pulls/7",
-            json!({"body": merged_pull(7, "ken-1")}),
-        );
-        world.gh(
             "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
             json!({ "body": [merged_pull(7, "ken-1")] }),
         );
@@ -2720,10 +2710,6 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
         {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
     ]}}}));
     quiet_github(&mut world);
-    world.gh(
-        "repos/owner/repo/pulls/7",
-        json!({"body": merged_pull(7, "ken-1")}),
-    );
     world.gh(
         "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
         json!({ "body": [merged_pull(7, "ken-1")] }),
