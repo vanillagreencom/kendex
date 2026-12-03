@@ -1453,7 +1453,7 @@ mod tests {
             &root,
             "cargo",
             r#"set -eu
-printf '%s\n' "${CARGO_TARGET_DIR##*/}" > "$KENDEX_TEST_TIMED_BUILD/started"
+: > "$KENDEX_TEST_TIMED_BUILD/started"
 attempts=0
 until [ -e "$KENDEX_TEST_TIMED_BUILD/release" ]; do
     [ "$attempts" -lt 200 ] || exit 1
@@ -1480,7 +1480,19 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             "{}",
             String::from_utf8_lossy(&caller.stdout)
         );
-        let key = std::fs::read_to_string(root.join("started")).unwrap();
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let key = Command::new("bash")
+            .args(["-euc", r#". "$1"; agent_runtime_key "$2""#, "--"])
+            .arg(runtime.join("../scripts/lib/key.sh"))
+            .arg(runtime)
+            .output()
+            .unwrap();
+        assert!(
+            key.status.success(),
+            "{}",
+            String::from_utf8_lossy(&key.stderr)
+        );
+        let key = String::from_utf8(key.stdout).unwrap();
         let binary = root
             .join("cache/bin")
             .join(format!("agent-runtime-{}", key.trim()));

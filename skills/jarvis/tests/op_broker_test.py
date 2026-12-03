@@ -923,7 +923,7 @@ if sys.argv[1]=='read': sys.stdout.write('fixture-value')
     def publish_runtime(self, binary, artifact_name=None):
         """Supply a keyed artifact through the fetcher's GitHub API boundary."""
         name = artifact_name or binary.name
-        for tool in ("jq", "unzip", "timeout", "uname", "mkdir", "mktemp", "chmod", "rm", "ln", "mv", "date",
+        for tool in ("jq", "unzip", "timeout", "uname", "mkdir", "mktemp", "chmod", "rm", "rmdir", "ln", "mv", "date",
                      "sh", "sleep", "cat", "readlink"):
             path = self.bin / tool
             if not path.exists():
@@ -971,7 +971,7 @@ else:
             "agent-runtime": "6ca747ffd89c3fe87ea085ce734b64f32d88031f59e7e567d20d84b9801e2cf6",
             "orch-runtime": "51d49383fe308f022607d4f95b0615d6c98c3400de9e440d3851e4d4624c9617",
         }
-        for tool in ("jq", "unzip", "timeout", "uname", "mkdir", "mktemp", "chmod", "rm", "ln", "mv", "date",
+        for tool in ("jq", "unzip", "timeout", "uname", "mkdir", "mktemp", "chmod", "rm", "rmdir", "ln", "mv", "date",
                      "sh", "sleep", "cat", "ls", "readlink"):
             (self.bin / tool).symlink_to(shutil.which(tool))
         cache = self.root / "refreshed-cache"
@@ -995,9 +995,10 @@ print(json.dumps({'artifacts': []}))
 from pathlib import Path
 assert not any(field.startswith('OP_') for field in os.environ)
 target = Path(os.environ['CARGO_TARGET_DIR'])
-name = target.parent.name
+build = target.parent
+name = build.parent.name
 fixtures = Path(os.environ['FIXTURE_BUILD_GATE']).parent
-with target.with_suffix('.attempts').open('a') as started:
+with build.with_suffix('.attempts').open('a') as started:
     started.write('started\n')
 if os.environ.get('FIXTURE_FAIL_BUILD'):
     raise SystemExit(42)

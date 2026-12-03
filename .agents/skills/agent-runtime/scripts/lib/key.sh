@@ -16,8 +16,11 @@
 #
 # agent_runtime_cache prints the cache root: $AGENT_RUNTIME_CACHE, else
 # $XDG_CACHE_HOME/kendex/agent-runtime, else ~/.cache/kendex/agent-runtime.
-# A binary sits at <cache>/bin/<name>-<key>, its build at
-# <cache>/build/<name>/<key>; setup and every wrapper read that layout here.
+# A binary sits at <cache>/bin/<name>-<key>. A successful local build keeps
+# release/<name>.d under <cache>/build/<name>/<key> for setup's removal
+# pass. Current setup builds in .cargo under that folder and removes .cargo
+# after placement. An unfinished build keeps .cargo for retry. The key's
+# .lock, .log, .failed and .told-* records sit beside that folder.
 #
 # Sourced by scripts/setup, scripts/agent-runtime and the wrappers of crates
 # that depend on this one, never executed. Wrappers also share the
@@ -157,6 +160,16 @@ agent_runtime_setup_required() { # BINARY SETUP_PATH KEY
   printf '%s: setup-required key=%s run=%s\n' "${name%-*}" "$3" "$2" >&2
 }
 
+# Current setup keeps its claim in the key directory as well as in the
+# legacy status link. Older setup can replace the legacy link.
+agent_runtime_claim_path() { # BUILD_DIR
+  if [ -L "$1/.owner" ] && { [ ! -L "$1.lock" ] || ! agent_runtime_claim_lost "$1/.owner"; }; then
+    printf '%s\n' "$1/.owner"
+  else
+    printf '%s\n' "$1.lock"
+  fi
+}
+
 # A claim without a PID has ten seconds to hand off from the setup caller.
 # Read the same claim in setup, during pruning and while an exact read waits.
 agent_runtime_claim_lost() { # LOCK
@@ -263,11 +276,13 @@ agent_runtime_wait_read() { # BINARY BUILDER RUNTIME_DIR NAME [SETUP_PATH]
   local binary="$1" builder="$2" runtime="$3" name="$4"
   local setup="${5:-$builder}"
   local key="${1##*-}" claim_start claim_cap claim_pid setup_log detail cause='artifact-unavailable'
-  local build="${1%/bin/*}/build/$name/${1##*-}"
+  local build="${1%/bin/*}/build/$name/${1##*-}" claim
   if setup_log="$("$builder" --runtime "$runtime" --name "$name" --detach --fetch --retry-build 2>&1)"; then
-    while [ ! -x "$binary" ] && [ -L "$build.lock" ]; do
-      if agent_runtime_claim_lost "$build.lock"; then
-        [ ! -L "$build.lock" ] || cause='build-lost'
+    while [ ! -x "$binary" ]; do
+      claim="$(agent_runtime_claim_path "$build")"
+      [ -L "$claim" ] || break
+      if agent_runtime_claim_lost "$claim"; then
+        [ ! -L "$claim" ] || cause='build-lost'
         break
       fi
       if agent_runtime_claim_capped; then
