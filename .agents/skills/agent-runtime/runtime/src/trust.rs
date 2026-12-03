@@ -104,6 +104,12 @@ pub(crate) fn prepare_launch(
     }
 }
 
+/// A hand start may grant Pi project approval only on a saved yes. Pi's
+/// trust check only reads its store, and an unreadable decision grants nothing.
+pub fn pi_is_preapproved(root: &Path, dir: &Path) -> bool {
+    pi(root, dir).is_ok_and(|prepared| prepared.route == Route::Preapproved)
+}
+
 /// Pi's answer for `dir` as its root's `trust.json` records it: the entry of
 /// `dir` or of its nearest ancestor that holds one, read as Pi's
 /// `ProjectTrustStore` reads it (Pi 0.87.1 `dist/core/trust-manager.js`).

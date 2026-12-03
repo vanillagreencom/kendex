@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::host;
 
+pub const PI_APPROVE_WORD: &str = "--approve";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Harness {
@@ -441,7 +443,7 @@ impl Harness {
             // holding project resources (`.agents/skills` among them) whose
             // trust its root does not record; `--approve` trusts them for the
             // run, and came in the release that added the question.
-            Harness::Pi => vec!["--approve"],
+            Harness::Pi => vec![PI_APPROVE_WORD],
         }
     }
 

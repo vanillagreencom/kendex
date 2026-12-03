@@ -79,6 +79,121 @@ fn unattended_words_match_the_runtime_launch_for_each_overseer_harness() {
 }
 
 #[test]
+fn a_pi_hand_start_gets_approval_only_with_saved_trust() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let cwd = root.join("checkout with spaces");
+    std::fs::create_dir(&cwd).unwrap();
+    let key = cwd.to_str().unwrap();
+    let user = root.join("user home");
+    let default_denied_user = root.join("user with a denied default");
+    let allowed = root.join("allowed");
+    let denied = root.join("denied");
+    let unrecorded = root.join("unrecorded");
+    let malformed = root.join("malformed");
+    for (dir, record) in [
+        (allowed.clone(), serde_json::json!({key: true})),
+        (denied.clone(), serde_json::json!({key: false})),
+        (unrecorded.clone(), serde_json::json!({})),
+        (malformed.clone(), serde_json::json!([])),
+        (user.clone(), serde_json::json!({key: false})),
+        (user.join(".pi/agent"), serde_json::json!({key: true})),
+        (
+            default_denied_user.join("profile"),
+            serde_json::json!({key: true}),
+        ),
+        (
+            default_denied_user.join(".pi/agent"),
+            serde_json::json!({key: false}),
+        ),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("trust.json"), record.to_string()).unwrap();
+    }
+    let missing = root.join("no-store");
+    let rows = [
+        (
+            "named denial",
+            Some(denied.as_path()),
+            Some(allowed.as_path()),
+            &user,
+            false,
+        ),
+        (
+            "named allow",
+            Some(allowed.as_path()),
+            Some(denied.as_path()),
+            &user,
+            true,
+        ),
+        (
+            "inherited allow",
+            None,
+            Some(allowed.as_path()),
+            &user,
+            true,
+        ),
+        ("no store", Some(missing.as_path()), None, &user, false),
+        ("unrecorded", Some(unrecorded.as_path()), None, &user, false),
+        ("malformed", Some(malformed.as_path()), None, &user, false),
+        (
+            "named tilde",
+            Some(Path::new("~")),
+            Some(allowed.as_path()),
+            &user,
+            false,
+        ),
+        (
+            "inherited tilde",
+            None,
+            Some(Path::new("~/missing/../profile")),
+            &default_denied_user,
+            true,
+        ),
+        (
+            "unanchored profile",
+            None,
+            Some(Path::new("relative")),
+            &user,
+            false,
+        ),
+        ("default profile", None, None, &user, true),
+    ];
+    for (name, explicit_home, inherited_home, user, approved) in rows {
+        let mut command = Command::new(binary());
+        command
+            .env_clear()
+            .env("HOME", user)
+            .env("XDG_CONFIG_HOME", user.join(".config"))
+            .env("XDG_DATA_HOME", user.join(".local/share"))
+            .env("XDG_STATE_HOME", user.join(".local/state"))
+            .env("XDG_CACHE_HOME", user.join(".cache"))
+            .args(["unattended-words", "--harness", "pi", "--hand-start"])
+            .arg(&cwd);
+        if let Some(home) = explicit_home {
+            command.arg("--home").arg(home);
+        }
+        if let Some(home) = inherited_home {
+            command.env("PI_CODING_AGENT_DIR", home);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{name}: {}", isolation::stderr(&out));
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let words = if approved {
+            vec!["--approve", "--exclude-tools", "question"]
+        } else {
+            vec!["--exclude-tools", "question"]
+        };
+        assert_eq!(reply["result"]["words"], serde_json::json!(words), "{name}");
+        assert_eq!(
+            reply["result"]["env"],
+            serde_json::json!({"PI_SKIP_VERSION_CHECK": "1"}),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn copilot_context_words_use_the_named_home_and_report_each_tier() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();

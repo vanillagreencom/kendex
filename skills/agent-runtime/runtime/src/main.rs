@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::error::ErrorKind;
@@ -38,6 +38,7 @@ use agent_runtime::session;
 use agent_runtime::settings;
 use agent_runtime::stop;
 use agent_runtime::subagent;
+use agent_runtime::trust;
 
 const RECORD_VERSION: u64 = 1;
 // scripts/lib/key.sh also reads this declaration. Change it when the
@@ -89,6 +90,14 @@ enum Verb {
     UnattendedWords {
         #[arg(long)]
         harness: String,
+        /// The launch directory for a hand start. For Pi, include project
+        /// approval only when its saved trust decision allows this directory.
+        #[arg(long, value_name = "DIR")]
+        hand_start: Option<PathBuf>,
+        /// The Pi agent directory for a hand start. Use an absolute path or
+        /// a path under ~. Defaults to PI_CODING_AGENT_DIR or ~/.pi/agent.
+        #[arg(long, requires = "hand_start", value_name = "PI_ROOT")]
+        home: Option<PathBuf>,
     },
     /// Open a tmux window on the named socket and session, start the
     /// harness the intent file describes in it, and write the launch record.
@@ -2174,6 +2183,44 @@ fn copilot_context_words(home: PathBuf, model: String) -> Result<Value> {
     Ok(serde_json::json!({ "words": words }))
 }
 
+fn pi_hand_start_root(home: Option<PathBuf>) -> Option<PathBuf> {
+    let profile = home.or_else(|| {
+        std::env::var_os(Harness::Pi.home_var())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    let root = if let Some(profile) = profile {
+        let name = profile.to_str()?;
+        match name {
+            "~" => PathBuf::from(std::env::var_os("HOME")?),
+            name if name.starts_with("~/") => {
+                PathBuf::from(std::env::var_os("HOME")?).join(name[2..].trim_start_matches('/'))
+            }
+            _ => profile,
+        }
+    } else {
+        session::default_home(Harness::Pi)?
+    };
+    if !root.is_absolute() || root.to_str().is_none() {
+        return None;
+    }
+
+    // Pi resolves the trust store's path lexically. Letting the filesystem
+    // resolve a parent component after a symlink could read a different store.
+    let mut normalized = PathBuf::from("/");
+    for component in root.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+            Component::Prefix(_) => return None,
+            Component::CurDir | Component::RootDir => {}
+        }
+    }
+    Some(normalized)
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the session command's own launch and exact stop of the one session its record names"
@@ -2203,9 +2250,19 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             Ok(serde_json::Value::Array(rows))
         }
         Verb::CopilotContextWords { home, model } => copilot_context_words(home, model),
-        Verb::UnattendedWords { harness } => {
+        Verb::UnattendedWords {
+            harness,
+            hand_start,
+            home,
+        } => {
             let harness = Harness::named(&harness)?;
             let mut words = harness.settings_words();
+            if let Some(dir) = hand_start.filter(|_| harness == Harness::Pi)
+                && !pi_hand_start_root(home)
+                    .is_some_and(|root| trust::pi_is_preapproved(&root, &dir))
+            {
+                words.retain(|word| *word != harness::PI_APPROVE_WORD);
+            }
             words.extend(harness.question_off_words());
             let env: BTreeMap<_, _> = harness.settings_env().iter().copied().collect();
             Ok(serde_json::json!({ "words": words, "env": env }))
