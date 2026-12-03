@@ -51,6 +51,7 @@ const OVERSEER_APP_LOGIN: &str = "vanillagreen-overseer[bot]";
 const REGRESSION_KIND: &str = "regression-against-main";
 const REQUESTED: &str = "requested";
 const EXISTING: &str = "existing";
+const EXISTING_RUN: &str = "existing-run";
 const FALLBACK: &str = "fallback";
 const OFF: &str = "off";
 const QUICK: &str = "quick";
@@ -383,7 +384,7 @@ impl RequestRecord {
 
     /// Copilot's work in flight stood for this head's request.
     fn stood_for_run(&self) -> bool {
-        self.outcome == EXISTING && self.reason.as_deref() == Some("existing-run")
+        self.outcome == EXISTING && self.reason.as_deref() == Some(EXISTING_RUN)
     }
 
     fn report(&self, recorded_now: bool) -> RequestReport {
@@ -562,7 +563,8 @@ pub fn run(
 }
 
 /// One call's reads and acts on one head: the view, the item as the call
-/// found it, and Copilot's reviews and work, each read at most once.
+/// found it, and Copilot's reviews and work. A request POST expires the
+/// work read when its answer could change the gate's judgement.
 struct Gate<'a> {
     path: &'a Path,
     locking: Locking,
@@ -870,7 +872,7 @@ impl Gate<'_> {
             {
                 RequestRecord::fallback("no-files", None)
             } else if work {
-                RequestRecord::existing("existing-run")
+                RequestRecord::existing(EXISTING_RUN)
             } else if reviews.any_non_error {
                 RequestRecord::existing("existing-review")
             } else {
@@ -1143,30 +1145,49 @@ impl Gate<'_> {
         Ok(acted)
     }
 
-    /// The request's POST, its claim standing; a refusal rewrites the
-    /// request, and the retry claimed in the same write, as refused.
+    /// GitHub can refuse a request while Copilot is already reviewing the
+    /// pull request. Read its work again before owing a fallback notice.
     fn post_request(&mut self, claimed: HeadRecord, admitted: Eligible) -> Step<HeadRecord> {
         let exit = match self.post(admitted)? {
             Acted::Made => return Ok(claimed),
             Acted::Refused { exit, .. } => exit,
         };
-        let owed = self.notice_for("refused", Some(exit));
+        self.work = None;
+        let running = self.work()?.is_some();
+        let (request, owed) = if running {
+            (RequestRecord::existing(EXISTING_RUN), None)
+        } else {
+            (
+                RequestRecord::fallback("refused", Some(exit)),
+                self.notice_for("refused", Some(exit)),
+            )
+        };
         let path = self.path;
-        let head = self.update_head(|standing| {
+        let (head, recorded_now) = self.update_head(|standing| {
             let mut head = standing.ok_or_else(|| shape(path, "heads"))?;
-            head.request = Some(RequestRecord::fallback("refused", Some(exit)));
-            head.owe(owed.as_ref());
-            if let Some(retry) = head.retry.take() {
-                head.retry = Some(if retry.outcome == REQUESTED {
-                    retry.fallback("refused", Some(exit))
-                } else {
-                    retry
-                });
+            if head.request != claimed.request {
+                return Ok((head.clone(), (head, false)));
             }
-            Ok((head.clone(), head))
+            head.request = Some(request.clone());
+            head.owe(owed.as_ref());
+            if head.retry == claimed.retry
+                && let Some(retry) = head
+                    .retry
+                    .as_mut()
+                    .filter(|retry| retry.outcome == REQUESTED)
+            {
+                *retry = if running {
+                    RetryRecord::new(retry.review_id, EXISTING)
+                } else {
+                    retry.clone().fallback("refused", Some(exit))
+                };
+            }
+            Ok((head.clone(), (head, true)))
         })?;
-        self.reply.request = head.request.as_ref().map(|q| q.report(true));
-        self.note = Some(format!("request-refused exit={exit}"));
+        self.reply.request = head.request.as_ref().map(|q| q.report(recorded_now));
+        if recorded_now && !running {
+            self.note = Some(format!("request-refused exit={exit}"));
+        }
         Ok(head)
     }
 

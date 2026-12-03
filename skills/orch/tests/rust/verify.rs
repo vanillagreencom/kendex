@@ -6018,6 +6018,55 @@ fn fallback_line(cause: &str) -> String {
     format!("copilot-fallback PR #7 head {HEAD} cause={cause}")
 }
 
+#[test]
+fn a_refused_request_falls_back_only_without_work_in_flight() {
+    let rows = [
+        (
+            true,
+            json!({"outcome": "existing", "reason": "existing-run"}),
+            "pending",
+            0,
+        ),
+        (
+            false,
+            json!({"outcome": "fallback", "cause": "refused", "exit": 1}),
+            "complete",
+            1,
+        ),
+    ];
+    for (in_flight, request, status, notices) in rows {
+        let mut gh = Github::review_world();
+        let post = format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers");
+        gh.answer(
+            &format!("pr view {PR}"),
+            review_view("APPROVED", &[("colleague", "APPROVED")], false),
+        )
+        .refused(&post, 422, "Validation Failed");
+        // Replay the PR timeline request first visible after the refusal.
+        // The fake's `landed` overlay publishes it without changing the 422.
+        gh.replies.get_mut(&post).unwrap()["landed"] = json!(in_flight);
+        let lane = LaneWorld::new(&gh, true);
+        let result = lane.review(&gh, &lane.root, &[]);
+        assert_eq!(gh.head_record()["request"], request, "{result}");
+        assert_eq!(result["status"], status, "{result}");
+        assert_eq!(result["request"]["outcome"], request["outcome"], "{result}");
+        assert_eq!(result["request"]["recorded_now"], true, "{result}");
+        assert_eq!(lane.box_notices(&lane.root).len(), notices, "{result}");
+        if in_flight {
+            assert_eq!(key(&result), "copilot-pending", "{result}");
+            assert_eq!(result["copilot"]["state"], "pending", "{result}");
+            assert_eq!(gh.head_record()["notices"], Value::Null, "{result}");
+        } else {
+            assert_eq!(result["verdict"], "approved", "{result}");
+            assert_eq!(gh.head_record()["notices"][0]["key"], "copilot-fallback");
+        }
+        let repeated = lane.review(&gh, &lane.root, &[]);
+        assert_eq!(repeated["request"]["recorded_now"], false, "{repeated}");
+        assert_eq!(gh.requests(), 1, "{:?}", gh.log());
+        assert_eq!(lane.calls(), notices, "{repeated}");
+    }
+}
+
 const REQUESTS_OFF: &[(&str, &str)] = &[("PR_COPILOT_REQUESTS", "off")];
 
 /// A caller that routes the verdict alone reads nothing else of the reply,
@@ -8011,22 +8060,15 @@ fn the_same_head_after_a_base_advance_rechecks_the_quick_fallback() {
 
 /// A request that sends nothing records why under the head, once: the
 /// consumer's declared refresh head, Copilot requests off, a draft without
-/// the ready mark, Copilot's no-files answer, and a refused POST with its
-/// exit.
+/// the ready mark, or Copilot's no-files answer.
 #[test]
 fn a_request_falls_back_with_its_cause() {
     let refresh_policy = "[env]\nREVIEW_GATE_MODE = \"enforce\"\nREVIEW_GATE_REFRESH_REVIEW = \"overseer\"\nREVIEW_GATE_REFRESH_BRANCH = \"feat\"\nREVIEW_GATE_REFRESH_AUTHOR = \"lane-app[bot]\"\n";
     let no_files = "Copilot wasn't able to review any files in this pull request.";
-    for (name, cause, requests) in [
-        ("refresh", "refresh", 0),
-        ("off", "off", 0),
-        ("draft", "draft", 0),
-        ("no-files", "no-files", 0),
-        ("refused", "refused", 1),
-    ] {
+    for cause in ["refresh", "off", "draft", "no-files"] {
         let mut gh = Github::review_world();
         let mut env: Vec<(&str, &str)> = Vec::new();
-        match name {
+        match cause {
             "refresh" => gh.policy(refresh_policy),
             "off" => env.push(("PR_COPILOT_REQUESTS", "off")),
             "draft" => {
@@ -8051,29 +8093,21 @@ fn a_request_falls_back_with_its_cause() {
                     )]),
                 );
             }
-            "refused" => {
-                gh.refused(
-                    &format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers"),
-                    422,
-                    "Validation Failed",
-                );
-            }
             _ => unreachable!(),
         }
         let result = ok_result(&gh.review(false, &env));
-        assert_eq!(result["status"], "pending", "{name}: {result}");
-        assert_eq!(result["request"]["outcome"], "fallback", "{name}: {result}");
-        assert_eq!(result["request"]["cause"], cause, "{name}: {result}");
-        assert_eq!(result["request"]["recorded_now"], true, "{name}");
-        assert_eq!(gh.requests(), requests, "{name}: {:?}", gh.log());
+        assert_eq!(result["status"], "pending", "{cause}: {result}");
+        assert_eq!(
+            result["request"]["outcome"], "fallback",
+            "{cause}: {result}"
+        );
+        assert_eq!(result["request"]["cause"], cause, "{cause}: {result}");
+        assert_eq!(result["request"]["recorded_now"], true, "{cause}");
         let record = gh.head_record()["request"].clone();
-        assert_eq!(record["cause"], cause, "{name}: {record}");
-        if name == "refused" {
-            assert_eq!(record["exit"], 1, "{record}");
-        }
+        assert_eq!(record["cause"], cause, "{cause}: {record}");
         let again = ok_result(&gh.review(false, &env));
-        assert_eq!(again["request"]["recorded_now"], false, "{name}: {again}");
-        assert_eq!(gh.requests(), requests, "{name}: {:?}", gh.log());
+        assert_eq!(again["request"]["recorded_now"], false, "{cause}: {again}");
+        assert_eq!(gh.requests(), 0, "{cause}: {:?}", gh.log());
     }
 
     // A refresh route outside `copilot` and `overseer`, or an overseer route
