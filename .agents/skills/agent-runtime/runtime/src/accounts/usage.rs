@@ -143,6 +143,9 @@ fn f64_value(n: Option<f64>) -> Value {
 /// `session_5h_pct` for the judge (`accounts::SESSION`), with its reset for
 /// the usage cache;
 /// `.iguana_necktie`, the cloud credit in dollars, is kept as `credits`.
+/// The separate `.extra_usage` allowance keeps the endpoint's amounts and
+/// scale as reported (see the response in
+/// https://github.com/narumiruna/pi-extensions/issues/1757).
 /// The model-scoped weekly windows are the `limits[]` entries of kind
 /// `weekly_scoped`; the older `seven_day_sonnet` and `seven_day_opus`
 /// fields stand in where a body carries no entries. Every scoped window is
@@ -203,6 +206,19 @@ pub fn parse_claude(body: &Value, rounding: Rounding) -> Value {
             })
         })
         .unwrap_or(Value::Null);
+    let extra_usage = body
+        .get("extra_usage")
+        .filter(|extra| extra.is_object())
+        .map(|extra| {
+            json!({
+                "is_enabled": extra["is_enabled"].as_bool(),
+                "monthly_limit": number(extra.get("monthly_limit")),
+                "used_credits": number(extra.get("used_credits")),
+                "utilization": number(extra.get("utilization")),
+                "currency": string(extra.get("currency")),
+                "decimal_places": extra["decimal_places"].as_u64(),
+            })
+        });
     let session = body.get("five_hour").filter(|v| !v.is_null());
     let present: Vec<Option<&Value>> = weekly
         .into_iter()
@@ -232,6 +248,7 @@ pub fn parse_claude(body: &Value, rounding: Rounding) -> Value {
             "resets_at": s.get("resets_at").cloned().unwrap_or(Value::Null),
         })).collect::<Vec<Value>>(),
         "credits": credit,
+        "extra_usage": extra_usage,
         "session_5h_pct": f64_value(session.and_then(|w| read(w.get("utilization")))),
         "resets": {
             "weekly": weekly.map_or(Value::Null, |w| w.get("resets_at").cloned().unwrap_or(Value::Null)),
@@ -253,6 +270,8 @@ pub fn parse_claude(body: &Value, rounding: Rounding) -> Value {
 /// [Codex rate-limit protocol] treats absent and null spend controls as unavailable.
 ///
 /// [Codex rate-limit protocol]: https://github.com/openai/codex/blob/b392250f487949a79931ef4f7871bfdacc19c6e9/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L809
+/// `available_count` counts full-reset credits in the usage response:
+/// https://github.com/openai/codex/blob/8f32b721518ed23248d81ecf653317182acb3951/codex-rs/backend-client/src/client/rate_limit_resets_tests.rs#L88-L96
 pub fn parse_codex(body: &Value, rounding: Rounding) -> Value {
     let flag = |v: Option<&Value>| v.and_then(Value::as_bool).map_or(Value::Null, Value::from);
     let spent = body
@@ -312,6 +331,8 @@ pub fn parse_codex(body: &Value, rounding: Rounding) -> Value {
     let unread = long.into_iter().chain(session).any(|w| w.pct.is_none());
     let read = |w: Option<&Window>| w.and_then(|w| w.pct).filter(|_| !unread);
     json!({
+        "plan": string(body.get("plan_type")),
+        "available_full_resets": body.pointer("/rate_limit_reset_credits/available_count").and_then(Value::as_u64),
         "weekly_pct": f64_value(read(long)),
         "model_pct": Value::Null,
         "model_label": Value::Null,

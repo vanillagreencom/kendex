@@ -62,6 +62,13 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 - [SKILL.md § Confinement](SKILL.md#confinement) names the launches that run outside it.
 - On Windows, only the library's logic builds and is tested.
 
+## Account roster
+
+`agent-runtime accounts roster` returns each account's usage data in `result.rows[].record`.
+
+- For Codex, `plan` is the plan name reported by Codex and `available_full_resets` is the number of saved resets for its usage limits. Each field is `null` when the usage data omits it.
+- For Claude, `extra_usage` reports the monthly spending allowance separately from cloud `credits`. It is `null` when the usage data omits it. The object carries `is_enabled`, `monthly_limit`, `used_credits`, `utilization` as a percentage, `currency` and `decimal_places`. The amounts use the currency scale reported by Claude. Missing members are `null`.
+
 ## Setup
 
 - Settings live under `[env]` in `kendex.settings.toml` or `.kendex/settings.toml`.
