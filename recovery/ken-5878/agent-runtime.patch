@@ -1,0 +1,4077 @@
+diff --git a/skills/agent-runtime/runtime/src/controller/effect.rs b/skills/agent-runtime/runtime/src/controller/effect.rs
+index 884d755..e9f0f90 100644
+--- a/skills/agent-runtime/runtime/src/controller/effect.rs
++++ b/skills/agent-runtime/runtime/src/controller/effect.rs
+@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
+ 
+ use super::transition::{PreLaunch, RequestTransfer, StartController, overseer_target};
+ use super::{Overseer, TransferCause};
++use crate::effects::Runner;
+ use crate::effects::prepare::{
+     GATE_REFUSED, Inherited, Kept, LaunchHome, LaunchPurpose, Spec, Unready, accountless_kept,
+     build_launch, build_runtimes, check_directory, check_program, idle, launch_home,
+@@ -32,9 +33,9 @@ use crate::effects::prepare::{
+ };
+ use crate::effects::{
+     Binding, Bootstrap, Claimant, Companion, EffectOutcome, Foreground, Identity, Observed,
+-    OpenRefusal, Operation, Pane, Polled, ProcessRead, Proof, Published, Recorded, Recovered,
+-    Server, SessionFloor, State, Stop, Target, TurnConfirm, WindowClose, Wire, Word,
+-    close_idle_shell, opening_observation, overseer_target_of, read_intent, read_overseer,
++    OpenRefusal, Operation, Polled, ProcessRead, Proof, Published, Recorded, Recovered, Server,
++    SessionFloor, State, Stop, Target, TurnConfirm, WindowClose, Wire, Word, close_idle_shell,
++    opening_observation, overseer_target_of, read_intent, read_overseer,
+ };
+ use crate::error::{Error, Result};
+ use crate::harness::Harness;
+@@ -45,6 +46,7 @@ use crate::launch::{
+ };
+ use crate::observe::{self, WallKind};
+ use crate::reading::Reading;
++use crate::settings::LaunchHost;
+ use crate::settings::{ControllerSettings, EngineSettings, LaunchSettings};
+ use crate::stop::Kind;
+ 
+@@ -203,9 +205,18 @@ fn read_runner(
+ /// them for a reconcile.
+ fn runner_wire(opened: &OpenedPane, identity: Option<&Identity>) -> LaunchIdentity {
+     LaunchIdentity {
+-        pane: Some(opened.pane.clone()),
+-        server: Some(opened.server),
+-        server_start: Some(opened.server_start),
++        host: match &opened.host {
++            crate::intent::TerminalHost::Tmux(tmux) => {
++                crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
++                    pane: Some(tmux.pane.clone()),
++                    server: Some(tmux.server),
++                    server_start: Some(tmux.server_start),
++                })
++            }
++            crate::intent::TerminalHost::Herdr { herdr } => crate::intent::TerminalHost::Herdr {
++                herdr: herdr.clone(),
++            },
++        },
+         pid: identity.map(|i| i.pid as u64),
+         start: identity.map(|i| i.start.clone()),
+     }
+@@ -221,7 +232,7 @@ fn abandoned_before_retirement(
+     mut operation: Operation,
+     opened: &OpenedPane,
+     identity: Option<&Identity>,
+-    pane: &Pane,
++    pane: &Runner,
+     target: Option<&Target>,
+     note: &str,
+ ) -> Result<EffectOutcome> {
+@@ -247,7 +258,7 @@ fn abandoned_noting(
+     operation: Operation,
+     opened: &OpenedPane,
+     runner: &Identity,
+-    pane: &Pane,
++    pane: &Runner,
+     target: &Target,
+     note: &str,
+     observation: Value,
+@@ -339,8 +350,8 @@ fn failed_after_retirement(
+         outcome = outcome.with_wire(Wire {
+             launch: Some(runner_wire(opened, runner)),
+             session_id,
+-            server_start: Some(opened.server_start),
+-            server_socket: Some(opened.socket.clone()),
++            server_start: opened.tmux().map(|tmux| tmux.server_start),
++            server_socket: opened.tmux().map(|tmux| tmux.socket.clone()),
+             ..Wire::default()
+         });
+     }
+@@ -366,8 +377,8 @@ fn unconfirmed_after_retirement(
+     operation.hold(observation).with_wire(Wire {
+         launch: Some(runner_wire(opened, identity)),
+         session_id,
+-        server_start: Some(opened.server_start),
+-        server_socket: Some(opened.socket.clone()),
++        server_start: opened.tmux().map(|tmux| tmux.server_start),
++        server_socket: opened.tmux().map(|tmux| tmux.socket.clone()),
+         ..Wire::default()
+     })
+ }
+@@ -795,9 +806,12 @@ enum AccountRead {
+ enum Predecessor {
+     /// A recorded identity, retired exactly after the runner is ready.
+     Identity(Identity),
++    Herdr(crate::host::HerdrController),
+     /// Nothing to retire: no controller runs, established `by` the reading
+     /// named.
+-    Absent { by: &'static str },
++    Absent {
++        by: &'static str,
++    },
+ }
+ 
+ /// The predecessor as `mode` needs it, or the note and cause the effect
+@@ -820,6 +834,24 @@ fn resolve_predecessor(
+     mode: Mode,
+     live: bool,
+ ) -> Result<std::result::Result<Predecessor, (&'static str, Option<&'static str>)>> {
++    if let Some(binding) = overseer.herdr()? {
++        return Ok(match operation.read_herdr_retirement(&binding)? {
++            Ok(host::HerdrRetirement::Standing) if mode == Mode::Start => {
++                Err(("overseer-live", None))
++            }
++            Ok(host::HerdrRetirement::Standing) => {
++                match operation.verify_adopted_foreground(&binding) {
++                    Ok(()) => Ok(Predecessor::Herdr(binding)),
++                    Err(error) => Err(("predecessor-unreadable", Some(error.key()))),
++                }
++            }
++            Ok(_) if live => Err(("predecessor-not-live", None)),
++            Ok(disposition) => Ok(Predecessor::Absent {
++                by: disposition.word(),
++            }),
++            Err(cause) => Err(("predecessor-unreadable", Some(cause))),
++        });
++    }
+     Ok(
+         match (mode, crate::effects::predecessor_identity(overseer)) {
+             (Mode::Transfer, Some(identity)) if live => match operation.read_process(&identity)? {
+@@ -862,7 +894,7 @@ fn resolve_predecessor(
+ struct Waiting<'a> {
+     opened: &'a OpenedPane,
+     runner: &'a Identity,
+-    pane: &'a Pane,
++    pane: &'a Runner,
+     target: &'a Target,
+     predecessor: &'a Predecessor,
+ }
+@@ -900,7 +932,9 @@ impl Waiting<'_> {
+         observation: Value,
+     ) -> Result<EffectOutcome> {
+         match self.predecessor {
+-            Predecessor::Identity(_) => self.refused(operation, note, observation),
++            Predecessor::Identity(_) | Predecessor::Herdr(_) => {
++                self.refused(operation, note, observation)
++            }
+             Predecessor::Absent { by } => Ok(unconfirmed_after_retirement(
+                 operation,
+                 self.opened,
+@@ -943,6 +977,15 @@ fn read_retirement(
+     mode: Mode,
+     observation: &mut Value,
+ ) -> Result<Retirement> {
++    if let Some(binding) = overseer.herdr()? {
++        return Ok(match operation.read_herdr_retirement(&binding)? {
++            Ok(host::HerdrRetirement::Standing) => Retirement::Standing,
++            Ok(disposition) => Retirement::Retired {
++                by: disposition.word(),
++            },
++            Err(cause) => Retirement::Unreadable { cause },
++        });
++    }
+     let by = match mode {
+         Mode::Transfer => "identity",
+         Mode::Start => "identity-gone",
+@@ -1069,27 +1112,6 @@ fn succeed(
+     let intent = read_intent(run.engine.path, intent_id)?;
+     let mut operation = open(run, &intent)?;
+     let overseer = read_overseer(run.engine.path)?;
+-    // The opener's own session, else the one the predecessor's recorded pane
+-    // stands in, read only where neither the request nor the setting names
+-    // one.
+-    let unnamed = named_session.is_none() && run.engine.settings.tmux_session.is_none();
+-    let opener_session = if unnamed {
+-        match (run.settings.opener_session)(run.engine.path) {
+-            Ok(session) => session,
+-            Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
+-        }
+-    } else {
+-        None
+-    };
+-    let fallback_session = opener_session.or_else(|| {
+-        overseer
+-            .extra
+-            .get("pane")
+-            .and_then(Value::as_str)
+-            .filter(|_| unnamed)
+-            .and_then(|pane| operation.pane_session(pane))
+-    });
+-
+     // --- Preconditions, all before retirement. A failure here is `failed`,
+     // the predecessor in control, no waiting runner opened. ---
+     // What there is to retire: an identity, or nothing proven to run. An
+@@ -1109,22 +1131,46 @@ fn succeed(
+     let Some(pending) = overseer.pending.clone() else {
+         return Ok(failed_before_retirement(operation, "pending-missing"));
+     };
+-    // The successor's window opens on the fleet server, so the home a pane
+-    // there inherits is read before the successor's home is resolved; an
+-    // environment that cannot be read refuses, never a guess.
+-    let (server, session) = match operation.fleet_server(named_session, fallback_session.as_deref())
+-    {
+-        Ok(resolved) => resolved,
+-        Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
++    let launch_host = match run.settings.engine.launch_host.get() {
++        Ok(host) => host,
++        Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
++    };
++    let mux = if launch_host == LaunchHost::Tmux {
++        let unnamed = named_session.is_none() && run.engine.settings.tmux_session.is_none();
++        let fallback = if unnamed {
++            match (run.settings.opener_session)(run.engine.path) {
++                Ok(session) => session.or_else(|| {
++                    overseer
++                        .extra
++                        .get("pane")
++                        .and_then(Value::as_str)
++                        .and_then(|pane| operation.pane_session(pane))
++                }),
++                Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
++            }
++        } else {
++            None
++        };
++        match operation.fleet_server(named_session, fallback.as_deref()) {
++            Ok(resolved) => Some(resolved),
++            Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
++        }
++    } else {
++        None
+     };
+-    let served = match pending.harness.as_deref().and_then(Harness::parse) {
+-        Some(harness @ (Harness::Claude | Harness::Codex)) if pending.account.is_none() => {
+-            match crate::effects::server_home(&server, &session, harness) {
++    let served = match (
++        mux.as_ref(),
++        pending.harness.as_deref().and_then(Harness::parse),
++    ) {
++        (Some((server, session)), Some(harness @ (Harness::Claude | Harness::Codex)))
++            if pending.account.is_none() =>
++        {
++            match crate::effects::server_home(server, session, harness) {
+                 Ok(served) => served,
+-                Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
++                Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
+             }
+         }
+-        Some(Harness::Claude | Harness::Codex | Harness::Copilot | Harness::Pi) | None => None,
++        _ => None,
+     };
+     let (successor, sign_in_note) = match Successor::from_pending(
+         run.settings,
+@@ -1222,23 +1268,58 @@ fn succeed(
+     // reconcile at `opening` with a dead owner adopts the runner by
+     // its receipt, and before retirement that is still an
+     // abandon.
+-    let mut opening = match operation.opening(
+-        &server,
+-        &floor,
+-        brief,
+-        Some(&successor.home),
+-        successor.cleared,
+-    ) {
+-        Ok(opening) => opening,
+-        Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
++    let opening = match &mux {
++        Some((server, session)) => match operation.opening(
++            server,
++            &floor,
++            brief,
++            Some(&successor.home),
++            successor.cleared,
++        ) {
++            Ok(mut opening) => {
++                if let crate::intent::TerminalHost::Tmux(tmux) = &mut opening.host {
++                    tmux.idle_shell = idle_shell(&overseer, server, session);
++                }
++                opening
++            }
++            Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
++        },
++        None => {
++            let core = match crate::host::HerdrCore::local() {
++                Ok(core) => core,
++                Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
++            };
++            operation.herdr_opening(
++                core,
++                &floor,
++                brief,
++                Some(&successor.home),
++                successor.cleared,
++            )
++        }
+     };
+-    opening.idle_shell = idle_shell(&overseer, &server, &session);
+     operation.record_phase(Phase::Opening {
+         opening: opening.clone(),
+     })?;
+-    let window = operation.open_window(&server, &session, pending.window(), &command, &opening)?;
+-    let pane = match window {
+-        Ok(pane) => pane,
++    let opened = match &mux {
++        Some((server, session)) => operation
++            .open_window(server, session, pending.window(), &command, &opening)?
++            .map(|pane| {
++                let host = opening
++                    .tmux()
++                    .expect("the tmux opener records a tmux opening")
++                    .opened(pane.id.clone());
++                (Runner::Tmux(pane), opening.opened(host, None))
++            }),
++        None => operation.open_herdr(&opening, &command)?.map(|opened| {
++            let crate::intent::TerminalHost::Herdr { herdr } = &opened.host else {
++                unreachable!("the guarded opener returns a Herdr terminal");
++            };
++            (Runner::Herdr(herdr.clone()), opened)
++        }),
++    };
++    let (pane, mut opened) = match opened {
++        Ok(opened) => opened,
+         // Refused before the launcher was asked: `arm` failed before the
+         // receipt or window was recorded, so nothing stands and the
+         // succession fails with the predecessor in control.
+@@ -1273,12 +1354,12 @@ fn succeed(
+             return Ok(outcome);
+         }
+     };
+-    let mut opened = opening.into_opened(pane.id.clone(), None);
+-    // The line is typed: the window-opened phase is recorded before the
+-    // wait, the receipt standing until read.
+-    operation.record_phase(Phase::WindowOpened {
+-        opened: opened.clone(),
+-    })?;
++    // The tmux receipt still stands after the launch line was typed.
++    if pane.tmux().is_some() {
++        operation.record_phase(Phase::WindowOpened {
++            opened: opened.clone(),
++        })?;
++    }
+     // One bound from the window's opening covers the harness taking its pane
+     // and recording its session's start.
+     let deadline = operation.verify_deadline()?;
+@@ -1420,7 +1501,7 @@ fn succeed(
+     let file = PathBuf::from(&session.file);
+     let unconfirmed = match operation.await_delivered_turn(
+         successor.harness,
+-        &pane,
++        (&pane, Some(runner_id)),
+         &file,
+         turns_before,
+         &read_brief(held)?,
+@@ -1520,10 +1601,12 @@ fn succeed(
+     // stood there, before that window's close leaves tmux to pick the next
+     // one. Focus is presentation: an unread answer or a refused select
+     // changes nothing of the hand-over.
+-    if let Some(previous) = overseer.extra.get("pane").and_then(Value::as_str)
+-        && host::window_in_front(&server, previous)
++    if let (Some(pane), Some(previous)) = (
++        pane.tmux(),
++        overseer.extra.get("pane").and_then(Value::as_str),
++    ) && host::window_in_front(&pane.server, previous)
+     {
+-        let _ = host::select_window(&pane);
++        let _ = host::select_window(pane);
+     }
+     // The predecessor's recorded handles become obligations of the intent at
+     // the start of its retirement, written before the first signal; the
+@@ -1595,6 +1678,29 @@ fn succeed(
+             }
+             "identity"
+         }
++        Predecessor::Herdr(binding) => {
++            let target = overseer_target_of(&run.settings.engine.harness_binaries, &overseer)?;
++            let owns = |name: &str| target.as_ref().is_some_and(|target| target.owns(name));
++            match retire_herdr_binding(&mut operation, &binding, Some(&owns))? {
++                Ok(disposition) if !matches!(disposition, host::HerdrRetirement::Standing) => {
++                    disposition.word()
++                }
++                result => {
++                    let cause = match result {
++                        Ok(disposition) => disposition.word().to_owned(),
++                        Err(cause) => cause,
++                    };
++                    return Ok(operation
++                        .hold(json!({
++                            "retired": false, "note": "predecessor-retiring", "cause": cause,
++                        }))
++                        .with_wire(Wire {
++                            launch: Some(runner_wire(&opened, Some(runner.identity()))),
++                            ..Wire::default()
++                        }));
++                }
++            }
++        }
+         Predecessor::Absent { by } => {
+             if let Some(prior) = crate::effects::predecessor_identity(&overseer)
+                 && let ProcessRead::Stale { .. } = operation.read_process(&prior)?
+@@ -1667,7 +1773,7 @@ fn succeed(
+ fn complete_transfer(
+     mut operation: Operation,
+     successor: &Successor,
+-    pane: &Pane,
++    pane: &Runner,
+     runner: Option<&Identity>,
+     phase: &Phase,
+     retired: Retired,
+@@ -1892,7 +1998,7 @@ fn complete_transfer(
+         )?,
+         None => operation.await_delivered_turn(
+             successor.harness,
+-            pane,
++            (pane, runner),
+             file,
+             turns_before,
+             &brief,
+@@ -2038,7 +2144,7 @@ enum PasteGate {
+ fn ready_to_paste(
+     operation: &mut Operation,
+     successor: &Successor,
+-    pane: &Pane,
++    pane: &Runner,
+     opened: &mut OpenedPane,
+     runner: Option<&Identity>,
+     deadline: Instant,
+@@ -2078,7 +2184,7 @@ fn ready_to_paste(
+                     opened: opened.clone(),
+                 })?;
+             }
+-            match operation.read_pane_screen(pane, successor.harness, &owns, Some(runner))? {
++            match operation.read_runner_screen(pane, successor.harness, &owns, Some(runner))? {
+                 Reading::Gone => return Ok(PasteGate::Pane(Polled::Gone)),
+                 Reading::Live((
+                     Foreground {
+@@ -2116,7 +2222,8 @@ fn ready_to_paste(
+             noted.insert("fallback".to_owned(), json!(fallback.word()));
+         }
+     }
+-    let polled = operation.await_state(pane, successor.harness, &owns, Some(runner), &idle)?;
++    let polled =
++        operation.await_runner_state(pane, successor.harness, &owns, Some(runner), &idle)?;
+     if let Polled::Ready { identity } = polled {
+         match successor.read_back(identity.identity().pid) {
+             AccountRead::Named => {}
+@@ -2147,7 +2254,7 @@ fn ready_to_paste(
+ fn start_record(
+     operation: &Operation,
+     successor: &Successor,
+-    pane: &Pane,
++    pane: &Runner,
+     opened: &OpenedPane,
+     deadline: Instant,
+ ) -> std::result::Result<Option<String>, Fallback> {
+@@ -2167,7 +2274,18 @@ fn start_record(
+         }
+         Err(_) => return Err(Fallback::StartRecordUnreadable),
+     }
+-    let file = crate::rows::session_file(&dir, pane.server.pid, &pane.id);
++    let file = match pane {
++        Runner::Tmux(pane) => crate::rows::session_file(&dir, pane.server.pid, &pane.id),
++        Runner::Herdr(herdr) => crate::rows::managed_herdr_session_file(
++            &dir,
++            &format!(
++                "{}/{}",
++                herdr.terminal.core.id(),
++                herdr.terminal.address.as_str()
++            ),
++        )
++        .map_err(|_| Fallback::StartRecordUnreadable)?,
++    };
+     let since = opened.since_ms / 1000;
+     loop {
+         let unreadable = match crate::rows::start_row(&file) {
+@@ -2254,7 +2372,7 @@ fn bind_runner_session(
+ fn deliver_brief(
+     operation: &mut Operation,
+     successor: &Successor,
+-    pane: &Pane,
++    pane: &Runner,
+     opened: &OpenedPane,
+     brief: &Path,
+ ) -> Result<std::result::Result<(u64, BoundSession), Undelivered>> {
+@@ -2292,19 +2410,17 @@ fn deliver_brief(
+         Err(e) => return Ok(Err(undelivered(e.key(), bound_id(), json!({})))),
+     };
+     let text = text.trim_end();
+-    let delivered = match operation.standing_pane(pane.clone()) {
+-        Ok(token) => operation.deliver(
+-            &token,
+-            text,
+-            Phase::Delivering {
+-                opened: opened.clone(),
+-                turns_before,
+-                session: bound.clone(),
+-                lines: text.lines().count() as u64,
+-            },
+-        )?,
+-        Err(_) => crate::effects::Delivery::Unsent(crate::Error::refused("pane-not-standing", &[])),
+-    };
++    let delivered = operation.deliver_runner(
++        pane,
++        opened.identity.as_ref(),
++        text,
++        Phase::Delivering {
++            opened: opened.clone(),
++            turns_before,
++            session: bound.clone(),
++            lines: text.lines().count() as u64,
++        },
++    )?;
+     let stopped = match delivered {
+         crate::effects::Delivery::Pasted => None,
+         crate::effects::Delivery::Unsent(e) => Some(("brief-unsent", e.key())),
+@@ -2352,7 +2468,7 @@ fn deliver_brief(
+ fn publish(
+     mut operation: Operation,
+     successor: &Successor,
+-    pane: &Pane,
++    pane: &Runner,
+     runner: Option<&Identity>,
+     opened: &OpenedPane,
+     session_id: Option<String>,
+@@ -2412,7 +2528,7 @@ fn publish(
+         pid: identity.identity().pid as u64,
+         start: identity.identity().start.clone(),
+     })?;
+-    operation.read_receipt_with(Some((pane, identity.identity())))?;
++    operation.read_receipt_with(pane.tmux().map(|pane| (pane, identity.identity())))?;
+     // The whole recorded set is consumed. The predecessor's handles the
+     // retirement added are discharged first: its identity by this run's
+     // read, its window by the close made in this run or now. The runner's
+@@ -2448,19 +2564,39 @@ fn publish(
+     // keeps the session the dead-overseer recovery opens the successor in. A
+     // pane that cannot be kept is said on the outcome; it closes with its
+     // harness.
+-    let kept = match operation.standing_pane(pane.clone()) {
+-        Ok(token) => operation
+-            .keep_pane(&token)
+-            .err()
+-            .map(|e| e.key().to_owned()),
+-        Err(_) => Some("pane-not-standing".to_owned()),
+-    };
++    let kept = pane
++        .tmux()
++        .and_then(|pane| match operation.standing_pane(pane.clone()) {
++            Ok(token) => operation
++                .keep_pane(&token)
++                .err()
++                .map(|e| e.key().to_owned()),
++            Err(_) => Some("pane-not-standing".to_owned()),
++        });
+     let observation = json!({
+         "retired": true,
+         "retired_by": by,
+         "predecessor_window": window_word,
+         "note": "successor-confirmed",
+     });
++    if let Runner::Herdr(herdr) = pane {
++        let binding = host::HerdrController {
++            terminal: herdr.terminal.clone(),
++            original: herdr.original.clone(),
++            foreground: identity.identity().clone(),
++        };
++        if let Err(error) = operation.verify_adopted_foreground(&binding) {
++            return Ok(unconfirmed_after_retirement(
++                operation,
++                opened,
++                Some(identity.identity()),
++                session_id,
++                "successor-unobservable",
++                by,
++                json!({"cause": error.key()}),
++            ));
++        }
++    }
+     let record = operation.record_path().to_path_buf();
+     match operation.publish(Published::Successor, opened, &identity, observation)? {
+         Ok(mut outcome) => {
+@@ -2469,8 +2605,13 @@ fn publish(
+             // runner's exit would take the session with a window that stood
+             // alone. With its pane not kept the shell stands, so the
+             // harness's exit leaves the session standing.
+-            let shell = opened.idle_shell.as_deref().filter(|_| kept.is_none());
+-            if let Some(cause) = shell.and_then(|shell| close_idle_shell(pane, shell)) {
++            let shell = opened
++                .tmux()
++                .and_then(|tmux| tmux.idle_shell.as_deref())
++                .filter(|_| kept.is_none());
++            if let Some(cause) =
++                shell.and_then(|shell| pane.tmux().and_then(|pane| close_idle_shell(pane, shell)))
++            {
+                 outcome.annotate("idle_shell", json!(cause));
+             }
+             if let Some(cause) = kept {
+@@ -2485,11 +2626,15 @@ fn publish(
+             Ok(outcome.with_wire(Wire {
+                 launch: Some(runner_wire(opened, Some(identity.identity()))),
+                 session_id,
+-                server_start: Some(opened.server_start),
+-                server_socket: Some(opened.socket.clone()),
++                server_start: opened.tmux().map(|tmux| tmux.server_start),
++                server_socket: opened.tmux().map(|tmux| tmux.socket.clone()),
+                 home: Some(successor.home.display().to_string()),
+                 watch: watch_job,
+-                members: Map::from_iter([("tmux_session".to_owned(), json!(pane.session))]),
++                members: pane
++                    .tmux()
++                    .into_iter()
++                    .map(|pane| ("tmux_session".to_owned(), json!(pane.session)))
++                    .collect(),
+                 ..Wire::default()
+             }))
+         }
+@@ -2520,11 +2665,15 @@ fn publish(
+ /// not read closes no window over it. The word is what the stop found.
+ fn stop_runner(
+     operation: &mut Operation,
+-    pane: &Pane,
++    pane: &Runner,
+     target: Option<&Target>,
+     identity: Option<&Identity>,
+ ) -> Result<&'static str> {
+     let owns = |name: &str| target.is_some_and(|t| t.owns(name));
++    let pane = match pane {
++        Runner::Tmux(pane) => pane,
++        Runner::Herdr(herdr) => return operation.stop_managed_runner(herdr, identity, &owns),
++    };
+     // The pane's own process, read by exact pane id and acquired as its own
+     // obligation before its stop; its token mints from that acquisition.
+     let stop_pane_process = |operation: &mut Operation| -> Result<Option<Stop>> {
+@@ -2645,35 +2794,35 @@ pub fn stop_controller_effect(run: &Run, intent_id: &str) -> Result<EffectOutcom
+     }
+ }
+ 
+-/// The same terminal observation settles a fresh stop and a reconcile.
+-fn retire_adopted(
+-    mut operation: Operation,
++/// The read and exact stop shared by explicit retirement and succession.
++fn retire_herdr_binding(
++    operation: &mut Operation,
+     binding: &crate::host::HerdrController,
+     stop: Option<&dyn Fn(&str) -> bool>,
+-) -> Result<EffectOutcome> {
++) -> Result<std::result::Result<host::HerdrRetirement, String>> {
+     use crate::host::HerdrRetirement::Standing;
+-    let pending = |cause| json!({"stop": "pending", "terminal": "unconfirmed", "cause": cause});
+     let disposition = match operation.read_herdr_retirement(binding)? {
+         Ok(disposition) => disposition,
+-        Err(cause) => return Ok(operation.hold(pending(cause))),
++        Err(cause) => return Ok(Err(cause.to_owned())),
+     };
+     let disposition = match (disposition, stop) {
+         (Standing, Some(owns)) => {
+             let stopped = match operation.stop_adopted_foreground(binding, owns)? {
+                 Ok(stopped) => stopped,
+-                Err(cause) => return Ok(operation.hold(pending(cause))),
++                Err(cause) => return Ok(Err(cause.to_owned())),
+             };
+-            match stopped.answer() {
+-                Stop::Stopped { .. } | Stop::AlreadyGone => {}
+-                Stop::IdentityStale => return Ok(operation.hold(pending("identity-stale"))),
+-                Stop::Timeout { .. } => return Ok(operation.hold(pending("identity-timeout"))),
+-                Stop::Unreadable { cause, .. } => {
+-                    return Ok(operation.hold(pending(cause.as_str())));
+-                }
++            let cause = match stopped.answer() {
++                Stop::Stopped { .. } | Stop::AlreadyGone => None,
++                Stop::IdentityStale => Some("identity-stale"),
++                Stop::Timeout { .. } => Some("identity-timeout"),
++                Stop::Unreadable { cause, .. } => Some(cause.as_str()),
++            };
++            if let Some(cause) = cause {
++                return Ok(Err(cause.to_owned()));
+             }
+             match operation.read_herdr_retirement(binding)? {
+                 Ok(disposition) => disposition,
+-                Err(cause) => return Ok(operation.hold(pending(cause))),
++                Err(cause) => return Ok(Err(cause.to_owned())),
+             }
+         }
+         (disposition, _) => disposition,
+@@ -2681,7 +2830,23 @@ fn retire_adopted(
+     if operation.standing_process(&binding.foreground).is_some() {
+         operation.read_process(&binding.foreground)?;
+     }
+-    if matches!(disposition, Standing) {
++    Ok(Ok(disposition))
++}
++
++fn retire_adopted(
++    mut operation: Operation,
++    binding: &crate::host::HerdrController,
++    stop: Option<&dyn Fn(&str) -> bool>,
++) -> Result<EffectOutcome> {
++    let disposition = match retire_herdr_binding(&mut operation, binding, stop)? {
++        Ok(disposition) => disposition,
++        Err(cause) => {
++            return Ok(operation.hold(json!({
++                "stop": "pending", "terminal": "unconfirmed", "cause": cause,
++            })));
++        }
++    };
++    if matches!(disposition, host::HerdrRetirement::Standing) {
+         return Ok(operation.hold(json!({"stop": "pending", "terminal": disposition.word()})));
+     }
+     Ok(operation.settle(
+@@ -2960,7 +3125,10 @@ fn reconcile_transfer_with_deadline(
+                 identity,
+                 registered,
+             } => {
+-                let opened = opening.into_opened(pane.id.clone(), Some(identity));
++                let opened = opening.opened(
++                    opening.tmux().unwrap().opened(pane.id.clone()),
++                    Some(identity),
++                );
+                 operation.record_phase(Phase::WindowOpened {
+                     opened: opened.clone(),
+                 })?;
+@@ -2968,6 +3136,11 @@ fn reconcile_transfer_with_deadline(
+                 receipted = Some(registered);
+                 &resolved
+             }
++            Recovered::Herdr { opened } => {
++                receipted = Some(json!({"herdr": opened.host}));
++                resolved = Phase::WindowOpened { opened: *opened };
++                &resolved
++            }
+             Recovered::Pending { note, cause } => {
+                 let mut observation = opening_observation("transfer", note, cause.as_deref());
+                 observation["retired"] = json!(retired);
+@@ -3085,7 +3258,7 @@ fn judge_resolved(
+     let opened = phase
+         .opened()
+         .expect("a resolved transfer phase names a pane");
+-    let observed = operation.observe_pane(opened)?;
++    let observed = operation.observe_runner(opened)?;
+     let runner = recorded_runner(phase);
+     // The successor the pending names, with its preconditions; what a
+     // failure here does with the runner depends on what stands below.
+@@ -3113,14 +3286,22 @@ fn judge_resolved(
+                 let predecessor_target =
+                     overseer_target_of(&run.settings.engine.harness_binaries, overseer)?;
+                 let owns = |name: &str| predecessor_target.as_ref().is_some_and(|t| t.owns(name));
+-                let token = crate::effects::predecessor_identity(overseer)
+-                    .and_then(|id| operation.standing_process(&id));
+-                let stopped = match token {
+-                    Some(token) => matches!(
+-                        operation.stop_process(token, &owns)?.answer(),
+-                        Stop::Stopped { .. } | Stop::AlreadyGone
++                let stopped = match overseer.herdr()? {
++                    Some(binding) => matches!(
++                        retire_herdr_binding(&mut operation, &binding, Some(&owns))?,
++                        Ok(disposition) if !matches!(disposition, host::HerdrRetirement::Standing)
+                     ),
+-                    None => false,
++                    None => {
++                        let token = crate::effects::predecessor_identity(overseer)
++                            .and_then(|id| operation.standing_process(&id));
++                        match token {
++                            Some(token) => matches!(
++                                operation.stop_process(token, &owns)?.answer(),
++                                Stop::Stopped { .. } | Stop::AlreadyGone
++                            ),
++                            None => false,
++                        }
++                    }
+                 };
+                 if !stopped {
+                     return Ok(operation.hold(json!({
+@@ -3231,8 +3412,8 @@ fn judge_resolved(
+                 outcome = outcome.with_wire(Wire {
+                     launch: Some(runner_wire(opened, runner.as_ref())),
+                     session_id: opened.session_id.clone(),
+-                    server_start: Some(opened.server_start),
+-                    server_socket: Some(opened.socket.clone()),
++                    server_start: opened.tmux().map(|tmux| tmux.server_start),
++                    server_socket: opened.tmux().map(|tmux| tmux.socket.clone()),
+                     ..Wire::default()
+                 });
+             }
+diff --git a/skills/agent-runtime/runtime/src/controller/mod.rs b/skills/agent-runtime/runtime/src/controller/mod.rs
+index a532de3..4700850 100644
+--- a/skills/agent-runtime/runtime/src/controller/mod.rs
++++ b/skills/agent-runtime/runtime/src/controller/mod.rs
+@@ -154,6 +154,7 @@ pub const PREDECESSOR_SESSION_KEYS: &[&str] = &[
+ /// The keys the succession compare-and-swap requires equal, less
+ /// `session_id` and `pending`, which it judges on their own.
+ pub const OVERSEER_COMPARE_KEYS: &[&str] = &[
++    HERDR_BINDING,
+     "server",
+     "server_start",
+     "pane",
+@@ -223,17 +224,6 @@ impl Overseer {
+             None => Ok(None),
+         }
+     }
+-
+-    pub fn require_tmux_actions(&self) -> crate::Result<()> {
+-        if self.herdr()?.is_some() {
+-            Err(crate::Error::refused(
+-                "hc-controller-operation-unsupported",
+-                &[],
+-            ))
+-        } else {
+-            Ok(())
+-        }
+-    }
+ }
+ 
+ /// The fleet watch the controller record carries as `overseer.watch`:
+diff --git a/skills/agent-runtime/runtime/src/controller/model.rs b/skills/agent-runtime/runtime/src/controller/model.rs
+index 51ff5bb..8e7a07d 100644
+--- a/skills/agent-runtime/runtime/src/controller/model.rs
++++ b/skills/agent-runtime/runtime/src/controller/model.rs
+@@ -78,6 +78,9 @@ pub fn launch_of(place: &Place, record: &Value) -> Value {
+     };
+     Value::Object(
+         keys.iter()
++            .filter(|key| {
++                **key != super::HERDR_BINDING || record.get(super::HERDR_BINDING).is_some()
++            })
+             .map(|key| {
+                 (
+                     (*key).to_owned(),
+diff --git a/skills/agent-runtime/runtime/src/controller/successor.rs b/skills/agent-runtime/runtime/src/controller/successor.rs
+index d9a2971..a1366ac 100644
+--- a/skills/agent-runtime/runtime/src/controller/successor.rs
++++ b/skills/agent-runtime/runtime/src/controller/successor.rs
+@@ -246,8 +246,7 @@ fn recorded(path: &Path, pane: &str) -> Result<Recorded> {
+     let harness = caller
+         .harness
+         .ok_or_else(|| refused("harness-unnamed", &[("pane", pane)]))?;
+-    let mut expected = record.expected();
+-    expected.pane = json!(pane);
++    let expected = record.expected_predecessor(pane)?;
+     Ok(Recorded {
+         caller,
+         harness,
+@@ -601,17 +600,14 @@ pub fn hold_unproved(request: &mut WalkRequest, marked: Option<&Value>, now: u64
+ pub fn recovery(launch: &LaunchSettings, path: &Path, predecessor: &str) -> Result<Value> {
+     let missing = || refused("record-missing", &[("path", &path.display().to_string())]);
+     let doc = record::read_document(path)?.ok_or_else(missing)?;
+-    let record = record::field::<Overseer>(path, &doc, MEMBER)
+-        .ok()
+-        .flatten()
+-        .and_then(|overseer| Record::read(Some(&overseer)))
+-        .ok_or_else(missing)?;
++    let overseer = record::field::<Overseer>(path, &doc, MEMBER)?.ok_or_else(missing)?;
++    overseer.herdr()?;
++    let record = Record::read(Some(&overseer)).ok_or_else(missing)?;
+     let mut successor = record
+         .own_successor()
+         .ok_or_else(|| refused("harness-unnamed", &[("pane", predecessor)]))?;
+     posture(&mut successor, launch)?;
+-    let mut expected = record.expected();
+-    expected.pane = json!(predecessor);
++    let expected = record.expected_predecessor(predecessor)?;
+     let recorded = doc.get(MEMBER).cloned().unwrap_or(Value::Null);
+     let binding = super::model::launch_of(&super::model::Place::Controller, &recorded);
+     Ok(json!({
+@@ -635,10 +631,12 @@ pub fn resumed(launch: &LaunchSettings, path: &Path) -> Result<Value> {
+     let missing = || refused("record-missing", &[("path", &path.display().to_string())]);
+     let doc = record::read_document(path)?.ok_or_else(missing)?;
+     let overseer = record::field::<Overseer>(path, &doc, MEMBER)?.ok_or_else(missing)?;
++    overseer.herdr()?;
+     let record = Record::read(Some(&overseer)).ok_or_else(missing)?;
++    let target = record.predecessor_name();
+     let mut successor = record
+         .own_successor()
+-        .ok_or_else(|| refused("harness-unnamed", &[("pane", &record.pane)]))?;
++        .ok_or_else(|| refused("harness-unnamed", &[("terminal", &target)]))?;
+     posture(&mut successor, launch)?;
+     let id = overseer
+         .session_id
+@@ -646,7 +644,7 @@ pub fn resumed(launch: &LaunchSettings, path: &Path) -> Result<Value> {
+         .ok_or_else(|| {
+             refused(
+                 "session-unrecorded",
+-                &[("field", "session_id"), ("pane", &record.pane)],
++                &[("field", "session_id"), ("terminal", &target)],
+             )
+         })?;
+     // An accountless session's store is the home its record keeps, which
+@@ -715,7 +713,7 @@ fn controller_record(path: &Path) -> Result<Option<Record>> {
+     };
+     let overseer: Option<Overseer> = record::field(path, &doc, MEMBER)?;
+     if let Some(overseer) = &overseer {
+-        overseer.require_tmux_actions()?;
++        overseer.herdr()?;
+     }
+     Ok(Record::read(overseer.as_ref()))
+ }
+diff --git a/skills/agent-runtime/runtime/src/controller/testing.rs b/skills/agent-runtime/runtime/src/controller/testing.rs
+index e5a284f..ad31a14 100644
+--- a/skills/agent-runtime/runtime/src/controller/testing.rs
++++ b/skills/agent-runtime/runtime/src/controller/testing.rs
+@@ -160,9 +160,11 @@ pub(super) fn settings(dir: &Path, pairs: &[(&str, &str)]) -> ControllerSettings
+ 
+ pub(super) fn identity(pane: &str, pid: u64) -> LaunchIdentity {
+     LaunchIdentity {
+-        pane: Some(pane.into()),
+-        server: Some(41020),
+-        server_start: None,
++        host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
++            pane: Some(pane.into()),
++            server: Some(41020),
++            server_start: None,
++        }),
+         pid: Some(pid),
+         start: Some(format!("ticks:{pid}")),
+     }
+@@ -266,6 +268,7 @@ pub(super) fn successor() -> Pending {
+ /// `launch.server` is a number.
+ pub(super) fn expected() -> OverseerExpected {
+     OverseerExpected {
++        herdr: serde_json::Value::Null,
+         server: json!("41020"),
+         server_start: json!(1769590000),
+         pane: json!("%7"),
+diff --git a/skills/agent-runtime/runtime/src/controller/transition.rs b/skills/agent-runtime/runtime/src/controller/transition.rs
+index d923fec..76bd2e9 100644
+--- a/skills/agent-runtime/runtime/src/controller/transition.rs
++++ b/skills/agent-runtime/runtime/src/controller/transition.rs
+@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
+ 
+ use super::successor::provider;
+ use super::{
+-    MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
++    HERDR_BINDING, MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
+     SUCCESSOR_BINDING_KEYS, SUCCESSOR_IDENTITY_KEYS, TransferCause,
+ };
+ use crate::accounts::wall::canon;
+@@ -38,6 +38,8 @@ use crate::settings::{ControllerSettings, Succession};
+ /// recorded one; `pending` left out requires none to stand.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct OverseerExpected {
++    #[serde(default, skip_serializing_if = "Value::is_null")]
++    pub herdr: Value,
+     #[serde(default)]
+     pub server: Value,
+     #[serde(default)]
+@@ -62,10 +64,11 @@ impl OverseerExpected {
+             "server" => &self.server,
+             "server_start" => &self.server_start,
+             "pane" => &self.pane,
++            HERDR_BINDING => &self.herdr,
+             "generation" => &self.generation,
+             "launch_line" => &self.launch_line,
+             "cwd" => &self.cwd,
+-            _ => unreachable!("OVERSEER_COMPARE_KEYS names the six fields above"),
++            _ => unreachable!("OVERSEER_COMPARE_KEYS names the fields above"),
+         }
+     }
+ }
+@@ -133,6 +136,8 @@ impl DeathCause {
+ /// compares as `null`.
+ #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+ pub struct Recovery {
++    #[serde(default, skip_serializing_if = "Value::is_null")]
++    pub herdr: Value,
+     #[serde(default)]
+     pub server: Value,
+     #[serde(default)]
+@@ -151,6 +156,7 @@ pub struct Recovery {
+ 
+ /// The launch fields a model recovery must match.
+ pub const MODEL_LAUNCH_KEYS: &[&str] = &[
++    HERDR_BINDING,
+     "server",
+     "server_start",
+     "pane",
+@@ -166,11 +172,12 @@ impl Recovery {
+             "server" => &self.server,
+             "server_start" => &self.server_start,
+             "pane" => &self.pane,
++            HERDR_BINDING => &self.herdr,
+             "generation" => &self.generation,
+             "launch_line" => &self.launch_line,
+             "cwd" => &self.cwd,
+             "session_id" => &self.session_id,
+-            _ => unreachable!("MODEL_LAUNCH_KEYS names the seven fields above"),
++            _ => unreachable!("MODEL_LAUNCH_KEYS names the fields above"),
+         }
+     }
+ }
+@@ -198,6 +205,7 @@ fn recovery_bound(record: &Document, recovery: &Recovery) -> std::result::Result
+     }
+     let identity: serde_json::Map<String, Value> = MODEL_LAUNCH_KEYS
+         .iter()
++        .filter(|key| **key != HERDR_BINDING || record.contains_key(HERDR_BINDING))
+         .map(|key| ((*key).to_owned(), launch(key)))
+         .collect();
+     if check.get("launch_identity") != Some(&Value::Object(identity)) {
+@@ -350,15 +358,41 @@ fn brief_named(pending: &Pending, brief_file: Option<&Path>) -> Result<()> {
+ /// `launch-missing` for the member it lacks: the published record is the
+ /// successor's own, and its watch start keeps only a record naming its pane
+ /// on its server.
+-fn successor_binding<'a>(intent: &str, r: &'a RecordOutcome) -> Result<(&'a str, u64)> {
++enum SuccessorBinding<'a> {
++    Tmux { pane: &'a str, server: u64 },
++    Herdr(crate::host::HerdrController),
++}
++
++fn successor_binding<'a>(intent: &str, r: &'a RecordOutcome) -> Result<SuccessorBinding<'a>> {
+     let missing = |field| Error::LaunchMissing {
+         intent: intent.to_owned(),
+         field,
+     };
+     let launch = r.launch.as_ref().ok_or_else(|| missing("launch"))?;
+-    let pane = launch.pane.as_deref().ok_or_else(|| missing("pane"))?;
+-    let server = launch.server.ok_or_else(|| missing("server"))?;
+-    Ok((pane, server))
++    Ok(match &launch.host {
++        crate::intent::TerminalHost::Tmux(tmux) => SuccessorBinding::Tmux {
++            pane: tmux.pane.as_deref().ok_or_else(|| missing("pane"))?,
++            server: tmux.server.ok_or_else(|| missing("server"))?,
++        },
++        crate::intent::TerminalHost::Herdr { herdr } => {
++            SuccessorBinding::Herdr(crate::host::HerdrController {
++                terminal: herdr.terminal.clone(),
++                original: herdr.original.clone(),
++                foreground: crate::process::Identity {
++                    pid: launch
++                        .pid
++                        .and_then(|pid| u32::try_from(pid).ok())
++                        .filter(|pid| *pid != 0)
++                        .ok_or_else(|| missing("pid"))?,
++                    start: launch
++                        .start
++                        .clone()
++                        .filter(|start| !start.is_empty())
++                        .ok_or_else(|| missing("start"))?,
++                },
++            })
++        }
++    })
+ }
+ 
+ /// The overseer view and its document, or `overseer-missing`.
+@@ -541,7 +575,7 @@ pub fn request_transfer(
+ ) -> Result<TransferRequested> {
+     pending_harness(&r.successor)?;
+     let current = overseer(path, doc)?;
+-    current.require_tmux_actions()?;
++    current.herdr()?;
+     let generation = current.generation.unwrap_or(0);
+     let target = overseer_target(generation);
+     let intents = intents(path, doc)?;
+@@ -620,7 +654,7 @@ pub fn start_controller(
+     pending_harness(&r.controller)?;
+     let current: Option<Overseer> = record::field(path, doc, MEMBER)?;
+     if let Some(current) = &current {
+-        current.require_tmux_actions()?;
++        current.herdr()?;
+     }
+     let generation = current.as_ref().and_then(|o| o.generation).unwrap_or(0);
+     let target = overseer_target(generation);
+@@ -818,7 +852,7 @@ fn record_transfer_outcome(
+ ) -> Result<()> {
+     match r.outcome {
+         Outcome::Confirmed => {
+-            let (pane, server) = successor_binding(&intent.id, r)?;
++            let binding = successor_binding(&intent.id, r)?;
+             let generation = overseer(path, doc)?.generation.unwrap_or(0);
+             let record = record::object_mut(path, doc, MEMBER)?;
+             let Some(Value::Object(pending)) = record.get("pending").cloned() else {
+@@ -888,16 +922,35 @@ fn record_transfer_outcome(
+                 }
+             }
+             record::set(record, "generation", generation + 1);
+-            // The controller record compares the server as a string;
+-            // the launch identity carries it as a number.
+-            record::set(record, "pane", pane);
+-            record::set(record, "server", server.to_string());
+-            match r.server_start {
+-                Some(start) => record::set(record, "server_start", start),
+-                None => null_held(record, "server_start"),
+-            }
+-            if let Some(socket) = &r.server_socket {
+-                record::set(record, "server_socket", socket.as_str());
++            match binding {
++                SuccessorBinding::Tmux { pane, server } => {
++                    record::delete(record, HERDR_BINDING);
++                    if record.get("runtime").and_then(Value::as_str) == Some("herdr") {
++                        record::set(record, "runtime", "tmux");
++                    }
++                    record::set(record, "pane", pane);
++                    record::set(record, "server", server.to_string());
++                    match r.server_start {
++                        Some(start) => record::set(record, "server_start", start),
++                        None => null_held(record, "server_start"),
++                    }
++                    if let Some(socket) = &r.server_socket {
++                        record::set(record, "server_socket", socket.as_str());
++                    }
++                }
++                SuccessorBinding::Herdr(binding) => {
++                    for key in [
++                        "pane",
++                        "server",
++                        "server_start",
++                        "server_socket",
++                        "tmux_session",
++                    ] {
++                        record::delete(record, key);
++                    }
++                    record::set(record, "runtime", "herdr");
++                    record::set(record, HERDR_BINDING, value(path, binding)?);
++                }
+             }
+             for key in SUCCESSOR_BINDING_KEYS {
+                 match (*key, &r.window) {
+@@ -965,21 +1018,22 @@ fn record_transfer_outcome(
+                 let record = record::object_mut(path, doc, MEMBER)?;
+                 if let Some(Value::Object(pending)) = record.get_mut("pending") {
+                     let mut runner_obj = serde_json::Map::new();
+-                    runner_obj.insert("pane".to_owned(), json!(runner.pane));
+-                    runner_obj.insert(
+-                        "server".to_owned(),
+-                        runner.server.map(Value::from).unwrap_or(Value::Null),
+-                    );
++                    match &runner.host {
++                        crate::intent::TerminalHost::Tmux(tmux) => {
++                            runner_obj.insert("pane".to_owned(), json!(tmux.pane));
++                            runner_obj.insert("server".to_owned(), json!(tmux.server));
++                            runner_obj.insert("server_start".to_owned(), json!(r.server_start));
++                            runner_obj.insert("socket".to_owned(), json!(r.server_socket));
++                        }
++                        crate::intent::TerminalHost::Herdr { herdr } => {
++                            runner_obj.insert("herdr".to_owned(), json!(herdr));
++                        }
++                    }
+                     runner_obj.insert(
+                         "pid".to_owned(),
+                         runner.pid.map(Value::from).unwrap_or(Value::Null),
+                     );
+                     runner_obj.insert("start".to_owned(), json!(runner.start));
+-                    runner_obj.insert(
+-                        "server_start".to_owned(),
+-                        r.server_start.map(Value::from).unwrap_or(Value::Null),
+-                    );
+-                    runner_obj.insert("socket".to_owned(), json!(r.server_socket));
+                     runner_obj.insert("session_id".to_owned(), json!(r.session_id));
+                     pending.insert("runner".to_owned(), Value::Object(runner_obj));
+                 }
+@@ -1754,11 +1808,14 @@ mod tests {
+         );
+         // A phase recorded: the prior owner opened something.
+         let opened = crate::intent::OpenedPane {
+-            pane: "%12".into(),
+-            server: 41020,
+-            server_start: 1_769_590_000,
+-            server_process_start: None,
+-            socket: "/tmp/tmux-1000/default".into(),
++            host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpened {
++                pane: "%12".into(),
++                server: 41020,
++                server_start: 1_769_590_000,
++                server_process_start: None,
++                socket: "/tmp/tmux-1000/default".into(),
++                idle_shell: None,
++            }),
+             since_ms: 1,
+             session_rows_at_launch: None,
+             brief: None,
+@@ -1767,7 +1824,6 @@ mod tests {
+             identity: None,
+             home: None,
+             home_implicit: false,
+-            idle_shell: None,
+             hosted_mail_root: None,
+         };
+         run(
+@@ -2271,14 +2327,20 @@ mod tests {
+             (None, "launch"),
+             (
+                 Some(LaunchIdentity {
+-                    pane: None,
++                    host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
++                        pane: None,
++                        ..identity("%20", 7000).host.tmux().unwrap().clone()
++                    }),
+                     ..identity("%20", 7000)
+                 }),
+                 "pane",
+             ),
+             (
+                 Some(LaunchIdentity {
+-                    server: None,
++                    host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
++                        server: None,
++                        ..identity("%20", 7000).host.tmux().unwrap().clone()
++                    }),
+                     ..identity("%20", 7000)
+                 }),
+                 "server",
+@@ -2365,6 +2427,7 @@ mod tests {
+     /// The fixture record's launch fields that a recovery must match.
+     fn bound_recovery() -> Recovery {
+         Recovery {
++            herdr: Value::Null,
+             server: json!("41020"),
+             server_start: json!(1769590000),
+             pane: json!("%7"),
+diff --git a/skills/agent-runtime/runtime/src/controller/views.rs b/skills/agent-runtime/runtime/src/controller/views.rs
+index d1a5311..5d2d747 100644
+--- a/skills/agent-runtime/runtime/src/controller/views.rs
++++ b/skills/agent-runtime/runtime/src/controller/views.rs
+@@ -6,7 +6,7 @@
+ use std::path::PathBuf;
+ 
+ use serde::Serialize;
+-use serde_json::Value;
++use serde_json::{Value, json};
+ 
+ use super::transition::OverseerExpected;
+ use super::{Overseer, Pending};
+@@ -381,15 +381,22 @@ fn unreadable_account() -> AccountRead {
+     }
+ }
+ 
+-/// The controller record's fields the duty reads: the server by pid, its
+-/// start where recorded, the pane, and the harness identity the watch
+-/// start recorded.
++/// The terminal the controller record names. A tmux server start may be
++/// absent on older records. A Herdr binding carries both exact processes.
++#[derive(Debug, Clone, PartialEq)]
++pub enum RecordHost {
++    Tmux {
++        server: u64,
++        server_start: Option<u64>,
++        pane: String,
++        window: String,
++    },
++    Herdr(crate::host::HerdrController),
++}
++
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct Record {
+-    pub server: u64,
+-    pub server_start: Option<u64>,
+-    pub pane: String,
+-    pub window: String,
++    pub host: RecordHost,
+     pub generation: Option<u64>,
+     pub harness: Option<Harness>,
+     pub identity: Option<Identity>,
+@@ -429,19 +436,26 @@ impl Record {
+     pub fn read(overseer: Option<&Overseer>) -> Option<Record> {
+         let overseer = overseer?;
+         let raw = &overseer.extra;
+-        let server = number(raw.get("server"))?;
+-        let pane = text(raw.get("pane"))?;
+-        let pid = number(raw.get("harness_pid")).and_then(|p| u32::try_from(p).ok());
+-        let start = text(raw.get("harness_start"));
+-        let identity = match (pid, start) {
+-            (Some(pid), Some(start)) => Some(Identity { pid, start }),
+-            (Some(_), None) | (None, Some(_)) | (None, None) => None,
++        let (host, identity) = match overseer.herdr().ok()? {
++            Some(binding) => {
++                let identity = binding.foreground.clone();
++                (RecordHost::Herdr(binding), Some(identity))
++            }
++            None => {
++                let pid = number(raw.get("harness_pid")).and_then(|p| u32::try_from(p).ok());
++                let start = text(raw.get("harness_start"));
++                let identity = pid.zip(start).map(|(pid, start)| Identity { pid, start });
++                let host = RecordHost::Tmux {
++                    server: number(raw.get("server"))?,
++                    server_start: number(raw.get("server_start")),
++                    pane: text(raw.get("pane"))?,
++                    window: text(raw.get("window")).unwrap_or_default(),
++                };
++                (host, identity)
++            }
+         };
+         Some(Record {
+-            server,
+-            server_start: number(raw.get("server_start")),
+-            pane,
+-            window: text(raw.get("window")).unwrap_or_default(),
++            host,
+             generation: overseer.generation,
+             harness: text(raw.get("harness")).as_deref().and_then(Harness::parse),
+             identity,
+@@ -456,8 +470,30 @@ impl Record {
+         })
+     }
+ 
+-    pub fn pane_key(&self) -> String {
+-        format!("{} {}", self.server, self.pane)
++    pub fn terminal_key(&self) -> String {
++        match &self.host {
++            RecordHost::Tmux { server, pane, .. } => format!("{server} {pane}"),
++            RecordHost::Herdr(binding) => herdr_name(binding),
++        }
++    }
++
++    pub fn predecessor_name(&self) -> String {
++        match &self.host {
++            RecordHost::Tmux { pane, .. } => pane.clone(),
++            RecordHost::Herdr(binding) => herdr_name(binding),
++        }
++    }
++
++    pub(super) fn expected_predecessor(&self, requested: &str) -> crate::Result<OverseerExpected> {
++        let mut expected = self.expected();
++        match &self.host {
++            RecordHost::Tmux { .. } => expected.pane = json!(requested),
++            RecordHost::Herdr(binding) if herdr_name(binding) != requested => {
++                return Err(crate::Error::refused("hc-predecessor-mismatch", &[]));
++            }
++            RecordHost::Herdr(_) => {}
++        }
++        Ok(expected)
+     }
+ 
+     /// The successor a dead session's recovery replays: the pending the
+@@ -503,6 +539,7 @@ impl Record {
+     pub fn expected(&self) -> OverseerExpected {
+         let get = |key: &str| self.raw.get(key).cloned().unwrap_or(Value::Null);
+         OverseerExpected {
++            herdr: get(super::HERDR_BINDING),
+             server: get("server"),
+             server_start: get("server_start"),
+             pane: get("pane"),
+@@ -519,3 +556,11 @@ impl Record {
+         }
+     }
+ }
++
++fn herdr_name(binding: &crate::host::HerdrController) -> String {
++    format!(
++        "{}/{}",
++        binding.terminal.core.id(),
++        binding.terminal.address.as_str()
++    )
++}
+diff --git a/skills/agent-runtime/runtime/src/effects/host.rs b/skills/agent-runtime/runtime/src/effects/host.rs
+index 767a835..9ab638f 100644
+--- a/skills/agent-runtime/runtime/src/effects/host.rs
++++ b/skills/agent-runtime/runtime/src/effects/host.rs
+@@ -29,7 +29,41 @@ use super::{
+ use crate::controller::{AdoptController, AdoptionHostRead, AdoptionRead, ControllerAdopted};
+ use crate::error::{Error, Result};
+ use crate::intent::Intent;
+-use crate::intent::{BoundSession, Obligation, OpenedPane, Phase, Role};
++use crate::intent::{BoundSession, HerdrOpened, Obligation, OpenedPane, Phase, Role, TerminalHost};
++
++#[derive(Clone)]
++pub(crate) enum Runner {
++    Tmux(Pane),
++    Herdr(HerdrOpened),
++}
++
++impl Runner {
++    pub(crate) fn tmux(&self) -> Option<&Pane> {
++        match self {
++            Self::Tmux(pane) => Some(pane),
++            Self::Herdr(_) => None,
++        }
++    }
++
++    pub(super) fn capture(&self) -> Result<String> {
++        match self {
++            Self::Tmux(pane) => host::capture(pane),
++            Self::Herdr(herdr) => herdr.terminal.capture(),
++        }
++    }
++
++    pub(super) fn press_enter(&self, identity: Option<&Identity>) -> Result<()> {
++        match self {
++            Self::Tmux(pane) => host::send_key(pane, "Enter"),
++            Self::Herdr(herdr) => herdr.terminal.press(
++                &herdr.original,
++                identity.ok_or_else(|| Error::refused("hc-foreground-not-standing", &[]))?,
++                true,
++                "Enter",
++            ),
++        }
++    }
++}
+ 
+ /// The job record of the tmux server a fleet start made, beside the fleet
+ /// state: the server's lifetime owner.
+@@ -65,6 +99,10 @@ pub enum WindowClose {
+         cause: &'static str,
+     },
+     Window(Close),
++    /// The recorded Herdr predecessor ended. Its retained terminal may still stand.
++    Herdr {
++        disposition: &'static str,
++    },
+ }
+ 
+ impl WindowClose {
+@@ -73,6 +111,7 @@ impl WindowClose {
+             WindowClose::Unrecorded => "unrecorded".to_owned(),
+             WindowClose::Gone { cause } => (*cause).to_owned(),
+             WindowClose::Unobservable { cause } => format!("unreadable:{cause}"),
++            WindowClose::Herdr { disposition } => (*disposition).to_owned(),
+             WindowClose::Window(Close::Closed) => "closed".to_owned(),
+             WindowClose::Window(Close::AlreadyGone) => "gone".to_owned(),
+             WindowClose::Window(Close::Unreadable { cause }) => format!("unreadable:{cause}"),
+@@ -255,7 +294,7 @@ pub(super) fn observe_fields(server: &Server, id: &str) -> Observed<Pane> {
+     }
+ }
+ 
+-fn observe_pane(opened: &OpenedPane) -> Observed<Pane> {
++fn observe_pane(opened: &crate::intent::TmuxOpened) -> Observed<Pane> {
+     let server = match host::recorded_server(Path::new(&opened.socket), opened.server) {
+         Ok(server) => server,
+         Err(e) => {
+@@ -944,13 +983,21 @@ impl Operation<'_> {
+             }
+         };
+         match &self.phase {
+-            Some(crate::intent::Phase::Opening { opening }) => push(PathBuf::from(&opening.socket)),
++            Some(crate::intent::Phase::Opening { opening }) => {
++                if let Some(tmux) = opening.tmux() {
++                    push(PathBuf::from(&tmux.socket));
++                }
++            }
+             Some(
+                 crate::intent::Phase::WindowOpened { opened }
+                 | crate::intent::Phase::Delivering { opened, .. }
+                 | crate::intent::Phase::Delivered { opened, .. }
+                 | crate::intent::Phase::IdentityRead { opened, .. },
+-            ) => push(PathBuf::from(&opened.socket)),
++            ) => {
++                if let Some(tmux) = opened.tmux() {
++                    push(PathBuf::from(&tmux.socket));
++                }
++            }
+             Some(
+                 crate::intent::Phase::CloudCreate { .. } | crate::intent::Phase::Preparing { .. },
+             )
+@@ -974,8 +1021,10 @@ impl Operation<'_> {
+     /// or group. Run first by every reconcile.
+     pub fn read_standing(&mut self, overseer: Option<&Overseer>) -> Result<()> {
+         self.read_standing_processes()?;
+-        let terminals = self.obligations.herdr_terminals();
+-        for binding in terminals {
++        for opened in self.obligations.herdr_programs() {
++            let _ = self.read_managed_retirement(&opened)?;
++        }
++        for binding in self.obligations.herdr_terminals() {
+             let _ = self.read_herdr_retirement(&binding)?;
+         }
+         let sockets = self.sockets(overseer);
+@@ -996,6 +1045,8 @@ impl Operation<'_> {
+                 Obligation::Process(_)
+                 | Obligation::Pid { .. }
+                 | Obligation::PaneUnaddressed { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::HerdrTerminal { .. }
+                 | Obligation::Receipt
+                 | Obligation::JobSidecar { .. }
+@@ -1058,6 +1109,10 @@ impl Operation<'_> {
+         Ok(Ok(disposition))
+     }
+ 
++    pub(crate) fn verify_adopted_foreground(&self, binding: &host::HerdrController) -> Result<()> {
++        binding.require_retirement_target()
++    }
++
+     /// Recheck the exact adopted target immediately before the existing
+     /// identity stop. Address-level kill has no compare-pid precondition
+     /// and can hit the recovery program if the original ends in between.
+@@ -1075,7 +1130,7 @@ impl Operation<'_> {
+         if !self.obligations.stands(&terminal) {
+             return Ok(Err("hc-terminal-not-standing"));
+         }
+-        if let Err(error) = binding.require_retirement_target() {
++        if let Err(error) = self.verify_adopted_foreground(binding) {
+             return Ok(Err(error.key()));
+         }
+         self.stop_process(token, owns).map(Ok)
+@@ -1097,6 +1152,8 @@ impl Operation<'_> {
+                 | Obligation::Pane { .. }
+                 | Obligation::PaneUnaddressed { .. }
+                 | Obligation::Window { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::HerdrTerminal { .. }
+                 | Obligation::Receipt
+                 | Obligation::JobSidecar { .. }
+@@ -1141,9 +1198,141 @@ impl Operation<'_> {
+         Ok(read)
+     }
+ 
++    pub(crate) fn observe_runner(&mut self, opened: &OpenedPane) -> Result<Observed<Runner>> {
++        Ok(match &opened.host {
++            TerminalHost::Tmux(_) => match self.observe_pane(opened)? {
++                Observed::Present(pane) => Observed::Present(Runner::Tmux(pane)),
++                Observed::Gone { cause } => Observed::Gone { cause },
++                Observed::Unobservable { cause } => Observed::Unobservable { cause },
++            },
++            TerminalHost::Herdr { herdr } => {
++                let runner = Runner::Herdr(herdr.clone());
++                match self.runner_pid(&runner)? {
++                    Reading::Live(_) => Observed::Present(runner),
++                    Reading::Gone => Observed::Gone {
++                        cause: "hc-program-ended",
++                    },
++                    Reading::Unreadable { cause } => Observed::Unobservable { cause },
++                }
++            }
++        })
++    }
++
++    pub(super) fn runner_pid(&mut self, runner: &Runner) -> Result<Reading<u32>> {
++        let herdr = match runner {
++            Runner::Tmux(pane) => return self.pane_pid(pane),
++            Runner::Herdr(herdr) => herdr,
++        };
++        Ok(match herdr.terminal.managed_live(&herdr.original) {
++            Ok(true) => Reading::Live(herdr.original.pid),
++            Ok(false) => match self.read_managed_retirement(herdr)? {
++                Ok(host::HerdrRetirement::Standing) => Reading::Unreadable {
++                    cause: "hc-program-mismatch",
++                },
++                Ok(_) => Reading::Gone,
++                Err(cause) => Reading::Unreadable { cause },
++            },
++            Err(error) => Reading::Unreadable { cause: error.key() },
++        })
++    }
++
++    fn read_managed_retirement(
++        &mut self,
++        herdr: &HerdrOpened,
++    ) -> Result<std::result::Result<host::HerdrRetirement, &'static str>> {
++        let disposition = match herdr.terminal.original_retirement(&herdr.original) {
++            Ok(disposition) => disposition,
++            Err(error) => return Ok(Err(error.key())),
++        };
++        if !matches!(disposition, host::HerdrRetirement::Standing) {
++            self.discharge(Discharge::HerdrProgram {
++                opened: herdr.clone(),
++                disposition: disposition.word(),
++            })?;
++        }
++        Ok(Ok(disposition))
++    }
++
++    /// Stop only kernel identities this managed opening owns. The Herdr
++    /// address itself has no compare-and-stop command.
++    pub(crate) fn stop_managed_runner(
++        &mut self,
++        herdr: &HerdrOpened,
++        identity: Option<&Identity>,
++        owns: &dyn Fn(&str) -> bool,
++    ) -> Result<&'static str> {
++        let pending = match self.read_managed_retirement(herdr)? {
++            Ok(host::HerdrRetirement::Standing) => true,
++            Ok(_) => false,
++            Err(cause) => return Ok(cause),
++        };
++        if !pending {
++            if let Some(identity) = identity {
++                self.read_process(identity)?;
++            }
++            return Ok("gone");
++        }
++        if !self.obligations.stands(&Obligation::HerdrProgram {
++            opened: herdr.clone(),
++        }) {
++            return Ok("hc-terminal-not-standing");
++        }
++        if let Some(foreground) = identity
++            && let Some(token) = self.standing_process(foreground)
++        {
++            match process::still_runs(foreground) {
++                Reading::Live(_) => {
++                    let binding = host::HerdrController {
++                        terminal: herdr.terminal.clone(),
++                        original: herdr.original.clone(),
++                        foreground: foreground.clone(),
++                    };
++                    if let Err(error) = binding.require_retirement_target() {
++                        return Ok(error.key());
++                    }
++                    match self.stop_process(token, owns)?.answer() {
++                        Stop::Stopped { .. } | Stop::AlreadyGone => {}
++                        Stop::IdentityStale => return Ok("identity-stale"),
++                        Stop::Timeout { .. } => return Ok("identity-timeout"),
++                        Stop::Unreadable { .. } => return Ok("identity-unreadable"),
++                    }
++                }
++                Reading::Gone => {
++                    self.read_process(foreground)?;
++                }
++                Reading::Unreadable { cause } => return Ok(cause),
++            }
++        }
++        match herdr.terminal.managed_live(&herdr.original) {
++            Ok(false) => {}
++            Ok(true) => {
++                self.add(Obligation::Process(herdr.original.clone()))?;
++                let Some(token) = self.standing_process(&herdr.original) else {
++                    return Ok("hc-original-not-standing");
++                };
++                match self.stop_process(token, &|_| false)?.answer() {
++                    Stop::Stopped { .. } | Stop::AlreadyGone => {}
++                    Stop::IdentityStale => return Ok("identity-stale"),
++                    Stop::Timeout { .. } => return Ok("identity-timeout"),
++                    Stop::Unreadable { .. } => return Ok("identity-unreadable"),
++                }
++            }
++            Err(error) => return Ok(error.key()),
++        }
++        Ok(match self.read_managed_retirement(herdr)? {
++            Ok(disposition) => disposition.word(),
++            Err(cause) => cause,
++        })
++    }
++
+     /// The recorded phase pane as it reads on its own server; one gone, or
+     /// its server with it, discharges the recorded pane by that read.
+     pub fn observe_pane(&mut self, opened: &OpenedPane) -> Result<Observed<Pane>> {
++        let Some(opened) = opened.tmux() else {
++            return Ok(Observed::Unobservable {
++                cause: "opening-host-mismatch",
++            });
++        };
+         let observed = observe_pane(opened);
+         if let Observed::Gone { .. } = &observed {
+             self.discharge(Discharge::Pane {
+@@ -1276,18 +1465,28 @@ impl Operation<'_> {
+         owns: &dyn Fn(&str) -> bool,
+         recorded: Option<&Identity>,
+     ) -> Result<Reading<(Foreground, State, String)>> {
+-        let pid = match self.pane_pid(pane)? {
++        self.read_runner_screen(&Runner::Tmux(pane.clone()), harness, owns, recorded)
++    }
++
++    pub(crate) fn read_runner_screen(
++        &mut self,
++        runner: &Runner,
++        harness: Harness,
++        owns: &dyn Fn(&str) -> bool,
++        recorded: Option<&Identity>,
++    ) -> Result<Reading<(Foreground, State, String)>> {
++        let pid = match self.runner_pid(runner)? {
+             Reading::Live(pid) => pid,
+             Reading::Gone => return Ok(Reading::Gone),
+             Reading::Unreadable { cause } => return Ok(Reading::Unreadable { cause }),
+         };
+         let foreground = self.foreground_of(pid, owns, recorded)?;
+-        let (screen, foreground) = match host::capture(pane) {
++        let (screen, foreground) = match runner.capture() {
+             Ok(screen) if foreground.harness.is_none() => (screen, foreground),
+             capture => {
+                 // The pane can vanish during capture, or a shell can take
+                 // over and draw a prompt that looks like the composer.
+-                let after_pid = match self.pane_pid(pane)? {
++                let after_pid = match self.runner_pid(runner)? {
+                     Reading::Live(pid) => pid,
+                     Reading::Gone => return Ok(Reading::Gone),
+                     Reading::Unreadable { cause } => return Ok(Reading::Unreadable { cause }),
+@@ -1387,6 +1586,9 @@ impl Operation<'_> {
+     /// the controller record that still names it as the next recovery's
+     /// session anchor.
+     pub(crate) fn return_recovery_pane(&mut self, overseer: &Overseer) -> Result<()> {
++        if let Some(binding) = overseer.herdr()? {
++            let _ = self.read_herdr_retirement(&binding)?;
++        }
+         if let Some(key) = self.overseer_pane_key(overseer) {
+             self.discharge(Discharge::Pane {
+                 pane: key,
+@@ -1403,6 +1605,17 @@ impl Operation<'_> {
+     /// socket, or none with the recorded server's process gone, proves the
+     /// window gone with its server, discharged by that read.
+     pub fn close_overseer_window(&mut self, overseer: &Overseer) -> Result<WindowClose> {
++        if let Some(binding) = overseer.herdr()? {
++            return Ok(match self.read_herdr_retirement(&binding)? {
++                Ok(host::HerdrRetirement::Standing) => WindowClose::Unobservable {
++                    cause: "hc-foreground-live",
++                },
++                Ok(disposition) => WindowClose::Herdr {
++                    disposition: disposition.word(),
++                },
++                Err(cause) => WindowClose::Unobservable { cause },
++            });
++        }
+         let Some(key) = self.overseer_pane_key(overseer) else {
+             return Ok(WindowClose::Unrecorded);
+         };
+@@ -1772,6 +1985,53 @@ impl Operation<'_> {
+         })
+     }
+ 
++    pub(crate) fn deliver_runner(
++        &mut self,
++        runner: &Runner,
++        identity: Option<&Identity>,
++        text: &str,
++        delivering: Phase,
++    ) -> Result<Delivery> {
++        let herdr = match runner {
++            Runner::Tmux(pane) => {
++                return match self.standing_pane(pane.clone()) {
++                    Ok(token) => self.deliver(&token, text, delivering),
++                    Err(_) => Ok(Delivery::Unsent(Error::refused("pane-not-standing", &[]))),
++                };
++            }
++            Runner::Herdr(herdr) => herdr,
++        };
++        let Some(identity) = identity.filter(|id| self.standing_process(id).is_some()) else {
++            return Ok(Delivery::Unsent(Error::refused(
++                "hc-foreground-not-standing",
++                &[],
++            )));
++        };
++        let binding = host::HerdrController {
++            terminal: herdr.terminal.clone(),
++            original: herdr.original.clone(),
++            foreground: identity.clone(),
++        };
++        if !self.obligations.stands(&Obligation::HerdrProgram {
++            opened: herdr.clone(),
++        }) {
++            return Ok(Delivery::Unsent(Error::refused(
++                "hc-terminal-not-standing",
++                &[],
++            )));
++        }
++        if let Err(error) = binding.require_retirement_target() {
++            return Ok(Delivery::Unsent(error));
++        }
++        self.record_phase(delivering)?;
++        Ok(
++            match herdr.terminal.send(&herdr.original, identity, true, text) {
++                Ok(()) => Delivery::Pasted,
++                Err(error) => Delivery::Unanswered(error),
++            },
++        )
++    }
++
+     /// The user turns the session file `file` records.
+     pub fn user_turns(&self, harness: Harness, file: &Path) -> Result<u64> {
+         Ok(session::user_turns(harness, file)? as u64)
+diff --git a/skills/agent-runtime/runtime/src/effects/job.rs b/skills/agent-runtime/runtime/src/effects/job.rs
+index 8b0fac2..3011f74 100644
+--- a/skills/agent-runtime/runtime/src/effects/job.rs
++++ b/skills/agent-runtime/runtime/src/effects/job.rs
+@@ -1315,6 +1315,8 @@ impl Operation<'_> {
+                 | Obligation::Pane { .. }
+                 | Obligation::PaneUnaddressed { .. }
+                 | Obligation::Window { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::HerdrTerminal { .. }
+                 | Obligation::Receipt => continue,
+             };
+@@ -1381,6 +1383,8 @@ impl Operation<'_> {
+                 | Obligation::Pane { .. }
+                 | Obligation::PaneUnaddressed { .. }
+                 | Obligation::Window { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::HerdrTerminal { .. }
+                 | Obligation::Receipt => {}
+             }
+@@ -1430,6 +1434,8 @@ fn watch_job_of(job: &Obligation) -> WatchJob {
+         | Obligation::Pane { .. }
+         | Obligation::PaneUnaddressed { .. }
+         | Obligation::Window { .. }
++        | Obligation::HerdrOpen { .. }
++        | Obligation::HerdrProgram { .. }
+         | Obligation::HerdrTerminal { .. }
+         | Obligation::Receipt => WatchJob {
+             runner: "unread".to_owned(),
+diff --git a/skills/agent-runtime/runtime/src/effects/mod.rs b/skills/agent-runtime/runtime/src/effects/mod.rs
+index 587cd6d..5b67854 100644
+--- a/skills/agent-runtime/runtime/src/effects/mod.rs
++++ b/skills/agent-runtime/runtime/src/effects/mod.rs
+@@ -80,6 +80,7 @@ pub use crate::observe::{ProcessReading, State};
+ pub use crate::process::{Identity, Stop};
+ pub use crate::reading::Reading;
+ pub use host::Recorded;
++pub(crate) use host::Runner;
+ pub use host::{
+     Binding, Delivery, Foreground, ProcessRead, Proof, SessionFloor, WindowClose, adopt_controller,
+     default_home, fixed_file, fixed_id_file, heal_controller, owner,
+@@ -94,7 +95,7 @@ pub use window::{
+     OpenRefusal, Polled, Recovered, TurnConfirm, close_idle_shell, opening_observation,
+ };
+ 
+-use obligations::{Discharge, Obligations, PaneRef, Terminal};
++use obligations::{Discharge, Obligations, Terminal, opened_obligation};
+ 
+ use crate::clock::Clock;
+ use crate::controller::Overseer;
+@@ -775,7 +776,7 @@ impl<'a> Operation<'a> {
+         self.publish_handles(
+             published,
+             vec![
+-                PaneRef::of_opened(opened).obligation(),
++                opened_obligation(opened),
+                 Obligation::Process(identity.clone()),
+             ],
+             observation,
+diff --git a/skills/agent-runtime/runtime/src/effects/obligations.rs b/skills/agent-runtime/runtime/src/effects/obligations.rs
+index aa46f63..ba32447 100644
+--- a/skills/agent-runtime/runtime/src/effects/obligations.rs
++++ b/skills/agent-runtime/runtime/src/effects/obligations.rs
+@@ -42,7 +42,7 @@ pub(super) struct PaneRef {
+ }
+ 
+ impl PaneRef {
+-    pub(super) fn of_opened(opened: &OpenedPane) -> PaneRef {
++    pub(super) fn of_opened(opened: &crate::intent::TmuxOpened) -> PaneRef {
+         PaneRef {
+             pane: opened.pane.clone(),
+             server: opened.server,
+@@ -59,6 +59,15 @@ impl PaneRef {
+     }
+ }
+ 
++pub(super) fn opened_obligation(opened: &OpenedPane) -> Obligation {
++    match &opened.host {
++        crate::intent::TerminalHost::Tmux(tmux) => PaneRef::of_opened(tmux).obligation(),
++        crate::intent::TerminalHost::Herdr { herdr } => Obligation::HerdrProgram {
++            opened: herdr.clone(),
++        },
++    }
++}
++
+ /// The detached job a transfer or a stop was handed to, by the identity its
+ /// launcher's record names.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -190,6 +199,10 @@ pub(super) enum Discharge {
+         binding: crate::host::HerdrController,
+         disposition: &'static str,
+     },
++    HerdrProgram {
++        opened: crate::intent::HerdrOpened,
++        disposition: &'static str,
++    },
+     /// The window possibly opened on the server is gone with the server.
+     Window {
+         server: u64,
+@@ -215,6 +228,9 @@ impl Discharge {
+             Discharge::Process { identity, .. } => Obligation::Process(identity.clone()),
+             Discharge::Pid { pid, .. } => Obligation::Pid { pid: *pid },
+             Discharge::Pane { pane, .. } => pane.obligation(),
++            Discharge::HerdrProgram { opened, .. } => Obligation::HerdrProgram {
++                opened: opened.clone(),
++            },
+             Discharge::HerdrTerminal { binding, .. } => Obligation::HerdrTerminal {
+                 binding: binding.clone(),
+             },
+@@ -317,32 +333,50 @@ impl Obligations {
+     ) -> Obligations {
+         match phase {
+             None | Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) => Obligations::none(),
+-            Some(Phase::Opening { opening }) => match (&opening.pane, opening.asked) {
+-                (None, false) => Obligations::none(),
+-                (None, true) => Obligations::of(
+-                    vec![
+-                        Obligation::Receipt,
+-                        Obligation::Window {
+-                            server: opening.server,
+-                            server_start: opening.server_start,
+-                        },
+-                    ],
+-                    role,
+-                    harness,
+-                ),
+-                (Some(pane), _) => Obligations::of(
+-                    vec![
+-                        Obligation::Receipt,
+-                        PaneRef {
+-                            pane: pane.clone(),
+-                            server: opening.server,
+-                            server_start: Some(opening.server_start),
+-                        }
+-                        .obligation(),
+-                    ],
+-                    role,
+-                    harness,
+-                ),
++            Some(Phase::Opening { opening }) => match &opening.host {
++                crate::intent::TerminalHost::Herdr { herdr } => {
++                    let Some(attempt) = &herdr.asked else {
++                        return Obligations::none();
++                    };
++                    Obligations::of(
++                        vec![
++                            Obligation::Receipt,
++                            Obligation::HerdrOpen {
++                                core: herdr.core.clone(),
++                                attempt: attempt.token.clone(),
++                            },
++                        ],
++                        role,
++                        harness,
++                    )
++                }
++                crate::intent::TerminalHost::Tmux(tmux) => match (&tmux.pane, tmux.asked) {
++                    (None, false) => Obligations::none(),
++                    (None, true) => Obligations::of(
++                        vec![
++                            Obligation::Receipt,
++                            Obligation::Window {
++                                server: tmux.server,
++                                server_start: tmux.server_start,
++                            },
++                        ],
++                        role,
++                        harness,
++                    ),
++                    (Some(pane), _) => Obligations::of(
++                        vec![
++                            Obligation::Receipt,
++                            PaneRef {
++                                pane: pane.clone(),
++                                server: tmux.server,
++                                server_start: Some(tmux.server_start),
++                            }
++                            .obligation(),
++                        ],
++                        role,
++                        harness,
++                    ),
++                },
+             },
+             Some(Phase::IdentityRead { opened, pid, start }) => {
+                 // Written by this runtime from the reader's own `u32`.
+@@ -377,7 +411,7 @@ impl Obligations {
+         role: Role,
+         harness: Option<Harness>,
+     ) -> Obligations {
+-        let mut standing = vec![PaneRef::of_opened(opened).obligation()];
++        let mut standing = vec![opened_obligation(opened)];
+         if let Some(identity) = &opened.identity {
+             standing.push(Obligation::Process(identity.clone()));
+         }
+@@ -546,6 +580,8 @@ impl Obligations {
+             | Obligation::Pid { .. }
+             | Obligation::PaneUnaddressed { .. }
+             | Obligation::Window { .. }
++            | Obligation::HerdrOpen { .. }
++            | Obligation::HerdrProgram { .. }
+             | Obligation::HerdrTerminal { .. }
+             | Obligation::Receipt
+             | Obligation::JobSidecar { .. }
+@@ -586,6 +622,8 @@ impl Obligations {
+                 | Obligation::Pane { .. }
+                 | Obligation::PaneUnaddressed { .. }
+                 | Obligation::Window { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::HerdrTerminal { .. }
+                 | Obligation::Receipt
+                 | Obligation::JobSidecar { .. }
+@@ -605,6 +643,8 @@ impl Obligations {
+             | Obligation::Pane { .. }
+             | Obligation::PaneUnaddressed { .. }
+             | Obligation::Window { .. }
++            | Obligation::HerdrOpen { .. }
++            | Obligation::HerdrProgram { .. }
+             | Obligation::HerdrTerminal { .. }
+             | Obligation::Receipt
+             | Obligation::JobSidecar { .. }
+@@ -645,6 +685,8 @@ impl Obligations {
+                 | Obligation::Pane { .. }
+                 | Obligation::PaneUnaddressed { .. }
+                 | Obligation::Window { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::HerdrTerminal { .. }
+                 | Obligation::Receipt
+                 | Obligation::JobSidecar { .. }
+@@ -665,6 +707,8 @@ impl Obligations {
+             Obligation::Pane { .. }
+             | Obligation::PaneUnaddressed { .. }
+             | Obligation::Window { .. }
++            | Obligation::HerdrOpen { .. }
++            | Obligation::HerdrProgram { .. }
+             | Obligation::HerdrTerminal { .. }
+             | Obligation::Receipt
+             | Obligation::JobSidecar { .. }
+@@ -698,6 +742,8 @@ impl Obligations {
+             | Obligation::Pid { .. }
+             | Obligation::PaneUnaddressed { .. }
+             | Obligation::Window { .. }
++            | Obligation::HerdrOpen { .. }
++            | Obligation::HerdrProgram { .. }
+             | Obligation::HerdrTerminal { .. }
+             | Obligation::Receipt
+             | Obligation::JobSidecar { .. }
+@@ -736,6 +782,8 @@ impl Obligations {
+                 | Obligation::Pid { .. }
+                 | Obligation::PaneUnaddressed { .. }
+                 | Obligation::Window { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::HerdrTerminal { .. }
+                 | Obligation::Receipt
+                 | Obligation::JobSidecar { .. }
+@@ -784,7 +832,8 @@ impl Obligations {
+                 PaneEnd::NotSignalled => Ok("not-signalled".to_owned()),
+                 PaneEnd::ReturnedForRecovery => Ok("returned-for-recovery".to_owned()),
+             },
+-            Discharge::HerdrTerminal { disposition, .. } => Ok(disposition.to_owned()),
++            Discharge::HerdrTerminal { disposition, .. }
++            | Discharge::HerdrProgram { disposition, .. } => Ok(disposition.to_owned()),
+             Discharge::Window { .. } => Ok("server-gone".to_owned()),
+             Discharge::Receipt(end) => match end {
+                 ReceiptEnd::Absent => Ok("receipt-absent".to_owned()),
+@@ -878,6 +927,19 @@ impl Obligations {
+         )
+     }
+ 
++    pub(super) fn herdr_programs(&self) -> Vec<crate::intent::HerdrOpened> {
++        self.record
++            .standing_obligations()
++            .filter_map(|obligation| {
++                if let Obligation::HerdrProgram { opened } = obligation {
++                    Some(opened.clone())
++                } else {
++                    None
++                }
++            })
++            .collect()
++    }
++
+     pub(super) fn herdr_terminals(&self) -> Vec<crate::host::HerdrController> {
+         self.record
+             .standing_obligations()
+@@ -933,6 +995,12 @@ fn observation_value(obligation: &Obligation) -> Value {
+             server,
+             server_start,
+         } => json!({"kind": "window", "server": server, "server_start": server_start}),
++        Obligation::HerdrOpen { core, attempt } => json!({
++            "kind": "herdr-open", "core": core, "attempt": attempt,
++        }),
++        Obligation::HerdrProgram { opened } => json!({
++            "kind": "herdr-program", "opened": opened,
++        }),
+         Obligation::HerdrTerminal { binding } => json!({
+             "kind": "herdr-terminal",
+             "binding": binding,
+@@ -1273,9 +1341,11 @@ mod tests {
+         start: Option<&str>,
+     ) -> LaunchIdentity {
+         LaunchIdentity {
+-            pane: pane.map(str::to_owned),
+-            server,
+-            server_start: None,
++            host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
++                pane: pane.map(str::to_owned),
++                server,
++                server_start: None,
++            }),
+             pid,
+             start: start.map(str::to_owned),
+         }
+@@ -1572,19 +1642,21 @@ mod tests {
+     fn opening(asked: bool, pane: Option<&str>) -> Phase {
+         Phase::Opening {
+             opening: crate::intent::Opening {
+-                server: 4242,
+-                server_start: 1,
+-                server_process_start: None,
+-                socket: String::new(),
++                host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpening {
++                    server: 4242,
++                    server_start: 1,
++                    server_process_start: None,
++                    socket: String::new(),
++                    pane: pane.map(str::to_owned),
++                    adopted: false,
++                    idle_shell: None,
++                    asked,
++                }),
+                 since_ms: 0,
+                 session_rows_at_launch: None,
+                 brief: None,
+                 session_id: None,
+                 baseline: Vec::new(),
+-                pane: pane.map(str::to_owned),
+-                adopted: false,
+-                idle_shell: None,
+-                asked,
+                 home: None,
+                 home_implicit: false,
+                 hosted_mail_root: None,
+diff --git a/skills/agent-runtime/runtime/src/effects/receipt.rs b/skills/agent-runtime/runtime/src/effects/receipt.rs
+index 34761ed..6c09c10 100644
+--- a/skills/agent-runtime/runtime/src/effects/receipt.rs
++++ b/skills/agent-runtime/runtime/src/effects/receipt.rs
+@@ -182,16 +182,7 @@ pub struct HerdrReceipt {
+ 
+ impl HerdrReceipt {
+     pub fn for_record(record: &Path, attempt: &str) -> Result<Self> {
+-        // Env::round_id produces two decimal values. A stored id must not
+-        // let a record select a receipt outside its own directory.
+-        let valid = attempt.split_once('-').is_some_and(|(time, nonce)| {
+-            [time, nonce]
+-                .iter()
+-                .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
+-        });
+-        if !valid {
+-            return Err(crate::Error::refused("receipt-intent-invalid", &[]));
+-        }
++        check_attempt(attempt)?;
+         let path = std::path::absolute(record)
+             .map_err(|e| crate::Error::io("resolve-receipt", record, e))?;
+         let dir = path
+@@ -203,6 +194,17 @@ impl HerdrReceipt {
+         })
+     }
+ 
++    /// The journal already owns the receipt path and its cleanup. The
++    /// reserved token is still what the guard passes to the original.
++    pub(super) fn for_operation(path: &Path, attempt: &str) -> Result<Self> {
++        check_attempt(attempt)?;
++        Ok(Self {
++            path: std::path::absolute(path)
++                .map_err(|e| crate::Error::io("resolve-receipt", path, e))?,
++            attempt: attempt.to_owned(),
++        })
++    }
++
+     pub fn argv(&self, argv: [String; 3]) -> Result<Vec<String>> {
+         let path = self
+             .path
+@@ -263,6 +265,21 @@ impl HerdrReceipt {
+     }
+ }
+ 
++fn check_attempt(attempt: &str) -> Result<()> {
++    // Env::round_id produces two decimal values. Other tokens cannot name
++    // a receipt or be interpolated into a receipt's JSON.
++    let valid = attempt.split_once('-').is_some_and(|(time, nonce)| {
++        [time, nonce]
++            .iter()
++            .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
++    });
++    if valid {
++        Ok(())
++    } else {
++        Err(crate::Error::refused("receipt-intent-invalid", &[]))
++    }
++}
++
+ /// Remove the receipt and its launch file once its intent is closed. Best
+ /// effort: a file nothing will read again is not a reason to refuse the
+ /// recorded outcome, and a file already gone is the wanted state.
+diff --git a/skills/agent-runtime/runtime/src/effects/window.rs b/skills/agent-runtime/runtime/src/effects/window.rs
+index 188d412..81ad403 100644
+--- a/skills/agent-runtime/runtime/src/effects/window.rs
++++ b/skills/agent-runtime/runtime/src/effects/window.rs
+@@ -16,11 +16,14 @@ use crate::process::{self, Identity};
+ use crate::reading::Reading;
+ use serde_json::{Value, json};
+ 
+-use super::host::{Foreground, Observed, Recorded, SessionFloor, unanswering};
++use super::host::{Foreground, Observed, Recorded, Runner, SessionFloor, unanswering};
+ use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ReceiptEnd};
+ use super::{Close, Operation, POLL, Pane, Server, Target, receipt};
+ use crate::error::Result;
+-use crate::intent::{Obligation, Opening, Phase, Role};
++use crate::intent::{
++    HerdrAttempt, HerdrOpened, HerdrOpening, Obligation, OpenedPane, Opening, Phase, Role,
++    TerminalHost, TmuxOpening,
++};
+ use crate::session::{self, BriefProgress};
+ use crate::stop::Kind;
+ 
+@@ -85,10 +88,15 @@ pub enum TurnConfirm {
+ const RESUBMIT_GAP: Duration = Duration::from_secs(2);
+ const RESUBMITS: u32 = 5;
+ 
+-fn retry_brief_submit(pane: &Pane, presses: &mut u32, submit_error: &mut Option<Value>) {
+-    // Charge the attempt if tmux cannot confirm its send.
++fn retry_brief_submit(
++    terminal: &Runner,
++    identity: Option<&Identity>,
++    presses: &mut u32,
++    submit_error: &mut Option<Value>,
++) {
++    // Charge the attempt if the host cannot confirm its send.
+     *presses += 1;
+-    if let Err(e) = host::send_key(pane, "Enter") {
++    if let Err(e) = terminal.press_enter(identity) {
+         *submit_error = Some(json!(crate::protocol::Refusal::from(&e)));
+     }
+ }
+@@ -99,7 +107,10 @@ struct BriefDeadline {
+ }
+ 
+ enum BriefWait<'a> {
+-    Poll(Option<Duration>),
++    Poll {
++        answer: Option<Duration>,
++        runner: Option<&'a Identity>,
++    },
+     Observe {
+         answer: Duration,
+         previous: Option<&'a Value>,
+@@ -126,6 +137,9 @@ pub enum Recovered {
+         identity: Identity,
+         registered: Value,
+     },
++    /// The guarded Herdr opening resolved to the exact terminal and its
++    /// original program. The phase now owns the terminal by that proof.
++    Herdr { opened: Box<OpenedPane> },
+     /// Nothing settled: the intent stays open with `note` and, where one
+     /// names the reading, `cause`; the next reconcile reads again.
+     Pending {
+@@ -256,16 +270,58 @@ impl Operation<'_> {
+         home: Option<&Path>,
+         home_implicit: bool,
+     ) -> std::result::Result<Opening, crate::Error> {
++        let server_process_start = self.server_process_start(server)?;
++        Ok(self.launch_opening(
++            TerminalHost::Tmux(TmuxOpening {
++                server: server.pid as u64,
++                server_start: server.start,
++                server_process_start: Some(server_process_start),
++                socket: server.socket.display().to_string(),
++                pane: None,
++                adopted: false,
++                idle_shell: None,
++                asked: false,
++            }),
++            floor,
++            brief,
++            home,
++            home_implicit,
++        ))
++    }
++
++    pub(crate) fn herdr_opening(
++        &self,
++        core: host::HerdrCore,
++        floor: &SessionFloor,
++        brief: Option<&Path>,
++        home: Option<&Path>,
++        home_implicit: bool,
++    ) -> Opening {
++        self.launch_opening(
++            TerminalHost::Herdr {
++                herdr: HerdrOpening { core, asked: None },
++            },
++            floor,
++            brief,
++            home,
++            home_implicit,
++        )
++    }
++
++    fn launch_opening(
++        &self,
++        host: TerminalHost<TmuxOpening, HerdrOpening>,
++        floor: &SessionFloor,
++        brief: Option<&Path>,
++        home: Option<&Path>,
++        home_implicit: bool,
++    ) -> Opening {
+         let (session_id, baseline) = match floor {
+             SessionFloor::Fixed(id) => (Some(id.clone()), Vec::new()),
+             SessionFloor::Baseline(ids) => (None, ids.clone()),
+         };
+-        let server_process_start = self.server_process_start(server)?;
+-        Ok(Opening {
+-            server: server.pid as u64,
+-            server_start: server.start,
+-            server_process_start: Some(server_process_start),
+-            socket: server.socket.display().to_string(),
++        Opening {
++            host,
+             since_ms: self
+                 .clock
+                 .wall()
+@@ -276,14 +332,10 @@ impl Operation<'_> {
+             brief: brief.map(|b| b.display().to_string()),
+             session_id,
+             baseline,
+-            pane: None,
+-            adopted: false,
+-            idle_shell: None,
+-            asked: false,
+             home: home.map(|h| h.display().to_string()),
+             home_implicit,
+             hosted_mail_root: None,
+-        })
++        }
+     }
+ 
+     /// Hold `text` as this intent's brief, `intents/<intent id>.brief`
+@@ -363,6 +415,12 @@ impl Operation<'_> {
+         opening: &Opening,
+         before_line: impl FnOnce(&Pane) -> std::result::Result<(), E>,
+     ) -> Result<std::result::Result<Pane, OpenRefusal<E>>> {
++        let Some(tmux) = opening.tmux() else {
++            return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
++                "opening-host-mismatch",
++                &[],
++            ))));
++        };
+         let receipt_path = self.receipt_path();
+         self.write()?;
+         let line = match receipt::arm(&receipt_path)
+@@ -371,14 +429,14 @@ impl Operation<'_> {
+             Ok(line) => line,
+             Err(e) => return Ok(Err(OpenRefusal::Refused(e))),
+         };
+-        let asked = Opening {
++        let asked = crate::intent::TmuxOpening {
+             asked: true,
+-            ..opening.clone()
++            ..tmux.clone()
+         };
+         let role = self.principal_role();
+         self.obligations
+             .add(Obligation::Receipt, role, self.harness);
+-        let at = (opening.server, opening.server_start);
++        let at = (tmux.server, tmux.server_start);
+         let acquired = self.acquire_window(
+             server,
+             session,
+@@ -387,12 +445,12 @@ impl Operation<'_> {
+             at,
+             |operation, pane| {
+                 operation.record_phase(Phase::Opening {
+-                    opening: match pane {
+-                        Some(pane) => Opening {
+-                            pane: Some(pane.to_owned()),
++                    opening: Opening {
++                        host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpening {
++                            pane: pane.map(str::to_owned),
+                             ..asked.clone()
+-                        },
+-                        None => asked.clone(),
++                        }),
++                        ..opening.clone()
+                     },
+                 })
+             },
+@@ -425,6 +483,180 @@ impl Operation<'_> {
+         Ok(Err(refusal))
+     }
+ 
++    /// Open a managed terminal under the journal's exclusive reservation.
++    /// A lost response leaves the same attempt for recovery.
++    pub(crate) fn open_herdr(
++        &mut self,
++        opening: &Opening,
++        command: &LaunchCommand,
++    ) -> Result<std::result::Result<OpenedPane, OpenRefusal>> {
++        let TerminalHost::Herdr { herdr } = &opening.host else {
++            return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
++                "opening-host-mismatch",
++                &[],
++            ))));
++        };
++        if herdr.asked.is_some()
++            || !matches!(&self.phase, Some(Phase::Opening { opening: saved }) if saved == opening)
++        {
++            return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
++                "hc-opening-reserved",
++                &[],
++            ))));
++        }
++
++        let token = crate::journal::Env::system()?.round_id();
++        let receipt = receipt::HerdrReceipt::for_operation(&self.receipt_path(), &token)?;
++        let argv = receipt.argv(command.herdr_argv(herdr.core.id()))?;
++        let core = &herdr.core;
++        let mut asked = HerdrAttempt {
++            token,
++            acknowledged: None,
++        };
++        let mut reserved = false;
++        let mut reservation_failed = false;
++        let persist = |op: &mut Self, asked: HerdrAttempt| {
++            op.record_phase(Phase::Opening {
++                opening: Opening {
++                    host: TerminalHost::Herdr {
++                        herdr: HerdrOpening {
++                            core: core.clone(),
++                            asked: Some(asked),
++                        },
++                    },
++                    ..opening.clone()
++                },
++            })
++        };
++        let result = core.run_guarded(&command.cwd, &argv, || {
++            self.write()?;
++            receipt.arm()?;
++            let role = self.principal_role();
++            self.obligations
++                .add(Obligation::Receipt, role, self.harness);
++            self.obligations.add(
++                Obligation::HerdrOpen {
++                    core: core.clone(),
++                    attempt: asked.token.clone(),
++                },
++                role,
++                self.harness,
++            );
++            let saved = persist(self, asked.clone());
++            reservation_failed = saved.is_err();
++            saved?;
++            reserved = true;
++            Ok(())
++        });
++        let terminal = match result {
++            Ok(terminal) => terminal,
++            Err(error) if reservation_failed => return Err(error),
++            Err(refusal) if reserved => return Ok(Err(OpenRefusal::Unanswered { refusal })),
++            Err(refusal) => return Ok(Err(OpenRefusal::Refused(refusal))),
++        };
++        asked.acknowledged = Some(terminal.address);
++        persist(self, asked.clone())?;
++        let deadline = self.verify_deadline()?;
++        let exact = loop {
++            match self.read_herdr_opening(core, &receipt, &asked) {
++                Ok(Some(opened)) => break opened,
++                Ok(None) if self.now() < deadline => self.clock.sleep(POLL),
++                Ok(None) => {
++                    return Ok(Err(OpenRefusal::Unanswered {
++                        refusal: crate::Error::refused("receipt-missing", &[]),
++                    }));
++                }
++                Err(refusal) => return Ok(Err(OpenRefusal::Unanswered { refusal })),
++            }
++        };
++        Ok(Ok(self.record_herdr_opening(opening, core, &asked, exact)?))
++    }
++
++    fn read_herdr_opening(
++        &self,
++        core: &host::HerdrCore,
++        receipt: &receipt::HerdrReceipt,
++        asked: &HerdrAttempt,
++    ) -> Result<Option<HerdrOpened>> {
++        let key = Obligation::HerdrOpen {
++            core: core.clone(),
++            attempt: asked.token.clone(),
++        };
++        if !self.obligations.stands(&key) {
++            return Err(crate::Error::refused("hc-opening-unowned", &[]));
++        }
++        let acknowledged = asked
++            .acknowledged
++            .as_ref()
++            .map(|address| host::HerdrTerminal {
++                core: core.clone(),
++                address: address.clone(),
++            });
++        Ok(receipt
++            .read_opened(core, acknowledged.as_ref())?
++            .map(|(terminal, original)| HerdrOpened { terminal, original }))
++    }
++
++    fn record_herdr_opening(
++        &mut self,
++        opening: &Opening,
++        core: &host::HerdrCore,
++        asked: &HerdrAttempt,
++        exact: HerdrOpened,
++    ) -> Result<OpenedPane> {
++        let role = self.principal_role();
++        self.obligations.replace(
++            &Obligation::HerdrOpen {
++                core: core.clone(),
++                attempt: asked.token.clone(),
++            },
++            "terminal-receipted",
++            Obligation::HerdrProgram {
++                opened: exact.clone(),
++            },
++            role,
++            self.harness,
++        );
++        self.obligations
++            .discharge(Discharge::Receipt(ReceiptEnd::Read));
++        let opened = opening.opened(TerminalHost::Herdr { herdr: exact }, None);
++        self.record_phase(Phase::WindowOpened {
++            opened: opened.clone(),
++        })?;
++        Ok(opened)
++    }
++
++    fn recover_herdr_opening(
++        &mut self,
++        opening: &Opening,
++        herdr: &HerdrOpening,
++    ) -> Result<Recovered> {
++        let Some(asked) = &herdr.asked else {
++            return Ok(recovered_failed("nothing-opened", None, &self.obligations));
++        };
++        let receipt = receipt::HerdrReceipt::for_operation(&self.receipt_path(), &asked.token)?;
++        Ok(
++            match self.read_herdr_opening(&herdr.core, &receipt, asked) {
++                Ok(Some(exact)) => Recovered::Herdr {
++                    opened: Box::new(self.record_herdr_opening(
++                        opening,
++                        &herdr.core,
++                        asked,
++                        exact,
++                    )?),
++                },
++                Ok(None) => Recovered::Pending {
++                    note: "receipt-pending",
++                    cause: Some("receipt-missing".to_owned()),
++                },
++                Err(error) => Recovered::Pending {
++                    note: "receipt-unread",
++                    cause: Some(error.key().to_owned()),
++                },
++            },
++        )
++    }
++
+     /// The window acquisition both openers share, under the principal role:
+     /// a window possibly opened on the server keyed `at` (its pid and tmux
+     /// start) is recorded and made durable by `persist` before `new-window`
+@@ -613,13 +845,24 @@ impl Operation<'_> {
+         recorded: Option<&Identity>,
+         accept: &dyn Fn(&State) -> bool,
+     ) -> Result<Polled> {
+-        let deadline = self.now() + self.run.settings.verify.get()?;
+-        self.await_state_until(pane, harness, owns, recorded, accept, deadline)
++        self.await_runner_state(&Runner::Tmux(pane.clone()), harness, owns, recorded, accept)
++    }
++
++    pub(crate) fn await_runner_state(
++        &mut self,
++        terminal: &Runner,
++        harness: Harness,
++        owns: &dyn Fn(&str) -> bool,
++        recorded: Option<&Identity>,
++        accept: &dyn Fn(&State) -> bool,
++    ) -> Result<Polled> {
++        let deadline = self.verify_deadline()?;
++        self.await_state_until(terminal, harness, owns, recorded, accept, deadline)
+     }
+ 
+     fn await_state_until(
+         &mut self,
+-        pane: &Pane,
++        terminal: &Runner,
+         harness: Harness,
+         owns: &dyn Fn(&str) -> bool,
+         recorded: Option<&Identity>,
+@@ -627,7 +870,7 @@ impl Operation<'_> {
+         deadline: Instant,
+     ) -> Result<Polled> {
+         loop {
+-            let polled = match self.read_pane_screen(pane, harness, owns, recorded)? {
++            let polled = match self.read_runner_screen(terminal, harness, owns, recorded)? {
+                 Reading::Gone => return Ok(Polled::Gone),
+                 Reading::Live((Foreground { reading, harness }, state, screen)) => match harness {
+                     Some(identity) if accept(&state) => return Ok(Polled::Ready { identity }),
+@@ -652,9 +895,9 @@ impl Operation<'_> {
+     /// deadline. Without one, read the screen only at the deadline when no
+     /// harness holds the pane, to report what it showed. With `recorded`,
+     /// only that identity can hold the pane as the harness.
+-    pub fn await_held(
++    pub(crate) fn await_held(
+         &mut self,
+-        pane: &Pane,
++        terminal: &Runner,
+         harness: Harness,
+         owns: &dyn Fn(&str) -> bool,
+         recorded: Option<&Identity>,
+@@ -663,7 +906,7 @@ impl Operation<'_> {
+     ) -> Result<Polled> {
+         if let Some(holds) = holds {
+             return self.await_state_until(
+-                pane,
++                terminal,
+                 harness,
+                 owns,
+                 recorded,
+@@ -673,7 +916,7 @@ impl Operation<'_> {
+         }
+         loop {
+             let at_bound = self.now() >= deadline;
+-            let pid = match self.pane_pid(pane)? {
++            let pid = match self.runner_pid(terminal)? {
+                 Reading::Live(pid) => pid,
+                 Reading::Gone => return Ok(Polled::Gone),
+                 Reading::Unreadable { cause } if at_bound => {
+@@ -691,7 +934,7 @@ impl Operation<'_> {
+             match held {
+                 Some(identity) => return Ok(Polled::Ready { identity }),
+                 None if at_bound => {
+-                    return Ok(match host::capture(pane) {
++                    return Ok(match terminal.capture() {
+                         Ok(screen) => Polled::Pending {
+                             identity: None,
+                             state: observe::judge(&screen, harness, &reading, None),
+@@ -718,19 +961,19 @@ impl Operation<'_> {
+     pub(crate) fn await_delivered_turn(
+         &mut self,
+         harness: Harness,
+-        pane: &Pane,
++        (terminal, runner): (&Runner, Option<&Identity>),
+         file: &Path,
+         turns_before: u64,
+         brief: &str,
+-        answer_wait: Option<Duration>,
++        answer: Option<Duration>,
+     ) -> Result<TurnConfirm> {
+         self.check_brief(
+             harness,
+-            pane,
++            terminal,
+             file,
+             turns_before,
+             brief,
+-            BriefWait::Poll(answer_wait),
++            BriefWait::Poll { answer, runner },
+         )
+     }
+ 
+@@ -740,7 +983,7 @@ impl Operation<'_> {
+     pub(crate) fn observe_delivered_turn(
+         &mut self,
+         harness: Harness,
+-        pane: &Pane,
++        terminal: &Runner,
+         file: &Path,
+         turns_before: u64,
+         brief: &str,
+@@ -750,7 +993,7 @@ impl Operation<'_> {
+     ) -> Result<TurnConfirm> {
+         self.check_brief(
+             harness,
+-            pane,
++            terminal,
+             file,
+             turns_before,
+             brief,
+@@ -765,15 +1008,15 @@ impl Operation<'_> {
+     fn check_brief(
+         &mut self,
+         harness: Harness,
+-        pane: &Pane,
++        terminal: &Runner,
+         file: &Path,
+         turns_before: u64,
+         brief: &str,
+         wait: BriefWait<'_>,
+     ) -> Result<TurnConfirm> {
+-        let answer_wait = match wait {
+-            BriefWait::Poll(answer) => answer,
+-            BriefWait::Observe { answer, .. } => Some(answer),
++        let (answer_wait, identity) = match wait {
++            BriefWait::Poll { answer, runner } => (answer, runner),
++            BriefWait::Observe { answer, runner, .. } => (Some(answer), runner.map(|(id, _)| id)),
+         };
+         let verify = self.run.settings.verify.get()?;
+         let mut deadline = BriefDeadline {
+@@ -813,7 +1056,8 @@ impl Operation<'_> {
+                     let row = crate::rows::failure_row(harness, failure);
+                     let kind = match crate::rows::stop_of(&row) {
+                         wall @ Some(Kind::Auth | Kind::Usage) => wall,
+-                        other => host::capture(pane)
++                        other => terminal
++                            .capture()
+                             .ok()
+                             .and_then(|screen| observe::pane_wall(&screen, harness))
+                             .map(|(kind, _)| Kind::from(kind))
+@@ -829,7 +1073,7 @@ impl Operation<'_> {
+                 }
+                 BriefProgress::Delivered | BriefProgress::Missing => {}
+             }
+-            let pane_pid = match self.pane_pid(pane)? {
++            let pane_pid = match self.runner_pid(terminal)? {
+                 Reading::Live(pid) => pid,
+                 Reading::Gone => return Ok(TurnConfirm::PaneGone),
+                 Reading::Unreadable { cause } => {
+@@ -845,7 +1089,7 @@ impl Operation<'_> {
+                 None
+             };
+             let observed_limit = match wait {
+-                BriefWait::Poll(_) => None,
++                BriefWait::Poll { .. } => None,
+                 BriefWait::Observe {
+                     answer, previous, ..
+                 } => {
+@@ -865,7 +1109,7 @@ impl Operation<'_> {
+                 |(wall_ms, until, _)| wall_ms >= until,
+             );
+             let screen = (observed_limit.is_some() || now >= next_look || at_bound)
+-                .then(|| host::capture(pane));
++                .then(|| terminal.capture());
+             if answer_wait.is_some()
+                 && let Some((kind, _)) = screen
+                     .as_ref()
+@@ -915,7 +1159,7 @@ impl Operation<'_> {
+                         let send_at = wall_ms();
+                         at_bound = send_at >= until;
+                         if !at_bound {
+-                            retry_brief_submit(pane, &mut presses, &mut submit_error);
++                            retry_brief_submit(terminal, identity, &mut presses, &mut submit_error);
+                             next_press = send_at.saturating_add(gap_ms);
+                         }
+                     }
+@@ -943,7 +1187,7 @@ impl Operation<'_> {
+                     && retry_due
+                     && self.now() < deadline.delivery
+                 {
+-                    retry_brief_submit(pane, &mut presses, &mut submit_error);
++                    retry_brief_submit(terminal, identity, &mut presses, &mut submit_error);
+                 }
+             }
+             if at_bound {
+@@ -988,15 +1232,19 @@ impl Operation<'_> {
+     /// `window-opened` under the recovered identity before the caller goes
+     /// on.
+     pub fn recover_opening(&mut self, opening: &Opening) -> Result<Recovered> {
+-        let server = match host::recorded_server(Path::new(&opening.socket), opening.server) {
++        let tmux = match &opening.host {
++            TerminalHost::Tmux(tmux) => tmux,
++            TerminalHost::Herdr { herdr } => return self.recover_herdr_opening(opening, herdr),
++        };
++        let server = match host::recorded_server(Path::new(&tmux.socket), tmux.server) {
+             Ok(server) => server,
+             Err(e) => {
+                 return match unanswering(
+-                    opening.server,
+-                    opening.server_process_start.as_deref(),
++                    tmux.server,
++                    tmux.server_process_start.as_deref(),
+                     Some(&e),
+                 ) {
+-                    Observed::Gone { cause } => self.server_gone(opening, cause),
++                    Observed::Gone { cause } => self.server_gone(tmux, cause),
+                     Observed::Unobservable { cause } => Ok(Recovered::Pending {
+                         note: "pane-unobservable",
+                         cause: Some(cause.to_owned()),
+@@ -1005,14 +1253,14 @@ impl Operation<'_> {
+                 };
+             }
+         };
+-        if server.pid as u64 != opening.server || server.start != opening.server_start {
+-            return self.server_gone(opening, "server-replaced");
++        if server.pid as u64 != tmux.server || server.start != tmux.server_start {
++            return self.server_gone(tmux, "server-replaced");
+         }
+         let recovered = match receipt::read(&self.receipt_path(), &self.intent_id)? {
+             receipt::Reading::Present(registered) => {
+                 // A receipt naming another pane than the one this effect
+                 // recorded is not this pane's own: held, never adopted.
+-                if opening
++                if tmux
+                     .pane
+                     .as_deref()
+                     .is_some_and(|recorded| recorded != registered.pane)
+@@ -1038,8 +1286,8 @@ impl Operation<'_> {
+                 // stands unregistered on a server that answers, and no pane
+                 // is enumerated to find it, so that obligation
+                 // stands until the operator's own close or the server's end.
+-                let Some(pane_id) = &opening.pane else {
+-                    let recovered = if opening.asked {
++                let Some(pane_id) = &tmux.pane else {
++                    let recovered = if tmux.asked {
+                         Recovered::Pending {
+                             note: "window-unread",
+                             cause: Some("pane-unrecorded".to_owned()),
+@@ -1054,7 +1302,7 @@ impl Operation<'_> {
+                 // is not the effect's own until its receipt names it: past the
+                 // bound the line never ran there, and the shell stands as it
+                 // was.
+-                if opening.adopted {
++                if tmux.adopted {
+                     let recovered = if within_bound(
+                         opening,
+                         self.clock.wall(),
+@@ -1074,8 +1322,8 @@ impl Operation<'_> {
+                 }
+                 let key = PaneRef {
+                     pane: pane_id.clone(),
+-                    server: opening.server,
+-                    server_start: Some(opening.server_start),
++                    server: tmux.server,
++                    server_start: Some(tmux.server_start),
+                 };
+                 match host::pane_fields(&server, pane_id) {
+                     Reading::Live(fields) => {
+@@ -1263,7 +1511,11 @@ impl Operation<'_> {
+     /// the receipt is read first, and a pid it names is read
+     /// through the one identity reader; then what the set
+     /// names on the server is discharged by that read.
+-    fn server_gone(&mut self, opening: &Opening, cause: &'static str) -> Result<Recovered> {
++    fn server_gone(
++        &mut self,
++        tmux: &crate::intent::TmuxOpening,
++        cause: &'static str,
++    ) -> Result<Recovered> {
+         let role = self.principal_role();
+         read_receipt_on_gone_server(
+             &self.receipt_path(),
+@@ -1278,8 +1530,8 @@ impl Operation<'_> {
+                 end: PaneEnd::Gone,
+             }),
+             None => self.obligations.discharge(Discharge::Window {
+-                server: opening.server,
+-                server_start: opening.server_start,
++                server: tmux.server,
++                server_start: tmux.server_start,
+             }),
+         }
+         let recovered = recovered_failed("nothing-opened", Some(cause), &self.obligations);
+@@ -1353,7 +1605,7 @@ mod tests {
+             let holds = |state: &State| matches!(state, State::Asking { .. });
+             let polled = operation
+                 .await_held(
+-                    &pane,
++                    &Runner::Tmux(pane.clone()),
+                     Harness::Claude,
+                     &owns,
+                     None,
+@@ -1760,7 +2012,14 @@ mod tests {
+                 .collect();
+             std::fs::write(&file, rows).unwrap();
+             let answer = operation
+-                .await_delivered_turn(Harness::Claude, &fields.pane, &file, cursor, "brief", None)
++                .await_delivered_turn(
++                    Harness::Claude,
++                    (&Runner::Tmux(fields.pane.clone()), None),
++                    &file,
++                    cursor,
++                    "brief",
++                    None,
++                )
+                 .unwrap();
+             if recorded {
+                 assert!(
+@@ -1778,7 +2037,7 @@ mod tests {
+         let answer = operation
+             .await_delivered_turn(
+                 Harness::Claude,
+-                &fields.pane,
++                (&Runner::Tmux(fields.pane.clone()), None),
+                 &file,
+                 0,
+                 "brief",
+diff --git a/skills/agent-runtime/runtime/src/host/mod.rs b/skills/agent-runtime/runtime/src/host/mod.rs
+index 514a8df..24f5aa6 100644
+--- a/skills/agent-runtime/runtime/src/host/mod.rs
++++ b/skills/agent-runtime/runtime/src/host/mod.rs
+@@ -209,6 +209,7 @@ mod herdr {
+                     json!({
+                         "argv": entry, "cwd": cwd, "keep": true, "no_parent": true,
+                         "no_notify": true, "env": {MANAGED_VAR: "1"},
++                        "labels": {LAUNCH_LABEL: ADOPTED_VALUE},
+                     }),
+                 )?;
+                 Ok(TerminalRef {
+@@ -305,6 +306,68 @@ mod herdr {
+             }
+         }
+ 
++        /// The recorded original still occupies the exact guarded terminal.
++        /// The launch label is durable from the opener's own terminal.run.
++        pub(crate) fn managed_live(&self, original: &Identity) -> Result<bool> {
++            with_connection(Some(&self.core), |rpc, core| {
++                let detail = match self.detail_on(rpc) {
++                    Ok(detail) => detail,
++                    Err(error) if error.key() == "hc-terminal-not-found" => return Ok(false),
++                    Err(error) => return Err(error),
++                };
++                match detail.program(original.pid) {
++                    Program::Exited { .. } | Program::Stopped | Program::Lost => return Ok(false),
++                    Program::Unreadable => {
++                        return Err(Error::refused("hc-program-unreadable", &[]));
++                    }
++                    Program::Live => {}
++                }
++                match process::still_runs(original) {
++                    Reading::Gone => return Ok(false),
++                    Reading::Unreadable { cause } => {
++                        return Err(Error::refused("hc-program-unreadable", &[("cause", cause)]));
++                    }
++                    Reading::Live(_) => {}
++                }
++                guarded_entry(rpc, &core)?;
++                require_label(&detail)?;
++                Ok(true)
++            })
++        }
++
++        pub(crate) fn original_retirement(&self, original: &Identity) -> Result<Retirement> {
++            with_connection(Some(&self.core), |rpc, _| {
++                self.read_original_retirement(rpc, original)
++            })
++        }
++
++        fn read_original_retirement(
++            &self,
++            rpc: &mut Rpc,
++            original: &Identity,
++        ) -> Result<Retirement> {
++            let detail = match self.detail_on(rpc) {
++                Ok(detail) => Some(detail),
++                Err(error) if error.key() == "hc-terminal-not-found" => None,
++                Err(error) => return Err(error),
++            };
++            let program = detail.as_ref().map(|detail| detail.program(original.pid));
++            if matches!(program, Some(Program::Unreadable)) {
++                return Err(Error::refused("hc-program-unreadable", &[]));
++            }
++            if ended(original)? {
++                return Ok(if detail.is_some() {
++                    Retirement::OriginalEnded
++                } else {
++                    Retirement::TerminalAbsent
++                });
++            }
++            if !matches!(program, Some(Program::Live)) {
++                return Err(Error::refused("hc-terminal-disposition-unproven", &[]));
++            }
++            Ok(Retirement::Standing)
++        }
++
+         fn detail_on(&self, rpc: &mut Rpc) -> Result<Detail> {
+             let detail: Detail = rpc.call("terminal.get", json!({"terminal": self.address}))?;
+             if detail.address == self.address {
+@@ -411,17 +474,18 @@ mod herdr {
+         }
+ 
+         pub fn capture(&self) -> Result<String> {
++            with_connection(Some(&self.core), |rpc, _| self.capture_on(rpc))
++        }
++
++        fn capture_on(&self, rpc: &mut Rpc) -> Result<String> {
+             #[derive(Deserialize)]
+             struct Screen {
+                 text: String,
+             }
+             // terminal.read with no history reads the visible screen without
+             // scrolling a full-screen app to reconstruct its history.
+-            with_connection(Some(&self.core), |rpc, _| {
+-                let screen: Screen =
+-                    rpc.call("terminal.read", json!({"terminal": self.address}))?;
+-                Ok(screen.text)
+-            })
++            let screen: Screen = rpc.call("terminal.read", json!({"terminal": self.address}))?;
++            Ok(screen.text)
+         }
+     }
+ 
+@@ -454,38 +518,13 @@ mod herdr {
+         /// original shell and a recovered program are both left in place.
+         pub(crate) fn retirement(&self) -> Result<Retirement> {
+             with_connection(Some(&self.terminal.core), |rpc, _| {
+-                let detail = match self.terminal.detail_on(rpc) {
+-                    Ok(detail) => Some(detail),
+-                    Err(error) if error.key() == "hc-terminal-not-found" => None,
+-                    Err(error) => return Err(error),
+-                };
+-                let gone = |identity: &Identity| match process::still_runs(identity) {
+-                    Reading::Live(_) => Ok(false),
+-                    Reading::Gone => Ok(true),
+-                    Reading::Unreadable { cause } => {
+-                        Err(Error::refused("hc-program-unreadable", &[("cause", cause)]))
+-                    }
+-                };
+-                let program = detail
+-                    .as_ref()
+-                    .map(|detail| detail.program(self.original.pid));
+-                if matches!(program, Some(Program::Unreadable)) {
+-                    return Err(Error::refused("hc-program-unreadable", &[]));
+-                }
+-                if gone(&self.original)? {
+-                    return Ok(if detail.is_some() {
+-                        Retirement::OriginalEnded
+-                    } else {
+-                        Retirement::TerminalAbsent
+-                    });
+-                }
+-                if !matches!(program, Some(Program::Live)) {
+-                    return Err(Error::refused("hc-terminal-disposition-unproven", &[]));
+-                }
+-                if gone(&self.foreground)? {
++                let disposition = self
++                    .terminal
++                    .read_original_retirement(rpc, &self.original)?;
++                if matches!(disposition, Retirement::Standing) && ended(&self.foreground)? {
+                     Ok(Retirement::ForegroundEnded)
+                 } else {
+-                    Ok(Retirement::Standing)
++                    Ok(disposition)
+                 }
+             })
+         }
+@@ -499,6 +538,37 @@ mod herdr {
+             })
+         }
+ 
++        /// Read a controller's screen only while its exact guarded foreground
++        /// holds the recorded terminal. Proved retirement has no screen.
++        pub fn controller_screen(&self) -> Result<Option<String>> {
++            with_connection(Some(&self.terminal.core), |rpc, core| {
++                let disposition = self
++                    .terminal
++                    .read_original_retirement(rpc, &self.original)?;
++                if !matches!(disposition, Retirement::Standing) || ended(&self.foreground)? {
++                    return Ok(None);
++                }
++                guarded_entry(rpc, &core)?;
++                require_label(&self.require_foreground(rpc)?)?;
++                let screen = self.terminal.capture_on(rpc)?;
++                require_label(&self.require_foreground(rpc)?)?;
++                Ok(Some(screen))
++            })
++        }
++
++        /// Bind a confined local hook to the already published foreground.
++        /// The hook may read its process ancestry without reaching the core.
++        pub fn serves_hook(&self, owns: &dyn Fn(&str) -> bool) -> Result<bool> {
++            if ended(&self.foreground)? {
++                return Ok(false);
++            }
++            let served =
++                crate::rows::served_by_here(self.foreground.pid, owns).map_err(|unread| {
++                    Error::refused("hc-hook-ancestry-unread", &[("cause", unread.cause)])
++                })?;
++            Ok(served && !ended(&self.foreground)?)
++        }
++
+         /// Whether the same adopted process still holds this guarded
+         /// terminal. Loss is terminal; an unavailable proof is unread.
+         pub fn live(&self) -> Result<bool> {
+@@ -534,6 +604,16 @@ mod herdr {
+         }
+     }
+ 
++    fn ended(identity: &Identity) -> Result<bool> {
++        match process::still_runs(identity) {
++            Reading::Live(_) => Ok(false),
++            Reading::Gone => Ok(true),
++            Reading::Unreadable { cause } => {
++                Err(Error::refused("hc-program-unreadable", &[("cause", cause)]))
++            }
++        }
++    }
++
+     fn live_identity(reading: Reading<Identity>, gone: &'static str) -> Result<Identity> {
+         match reading {
+             Reading::Live(identity) => Ok(identity),
+diff --git a/skills/agent-runtime/runtime/src/intent.rs b/skills/agent-runtime/runtime/src/intent.rs
+index bf0dfc6..d201e26 100644
+--- a/skills/agent-runtime/runtime/src/intent.rs
++++ b/skills/agent-runtime/runtime/src/intent.rs
+@@ -4,7 +4,7 @@
+ //! opened, the failure notice an intent makes and why a reconcile closed it,
+ //! in the shape the fleet record holds them.
+ 
+-use serde::{Deserialize, Serialize};
++use serde::{Deserialize, Serialize, de::DeserializeOwned};
+ use serde_json::{Map, Value};
+ 
+ use crate::controller::TransferCause;
+@@ -22,21 +22,76 @@ pub const OWNER_LIVE: &str = "owner-live";
+ /// [`OWNER_LIVE`] does.
+ pub const OWNER_UNREAD: &str = "owner-unreadable";
+ 
+-/// A lane's launch identity `{pane, server, server_start, pid, start}`.
+-/// `server_start` keys the pane on the tmux server's pid and start where
+-/// known; a record can carry no server start.
++/// Select a journal host without changing the flat tmux wire shape. Once a
++/// record names Herdr, a malformed identity cannot fall back to tmux.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++#[serde(untagged)]
++pub enum TerminalHost<T, H> {
++    Tmux(T),
++    Herdr { herdr: H },
++}
++
++impl<'de, T: DeserializeOwned, H: DeserializeOwned> Deserialize<'de> for TerminalHost<T, H> {
++    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        let mut fields = Map::<String, Value>::deserialize(deserializer)?;
++        if let Some(herdr) = fields.remove("herdr") {
++            if [
++                "pane",
++                "server",
++                "server_start",
++                "server_process_start",
++                "socket",
++                "idle_shell",
++                "adopted",
++                "asked",
++            ]
++            .iter()
++            .any(|key| fields.contains_key(*key))
++            {
++                return Err(serde::de::Error::custom(
++                    "Herdr identity also names tmux fields",
++                ));
++            }
++            serde_json::from_value(herdr)
++                .map(|herdr| Self::Herdr { herdr })
++                .map_err(serde::de::Error::custom)
++        } else {
++            serde_json::from_value(Value::Object(fields))
++                .map(Self::Tmux)
++                .map_err(serde::de::Error::custom)
++        }
++    }
++}
++
++impl<T, H> TerminalHost<T, H> {
++    pub fn tmux(&self) -> Option<&T> {
++        match self {
++            Self::Tmux(tmux) => Some(tmux),
++            Self::Herdr { .. } => None,
++        }
++    }
++}
++
++/// Published terminal and harness identity. The tmux server start is
++/// optional on records written before it was available.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct LaunchIdentity {
++    #[serde(flatten)]
++    pub host: TerminalHost<TmuxLaunch, HerdrOpened>,
++    #[serde(default)]
++    pub pid: Option<u64>,
++    #[serde(default)]
++    pub start: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct TmuxLaunch {
+     #[serde(default)]
+     pub pane: Option<String>,
+     #[serde(default)]
+     pub server: Option<u64>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub server_start: Option<u64>,
+-    #[serde(default)]
+-    pub pid: Option<u64>,
+-    #[serde(default)]
+-    pub start: Option<String>,
+ }
+ 
+ /// The process that persisted an intent: its pid and start, read through
+@@ -169,11 +224,8 @@ impl EffectOp {
+ /// recorded is never adopted.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct Opening {
+-    pub server: u64,
+-    pub server_start: u64,
+-    #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub server_process_start: Option<String>,
+-    pub socket: String,
++    #[serde(flatten)]
++    pub host: TerminalHost<TmuxOpening, HerdrOpening>,
+     pub since_ms: u64,
+     /// The last line position in the local Claude lane's rows at launch.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -184,6 +236,28 @@ pub struct Opening {
+     pub session_id: Option<String>,
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+     pub baseline: Vec<String>,
++    /// The home the runner's native sessions are read under, as its launch
++    /// prepared it: every reconcile reads the runner there, never a home
++    /// resolved again in its own process.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub home: Option<String>,
++    /// The launch named no home: an accountless Claude launch on its
++    /// implicit default config dir, which a resume repeats.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub home_implicit: bool,
++    /// The provider's worktree from the launch reply, when the client opens
++    /// a local window for a hosted lane.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub hosted_mail_root: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct TmuxOpening {
++    pub server: u64,
++    pub server_start: u64,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub server_process_start: Option<String>,
++    pub socket: String,
+     /// The pane the effect's own `new-window` created, recorded before the
+     /// launch line is typed into it; `None` until then.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -210,32 +284,37 @@ pub struct Opening {
+     /// `asked` names a window possibly opened, and one without it nothing.
+     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+     pub asked: bool,
+-    /// The home the runner's native sessions are read under, as its launch
+-    /// prepared it: every reconcile reads the runner there, never a home
+-    /// resolved again in its own process.
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct HerdrOpening {
++    pub core: crate::host::HerdrCore,
++    /// A committed reservation. Its absence proves this opening was never asked.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub home: Option<String>,
+-    /// The launch named no home: an accountless Claude launch on its
+-    /// implicit default config dir, which a resume repeats.
+-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+-    pub home_implicit: bool,
+-    /// The provider's worktree from the launch reply, when the client opens
+-    /// a local window for a hosted lane.
++    pub asked: Option<HerdrAttempt>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct HerdrAttempt {
++    pub token: String,
++    /// The exact local address from a successful RPC, where one answered.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub hosted_mail_root: Option<String>,
++    pub acknowledged: Option<crate::host::HerdrAddress>,
+ }
+ 
+ impl Opening {
+-    /// The [`OpenedPane`] this opening becomes once its window is found: the
+-    /// recorded server and floor with the pane, and the
+-    /// identity the pane's receipt proved where a reconcile adopted it.
+-    pub fn into_opened(&self, pane: String, identity: Option<Identity>) -> OpenedPane {
++    /// The recorded tmux server and launch metadata, available on tmux openings.
++    pub fn tmux(&self) -> Option<&TmuxOpening> {
++        self.host.tmux()
++    }
++
++    pub fn opened(
++        &self,
++        host: TerminalHost<TmuxOpened, HerdrOpened>,
++        identity: Option<Identity>,
++    ) -> OpenedPane {
+         OpenedPane {
+-            pane,
+-            server: self.server,
+-            server_start: self.server_start,
+-            server_process_start: self.server_process_start.clone(),
+-            socket: self.socket.clone(),
++            host,
+             since_ms: self.since_ms,
+             session_rows_at_launch: self.session_rows_at_launch,
+             brief: self.brief.clone(),
+@@ -244,7 +323,6 @@ impl Opening {
+             identity,
+             home: self.home.clone(),
+             home_implicit: self.home_implicit,
+-            idle_shell: self.idle_shell.clone(),
+             hosted_mail_root: self.hosted_mail_root.clone(),
+         }
+     }
+@@ -259,17 +337,10 @@ impl Opening {
+ /// server process still runs is unobservable.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct OpenedPane {
+-    pub pane: String,
++    #[serde(flatten)]
++    pub host: TerminalHost<TmuxOpened, HerdrOpened>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub hosted_mail_root: Option<String>,
+-    pub server: u64,
+-    pub server_start: u64,
+-    /// The server process's start as the one identity reader records it,
+-    /// read when the window opened, so a socket that stops answering can be
+-    /// told from a server that is gone.
+-    #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub server_process_start: Option<String>,
+-    pub socket: String,
+     /// Milliseconds since the epoch just before the window opened: the
+     /// floor a native session must be created above to be this launch's.
+     pub since_ms: u64,
+@@ -304,12 +375,52 @@ pub struct OpenedPane {
+     /// The launch named no home ([`Opening::home_implicit`]).
+     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+     pub home_implicit: bool,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct TmuxOpened {
++    pub pane: String,
++    pub server: u64,
++    pub server_start: u64,
++    /// The server process's start as the one identity reader records it,
++    /// read when the window opened, so a socket that stops answering can be
++    /// told from a server that is gone.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub server_process_start: Option<String>,
++    pub socket: String,
+     /// The session's idle shell the publication closes
+-    /// ([`Opening::idle_shell`]).
++    /// ([`TmuxOpening::idle_shell`]).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub idle_shell: Option<String>,
+ }
+ 
++impl TmuxOpening {
++    pub fn opened(&self, pane: String) -> TerminalHost<TmuxOpened, HerdrOpened> {
++        TerminalHost::Tmux(TmuxOpened {
++            pane,
++            server: self.server,
++            server_start: self.server_start,
++            server_process_start: self.server_process_start.clone(),
++            socket: self.socket.clone(),
++            idle_shell: self.idle_shell.clone(),
++        })
++    }
++}
++
++/// The exact terminal proved by one managed opening's receipt. Its
++/// foreground is read separately by the same readiness judge used for tmux.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct HerdrOpened {
++    pub terminal: crate::host::HerdrTerminal,
++    pub original: Identity,
++}
++
++impl OpenedPane {
++    pub fn tmux(&self) -> Option<&TmuxOpened> {
++        self.host.tmux()
++    }
++}
++
+ /// The runner's own native session file, bound once, before the brief is
+ /// pasted or, for a harness that writes it only at its first turn, after:
+ /// the effect and every reconcile count that file alone, never a neighbour
+@@ -428,6 +539,13 @@ pub enum Obligation {
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         server_start: Option<u64>,
+     },
++    /// A guarded opening whose call could have run on this exact core.
++    HerdrOpen {
++        core: crate::host::HerdrCore,
++        attempt: String,
++    },
++    /// An opened terminal and its receipt-proved original program.
++    HerdrProgram { opened: HerdrOpened },
+     /// The adopted controller's foreground relation on its recorded Herdr terminal.
+     HerdrTerminal {
+         binding: crate::host::HerdrController,
+@@ -549,14 +667,19 @@ pub fn launch_obligations(launch: Option<&LaunchIdentity>) -> Vec<Obligation> {
+         return Vec::new();
+     };
+     let mut named = Vec::new();
+-    match (&launch.pane, launch.server) {
+-        (Some(pane), Some(server)) => named.push(Obligation::Pane {
+-            pane: pane.clone(),
+-            server,
+-            server_start: launch.server_start,
++    match &launch.host {
++        TerminalHost::Tmux(tmux) => match (&tmux.pane, tmux.server) {
++            (Some(pane), Some(server)) => named.push(Obligation::Pane {
++                pane: pane.clone(),
++                server,
++                server_start: tmux.server_start,
++            }),
++            (Some(pane), None) => named.push(Obligation::PaneUnaddressed { pane: pane.clone() }),
++            (None, Some(_) | None) => {}
++        },
++        TerminalHost::Herdr { herdr } => named.push(Obligation::HerdrProgram {
++            opened: herdr.clone(),
+         }),
+-        (Some(pane), None) => named.push(Obligation::PaneUnaddressed { pane: pane.clone() }),
+-        (None, Some(_) | None) => {}
+     }
+     match (
+         launch.pid.and_then(|pid| u32::try_from(pid).ok()),
+@@ -654,6 +777,8 @@ impl ObligationRecord {
+                 Obligation::Process(_)
+                 | Obligation::Pid { .. }
+                 | Obligation::Pane { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::HerdrTerminal { .. }
+                 | Obligation::PaneUnaddressed { .. } => true,
+                 Obligation::Window { .. }
+@@ -778,3 +903,40 @@ impl Intent {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod terminal_wire_tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn journal_terminal_wire_keeps_flat_tmux_records_and_rejects_mixed_hosts() {
++        let old = json!({"pane":"%7","server":42,"pid":31,"start":"ticks:81"});
++        let launch: LaunchIdentity = serde_json::from_value(old.clone()).unwrap();
++        assert!(launch.host.tmux().unwrap().server_start.is_none());
++        assert_eq!(serde_json::to_value(launch).unwrap(), old);
++
++        let old = json!({"server":42,"server_start":21,"socket":"/var/tmux","since_ms":3,
++            "pane":"%7","adopted":true,"asked":true,"idle_shell":"%1"});
++        let opening: Opening = serde_json::from_value(old.clone()).unwrap();
++        let tmux = opening.tmux().unwrap();
++        assert!(tmux.adopted);
++        assert_eq!(serde_json::to_value(&opening).unwrap(), old);
++
++        let opened = opening.opened(tmux.opened("%7".into()), None);
++        let old = json!({"server":42,"server_start":21,"socket":"/var/tmux","since_ms":3,
++            "pane":"%7","idle_shell":"%1"});
++        assert_eq!(serde_json::to_value(&opened).unwrap(), old);
++        assert_eq!(serde_json::from_value::<OpenedPane>(old).unwrap(), opened);
++
++        let herdr = json!({"since_ms":3,"herdr":{"core":{"id":"core-a"},
++            "asked":{"token":"123-4","acknowledged":"t1"}}});
++        let opening: Opening = serde_json::from_value(herdr.clone()).unwrap();
++        assert!(opening.tmux().is_none());
++        assert_eq!(serde_json::to_value(opening).unwrap(), herdr);
++        assert!(serde_json::from_value::<LaunchIdentity>(json!({"herdr":null})).is_err());
++        let mut mixed = herdr;
++        mixed["pane"] = json!("%7");
++        assert!(serde_json::from_value::<Opening>(mixed).is_err());
++    }
++}
+diff --git a/skills/agent-runtime/runtime/src/main.rs b/skills/agent-runtime/runtime/src/main.rs
+index a0ba98c..753d2c2 100644
+--- a/skills/agent-runtime/runtime/src/main.rs
++++ b/skills/agent-runtime/runtime/src/main.rs
+@@ -45,7 +45,7 @@ use agent_runtime::trust;
+ const RECORD_VERSION: u64 = 2;
+ // scripts/lib/key.sh also reads this declaration. Change it when the
+ // controller status command, record shape or identity proof is incompatible.
+-const READ_COMPATIBILITY: &str = "3";
++const READ_COMPATIBILITY: &str = "4";
+ 
+ #[derive(Parser)]
+ #[command(
+@@ -407,6 +407,7 @@ enum ControllerOp {
+         /// record's.
+         #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
+         cwd: Option<PathBuf>,
++        /// The recorded tmux pane or the Herdr core/local-terminal pair.
+         #[arg(long)]
+         predecessor: Option<String>,
+         #[arg(long, requires = "predecessor", conflicts_with = "recover", value_parser = mark_kind)]
+@@ -694,12 +695,18 @@ impl ReachArgs {
+     /// any intent, job or server: `mailbox-unnamed` naming the missing flag,
+     /// `tmux-server-unnamed` where neither the call nor the record names a
+     /// server.
+-    fn named(self, path: &Path, allow_herdr: bool) -> Result<agent_runtime::effects::Reach> {
++    fn named(
++        self,
++        path: &Path,
++        allow_bound_herdr: bool,
++        opening_herdr: bool,
++    ) -> Result<agent_runtime::effects::Reach> {
+         let missing = |field: &str| Error::refused("mailbox-unnamed", &[("field", field)]);
+         let mail_program = self.mail_program.ok_or_else(|| missing("mail_program"))?;
+         let mail_root = self.mail_root.ok_or_else(|| missing("mail_root"))?;
+         let socket = match self.socket {
+             Some(socket) => Some(socket),
++            None if opening_herdr => None,
+             None => {
+                 let controller = record::read_document(path)?
+                     .map(|doc| {
+@@ -708,7 +715,7 @@ impl ReachArgs {
+                     .transpose()?
+                     .flatten();
+                 match controller {
+-                    Some(overseer) if allow_herdr && overseer.herdr()?.is_some() => None,
++                    Some(overseer) if allow_bound_herdr && overseer.herdr()?.is_some() => None,
+                     controller => Some(
+                         controller
+                             .as_ref()
+@@ -3858,7 +3865,11 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
+             effect_exit,
+             reach,
+         } => {
+-            let reach = reach.named(&record, false)?;
++            let reach = reach.named(
++                &record,
++                false,
++                loaded.engine.launch_host.get()? == agent_runtime::settings::LaunchHost::Herdr,
++            )?;
+             let r = Request::StartController(Box::new(request_file(&request)?));
+             let env = Env::system()?;
+             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
+@@ -3870,7 +3881,11 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
+             effect_exit,
+             reach,
+         } => {
+-            let reach = reach.named(&record, false)?;
++            let reach = reach.named(
++                &record,
++                false,
++                loaded.engine.launch_host.get()? == agent_runtime::settings::LaunchHost::Herdr,
++            )?;
+             let r = Request::RequestTransfer(Box::new(request_file(&request)?));
+             let env = Env::system()?;
+             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
+@@ -3881,7 +3896,15 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
+             effect_exit,
+             reach,
+         } => {
+-            let reach = reach.named(&record, true)?;
++            let reach = reach.named(
++                &record,
++                true,
++                loaded
++                    .engine
++                    .launch_host
++                    .get()
++                    .is_ok_and(|host| host == agent_runtime::settings::LaunchHost::Herdr),
++            )?;
+             let r = Request::StopController(controller::transition::StopController {});
+             let env = Env::system()?;
+             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
+@@ -3951,7 +3974,15 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
+             })
+         }
+         ControllerOp::Reconcile { record, reach } => {
+-            let reach = reach.named(&record, true)?;
++            let reach = reach.named(
++                &record,
++                true,
++                loaded
++                    .engine
++                    .launch_host
++                    .get()
++                    .is_ok_and(|host| host == agent_runtime::settings::LaunchHost::Herdr),
++            )?;
+             let env = Env::system()?;
+             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
+             let reconciled = controller::run::reconcile(&run)?;
+@@ -4050,7 +4081,15 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
+             intent,
+             reach,
+         } => {
+-            let reach = reach.named(&record, true)?;
++            let reach = reach.named(
++                &record,
++                true,
++                loaded
++                    .engine
++                    .launch_host
++                    .get()
++                    .is_ok_and(|host| host == agent_runtime::settings::LaunchHost::Herdr),
++            )?;
+             let env = Env::system()?;
+             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
+             let recorded = controller::run::run_job(&run, &intent)?;
+diff --git a/skills/agent-runtime/runtime/src/settings.rs b/skills/agent-runtime/runtime/src/settings.rs
+index e7ac503..70d686b 100644
+--- a/skills/agent-runtime/runtime/src/settings.rs
++++ b/skills/agent-runtime/runtime/src/settings.rs
+@@ -87,6 +87,7 @@ const DEFAULT_CLAIM_SECS: u64 = 15;
+ /// The engine's keys, read from the private env file.
+ pub const ENGINE_KEYS: &[&str] = &[
+     TMUX_SESSION_KEY,
++    LAUNCH_HOST_KEY,
+     VERIFY_SECS_KEY,
+     JOB_CLAIM_SECS_KEY,
+     QUESTION_TOOL_KEY,
+@@ -268,6 +269,7 @@ impl Succession {
+ /// under.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct EngineSettings {
++    pub launch_host: Judged<LaunchHost>,
+     pub tmux_session: Option<String>,
+     pub verify: Judged<Duration>,
+     pub claim: Judged<Duration>,
+@@ -278,6 +280,7 @@ pub struct EngineSettings {
+ impl EngineSettings {
+     pub fn read(values: &Layered) -> EngineSettings {
+         EngineSettings {
++            launch_host: LaunchHost::judged(values),
+             tmux_session: values.get(TMUX_SESSION_KEY).map(str::to_owned),
+             verify: values.secs(VERIFY_SECS_KEY, DEFAULT_VERIFY_SECS),
+             claim: values.secs(JOB_CLAIM_SECS_KEY, DEFAULT_CLAIM_SECS),
+@@ -309,12 +312,15 @@ pub enum LaunchHost {
+ 
+ impl LaunchHost {
+     pub fn read(values: &Layered) -> Result<Self> {
++        Self::judged(values).get()
++    }
++
++    fn judged(values: &Layered) -> Judged<Self> {
+         Judged::word(
+             LAUNCH_HOST_KEY,
+             values.get(LAUNCH_HOST_KEY),
+             &[("tmux", Self::Tmux), ("hc", Self::Herdr)],
+         )
+-        .get()
+     }
+ }
+ 
+diff --git a/skills/agent-runtime/tests/rust/main.rs b/skills/agent-runtime/tests/rust/main.rs
+index 9e73d2e..3e9f69b 100644
+--- a/skills/agent-runtime/tests/rust/main.rs
++++ b/skills/agent-runtime/tests/rust/main.rs
+@@ -1894,6 +1894,441 @@ fn standalone_host_matrix_uses_each_harness_native_receipt() {
+     }
+ }
+ 
++#[test]
++#[cfg(unix)]
++fn mixed_controller_handover_waits_for_the_successors_native_answer() {
++    use agent_runtime::{launch::shell_quote, session};
++    use serde_json::{Value, json};
++
++    if !herdr_available() {
++        return;
++    }
++    let core = PrivateHerdr::start();
++    core.guard();
++    let scratch = tempfile::tempdir().unwrap();
++    let root = scratch.path().canonicalize().unwrap();
++    let tmux = PrivatePane::start(&root);
++    let record = agent_runtime::record::fleet_path(&root);
++    let mail = root.join("mail");
++    std::fs::write(&record, "{}\n").unwrap();
++    write_executable(&mail, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n");
++    let read =
++        || serde_json::from_str::<Value>(&std::fs::read_to_string(&record).unwrap()).unwrap();
++
++    for (index, (host, interruption)) in [
++        ("tmux", None),
++        ("hc", Some("drop")),
++        ("hc", None),
++        ("tmux", Some("retired")),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let cwd = root.join(format!("runner-{index}"));
++        let home = cwd.join("home");
++        std::fs::create_dir_all(&home).unwrap();
++        plant_login(&home);
++        let transcript = home.join("projects").join(session::claude_slug(&cwd));
++        let program = cwd.join("claude");
++        let screen = cwd.join("screen");
++        let saw_predecessor = cwd.join("predecessor-live-at-answer");
++        let brief = cwd.join("brief.md");
++        let line = format!("start runner {index}");
++        std::fs::write(&brief, format!("{line}\n")).unwrap();
++        let fixture = include_str!("fixtures/claude-idle.txt");
++        std::fs::write(
++            &screen,
++            fixture
++                .lines()
++                .rev()
++                .take(5)
++                .collect::<Vec<_>>()
++                .into_iter()
++                .rev()
++                .map(|line| line.trim_end_matches(' '))
++                .collect::<Vec<_>>()
++                .join("\n")
++                + "\n",
++        )
++        .unwrap();
++        let old = read()["controller"].clone();
++        let generation = old["generation"].as_u64().unwrap_or(0);
++        let prior: Option<agent_runtime::process::Identity> =
++            old["harness_pid"].as_u64().map(|pid| {
++                serde_json::from_value(json!({"pid":pid, "start":old["harness_start"]})).unwrap()
++            });
++        let before_turn = prior.as_ref().map_or_else(String::new, |identity| {
++            format!(
++                r#"if kill -0 {} 2>/dev/null; then : > {}; fi"#,
++                identity.pid,
++                shell_quote(&saw_predecessor.display().to_string())
++            )
++        });
++        let json_cwd = shell_quote(&json!(cwd).to_string());
++        let prompt = json!({"type":"user","message":{"role":"user","content":line}});
++        let answer = json!({"type":"assistant","message":{"role":"assistant",
++            "content":[{"type":"text","text":"I answered the first turn."}]}});
++        write_executable(
++            &program,
++            format!(
++                r#"#!/bin/bash
++while [ "$#" -gt 0 ]; do
++    case "$1" in
++        --session-id|--resume) id=$2; shift ;;
++    esac
++    shift
++done
++[ -n "$id" ] || exit 51
++mkdir -p {transcript}
++file={transcript}/"$id.jsonl"
++if [ ! -f "$file" ]; then
++    printf '{{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":%s}}\n' "$id" {json_cwd} > "$file"
++fi
++cat {screen}
++while IFS= read -r line; do
++    if [ "$line" = {line} ]; then
++        {before_turn}
++        printf '%s\n' {prompt} {answer} >> "$file"
++        cat {screen}
++    fi
++done
++"#,
++                transcript = shell_quote(&transcript.display().to_string()),
++                screen = shell_quote(&screen.display().to_string()),
++                line = shell_quote(&line),
++                prompt = shell_quote(&prompt.to_string()),
++                answer = shell_quote(&answer.to_string()),
++            ),
++        );
++
++        let handoff = cwd.join("handoff.md");
++        std::fs::write(&handoff, format!("Start here: generation={generation}\n")).unwrap();
++        let pending = json!({"harness":"claude","account":home,"cwd":cwd,"permission":"bypass","handoff":handoff});
++        let request = if prior.is_some() {
++            let expected = [
++                "pane",
++                "server",
++                "server_start",
++                "herdr",
++                "generation",
++                "launch_line",
++                "cwd",
++                "session_id",
++                "pending",
++            ]
++            .into_iter()
++            .filter_map(|key| old.get(key).map(|value| (key.to_owned(), value.clone())))
++            .collect::<serde_json::Map<_, _>>();
++            json!({"expected":expected,"successor":pending,"brief_file":brief,"cause":"live","session":tmux.session})
++        } else {
++            json!({"controller":pending,"brief_file":brief,"session":tmux.session})
++        };
++        let request_file = cwd.join("request.json");
++        std::fs::write(&request_file, request.to_string()).unwrap();
++        let relay = interruption.map(|_| HerdrRelay::new(&cwd).unwrap());
++        let command = |selected: &PrivateHerdr, use_relay: bool| {
++            let mut command = if use_relay {
++                relay
++                    .as_ref()
++                    .unwrap()
++                    .command(selected, interruption.unwrap())
++            } else {
++                selected.command(binary())
++            };
++            command
++                .env("AGENT_RUNTIME_HOST", host)
++                .env(
++                    "AGENT_RUNTIME_HARNESS_BINARIES",
++                    format!("claude={}", program.display()),
++                )
++                .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
++                .env("FIXTURE_RECORD", &record);
++            command
++        };
++        let mut cli = command(&core, interruption.is_some());
++        cli.args([
++            "controller",
++            if prior.is_some() { "transfer" } else { "start" },
++            "--request",
++            request_file.to_str().unwrap(),
++            "--record",
++            record.to_str().unwrap(),
++            "--mail-program",
++            mail.to_str().unwrap(),
++            "--mail-root",
++            root.to_str().unwrap(),
++        ]);
++        if host == "tmux" {
++            cli.args(["--socket", tmux.socket.to_str().unwrap()]);
++        }
++        let out = cli.output().unwrap();
++        assert!(
++            out.status.success(),
++            "{host} start/transfer: {}\n{}\n{}",
++            String::from_utf8_lossy(&out.stdout),
++            isolation::stderr(&out),
++            read()
++        );
++        let reconcile = |selected: &PrivateHerdr| {
++            let mut cli = command(selected, false);
++            cli.args([
++                "controller",
++                "reconcile",
++                "--record",
++                record.to_str().unwrap(),
++                "--mail-program",
++                mail.to_str().unwrap(),
++                "--mail-root",
++                root.to_str().unwrap(),
++            ]);
++            if host == "tmux" {
++                cli.args(["--socket", tmux.socket.to_str().unwrap()]);
++            }
++            let out = cli.output().unwrap();
++            assert!(
++                out.status.success(),
++                "{} \n {}",
++                isolation::stderr(&out),
++                read()
++            );
++        };
++        if interruption == Some("drop") {
++            let reply = relay.as_ref().unwrap().paused_reply();
++            let address = reply["address"].as_str().unwrap();
++            let opened = standalone_wait("the Herdr receipt registered the original", || {
++                let detail = core.engine(&["get", "--json", address]);
++                detail["pid"]
++                    .as_u64()
++                    .map(|pid| identity_reading(u32::try_from(pid).unwrap()))
++            });
++            let current = standalone_wait("the unanswered opener is recorded", || {
++                let state = read();
++                (state["intents"][index]["outcome"] == "unconfirmed").then_some(state)
++            });
++            let intent = &current["intents"][index];
++            assert_eq!(intent["phase"]["phase"], "opening", "{intent}");
++            assert!(
++                intent["phase"]["herdr"]["asked"]["token"].is_string(),
++                "{intent}"
++            );
++            assert!(
++                intent["phase"]["herdr"]["asked"]
++                    .get("acknowledged")
++                    .is_none(),
++                "{intent}"
++            );
++            let receipt =
++                agent_runtime::record::receipt_path(&root, intent["id"].as_str().unwrap());
++            standalone_wait("the reserved receipt file stands", || {
++                receipt.is_file().then_some(())
++            });
++            let held = receipt.with_extension("held");
++            std::fs::rename(&receipt, &held).unwrap();
++            reconcile(&core);
++            assert_eq!(
++                read()["intents"][index]["observation"]["cause"],
++                "receipt-missing"
++            );
++            assert_eq!(
++                core.engine(&["get", "--json", address])["pid"],
++                opened["pid"]
++            );
++            std::fs::rename(&held, &receipt).unwrap();
++
++            let other = PrivateHerdr::start();
++            other.guard();
++            let unrelated = other.engine(&["run", "--json", "--bg", "--", "/bin/sleep", "30"]);
++            assert_eq!(unrelated["address"], address);
++            reconcile(&other);
++            assert_eq!(
++                read()["intents"][index]["observation"]["cause"],
++                "hc-core-mismatch"
++            );
++            let unrelated_pid = other.engine(&["get", "--json", address])["pid"].clone();
++            assert_ne!(unrelated_pid, opened["pid"]);
++
++            reconcile(&core);
++            let abandoned = read();
++            assert_eq!(
++                abandoned["controller"]["generation"], generation,
++                "{abandoned}"
++            );
++            assert_eq!(
++                abandoned["intents"][index]["outcome"], "failed",
++                "{abandoned}"
++            );
++            assert_eq!(
++                abandoned["intents"][index]["obligations"]["standing"],
++                json!([]),
++                "{abandoned}"
++            );
++            assert_eq!(
++                other.engine(&["get", "--json", address])["pid"],
++                unrelated_pid
++            );
++            let original = serde_json::from_value(opened).unwrap();
++            assert!(matches!(
++                agent_runtime::process::still_runs(&original),
++                agent_runtime::reading::Reading::Gone
++            ));
++            assert!(matches!(
++                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
++                agent_runtime::reading::Reading::Live(_)
++            ));
++            assert!(
++                !relay.as_ref().unwrap().sent.exists(),
++                "the recovered but abandoned opener received input"
++            );
++            continue;
++        }
++        let interrupted_pane = if interruption == Some("retired") {
++            relay.as_ref().unwrap().paused_reply();
++            let interrupted = standalone_wait("the interrupted effect exits", || {
++                let state = read();
++                let job = serde_json::from_value(state["intents"][index]["owner"].clone()).ok()?;
++                matches!(
++                    agent_runtime::process::still_runs(&job),
++                    agent_runtime::reading::Reading::Gone
++                )
++                .then_some(state)
++            });
++            assert_eq!(interrupted["controller"]["generation"], generation);
++            assert_eq!(interrupted["intents"][index]["phase"]["phase"], "delivered");
++            let pane = interrupted["intents"][index]["phase"]["pane"].clone();
++            assert!(pane.is_string());
++            reconcile(&core);
++            Some(pane)
++        } else {
++            None
++        };
++        let state = standalone_wait("the effect settles", || {
++            let state = read();
++            let outcome = &state["intents"][index]["outcome"];
++            (outcome == "confirmed" || outcome == "failed" || outcome == "unconfirmed")
++                .then_some(state)
++        });
++        let current = &state["controller"];
++        assert_eq!(current["generation"], generation + 1, "{state}");
++        if let Some(pane) = interrupted_pane {
++            assert_eq!(
++                current["pane"], pane,
++                "reconcile must publish the same opened successor"
++            );
++        }
++        if host == "hc" {
++            assert!(
++                current["herdr"]["terminal"]["address"].is_string(),
++                "{state}"
++            );
++            assert_eq!(current["runtime"], "herdr", "{state}");
++            assert!(current.get("pane").is_none(), "{state}");
++            assert!(current.get("server").is_none(), "{state}");
++        } else {
++            assert!(
++                current["pane"]
++                    .as_str()
++                    .is_some_and(|pane| pane.starts_with('%')),
++                "{state}"
++            );
++            assert!(current.get("herdr").is_none(), "{state}");
++        }
++        let id = current["session_id"].as_str().unwrap();
++        let transcript = transcript.join(format!("{id}.jsonl"));
++        assert_eq!(
++            session::user_texts_after(agent_runtime::Harness::Claude, &transcript, 0).unwrap(),
++            [line]
++        );
++        if let Some(prior) = prior {
++            assert!(
++                saw_predecessor.is_file(),
++                "the predecessor exited before runner {index}'s answer"
++            );
++            assert!(matches!(
++                agent_runtime::process::still_runs(&prior),
++                agent_runtime::reading::Reading::Gone
++            ));
++        }
++    }
++    let retired = read()["controller"].clone();
++    let cwd = PathBuf::from(retired["cwd"].as_str().unwrap());
++    let program = cwd.join("claude");
++    let file = PathBuf::from(retired["home"].as_str().unwrap())
++        .join("projects")
++        .join(session::claude_slug(&cwd))
++        .join(format!("{}.jsonl", retired["session_id"].as_str().unwrap()));
++    let reach = [
++        "--mail-program",
++        mail.to_str().unwrap(),
++        "--mail-root",
++        root.to_str().unwrap(),
++    ];
++    let stopped = core
++        .command(binary())
++        .env("AGENT_RUNTIME_HOST", "tmux")
++        .env(
++            "AGENT_RUNTIME_HARNESS_BINARIES",
++            format!("claude={}", program.display()),
++        )
++        .args([
++            "controller",
++            "stop",
++            "--record",
++            record.to_str().unwrap(),
++            "--socket",
++            tmux.socket.to_str().unwrap(),
++        ])
++        .args(reach)
++        .output()
++        .unwrap();
++    assert!(stopped.status.success(), "{}", isolation::stderr(&stopped));
++    standalone_wait("the tmux controller is explicitly retired", || {
++        read()["controller"]["off"].is_object().then_some(())
++    });
++    let resume = core.cli(&["controller", "successor", "--resume"], &record);
++    assert_eq!(
++        resume["result"]["successor"]["resume"], retired["session_id"],
++        "{resume}"
++    );
++    let request = cwd.join("resume.json");
++    std::fs::write(
++        &request,
++        json!({
++            "controller": resume["result"]["successor"], "brief_file": cwd.join("brief.md"),
++        })
++        .to_string(),
++    )
++    .unwrap();
++    let started = core
++        .command(binary())
++        .env(
++            "AGENT_RUNTIME_HARNESS_BINARIES",
++            format!("claude={}", program.display()),
++        )
++        .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
++        .args([
++            "controller",
++            "start",
++            "--record",
++            record.to_str().unwrap(),
++            "--request",
++            request.to_str().unwrap(),
++        ])
++        .args(reach)
++        .output()
++        .unwrap();
++    assert!(
++        started.status.success(),
++        "{}\n{}",
++        isolation::stderr(&started),
++        read()
++    );
++    let restored = read()["controller"].clone();
++    assert_eq!(restored["session_id"], retired["session_id"], "{restored}");
++    assert_eq!(restored["runtime"], "herdr", "{restored}");
++    let turns = session::user_texts_after(agent_runtime::Harness::Claude, &file, 0).unwrap();
++    assert_eq!(turns, ["start runner 3", "start runner 3"]);
++}
++
+ /// One hc relay for losing a launch acknowledgement or delaying a delivery
+ /// reply. Calls still go to the fixture's real core.
+ #[cfg(unix)]
+@@ -1917,7 +2352,7 @@ impl HerdrRelay {
+         write_executable(
+             &dir.join("hc"),
+             r#"#!/usr/bin/env python3
+-import json, os, subprocess, sys, time
++import json, os, signal, subprocess, sys, time
+ from pathlib import Path
+ mode = os.environ["FIXTURE_REPLY"]
+ guarded = False
+@@ -1941,6 +2376,18 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
+                 with Path(os.environ["FIXTURE_SEEN"]).open("a") as seen:
+                     seen.write(json.dumps(result) + "\n")
+                 break
++            if method == "terminal.get" and mode == "retired":
++                fleet = json.loads(Path(os.environ["FIXTURE_RECORD"]).read_text())
++                discharged = fleet["intents"][-1].get("obligations", {}).get("discharged", [])
++                parent = os.getppid()
++                owner = fleet["intents"][-1].get("owner", {}).get("pid")
++                if parent == owner and any(
++                    row.get("role") == "predecessor" and row["obligation"]["kind"] == "process"
++                    for row in discharged
++                ):
++                    Path(os.environ["FIXTURE_SEEN"]).write_bytes(reply)
++                    os.kill(parent, signal.SIGKILL)
++                    break
+             if method == "terminal.send":
+                 Path(os.environ["FIXTURE_SENT"]).write_bytes(reply)
+             pause = (mode == "foreground" and method == "terminal.get" and guarded

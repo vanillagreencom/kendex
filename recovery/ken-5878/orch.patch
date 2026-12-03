@@ -1,0 +1,1339 @@
+diff --git a/skills/orch/runtime/src/effects/mod.rs b/skills/orch/runtime/src/effects/mod.rs
+index c827ca6..6306fd7 100644
+--- a/skills/orch/runtime/src/effects/mod.rs
++++ b/skills/orch/runtime/src/effects/mod.rs
+@@ -86,11 +86,12 @@ use crate::settings::Settings;
+ use crate::state::{self, Lane, LaneMembers};
+ use agent_runtime::clock::Clock;
+ use agent_runtime::controller::effect as controller;
+-use agent_runtime::intent::EffectOp;
+ use agent_runtime::intent::Intent;
++use agent_runtime::intent::{EffectOp, Phase, TerminalHost};
+ use agent_runtime::journal::Effect;
+ use agent_runtime::journal::Env;
+ use agent_runtime::record::Locking;
++use agent_runtime::settings::LaunchHost;
+ 
+ use agent_runtime::effects::prepare::OpenerEnv;
+ use agent_runtime::effects::{Claimant, EffectOutcome, Identity, Target, job, read_intent};
+@@ -223,6 +224,59 @@ pub fn fleet_reach(settings: &Settings) -> Result<agent_runtime::effects::Reach>
+     })
+ }
+ 
++/// The named mailbox and any already named tmux socket. Choosing Herdr
++/// does not probe an ambient tmux server for its opening.
++fn controller_mailbox(settings: &Settings) -> agent_runtime::effects::Reach {
++    settings
++        .reach
++        .clone()
++        .unwrap_or_else(|| fleet_mailbox(settings))
++}
++
++fn herdr_opening(phase: &Phase) -> bool {
++    match phase {
++        Phase::Opening { opening } => matches!(opening.host, TerminalHost::Herdr { .. }),
++        Phase::WindowOpened { opened }
++        | Phase::Delivering { opened, .. }
++        | Phase::Delivered { opened, .. }
++        | Phase::IdentityRead { opened, .. } => matches!(opened.host, TerminalHost::Herdr { .. }),
++        Phase::Preparing { .. } | Phase::CloudCreate { .. } => false,
++    }
++}
++
++fn fleet_has_herdr_controller(path: &Path) -> Result<bool> {
++    let view = match agent_runtime::effects::fleet_view(path) {
++        Ok(view) => view,
++        Err(agent_runtime::Error::RecordMissing { .. }) => return Ok(false),
++        Err(error) => return Err(error.into()),
++    };
++    let bound = view
++        .overseer
++        .as_ref()
++        .map(agent_runtime::controller::Overseer::herdr)
++        .transpose()?
++        .flatten()
++        .is_some();
++    Ok(bound
++        || view.intents.iter().any(|intent| {
++            intent.open()
++                && intent.op.on_controller()
++                && intent.phase.as_ref().is_some_and(herdr_opening)
++        }))
++}
++
++/// The watch can follow a new or recorded Herdr controller without a
++/// tmux socket. A tmux watch still needs the socket its start names.
++pub fn watch_reach(path: &Path, settings: &Settings) -> Result<agent_runtime::effects::Reach> {
++    if settings.engine.launch_host.get()? == LaunchHost::Herdr || fleet_has_herdr_controller(path)?
++    {
++        return Ok(controller_mailbox(settings));
++    }
++    let reach = fleet_reach(settings)?;
++    reach.socket()?;
++    Ok(reach)
++}
++
+ /// orch's own `job` command for an intent's detached job, after the
+ /// executable: the job reaches the mailbox and the server its launcher was
+ /// given, named on its own command line.
+@@ -371,15 +425,18 @@ pub fn run(
+     clock: &dyn Clock,
+ ) -> Result<Option<Effected>> {
+     run_configured(request, report, || {
+-        if matches!(request, Request::StopController(_))
+-            && agent_runtime::effects::read_overseer(path)?
+-                .herdr()?
+-                .is_some()
+-        {
++        let herdr = match request {
++            Request::StartController(_) | Request::RequestTransfer(_) => {
++                settings.engine.launch_host.get()? == LaunchHost::Herdr
++            }
++            Request::StopController(_) => fleet_has_herdr_controller(path)?,
++            _ => false,
++        };
++        if herdr {
+             Ok(Run::with_reach(
+                 path,
+                 settings,
+-                fleet_mailbox(settings),
++                controller_mailbox(settings),
+                 env,
+                 locking,
+                 clock,
+@@ -801,7 +858,8 @@ fn supersede_launch(
+             .phase
+             .as_ref()
+             .and_then(|p| p.opened())
+-            .map(|o| o.pane.clone());
++            .and_then(|opened| opened.tmux())
++            .map(|tmux| tmux.pane.clone());
+         // The pane passes to the close that follows, which stops what it
+         // holds: nothing is closed or signalled here, so the
+         // launch intent ends refused with its handles untouched.
+@@ -854,7 +912,7 @@ pub fn watch_argv(
+     program: &[String],
+     flags: &[String],
+ ) -> Result<Vec<String>> {
+-    let reach = fleet_reach(settings)?;
++    let reach = watch_reach(path, settings)?;
+     Ok(watch_words(path, program, flags)
+         .into_iter()
+         .chain(agent_runtime::controller::run::reach_words(&reach))
+@@ -902,9 +960,12 @@ pub fn companion_reach(request: &mut Request, settings: &Settings) -> Result<()>
+     if let Request::StartController(r) = request
+         && let Some(words) = &mut r.watch
+     {
+-        words.extend(agent_runtime::controller::run::reach_words(&fleet_reach(
+-            settings,
+-        )?));
++        let reach = if settings.engine.launch_host.get()? == LaunchHost::Herdr {
++            controller_mailbox(settings)
++        } else {
++            fleet_reach(settings)?
++        };
++        words.extend(agent_runtime::controller::run::reach_words(&reach));
+         if r.controller.resume.is_none() {
+             words.push("--fresh".to_owned());
+         }
+@@ -1073,30 +1134,59 @@ pub fn reconcile(
+     clock: &dyn Clock,
+ ) -> Result<ReconcileRun> {
+     let fleet = fleet(path)?;
+-    let controller = fleet.overseer.as_ref();
+-    let herdr = controller
++    let bound_herdr = fleet
++        .overseer
++        .as_ref()
+         .map(agent_runtime::controller::Overseer::herdr)
+         .transpose()?
+         .flatten()
+         .is_some();
++    let opening_herdr = fleet.intents.iter().any(|intent| {
++        intent.open()
++            && intent.op.on_controller()
++            && intent.phase.as_ref().is_some_and(herdr_opening)
++    });
++    let selecting_herdr = settings
++        .engine
++        .launch_host
++        .get()
++        .is_ok_and(|host| host == LaunchHost::Herdr);
++    let controller_without_socket = bound_herdr || opening_herdr || selecting_herdr;
+     let mut reconciled = Vec::new();
+     let mut refused = Vec::new();
+     let mut listings = stop::HostListings::new();
+     let mailbox = Run::with_reach(path, settings, fleet_mailbox(settings), env, locking, clock);
+-    let tmux = if herdr {
+-        Run::new(path, settings, env, locking, clock)
++    let controller = Run::with_reach(
++        path,
++        settings,
++        controller_mailbox(settings),
++        env,
++        locking,
++        clock,
++    );
++    let tmux = if !controller_without_socket {
++        Some(Ok(Run::new(path, settings, env, locking, clock)?))
++    } else if fleet
++        .intents
++        .iter()
++        .any(|intent| intent.open() && !intent.op.on_controller())
++    {
++        Some(Run::new(path, settings, env, locking, clock))
+     } else {
+-        Ok(Run::new(path, settings, env, locking, clock)?)
++        None
+     };
+     for intent in fleet.intents {
+         let outcome = if intent.open() {
+-            let run = if herdr && intent.op == EffectOp::StopController {
+-                Ok(&mailbox)
++            let run = if controller_without_socket && intent.op.on_controller() {
++                Ok(&controller)
+             } else {
+-                tmux.as_ref().map_err(|error| Error::Artifact {
+-                    key: "tmux-reach",
+-                    cause: error.to_string(),
+-                })
++                tmux.as_ref()
++                    .expect("an open tmux intent resolves its reach")
++                    .as_ref()
++                    .map_err(|error| Error::Artifact {
++                        key: "tmux-reach",
++                        cause: error.to_string(),
++                    })
+             };
+             run.and_then(|run| reconcile_intent(run, &intent.id, Some(&mut listings)))
+                 .map(|outcome| Some(outcome.applied))
+@@ -1126,7 +1216,7 @@ pub fn reconcile(
+         path,
+         &settings.engine,
+         tmux.as_ref()
+-            .ok()
++            .and_then(|run| run.as_ref().ok())
+             .and_then(|run| run.engine.reach.socket.as_deref()),
+         locking,
+     ) {
+diff --git a/skills/orch/runtime/src/main.rs b/skills/orch/runtime/src/main.rs
+index 3fa96da..f18b4f3 100644
+--- a/skills/orch/runtime/src/main.rs
++++ b/skills/orch/runtime/src/main.rs
+@@ -1089,20 +1089,6 @@ impl WatchReach {
+             socket: self.socket.clone(),
+         })
+     }
+-
+-    /// The reach a watch's start named, refused before anything is read or
+-    /// asked: `mailbox-unnamed` naming the missing flag, else
+-    /// `tmux-server-unnamed`.
+-    fn named(&self) -> Result<agent_runtime::effects::Reach> {
+-        let reach = self.mailbox()?;
+-        if reach.socket.is_none() {
+-            return Err(Error::Runtime(agent_runtime::Error::refused(
+-                "tmux-server-unnamed",
+-                &[],
+-            )));
+-        }
+-        Ok(reach)
+-    }
+ }
+ 
+ /// Which state file a verb acts on: a path, or an item or fleet under the
+@@ -2738,8 +2724,8 @@ fn watch_wall(file: &Path, harness: Option<&str>) -> Result<serde_json::Value> {
+ /// and registers every duty, one registration line each: the reconcile of
+ /// every open intent on the long cadence and the duties under `watch/`.
+ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json::Value> {
+-    // A run's reach is judged before the settings are read: a start that
+-    // names none has asked no server and alerted no mailbox.
++    // A run names its mailbox before settings. Its recorded or selected
++    // host determines whether it also needs a tmux socket.
+     let named = match &op {
+         WatchOp::Wall { file, harness } => return watch_wall(file, harness.as_deref()),
+         WatchOp::Retention { mail_root } => {
+@@ -2748,7 +2734,7 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
+                 watch_launch,
+             ))?);
+         }
+-        WatchOp::Run { reach, .. } => Some(reach.named()?),
++        WatchOp::Run { reach, .. } => Some(reach.mailbox()?),
+         WatchOp::Start { .. }
+         | WatchOp::Status { .. }
+         | WatchOp::Stop { .. }
+@@ -2771,6 +2757,8 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
+             fresh,
+             reach: _,
+         } => {
++            let path = target_path(&target, &settings);
++            settings.reach = Some(effects::watch_reach(&path, &settings)?);
+             let origin = repos
+                 .is_empty()
+                 .then(|| watch_origin(&settings))
+@@ -2778,7 +2766,6 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
+             if !credential_selected {
+                 ready::admit(ready::Duty::Watch, &settings)?;
+             }
+-            let path = target_path(&target, &settings);
+             let paths = watch::Paths::of(&path)?;
+             // Expose the resolved state to readers on another checkout. A
+             // fleet launched through --fleet can inherit its state directory
+diff --git a/skills/orch/runtime/src/ops/successor.rs b/skills/orch/runtime/src/ops/successor.rs
+index ca95421..be94645 100644
+--- a/skills/orch/runtime/src/ops/successor.rs
++++ b/skills/orch/runtime/src/ops/successor.rs
+@@ -225,7 +225,7 @@ pub fn successor(
+     if mark == Some(MarkKind::Headroom)
+         && let Some(standing) = fleet.as_ref().and_then(|fleet| fleet.overseer.as_ref())
+         && let Some(record) = Record::read(Some(standing))
+-        && Some(record.pane.as_str()) == predecessor
++        && Some(record.predecessor_name().as_str()) == predecessor
+         && record.harness == Some(Harness::Claude)
+         && serde_json::to_value(record.expected()).ok().as_ref() == Some(&reply["expected"])
+         && let Some(reading) = reset_context(settings, &record, standing, now)
+@@ -258,7 +258,7 @@ fn reset_context(
+     let context::Owned::Own(reading) = context::own(
+         &path,
+         record.session_rows.as_deref(),
+-        &record.pane_key(),
++        &record.terminal_key(),
+         record.harness,
+     ) else {
+         return None;
+diff --git a/skills/orch/runtime/src/ops/testing.rs b/skills/orch/runtime/src/ops/testing.rs
+index 7708481..60863b9 100644
+--- a/skills/orch/runtime/src/ops/testing.rs
++++ b/skills/orch/runtime/src/ops/testing.rs
+@@ -274,9 +274,11 @@ pub(super) fn close(item: &str) -> Request {
+ 
+ pub(super) fn identity(pane: &str, pid: u64) -> LaunchIdentity {
+     LaunchIdentity {
+-        pane: Some(pane.into()),
+-        server: Some(41020),
+-        server_start: None,
++        host: agent_runtime::intent::TerminalHost::Tmux(agent_runtime::intent::TmuxLaunch {
++            pane: Some(pane.into()),
++            server: Some(41020),
++            server_start: None,
++        }),
+         pid: Some(pid),
+         start: Some(format!("ticks:{pid}")),
+     }
+@@ -326,6 +328,7 @@ pub(super) fn successor() -> Pending {
+ /// is a number.
+ pub(super) fn expected() -> OverseerExpected {
+     OverseerExpected {
++        herdr: Value::Null,
+         server: json!("41020"),
+         server_start: json!(1769590000),
+         pane: json!("%7"),
+diff --git a/skills/orch/runtime/src/ops/wake.rs b/skills/orch/runtime/src/ops/wake.rs
+index 2c3a0d9..4d7e616 100644
+--- a/skills/orch/runtime/src/ops/wake.rs
++++ b/skills/orch/runtime/src/ops/wake.rs
+@@ -152,6 +152,33 @@ impl HerdrWake {
+ }
+ 
+ impl WakeTarget {
++    pub(crate) fn controller_herdr(
++        controller: &agent_runtime::controller::Overseer,
++        binding: agent_runtime::host::HerdrController,
++    ) -> Option<Self> {
++        Some(Self::Herdr {
++            herdr: HerdrWake {
++                binding,
++                generation: controller.generation?,
++                native: HerdrWakeNative::Lookup {
++                    lookup: controller.native_lookup()?,
++                },
++            },
++        })
++    }
++
++    /// A pending resume belongs to the same immutable binding and native
++    /// lookup as the saved delivery receipt. Keep the old tmux row key.
++    pub(crate) fn controller_resume_key(&self) -> String {
++        match self {
++            Self::Tmux { pane, server, .. } => format!("{server} {pane}"),
++            Self::Herdr { herdr } => format!(
++                "herdr:{}",
++                serde_json::to_string(herdr).expect("a Herdr wake identity is JSON data"),
++            ),
++        }
++    }
++
+     pub(crate) fn tmux(
+         &self,
+         pane: Option<&str>,
+diff --git a/skills/orch/runtime/src/turnend/controller.rs b/skills/orch/runtime/src/turnend/controller.rs
+index 6aaf1cc..fcae408 100644
+--- a/skills/orch/runtime/src/turnend/controller.rs
++++ b/skills/orch/runtime/src/turnend/controller.rs
+@@ -37,28 +37,35 @@ const CONTEXT_TOLD: &str = "context-told";
+ /// overseer's record still names it; any other session meets nothing here.
+ pub(super) fn turn_end(turn: &mut Turn, lane: &Lane, vars: &Vars, payload: &Payload) -> Flow {
+     let role = Rc::clone(&turn.role);
+-    if role.herdr.is_some() {
+-        return rows::session_row(turn, vars, lane, payload);
+-    }
+-    let Some(key) = &role.key else {
+-        return Ok(());
++    let (identity, predecessor) = match (&role.key, &role.herdr) {
++        (_, Some(binding)) if matches!(role.binding, Binding::Bound(_)) => {
++            let name = format!(
++                "{}/{}",
++                binding.terminal.core.id(),
++                binding.terminal.address.as_str()
++            );
++            (name.clone(), name)
++        }
++        (_, Some(_)) => return rows::session_row(turn, vars, lane, payload),
++        (Some(key), None) => (caller_key(key), key.pane.clone()),
++        (None, None) if vars.managed_herdr.is_some() => {
++            return rows::session_row(turn, vars, lane, payload);
++        }
++        (None, None) => return Ok(()),
+     };
+     match (&role.kind, &role.binding) {
+         (_, Binding::Unreadable { .. }) => Ok(()),
+-        (Kind::Jarvis(jarvis), Binding::Bound(controller)) => jarvis_marks(
+-            turn,
+-            lane,
+-            vars,
+-            payload,
+-            jarvis,
+-            (caller_key(key), controller),
+-        ),
++        (Kind::Jarvis(jarvis), Binding::Bound(controller)) => {
++            jarvis_marks(turn, lane, vars, payload, jarvis, (identity, controller))
++        }
+         (Kind::Jarvis(_), Binding::Lost(_) | Binding::None) => Ok(()),
+         (Kind::Overseer, Binding::Bound(controller)) => {
+-            overseer(turn, lane, vars, payload, key, controller)
++            overseer(turn, lane, vars, payload, identity, predecessor, controller)
+         }
+         (Kind::None | Kind::Overseer, Binding::Lost(controller)) => {
+-            lost(turn, lane, vars, payload, key, controller);
++            if let Some(key) = &role.key {
++                lost(turn, lane, vars, payload, key, controller);
++            }
+             Ok(())
+         }
+         (Kind::None, Binding::Bound(_)) | (Kind::None | Kind::Overseer, Binding::None) => Ok(()),
+@@ -187,7 +194,8 @@ fn overseer(
+     lane: &Lane,
+     vars: &Vars,
+     payload: &Payload,
+-    key: &Key,
++    caller_key: String,
++    predecessor: String,
+     controller: &Controller,
+ ) -> Flow {
+     let settings = match marks::marks_settings(turn, &lane.root, vars.private_env) {
+@@ -197,7 +205,6 @@ fn overseer(
+             return Err(turn.pass());
+         }
+     };
+-    let caller_key = caller_key(key);
+     let standing = match handoff_standing(&settings.state_dir, OVERSEER_ITEM, None) {
+         Ok(standing) => standing,
+         Err(e) => {
+@@ -223,7 +230,7 @@ fn overseer(
+     let mailbox = overseer_dir(&settings.roots.common);
+     let seat = Seat::Overseer {
+         key: caller_key.clone(),
+-        pane: key.pane.clone(),
++        pane: predecessor,
+         home: controller.home.clone(),
+     };
+     let judge = Judge::controller(lane, vars, payload, settings, file.into(), mailbox, seat);
+diff --git a/skills/orch/runtime/src/turnend/mod.rs b/skills/orch/runtime/src/turnend/mod.rs
+index 6b76d63..3588117 100644
+--- a/skills/orch/runtime/src/turnend/mod.rs
++++ b/skills/orch/runtime/src/turnend/mod.rs
+@@ -545,8 +545,11 @@ fn judged(
+         }
+     }
+     role::session_pane(turn, vars, lane, payload)?;
+-    if let Arm::Row { .. } = arm {
++    if let Arm::Row { event } = arm {
+         if lane.item.is_none() {
++            if vars.managed_herdr.is_some() && event != "SessionStart" {
++                role::read(turn, vars, lane, payload);
++            }
+             rows::session_row(turn, vars, lane, payload)?;
+         }
+         return Ok(());
+diff --git a/skills/orch/runtime/src/turnend/role.rs b/skills/orch/runtime/src/turnend/role.rs
+index ae59cce..5062d47 100644
+--- a/skills/orch/runtime/src/turnend/role.rs
++++ b/skills/orch/runtime/src/turnend/role.rs
+@@ -317,6 +317,15 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
+     if lane.item.is_some() || turn.caller == Caller::Subagent {
+         return;
+     }
++    if let Some(address) = vars.managed_herdr.as_deref() {
++        if vars.controller_launch
++            && turn.caller == Caller::Lead
++            && let Err(cause) = managed_controller(turn, vars, lane, payload, address)
++        {
++            turn.note(&Said::ControllerUnjudged("herdr"), &cause);
++        }
++        return;
++    }
+     if let Some(binding) = turn.role.herdr.clone() {
+         if !payload.session.is_empty()
+             && let Err(cause) = heal_herdr(turn, vars, lane, payload, binding)
+@@ -355,6 +364,88 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
+     });
+ }
+ 
++/// A managed hook's inherited address can route a start row before
++/// publication. It only gains controller duties after the saved foreground
++/// and exact native session both name this caller.
++fn managed_controller(
++    turn: &mut Turn,
++    vars: &Vars,
++    lane: &Lane,
++    payload: &Payload,
++    address: &str,
++) -> Result<(), String> {
++    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
++    let fleet = record::fleet_path(&settings.state_dir);
++    let view = match agent_runtime::effects::fleet_view(&fleet) {
++        Ok(view) => view,
++        Err(agent_runtime::Error::RecordMissing { .. }) => return Ok(()),
++        Err(error) => return Err(error.to_string()),
++    };
++    let Some(overseer) = view.overseer else {
++        return Ok(());
++    };
++    if overseer.extra.get("off").is_some_and(|off| !off.is_null()) {
++        return Ok(());
++    }
++    let Some(terminal) = overseer.herdr().map_err(|error| error.to_string())? else {
++        return Ok(());
++    };
++    let matches_address = address.split_once('/').is_some_and(|(core, local)| {
++        core == terminal.terminal.core.id() && local == terminal.terminal.address.as_str()
++    });
++    let home = caller_home(turn.harness, vars);
++    let harness = marks::harness_word(turn.harness);
++    let native = overseer.native_lookup().is_some_and(|lookup| {
++        lookup.harness.name() == harness
++            && lookup.session_id == payload.session
++            && lookup.home.as_deref() == Some(Path::new(&home))
++    });
++    if !matches_address || !native {
++        return Ok(());
++    }
++    let binaries = settings
++        .engine
++        .harness_binaries
++        .get()
++        .map_err(|error| error.to_string())?;
++    let owns = |name: &str| {
++        agent_runtime::Harness::ALL.iter().any(|harness| {
++            harness.owns_process_of(binaries.get(harness).map(PathBuf::as_path), name)
++        })
++    };
++    if !terminal
++        .serves_hook(&owns)
++        .map_err(|error| error.to_string())?
++    {
++        return Ok(());
++    }
++    let mut recorded = Value::Object(overseer.extra);
++    recorded["generation"] = serde_json::json!(overseer.generation);
++    recorded["session_id"] = serde_json::json!(overseer.session_id);
++    let controller = Controller {
++        fleet,
++        recorded,
++        home,
++    };
++    let kind = if jarvis_seat(turn, payload, &controller) {
++        Kind::Jarvis(Jarvis {
++            home: PathBuf::from(controller.recorded["cwd"].as_str().unwrap_or_default()),
++            account_home: controller.home.clone(),
++        })
++    } else if lane.common.is_some() {
++        Kind::Overseer
++    } else {
++        Kind::None
++    };
++    turn.role = Rc::new(Role {
++        herdr: Some(terminal),
++        kind,
++        binding: Binding::Bound(controller),
++        ..Role::default()
++    });
++    Ok(())
++}
++
+ fn heal_herdr(
+     turn: &mut Turn,
+     vars: &Vars,
+diff --git a/skills/orch/runtime/src/turnend/rows.rs b/skills/orch/runtime/src/turnend/rows.rs
+index 355ce9a..33e3f56 100644
+--- a/skills/orch/runtime/src/turnend/rows.rs
++++ b/skills/orch/runtime/src/turnend/rows.rs
+@@ -27,9 +27,9 @@ use super::{Arm, Flow, Turn, Vars};
+ pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
+     let role = Rc::clone(&turn.role);
+     let key = match (&role.key, &role.herdr, vars.managed_herdr.as_deref()) {
+-        (_, _, Some(address)) => SessionKey::ManagedHerdr(address),
+-        (Some(key), _, None) => SessionKey::Tmux(key),
+-        (None, Some(binding), None) => SessionKey::Herdr(binding),
++        (_, Some(binding), _) => SessionKey::Herdr(binding),
++        (_, None, Some(address)) => SessionKey::ManagedHerdr(address),
++        (Some(key), None, None) => SessionKey::Tmux(key),
+         (None, None, None) => {
+             if let Some(cause) = &role.unkeyed {
+                 turn.note(&Said::RowsUnwritten(lane.root.clone()), cause);
+diff --git a/skills/orch/runtime/src/watch/lanes.rs b/skills/orch/runtime/src/watch/lanes.rs
+index f10b5d3..a3b27f8 100644
+--- a/skills/orch/runtime/src/watch/lanes.rs
++++ b/skills/orch/runtime/src/watch/lanes.rs
+@@ -803,7 +803,7 @@ fn ssh_claude_rows(
+     let at = if let Some(at) = lane.session_rows_at_launch {
+         at
+     } else {
+-        let Some(launch) = &lane.launch else {
++        let Some(launch) = lane.launch.as_ref().and_then(|launch| launch.host.tmux()) else {
+             return Ok(Reading::Gone);
+         };
+         let name = lane_name(lane);
+@@ -878,7 +878,7 @@ fn read_lane<'a>(
+     let name = lane_name(lane);
+     let harness = lane.harness.as_deref().and_then(Harness::parse);
+     let identity = identity_of(lane);
+-    let launch = lane.launch.as_ref();
++    let launch = lane.launch.as_ref().and_then(|launch| launch.host.tmux());
+     let recorded = match (
+         launch.and_then(|l| l.server),
+         launch.and_then(|l| l.pane.as_deref()),
+@@ -3897,7 +3897,12 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
+     let mut known: BTreeSet<String> = receipts.into_iter().collect();
+     known.extend(pass.own_panes.iter().cloned());
+     for lane in &fleet.lanes {
+-        if let Some(pane) = lane.launch.as_ref().and_then(|l| l.pane.clone()) {
++        if let Some(pane) = lane
++            .launch
++            .as_ref()
++            .and_then(|launch| launch.host.tmux())
++            .and_then(|tmux| tmux.pane.clone())
++        {
+             known.insert(pane);
+         }
+     }
+@@ -3912,13 +3917,13 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
+     let mut asked = false;
+     for intent in fleet.intents.iter().filter(|i| i.open()) {
+         let pane = match &intent.phase {
+-            Some(Phase::Opening { opening }) => opening.pane.clone(),
++            Some(Phase::Opening { opening }) => opening.tmux().and_then(|tmux| tmux.pane.clone()),
+             Some(
+                 Phase::WindowOpened { opened }
+                 | Phase::Delivering { opened, .. }
+                 | Phase::Delivered { opened, .. }
+                 | Phase::IdentityRead { opened, .. },
+-            ) => Some(opened.pane.clone()),
++            ) => opened.tmux().map(|tmux| tmux.pane.clone()),
+             Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) | None => None,
+         };
+         known.extend(pane);
+@@ -3938,6 +3943,8 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
+                 | Obligation::Pid { .. }
+                 | Obligation::PaneUnaddressed { .. }
+                 | Obligation::HerdrTerminal { .. }
++                | Obligation::HerdrOpen { .. }
++                | Obligation::HerdrProgram { .. }
+                 | Obligation::Receipt
+                 | Obligation::JobSidecar { .. }
+                 | Obligation::JobUnit { .. }
+diff --git a/skills/orch/runtime/src/watch/overseer.rs b/skills/orch/runtime/src/watch/overseer.rs
+index 7b21861..f3d6e60 100644
+--- a/skills/orch/runtime/src/watch/overseer.rs
++++ b/skills/orch/runtime/src/watch/overseer.rs
+@@ -71,7 +71,7 @@ use agent_runtime::accounts::wall::canon;
+ use agent_runtime::accounts::{PickRequest, ReadTime};
+ use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
+ use agent_runtime::controller::views::{
+-    AccountState, Caller, MarkKind, Record, Seat, near_binding_reset, text,
++    AccountState, Caller, MarkKind, Record, RecordHost, Seat, near_binding_reset, text,
+ };
+ use agent_runtime::effects::overseer_socket;
+ use agent_runtime::settings::{
+@@ -1174,7 +1174,7 @@ fn continue_overseer(
+     let (Some(harness), Ok(screen)) = (record.harness, &reads.screen) else {
+         return;
+     };
+-    let pane_key = record.pane_key();
++    let pane_key = record.terminal_key();
+     let target = wake::OVERSEER_TARGET;
+     // A wall's resume is the walled case's, asked on a turn that already
+     // returned: that return does not answer it.
+@@ -1215,13 +1215,24 @@ fn continue_overseer(
+         }
+         return;
+     };
++    let terminal = match &record.host {
++        RecordHost::Tmux { .. } => pane_key.clone(),
++        RecordHost::Herdr(binding) => {
++            let Some(target) = pass.fleet.overseer.as_ref().and_then(|overseer| {
++                crate::ops::wake::WakeTarget::controller_herdr(overseer, binding.clone())
++            }) else {
++                return;
++            };
++            target.controller_resume_key()
++        }
++    };
+     let key = match harness {
+         Harness::Claude | Harness::Pi => {
+             let Some(row) = row else { return };
+-            format!("{pane_key}|row:{}", row.position)
++            format!("{terminal}|row:{}", row.position)
+         }
+         Harness::Codex | Harness::Copilot => format!(
+-            "{pane_key}|{:?}|{}",
++            "{terminal}|{:?}|{}",
+             row.map(|row| row.position),
+             agent_runtime::session::text_digest(screen)
+         ),
+@@ -1312,7 +1323,7 @@ fn continue_overseer(
+                     "overseer-provider-move",
+                     &format!(
+                         "pane={} cause={cause} since={since} intent={intent}",
+-                        record.pane
++                        record.predecessor_name()
+                     ),
+                 ),
+                 // A refused move leaves the session where it stopped.
+@@ -1478,26 +1489,16 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
+                 None,
+             );
+         }
+-        let verdict = match overseer.herdr() {
+-            Ok(Some(binding)) => Some(match binding.live() {
+-                Ok(true) => Verdict::Live,
+-                Ok(false) => Verdict::Exited {
+-                    source: Source::Pane,
+-                },
+-                Err(error) => Verdict::Unreadable {
++        if let Err(error) = overseer.herdr() {
++            return judged(
++                Verdict::Unreadable {
+                     cause: error.key().to_owned(),
+                 },
+-            }),
+-            Ok(None) => None,
+-            Err(error) => Some(Verdict::Unreadable {
+-                cause: error.key().to_owned(),
+-            }),
+-        };
+-        if let Some(verdict) = verdict {
+-            return judged(verdict, None);
++                None,
++            );
+         }
+     }
+-    let Some(record) = Record::read(pass.fleet.overseer.as_ref()) else {
++    let Some(mut record) = Record::read(pass.fleet.overseer.as_ref()) else {
+         return judged(
+             Verdict::Unwatched {
+                 cause: "record-unnamed",
+@@ -1505,7 +1506,13 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
+             None,
+         );
+     };
+-    let key = record.pane_key();
++    let key = record.terminal_key();
++    if record.session_rows.is_none()
++        && let RecordHost::Herdr(binding) = &record.host
++        && let Some(dir) = pass.context_record.and_then(Path::parent)
++    {
++        record.session_rows = Some(rows::herdr_session_file(dir, binding));
++    }
+     // Rows of a pane that is no longer the controller's go with it.
+     for kind in ROWS {
+         for identity in pass.baseline.identities(kind) {
+@@ -1514,46 +1521,10 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
+             }
+         }
+     }
+-    // `None` is the pane id gone from the very server the record names,
+-    // confirmed by pid and start, kept there dead after its process exited,
+-    // or that server proven gone, its pid dead or reused: no session runs in
+-    // a pane that is gone or dead.
+-    let sockets = agent_runtime::effects::fleet_sockets(
+-        pass.fleet.overseer.as_ref().and_then(overseer_socket),
+-        pass.server.map(Path::to_path_buf),
+-    );
+-    let (reads, pane_pid) =
+-        match (pass.readers.pane)(&sockets, record.server, record.server_start, &record.pane) {
+-            Reading::Live(PaneState::Running(fields)) => {
+-                let process =
+-                    (pass.readers.foreground)(fields.pid, record.harness, record.identity.as_ref());
+-                let harness_gone = matches!(process, ProcessReading::ShellsOnly)
+-                    && match record.identity.as_ref() {
+-                        Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
+-                        None => record.harness.is_some(),
+-                    };
+-                let (rows, record_failure) = session_rows(&record, pass);
+-                (
+-                    Some(Reads {
+-                        process,
+-                        screen: (pass.readers.capture)(&fields.pane),
+-                        rows,
+-                        record_failure,
+-                        harness_gone,
+-                    }),
+-                    Some(fields.pid),
+-                )
+-            }
+-            Reading::Live(PaneState::Dead(_)) | Reading::Gone => (None, None),
+-            Reading::Unreadable { cause } => {
+-                return judged(
+-                    Verdict::Unreadable {
+-                        cause: cause.to_owned(),
+-                    },
+-                    Some(key),
+-                );
+-            }
+-        };
++    let (reads, pane_pid) = match observe_controller_terminal(&record, pass) {
++        Ok(read) => read,
++        Err(cause) => return judged(Verdict::Unreadable { cause }, Some(key)),
++    };
+     // The overseer's own context record, read once per pass where the
+     // fleet has a mailbox root: the reading the judge is handed, the
+     // wedge and the stale and gap judgements all read this one record.
+@@ -1859,9 +1830,10 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
+     }
+     // The line, with the wall's own words under it, before anything moves.
+     let record_field = match case {
+-        OverseerCase::Dead if record.held_successor().is_none() => {
+-            Some(format!("{}:{}", record.server, record.pane))
+-        }
++        OverseerCase::Dead if record.held_successor().is_none() => Some(match &record.host {
++            RecordHost::Tmux { server, pane, .. } => format!("{server}:{pane}"),
++            RecordHost::Herdr(_) => record.terminal_key(),
++        }),
+         OverseerCase::Dead | OverseerCase::Walled | OverseerCase::Reserve => None,
+     };
+     // A new episode counts its own transfers, owes its own alerts and keeps
+@@ -1894,8 +1866,8 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
+     }
+     out.events.push(Event::OverseerSession {
+         case,
+-        pane: record.pane.clone(),
+-        window: record.window.clone(),
++        pane: record.predecessor_name(),
++        window: terminal_window(&record).to_owned(),
+         passes: passes_needed,
+         succession: pass.succession,
+         source: source.word().to_owned(),
+@@ -1948,6 +1920,82 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
+     judged(verdict, Some(key))
+ }
+ 
++/// Both recorded hosts feed the same screen and recovery judgement. A
++/// failed proof supplies no replacement screen or proof of retirement.
++fn observe_controller_terminal(
++    record: &Record,
++    pass: &Pass,
++) -> Result<(Option<Reads>, Option<u32>), String> {
++    match &record.host {
++        RecordHost::Tmux {
++            server,
++            server_start,
++            pane,
++            ..
++        } => {
++            let sockets = agent_runtime::effects::fleet_sockets(
++                pass.fleet.overseer.as_ref().and_then(overseer_socket),
++                pass.server.map(Path::to_path_buf),
++            );
++            match (pass.readers.pane)(&sockets, *server, *server_start, pane) {
++                Reading::Live(PaneState::Running(fields)) => {
++                    let process = (pass.readers.foreground)(
++                        fields.pid,
++                        record.harness,
++                        record.identity.as_ref(),
++                    );
++                    let harness_gone = matches!(process, ProcessReading::ShellsOnly)
++                        && match record.identity.as_ref() {
++                            Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
++                            None => record.harness.is_some(),
++                        };
++                    let (rows, record_failure) = session_rows(record, pass);
++                    Ok((
++                        Some(Reads {
++                            process,
++                            screen: (pass.readers.capture)(&fields.pane),
++                            rows,
++                            record_failure,
++                            harness_gone,
++                        }),
++                        Some(fields.pid),
++                    ))
++                }
++                Reading::Live(PaneState::Dead(_)) | Reading::Gone => Ok((None, None)),
++                Reading::Unreadable { cause } => Err(cause.to_owned()),
++            }
++        }
++        RecordHost::Herdr(binding) => {
++            let Some(screen) = binding
++                .controller_screen()
++                .map_err(|error| error.key().to_owned())?
++            else {
++                return Ok((None, None));
++            };
++            let (rows, record_failure) = session_rows(record, pass);
++            Ok((
++                Some(Reads {
++                    process: ProcessReading::Harness {
++                        identity: binding.foreground.clone(),
++                    },
++                    screen: Ok(screen),
++                    rows,
++                    record_failure,
++                    harness_gone: false,
++                }),
++                Some(binding.original.pid),
++            ))
++        }
++    }
++}
++
++fn terminal_window(record: &Record) -> &str {
++    match &record.host {
++        RecordHost::Tmux { window, .. } => window,
++        RecordHost::Herdr(_) => "",
++    }
++}
++
+ /// The rows the session's verdict reads, and whether they are the
+ /// session's own record of a failed turn. A Codex or Copilot session
+ /// writes no hook row for a failed turn, so its own record is read first
+@@ -1986,7 +2034,10 @@ fn session_rows(record: &Record, pass: &Pass) -> (Option<Reading<SessionObservat
+         Reading::Unreadable { cause } => {
+             context::note(
+                 "overseer-record-unreadable",
+-                &format!("pane={} harness={harness} cause={cause}", record.pane),
++                &format!(
++                    "pane={} harness={harness} cause={cause}",
++                    record.predecessor_name()
++                ),
+             );
+             (hook_rows(), false)
+         }
+@@ -2029,7 +2080,10 @@ fn dead_turn(record: &Record, key: &str, text: &str, pass: &Pass, out: &mut Prod
+         row: DEAD_ALERT_ROW,
+         state: DEAD_STATE,
+         file: DEAD_ALERT_FILE,
+-        sent: ("overseer-dead-alerted", format!("pane={}", record.pane)),
++        sent: (
++            "overseer-dead-alerted",
++            format!("pane={}", record.predecessor_name()),
++        ),
+     };
+     alert_once(&alert, key, text, pass, out);
+ }
+@@ -2078,8 +2132,8 @@ fn dead_alert_text(record: &Record, source: Source, passes: u32, recovery: bool)
+     };
+     format!(
+         "overseer-dead: the overseer in pane {} (window {}, generation {generation}) has ended, read source={} on passes={passes}. {next} The remedy is under overseer-dead in the orch skill's references/overseer-session-events.md.\n",
+-        record.pane,
+-        record.window,
++        record.predecessor_name(),
++        terminal_window(record),
+         source.word()
+     )
+ }
+@@ -2183,7 +2237,7 @@ fn context_check(
+     match context::freshness(r, path, record, pass.now, at_ms, pass.readers) {
+         Freshness::Current { .. } => {}
+         Freshness::Stale { age } => out.events.push(Event::OverseerContextStale {
+-            pane: record.pane.clone(),
++            pane: record.predecessor_name(),
+             age,
+         }),
+         Freshness::Unread { path, cause } => {
+@@ -2217,11 +2271,14 @@ fn gap_turn(record: &Record, key: &str, gap: &str, pass: &Pass, out: &mut Produc
+     match Word::of_row(prior, gap) {
+         Some(Word::Alerted) => {}
+         Some(Word::Told) => {
+-            match (pass.alert)(GAP_ALERT_FILE, &context::alert_text(&record.pane, gap)) {
++            match (pass.alert)(
++                GAP_ALERT_FILE,
++                &context::alert_text(&record.predecessor_name(), gap),
++            ) {
+                 Ok(()) => {
+                     context::note(
+                         "overseer-context-alerted",
+-                        &format!("pane={} gap={gap}", record.pane),
++                        &format!("pane={} gap={gap}", record.predecessor_name()),
+                     );
+                     out.changes
+                         .push(set(context::GAP_ROW, key, Word::Alerted.row(gap)));
+@@ -2234,7 +2291,7 @@ fn gap_turn(record: &Record, key: &str, gap: &str, pass: &Pass, out: &mut Produc
+         }
+         None => {
+             out.events.push(Event::OverseerContextUnmeasured {
+-                pane: record.pane.clone(),
++                pane: record.predecessor_name(),
+                 gap: gap.to_owned(),
+             });
+             out.changes
+@@ -2309,7 +2366,7 @@ fn transfer_settled(
+         },
+         &format!(
+             "pane={} attempt={attempt} retry={} step={step}",
+-            record.pane,
++            record.predecessor_name(),
+             if retry { "pending" } else { "exhausted" }
+         ),
+     );
+@@ -2492,7 +2549,7 @@ fn walled_recovery(
+                     .unwrap_or("unrecorded");
+                 let text = format!(
+                     "overseer-auth-wall: the overseer in pane {} can no longer sign in on account {account} ({}). The watch moves it to account {to}. Sign in again on {account}; the remedy is under overseer-walled in the orch skill's references/overseer-session-events.md.\n",
+-                    record.pane,
++                    record.predecessor_name(),
+                     text.lines().next().unwrap_or_default().trim(),
+                 );
+                 notice(record, key, AUTH_STATE, &text, pass, out);
+@@ -2829,8 +2886,8 @@ fn walled_pending(
+     };
+     let text = format!(
+         "overseer-walled-pending: the overseer in pane {} (window {}) is at a {} wall on account {account} and the watch found no successor for it: {found}. The watch walks again on each pass and moves it to the first account with room{at_reset}; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
+-        record.pane,
+-        record.window,
++        record.predecessor_name(),
++        terminal_window(record),
+         kind_word(kind)
+     );
+     notice(record, key, WALLED_STATE, &text, pass, out);
+@@ -2874,8 +2931,8 @@ fn own_reset(
+             {
+                 let text = format!(
+                     "overseer-account-unread: the overseer in pane {} (window {}) is walled on account {}, whose reset at {} has passed, and the watch has not read that account since: {cause}. The watch reads it again and walks on each pass; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
+-                    record.pane,
+-                    record.window,
++                    record.predecessor_name(),
++                    terminal_window(record),
+                     record.account.as_deref().unwrap_or("unrecorded"),
+                     agent_runtime::clock::iso_utc(at),
+                 );
+@@ -2910,7 +2967,8 @@ fn resume_at_reset(key: &str, pass: &Pass, out: &mut Produced) {
+ fn dead_pending(record: &Record, key: &str, found: &str, pass: &Pass, out: &mut Produced) {
+     let text = format!(
+         "overseer-dead-pending: the overseer in pane {} (window {}) has stopped and the watch found no successor for it yet: {found}. The watch judges its account and walks again on each pass, and starts it once it finds an eligible successor; the remedy is under Recovery outcomes in the orch skill's references/overseer-session-events.md.\n",
+-        record.pane, record.window
++        record.predecessor_name(),
++        terminal_window(record)
+     );
+     notice(record, key, DEAD_PENDING_STATE, &text, pass, out);
+ }
+@@ -2920,7 +2978,8 @@ fn dead_pending(record: &Record, key: &str, found: &str, pass: &Pass, out: &mut
+ fn no_successor(record: &Record, key: &str, cause: &str, pass: &Pass, out: &mut Produced) {
+     let text = format!(
+         "overseer-no-successor: the overseer in pane {} (window {}) has stopped and the watch found no successor for it: {cause}. Replace it as the orch skill's workflows/oversee.md says under Controller start and adoption; the remedy is under Recovery outcomes in the orch skill's references/overseer-session-events.md.\n",
+-        record.pane, record.window
++        record.predecessor_name(),
++        terminal_window(record)
+     );
+     notice(record, key, NO_SUCCESSOR_STATE, &text, pass, out);
+ }
+@@ -2942,7 +3001,7 @@ fn notice(record: &Record, key: &str, state: &str, text: &str, pass: &Pass, out:
+     out.changes.push(set(NOTICE_ROW, key, marked));
+     let owed = format!("{key}|{state}|{}", pass.now);
+     out.changes.push(set(OWED_ROW, &owed, text.to_owned()));
+-    send_notice(&owed, &record.pane, state, text, pass, out);
++    send_notice(&owed, &record.predecessor_name(), state, text, pass, out);
+ }
+ 
+ /// Every notice still owed, whichever pane it was owed for and whatever its
+@@ -3558,7 +3617,7 @@ fn mark_check(
+     }
+     if passes == 0 {
+         out.events.push(Event::OverseerMark {
+-            pane: record.pane.clone(),
++            pane: record.predecessor_name(),
+             kind: kind.to_owned(),
+             value: marks.value.clone(),
+             mark: marks.mark.clone(),
+@@ -3585,12 +3644,12 @@ fn mark_check(
+             Succession::On if near_reset => format!(
+                 "Hold new work. Check the successor with orch-runtime successor --fleet --cwd {} --predecessor {} --mark headroom. Follow the headroom reset decision under Succession in the orch skill's workflows/oversee.md.",
+                 text(record.raw.get("cwd")).unwrap_or_else(|| "[CHECKOUT]".to_owned()),
+-                record.pane,
++                record.predecessor_name(),
+             ),
+             Succession::On => format!(
+                 "Hand this session over at the next safe point: write the overseer handoff file, choose the successor with orch-runtime successor --fleet --cwd {} --predecessor {} --mark {kind} (it walks {walks}) and ask orch-runtime op --fleet --effect-exit for request-transfer with cause live, its .result.successor as the successor and its .result.expected as the expected record, which answers the transfer's own outcome.",
+                 text(record.raw.get("cwd")).unwrap_or_else(|| "[CHECKOUT]".to_owned()),
+-                record.pane,
++                record.predecessor_name(),
+             ),
+         };
+         out.events.push(Event::Tail(sentence));
+diff --git a/skills/orch/runtime/src/watch/wake.rs b/skills/orch/runtime/src/watch/wake.rs
+index edf85da..931e2ca 100644
+--- a/skills/orch/runtime/src/watch/wake.rs
++++ b/skills/orch/runtime/src/watch/wake.rs
+@@ -108,8 +108,8 @@ use crate::error::{Error, Result, WatchError};
+ use crate::mailbox::{DATA_RULE, Mailbox};
+ pub use crate::ops::wake::OVERSEER_TARGET;
+ use crate::ops::wake::{
+-    HerdrWake, HerdrWakeNative, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome,
+-    WakeRecord, WakeTarget,
++    HerdrWakeNative, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord,
++    WakeTarget,
+ };
+ use crate::schedule::Duty;
+ use crate::settings::Settings;
+@@ -609,7 +609,7 @@ fn host_line(
+ /// Whether `lane`'s standing mark is the one for `unread` on its recorded
+ /// window.
+ fn marked(record: &WakeRecord, lane: &Lane, unread: &str) -> bool {
+-    let Some(launch) = lane.launch.as_ref() else {
++    let Some(launch) = lane.launch.as_ref().and_then(|launch| launch.host.tmux()) else {
+         return false;
+     };
+     matches!(
+@@ -718,6 +718,7 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
+     }
+     let harness = Harness::parse(lane.harness.as_deref()?)?;
+     let launch = lane.launch.as_ref()?;
++    let tmux = launch.host.tmux()?;
+     let identity = match (launch.pid, &launch.start) {
+         (Some(pid), Some(start)) => Some((pid, start.clone())),
+         (None, _) | (Some(_), None) => None,
+@@ -732,9 +733,9 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
+         name: lane.item.clone(),
+         harness,
+         key: WakeTarget::Tmux {
+-            pane: launch.pane.clone()?,
+-            server: launch.server?,
+-            server_start: launch.server_start,
++            pane: tmux.pane.clone()?,
++            server: tmux.server?,
++            server_start: tmux.server_start,
+         },
+         socket: Some(socket.to_path_buf()),
+         identity,
+@@ -765,15 +766,7 @@ fn overseer_target(
+         (None, _) | (Some(_), None) => None,
+     };
+     let key = match herdr {
+-        Some(binding) => WakeTarget::Herdr {
+-            herdr: HerdrWake {
+-                binding,
+-                generation: overseer.generation?,
+-                native: HerdrWakeNative::Lookup {
+-                    lookup: overseer.native_lookup()?,
+-                },
+-            },
+-        },
++        Some(binding) => WakeTarget::controller_herdr(overseer, binding)?,
+         None => WakeTarget::Tmux {
+             pane: text("pane")?.to_owned(),
+             server: extra.get("server").and_then(u64_of)?,
+@@ -1115,6 +1108,9 @@ impl Wake {
+             .filter_map(|(key, mark)| {
+                 let item =
+                     RetiredReceipt::from_key(key).map_or(key.as_str(), |retired| retired.item);
++                if item == OVERSEER_TARGET {
++                    return None;
++                }
+                 resume_receipt(item, mark).map(|resume| (key.clone(), mark.clone(), resume))
+             })
+             .collect();
+@@ -1151,10 +1147,14 @@ impl Wake {
+             let Some(lane) = fleet.lanes.iter().find(|lane| {
+                 lane.item == *item
+                     && lane.status == LaneStatus::Running
+-                    && lane.launch.as_ref().is_some_and(|launch| {
+-                        mark.target
+-                            .tmux(launch.pane.as_deref(), launch.server, launch.server_start)
+-                    })
++                    && lane
++                        .launch
++                        .as_ref()
++                        .and_then(|launch| launch.host.tmux())
++                        .is_some_and(|tmux| {
++                            mark.target
++                                .tmux(tmux.pane.as_deref(), tmux.server, tmux.server_start)
++                        })
+             }) else {
+                 if RetiredReceipt::from_key(&key).is_some() {
+                     self.write(&mut record, &key, None)?;
+@@ -1248,12 +1248,7 @@ impl Wake {
+                 let Some(target) = self.controller_target(&fleet)? else {
+                     continue;
+                 };
+-                // The current wall producer names a tmux pane on its server.
+-                let WakeTarget::Tmux { pane, server, .. } = &target.key else {
+-                    continue;
+-                };
+-                let session = format!("{server} {pane}");
+-                if resume_cause(&row, &session).is_none() {
++                if resume_cause(&row, &target.key.controller_resume_key()).is_none() {
+                     continue;
+                 }
+                 if let Some(mark) = record
+@@ -1627,7 +1622,10 @@ impl Wake {
+         record: &mut WakeRecord,
+         produced: &mut Produced,
+     ) -> Result<()> {
+-        if matches!(target.key, WakeTarget::Herdr { .. }) && mark.target != target.key {
++        if (matches!(target.key, WakeTarget::Herdr { .. })
++            || matches!(mark.target, WakeTarget::Herdr { .. }))
++            && mark.target != target.key
++        {
+             return Ok(());
+         }
+         let name = target.name.clone();
+diff --git a/skills/orch/tests/rust/controller.rs b/skills/orch/tests/rust/controller.rs
+index 08bf139..699d59a 100644
+--- a/skills/orch/tests/rust/controller.rs
++++ b/skills/orch/tests/rust/controller.rs
+@@ -2868,6 +2868,8 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
+         let registration = project.join("registration.json");
+         let fleet = project.join("workflow-state-oversee.json");
+         let gate = project.join("run-heal");
++        let managed_gate = project.join("run-managed-row");
++        let managed_result = project.join("managed-row-done");
+         let hook_payload = project.join("hook.json");
+         std::fs::write(
+             &hook_payload,
+@@ -2904,7 +2906,7 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
+         let orch = binary();
+         let shell = |path: &Path| format!("'{}'", path.display());
+         let script = format!(
+-            "#!/bin/bash\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload}\nexec sleep 30\n",
++            "#!/bin/bash\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload}\nwhile [ ! -f {managed_gate} ]; do sleep 0.02; done\nread -r AGENT_RUNTIME_TERMINAL <{managed_gate}\nexport AGENT_RUNTIME_TERMINAL AGENT_RUNTIME_LAUNCH_AGENT=controller HC_SOCKET=/dev/null/herdr-unreachable.sock\nunset HC_TERMINAL_ID HC_TERMINAL_SOCKET\n{orch} turn-end --hook-dir {hook_dir} row StopFailure <{payload} >{managed_result}\nexec sleep 30\n",
+             project = shell(&project),
+             home = shell(&project.join("home")),
+             harness = shell(&harness),
+@@ -2914,6 +2916,8 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
+             first = if start_row_first { "row" } else { ":" },
+             registration = shell(&registration),
+             gate = shell(&gate),
++            managed_gate = shell(&managed_gate),
++            managed_result = shell(&managed_result),
+         );
+         write_executable(&harness, &script);
+         let out = core.run(&[
+@@ -2962,6 +2966,55 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
+         assert_eq!(controller()["herdr"], before["herdr"]);
+         assert_eq!(controller()["generation"], before["generation"]);
+ 
++        let binding: agent_runtime::host::HerdrController =
++            serde_json::from_value(controller()["herdr"].clone()).unwrap();
++        let key = format!(
++            "{}/{}",
++            binding.terminal.core.id(),
++            binding.terminal.address.as_str()
++        );
++        let events = agent_runtime::rows::herdr_session_file(&dir, &binding);
++        let previous = std::fs::read_to_string(&events).unwrap_or_default();
++        std::fs::write(&managed_gate, format!("{key}\n")).unwrap();
++        wait_until(
++            "confined-style hook writes to the exact binding's rows",
++            SETTLE,
++            || {
++                std::fs::read_to_string(&events).is_ok_and(|rows| {
++                    rows.strip_prefix(&previous)
++                        .is_some_and(|added| added.contains("StopFailure"))
++                })
++            },
++        );
++        assert!(managed_result.is_file());
++        let bound_rows = std::fs::read(&events).unwrap();
++
++        let mut unrelated = isolated();
++        runner.apply_env(&mut unrelated);
++        let attempted = unrelated
++            .env(agent_runtime::host::HERDR_TERMINAL_VAR, &key)
++            .env(agent_runtime::launch::LAUNCH_AGENT_VAR, "controller")
++            .env("HC_SOCKET", "/dev/null/herdr-unreachable.sock")
++            .env("CLAUDE_CONFIG_DIR", project.join("home"))
++            .env("CLAUDE_PROJECT_DIR", &project)
++            .current_dir(&project)
++            .args([
++                "turn-end",
++                "--hook-dir",
++                hooks.to_str().unwrap(),
++                "row",
++                "StopFailure",
++            ])
++            .stdin(std::fs::File::open(&hook_payload).unwrap())
++            .output()
++            .unwrap();
++        assert!(attempted.status.success(), "{}", stderr(&attempted));
++        assert_eq!(
++            std::fs::read(&events).unwrap(),
++            bound_rows,
++            "the inherited key alone cannot write bound rows"
++        );
++
+         let socket = core.root.join("hc.sock");
+         let config = core.root.join("config");
+         let state = core.root.join("state");
+diff --git a/skills/orch/tests/rust/wake.rs b/skills/orch/tests/rust/wake.rs
+index 5e9e759..bab48d8 100644
+--- a/skills/orch/tests/rust/wake.rs
++++ b/skills/orch/tests/rust/wake.rs
+@@ -4449,4 +4449,49 @@ os.execv({runtime:?}, [{runtime:?}] + args)
+     );
+     assert!(pass(&mut body, &clock).is_empty());
+     assert_eq!(fleet.turns("lead-herdr").len(), 2);
++    let resume = format!(
++        "server_error|herdr:{}|row:1|pass:0",
++        serde_json::to_string(herdr).unwrap()
++    );
++    let mut resumes = Baseline::default();
++    resumes.apply(Change::Set {
++        kind: wake::RESUME_KIND.into(),
++        identity: OVERSEER_TARGET.into(),
++        value: resume.clone(),
++    });
++    adopt(moved_home.to_str().unwrap());
++    assert!(
++        run_once(&mut body, &resumes, &clock)
++            .unwrap()
++            .failed
++            .is_none()
++    );
++    assert_eq!(
++        fleet.turns("lead-herdr").len(),
++        2,
++        "stale resume must not type after a native lookup change"
++    );
++    adopt(home);
++
++    let sent = run_once(&mut body, &resumes, &clock).unwrap();
++    assert!(
++        rendered(&sent)
++            .iter()
++            .any(|line| line == "EVENT wake-delivered overseer resume=server_error")
++    );
++    let saved = fleet.mark(OVERSEER_TARGET).unwrap();
++    assert_eq!(saved.target, mark.target);
++    assert_eq!(saved.resume.as_deref(), Some(resume.as_str()));
++    assert_eq!(fleet.turns("lead-herdr").len(), 3);
++    assert!(
++        run_once(&mut body, &resumes, &clock)
++            .unwrap()
++            .failed
++            .is_none()
++    );
++    assert_eq!(
++        fleet.turns("lead-herdr").len(),
++        3,
++        "the same receipt must not paste twice"
++    );
+ }
