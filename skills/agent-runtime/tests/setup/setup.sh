@@ -108,20 +108,37 @@ assert_eq "$RC" 0 'premise: the chmod shim passes a -- before the mode to the re
 export FAKE_CARGO_LOG="$TMP_ROOT/cargo.log"
 : >"$FAKE_CARGO_LOG"
 
-# A failed attempt to claim an occupied lock acknowledges the waiting setup.
-REAL_LN="$(command -v ln)"
-export REAL_LN
-cat >"$TMP_ROOT/bin/ln" <<'SHIM'
+# The second caller acknowledges when it reaches the claim mutation guard.
+REAL_MKDIR="$(command -v mkdir)"
+REAL_RM="$(command -v rm)"
+export REAL_MKDIR REAL_RM
+cat >"$TMP_ROOT/bin/mkdir" <<'SHIM'
 #!/bin/sh
 status=0
-"$REAL_LN" "$@" || status=$?
-if [ "$status" -ne 0 ] && [ -n "${SETUP_CLAIM_WAIT_MARK:-}" ] && [ "$1" = -s ]; then
-  printf '%s\n' "$4" >"$SETUP_CLAIM_WAIT_MARK.tmp"
-  mv -- "$SETUP_CLAIM_WAIT_MARK.tmp" "$SETUP_CLAIM_WAIT_MARK"
-fi
+"$REAL_MKDIR" "$@" || status=$?
+case "$*" in
+  *.lock.update) if [ -n "${SETUP_CLAIM_WAIT_MARK:-}" ]; then : >"$SETUP_CLAIM_WAIT_MARK"; fi ;;
+esac
 exit "$status"
 SHIM
-chmod 755 "$TMP_ROOT/bin/ln"
+cat >"$TMP_ROOT/bin/rm" <<'SHIM'
+#!/bin/sh
+hold=
+case "$*" in
+  *.owner*.lock) hold=${SETUP_REAP_HOLD:-} ;;
+  *.cargo) hold=${SETUP_TRIM_HOLD:-} ;;
+esac
+if [ -n "$hold" ]; then
+  : >"$hold.ready"
+  i=0
+  while [ -e "$hold" ] && [ "$i" -lt 150 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+fi
+exec "$REAL_RM" "$@"
+SHIM
+chmod 755 "$TMP_ROOT/bin/mkdir" "$TMP_ROOT/bin/rm"
 
 run() { # CACHE CMD ARGS... — stdout to $OUT, stderr to $ERR, status to $RC
   local cache="$1"
@@ -139,19 +156,25 @@ key_of() { # OUT — the key the success line names
 }
 
 concurrent_placement() {
-  local cache="$TMP_ROOT/cache-race" hold="$TMP_ROOT/race-hold" claim="$TMP_ROOT/race-wait"
+  local cache="$TMP_ROOT/cache-race" hold="$TMP_ROOT/race-hold" claim="$TMP_ROOT/race-wait" reap="$TMP_ROOT/race-reap"
   local pid waiter key before status=0 waiter_status=0
   before="$(calls)"
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
+  mkdir -p "$cache/build/agent-runtime"
+  ln -s '1 1200' "$cache/build/agent-runtime/$key.lock"
   : >"$hold"
-  FAKE_CARGO_HOLD="$hold" AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/race-out" 2>"$TMP_ROOT/race-err" &
+  : >"$reap"
+  SETUP_REAP_HOLD="$reap" FAKE_CARGO_HOLD="$hold" AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/race-out" 2>"$TMP_ROOT/race-err" &
   pid=$!
-  await_marker "$hold.pid" || fail 'concurrent setup: the held build reaches cargo'
+  await_marker "$reap.ready" || fail 'concurrent setup: the first caller reaches stale claim removal'
   SETUP_CLAIM_WAIT_MARK="$claim" AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/wait-out" 2>"$TMP_ROOT/wait-err" &
   waiter=$!
   await_marker "$claim" || fail 'concurrent setup: the second setup reaches the held claim'
-  key="$(cat "$claim")"
-  key="${key##*/}"
-  key="${key%.lock}"
+  rm -- "$reap"
+  await_marker "$hold.pid" || fail 'concurrent setup: the first caller builds under the replacement claim'
+  # An older detached reader can remove the public status link. The current
+  # owner still holds the private target.
+  rm -- "$cache/build/agent-runtime/$key.lock"
   run "$cache" "$SETUP" --detach
   assert_eq "$RC|$OUT" "0|agent-runtime-setup: runtime-building key=$key log=$cache/build/agent-runtime/$key.log" \
     'concurrent setup: detached setup sees the live foreground build'
@@ -174,6 +197,18 @@ CACHE="$TMP_ROOT/cache"
 build_tree() (
   cd -- "$1" && find . -mindepth 1 -print | LC_ALL=C sort
 )
+
+bounded_setup() { # SETUP ARGS...
+  python3 - "$@" <<'PY'
+import subprocess
+import sys
+
+try:
+    raise SystemExit(subprocess.call(sys.argv[1:], timeout=4))
+except subprocess.TimeoutExpired:
+    raise SystemExit(124)
+PY
+}
 
 # --- first setup builds once and places the keyed binary ------------------
 # Under the chmod shim above: a placement whose chmod puts `--` after the
@@ -199,6 +234,28 @@ assert_eq "$OUT" "agent-runtime-setup: key=$KEY binary=$CACHE/bin/agent-runtime-
 assert_eq "$(calls)" 1 'repeated setup calls cargo no second time'
 if [ "${1:-}" = trim ]; then
   exit "$((FAIL != 0))"
+fi
+
+LEGACY_CACHE="$TMP_ROOT/cache-legacy-placement"
+LEGACY_RELEASE="$LEGACY_CACHE/build/agent-runtime/$KEY/release"
+mkdir -p "$LEGACY_RELEASE/deps"
+printf 'legacy executable\n' >"$LEGACY_RELEASE/agent-runtime"
+run "$LEGACY_CACHE" "$SETUP"
+assert_eq "$RC" 0 'legacy overlap: current setup places its own build' "$TMP_ROOT/err"
+assert_eq "$(cat "$LEGACY_RELEASE/agent-runtime")" 'legacy executable' \
+  'legacy overlap: old setup can still read its release executable before placement'
+assert_eq "$(build_tree "$LEGACY_CACHE/build/agent-runtime/$KEY")" \
+  "$(printf './release\n./release/agent-runtime\n./release/agent-runtime.d\n./release/deps\n')" \
+  'legacy overlap: only the current private Cargo target goes'
+
+if [ "$(id -u)" -ne 0 ]; then
+  DENIED="$TMP_ROOT/cache-no-search"
+  mkdir -p "$DENIED/build/agent-runtime"
+  chmod 600 "$DENIED/build/agent-runtime"
+  run "$DENIED" bounded_setup "$SETUP"
+  chmod 700 "$DENIED/build/agent-runtime"
+  assert_eq "$RC" 1 'setup returns an error for a cache directory without search permission'
+  assert_contains "$ERR" 'agent-runtime-setup: cache-unwritable' 'setup reports the denied cache operation'
 fi
 
 RC=0
@@ -234,7 +291,7 @@ assert_eq "$OUT" 'fake-binary argv=inspect --record r.json' 'wrapper hands every
 # A PATH holding every tool the wrapper and the setup read but cargo.
 NOCARGO="$TMP_ROOT/no-cargo-bin"
 mkdir -p "$NOCARGO"
-for tool in awk bash cat chmod cut date find ln mkdir mv readlink rm sh sha256sum shasum sort tr wc; do
+for tool in awk bash cat chmod cut date find ln mkdir mv readlink rm rmdir sh sha256sum shasum sort tr wc; do
   if found="$(command -v "$tool")"; then ln -s "$found" "$NOCARGO/$tool"; fi
 done
 before="$(calls)"
@@ -504,6 +561,8 @@ built "$LOCKED"
 sleep 30 &
 holder=$!
 ln -s "$(date +%s) 1200 $holder" "$PB/$LOCKED.lock"
+# A legacy builder can take the public claim after the private owner dies.
+ln -s '1 1200' "$PB/$LOCKED/.owner"
 RUNNING="$(hex c)"
 built "$RUNNING"
 # A placed program runs with its path as argv[0], as the wrapper's exec
@@ -654,10 +713,43 @@ assert_eq "$RC|$OUT|$(cat "$TMP_ROOT/err")" '0||' 'detach: a root with no mailbo
 until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the quiet build ended'
 assert_eq "$(calls)" "$((before + 1))" 'detach: a root with no mailbox still starts the build'
 DC="$TMP_ROOT/cache-record"
-run "$DC" "$SETUP" --detach
+TRIM_HOLD="$TMP_ROOT/trim-hold"
+: >"$TRIM_HOLD"
+trim_start="$(date +%s)"
+SETUP_TRIM_HOLD="$TRIM_HOLD" run "$DC" "$SETUP" --detach --cap 4
 assert_eq "$RC|$OUT" "0|$(building_line "$DC")" 'detach: a caller with no hold passes with the building line'
+await_marker "$TRIM_HOLD.ready" || fail 'detach: the placed build reaches the trim barrier'
+# Cross the real preparation deadline while the successful worker is in trim.
+while [ "$(($(date +%s) - trim_start))" -le 5 ]; do sleep 0.1; done
+if [ -L "$DC/build/agent-runtime/$KEY.lock" ]; then
+  pass 'detach: the claim survives the preparation deadline during trim'
+else
+  fail 'detach: the claim survives the preparation deadline during trim'
+fi
+rm -- "$TRIM_HOLD"
 until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the record build ended'
 if [ -x "$DC/bin/agent-runtime-$KEY" ]; then pass 'detach: a caller with no hold still builds'; else fail 'detach: a caller with no hold still builds'; fi
+assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY")" "$(printf './release\n./release/agent-runtime.d\n')" \
+  'detach: successful setup retains only dep-info after the preparation deadline'
+
+# A mutable checkout may change after setup selects a key, even while Cargo
+# is running. The completed executable must stay unpublished for that key.
+DC="$TMP_ROOT/cache-changing-detach"
+CHANGE_HOLD="$TMP_ROOT/change-hold"
+: >"$CHANGE_HOLD"
+FAKE_CARGO_HOLD="$CHANGE_HOLD" run "$DC" "$SETUP" --detach
+await_marker "$CHANGE_HOLD.pid" || fail 'detach: the changing checkout reaches Cargo'
+printf '// changed during Cargo\n' >>"$PKG/runtime/src/lib.rs"
+rm -- "$CHANGE_HOLD"
+until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the changing checkout released its claim'
+if [ ! -e "$DC/bin/agent-runtime-$KEY" ] && [ ! -e "$DC/build/agent-runtime/$KEY.failed" ]; then
+  pass 'detach: a source change leaves the old key unpublished and available for retry'
+else
+  fail 'detach: a source change leaves the old key unpublished and available for retry'
+fi
+assert_contains "$(cat "$DC/build/agent-runtime/$KEY.log")" "agent-runtime-setup: sources-changed key=$KEY" \
+  'detach: a source change records the mismatch in the build log'
+cp -p "$SRC/runtime/src/lib.rs" "$PKG/runtime/src/lib.rs"
 
 # A failed build holds a mailbox once per root and cause, then passes; it is
 # never started again by --detach, and a setup without it clears the record.
@@ -669,7 +761,7 @@ before="$(calls)"
 FAKE_CARGO_EXIT=1 run "$DC" "$SETUP" --detach --hold "$MAIL"
 assert_eq "$RC|$OUT" "3|$(building_line "$DC")" 'detach: the failing build is held while it runs'
 until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the failed build released its claim'
-assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY")" "$FAILED_TREE" 'detach: failure keeps the entire Cargo target'
+assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY/.cargo")" "$FAILED_TREE" 'detach: failure keeps the entire Cargo target'
 assert_eq "$(cat "$DC/build/agent-runtime/$KEY.failed")" build-failed 'detach: failure keeps its recorded cause'
 FAKE_CARGO_EXIT=1 run "$DC" "$SETUP" --detach --hold "$MAIL"
 assert_eq "$RC|$OUT" "3|$(unbuilt_line "$DC" build-failed)" 'detach: a failed build holds a mailbox once with its cause'
@@ -697,7 +789,7 @@ FAKE_CARGO_HOLD="$HOLD" run "$DC" "$SETUP" --detach --cap 4 --hold "$MAIL"
 assert_eq "$RC" 3 'detach: a capped build is held while it runs'
 until_there "$HOLD.pid" || fail 'detach: the capped build reached cargo'
 until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the capped build released its claim'
-assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY")" "$FAILED_TREE" 'detach: the cap keeps the entire Cargo target'
+assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY/.cargo")" "$FAILED_TREE" 'detach: the cap keeps the entire Cargo target'
 assert_eq "$(cat "$DC/build/agent-runtime/$KEY.failed")" build-capped 'detach: the cap keeps its recorded cause'
 if [ -f "$DC/build/agent-runtime/$KEY.log" ]; then pass 'detach: the cap keeps the build log'; else fail 'detach: the cap keeps the build log'; fi
 read -r cargo_pid cargo_group <"$HOLD.pid"
@@ -718,6 +810,10 @@ ln -s "1 5 $live" "$DC/build/agent-runtime/$KEY.lock"
 before="$(calls)"
 run "$DC" "$SETUP" --detach --hold "$MAIL"
 assert_eq "$RC|$OUT" "3|$(unbuilt_line "$DC" build-capped)" 'detach: a claim past its cap reads unbuilt while its process lives'
+run "$DC" bounded_setup "$SETUP"
+assert_eq "$RC" 1 'foreground: a claim with a live PID past its cap refuses without hanging'
+assert_contains "$ERR" "agent-runtime-setup: build-capped key=$KEY" 'foreground: an expired live claim reports its cap'
+assert_eq "$(readlink -- "$DC/build/agent-runtime/$KEY.lock")" "1 5 $live" 'foreground: an expired live claim remains owned'
 kill "$live"
 wait "$live" 2>/dev/null || :
 run "$DC" "$SETUP" --detach --hold "$MAIL"

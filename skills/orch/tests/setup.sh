@@ -59,6 +59,8 @@ bin="$(awk '/^\[\[bin\]\]/ { in_bin = 1; next } /^\[/ { in_bin = 0 } in_bin && /
 mkdir -p "$CARGO_TARGET_DIR/release"
 printf '#!/bin/sh\necho "fake-binary argv=$*"\nexit "${FAKE_BINARY_EXIT:-0}"\n' >"$CARGO_TARGET_DIR/release/$bin"
 chmod 755 "$CARGO_TARGET_DIR/release/$bin"
+runtime="${manifest%/*}"
+printf '%s: %s/src/main.rs\n' "$CARGO_TARGET_DIR/release/$bin" "${runtime// /\\ }" >"$CARGO_TARGET_DIR/release/$bin.d"
 CARGO
 chmod 755 "$TMP_ROOT/bin/cargo"
 export PATH="$TMP_ROOT/bin:$PATH"
@@ -103,7 +105,11 @@ assert_eq "$(calls)" 2 'one cargo call per runtime'
 assert_eq "$(sed 's/.*--manifest-path //' "$FAKE_CARGO_LOG" | tr '\n' ',')" "$AGENT/runtime/Cargo.toml,$ORCH/runtime/Cargo.toml," 'agent-runtime builds first, then orch-runtime'
 assert_contains "$(cat "$FAKE_CARGO_LOG")" "build --release --locked --manifest-path $ORCH/runtime/Cargo.toml" 'cargo builds the locked release of the orch runtime manifest'
 assert_eq "$(ls -A "$CACHE/bin" | tr '\n' ' ')" "agent-runtime-$AKEY orch-runtime-$KEY " 'bin/ holds the two binaries and no temporary'
-if [ -d "$CACHE/build/orch-runtime/$KEY" ]; then pass 'the build lands under the name and the key'; else fail 'the build lands under the name and the key'; fi
+for entry in "agent-runtime/$AKEY" "orch-runtime/$KEY"; do
+  runtime_name="${entry%/*}"
+  assert_eq "$(cd -- "$CACHE/build/$entry" && find . -mindepth 1 -print | LC_ALL=C sort)" \
+    "$(printf './release\n./release/%s.d\n' "$runtime_name")" "$runtime_name build keeps only its dep-info under its key"
+done
 assert_eq "${ERR##*$'\n'}" 'fake-binary argv=ready' 'setup ends by printing the built orch-runtime'"'"'s readiness answer on stderr'
 
 # --- the same key again builds nothing ------------------------------------

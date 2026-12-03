@@ -26,8 +26,9 @@ Usage: setup [--runtime DIR] [--name NAME] [--offline]
   --hold PATH      with --detach: what the caller cannot serve without the
                    binary, such as a mailbox directory; the answer holds the
                    caller while PATH exists
-  --cap SECONDS    with --detach: the build's bound (default 1200); a build
-                   still running past it is ended and read as unbuilt
+  --cap SECONDS    with --detach: the preparation bound (default 1200);
+                   a fetch or Cargo build past it is ended as unbuilt.
+                   Setup finishes placement and cleanup after preparation.
 
 Computes the crate's build key (lib/key.sh: one sha256 over Cargo.toml,
 Cargo.lock, every file under src/, and the same inputs of every path
@@ -47,7 +48,8 @@ A failure prints one keyed line on stderr and exits 1:
 Keys: usage, runtime-missing, cargo-missing, digest-tool-missing,
 inputs-missing, inputs-unreadable, manifest-unreadable, digest-failed,
 cache-unwritable, toolchain-missing (its fix= names the rustup install, to
-the line's end), build-failed, binary-missing, place-failed. bin/ never
+the line's end), build-failed, binary-missing, place-failed, sources-changed,
+build-lost, build-capped, claim-update-timeout and claim-wait-timeout. bin/ never
 holds a partial binary: setup stages the copy beside the target and links it
 into place once complete. A concurrent placement keeps the existing file.
 
@@ -76,10 +78,12 @@ build exits 3 every time, and an unbuilt key exits 3 once per PATH and
 cause, then 0. With PATH absent nothing is printed.
 
 After placing a local build and clearing its .failed record, setup keeps
-only release/<name>.d inside <cache>/build/<name>/<key>. It keeps the placed
-binary and the key's .lock while held, .log and .told-* records beside the
-build folder. A failed, capped or lost build keeps its full build folder
-and diagnostic records for retry. Cleanup errors do not fail setup.
+release/<name>.d inside <cache>/build/<name>/<key> and removes its private
+.cargo target there. It keeps the placed binary and the key's .lock while
+held, .log and .told-* records beside the build folder. Failed, capped or
+lost builds keep their Cargo output and diagnostic records for retry.
+Older setup versions can still use the build folder directly, so cleanup
+leaves their output alone. Cleanup errors do not fail setup.
 
 After cleanup, setup removes every other key of <name> that nothing uses:
 its <cache>/bin/<name>-<key>, its <cache>/build/<name>/<key> folder and the
@@ -110,6 +114,9 @@ USAGE
 # compiles every locked dependency runs for minutes, and a held caller waits
 # no longer than this.
 BUILD_CAP=1200
+# Older readers expect a positive cap. Foreground setup and publication
+# have no build deadline, so report the largest signed 32-bit value.
+NO_BUILD_CAP=2147483647
 
 here="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd -P)"
 name=agent-runtime
@@ -126,6 +133,25 @@ refuse() { # KEY FIELD=VALUE...
   printf '%s-setup: %s%s\n' "$name" "$key" "${*:+ $*}" >&2
   exit 1
 }
+
+# Only claim decisions touch this short guard. Cargo and publication hold
+# the keyed owner record instead, so a contender can inspect a live build.
+with_claim_update() (
+  local guard="$1" error attempts=0
+  shift
+  until error="$(mkdir -- "$guard" 2>&1)"; do
+    [ -w "${guard%/*}" ] && [ -x "${guard%/*}" ] ||
+      refuse cache-unwritable "path=$guard cause=$error"
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 30 ]; then
+      [ -d "$guard" ] || refuse cache-unwritable "path=$guard cause=$error"
+      refuse claim-update-timeout "path=$guard"
+    fi
+    sleep 0.1
+  done
+  trap 'rm -f -- "$guard/claim"; rmdir -- "$guard"' EXIT
+  "$@"
+)
 
 # prune: usage()'s removal after a build, run in a subshell so no read in it
 # can end the setup. It removes only what it proved unused; every read it
@@ -287,52 +313,99 @@ EOF
 $sources
 EOF
 
-  for candidate in $candidates; do
-    case "$keep$unrecorded" in *" $candidate "*) continue ;; esac
-    case "$procs" in *"$candidate"*) continue ;; esac
-    if [ -L "$builds/$candidate.lock" ]; then agent_runtime_claim_lost "$builds/$candidate.lock" || continue; fi
+  retire() {
+    local candidate="$1" claim program
+    claim="$(agent_runtime_claim_path "$builds/$candidate")"
+    if [ -L "$claim" ]; then agent_runtime_claim_lost "$claim" || return 0; fi
     program="$cache/bin/$name-$candidate"
     if [ -d "$builds/$candidate" ]; then
       # An older foreground setup can build without a claim.
-      [ -e "$program" ] || [ -f "$builds/$candidate.failed" ] || continue
+      [ -e "$program" ] || [ -f "$builds/$candidate.failed" ] || return 0
     else
       # A binary built elsewhere and installed here, as a lane-host provider
       # installs its workers' builds (lib/key.sh). Its .log and .told-* are
       # no build: a host without cargo writes them for its installed keys.
-      [ ! -e "$program" ] || continue
+      [ ! -e "$program" ] || return 0
     fi
     # The build folder goes first: one left over would hold its gigabytes,
     # a binary left over is kept as an installed one.
-    rm -rf -- "${builds:?}/$candidate" || continue
+    rm -rf -- "${builds:?}/$candidate" || return 0
     rm -f -- "$builds/$candidate".lock "$builds/$candidate".log "$builds/$candidate".failed \
       "$builds/$candidate".told-* "$program" || :
-  done
-)
+  }
 
-# Keep the build directory and dep-info for prune. Dotfiles are Cargo
-# output too.
-trim_build() (
-  local target="$builds/$key" path
-  [ ! -L "$target" ] || return 0
-  shopt -s dotglob nullglob
-  for path in "$target"/*; do
-    [ "$path" = "$target/release" ] || rm -rf -- "${path:?}" || :
-  done
-  [ ! -L "$target/release" ] || return 0
-  for path in "$target/release"/*; do
-    [ "$path" = "$target/release/$name.d" ] || rm -rf -- "${path:?}" || :
+  for candidate in $candidates; do
+    case "$keep$unrecorded" in *" $candidate "*) continue ;; esac
+    case "$procs" in *"$candidate"*) continue ;; esac
+    with_claim_update "$builds/$candidate.lock.update" retire "$candidate" || :
   done
 )
 
 owns_claim() {
-  [ "$(readlink -- "$lock" 2>/dev/null)" = "$build_claim" ]
+  [ "$(readlink -- "$owner" 2>/dev/null)" = "$build_claim" ]
+}
+
+take_claim() {
+  local claim lost=0 error
+  [ ! -x "$binary" ] || return 4
+  for claim in "$owner" "$lock"; do
+    [ ! -e "$claim" ] || [ -L "$claim" ] || refuse cache-unwritable "path=$claim"
+    [ -L "$claim" ] || continue
+    agent_runtime_claim_lost "$claim" || return 2
+    lost=1
+  done
+  if [ "$lost" -eq 1 ]; then
+    rm -f -- "$owner" "$lock" || refuse cache-unwritable "path=$lock"
+    if [ "$detach" -eq 1 ]; then
+      [ -f "$failed" ] || { printf 'build-lost\n' >"$failed.$$" && mv -f -- "$failed.$$" "$failed"; } ||
+        refuse cache-unwritable "path=$failed"
+      return 3
+    fi
+  fi
+  [ ! -L "$build" ] || refuse cache-unwritable "path=$build"
+  mkdir -p -- "$build" || refuse cache-unwritable "path=$build"
+  ln -s -- "$build_claim" "$owner" || refuse cache-unwritable "path=$owner"
+  if ! error="$(ln -s -- "$build_claim" "$lock" 2>&1)"; then
+    rm -f -- "$owner" || refuse cache-unwritable "path=$owner"
+    [ ! -L "$lock" ] || return 2
+    refuse cache-unwritable "path=$lock cause=$error"
+  fi
+}
+
+change_claim() {
+  local next="$1"
+  owns_claim || return 1
+  if [ "$(readlink -- "$lock" 2>/dev/null)" = "$build_claim" ]; then
+    ln -s -- "$next" "$guard/claim" && mv -f -- "$guard/claim" "$lock" ||
+      refuse cache-unwritable "path=$lock"
+  fi
+  ln -s -- "$next" "$guard/claim" && mv -f -- "$guard/claim" "$owner" ||
+    refuse cache-unwritable "path=$owner"
+}
+
+drop_claim() {
+  owns_claim || return 0
+  rm -f -- "$owner" || refuse cache-unwritable "path=$owner"
+  if [ "$(readlink -- "$lock" 2>/dev/null)" = "$build_claim" ]; then
+    rm -f -- "$lock" || refuse cache-unwritable "path=$lock"
+  fi
+  rmdir -- "$build" 2>/dev/null || :
 }
 
 release_claim() {
-  if owns_claim; then rm -f -- "$lock"; fi
+  with_claim_update "$guard" drop_claim
 }
 
-build_runtime() (
+check_sources() {
+  local actual
+  actual="$(agent_runtime_key "$runtime")" || return 1
+  if [ "$actual" != "$key" ]; then
+    printf '%s-setup: sources-changed key=%s current=%s\n' "$name" "$key" "$actual" >&2
+    return 3
+  fi
+}
+
+compile_runtime() (
   # rustup applies the rust-toolchain.toml of the directory cargo runs in, a
   # consumer's among them, so the build names its own toolchain from the
   # crate's rust-version. A rustup that answers for no toolchain, such as under
@@ -354,31 +427,52 @@ build_runtime() (
     [ -n "$toolchain" ] || [ "$answered" -eq 0 ] || refuse toolchain-missing "rust-version=$need key=$key fix=rustup toolchain install $need"
     [ -z "$toolchain" ] || export RUSTUP_TOOLCHAIN="$toolchain"
   fi
-  mkdir -p -- "$builds/$key" "$cache/bin" || refuse cache-unwritable "path=$cache"
-
+  check_sources || return $?
+  [ ! -L "$target" ] || refuse cache-unwritable "path=$target"
+  mkdir -p -- "$target" || refuse cache-unwritable "path=$target"
   status=0
-  CARGO_TARGET_DIR="$builds/$key" cargo "${cargo_args[@]}" \
+  CARGO_TARGET_DIR="$target" cargo "${cargo_args[@]}" \
     --manifest-path "$runtime/Cargo.toml" >/dev/null || status=$?
   [ "$status" -eq 0 ] || refuse build-failed "status=$status key=$key"
-  built="$builds/$key/release/$name"
-  [ -f "$built" ] || refuse binary-missing "path=$built"
+)
 
+build_scratch() {
+  mkdir -p -- "$cache/bin" || refuse cache-unwritable "path=$cache"
   scratch="$(mktemp -d -- "$cache/bin/.setup.XXXXXXXX")" || refuse place-failed "path=$binary"
-  trap 'rm -rf -- "${scratch:?}"' EXIT
   tmp="$scratch/${binary##*/}"
+}
+
+publish_runtime() {
+  local built="$target/release/$name"
+  owns_claim || refuse build-lost "key=$key path=$owner"
+  if [ -x "$tmp" ]; then
+    # A verified download was staged before the detached handoff.
+    agent_runtime_place_binary "$tmp" "$binary" || refuse place-failed "path=$binary"
+    rm -f -- "$failed"
+    return
+  fi
+
+  check_sources || return $?
+  [ -f "$built" ] || refuse binary-missing "path=$built"
   cat -- "$built" >"$tmp" || refuse place-failed "path=$tmp"
   # The `--` comes before the mode: BSD chmod takes its first operand as the
   # mode, so a `--` after it is a file operand nobody has.
   chmod -- 755 "$tmp" || refuse place-failed "path=$tmp"
   agent_runtime_place_binary "$tmp" "$binary" || refuse place-failed "path=$binary"
-  # A detached build of this key that ended unbuilt is answered by this build.
-  if owns_claim; then
-    rm -f -- "$failed"
-    trim_build || :
+  rm -f -- "$failed" || return 1
+
+  # Keep the dep-info of the builder that placed this executable. Cargo
+  # in an older setup can still read or write the legacy release folder.
+  if [ "$tmp" -ef "$binary" ] && [ -f "$built.d" ]; then
+    if ! { [ ! -L "$build/release" ] && mkdir -p -- "$build/release" &&
+      cp -- "$built.d" "$scratch/dep-info" && mv -f -- "$scratch/dep-info" "$build/release/$name.d"; }; then
+      printf '%s-setup: trim-skipped cause=dep-info-placement path=%s\n' "$name" "$build/release/$name.d" >&2
+      return 0
+    fi
   fi
+  rm -rf -- "${target:?}" || :
   prune || :
-  printf '%s-setup: key=%s binary=%s\n' "$name" "$key" "$binary"
-)
+}
 
 offline=0
 while [ "$#" -gt 0 ]; do
@@ -418,8 +512,19 @@ cache="$(agent_runtime_cache)"
 key="$(agent_runtime_key "$runtime")"
 binary="$cache/bin/$name-$key"
 builds="$cache/build/$name"
-failed="$builds/$key.failed"
-lock="$builds/$key.lock"
+build="$builds/$key"
+target="$build/.cargo"
+failed="$build.failed"
+lock="$build.lock"
+owner="$build/.owner"
+guard="$lock.update"
+
+placed() { printf '%s-setup: key=%s binary=%s\n' "$name" "$key" "$binary"; }
+
+clean_build() {
+  if [ -n "${scratch:-}" ]; then rm -rf -- "${scratch:?}"; fi
+  release_claim
+}
 
 if [ "$detach" -eq 1 ]; then
   log="$builds/$key.log"
@@ -452,17 +557,16 @@ if [ "$detach" -eq 1 ]; then
   # read once the claim is held.
   start="$(date +%s)"
   build_claim="$start $cap"
-  if ln -s -- "$build_claim" "$lock" 2>/dev/null; then
-    if [ -x "$binary" ]; then
-      release_claim
-      answer "key=$key" "binary=$binary"
-    fi
+  claim_status=0
+  with_claim_update "$guard" take_claim || claim_status=$?
+  if [ "$claim_status" -eq 0 ]; then
     fetch_only=0
     worker_log="$log"
     if [ -f "$failed" ]; then
       if [ "$fetch" -eq 0 ]; then
+        failure="$(cat -- "$failed")"
         release_claim
-        unbuilt "$(cat -- "$failed")"
+        unbuilt "$failure"
       fi
       if [ "$retry_build" -eq 0 ] || ! command -v cargo >/dev/null 2>&1; then
         fetch_only=1
@@ -470,16 +574,14 @@ if [ "$detach" -eq 1 ]; then
       fi
     fi
     if [ "$fetch" -eq 0 ] && ! command -v cargo >/dev/null 2>&1; then
-      release_claim
       printf '%s-setup: cargo-missing key=%s\n' "$name" "$key" >"$log"
+      release_claim
       unbuilt cargo-missing
     fi
     prepare() {
       if [ "$fetch" -eq 1 ]; then
-        if agent_runtime_fetch "$binary" || [ -x "$binary" ]; then
-          rm -f -- "$failed"
-          return 0
-        fi
+        if agent_runtime_fetch "$tmp"; then return 0; fi
+        if [ -x "$binary" ]; then return 4; fi
         [ "$fetch_only" -eq 0 ] || return 3
         # With no Cargo, a later call can fetch an artifact published since
         # this attempt. No local build ran to record as failed.
@@ -488,23 +590,11 @@ if [ "$detach" -eq 1 ]; then
           return 3
         fi
       fi
-      build_runtime
+      compile_runtime
     }
-    # The build leads its own process group (`set -m` gives a background job
-    # one, on Bash 3.2 as on 5), ignores SIGHUP and holds none of the
-    # caller's descriptors: a harness that waits on its hook's output, or
-    # signals the hook's group or session when it ends, never reaches it. It
-    # bounds itself: past the cap it signals its own group, setup and cargo
-    # with it, and records the cap.
-    set -m
-    (
-      trap '' HUP
-      me="$(exec sh -c 'echo "$PPID"')"
-      owns_claim || exit 1
-      build_claim="$start $cap $me"
-      ln -s -- "$build_claim" "$lock.$me"
-      mv -f -- "$lock.$me" "$lock"
-      prepare >"$worker_log" 2>&1 &
+    detached_build() {
+      build_scratch
+      prepare &
       child=$!
       cause=""
       while kill -0 "$child" 2>/dev/null; do
@@ -516,34 +606,62 @@ if [ "$detach" -eq 1 ]; then
         fi
         sleep 1
       done
+      # Wait for the preparer even after signaling it. Its Cargo directory
+      # must be available for a retry before the claim is released.
       status=0
-      if [ -z "$cause" ]; then wait "$child" || status=$?; fi
-      if [ ! -x "$binary" ] && [ "$fetch_only" -eq 0 ] && [ "$status" -ne 3 ]; then
+      wait "$child" || status=$?
+      if [ -z "$cause" ]; then
+        case "$status" in
+          0)
+            next="$(date +%s) $NO_BUILD_CAP $me"
+            with_claim_update "$guard" change_claim "$next" || return 1
+            build_claim="$next"
+            (publish_runtime) || status=$?
+            if [ "$status" -eq 0 ]; then placed; fi
+            ;;
+          4) rm -f -- "$failed"; return ;;
+        esac
+      fi
+      if [ ! -x "$binary" ] && [ "$fetch_only" -eq 0 ] && { [ -n "$cause" ] || [ "$status" -ne 3 ]; }; then
         printf '%s\n' "${cause:-build-failed}" >"$failed.$me"
         mv -f -- "$failed.$me" "$failed"
       fi
-      release_claim
+    }
+    # The build leads its own process group (`set -m` gives a background job
+    # one, on Bash 3.2 as on 5), ignores SIGHUP and holds none of the
+    # caller's descriptors: a harness that waits on its hook's output, or
+    # signals the hook's group or session when it ends, never reaches it. It
+    # bounds preparation: past the cap it signals its own group and records
+    # the cap. Placement and trimming run only after preparation exits.
+    set -m
+    (
+      trap '' HUP
+      me="$(exec sh -c 'echo "$PPID"')"
+      trap clean_build EXIT
+      next="$start $cap $me"
+      with_claim_update "$guard" change_claim "$next"
+      build_claim="$next"
+      detached_build >"$worker_log" 2>&1
     ) </dev/null >/dev/null 2>&1 &
     set +m
     answer runtime-building "key=$key" "log=$log"
   fi
-  # A claim stands. Its build runs while its process lives and its cap has
-  # not passed. A claim whose build is gone without a record was lost (a
-  # reboot, a kill): it is recorded so, and started again only when asked.
-  if ! agent_runtime_claim_lost "$lock"; then
-    if [ "$fetch" -eq 0 ] && [ -f "$failed" ]; then unbuilt "$(cat -- "$failed")"; fi
-    agent_runtime_claim_capped || answer runtime-building "key=$key" "log=$log"
-    unbuilt build-capped
-  fi
   [ ! -x "$binary" ] || answer "key=$key" "binary=$binary"
-  [ -f "$failed" ] || { printf 'build-lost\n' >"$failed.$$" && mv -f -- "$failed.$$" "$failed"; } ||
-    refuse cache-unwritable "path=$failed"
-  rm -f -- "$lock"
-  unbuilt "$(cat -- "$failed")"
+  case "$claim_status" in
+    2)
+      if [ "$fetch" -eq 0 ] && [ -f "$failed" ]; then unbuilt "$(cat -- "$failed")"; fi
+      if ! agent_runtime_claim_lost "$(agent_runtime_claim_path "$build")" && agent_runtime_claim_capped; then
+        unbuilt build-capped
+      fi
+      answer runtime-building "key=$key" "log=$log"
+      ;;
+    3) unbuilt "$(cat -- "$failed")" ;;
+    *) exit "$claim_status" ;;
+  esac
 fi
 
 if [ -x "$binary" ]; then
-  printf '%s-setup: key=%s binary=%s\n' "$name" "$key" "$binary"
+  placed
   exit 0
 fi
 
@@ -552,26 +670,27 @@ mkdir -p -- "$builds" || refuse cache-unwritable "path=$cache"
 # Foreground setup waits for the current builder and enforces no cap of its
 # own. Older detached readers require a positive cap, so report the largest
 # signed 32-bit one. The claim covers Cargo, placement and trimming.
-build_claim="$(date +%s) 2147483647 $$"
-while ! ln -s -- "$build_claim" "$lock" 2>/dev/null; do
-  if [ -x "$binary" ]; then
-    printf '%s-setup: key=%s binary=%s\n' "$name" "$key" "$binary"
-    exit 0
-  fi
-  if [ -L "$lock" ]; then
-    prior_claim="$(readlink -- "$lock" 2>/dev/null)" || continue
-    if agent_runtime_claim_lost "$lock" && [ "$(readlink -- "$lock" 2>/dev/null)" = "$prior_claim" ]; then
-      rm -f -- "$lock" || refuse cache-unwritable "path=$lock"
-      continue
-    fi
-  elif [ -e "$lock" ] || [ ! -w "$builds" ]; then
-    refuse cache-unwritable "path=$lock"
-  fi
+start="$(date +%s)"
+build_claim="$start $NO_BUILD_CAP $$"
+while :; do
+  claim_status=0
+  with_claim_update "$guard" take_claim || claim_status=$?
+  case "$claim_status" in
+    0) break ;;
+    2)
+      if ! agent_runtime_claim_lost "$(agent_runtime_claim_path "$build")" && agent_runtime_claim_capped; then
+        refuse build-capped "key=$key path=$lock"
+      fi
+      [ "$(($(date +%s) - start))" -lt "$BUILD_CAP" ] ||
+        refuse claim-wait-timeout "key=$key path=$lock"
+      ;;
+    4) placed; exit 0 ;;
+    *) exit "$claim_status" ;;
+  esac
   sleep 0.2
 done
-trap release_claim EXIT
-if [ -x "$binary" ]; then
-  printf '%s-setup: key=%s binary=%s\n' "$name" "$key" "$binary"
-  exit 0
-fi
-build_runtime
+trap clean_build EXIT
+compile_runtime || exit 1
+build_scratch
+publish_runtime || exit 1
+placed
