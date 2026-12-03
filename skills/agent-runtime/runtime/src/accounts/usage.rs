@@ -253,7 +253,6 @@ pub fn parse_claude(body: &Value, rounding: Rounding) -> Value {
 ///
 /// [Codex rate-limit protocol]: https://github.com/openai/codex/blob/b392250f487949a79931ef4f7871bfdacc19c6e9/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L809
 pub fn parse_codex(body: &Value, rounding: Rounding) -> Value {
-    let round = |p: f64| p.floor();
     let flag = |v: Option<&Value>| v.and_then(Value::as_bool).map_or(Value::Null, Value::from);
     let spent = body
         .get("spend_control")
@@ -289,7 +288,7 @@ pub fn parse_codex(body: &Value, rounding: Rounding) -> Value {
         .filter_map(|key| body.pointer(&format!("/rate_limit/{key}")))
         .filter(|w| !w.is_null())
         .map(|w| Window {
-            pct: pct(w.get("used_percent"), rounding, round),
+            pct: pct(w.get("used_percent"), rounding, codex_rounded_pct),
             resets_at: w
                 .get("reset_at")
                 .and_then(Value::as_f64)
@@ -323,6 +322,10 @@ pub fn parse_codex(body: &Value, rounding: Rounding) -> Value {
             "session": session.map_or(Value::Null, |w| w.resets_at.clone()),
         },
     })
+}
+
+pub(super) fn codex_rounded_pct(pct: f64) -> f64 {
+    pct.floor()
 }
 
 /// Copilot: the monthly pool from `quota_snapshots.premium_interactions`,

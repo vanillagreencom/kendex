@@ -978,6 +978,10 @@ impl UsageQuery<'_> {
         // The declared credential is checked by its fingerprint in Key::read.
         self.key.declared.is_none() && credential_newer(self.harness, self.key.dir, record)
     }
+
+    fn usage_login_unchanged(&self, record: &Path) -> bool {
+        self.renewed || !self.credential_newer(record)
+    }
 }
 
 /// Evidence a usage refusal gives about the credential it answered.
@@ -1025,11 +1029,18 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
     let harness = query.harness;
     let dir = query.key.dir;
     let record = |ctx: &mut Ctx| -> Option<(Reading, UsageRefusal)> {
-        if !query.renewed && query.credential_newer(&path) {
+        if !query.usage_login_unchanged(&path) {
             return None;
         }
         let record = query.key.read(&path)?;
-        match cache::figure(&record, harness, Some(ctx.serve_max_age), ctx.now) {
+        // Earlier accounts and the refresh lock can delay this read.
+        let now = ctx.usage_now();
+        let figure_now = if ctx.codex_inventory(harness) {
+            now
+        } else {
+            ctx.now
+        };
+        match cache::figure(&record, harness, Some(ctx.serve_max_age), figure_now) {
             FigureRead::Served(figure) => {
                 return Some((served(figure, "ok", String::new()), UsageRefusal::None));
             }
@@ -1038,9 +1049,6 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
                 .push(format!("usage-cache-reset account={dir} resets-at={reset}")),
             FigureRead::Miss => {}
         }
-        // A caller may have been measuring other accounts or waiting on
-        // the lock since ctx.now. Use the clock at the refusal read.
-        let now = ctx.usage_now();
         let (refusal, age) = cache::refusal(&record, "usage", now)?;
         let evidence = refusal_evidence(&refusal);
         Some((
@@ -1124,10 +1132,7 @@ fn spans(
     (prior, rated_from)
 }
 
-/// A recorded refusal as the account's reading: a 429 answered from the
-/// last figure beside it while that figure is younger than five hours and no consumed bucket reset arrived; any other refusal, and a
-/// 429 with no such figure, reported as the record states it with no
-/// windows and the record's own age.
+/// A recorded refusal can carry a retained figure or its age.
 fn refused_reading(
     ctx: &Ctx,
     record: &cache::Record,
@@ -1137,9 +1142,9 @@ fn refused_reading(
     now: u64,
 ) -> Reading {
     if refusal.status == "rate_limited"
-        && let FigureRead::Served(figure) = cache::figure(record, harness, Some(FIVE_HOURS_S), now)
+        && let Some(figure) = backoff_figure(ctx, record, harness, now)
     {
-        let mut reading = backed_off(ctx, harness, figure, refusal.detail.clone());
+        let mut reading = figure.reading(&refusal.detail);
         reading.refused_endpoint = Some("usage");
         return reading;
     }
@@ -1154,20 +1159,52 @@ fn refused_reading(
     reading
 }
 
-/// Operational reads can use the retained sample during a 429. The Codex
-/// inventory reports it only within the normal cache freshness interval.
-fn backed_off(ctx: &Ctx, harness: Harness, figure: Box<cache::Figure>, detail: String) -> Reading {
-    if ctx.codex_inventory(harness) && figure.age >= ctx.serve_max_age {
-        let mut reading =
-            Reading::refused("rate_limited", format!("{detail}; usage figure expired"));
-        reading.age = Some(figure.age);
-        return reading;
+enum BackoffFigure {
+    Current(Box<cache::Figure>),
+    Expired(u64),
+}
+
+impl BackoffFigure {
+    fn reading(self, detail: &str) -> Reading {
+        match self {
+            Self::Current(figure) => served(
+                figure,
+                "rate_limited",
+                format!("{detail}; these are the last figures it gave"),
+            ),
+            Self::Expired(age) => {
+                let mut reading =
+                    Reading::refused("rate_limited", format!("{detail}; usage figure expired"));
+                reading.age = Some(age);
+                reading
+            }
+        }
     }
-    served(
-        figure,
-        "rate_limited",
-        format!("{detail}; these are the last figures it gave"),
-    )
+}
+
+fn backoff_figure(
+    ctx: &Ctx,
+    record: &cache::Record,
+    harness: Harness,
+    now: u64,
+) -> Option<BackoffFigure> {
+    let max_age = if ctx.codex_inventory(harness) {
+        ctx.serve_max_age.min(FIVE_HOURS_S)
+    } else {
+        FIVE_HOURS_S
+    };
+    match cache::figure(record, harness, Some(max_age), now) {
+        FigureRead::Served(figure) => Some(BackoffFigure::Current(figure)),
+        // A figure retained by the operational backoff still avoids
+        // immediately retrying the refused request.
+        FigureRead::Miss if max_age < FIVE_HOURS_S => {
+            match cache::figure(record, harness, Some(FIVE_HOURS_S), now) {
+                FigureRead::Served(figure) => Some(BackoffFigure::Expired(figure.age)),
+                FigureRead::Miss | FigureRead::Reset(_) => None,
+            }
+        }
+        FigureRead::Miss | FigureRead::Reset(_) => None,
+    }
 }
 
 /// A usage 429 can authorize succession. A 403 without a confirmed plan
@@ -1494,7 +1531,7 @@ fn refused_answer(
     query: &UsageQuery<'_>,
     url: &str,
     answer: &usage::Answer,
-    kept: Option<Box<cache::Figure>>,
+    kept: Option<BackoffFigure>,
     retried: bool,
 ) -> (Reading, UsageRefusal) {
     let harness = query.harness;
@@ -1536,29 +1573,24 @@ fn refused_answer(
     };
     remember_usage_refusal(ctx, query, refusal, status != PLAN_ENDED, end_stamp);
     let mut reading = match kept {
-        Some(figure) => backed_off(ctx, harness, figure, detail),
+        Some(figure) => figure.reading(&detail),
         None => Reading::refused(&status, detail),
     };
     reading.refused_endpoint = Some("usage");
     (reading, evidence)
 }
 
-fn keep_usage(ctx: &Ctx, query: &UsageQuery<'_>) -> bool {
-    query.harness != Harness::Claude
-        || query.renewed
-        || !query.credential_newer(&query.key.path(&ctx.usage_dir))
+fn keep_usage(query: &UsageQuery<'_>, path: &Path) -> bool {
+    !matches!(query.harness, Harness::Claude | Harness::Codex) || query.usage_login_unchanged(path)
 }
 
-fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<Box<cache::Figure>> {
-    if !keep_usage(ctx, query) {
+fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<BackoffFigure> {
+    let path = query.key.path(&ctx.usage_dir);
+    if !keep_usage(query, &path) {
         return None;
     }
-    let path = query.key.path(&ctx.usage_dir);
     let record = query.key.read(&path)?;
-    match cache::figure(&record, query.harness, Some(FIVE_HOURS_S), ctx.usage_now()) {
-        FigureRead::Served(figure) => Some(figure),
-        FigureRead::Reset(_) | FigureRead::Miss => None,
-    }
+    backoff_figure(ctx, &record, query.harness, ctx.usage_now())
 }
 
 fn remember_usage_refusal(
@@ -1569,7 +1601,7 @@ fn remember_usage_refusal(
     end_stamp: Option<u64>,
 ) {
     let path = query.key.path(&ctx.usage_dir);
-    let keep = keep && keep_usage(ctx, query);
+    let keep = keep && keep_usage(query, &path);
     if let Err(cause) =
         cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, keep, end_stamp)
     {
@@ -1801,13 +1833,7 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
             row[key] = value.clone();
         }
     }
-    binding_and_rate(
-        &mut row,
-        e.harness,
-        rounding,
-        prior.as_ref(),
-        rated_from.as_ref(),
-    );
+    binding_and_rate(&mut row, e.harness, prior.as_ref(), rated_from.as_ref());
     // Carried only while ahead, so a row with no spent window keeps the
     // shape every reader of it parses.
     if let Some(until) = buckets
@@ -1917,10 +1943,12 @@ fn wall_overlay(
 fn binding_and_rate(
     row: &mut Value,
     harness: Harness,
-    rounding: Rounding,
     prior: Option<&(Value, u64)>,
     rated_from: Option<&(Value, u64)>,
 ) {
+    row["usage_rate_state"] = json!("one-sample");
+    row["usage_rate_pct_per_min"] = Value::Null;
+    row["projected_wall_minutes"] = Value::Null;
     let ended = row["status"] == json!(PLAN_ENDED);
     let measured = matches!(row["status"].as_str(), Some("ok" | "rate_limited"));
     let headroom = row["headroom_pct"].as_f64();
@@ -1953,18 +1981,19 @@ fn binding_and_rate(
     };
     let Some((bucket, label, pct, resets_at)) = binding else {
         row["wall"] = Value::Null;
-        row["usage_rate_state"] = json!("one-sample");
-        row["usage_rate_pct_per_min"] = Value::Null;
-        row["projected_wall_minutes"] = Value::Null;
         return;
     };
     row["wall"] = json!(pct);
     row["binding_bucket"] = json!(bucket);
     row["binding_resets_at"] = resets_at.clone();
+    // Rate anchors advance on plan windows alone.
+    if bucket == super::SESSION.bucket {
+        return;
+    }
     // The judged window's figure in an earlier sample, and whether that
     // sample is an unlimited pool.
     let figure_in = |sample: &Value| -> (Option<f64>, bool) {
-        let mut prior_buckets = usage::parse_body(harness, sample, rounding);
+        let mut prior_buckets = usage::parse_body(harness, sample, Rounding::Rounded);
         usage::utc_resets(&mut prior_buckets);
         let candidates: Vec<(Option<String>, Option<f64>, Value)> = if bucket == "model" {
             prior_buckets["model_buckets"]
@@ -1982,7 +2011,6 @@ fn binding_and_rate(
         } else {
             let key = WINDOWS
                 .iter()
-                .chain([&super::SESSION])
                 .find(|w| w.bucket == bucket)
                 .map_or("", |w| w.field);
             vec![(
@@ -2006,7 +2034,13 @@ fn binding_and_rate(
             let (pct, unlimited) = figure_in(s);
             ((pct, unlimited || unlimited_now), *secs)
         });
-    let delta = prior_pct.map(|p| pct - p);
+    // Compare on the scale the cache uses to displace a plan anchor.
+    let rated_pct = if harness == Harness::Codex {
+        usage::codex_rounded_pct(pct)
+    } else {
+        pct
+    };
+    let delta = prior_pct.map(|p| rated_pct - p);
     let mut state = rate_state(delta, elapsed, unlimited);
     let mut rated = delta.filter(|_| state == "measured").map(|d| (d, elapsed));
     // Within one step of the anchor the figure measures nothing new, so the
@@ -2025,16 +2059,9 @@ fn binding_and_rate(
         }
     }
     row["usage_rate_state"] = json!(state);
-    match rated {
-        Some((d, elapsed)) => {
-            row["usage_rate_pct_per_min"] = json!(d * 60.0 / elapsed as f64);
-            row["projected_wall_minutes"] =
-                json!(((100.0 - pct) * elapsed as f64 / (d * 60.0)).ceil());
-        }
-        None => {
-            row["usage_rate_pct_per_min"] = Value::Null;
-            row["projected_wall_minutes"] = Value::Null;
-        }
+    if let Some((d, elapsed)) = rated {
+        row["usage_rate_pct_per_min"] = json!(d * 60.0 / elapsed as f64);
+        row["projected_wall_minutes"] = json!(((100.0 - pct) * elapsed as f64 / (d * 60.0)).ceil());
     }
 }
 
@@ -2096,6 +2123,68 @@ mod tests {
     use crate::accounts::{FleetFacts, Naming, PickAnswer, PickRequest, pick};
     use crate::controller::views::{Caller, Seat};
     use crate::settings::Judged;
+
+    #[test]
+    fn codex_inventory_checks_cache_age_when_the_account_is_read() {
+        let now = 1_800_000_000;
+        let mut accounts = super::super::tests::settings();
+        accounts.usage_ttl = 300;
+        accounts.usage_max_age = 0;
+        let accounts = Judged::of("accounts", Ok(accounts));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = Judged::of("state", Ok(root.clone()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &state,
+            home: None,
+            copilot_home: None,
+            controller_preference: "",
+            account_tokens: &tokens,
+        };
+        let settings = accounts.get().unwrap();
+        let mut ctx = Ctx::new(&env, &settings, now).unwrap();
+        ctx.view = View::Inventory;
+        ctx.started -= Duration::from_secs(10);
+        let account = root.join(".codex");
+        let dir = account.to_str().unwrap();
+        let query = UsageQuery {
+            harness: Harness::Codex,
+            key: cache::Key::stored("codex", dir),
+            token: "fixture",
+            account_id: "",
+            renewed: false,
+            plan: None,
+        };
+        let path = query.key.path(&ctx.usage_dir);
+        cache::write_figure(
+            &path,
+            "codex",
+            dir,
+            json!({"rate_limit": {"primary_window": {
+                "used_percent": 42, "limit_window_seconds": 604_800, "reset_at": now + 86_400
+            }}}),
+            now - 295,
+        );
+        cache::write_refusal(
+            &path,
+            "codex",
+            dir,
+            Refusal {
+                endpoint: "usage".to_owned(),
+                status: "refused".to_owned(),
+                code: Some("403".to_owned()),
+                detail: String::new(),
+                expires_at: now + 120,
+            },
+            now,
+        )
+        .unwrap();
+        let read = usage_reading(&mut ctx, &query);
+        assert!(read.reading.usage.is_none());
+        assert_eq!(read.refusal, UsageRefusal::Accepted);
+    }
 
     #[test]
     fn a_confirmed_plan_end_survives_credential_changes_and_backoff_until_measured_recovery() {
