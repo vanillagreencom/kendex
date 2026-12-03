@@ -3,6 +3,7 @@ import argparse
 import base64
 import copy
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+import errno
 import io
 import itertools
 import json
@@ -752,8 +753,8 @@ class OwnerAsksContract(unittest.TestCase):
                 # The command quoted through the host's login shell, the
                 # route a host read took before it went to bash -s.
                 ("jarvis/scripts/lib/owner_asks.py",
-                 'result = execute(argv, data=command + "\\n" + payload,',
-                 'result = execute(watch.host_args(target, "bash -c " + shlex.quote(command)), data=payload,',
+                 'data = command + "\\n" + payload',
+                 'argv = watch.host_args(target, "bash -c " + shlex.quote(command))\n                    data = payload',
                  "PublicOwnerAsks.test_remote_read_answers_alike_under_each_login_shell", "(login='fish')"),
                 ("jarvis/scripts/lib/owner_asks.py", 'phases.setdefault(phase, time.monotonic())', 'phases.setdefault("ssh-start", time.monotonic())',
                  "OwnerAsksContract.test_mailbox_deadline_names_the_last_complete_phase", "(phase='mailbox-read')"),
@@ -1305,6 +1306,58 @@ os.execvp(argv[0], argv)
         result, deliveries = self.run_cli("deliver")
         self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
                          (0, [reply], []), result.stderr)
+
+    def test_delivery_distinguishes_directory_mutex_contention_from_creation_error(self):
+        origin, _, notice = self.owner_presentation(stable=True)
+        reply = self.queue_notice_reply(notice, 2)
+        mailbox = origin / "tmp/lane-mail/overseer"
+        mutex = mailbox / "to-overseer.jsonl.d"
+        startup = self.root / "no-flock.sh"
+        startup.write_text('command() {\n'
+                           '  if [ "$#" -eq 2 ] && [ "$1:$2" = -v:flock ]; then return 1; fi\n'
+                           '  builtin command "$@"\n'
+                           '}\n')
+        prefix = "jarvis-session: owner-asks-timeout="
+
+        def refused_delivery():
+            result, deliveries = self.run_cli("deliver")
+            self.assertEqual((result.returncode, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
+                             (1, [], [notice]), result.stderr)
+            failure, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                        if line.startswith("jarvis-session: owner-asks-failure=")]
+            self.assertEqual(failure["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
+            return result.stderr, failure
+
+        with patch.dict(self.env, {"BASH_ENV": str(startup), "JARVIS_OWNER_ASK_BUDGET": "7"}):
+            with self.subTest(lock="creation-error"):
+                mode = mailbox.stat().st_mode & 0o777
+                mailbox.chmod(0o555)
+                try:
+                    # Root can bypass the permission check. A file at the
+                    # mutex path is also a real creation error on that host.
+                    writable = os.access(mailbox, os.W_OK)
+                    if writable:
+                        mutex.touch()
+                    stderr, failure = refused_delivery()
+                    cause = errno.EEXIST if writable else errno.EACCES
+                    self.assertIn(f"[Errno {cause}]", failure["detail"])
+                    self.assertNotIn(prefix, stderr)
+                finally:
+                    mailbox.chmod(mode)
+                    if mutex.is_file():
+                        mutex.unlink()
+            with self.subTest(lock="held-directory"):
+                mutex.mkdir()
+                try:
+                    stderr, _ = refused_delivery()
+                    self.assertIn(prefix, stderr)
+                finally:
+                    mutex.rmdir()
+
+            result, deliveries = self.run_cli("deliver")
+            self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
+                             (0, [reply], []), result.stderr)
+            self.assertNotIn(prefix, result.stderr)
 
     def test_slow_destination_keeps_list_render_and_healthy_action(self):
         local = self.mail(self.home, "ask", "Local question", "--to", "owner", "--options", "a,b", "--reserved")

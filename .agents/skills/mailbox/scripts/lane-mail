@@ -1360,7 +1360,7 @@ lm_read_refusal() { # KEY PATH [CAUSE]
 # A reader can hold the cursor lock while taking a mailbox snapshot.
 lm_locked() ( # FD PATH COMMAND...
   local fd="$1" path="$2" open_err="${WORK_DIR:-/dev}/open.err" locked_err="${WORK_DIR:-/dev}/locked.err"
-  local key=lock-failed ORCH_LOCK_DEADLINE_EXPIRED=0
+  local key=lock-failed ORCH_LOCK_DEADLINE_EXPIRED=0 ORCH_LOCK_ERROR=""
   [ -n "${WORK_DIR:-}" ] || { open_err=/dev/null; locked_err=/dev/null; }
   shift 2
   ORCH_LOCK_MUTEX_DIR=""
@@ -1373,7 +1373,7 @@ lm_locked() ( # FD PATH COMMAND...
   fi
   if ! orch_take_lock "$fd" "$path" 30 "$LOCK_DEADLINE_NS" 2>"$locked_err"; then
     [ "$ORCH_LOCK_DEADLINE_EXPIRED" -eq 0 ] || key=lock-deadline-expired
-    lm_read_refusal "$key" "$path" "$(<"$locked_err")"
+    lm_read_refusal "$key" "$path" "${ORCH_LOCK_ERROR:-$(<"$locked_err")}"
   fi
   trap orch_release_lock EXIT
   "$@"
