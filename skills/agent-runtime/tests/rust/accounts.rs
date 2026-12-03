@@ -4367,6 +4367,162 @@ fn each_endpoint_shape_is_read_as_its_recorded_body() {
 }
 
 #[test]
+fn roster_reports_copilot_billing_and_entitlement_without_requiring_a_counted_pool() {
+    let mut world = World::new(&[]);
+    world.write_fleet(Vec::new(), None);
+    let body = |premium| json!({"copilot_plan": "enterprise", "quota_snapshots": {"premium_interactions": premium}});
+    let counted = json!({"entitlement": 100, "remaining": 85, "credits_used": 15});
+    let mut billed_at_root = body(counted.clone());
+    billed_at_root["token_based_billing"] = json!(true);
+    // Premium-interaction fixtures from Jarvis's BRAD-437 roster migration probes.
+    let cases = [
+        (
+            "request-counted",
+            body(
+                json!({"entitlement": 100, "remaining": 85, "credits_used": 15,
+                        "token_based_billing": false}),
+            ),
+            json!({"unit": "requests", "token_based_billing": false, "unlimited": false,
+                   "granted": 100, "remaining": 85, "used": 15}),
+            json!(15),
+            json!(15),
+        ),
+        (
+            "billing-omitted",
+            body(counted),
+            json!({"unit": null, "token_based_billing": null, "unlimited": false,
+                   "granted": 100, "remaining": 85, "used": 15}),
+            json!(15),
+            json!(15),
+        ),
+        (
+            "billing-at-root",
+            billed_at_root,
+            json!({"unit": "AIC", "token_based_billing": true, "unlimited": false,
+                   "granted": 100, "remaining": 85, "used": 15}),
+            json!(15),
+            json!(15),
+        ),
+        (
+            "request-unlimited",
+            body(
+                json!({"entitlement": 100, "credits_used": 15, "unlimited": true,
+                        "token_based_billing": false}),
+            ),
+            json!({"unit": "requests", "token_based_billing": false, "unlimited": true,
+                   "granted": 100, "remaining": null, "used": null}),
+            json!(15),
+            json!(0),
+        ),
+        (
+            "credit-unlimited",
+            body(
+                json!({"entitlement": 100, "credits_used": 15, "unlimited": true,
+                        "token_based_billing": true}),
+            ),
+            json!({"unit": "AIC", "token_based_billing": true, "unlimited": true,
+                   "granted": 100, "remaining": null, "used": null}),
+            json!(15),
+            json!(0),
+        ),
+        (
+            "credit-without-remaining",
+            body(json!({"entitlement": 100, "credits_used": 15, "token_based_billing": true})),
+            json!({"unit": "AIC", "token_based_billing": true, "unlimited": false,
+                   "granted": 100, "remaining": null, "used": null}),
+            json!(15),
+            json!(null),
+        ),
+        (
+            "request-without-remaining",
+            body(json!({"entitlement": 100, "credits_used": 15, "token_based_billing": false})),
+            json!({"unit": "requests", "token_based_billing": false, "unlimited": false,
+                   "granted": 100, "remaining": null, "used": null}),
+            json!(15),
+            json!(null),
+        ),
+        (
+            "no-entitlement",
+            body(json!({"entitlement": 0, "credits_used": 15, "token_based_billing": true})),
+            json!({"unit": "AIC", "token_based_billing": true, "unlimited": false,
+                   "granted": 0, "remaining": null, "used": null}),
+            json!(15),
+            json!(null),
+        ),
+        // Paid-overage response recorded at https://linear.app/vanillagreen/issue/KEN-4016.
+        (
+            "paid-overage",
+            json!({"quota_snapshots": {"premium_interactions": {
+                "unlimited": true, "entitlement": 0, "remaining": 0,
+                "quota_remaining": 0, "credits_used": 1_054_584, "overage_permitted": true,
+            }}}),
+            json!({"unit": null, "token_based_billing": null, "unlimited": false,
+                   "granted": 0, "remaining": 0, "used": null}),
+            json!(1_054_584),
+            json!(100),
+        ),
+        (
+            "billing-only",
+            json!({"token_based_billing": true}),
+            json!({"unit": "AIC", "token_based_billing": true, "unlimited": false,
+                   "granted": null, "remaining": null, "used": null}),
+            json!(null),
+            json!(null),
+        ),
+        (
+            "remaining-only",
+            body(json!({"entitlement": null, "remaining": 85, "credits_used": null})),
+            json!({"unit": null, "token_based_billing": null, "unlimited": false,
+                   "granted": null, "remaining": 85, "used": null}),
+            json!(null),
+            json!(null),
+        ),
+        (
+            "no-quota",
+            json!({"token_based_billing": null, "quota_snapshots": {"premium_interactions": null}}),
+            json!(null),
+            json!(null),
+            json!(null),
+        ),
+    ];
+    let rows: Vec<Value> = cases
+        .iter()
+        .map(|(alias, ..)| {
+            let mut row = measured(alias, 20, 10);
+            row["harness"] = json!("copilot");
+            row
+        })
+        .collect();
+    world.plant_listing(&rows);
+    for (alias, body, ..) in &cases {
+        std::fs::remove_file(world.record_path("copilot", alias)).unwrap();
+        world.plant_answer(&format!("token-{alias}"), "copilot", body, None);
+    }
+
+    let roster = world.roster();
+    let rows = roster["rows"].as_array().unwrap();
+    for (alias, _, expected_credits, credits_used, monthly_pct) in &cases {
+        let record = &rows
+            .iter()
+            .find(|row| row["alias"] == json!(alias))
+            .unwrap()["record"];
+        assert_eq!(record.get("credits_used"), Some(credits_used), "{alias}");
+        assert_eq!(record.get("monthly_pct"), Some(monthly_pct), "{alias}");
+        if let Some(fields) = expected_credits.as_object() {
+            for (field, expected) in fields {
+                assert_eq!(
+                    record["credits"].get(field),
+                    Some(expected),
+                    "{alias}: {field}"
+                );
+            }
+        } else {
+            assert_eq!(record.get("credits"), Some(expected_credits), "{alias}");
+        }
+    }
+}
+
+#[test]
 fn codex_credit_room_requires_a_readable_spend_control() {
     // Credit fields from https://github.com/openai/codex/issues/53559.
     let pro = json!({

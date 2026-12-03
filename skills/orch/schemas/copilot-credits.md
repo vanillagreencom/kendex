@@ -1,6 +1,6 @@
 # Copilot credit record
 
-Read when a pick, a roster line or a lane's account names a Copilot pool. The record is one account's monthly AI credit pool. Agent-runtime's account listing reads it from GitHub's usage endpoint with the account's stored login. `emit` in [`listing.rs`](../../agent-runtime/runtime/src/accounts/listing.rs) and `parse_copilot` in [`usage.rs`](../../agent-runtime/runtime/src/accounts/usage.rs) own the record.
+Read when a pick, a roster line or a lane's account names a Copilot pool. The record describes one account's monthly quota. Agent-runtime's account listing reads it from GitHub's usage endpoint with the account's stored login. `emit` in [`listing.rs`](../../agent-runtime/runtime/src/accounts/listing.rs) and `parse_copilot` in [`usage.rs`](../../agent-runtime/runtime/src/accounts/usage.rs) own the record.
 
 An account is a Copilot CLI home, read through its `config.json` login or the Secret Service item that login names. It can also be a Pi root on a `github-copilot/` model, read through its `auth.json` entry. A provider's `accounts` row reads a pool as `harness=copilot` or `harness=pi` ([lane-host.md § Provider protocol](lane-host.md#provider-protocol)). Where neither the login nor a provider row answers, the account's `AGENT_RUNTIME_COPILOT_POOL` entry states the pool.
 
@@ -34,21 +34,27 @@ An account is a Copilot CLI home, read through its `config.json` login or the Se
 | `headroom_pct` | 100 minus `monthly_pct`; null where unmeasured. |
 | `binding_bucket`, `binding_resets_at`, `resets.monthly` | `monthly`, and the pool's reset in ISO 8601 UTC: the endpoint's `quota_reset_date_utc`, or a provider row's `monthly-resets`. All three are null where unmeasured. The reset is null for a stated reading and wherever no date is given. |
 | `usage_age_s` | Seconds since the endpoint answered the served figure. |
-| `credits_used` | The endpoint's raw `quota_snapshots.premium_interactions.credits_used`, on a `copilot` or `pi` record. It is null where absent or not a number, and on a provider or stated reading. Judge nothing by it: `monthly_pct` and `credits.used` come from `entitlement` and `remaining`. |
-| `credits` | The counts ([§ Credits](#credits)); null where unmeasured. |
+| `credits_used` | The endpoint's raw `quota_snapshots.premium_interactions.credits_used`. It is null when unavailable and on provider or stated readings. |
+| `credits` | The quota and billing fields when available ([§ Credits](#credits)). |
 
 ## Credits
 
-`credits` on a counted pool:
+For an endpoint reading, `credits` is an object when the response supplies a numeric `entitlement`, `remaining` or `credits_used`, or a boolean `token_based_billing`. It is null otherwise. A successful response with partial quota data can carry the object with `monthly_pct` null and status `no_usage_data`. The chooser uses `monthly_pct` to determine headroom.
+
+The object has the following fields for counted, unlimited and partial endpoint readings. Endpoint field names refer to `quota_snapshots.premium_interactions` unless specified.
 
 | Field | Meaning |
 |---|---|
-| `unit` | `AIC`, AI credits. |
-| `unlimited` | `false`. |
-| `used` | `entitlement` less `remaining`; `monthly_pct` is judged from it. A stated reading gives the stated used. |
-| `granted` | The monthly grant, `entitlement`. A stated reading gives the stated grant. |
-| `remaining` | The endpoint's `remaining`. A stated reading gives the grant less the used, never below 0. |
-| `over`, `overage_permitted`, `token_based_billing` | The endpoint's `overage_count`, `overage_permitted` and `token_based_billing`; absent on a stated reading. `overage_permitted` gives a pool at its grant no room. |
-| `measured_at` | When the listing read the figure, in ISO 8601 UTC. |
+| `unit` | `AIC` for AI credits when `token_based_billing` is `true`, `requests` when it is `false`, or null when it is unavailable. |
+| `unlimited` | The record's top-level `unlimited` value. |
+| `used` | `entitlement` less `remaining` for a counted pool. This requires a positive numeric entitlement, a numeric remainder and no `unlimited: true`. In every other case, `used` is null. |
+| `granted` | Numeric `entitlement`, or null when unavailable. |
+| `remaining` | Numeric `remaining`, or null when unavailable. |
+| `over` | Numeric `overage_count`, or null when unavailable. |
+| `overage_permitted` | `true` only when the endpoint gives `overage_permitted: true`. |
+| `token_based_billing` | The boolean from the snapshot, or the response's top-level boolean if the snapshot field is unreadable. Null when neither supplies a boolean. |
+| `measured_at` | The reading time in ISO 8601 UTC. |
 
-An unlimited seat's `credits` is `{unit: "AIC", unlimited: true, measured_at}`. A provider row's record takes `monthly_pct` from the row's `monthly-pct` and carries no `credits`.
+For a stated reading, the object carries `unit: "AIC"`, `unlimited: false`, the stated `used` and `granted`, `remaining` as the grant less the used with a minimum of zero, and `measured_at`.
+
+A provider row's record takes `monthly_pct` from the row's `monthly-pct` and gives `credits` as null.

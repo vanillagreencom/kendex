@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::wall::canon;
@@ -350,40 +350,36 @@ pub(super) fn codex_rounded_pct(pct: f64) -> f64 {
     pct.floor()
 }
 
-/// Copilot: the monthly pool from `quota_snapshots.premium_interactions`,
-/// the used count being the grant less `remaining` (the endpoint's own
-/// `credits_used` is not the pool github.com shows), the share used
-/// rounded up so a pool one credit short of its grant never reads as
-/// having more, 100 at or past the grant whatever overage the account
-/// permits, 0 where more remains than was granted. A boolean `unlimited`
-/// with a positive entitlement is a pool at 0 percent used; without that
-/// entitlement it is spent. An answer lacking `remaining` or `entitlement`
-/// as numbers, or with an entitlement of zero, measures nothing unless it
-/// says unlimited.
+/// The chooser's pool use comes from the grant less `remaining`, the pool
+/// github.com shows. Round its share up so a fraction of a percent left
+/// cannot qualify as headroom. The endpoint's raw month consumption and
+/// billing metadata can be read independently of that pool.
 pub fn parse_copilot(body: &Value) -> Value {
     let q = body
         .pointer("/quota_snapshots/premium_interactions")
-        .filter(|q| q.is_object())
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
+        .unwrap_or(&Value::Null);
     let remaining = q.get("remaining").and_then(Value::as_f64);
     let granted = q.get("entitlement").and_then(Value::as_f64);
+    let credits_used = q.get("credits_used").and_then(Value::as_f64);
+    let token_based_billing = q
+        .get("token_based_billing")
+        .and_then(Value::as_bool)
+        .or_else(|| body.get("token_based_billing").and_then(Value::as_bool));
     let unlimited_flag = q.get("unlimited") == Some(&Value::Bool(true));
-    let unlimited = unlimited_flag && granted.is_some_and(|g| g > 0.0);
-    let counted = remaining.is_some() && granted.is_some_and(|g| g > 0.0);
-    let pct = if unlimited {
-        Some(0.0)
-    } else if unlimited_flag {
-        Some(100.0)
-    } else if !counted {
-        None
-    } else {
-        let (r, g) = (remaining.unwrap_or(0.0), granted.unwrap_or(1.0));
-        Some(if r <= 0.0 {
+    let positive_grant = granted.filter(|g| *g > 0.0);
+    let unlimited = unlimited_flag && positive_grant.is_some();
+    let (pct, used) = if unlimited_flag {
+        (Some(if unlimited { 0.0 } else { 100.0 }), None)
+    } else if let Some((r, g)) = remaining.zip(positive_grant) {
+        let used = g - r;
+        let pct = if r <= 0.0 {
             100.0
         } else {
-            ((g - r) * 100.0 / g).ceil().max(0.0)
-        })
+            (used * 100.0 / g).ceil().max(0.0)
+        };
+        (Some(pct), Some(used))
+    } else {
+        (None, None)
     };
     let reset = body
         .get("quota_reset_date_utc")
@@ -408,23 +404,25 @@ pub fn parse_copilot(body: &Value) -> Value {
                 None
             }
         });
-    let credits = if unlimited {
-        json!({"unit": "AIC", "unlimited": true})
-    } else if counted {
-        let (r, g) = (remaining.unwrap_or(0.0), granted.unwrap_or(0.0));
+    let credits = if granted.is_some()
+        || remaining.is_some()
+        || credits_used.is_some()
+        || token_based_billing.is_some()
+    {
+        let unit = token_based_billing.map(|enabled| if enabled { "AIC" } else { "requests" });
         json!({
-            "unit": "AIC", "unlimited": false,
-            "used": g - r, "granted": g, "remaining": r,
+            "unit": unit, "unlimited": unlimited,
+            "used": used, "granted": granted, "remaining": remaining,
             "over": number(q.get("overage_count")),
             "overage_permitted": q.get("overage_permitted") == Some(&Value::Bool(true)),
-            "token_based_billing": q.get("token_based_billing").and_then(Value::as_bool).map_or(Value::Null, Value::from),
+            "token_based_billing": token_based_billing,
         })
     } else {
         Value::Null
     };
     json!({
         "monthly_pct": f64_value(pct),
-        "credits_used": number(q.get("credits_used")),
+        "credits_used": credits_used,
         "unlimited": unlimited,
         "credits": credits,
         "plan": string(body.get("copilot_plan")),
