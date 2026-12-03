@@ -936,12 +936,19 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
             }
         };
         stage.round_id = Some(r.id.round_id.clone());
-        // An empty command can carry CI admission only with the run's actual close.
-        let ci_pending = run.verdict == "pending"
-            && stage.end.is_some()
-            && stage.outcome == Some(StageOutcome::Pass);
+        // A standalone CI receipt needs the run's actual close. The
+        // released scoped selector can also close with no verdict.
+        let completed = stage.end.and(stage.outcome);
         let Some(proof) = stage.proof.as_mut().filter(|p| match p.mode {
-            ValidateMode::Ci => ci_pending,
+            ValidateMode::Ci => match (r.validate.as_str(), run.verdict.as_str(), completed) {
+                ("pass", "pending", Some(StageOutcome::Pass)) => true,
+                (
+                    "no-verdict",
+                    "no-verdict",
+                    Some(StageOutcome::NoVerdict | StageOutcome::Stopped),
+                ) => !p.cmd.is_empty(),
+                _ => false,
+            },
             ValidateMode::Full | ValidateMode::Range | ValidateMode::Docs => !p.cmd.is_empty(),
         }) else {
             return Err(refuse(
