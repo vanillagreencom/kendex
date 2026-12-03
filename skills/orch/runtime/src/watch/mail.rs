@@ -56,12 +56,15 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use agent_runtime::intent::{EffectOp, Intent};
+use agent_runtime::protocol::Outcome;
+
 use crate::error::{Error, Result};
 use crate::mailbox::{BoxEvents, Cursor, Drain, Drained, Envelope, Mailbox, Refusal, Resolved};
 use crate::ops::mail::MailCursor;
 use crate::schedule::Duty;
 use crate::settings::Settings;
-use crate::state::{self, FleetState, Lane, LaneStatus, Record};
+use crate::state::{self, FleetState, Lane, LaneStatus};
 use crate::watch::ended;
 use crate::watch::hosted::Unread;
 use crate::watch::wake::{OVERSEER_TARGET, UNREAD_KIND};
@@ -551,13 +554,13 @@ fn readable(lane: &Lane) -> Result<Option<(Option<String>, Drain)>> {
     clippy::disallowed_methods,
     reason = "the mail duty's one read of the fleet record it serves: which lanes have a mailbox to read, judged on a snapshot and acted on nowhere"
 )]
-fn fleet(path: &Path) -> Result<FleetState> {
+fn fleet(path: &Path, matches: impl FnMut(&Intent) -> bool) -> Result<FleetState> {
     let snapshot = state::load(path)?.ok_or_else(|| {
         Error::Runtime(agent_runtime::Error::RecordMissing {
             path: path.to_path_buf(),
         })
     })?;
-    FleetState::view(path, &snapshot.doc)
+    snapshot.into_fleet_matching(path, matches)
 }
 
 /// The overseer box's byte size: `None` for no box yet; a box that is
@@ -793,7 +796,7 @@ impl MailDuty {
                     if matches!(unread, Unread::Gone { .. }) {
                         return None;
                     }
-                    match fleet(&self.config.fleet) {
+                    match fleet(&self.config.fleet, |_| false) {
                         Ok(current)
                             if current.lanes.iter().any(|record| {
                                 record.item == lane.item
@@ -823,7 +826,11 @@ impl MailDuty {
     /// host, a replaced box read whole once; a lane whose read refuses is
     /// named and left for the next turn.
     fn lanes_turn(&self, tick: &Tick, turn: &mut Turn) -> Result<()> {
-        let fleet = fleet(&self.config.fleet)?;
+        let fleet = fleet(&self.config.fleet, |intent| {
+            intent.op == EffectOp::LaunchSession
+                && intent.outcome == Outcome::Confirmed
+                && intent.reconciled.is_none()
+        })?;
         turn.changes
             .extend(ended::stale_stops(tick.baseline, &fleet));
         let mut local = Vec::new();
@@ -867,6 +874,7 @@ impl MailDuty {
                 Err(e) => turn.refuse(&lane.item, e),
             }
         }
+        drop(fleet);
         let mut read: Vec<(Drain, Drained, Option<String>)> = self
             .drain_local(&local, turn)
             .into_iter()

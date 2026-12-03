@@ -586,15 +586,21 @@ fn read_fleet(path: &Path) -> crate::error::Result<FleetState> {
     let snapshot = state::load(path)?.ok_or_else(|| {
         agent_runtime::Error::refused("fleet-missing", &[("path", &path.display().to_string())])
     })?;
+    let has_queue = snapshot
+        .doc
+        .get("launch_queue")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|queue| !queue.is_empty());
     // Queue checks reject any open intent on the item. Join admission reads
     // the latest launch even if it failed, and occupancy reads the exact
     // close that owns a wall handoff even after confirmation.
     snapshot.into_fleet_matching(path, |intent| {
-        intent.open()
-            || matches!(
-                intent.op,
-                EffectOp::LaunchSession | EffectOp::CloseResources
-            )
+        has_queue
+            && (intent.open()
+                || matches!(
+                    intent.op,
+                    EffectOp::LaunchSession | EffectOp::CloseResources
+                ))
     })
 }
 

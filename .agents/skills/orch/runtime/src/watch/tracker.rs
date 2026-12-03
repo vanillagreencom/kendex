@@ -1196,7 +1196,7 @@ fn load_fleet(path: &Path) -> Result<FleetState> {
                 path: path.to_path_buf(),
             })
         })?
-        .view::<FleetState>(path)
+        .into_fleet_matching(path, |_| false)
 }
 
 /// What the tracker reads settle in one pass.
