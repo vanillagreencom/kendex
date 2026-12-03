@@ -908,12 +908,18 @@ impl Close<'_> {
             wall = Some(read);
         }
         let mut notes = Vec::new();
+        // The provider can read the recorded Pi as exited while its
+        // session still holds panes. Give its stop a chance to end them.
+        let stop = !matches!(judged, LaneState::Exited)
+            || (self.hosted()
+                && self.who.harness.as_deref() == Some("pi")
+                && self.caps.stop == Some(StopKind::Verb));
         if let Some(wait) = self.park() {
             let park = self.park_judge(wait, None)?;
-            if !matches!(judged, LaneState::Exited) || wait.hold {
+            if stop || wait.hold {
                 self.refuse_ask()?;
             }
-            if !matches!(judged, LaneState::Exited) {
+            if stop {
                 self.host_stop(&mut notes)?;
             }
             let closed = self.close_on(Ground::Keep(Some(park.owed_mark())), false)?;
@@ -968,7 +974,7 @@ impl Close<'_> {
         } else {
             ground
         };
-        let acts = !matches!(judged, LaneState::Exited) && self.hosted();
+        let acts = stop && self.hosted();
         let host_absent =
             acts && !self.mail_guard.get() && self.refuse_ask_unless_gone(&mut notes, None)?;
         let landing = self.landing(&ground, host_absent, true)?;

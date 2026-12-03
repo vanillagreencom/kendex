@@ -170,7 +170,7 @@ Before it acts on a named pull request delivery, the merged ground, or an item i
 
 ### Hosted harness
 
-The close stops a hosted lane's harness through its provider. An exited lane needs no stop.
+The close stops a hosted lane's harness through its provider. When the provider reports that the harness has exited, a close or park skips the stop except for Pi on a provider that declares `stop=verb`. The [unanswered-ask checks](#asks-and-mailboxes) apply to that Pi stop.
 
 - On `host-busy step=stop`, ask again.
 - On `harness-unsupported harness=unknown`, pass `harness` (§ Records with no identity).
