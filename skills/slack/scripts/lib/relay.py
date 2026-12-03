@@ -149,6 +149,7 @@ from store import (
     compact,
     format_at,
     parse_at,
+    presentation_root,
     read_binding,
     read_journal,
     read_status,
@@ -851,7 +852,8 @@ class RootRelay:
     def live(self, thread: Thread) -> bool:
         """Whether catch-up re-reads a known thread or a retained presentation."""
         return not thread.missing and (
-            bool(thread.presenter) or thread.open or max(float(thread.ts), thread.active) >= self.settings.horizon(self.clock()))
+            bool(thread.presenter or thread.presentations) or thread.open
+            or max(float(thread.ts), thread.active) >= self.settings.horizon(self.clock()))
 
     def parent_context(self, thread_ts: str, message: Optional[Dict] = None, retries: int = RETRIES) -> Dict:
         """Read a parent's small context once, persisting it across restarts."""
@@ -901,16 +903,23 @@ class RootRelay:
             # With no parent recorded, the whole thread supplies it in the same read.
             since = mark if thread is not None and thread.parent is not None else None
             messages = list(self.api.paged("conversations.replies", "messages", retries=retries, channel=self.channel,
-                                           ts=thread_ts, oldest=since))
+                                           ts=thread_ts, oldest=since, include_all_metadata=self.reply_metadata()))
         messages = sorted(messages, key=lambda m: float(m["ts"]))
         root = next((m for m in messages if str(m["ts"]) == thread_ts), None)
+        if self.reply_metadata():
+            for message in messages:
+                self.recover_presentation(message, bot_user)
         unseen = []
         for message in messages:
             author = author_of(message, self.binding.owner_ids.values(), bot_user)
             if author is not None and float(mark or 0) < float(message["ts"]) <= float(ts) and str(message["ts"]) not in answers:
                 unseen.append({"ts": str(message["ts"]), "author": author,
                                "text": plain(str(message.get("text") or ""), self.user_name)})
-        return dict(self.parent_context(thread_ts, root, retries), thread=unseen)
+        parent = dict(self.parent_context(thread_ts, root, retries), thread=unseen)
+        replacement = self.state.replacement_before(thread_ts, ts)
+        if replacement:
+            parent["envelope"] = replacement
+        return parent
 
     def catch_up(self, bot_user: str, due: Set[str]) -> None:
         """Discover parents once; retained eligible parents supply old-thread
@@ -967,8 +976,10 @@ class RootRelay:
         envelope = thread.envelope if thread is not None else ""
         notice("thread-read-failed", f"ts={thread_ts} id={envelope} reason={err.key} {err.value}")
         missing = err.key == "slack-api-failed" and err.error == "thread_not_found"
-        if missing and thread is not None and not thread.missing and (thread.open or thread.kind == "notice"):
-            self.journal.append(t="resolved", id=thread.envelope, reason="thread_not_found")
+        if (missing and thread is not None and not thread.missing
+                and (thread.open or thread.kind == "notice" or thread.presentations)):
+            env_id = thread.envelope or next(iter(thread.presentations))
+            self.journal.append(t="resolved", id=env_id, reason="thread_not_found")
         return missing
 
     def on_message(self, message: Dict, bot_user: str, active: bool = True, path: str = "live") -> None:
@@ -977,6 +988,7 @@ class RootRelay:
         thread_ts = str(message.get("thread_ts") or ts)
         if active and thread_ts == ts:
             self.bind_file_share(message)
+        if active:
             self.recover_presentation(message, bot_user)
         self.handle(message, bot_user, path=path, active=active)
         if active:
@@ -1001,10 +1013,14 @@ class RootRelay:
         since = min(oldest, mark, key=float) if thread.parent and mark is not None else None
         try:
             replies = list(
-                self.api.paged("conversations.replies", "messages", retries=0, channel=self.channel, ts=thread.ts, oldest=since)
+                self.api.paged("conversations.replies", "messages", retries=0, channel=self.channel, ts=thread.ts,
+                               oldest=since, include_all_metadata=self.reply_metadata())
             )
         except Refusal as err:
             return self.thread_refused(err, thread.ts)
+        if self.reply_metadata():
+            for reply in replies:
+                self.recover_presentation(reply, bot_user)
         page = (since, list(replies))
         for parent in [r for r in replies if r["ts"] == thread.ts and thread.parent is None]:
             self.parent_context(thread.ts, parent)
@@ -1334,10 +1350,11 @@ class RootRelay:
             presentation = envelope.get("presentation") or {}
             presenting = envelope.get("kind") == "notice" and "route" in presentation
             thread = state.threads.get(state.by_envelope.get(env_id, ""))
+            post = thread.presentations.get(env_id, thread) if thread is not None else None
             legacy_ask = (envelope.get("kind") == "ask" and env_id not in closed
                           and not presentation and thread is not None and thread.kind == "ask")
             if (thread is not None and not thread.missing
-                    and (presentation.get("thread_ts") != thread.ts or not thread.permalink)
+                    and (presentation.get("thread_ts") != post.ts or not post.permalink)
                     and (presenting or presentation.get("presenter") == self.presenter
                          or legacy_ask and self.mail.retains_presentations())):
                 routed.append((envelope, "confirm", {}))
@@ -1578,11 +1595,16 @@ class RootRelay:
                 piece if isinstance(piece, str) else piece.text for piece in written)
             binding = "presentation" if kind == "presentation" else "ask"
             self.bind_presentation(ask, {"ts": root, "text": excerpt}, binding, presentation)
+        elif kind == "presentation" and thread_ts is not None:
+            self._out(envelope, "notice", "open", thread=thread_ts, message_ts=ts)
         return root
+
+    def reply_metadata(self) -> Optional[str]:
+        return "true" if "presentation" in self.state.unknown.values() else None
 
     def recover_presentation(self, message: Dict, bot_user: str) -> None:
         """Rebind an accepted post after a stop before its Slack stamp was saved."""
-        if message.get("user") != bot_user or str(message.get("thread_ts") or message["ts"]) != str(message["ts"]):
+        if message.get("user") != bot_user:
             return
         metadata = message.get("metadata") or {}
         if metadata.get("event_type") != "kendex_owner_presentation":
@@ -1593,6 +1615,11 @@ class RootRelay:
             return
         kind = self.state.unknown.get(env_id)
         at = format_at(float(message["ts"]))
+        thread_ts = str(message.get("thread_ts") or message["ts"])
+        if thread_ts != str(message["ts"]):
+            if kind == "presentation":
+                self._out({"id": env_id, "at": at}, "notice", "open", thread=thread_ts, message_ts=message["ts"])
+            return
         if kind in ("ask", "presentation"):
             envelope = {"id": env_id, "at": at}
             self.bind_presentation(envelope, message, kind)
@@ -1628,10 +1655,16 @@ class RootRelay:
                 continue
             ts = presentation.get("thread_ts")
             presenter = str(envelope["id"]) if delegated else self.presenter
-            if (presentation.get("presenter") != presenter or not ts or not presentation.get("thread")
-                    or (thread_ts is not None and ts != thread_ts)):
+            if presentation.get("presenter") != presenter or not ts or not presentation.get("thread"):
                 continue
-            thread = self.state.threads.get(ts)
+            root = presentation_root(presentation["thread"], self.channel, ts) if delegated and envelope.get("ref") else ts
+            if root is None or (thread_ts is not None and root != thread_ts):
+                continue
+            thread = self.state.threads.get(root)
+            if root != ts:
+                if thread is None or envelope["id"] not in thread.presentations:
+                    self._out(envelope, "notice", "open", thread=root, message_ts=ts)
+                continue
             if thread is None or thread.kind == "parent":
                 env_id = envelope["id"]
                 reminder = overdue_id(env_id)
@@ -1665,6 +1698,17 @@ class RootRelay:
                         return
                     self.bind_presentation(envelope, {"ts": thread}, "ask")
                 bound = self.state.threads[thread]
+                replacement = bound.presentations.get(str(envelope["id"]))
+                if replacement is not None:
+                    permalink = replacement.permalink
+                    if not permalink:
+                        permalink = self.api.get("chat.getPermalink", channel=self.channel,
+                                                 message_ts=replacement.ts)["permalink"]
+                        if presentation_root(permalink, self.channel, replacement.ts) != thread:
+                            raise Refusal("slack-api-failed", f"chat.getPermalink ts={replacement.ts} root={thread}")
+                        self._out(envelope, "notice", "open", thread=thread, message_ts=replacement.ts, permalink=permalink)
+                    self.mail.present(str(envelope["id"]), presentation["presenter"], permalink, replacement.ts)
+                    return
                 if not bound.permalink:
                     permalink = self.api.get("chat.getPermalink", channel=self.channel, message_ts=thread)["permalink"]
                     self._out(envelope, bound.kind, "open" if bound.open else "resolved", thread=thread,
@@ -1751,7 +1795,18 @@ class RootRelay:
         label = "Task" if question.get("ask_type") == "task" else "Question"
         header = f"{mention(self.binding)} {label} from {question['from']}:"
         pieces = self.ask_pieces(question, header)
-        if self._send(envelope, "presentation", pieces, None, presentation=True, ask_post=(question, header)):
+        predecessor = envelope.get("ref")
+        saved = envelope["presentation"].get("thread_ts")
+        if predecessor and (predecessor not in self.state.by_envelope or saved):
+            self.recover_confirmed_presentations()
+            if saved:
+                self.confirm_presentation(envelope)
+                return
+        if predecessor in self.state.unknown:
+            return
+        thread = self.state.post_thread(predecessor) if predecessor else None
+        if self._send(envelope, "presentation", pieces, thread, presentation=True, ask_post=(question, header),
+                      notice_followup=thread is not None):
             self.confirm_presentation(envelope)
 
     def post_overdue(self, envelope: Dict) -> None:

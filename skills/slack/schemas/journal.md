@@ -78,7 +78,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 | `out` | `channel`, `id`, `kind`, `state` = `unknown`, `at` | A post whose response was lost, including a truncated response |
 | `out` | `channel`, `id`, `kind`, `state` = `retry`, `at`, `reason` | Slack refused the post or never received it |
 | `out` | `channel`, `id`, `kind`, `state` = `refused`, `at`, `reason` | A post refused before sending |
-| `resolved` | `id`, optional `source`, optional `reason` | The journal's ask thread with envelope `id` is closed |
+| `resolved` | `id`, optional `source`, optional `reason` | A recorded ask closure or missing thread |
 | `bound` | `file`, `id`, `ts` | The share message Slack made for an uploaded file |
 | `parent` | `ts`, `parent` | A retained parent |
 | `thread` | `ts`, `seen` | The thread under `ts` is read past the reply stamp `seen` |
@@ -135,7 +135,8 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 - `state` is `open` for an ask not yet closed, and `resolved` for a completed post, not question closure.
 - `thread` is the stamp the post is under, the ask's own for an ask.
 - `presenter` identifies an ask or presentation notice whose first receipt binds its replies. A delegated presentation remains a notice in the journal and uses the notice id in the parent pointer.
-- A later `out` line with `permalink` records the link Slack returned for that presentation's channel and thread stamp.
+- A delegated replacement posted in the original thread carries `message_ts`, the replacement's own stamp. `thread` stays the root stamp.
+- A later `out` line with `permalink` records the link Slack returned for `message_ts` when present, or `thread` for a root. [Slack permalink format](https://docs.slack.dev/reference/methods/chat.getPermalink/)
 - A forwarded directive's root is a `notice` line under the directive's own `id`. Its `thread` is the root's stamp, which the directive's notices post under.
 
 **`out`, `state` = `file`**
@@ -161,7 +162,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 **`out`, `state` = `unknown`**
 
 - `--status` shows it. It is never repeated.
-- An ask or presentation notice carries its envelope id in Slack message metadata. A history read, bot event or targeted read of a reply's parent can confirm the root. Replay binds it as the original ask or notice. That readback supplies the thread link for the mailbox.
+- An ask or presentation notice carries its envelope id in Slack message metadata. A history read, bot event or targeted read of a reply's parent can confirm the root. For a delegated replacement inside a thread, a bot event or thread read can confirm the reply. The relay reads the permalink for the confirmed message and records it in the mailbox.
 - A replacement root for a deleted approval thread follows the same rule. The new binding replaces the confirmed permalink and keeps the original ask and presenter.
 
 **`out`, `state` = `retry`**
@@ -236,10 +237,11 @@ Stamps (`ts`, `thread`, `seen`) are Slack message stamps, seconds with six decim
 | `parent.ts` | The same root stamp |
 | `parent.author` | `owner` for a user message, `bot` for a message carrying `bot_id` |
 | `parent.excerpt` | The parent's first 300 characters, with newlines collapsed to one line |
-| `parent.envelope` | The envelope id only when the relay posted the parent |
+| `parent.envelope` | The envelope id when the relay posted the parent or a delegated replacement |
 | `parent.thread` | Every thread message up to and including the reply, root and both sides, that the reader generation has not been delivered, oldest first |
 
 - `thread_ts` is absent on a top-level message or an ask's answer.
+- In a delegated ask thread, `parent.envelope` names the latest presented question that precedes the reply. `parent.ts` still names the root, and existing directives retain their envelope id.
 - Each `parent.thread` entry is `{ts, author, text}`: `author` is `owner` or `app`, and another person's message is left out.
 - A generation's first directive carries all earlier messages except answers already delivered to that generation.
 - `parent.thread` is read from Slack with the reply, never journaled.

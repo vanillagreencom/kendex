@@ -2345,20 +2345,7 @@ exec "$BASH" -c "$2"
             self.assertEqual((result.returncode, receipt.get("kind")), (0, "refused"), result.stderr)
         self.assertFalse(any(row["kind"] == "answer" for row in self.box(origin, "to-lane")))
 
-    def test_stopped_session_retains_delegated_ask_and_thread(self):
-        origin = make_project(self.root / "origin")
-        self.register(self.registry, self.home, origin)
-        ask = self.mail(origin, "ask", "Read the monitor test.", "--to", "owner", "--ask-type", "task",
-                        "--do", "Read the monitor test.", "--evidence", "The monitor's status.")
-        runtime = LIB.parents[2] / "orch/scripts/orch-runtime"
-        for checkout in (origin, self.home):
-            result = self.command([runtime, "--no-private-env", "watch", "retention", "--mail-root", checkout], self.home)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            proof = json.loads(result.stdout)["result"]
-            self.assertEqual((proof["retention"], proof["inventory"], proof["watches"]), ("proved", "complete", []), proof)
-        args = ("--destination", "local", "--root", origin, "--id", ask)
-        stamp = self.untrusted_runtime(origin)
-
+    def slack_fixture(self):
         port = self.root / "slack-port"
         process = subprocess.Popen([sys.executable, str(REPO / "skills/slack/tests/lib/fake_slack.py"),
                                     "--port-file", str(port), "--token", "bot-fixture",
@@ -2384,6 +2371,22 @@ exec "$BASH" -c "$2"
         relay("setup")
         relay("listen", "--once")
         channel = json.loads((self.home / "tmp/slack/binding.json").read_text())["channel"]
+        return relay, control, channel
+
+    def test_stopped_session_retains_delegated_ask_and_thread(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        ask = self.mail(origin, "ask", "Read the monitor test.", "--to", "owner", "--ask-type", "task",
+                        "--do", "Read the monitor test.", "--evidence", "The monitor's status.")
+        runtime = LIB.parents[2] / "orch/scripts/orch-runtime"
+        for checkout in (origin, self.home):
+            result = self.command([runtime, "--no-private-env", "watch", "retention", "--mail-root", checkout], self.home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            proof = json.loads(result.stdout)["result"]
+            self.assertEqual((proof["retention"], proof["inventory"], proof["watches"]), ("proved", "complete", []), proof)
+        args = ("--destination", "local", "--root", origin, "--id", ask)
+        stamp = self.untrusted_runtime(origin)
+        relay, control, channel = self.slack_fixture()
         result, receipt = self.run_cli("present", None, None, *args)
         self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
         relay("listen", "--once")
@@ -2454,6 +2457,84 @@ exec "$BASH" -c "$2"
         self.assertEqual((result.returncode, len(arrived["delivered"]), arrived["followups"]), (0, 1, []), result.stderr)
         late_answer, = [row for row in self.box(origin, "to-lane") if row.get("delivery_id") == channel + ":" + late["ts"]]
         self.assertEqual((late_answer["re"], late_answer["ask_status"], late_answer["text"]), (ask, "closed", "Second detail."))
+
+    def test_replacement_continues_the_original_slack_thread_when_one_exists(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        relay, control, channel = self.slack_fixture()
+
+        def question(text, *args):
+            return self.mail(origin, "ask", text, "--to", "owner", "--options", "yes,no", "--reserved", *args)
+
+        def present(ask):
+            result, receipt = self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return receipt
+
+        def deliver():
+            result, receipt = self.run_cli("deliver")
+            self.assertEqual((result.returncode, receipt["undelivered"]), (0, []), result.stderr)
+            return receipt
+
+        def messages():
+            return control("state")["messages"][channel]
+
+        def post(text):
+            posted, = [message for message in messages() if text in message["text"]]
+            return posted
+
+        def reply(root, text):
+            return control("message", {"channel": channel, "user": "U001", "thread_ts": root, "text": text})["ts"]
+
+        original = question("Use the original monitor?")
+        present(original)
+        relay("listen", "--once")
+        root = post("Use the original monitor?")["ts"]
+        answered = reply(root, "The original monitor is on.")
+        relay("listen", "--once")
+        self.assertEqual(len(deliver()["delivered"]), 1)
+        queued = reply(root, "It also covers alerts.")
+        relay("listen", "--once")
+
+        replacement = question("Use the backup monitor?", "--replaces", original)
+        self.assertEqual(present(replacement)["delivery"], "unconfirmed")
+        control("fault", {"method": "chat.postMessage", "accepted": True, "error": "internal_error"})
+        relay("listen", "--once")
+        new_post = post("Use the backup monitor?")
+        unconfirmed = deliver()
+        relay("listen", "--once")
+        confirmed = deliver()
+        relay("listen", "--once")
+        repeated = deliver()
+        relay("listen", "--once")
+
+        with self.subTest("follow-up waits for confirmation and posts once"):
+            self.assertEqual((len(unconfirmed["delivered"]), unconfirmed["followups"],
+                              len(confirmed["followups"]), repeated["followups"]), (1, [], 1, []))
+        with self.subTest("replacement placement"):
+            self.assertEqual(new_post.get("thread_ts"), root)
+        with self.subTest("replacement follow-up"):
+            updates = [message for message in messages()
+                       if message.get("bot_id") and message.get("thread_ts") == root and message["ts"] != new_post["ts"]]
+            self.assertEqual(len(updates), 1)
+            replacement_url = (f"https://workspace.slack.com/archives/{channel}/p{new_post['ts'].replace('.', '')}"
+                               f"?thread_ts={root}&cid={channel}")
+            self.assertIn("replaced", updates[0]["text"].lower())
+            self.assertIn(replacement_url, updates[0]["text"])
+            self.assertEqual(present(replacement)["thread"], replacement_url)
+
+        latest = reply(root, "Use the backup.")
+        relay("listen", "--once")
+        self.assertEqual(len(deliver()["delivered"]), 1)
+        replies = [(row["delivery_id"], row["re"]) for row in self.box(origin, "to-lane") if row["kind"] == "answer"]
+        self.assertEqual(replies, [(f"{channel}:{stamp}", ask) for stamp, ask in
+                                   ((answered, original), (queued, original), (latest, replacement))])
+
+        unseen = question("Use the unposted monitor?")
+        fresh = question("Use the new monitor instead?", "--replaces", unseen)
+        present(fresh)
+        relay("listen", "--once")
+        self.assertIsNone(post("Use the new monitor instead?").get("thread_ts"))
 
     def test_late_reply_reaches_a_closed_ask_and_an_unknown_ask_is_refused(self):
         # The close can land between the list and the owner's reply.

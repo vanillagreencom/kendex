@@ -208,7 +208,8 @@ for common in ${seen[@]+"${seen[@]}"}; do
           | join("\n"))}
        | if $include_closes then
            .closes = (reduce ($inward | split("\n") | .[1:][] | select(length > 0) | fromjson
-                              | select(.mail_class == "close")) as $close ({}; .[$close.re] = $close.id))
+                              | select(.mail_class == "close")) as $close
+                            ({}; .[$close.re] = ($close | {id, replaced_by})))
          else . end'
   ) >"$job.out" 2>"$job.err" &
   pids+=("$!")
@@ -851,8 +852,19 @@ class Sources:
         route = {"destination": destination, "root": root, "ask": ask_id}
         if original.get("origin"):
             route["origin"] = original["origin"]
-        self.mailbox(local, home, "present", ["--id", presenter, "--presenter", presenter],
-                     data=encoded({"route": route, "question": original}))
+        notice = {"route": route, "question": original}
+        replacements = original.get("replaces") or []
+        if replacements:
+            mailbox, error = self.read_presentation_mailbox(target, root)
+            if error is not None:
+                raise error
+            predecessor = replacements[0]["id"]
+            close = mailbox["closes"].get(predecessor) if mailbox else None
+            if close and close.get("replaced_by") == ask_id:
+                previous = (mailbox["asks"].get(predecessor) or {}).get("presentation") or {}
+                if PRESENTATION_ID.fullmatch(previous.get("presenter", "")):
+                    notice["ref"] = previous["presenter"]
+        self.mailbox(local, home, "present", ["--id", presenter, "--presenter", presenter], data=encoded(notice))
         return {"v": 1, "kind": "presented", **status}
 
     def presentation_status(self, target, root, ask_id, receipt, origin=None):
@@ -1083,12 +1095,31 @@ class Sources:
                     if kind != "resolution":
                         unconfirmed.append({"id": key, "cause": str(error)})
 
-        posted = self.home_threads({"rows": [row for row in outgoing if row["id"] in notices and not notices[row["id"]][2]]})
+        successor_keys = {presentation_route_key(dict(presentation["route"], ask=close["replaced_by"]))
+                          for presentation, _, close in notices.values() if close and close.get("replaced_by")}
+        successor_rows, open_rows = [], []
+        for row in outgoing:
+            if row["id"] in notices and not notices[row["id"]][2]:
+                open_rows.append(row)
+            if successor_keys:
+                route = (row.get("presentation") or {}).get("route")
+                if route and presentation_route_key(route) in successor_keys:
+                    successor_rows.append(row)
+        posted = self.home_threads({"rows": open_rows + successor_rows})
+        replacements = {}
+        for row in successor_rows:
+            presentation = row["presentation"]
+            binding = matching_thread(presentation, posted.get(row["id"]))
+            if binding:
+                replacements[presentation_route_key(presentation["route"])] = binding["url"]
         for key, (presentation, ask, close) in notices.items():
             if not PRESENTATION_ID.fullmatch(key):
                 continue
             if close:
-                follow_up(key, presentation_outcomes(ask, close, presentation))
+                replacement = close.get("replaced_by")
+                route = presentation["route"]
+                url = replacements.get(presentation_route_key(dict(route, ask=replacement))) if replacement else None
+                follow_up(key, presentation_outcomes(ask, close, presentation, url))
                 continue
             binding = matching_thread(presentation, posted.get(key))
             original = ask.get("presentation") or {}
@@ -1202,9 +1233,12 @@ def ready_replies(replies, pending, verified, refused):
     return ready, waiting
 
 
-def presentation_outcomes(ask, close, presentation):
+def presentation_outcomes(ask, close, presentation, replacement_url=None):
     if close:
-        yield "resolution", close, "This ask is complete."
+        if not close.get("replaced_by"):
+            yield "resolution", close["id"], "This ask is complete."
+        elif replacement_url:
+            yield "resolution", close["id"], f"This ask was replaced by [the new question]({replacement_url})."
         return
     clarification = ask.get("clarification") or {}
     if clarification.get("delivery_id") and clarification.get("text"):
@@ -1222,6 +1256,11 @@ def matching_thread(presentation, binding):
     return None
 
 
+def presentation_route_key(route):
+    return ((route["origin"], route["ask"]) if route.get("origin")
+            else (route["destination"], route["root"], route["ask"]))
+
+
 def presentation_links(mailboxes):
     links = {}
     for mailbox in mailboxes:
@@ -1235,8 +1274,7 @@ def presentation_links(mailboxes):
             if row["kind"] == "ask" and presenter.startswith("slack:"):
                 key = mailbox["destination"], mailbox["root"], row["id"], presenter
             elif mailbox["own"] and row["kind"] == "notice" and route:
-                key = ((route["origin"], route["ask"], presenter) if route.get("origin")
-                       else (route["destination"], route["root"], route["ask"], presenter))
+                key = (*presentation_route_key(route), presenter)
             else:
                 continue
             links[key] = binding["url"]
