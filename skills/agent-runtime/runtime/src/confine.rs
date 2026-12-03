@@ -9,7 +9,7 @@
 //! harness starts is inside too. A refused write is the kernel's, and the
 //! grants file says why.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -80,6 +80,131 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 
 /// How long the probe's trial run may take before it reads as refused.
 const TRIAL: Duration = Duration::from_secs(30);
+
+/// The installed launcher and the only two host trees a worker can reach.
+pub struct WorkerView<'a> {
+    pub bwrap: &'a Path,
+    pub image: &'a Path,
+    pub checkout: &'a Path,
+}
+
+impl WorkerView<'_> {
+    /// Build an isolated workload before the existing group owner records
+    /// and executes it. The recorded provider root never enters the view.
+    pub fn command(&self, record: &Path, argv: &[OsString]) -> Result<Vec<OsString>> {
+        if Host::this() != Host::Linux {
+            return Err(unavailable("worker-linux-required", None));
+        }
+        let Some(provider) = record.parent().filter(|path| path.is_absolute()) else {
+            return Err(Error::refused("worker-record-path", &[]));
+        };
+        if self.checkout.parent() != Some(provider)
+            || self.checkout == record
+            || !worker_directory(self.checkout)
+            || !worker_directory(provider)
+        {
+            return Err(Error::refused("worker-checkout-path", &[]));
+        }
+        if !worker_directory(self.image)
+            || provider.starts_with(self.image)
+            || self.image.starts_with(provider)
+        {
+            return Err(Error::refused("worker-image-path", &[]));
+        }
+        if !self.bwrap.is_absolute()
+            || self.bwrap.starts_with(provider)
+            || self.bwrap.canonicalize().ok().as_deref() != Some(self.bwrap)
+            || !executable(self.bwrap)
+        {
+            return Err(unavailable("worker-bwrap-unavailable", None));
+        }
+        let mut args = [
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-net",
+            "--unshare-uts",
+            "--unshare-cgroup",
+            "--disable-userns",
+            "--cap-drop",
+            "ALL",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--ro-bind",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        args.extend([self.image.as_os_str(), OsStr::new("/")].map(OsString::from));
+        args.extend(
+            [
+                "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--perms", "0700",
+                "--tmpfs", "/run", "--bind",
+            ]
+            .map(OsString::from),
+        );
+        args.extend([self.checkout.as_os_str(), OsStr::new("/workspace")].map(OsString::from));
+        args.extend(
+            [
+                "--chdir",
+                "/workspace",
+                "--setenv",
+                "HOME",
+                "/tmp",
+                "--setenv",
+                "PATH",
+                "/usr/local/bin:/usr/bin:/bin",
+                "--setenv",
+                "XDG_RUNTIME_DIR",
+                "/run",
+                "--setenv",
+                CONFINED_VAR,
+                "1",
+                "--",
+            ]
+            .map(OsString::from),
+        );
+        args.extend_from_slice(argv);
+        Ok(args)
+    }
+}
+
+fn worker_directory(path: &Path) -> bool {
+    path.is_absolute() && path.is_dir() && path.canonicalize().ok().as_deref() == Some(path)
+}
+
+/// Preserve the provider lease until exec, then drop it along with all
+/// other descriptors beyond the workload's standard streams.
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "atomically mark the inherited descriptor range close-on-exec"
+)]
+pub fn worker_close_on_exec() -> Result<()> {
+    // SAFETY: close_range receives only integer values and no memory.
+    // CLOEXEC marks this process's descriptors without closing or reusing
+    // them. This CLI calls it before its group record write and final exec.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    Err(unavailable(
+        "worker-descriptor-boundary",
+        Some(&std::io::Error::last_os_error().to_string()),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn worker_close_on_exec() -> Result<()> {
+    Err(unavailable("worker-linux-required", None))
+}
 
 /// What a worker's launch may reach. Every path is absolute; outside the
 /// grants the tree is read-only, with private host directories masked.

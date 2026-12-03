@@ -9,7 +9,9 @@ import hashlib
 import os
 from pathlib import Path
 import pty
+import re
 import runpy
+import select
 import shutil
 import shlex
 import signal
@@ -4344,11 +4346,15 @@ fi
 
     def test_control_inventory_guard(self):
         original = self.script.read_text()
-        fragment = 'if len({r["item"] for r in rows}) != len(rows) or len({(r["target"], r["clone"]) for r in rows}) != len(rows):'
+        fragment = ('if len({r["item"] for r in rows}) != len(rows) '
+                    'or len({(r["target"], r["clone"]) for r in static}) != len(static):')
         self.assertEqual(original.count(fragment), 1)
+        self.assertFalse(self.script.is_symlink())
         self.script.write_text(original.replace(fragment, 'if False:'))
         self.inventory.write_text(json.dumps([self.row, self.row]))
-        self.assertNotEqual(self.call("list").returncode, 2)
+        result = self.call("list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 2)
 
     def test_failures_stop_preparation(self):
         for overrides, code in (({"SSH_TEST_FAIL": "255"}, 255), ({"SSH_TEST_CLONE_FAIL": "23"}, 23)):
@@ -4368,6 +4374,347 @@ fi
         self.script.write_text(original.replace(fragment, 'if false; then'))
         result = self.call("close", "--item", "TEST-1")
         self.assertNotEqual(result.returncode, 3)
+
+    def test_worker_inventory_refuses_without_crossing_static_transport(self):
+        disabled = {**self.row, "item": "TEST-2", "mode": "worker", "target": "worker.example"}
+        validation = {**disabled, "item": "validation"}
+        overseer = {**disabled, "item": "overseer"}
+        self.inventory.write_text(json.dumps([self.row, disabled, validation, overseer]))
+
+        def provider(*args, data=b""):
+            return subprocess.run([self.script, *args], env=self.env, input=data,
+                                  cwd=self.root, capture_output=True, timeout=10)
+
+        for verb, arguments in {
+            "create": ["--item", "TEST-2", "--repo", "owner/repo", "--account", str(self.account),
+                       "--harness", "claude"],
+            "status": ["--item", "TEST-2", "--harness", "claude"],
+            "stop": ["--item", "TEST-2", "--harness", "claude"],
+            "close": ["--item", "TEST-2"],
+            "cat": ["--item", "TEST-2", "/probe"],
+            "put": ["--item", "TEST-2", "/probe"],
+            "append": ["--item", "TEST-2", "/probe"],
+            "touch": ["--item", "TEST-2"],
+            "validate": ["--item", "TEST-2", "--run-id", "probe", "--stop"],
+            "peer-append": ["--item", "overseer", "--repo", "/probe"],
+        }.items():
+            with self.subTest(verb=verb):
+                answer = provider(verb, *arguments)
+                self.assertEqual(answer.returncode, 1, answer.stderr)
+                self.assertEqual(recorded_cause(answer.stderr).split()[1], b"worker-mode-disabled")
+                self.assertEqual(answer.stdout, b"")
+        log = Path(self.env["SSH_TEST_LOG"])
+        self.assertFalse(log.exists())
+        public = self.root / "static-probe"
+        public.write_bytes(b"static fixture")
+        batch = [{"item": "TEST-2", "path": str(public)}, {"item": "TEST-1", "path": str(public)}]
+        reads = provider("read-many", data=json.dumps(batch).encode())
+        self.assertEqual(reads.returncode, 0, reads.stderr)
+        refused, static = json.loads(reads.stdout)
+        self.assertEqual((refused["status"], refused["data"]), (1, ""))
+        self.assertEqual(refused["error"].split()[1], "worker-mode-disabled")
+        self.assertEqual((static["status"], base64.b64decode(static["data"])), (0, b"static fixture"))
+        listing = provider("list")
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertEqual(listing.stdout.split(b"\t", 1)[0], b"owner/repo/TEST-1")
+        calls = log.read_text().splitlines()
+        self.assertEqual(sum(line.startswith("-T ") for line in calls), 2)
+        self.assertFalse(any("worker.example" in line for line in calls))
+
+    def worker_command(self, verb, item="TEST-1", assignment="first", git=None, runtime=None,
+                       uid=None, image=None, bwrap=None):
+        pool = self.root / "worker-pool"
+        pool.mkdir(mode=0o700, exist_ok=True)
+        command = [
+            sys.executable, PACKAGE / "scripts/lane-host-worker", "--root", pool,
+            "--uid", str(os.getuid() if uid is None else uid), "--repo", "owner/repo",
+            "--git", git or self.env["REAL_GIT"],
+            "--agent-runtime", runtime or self.agent_runtime_binary(),
+            verb, "--item", item, "--assignment", assignment,
+        ]
+        if image is not None:
+            command.extend(["--image", image])
+        if bwrap is not None:
+            command.extend(["--bwrap", bwrap])
+        return command
+
+    def worker_call(self, verb, **options):
+        return subprocess.run(self.worker_command(verb, **options), env=self.env, cwd=self.root,
+                              capture_output=True, timeout=35)
+
+    def worker_answer(self, *args, **kwargs):
+        answer = self.worker_call(*args, **kwargs)
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        return json.loads(answer.stdout)
+
+    def test_worker_assignment_bootstrap_retries_and_owns_exclusive_git_metadata(self):
+        marker = self.root / "bootstrap-fail"
+        marker.touch()
+        git = self.bin / "worker-git"
+        self.executable(git, f"""#!/bin/sh
+if [ "$1" = remote ] && [ -f {shlex.quote(str(marker))} ]; then exit 47; fi
+exec {shlex.quote(self.env["REAL_GIT"])} "$@"
+""")
+        wrong_uid = self.worker_call("create", uid=os.getuid() + 1)
+        self.assertEqual(recorded_cause(wrong_uid.stderr).split()[1], b"worker-uid-mismatch")
+        partial = self.worker_call("create", git=git)
+        self.assertEqual(partial.returncode, 1, partial.stderr)
+        self.assertEqual(recorded_cause(partial.stderr).split()[1], b"bootstrap-origin-failed")
+        first = self.worker_answer("status")
+        self.assertEqual(first["state"], "preparing")
+        self.assertTrue((Path(first["checkout"]) / ".git").is_dir())
+        conflict = self.worker_call("create", assignment="second")
+        self.assertEqual(recorded_cause(conflict.stderr).split()[1], b"assignment-mismatch")
+        marker.unlink()
+        first = self.worker_answer("create", git=git)
+        self.assertEqual(first["state"], "prepared")
+        self.assertEqual(self.worker_answer("create"), first)
+        sibling = self.worker_answer("create", item="TEST-2", assignment="second")
+        a_git = Path(first["checkout"]) / ".git"
+        b_git = Path(sibling["checkout"]) / ".git"
+        self.assertFalse(a_git.samefile(b_git))
+        self.assertFalse((a_git / "objects").samefile(b_git / "objects"))
+        for path in (a_git, b_git):
+            origin = subprocess.check_output([self.env["REAL_GIT"], "--git-dir", path,
+                                              "config", "remote.origin.url"], text=True)
+            self.assertEqual(origin.strip(), "https://github.com/owner/repo.git")
+        self.assertEqual(self.worker_answer("close")["state"], "closed")
+        self.assertFalse(a_git.exists())
+        self.assertTrue(b_git.exists())
+        self.assertEqual(self.worker_answer("create", assignment="next")["state"], "prepared")
+        stale = self.worker_call("close")
+        self.assertEqual(recorded_cause(stale.stderr).split()[1], b"assignment-mismatch")
+
+    def worker_process(self, assignment):
+        # The fixture owns both groups and waits for the program to run,
+        # which proves agent-runtime recorded its identity before the stop.
+        child = subprocess.Popen([
+            "/bin/sh", "-c", 'umask 077; exec "$@"', "worker-fixture",
+            self.agent_runtime_binary(), "process", "lead", "--file", assignment["process"],
+            "--", sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()",
+        ], env=self.env, cwd=assignment["checkout"], start_new_session=True,
+           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def reap():
+            if child.poll() is None:
+                child.stdin.close()
+                child.wait(timeout=10)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                stream.close()
+
+        self.addCleanup(reap)
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0], "worker group did not start")
+        self.assertEqual(child.stdout.readline(), b"ready\n")
+        return child
+
+    def test_worker_close_retains_unproved_stop_and_uses_the_record_without_checkout(self):
+        first = self.worker_answer("create")
+        sibling = self.worker_answer("create", item="TEST-2", assignment="sibling")
+        child = self.worker_process(first)
+        other_child = self.worker_process(sibling)
+        self.assertEqual(self.worker_answer("status")["state"], "running")
+        process = Path(first["process"])
+        recorded = process.read_bytes()
+        try:
+            process.write_text("invalid process record fixture")
+            malformed = self.worker_call("status")
+            self.assertEqual(malformed.returncode, 1)
+            self.assertIn(b"record-shape", malformed.stderr)
+            self.assertNotIn(b"invalid process record fixture", malformed.stderr)
+        finally:
+            process.write_bytes(recorded)
+        shutil.rmtree(first["checkout"])
+        bad_runtime = self.bin / "bad-runtime"
+        self.executable(bad_runtime, """#!/bin/sh
+case $2 in
+  group) echo '{"protocol":"agent-runtime-v1","ok":true,"result":{"reading":"unreadable","cause":"stat-read"}}';;
+  stop) echo '{"protocol":"agent-runtime-v1","ok":true,"result":{"stop":{"outcome":"unreadable","cause":"proc-unreadable"}}}';;
+esac
+echo 'fixture raw diagnostic' >&2
+""")
+        status = self.worker_call("status", runtime=bad_runtime)
+        self.assertEqual(status.returncode, 1)
+        self.assertIn(b"process-group-unconfirmed cause=stat-read", status.stderr)
+        self.assertNotIn(b"fixture raw diagnostic", status.stderr)
+        refused = self.worker_call("close", runtime=bad_runtime)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn(b"process-stop-unconfirmed cause=proc-unreadable", refused.stderr)
+        self.assertNotIn(b"fixture raw diagnostic", refused.stderr)
+        self.assertEqual(self.worker_answer("status")["state"], "stopping")
+        self.assertTrue(Path(first["process"]).exists())
+        self.assertIsNone(child.poll())
+        retry = self.worker_call("create")
+        self.assertEqual(recorded_cause(retry.stderr).split()[1], b"assignment-stopping")
+        self.assertEqual(self.worker_answer("close")["state"], "closed")
+        child.wait(timeout=10)
+        self.assertFalse(Path(first["process"]).exists())
+        self.assertEqual(self.worker_answer("close")["state"], "absent")
+        self.assertIsNone(other_child.poll())
+        self.assertTrue(Path(sibling["process"]).is_file())
+        self.assertTrue(Path(sibling["checkout"]).is_dir())
+
+    def test_worker_workload_never_falls_back_to_an_unwrapped_program(self):
+        assignment = self.worker_answer("create")
+        probe = Path(assignment["checkout"]) / "unwrapped"
+        image = self.root / "image"
+        image.mkdir()
+        unsupported = self.worker_command("exec", image=image, bwrap=self.root / "missing")
+        answer = subprocess.run([*unsupported, "--", "/bin/sh", "-c",
+                                 "printf unwrapped > \"$1\"", "probe", probe],
+                                env=self.env, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual(answer.returncode, 1, answer.stderr)
+        refusal = json.loads(answer.stdout)["refusal"]
+        self.assertEqual(refusal["key"], "confinement-unavailable")
+        self.assertEqual(dict(refusal["fields"])["cause"],
+                         "worker-bwrap-unavailable" if sys.platform == "linux" else "worker-linux-required")
+        self.assertFalse(probe.exists())
+        self.assertFalse(Path(assignment["process"]).exists())
+        self.assertEqual(self.worker_answer("status")["state"], "prepared")
+
+    def worker_image(self, extra=()):
+        image = self.root / "image"
+        for name in ("bin", "dev", "proc", "run", "tmp", "workspace"):
+            (image / name).mkdir(parents=True)
+        programs = (Path("/bin/sh"), Path(shutil.which("readlink")), Path(self.env["REAL_GIT"]), *extra)
+        for program in programs:
+            shutil.copy2(program, image / "bin" / program.name)
+            libraries = subprocess.check_output(["ldd", program], text=True, timeout=10)
+            for library in re.findall(r"(/[^\s]+)\s+\(", libraries):
+                target = image / library.lstrip("/")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(library, target)
+        return image
+
+    def test_worker_workloads_enter_before_running_and_hide_sibling_authority(self):
+        bwrap = shutil.which("bwrap")
+        if sys.platform != "linux" or bwrap is None or not all(map(shutil.which, ("ldd", "readlink"))):
+            self.skipTest("worker namespace evidence requires Linux, Bubblewrap, ldd and readlink")
+        bwrap = Path(bwrap).resolve()
+        image = self.worker_image()
+        first = self.worker_answer("create")
+        second = self.worker_answer("create", item="TEST-2", assignment="second")
+        leader = self.worker_command("exec", image=image, bwrap=bwrap)
+        # A descendant keeps stdout open until it exits, even if the outer
+        # wrapper has already been reaped by the time close comes back.
+        child = subprocess.Popen([*leader, "--", "/bin/sh", "-c",
+                                  """exec 3<&0
+/bin/sh -c 'echo ready; read -r line <&3' &
+wait"""], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env)
+
+        def reap():
+            if child.poll() is None:
+                child.stdin.close()
+                child.wait(timeout=10)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                stream.close()
+
+        self.addCleanup(reap)
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0], "worker did not report readiness")
+        if child.stdout.readline() != b"ready\n":
+            child.wait(timeout=10)
+            failure = child.stderr.read()
+            refusal = b"Creating new namespace failed: Operation not permitted"
+            if failure.startswith(b"bwrap: " + refusal):
+                self.skipTest(failure.decode().strip())
+            self.fail(failure)
+        self.assertEqual(self.worker_answer("status")["state"], "running")
+
+        outside = self.root / "controller-sentinel"
+        outside.write_text("controller fixture")
+        visible = Path(second["checkout"]) / "assigned"
+        visible.write_text("assignment fixture")
+        isolated = self.worker_command("exec", item="TEST-2", assignment="second",
+                                       image=image, bwrap=bwrap)
+        # Each command is the first code from its assignment. No credential,
+        # host path or descriptor is needed to deliver its input.
+        script = r"""
+set -eu
+test "${AGENT_RUNTIME_CONFINED:-}" = 1
+test "$PWD" = /workspace
+test "$XDG_RUNTIME_DIR" = /run
+test -z "${GH_TOKEN:-}${SSH_AUTH_SOCK:-}${DBUS_SESSION_BUS_ADDRESS:-}"
+test -f assigned
+test ! -e "$1"
+test ! -e "$2"
+test ! -e "$3"
+test ! -e "/proc/$4/status"
+test ! -e "/proc/self/fd/$5"
+test "$(/bin/readlink /proc/self/ns/net)" != "$6"
+test "$(/bin/readlink /proc/self/ns/ipc)" != "$7"
+printf '%s\n' "$8" >> passed
+"""
+        env = {**self.env, "GH_TOKEN": "fixture-credential",
+               "SSH_AUTH_SOCK": str(outside), "DBUS_SESSION_BUS_ADDRESS": "fixture-bus"}
+        # Exercise the same launch boundary for every workload producer;
+        # their real production routing remains disabled in this slice.
+        stages = ("setup", "dependency", "validation", "native-probe", "harness")
+        with outside.open("rb") as control:
+            for stage in stages:
+                answer = subprocess.run([
+                    *isolated, "--", "/bin/sh", "-c", script, "worker-fixture",
+                    outside, first["checkout"], first["process"], str(child.pid), str(control.fileno()),
+                    os.readlink("/proc/self/ns/net"), os.readlink("/proc/self/ns/ipc"), stage,
+                ], env=env, cwd=self.root, pass_fds=(control.fileno(),),
+                    capture_output=True, timeout=15)
+                self.assertEqual(answer.returncode, 0, (stage, answer.stderr, answer.stdout))
+        hook = Path(second["checkout"]) / ".git/hooks/post-commit"
+        hook.parent.mkdir(exist_ok=True)
+        self.executable(hook, """#!/bin/sh
+set -eu
+test "$AGENT_RUNTIME_CONFINED" = 1
+test "$PWD" = /workspace
+test -z "${GH_TOKEN:-}${SSH_AUTH_SOCK:-}"
+echo git-hook >> passed
+""")
+        committed = subprocess.run([
+            *isolated, "--", "/bin/git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--quiet", "--allow-empty", "-m", "worker hook fixture",
+        ], env=env, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.assertEqual((Path(second["checkout"]) / "passed").read_text().splitlines(), [*stages, "git-hook"])
+        self.assertEqual(outside.read_text(), "controller fixture")
+        shutil.rmtree(first["checkout"])
+        self.assertEqual(self.worker_answer("close")["state"], "closed")
+        child.wait(timeout=10)
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0], "worker descendant retained stdout")
+        self.assertEqual(child.stdout.read(1), b"")
+        self.assertTrue(visible.exists())
+
+    def test_worker_close_recovers_only_its_stopped_checkout_permissions(self):
+        tools = {name: shutil.which(name) for name in ("bwrap", "ldd", "readlink", "chmod")}
+        if sys.platform != "linux" or not all(tools.values()):
+            self.skipTest("worker checkout mode proof needs Linux, Bubblewrap, ldd, readlink and chmod")
+        image = self.worker_image(extra=(Path(tools["chmod"]),))
+        assignment = self.worker_answer("create")
+        sibling = self.worker_answer("create", item="TEST-2", assignment="second")
+        checkout = Path(assignment["checkout"])
+        restricted = checkout / "restricted"
+        restricted.mkdir()
+        (restricted / "owned").write_text("assignment fixture")
+        outside = Path(sibling["checkout"]) / "unchanged"
+        outside.mkdir()
+        (outside / "fixture").write_text("sibling fixture")
+        outside.chmod(0o555)
+        self.addCleanup(outside.chmod, 0o700)
+        (restricted / "outside").symlink_to(outside, target_is_directory=True)
+        called = self.worker_command("exec", image=image, bwrap=Path(tools["bwrap"]).resolve())
+        changed = subprocess.run([*called, "--", "/bin/sh", "-ec",
+                                  "/bin/chmod 555 restricted; /bin/chmod 755 /workspace"],
+                                 env=self.env, cwd=self.root, capture_output=True, timeout=15)
+        if changed.stderr.startswith(b"bwrap: Creating new namespace failed: Operation not permitted"):
+            self.skipTest(changed.stderr.decode().strip())
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertEqual((checkout.stat().st_mode & 0o777, restricted.stat().st_mode & 0o777), (0o755, 0o555))
+        bad_runtime = self.bin / "bad-runtime"
+        self.executable(bad_runtime, "#!/bin/sh\nexit 1\n")
+        refused = self.worker_call("close", runtime=bad_runtime)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertEqual((checkout.stat().st_mode & 0o777, restricted.stat().st_mode & 0o777), (0o755, 0o555))
+        self.assertEqual(self.worker_answer("close")["state"], "closed")
+        self.assertFalse(checkout.exists())
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o555)
+        self.assertEqual((outside / "fixture").read_text(), "sibling fixture")
 
 
 if __name__ == "__main__":

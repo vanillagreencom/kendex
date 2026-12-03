@@ -407,6 +407,32 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 - For validation units, reserve one inventory row with `item` set to `validation`, `target` set to the host and `clone` set to a clone of the repository that no lane row names. Keep the `repo` field equal to the inventory's repository, and set the absolute `account` field the inventory requires, which `validate` does not use. `validate` runs every item's unit on that row, in a detached worktree under `<clone>/tmp/validate-host/`. Without the row, `validate` exits `1` with `item-unconfigured item=validation`.
 - A unit runs the orch runtime its own tree builds, through that tree's `setup --detach`, never the clone's.
 
+### Worker assignments
+
+Inventory rows use `mode: static` by default. A row with `mode: worker` supplies `repo`, `item` and `target`. Worker rows refuse before SSH with `worker-mode-disabled`. Batched reads return a failed row for each worker item, and listings omit worker rows. Static rows can share the same inventory.
+
+The host-local `scripts/lane-host-worker` entry reserves and releases an assignment. Host enrollment supplies its absolute state directory, worker UID, repository and installed Git and agent-runtime executables. Run the entry under the enrolled non-root UID. The state directory is private to the provider and outside the checkout. The trusted host launcher owns these arguments.
+
+- `create` binds the item to its assignment generation before creating a private Git directory with the enrolled HTTPS origin. A failed initialization keeps the reservation so the same generation can retry. A successful repeat uses the same directory. Different generations cannot replace a live reservation.
+- The host-local `exec -- PROGRAM [ARG...]` form runs project setup, dependency installs, hooks, validation, native probes and harness commands, including workloads with no GitHub grant. It requires a prepared assignment, an enrolled `--image` directory and an absolute installed `--bwrap` executable. The trusted host launcher supplies a curated runtime image outside the provider state directory. Stdin, stdout and stderr must all be nonterminal streams.
+- `status` reads the assignment and, where present, the group recorded by agent-runtime. `stop` confirms the group through the installed agent-runtime. An unconfirmed stop holds the assignment and prevents reuse.
+- `close` confirms stop before releasing the assignment, even when its checkout has already gone. A close that stopped its group and then lost its reply can finish releasing the same assignment.
+
+Both `exec` and `task-launch` pass the assignment to `agent-runtime process lead --worker-view`. The group record stays outside the view. Linux Bubblewrap starts the command with the runtime image mounted read-only, the assignment at `/workspace`, a fresh runtime directory, temporary directory and process table, and private network and IPC namespaces. The command receives only the sandbox's explicit environment and standard streams. A missing wrapper or a refused namespace ends the operation before the workload runs.
+
+The SSH route stays disabled. The host-local route can initialize an empty Git repository and exercise the boundary. Authenticated fetch, native account views and production worker dispatch require activation.
+
+#### Worker tasks
+
+Jarvis uses `lane-host-ssh task launch|status|result|close --item ROW --task-id ID --assignment GENERATION [--provider IDENTITY]`. This command refuses on static rows. It refuses worker rows before SSH while activation is disabled.
+
+The trusted local entry takes `task-launch`, `task-status`, `task-result` and `task-close` with the task id as its item. A task reserves one launch per generation. Enrollment supplies `--image`, `--bwrap` and `--task-program` for launch. The program is an absolute path inside the image. Agent-runtime starts it inside the assignment, with `/workspace/task` as its argument. It reads `task.md`, `inputs/` and `request.json` under that directory and writes `/workspace/result`.
+
+- A successful operation returns one JSON object with protocol `worker-task-v1`, its item, assignment, provider identity, limit in bytes and state. Jarvis pins the provider identity from the initial absent status. The host-side entry checks that identity before reading or changing a bound assignment. `starting` reports a live group without confirmed workload entry. If the recorded process group is gone while the assignment is still in a startup phase without a stored outcome, status and launch replay return `task-exit-unconfirmed` with cause `process-group-gone`. In that state, result retrieval returns `task-result-not-ready`. Retry status or cancel the same assignment. Native readiness is a separate check.
+- Agent-runtime gives Bubblewrap a private status pipe that Bubblewrap closes in its child. Bubblewrap's terminal record confirms that setup reached the exec boundary. After reserving startup, the assignment stores a keyed `refusal` with any available safe cause if startup fails or terminal proof is missing. Status, result and launch retries read that stored refusal while the assignment is in the refused state. Workload output stays off the status pipe and controller replies.
+- Launch reads a JSON request of at most the reported limit. The request has string fields `harness`, `model`, `effort` and `brief`, and an `inputs` array of objects with `name` and `data`. The brief and input data are base64. Input names are unique file names.
+- Result requires a confirmed successful exit. It returns state `result` and base64 `data` from the assigned regular result file. The decoded bytes are at most the reported limit. Close confirms stop through agent-runtime before releasing the assignment.
+
 ## Test provider
 
 `tests/fixtures/lane-host` implements the protocol with fixed answers and a call log, for suites that run without SSH or a provider account.

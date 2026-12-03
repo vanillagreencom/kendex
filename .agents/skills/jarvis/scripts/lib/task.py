@@ -1,17 +1,20 @@
 """Task-owned records and windows within the managed Jarvis session."""
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 
-from session import BASH, SESSION_NAME, Refusal, Session, environment, setup_problem
+from session import BASH, SESSION_NAME, SKILLS, Refusal, Session, environment, setup_problem
 
 
 # A pane agent-runtime reads under this cause stands on no server the task's
@@ -21,6 +24,54 @@ SERVER_ENDED = {"server-gone", "server-replaced"}
 # but a controller's: a task opens its browser and the desktop tools on the
 # owner's screen, so it keeps the ones its caller holds.
 DESKTOP_DISPLAY = ("WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")
+WORKER_PROVIDER = SKILLS / "orch/scripts/lane-host-ssh"
+WORKER_PROCESS_STATES = {"starting", "running", "stopped", "failed"}
+WORKER_LAUNCH_STATES = WORKER_PROCESS_STATES | {"preparing", "prepared"}
+WORKER_CANCEL_STATES = WORKER_LAUNCH_STATES | {"stopping", "closing", "absent"}
+
+
+def worker_refusal(answer, action):
+    if answer.stderr.startswith("lane-host-ssh: worker-mode-disabled "):
+        return Refusal("worker-mode-disabled")
+    try:
+        reply = json.loads(answer.stdout)
+        if reply["protocol"] == "worker-task-v1":
+            key, cause = reply["refusal"]["key"], reply["refusal"]["cause"]
+            if isinstance(key, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", key):
+                detail = ("cause=" + cause if isinstance(cause, str)
+                          and re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", cause) else "")
+                return Refusal(key, detail)
+    except (ValueError, TypeError, KeyError):
+        pass
+    return Refusal("worker-" + action + "-refused")
+
+
+def worker_payload(args, limit):
+    remaining = limit
+
+    def data(path):
+        nonlocal remaining
+        fd = os.open(Path(path).resolve(strict=True), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise Refusal("worker-input-not-file")
+            content = source.read(remaining + 1)
+        if len(content) > remaining:
+            raise Refusal("worker-input-too-large")
+        encoded = base64.b64encode(content).decode("ascii")
+        remaining -= len(encoded)
+        if remaining < 0:
+            raise Refusal("worker-input-too-large")
+        return encoded
+
+    payload = json.dumps({
+        "harness": args.harness, "model": args.model, "effort": args.effort,
+        "brief": data(args.task_file),
+        "inputs": [{"name": Path(path).name, "data": data(path)} for path in args.input],
+    }, separators=(",", ":"))
+    if len(payload.encode("utf-8")) > limit:
+        raise Refusal("worker-input-too-large")
+    return payload
 
 
 class Task(Session):
@@ -44,12 +95,19 @@ class Task(Session):
         pane = seen["pane"]
         return pane["reading"] == "gone" or pane.get("cause") in SERVER_ENDED
 
-    def read(self):
+    def read(self, *, inspect_worker=False):
         # Callers hold this task's lock: an ended controller is recorded here,
         # so status, completion and cleanup read one verdict.
         with self.path.open() as stream:
             record = json.load(stream)
         if record["home"] != self.home or record["id"] != self.path.stem:
+            raise Refusal("record-unreadable")
+        if record["v"] == 2:
+            self.worker_binding(record)
+            if inspect_worker and record["completion"] is None:
+                self.observe_worker(record)
+            return record
+        if record["v"] != 1 or "worker" in record:
             raise Refusal("record-unreadable")
         if record["completion"] is None and record["terminal"]:
             try:
@@ -66,7 +124,101 @@ class Task(Session):
                 self.write(record)
         return record
 
+    def observe_worker(self, record):
+        pending = record["state"] == "cancelling"
+        try:
+            state = self.worker_call(record, "status")["state"]
+            states = WORKER_CANCEL_STATES if pending else WORKER_LAUNCH_STATES
+            if state not in states:
+                raise Refusal("worker-identity-unread")
+        except (Refusal, OSError, subprocess.TimeoutExpired) as error:
+            if not pending:
+                raise
+            key = error.reason if isinstance(error, Refusal) else type(error).__name__
+            observation = {"state": "unreadable", "reason": key}
+            if isinstance(error, Refusal) and error.detail.startswith("cause="):
+                observation["cause"] = error.detail.removeprefix("cause=")
+            record["worker_observation"] = observation
+            return
+        if pending:
+            record["worker_observation"] = {"state": state}
+        elif state in WORKER_PROCESS_STATES:
+            record["state"] = state
+
+    def worker_binding(self, record, *, unbound=False):
+        binding = record.get("worker")
+        if (not isinstance(binding, dict) or not isinstance(binding.get("row"), str)
+                or not binding["row"] or not isinstance(binding.get("assignment"), str)
+                or not binding["assignment"] or record.get("terminal") is not None
+                or not unbound and (not isinstance(binding.get("provider"), str) or not binding["provider"])):
+            raise Refusal("worker-identity-unread")
+        return binding
+
+    def worker_call(self, record, action, payload=None, *, unbound=False):
+        worker = self.worker_binding(record, unbound=unbound)
+        env = {"PATH": self.env["PATH"], "LC_ALL": "C"}
+        if "LANE_HOST_SSH_INVENTORY" in os.environ:
+            env["LANE_HOST_SSH_INVENTORY"] = os.environ["LANE_HOST_SSH_INVENTORY"]
+        command = [
+            str(WORKER_PROVIDER), "task", action, "--item", worker["row"],
+            "--task-id", record["id"], "--assignment", worker["assignment"],
+        ]
+        if not unbound:
+            command.extend(("--provider", worker["provider"]))
+        answer = self.run(command, input=payload, check=False, env=env)
+        if answer.returncode:
+            raise worker_refusal(answer, action)
+        try:
+            reply = json.loads(answer.stdout)
+            provider = reply["provider"]
+            if (reply["protocol"] == "worker-task-v1" and reply["item"] == record["id"]
+                    and reply["assignment"] == worker["assignment"] and isinstance(reply["state"], str)
+                    and isinstance(provider, str) and provider
+                    and (unbound or worker["provider"] == provider)):
+                return reply
+        except (ValueError, TypeError, KeyError):
+            pass
+        raise Refusal("worker-identity-unread")
+
+    def launch_worker(self, args):
+        if args.browser or args.account is not None or args.cwd is not None or args.short:
+            raise Refusal("worker-desktop-options")
+        parent = Session(self.home)
+        with parent.locked(), self.locked():
+            if not (parent.status(reconcile=False) or {}).get("live"):
+                raise Refusal("session-not-running")
+            result = Path(args.result_file).resolve()
+            protected = (self.path.parent.parent, (Path(self.home) / "tmp/scratch").resolve())
+            if any(result == root or root in result.parents for root in protected):
+                raise Refusal("worker-result-destination")
+            target = result.parent.stat()
+            if not stat.S_ISDIR(target.st_mode):
+                raise Refusal("worker-result-destination")
+            record = {
+                "v": 2, "id": self.path.stem, "home": self.home, "name": args.name,
+                "harness": args.harness, "model": args.model, "effort": args.effort,
+                "worker": {"row": args.worker, "assignment": uuid.uuid4().hex},
+                "state": "launching", "completion": None, "cleanup": None, "terminal": None,
+                "result_path": str(result), "result_parent": [target.st_dev, target.st_ino],
+            }
+            observed = self.worker_call(record, "status", unbound=True)
+            limit = observed.get("limit")
+            if observed["state"] != "absent" or type(limit) is not int or limit <= 0:
+                raise Refusal("worker-identity-unread")
+            payload = worker_payload(args, limit)
+            record["worker"]["limit"] = limit
+            record["worker"]["provider"] = observed["provider"]
+            self.write(record)
+            started = self.worker_call(record, "launch", payload)
+            if started["state"] not in WORKER_PROCESS_STATES:
+                raise Refusal("worker-identity-unread")
+            record.update(state=started["state"], launched_at=time.time())
+            self.write(record)
+            return record
+
     def launch(self, args):
+        if args.worker is not None:
+            return self.launch_worker(args)
         # The window list tells the live session from a helper by this name.
         if args.name.casefold() == SESSION_NAME:
             raise Refusal("name-reserved", "fix=launch the task under another --name")
@@ -312,6 +464,10 @@ class Task(Session):
     def complete(self, outcome):
         with self.locked():
             record = self.read()
+            if record["v"] == 2:
+                if record["state"] == "cancelling":
+                    raise Refusal("worker-cancel-pending")
+                return self.finish_worker(record, outcome)
             if record["completion"] is None:
                 if outcome == "succeeded" and not Path(record["result_path"]).is_file():
                     raise Refusal("result-missing")
@@ -339,11 +495,81 @@ class Task(Session):
                     self.launched.unlink()
             return record
 
+    def finish_worker(self, record, outcome):
+        if record["completion"] is None:
+            if outcome == "succeeded":
+                reply = self.worker_call(record, "result")
+                limit = record["worker"]["limit"]
+                try:
+                    encoded = reply["data"]
+                    if reply["state"] != "result" or len(encoded) > ((limit + 2) // 3) * 4:
+                        raise ValueError
+                    data = base64.b64decode(encoded, validate=True)
+                    if len(data) > limit:
+                        raise ValueError
+                except (ValueError, TypeError, KeyError):
+                    raise Refusal("worker-result-unreadable") from None
+                self.publish_worker_result(record, data)
+            record.update(state="completed", completion={"at": time.time(), "outcome": outcome})
+            self.write(record)
+        if not record["cleanup"]:
+            record["cleanup"] = self.close_worker(record)
+            self.write(record)
+        return record
+
+    def close_worker(self, record):
+        reply = self.worker_call(record, "close")
+        if reply["state"] not in ("closed", "absent"):
+            raise Refusal("worker-identity-unread")
+        return {"at": time.time(), "state": "done"}
+
+    @staticmethod
+    def publish_worker_result(record, data):
+        destination = Path(record["result_path"])
+        directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            reading = os.fstat(directory)
+            if [reading.st_dev, reading.st_ino] != record["result_parent"]:
+                raise Refusal("worker-result-destination")
+            staged = ".task-result-" + uuid.uuid4().hex
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(staged, destination.name, src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
+            finally:
+                try:
+                    os.unlink(staged, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(directory)
+
+    def cancel(self):
+        with self.locked():
+            record = self.read()
+            if record["v"] != 2:
+                raise Refusal("worker-task-required")
+            if record["completion"] is not None:
+                return self.finish_worker(record, record["completion"]["outcome"])
+            record["state"] = "cancelling"
+            self.write(record)
+            cleanup = self.close_worker(record)
+            record.update(state="completed", cleanup=cleanup,
+                          completion={"at": time.time(), "outcome": "cancelled"})
+            self.write(record)
+            return record
+
     def cleanup(self):
         with self.locked():
             record = self.read()
             if record["completion"] is None:
                 raise Refusal("task-not-completed")
+            if record["v"] == 2:
+                return self.finish_worker(record, record["completion"]["outcome"])
             if not record["cleanup"] or record["cleanup"]["state"] != "done":
                 if self.launched.exists():
                     self.close_window(record)
@@ -371,12 +597,13 @@ def main():
     launch.add_argument("--effort", default="high")
     launch.add_argument("--account")
     launch.add_argument("--browser", action="store_true")
+    launch.add_argument("--worker", metavar="ROW", help="Explicit worker-host inventory row")
     launch.add_argument("--short", action="store_true",
                         help="A task of a few minutes: the account pick admits room up to the wall"
                              " (accounts pick --max-pct 100). The seat reserve and the projected wall still apply.")
     complete = verbs.add_parser("complete")
     complete.add_argument("--outcome", choices=("succeeded", "failed"), required=True)
-    for verb in (launch, complete, verbs.add_parser("cleanup"), verbs.add_parser("status")):
+    for verb in (launch, complete, verbs.add_parser("cancel"), verbs.add_parser("cleanup"), verbs.add_parser("status")):
         verb.add_argument("--home", required=True)
         if verb != launch:
             verb.add_argument("--id", required=True)
@@ -390,9 +617,11 @@ def main():
             record = task.complete(args.outcome)
         elif args.verb == "cleanup":
             record = task.cleanup()
+        elif args.verb == "cancel":
+            record = task.cancel()
         else:
             with task.locked():
-                record = task.read()
+                record = task.read(inspect_worker=True)
         print(json.dumps(record, separators=(",", ":")))
         return 0
     except (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:

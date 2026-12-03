@@ -10,7 +10,8 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1316,6 +1317,14 @@ enum ProcessOp {
         /// `group-file-uncounted` before anything is written or run.
         #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         account: Option<String>,
+        /// Run through an installed Bubblewrap and runtime image with only
+        /// the assignment checkout visible. Requires a provider-owned record.
+        #[arg(long, requires = "file", conflicts_with = "account", num_args = 3,
+              value_names = ["BWRAP", "IMAGE", "CHECKOUT"])]
+        worker_view: Option<Vec<PathBuf>>,
+        /// Write startup refusals and Bubblewrap status to an inherited pipe.
+        #[arg(long, requires = "worker_view", hide = true)]
+        worker_status_fd: Option<i32>,
         /// PROGRAM and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -1341,6 +1350,112 @@ enum ProcessOp {
         #[arg(long, default_value_t = 10)]
         grace_secs: u64,
     },
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "duplicate one inherited pipe without taking ownership of the supplied fd"
+)]
+fn worker_status_pipe(fd: i32) -> Result<File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileTypeExt;
+
+    let invalid = || Error::refused("worker-status-pipe", &[]);
+    if fd <= 2 {
+        return Err(invalid());
+    }
+    // SAFETY: fcntl takes only scalar values. A successful duplicate is a
+    // fresh descriptor owned by this function, independent of the caller's fd.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 {
+        return Err(invalid());
+    }
+    // SAFETY: copy is the open, uniquely owned descriptor just returned by
+    // fcntl, and File takes responsibility for closing it on every path.
+    let pipe = unsafe { File::from_raw_fd(copy) };
+    // SAFETY: pipe owns copy for the duration of this scalar flags read.
+    let flags = unsafe { libc::fcntl(copy, libc::F_GETFL) };
+    if flags < 0
+        || flags & libc::O_ACCMODE != libc::O_WRONLY
+        || !pipe
+            .metadata()
+            .is_ok_and(|entry| entry.file_type().is_fifo())
+    {
+        return Err(invalid());
+    }
+    Ok(pipe)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn worker_status_pipe(_fd: i32) -> Result<File> {
+    Err(Error::refused(
+        "confinement-unavailable",
+        &[("cause", "worker-linux-required")],
+    ))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "carry the validated Bubblewrap status pipe across this exec only"
+)]
+fn carry_worker_status(pipe: &File) -> Result<OsString> {
+    use std::os::fd::AsRawFd;
+
+    let fd = pipe.as_raw_fd();
+    // SAFETY: pipe keeps this one validated descriptor live. The CLI marks
+    // every other descriptor close-on-exec before clearing just this flag.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
+        return Err(Error::refused("worker-status-pipe", &[]));
+    }
+    Ok(fd.to_string().into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn carry_worker_status(_pipe: &File) -> Result<OsString> {
+    Err(Error::refused(
+        "confinement-unavailable",
+        &[("cause", "worker-linux-required")],
+    ))
+}
+
+fn lead_worker(
+    file: &Path,
+    paths: &[PathBuf],
+    command: &[OsString],
+    status_fd: Option<i32>,
+) -> Result<Value> {
+    let mut status = status_fd.map(worker_status_pipe).transpose()?;
+    let result = (|| {
+        let [bwrap, image, checkout] = paths else {
+            return Err(Error::refused("worker-view-arguments", &[]));
+        };
+        let view = agent_runtime::confine::WorkerView {
+            bwrap,
+            image,
+            checkout,
+        };
+        let mut args = view.command(file, command)?;
+        agent_runtime::confine::worker_close_on_exec()?;
+        if let Some(pipe) = &status {
+            args.splice(..0, ["--json-status-fd".into(), carry_worker_status(pipe)?]);
+        }
+        Err(agent_runtime::group::lead(
+            file,
+            None,
+            bwrap.as_os_str(),
+            &args,
+        ))
+    })();
+    if let (Err(error), Some(pipe)) = (&result, &mut status) {
+        // On success the process became Bubblewrap. Only the runtime can
+        // send this refusal before exec, and Bubblewrap owns later frames.
+        if let Ok(reply) = serde_json::to_string(&Reply::<()>::refused(error)) {
+            let _ = writeln!(pipe, "{reply}");
+        }
+    }
+    result
 }
 
 /// Where a process group is recorded: a file the caller names, or a
@@ -2693,6 +2808,8 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             ProcessOp::Lead {
                 record,
                 account,
+                worker_view,
+                worker_status_fd,
                 command,
             } => {
                 let (program, args) = command
@@ -2714,6 +2831,9 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     }
                     record => record.path()?,
                 };
+                if let Some(paths) = worker_view {
+                    return lead_worker(&file, &paths, &command, worker_status_fd);
+                }
                 Err(agent_runtime::group::lead(
                     &file,
                     account.as_deref(),

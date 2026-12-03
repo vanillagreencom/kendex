@@ -943,6 +943,7 @@
   ".agents/skills/orch/scripts/copilot-statusline",
   ".agents/skills/orch/scripts/git-context",
   ".agents/skills/orch/scripts/lane-host-ssh",
+  ".agents/skills/orch/scripts/lane-host-worker",
   ".agents/skills/orch/scripts/lane-marker",
   ".agents/skills/orch/scripts/lib/copilot-session.sh",
   ".agents/skills/orch/scripts/lib/kendex-env.sh",

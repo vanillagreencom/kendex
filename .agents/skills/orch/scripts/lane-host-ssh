@@ -522,6 +522,11 @@ def read_many(rows, requests):
                 "error": f"lane-host-ssh: item-unconfigured item={request['item']}"}
             continue
         row = inventory[request["item"]]
+        if is_worker(row):
+            replies[(request["item"], request["path"])] = {
+                **request, "status": 1, "data": "",
+                "error": f"lane-host-ssh: worker-mode-disabled item={row['item']}"}
+            continue
         if not peer_read_allowed(row, request["path"]):
             replies[(request["item"], request["path"])] = {
                 **request, "status": 1, "data": "",
@@ -1643,13 +1648,34 @@ ORCH_STATE_DIR="$unit/tree/tmp" exec "$runtime" validate entry --wait --run-dir 
     fetch_unit(row, args, unit, into)
 
 
+def is_worker(row):
+    return row.get("mode") == "worker"
+
+
+def require_static(row):
+    if is_worker(row):
+        notice("worker-mode-disabled", item=row["item"])
+        raise SystemExit(1)
+
+
+def inventory_fields(row):
+    if not isinstance(row, dict) or row.get("mode", "static") not in ("static", "worker"):
+        return False
+    fields = ("repo", "item", "target") if is_worker(row) else ("repo", "item", "target", "clone", "account")
+    return all(isinstance(row.get(k), str) and row[k]
+               and not any(c in row[k] for c in "\t\r\n") for k in fields)
+
+
 def main():
     """Dispatch the provider protocol against an explicit per-item inventory."""
     parser = argparse.ArgumentParser(description="""One static SSH host and clone per item.
 LANE_HOST_SSH_INVENTORY names a JSON array for this repository. Each row has string fields:
 repo (OWNER/REPO), item, target (SSH destination), clone (absolute remote clone
-path), account (absolute remote harness config directory). Each target/clone
+path), account (absolute remote harness config directory). Each static target/clone
 pair and each item occurs once. SSH keys and host verification use your SSH config.
+The optional mode is static by default. A worker row supplies repo, item and
+target. Worker mode refuses every operation before SSH. list omits worker rows,
+and read-many returns a failed read for each requested worker row.
 LANE_HOST_SSH_SOURCE names the local source clone (default: current directory).
 create copies its .env.local.
 Dependency installation temporarily removes .env.local and the loader-selected
@@ -1868,6 +1894,12 @@ capabilities prints the static ssh host kind's one capability line
     peer = sub.add_parser("peer-append")
     peer.add_argument("--item", required=True, choices=("overseer",))
     peer.add_argument("--repo", required=True)
+    task = sub.add_parser("task", help="Jarvis task on an enrolled worker")
+    task.add_argument("action", choices=("launch", "status", "result", "close"))
+    task.add_argument("--item", required=True, help="worker enrollment row")
+    task.add_argument("--task-id", required=True)
+    task.add_argument("--assignment", required=True)
+    task.add_argument("--provider", help="pinned worker provider identity")
     sub.add_parser("read-many")
     sub.add_parser("list")
     sub.add_parser("capabilities")
@@ -1885,17 +1917,14 @@ capabilities prints the static ssh host kind's one capability line
         raise SystemExit(inventory_error)
     with open(inventory, encoding="utf-8") as stream:
         rows = json.load(stream)
-    fields = ("repo", "item", "target", "clone", "account")
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k]
-        or any(c in row[k] for c in "\t\r\n") for k in fields) for row in rows
-    ):
+    if not isinstance(rows, list) or not all(map(inventory_fields, rows)):
         notice("inventory-fields", path=inventory)
         raise SystemExit(inventory_error)
-    if len({r["item"] for r in rows}) != len(rows) or len({(r["target"], r["clone"]) for r in rows}) != len(rows):
+    static = [r for r in rows if not is_worker(r)]
+    if len({r["item"] for r in rows}) != len(rows) or len({(r["target"], r["clone"]) for r in static}) != len(static):
         notice("inventory-duplicate", path=inventory)
         raise SystemExit(inventory_error)
-    if any(not r["clone"].startswith("/") or not r["account"].startswith("/") for r in rows):
+    if any(not r["clone"].startswith("/") or not r["account"].startswith("/") for r in static):
         notice("inventory-path", path=inventory)
         raise SystemExit(inventory_error)
     if len({r["repo"] for r in rows}) > 1:
@@ -1905,7 +1934,7 @@ capabilities prints the static ssh host kind's one capability line
         read_many(rows, json.load(sys.stdin))
         return
     if args.verb == "list":
-        for row in rows:
+        for row in static:
             if row["item"] == "overseer":
                 continue
             state = remote(row, 'if test -f "$1/.git/lane-host-item"; then printf hosted; else printf available; fi', row["clone"])
@@ -1916,6 +1945,7 @@ capabilities prints the static ssh host kind's one capability line
         if not units:
             notice("item-unconfigured", item=VALIDATION_ROW)
             raise SystemExit(1)
+        require_static(units[0])
         validate(units[0], args)
         return
     if args.item == "overseer" and args.verb not in ("peer-append", "cat", "touch"):
@@ -1926,6 +1956,10 @@ capabilities prints the static ssh host kind's one capability line
         notice("item-unconfigured", item=args.item)
         raise SystemExit(1 if args.item == "overseer" else 2)
     row = matches[0]
+    if args.verb == "task" and not is_worker(row):
+        notice("worker-mode-required", item=args.item)
+        raise SystemExit(1)
+    require_static(row)
     if args.verb in ("create", "status", "stop", "close"):
         with ownership_lock(row) as locked:
             dispatch(locked, args)
