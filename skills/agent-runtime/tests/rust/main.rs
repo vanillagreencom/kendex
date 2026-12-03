@@ -1944,6 +1944,18 @@ with subprocess.Popen([os.environ['FIXTURE_HC'], 'connect'], stdin=subprocess.PI
     std::fs::write(&record, &pending).unwrap();
     std::fs::write(&receipt, &original_receipt).unwrap();
     let second = PrivateHerdr::start();
+    let neighbour = second.engine(&["run", "--json", "--bg", "--", "/bin/sleep", "30"]);
+    assert_eq!(neighbour["address"], observed["address"]);
+    let address = neighbour["address"].as_str().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let neighbour = loop {
+        let detail = second.engine(&["get", "--json", address]);
+        if detail["pid"].is_number() {
+            break detail;
+        }
+        assert!(std::time::Instant::now() < deadline, "{detail}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     let mismatch = second.cli(&["stop"], &record);
     assert_eq!(
         mismatch["refusal"]["fields"],
@@ -1951,6 +1963,10 @@ with subprocess.Popen([os.environ['FIXTURE_HC'], 'connect'], stdin=subprocess.PI
         "{mismatch}"
     );
     assert_eq!(std::fs::read(&record).unwrap(), pending);
+    assert_eq!(
+        second.engine(&["get", "--json", address])["pid"],
+        neighbour["pid"]
+    );
     let recovered = relay("drop");
     assert_eq!(recovered["ok"], true, "{recovered}");
     assert_eq!(

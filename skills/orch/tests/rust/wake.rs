@@ -33,7 +33,7 @@ use agent_runtime::process::Identity;
 use agent_runtime::settings::Roots;
 use orch_runtime::error::Error;
 use orch_runtime::mailbox::Mailbox;
-use orch_runtime::ops::wake::{WakeMark, WakeOutcome, WakeRecord, WakeTarget};
+use orch_runtime::ops::wake::{HerdrWakeNative, WakeMark, WakeOutcome, WakeRecord, WakeTarget};
 use orch_runtime::schedule::Duty;
 use orch_runtime::settings::{self, Flags as SettingsFlags, Settings};
 use orch_runtime::watch::wake::{self, OVERSEER_TARGET, UNREAD_KIND};
@@ -4121,7 +4121,7 @@ fn a_running_watch_whose_agent_runtime_answers_setup_required_fails_the_step_and
 }
 
 #[test]
-fn herdr_wake_keeps_the_native_receipt_and_refuses_a_stale_binding_or_wrong_core() {
+fn herdr_wake_fences_the_native_lookup_before_reading_or_typing() {
     if !Command::new("hc")
         .arg("--version")
         .output()
@@ -4194,12 +4194,55 @@ fn herdr_wake_keeps_the_native_receipt_and_refuses_a_stale_binding_or_wrong_core
     let selector = root.join("selected-socket");
     std::fs::write(&selector, root.join("hc.sock").display().to_string()).unwrap();
     let race = root.join("stale-on-paste");
+    let moved_home = root.join("moved-home");
+    let change_home = root.join("change-home");
+    write_executable(
+        &change_home,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess
+path = os.environ["FIXTURE_FLEET"]
+with open(path) as file:
+    saved = json.load(file)["controller"]
+subprocess.run([{runtime:?}, "controller", "adopt", "--record", path,
+    "--terminal", saved["herdr"]["terminal"]["address"], "--harness", saved["harness"],
+    "--cwd", saved["cwd"], "--home", {moved_home:?}, "--session-id", saved["session_id"]],
+    check=True, stdout=subprocess.DEVNULL)
+"#,
+        ),
+    );
+
+    // The relay runs re-adoption after the real screen read, when delivery
+    // has already loaded its snapshot but has not acquired the input lock.
+    let relay = root.join("relay");
+    std::fs::create_dir(&relay).unwrap();
+    write_executable(
+        &relay.join("hc"),
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+os.environ["PATH"] = os.environ["FIXTURE_PATH"]
+with subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
+    try:
+        for line in sys.stdin.buffer:
+            core.stdin.write(line)
+            core.stdin.flush()
+            reply = core.stdout.readline()
+            if json.loads(line)["method"] == "terminal.read" and "result" in json.loads(reply):
+                subprocess.run([{change_home:?}], check=True)
+            sys.stdout.buffer.write(reply)
+            sys.stdout.buffer.flush()
+    finally:
+        core.terminate()
+"#,
+        ),
+    );
     let wrapper = root.join("runtime");
     write_executable(
         &wrapper,
         format!(
             r#"#!/usr/bin/env python3
-import json, os, sys
+import os, subprocess, sys
 args = sys.argv[1:]
 os.environ["HOME"] = {home:?}
 os.environ["XDG_CONFIG_HOME"] = {config:?}
@@ -4208,12 +4251,14 @@ os.environ["XDG_RUNTIME_DIR"] = {home:?}
 with open({selector:?}) as file:
     os.environ["HC_SOCKET"] = file.read()
 if "--line" in args and os.path.exists({race:?}):
-    path = args[args.index("--controller-record") + 1]
-    with open(path) as file:
-        record = json.load(file)
-    record["controller"]["session_id"] = "moved-on-paste"
-    with open(path, "w") as file:
-        json.dump(record, file)
+    os.environ["FIXTURE_FLEET"] = args[args.index("--controller-record") + 1]
+    with open({race:?}) as file:
+        point = file.read()
+    if point == "before-delivery":
+        subprocess.run([{change_home:?}], check=True)
+    elif point == "before-input":
+        os.environ["FIXTURE_PATH"] = os.environ["PATH"]
+        os.environ["PATH"] = {relay:?} + os.pathsep + os.environ["PATH"]
 os.execv({runtime:?}, [{runtime:?}] + args)
 "#,
             home = root,
@@ -4244,27 +4289,30 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         assert!(Instant::now() < deadline, "{terminal}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let adopted = core
-        .command(runtime)
-        .args([
-            "controller",
-            "adopt",
-            "--terminal",
-            address,
-            "--harness",
-            "claude",
-            "--cwd",
-            cwd,
-            "--home",
-            home,
-            "--session-id",
-            "lead-herdr",
-            "--record",
-        ])
-        .arg(fleet.fleet_file())
-        .output()
-        .unwrap();
-    assert!(adopted.status.success(), "{}", stderr(&adopted));
+    let adopt = |home: &str| {
+        let adopted = core
+            .command(runtime)
+            .args([
+                "controller",
+                "adopt",
+                "--terminal",
+                address,
+                "--harness",
+                "claude",
+                "--cwd",
+                cwd,
+                "--home",
+                home,
+                "--session-id",
+                "lead-herdr",
+                "--record",
+            ])
+            .arg(fleet.fleet_file())
+            .output()
+            .unwrap();
+        assert!(adopted.status.success(), "{}", stderr(&adopted));
+    };
+    adopt(home);
     let initial = fleet.read_fleet();
     let clock = FakeClock::new();
     let baseline = unread(&[(OVERSEER_TARGET, "m-1")]);
@@ -4276,11 +4324,31 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         panic!("{mark:?}")
     };
     assert_eq!(herdr.binding.terminal.address.as_str(), address);
-    assert_eq!(herdr.session_id, "lead-herdr");
+    let HerdrWakeNative::Lookup { lookup } = &herdr.native else {
+        panic!("{mark:?}")
+    };
+    assert_eq!(lookup.session_id, "lead-herdr");
+    assert_eq!(lookup.home.as_deref(), Some(fleet.home.as_path()));
+    assert_eq!(lookup.cwd, fleet.cwd);
     assert_eq!(
         mark.outcome,
         Some(WakeOutcome::Delivered { turns_after: 1 })
     );
+    assert_eq!(fleet.turns("lead-herdr").len(), 1);
+
+    // A pre-upgrade receipt cannot establish the transcript coordinates.
+    // Preserve its at-most-once protection without reading it against this file.
+    let mut legacy: Value =
+        serde_json::from_slice(&std::fs::read(fleet.record_file()).unwrap()).unwrap();
+    let old = &mut legacy["marks"][OVERSEER_TARGET];
+    old["outcome"] = Value::Null;
+    let key = old["herdr"].as_object_mut().unwrap();
+    key.remove("lookup").unwrap();
+    key.insert("session_id".to_owned(), json!("lead-herdr"));
+    std::fs::write(fleet.record_file(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let held = run_once(&mut body, &baseline, &clock).unwrap();
+    assert!(held.failed.is_none(), "{:?}", held.failed);
+    assert_eq!(fleet.mark(OVERSEER_TARGET).unwrap().outcome, None);
     assert_eq!(fleet.turns("lead-herdr").len(), 1);
 
     // Restore the pre-answer mark from this run's accepted input.
@@ -4299,17 +4367,34 @@ os.execv({runtime:?}, [{runtime:?}] + args)
     assert_eq!(fleet.turns("lead-herdr").len(), 1);
 
     let baseline = unread(&[(OVERSEER_TARGET, "m-2")]);
-    std::fs::write(&race, "").unwrap();
-    let stale = run_once(&mut body, &baseline, &clock).unwrap();
-    assert!(stale.failed.is_none(), "{:?}", stale.failed);
-    assert_eq!(
-        fleet.read_fleet()["controller"]["session_id"],
-        "moved-on-paste"
-    );
-    assert_eq!(fleet.mark(OVERSEER_TARGET).unwrap().unread, "m-1");
-    assert_eq!(fleet.turns("lead-herdr").len(), 1);
+    let other_project = project_dir(&moved_home, &fleet.cwd);
+    std::fs::create_dir_all(&other_project).unwrap();
+    let transcript = std::fs::read_to_string(fleet.session_file("lead-herdr")).unwrap();
+    // The alternate home has its own valid transcript for the same id.
+    // Give it a matching turn beyond the old cursor.
+    std::fs::write(other_project.join("lead-herdr.jsonl"), transcript.repeat(2)).unwrap();
+    for point in ["before-delivery", "before-input"] {
+        std::fs::write(&race, point).unwrap();
+        let stale = run_once(&mut body, &baseline, &clock).unwrap();
+        assert!(stale.failed.is_none(), "{point}: {:?}", stale.failed);
+        let moved = fleet.read_fleet();
+        let current = &moved["controller"];
+        assert_eq!(current["home"], json!(moved_home), "{point}");
+        for field in ["generation", "herdr", "session_id"] {
+            assert_eq!(
+                current[field], initial["controller"][field],
+                "{point}: {field}"
+            );
+        }
+        assert_eq!(
+            fleet.turns("lead-herdr").len(),
+            1,
+            "the wake typed after re-adoption moved the transcript at {point}"
+        );
+        assert_eq!(fleet.mark(OVERSEER_TARGET).as_ref(), Some(&mark), "{point}");
+        adopt(home);
+    }
     std::fs::remove_file(race).unwrap();
-    fleet.write_fleet(&initial);
 
     let neighbour = second.json(&[
         "run",

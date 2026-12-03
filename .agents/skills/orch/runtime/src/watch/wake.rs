@@ -108,7 +108,8 @@ use crate::error::{Error, Result, WatchError};
 use crate::mailbox::{DATA_RULE, Mailbox};
 pub use crate::ops::wake::OVERSEER_TARGET;
 use crate::ops::wake::{
-    HerdrWake, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord, WakeTarget,
+    HerdrWake, HerdrWakeNative, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome,
+    WakeRecord, WakeTarget,
 };
 use crate::schedule::Duty;
 use crate::settings::Settings;
@@ -433,7 +434,10 @@ impl Target {
     fn stands_for(&self, mark: &WakeMark, unread: &str) -> bool {
         match &self.key {
             WakeTarget::Tmux { pane, server, .. } => mark.stands_for(unread, pane, *server),
-            WakeTarget::Herdr { .. } => mark.unread == unread && mark.target == self.key,
+            WakeTarget::Herdr { herdr } => {
+                mark.unread == unread
+                    && matches!(&mark.target, WakeTarget::Herdr { herdr: prior } if herdr.covers(prior))
+            }
         }
     }
 
@@ -765,7 +769,9 @@ fn overseer_target(
             herdr: HerdrWake {
                 binding,
                 generation: overseer.generation?,
-                session_id: overseer.session_id.clone().filter(|id| !id.is_empty())?,
+                native: HerdrWakeNative::Lookup {
+                    lookup: overseer.native_lookup()?,
+                },
             },
         },
         None => WakeTarget::Tmux {
@@ -2399,6 +2405,14 @@ impl Wake {
                         key: "wake-binding-encode",
                         cause: error.to_string(),
                     })?;
+                let HerdrWakeNative::Lookup { lookup } = &herdr.native else {
+                    unreachable!("controller targets resolve their transcript lookup")
+                };
+                let encoded_lookup =
+                    serde_json::to_string(lookup).map_err(|error| Error::Artifact {
+                        key: "wake-lookup-encode",
+                        cause: error.to_string(),
+                    })?;
                 return Ok(vec![
                     "deliver".to_owned(),
                     "--controller-record".to_owned(),
@@ -2407,8 +2421,10 @@ impl Wake {
                     herdr.generation.to_string(),
                     "--controller-binding".to_owned(),
                     binding,
+                    "--controller-lookup".to_owned(),
+                    encoded_lookup,
                     "--session-id".to_owned(),
-                    herdr.session_id.clone(),
+                    lookup.session_id.clone(),
                 ]);
             }
             WakeTarget::Tmux {

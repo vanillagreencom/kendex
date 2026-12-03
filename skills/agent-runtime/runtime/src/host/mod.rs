@@ -274,7 +274,7 @@ mod herdr {
 
         /// Recover a live original program. A kept terminal's replacement
         /// uses the configured guard alone and no longer carries our argv.
-        pub fn launch_identity(&self, attempt: &str) -> Result<Identity> {
+        pub(crate) fn launch_identity(&self, attempt: &str) -> Result<Identity> {
             let unreadable = || {
                 Error::refused(
                     "hc-launch-identity-unreadable",

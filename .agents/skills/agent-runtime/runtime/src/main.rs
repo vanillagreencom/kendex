@@ -145,6 +145,9 @@ enum Verb {
         /// The adopted binding captured with a wake receipt.
         #[arg(long, requires_all = ["controller_record", "session_id"])]
         controller_binding: Option<String>,
+        /// The native transcript lookup captured with a wake receipt.
+        #[arg(long, requires = "controller_binding")]
+        controller_lookup: Option<String>,
         /// The text to type or match, from a file.
         #[arg(long, conflicts_with = "line")]
         file: Option<PathBuf>,
@@ -1770,12 +1773,12 @@ fn finish_herdr_launch(
 ) -> Result<OpenLaunch> {
     let receipt = HerdrReceipt::for_record(path, &opening.attempt)?;
     let deadline = Instant::now() + host::HERDR_READ_TIMEOUT;
-    let address = loop {
-        if let Some(address) = receipt
-            .address()
+    let (terminal, original) = loop {
+        if let Some(opened) = receipt
+            .read_opened(&opening.core, acknowledged)
             .map_err(|error| launch_held(error.key()))?
         {
-            break address;
+            break opened;
         }
         // A concurrent reader can resolve this attempt and clear its receipt.
         if let Some(opened) = opened_herdr_attempt(path, opening, acknowledged)? {
@@ -1786,16 +1789,6 @@ fn finish_herdr_launch(
         }
         std::thread::sleep(TURN_POLL);
     };
-    let terminal = host::HerdrTerminal {
-        core: opening.core.clone(),
-        address,
-    };
-    if acknowledged.is_some_and(|ack| ack != &terminal) {
-        return Err(launch_held("receipt-terminal-mismatch"));
-    }
-    let original = terminal
-        .launch_identity(&opening.attempt)
-        .map_err(|error| launch_held(error.key()))?;
     let opened = RecordedTarget::Herdr { terminal, original };
     settle_herdr_launch(path, opening, revision, Some(&opened))?;
     receipt.remove();
@@ -2209,11 +2202,7 @@ fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
 /// on another machine: the paste is typed and confirmed by nothing here.
 enum SessionFile {
     Bound(PathBuf),
-    ById {
-        home: Option<PathBuf>,
-        cwd: PathBuf,
-        id: String,
-    },
+    ById(controller::NativeLookup),
     Unbound,
     Transport,
 }
@@ -2241,12 +2230,19 @@ impl Session {
         let Some(controller) = &self.controller else {
             return send();
         };
+        let lookup = match &self.file {
+            SessionFile::ById(lookup) => Some(lookup),
+            SessionFile::Bound(_) | SessionFile::Unbound | SessionFile::Transport => None,
+        };
         // Only an error after the input call began can leave an unanswered
         // paste. The record lock covers the last binding read and the call.
         let mut started = false;
         let answer = record::locked(&controller.path, record::Locking::FLOCK, || {
             let (current, binding) = delivery_controller(&controller.path, controller.generation)?;
-            if binding != controller.binding || current.session_id != controller.session_id {
+            if binding != controller.binding
+                || current.session_id != controller.session_id
+                || current.native_lookup().as_ref() != lookup
+            {
                 return Err(Error::refused("hc-adoption-binding-moved", &[]));
             }
             started = true;
@@ -2320,6 +2316,7 @@ fn controller_session(
     path: &Path,
     generation: u64,
     expected: Option<(&host::HerdrController, &str)>,
+    expected_lookup: Option<&controller::NativeLookup>,
 ) -> Result<(Session, Judged)> {
     let (controller, binding) = delivery_controller(path, generation)?;
     if expected.is_some_and(|(wanted, id)| {
@@ -2327,21 +2324,16 @@ fn controller_session(
     }) {
         return Err(Error::refused("hc-adoption-binding-moved", &[]));
     }
+    let lookup = controller.native_lookup();
+    if expected_lookup.is_some_and(|expected| Some(expected) != lookup.as_ref()) {
+        return Err(Error::refused("hc-adoption-binding-moved", &[]));
+    }
     if !binding.live()? {
         return Err(Error::refused("hc-program-mismatch", &[]));
     }
     let word = |field| controller.extra.get(field).and_then(Value::as_str);
     let harness = Harness::named(word("harness").unwrap_or_default())?;
-    let file = match (controller.session_id.clone(), word("cwd")) {
-        (Some(id), Some(cwd)) if !id.is_empty() && !cwd.is_empty() => SessionFile::ById {
-            home: word("home")
-                .map(PathBuf::from)
-                .or_else(|| session::default_home(harness)),
-            cwd: PathBuf::from(cwd),
-            id,
-        },
-        _ => SessionFile::Unbound,
-    };
+    let file = lookup.map_or(SessionFile::Unbound, SessionFile::ById);
     let judged = judge_herdr(
         harness,
         &|_| false,
@@ -2584,7 +2576,12 @@ fn deliver(
                 cause: "session-unbound",
             });
         }
-        SessionFile::ById { home, cwd, id } => {
+        SessionFile::ById(controller::NativeLookup {
+            home,
+            cwd,
+            session_id: id,
+            ..
+        }) => {
             let Some(home) = home else {
                 return Ok(Delivery::Limit {
                     harness,
@@ -3188,6 +3185,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             controller_record,
             controller_generation,
             controller_binding,
+            controller_lookup,
             file,
             line,
             line_digest,
@@ -3234,10 +3232,16 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     .map(serde_json::from_str::<host::HerdrController>)
                     .transpose()
                     .map_err(|_| Error::refused("hc-adoption-binding-invalid", &[]))?;
+                let lookup = controller_lookup
+                    .as_deref()
+                    .map(serde_json::from_str::<controller::NativeLookup>)
+                    .transpose()
+                    .map_err(|_| Error::refused("hc-adoption-lookup-invalid", &[]))?;
                 controller_session(
                     &path,
                     controller_generation.expect("clap requires a generation"),
                     expected.as_ref().zip(session_id.as_deref()),
+                    lookup.as_ref(),
                 )?
             } else {
                 match (record_path, harness) {
@@ -3283,11 +3287,14 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                         };
                         let file = match (transport, session_id) {
                             (true, _) => SessionFile::Transport,
-                            (false, Some(id)) => SessionFile::ById {
-                                home: home.or_else(|| session::default_home(harness)),
-                                cwd,
-                                id,
-                            },
+                            (false, Some(session_id)) => {
+                                SessionFile::ById(controller::NativeLookup {
+                                    harness,
+                                    home: home.or_else(|| session::default_home(harness)),
+                                    cwd,
+                                    session_id,
+                                })
+                            }
                             (false, None) => SessionFile::Unbound,
                         };
                         let session = Session {
