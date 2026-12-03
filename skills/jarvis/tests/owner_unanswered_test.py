@@ -434,14 +434,22 @@ class OwnerUnanswered(MailWorld):
         since = datetime.datetime.fromtimestamp(self.base - 20, datetime.timezone.utc)
         self.assertEqual(self.check("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")), [file_text])
 
-    def test_closing_an_ask_clears_an_old_answer_with_progress(self):
+    def test_a_final_notice_settles_an_ask_answer_acknowledged_by_progress(self):
         plain, self.env = self.env, self.clocked(-30 * 60 * 60)
         ask = self.mail(self.home, "ask", "question", "--to", "owner", "--options", "yes,no",
                         "--recommend", "yes", "--effect", "none")
         self.owner("yes", "--re", ask, "--delivery-id", "C1:1.0")
+        self.env = self.clocked(-29 * 60 * 60)
+        progress = self.mail(self.home, "notice", "acting on it", "--to", "owner", "--ref", ask, "--progress")
         self.env = plain
-        self.mail(self.home, "notice", "acting on it", "--to", "owner", "--ref", ask, "--progress")
         self.assertEqual(self.check("--root", self.home), ["yes"])
+
+        self.env = self.clocked(-60)
+        self.owner("no, correction", "--re", ask, "--delivery-id", "C1:2.0")
+        self.env = plain
+        self.mail(self.home, "notice", "done", "--to", "owner", "--ref", progress)
+        self.assertEqual(self.check("--root", self.home), ["no, correction"])
+
         result = self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.check("--root", self.home), [])

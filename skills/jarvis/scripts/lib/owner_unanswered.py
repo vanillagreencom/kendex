@@ -187,22 +187,25 @@ def unanswered(lane, over, handoff, explicit, since, now, older):
     a file is hidden only behind a text that is listed.
     """
     owners = {row["id"]: row for row in lane if watch.owner_row(row)}
-    notices = {row["id"]: row["ref"] for row in over if in_thread(row) and row.get("ref")}
+    notice_coverage = {}
     final_replies, progress_replies = [], []
     for row in over:
         ref = row.get("ref")
         if not ref:
             continue
-        key = None
+        at = row.get("at", "")
+        coverage = (ref, None, at)
         if in_thread(row):
-            # A follow-up can post top-level if Slack lost its parent's thread binding.
-            if ref not in notices:
+            # lane-mail emits the parent before its follow-up. Reuse the
+            # parent's coverage so a follow-up cannot settle later corrections.
+            if ref in notice_coverage:
+                coverage = notice_coverage[ref]
+            else:
                 key = thread_key(owners[ref]) if ref in owners else ("ask", ref)
-            # lane-mail only accepts refs to notices that already exist.
-            while ref in notices:
-                ref = notices[ref]
+                coverage = (ref, key, at)
+            notice_coverage[row["id"]] = coverage
         replies = progress_replies if row.get("progress") else final_replies
-        replies.append((ref, key, row.get("at", "")))
+        replies.append(coverage)
     closed = {row.get("re") for row in lane if row.get("mail_class") == "close"}
     paired = pairs(list(owners.values()))
     # A pair is one message: its ids cover together and it keys as its text.
