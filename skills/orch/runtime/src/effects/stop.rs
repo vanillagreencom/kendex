@@ -95,6 +95,7 @@ pub(super) fn stop_effect(
             .map(|h| Target::new(&run.settings.engine.harness_binaries, h))
             .transpose()?,
         ground: members.close.as_ref(),
+        merge_attempt: members.merge_attempt.as_ref(),
         cycle: members.cycle.as_ref().map(|row| &row.cycle),
         overseer: overseer.as_ref(),
         mail_guard: members.mail_guard == Some(true),
@@ -103,7 +104,11 @@ pub(super) fn stop_effect(
     // (the one judgement the store applies too): before any signal the close
     // refuses with no effect; after one it retries on the recorded set alone
     // and never acts on the new session.
-    if operation.lane_moved(&lane) {
+    if operation.lane_moved(&lane)
+        || close
+            .merge_attempt
+            .is_some_and(|proof| !proof.matches(&lane))
+    {
         return moved_lane(run, operation, close.overseer, close.observed(json!({})));
     }
     operation.seed_close_reads(run.close_reads.for_lane(&lane));
@@ -128,7 +133,7 @@ pub(super) fn stop_effect(
         // provider's reading of the lane answers; a close with no stated
         // ground goes on only where that reading is the harness gone.
         if lane.viewer() {
-            let provider = provider_stops(close.ground, &lane);
+            let provider = close.provider_stops();
             let stop = if provider { "provider" } else { "window-only" };
             let mut observation = json!({"identity": "none", "stop": stop});
             if provider && let Err((cause, fields)) = close.guard_hosted(run, &mut operation) {
@@ -582,6 +587,7 @@ struct Close<'a> {
     seat_view: Option<&'a Path>,
     target: Option<Target>,
     ground: Option<&'a CloseGround>,
+    merge_attempt: Option<&'a crate::state::MergeClose>,
     /// The merge cycle this close records on the lane when it confirms.
     cycle: Option<&'a Value>,
     /// The controller record, whose tmux socket the lane's pane is looked
@@ -591,6 +597,13 @@ struct Close<'a> {
 }
 
 impl Close<'_> {
+    fn provider_stops(&self) -> bool {
+        self.merge_attempt.map_or_else(
+            || provider_stops(self.ground, self.lane),
+            |proof| proof.stop_host,
+        )
+    }
+
     fn owns(&self, name: &str) -> bool {
         self.target.as_ref().is_some_and(|t| t.owns(name))
     }
@@ -604,9 +617,11 @@ impl Close<'_> {
     }
 
     fn current_attempt_landed(&self) -> bool {
-        self.cycle
-            .or_else(|| self.lane.extra.get("cycle"))
-            .is_some_and(|cycle| attempt_landed(self.lane, cycle))
+        self.merge_attempt.is_some()
+            || self
+                .cycle
+                .or_else(|| self.lane.extra.get("cycle"))
+                .is_some_and(|cycle| attempt_landed(self.lane, cycle))
     }
 
     /// Whether the provider's close takes `--merged`, which lets it cut the
@@ -749,7 +764,7 @@ impl Close<'_> {
         run: &Run,
         operation: &mut LaneOperation,
     ) -> std::result::Result<(), (&'static str, Value)> {
-        if self.ground.is_some_and(CloseGround::merged) {
+        if self.merge_attempt.is_some() || self.ground.is_some_and(CloseGround::merged) {
             return self.no_ask(operation);
         }
         let state = self.hosted_state(run);
@@ -868,16 +883,15 @@ impl Close<'_> {
     /// nothing).
     fn host_stopped(&self, operation: &mut LaneOperation, observation: &mut Value) -> Result<bool> {
         let harness = self.lane.harness.as_deref().unwrap_or_default();
-        let merge_pane = self
-            .ground
-            .is_some_and(CloseGround::merged)
-            .then(|| {
-                operation
-                    .host_capabilities(self.lane)
-                    .ok()
-                    .map(|caps| caps.pane)
-            })
-            .flatten();
+        let merge_pane = (self.merge_attempt.is_some()
+            || self.ground.is_some_and(CloseGround::merged))
+        .then(|| {
+            operation
+                .host_capabilities(self.lane)
+                .ok()
+                .map(|caps| caps.pane)
+        })
+        .flatten();
         if harness == "copilot" && merge_pane == Some(hosted::PaneKind::Verb) {
             match operation.host_status(self.lane, harness) {
                 Ok(hosted::HostStatus::Exited) => {
@@ -1041,6 +1055,12 @@ impl Close<'_> {
         } else {
             None
         };
+        if self.merge_attempt.is_some()
+            && self.provider_stops()
+            && !self.host_stopped(operation, observation)?
+        {
+            return Ok(false);
+        }
         if !self.no_landing()
             && let Err(cause) = operation.stop_validations(self.lane)?
         {
@@ -1076,7 +1096,10 @@ impl Close<'_> {
                 }
             }
         }
-        if provider_stops(self.ground, self.lane) && !self.host_stopped(operation, observation)? {
+        if self.merge_attempt.is_none()
+            && self.provider_stops()
+            && !self.host_stopped(operation, observation)?
+        {
             return Ok(false);
         }
         if !provider_closes(self.ground, self.lane) {
@@ -1492,11 +1515,8 @@ pub(super) fn reconcile_close(
     observed: &mut Option<hosted::ListedSandbox>,
 ) -> Result<EffectOutcome> {
     let (lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
-    if let Some(target) = LaneMembers::of(run.engine.path, intent)?
-        .close
-        .as_ref()
-        .and_then(CloseGround::done_sandbox)
-    {
+    let members = LaneMembers::of(run.engine.path, intent)?;
+    if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
         return reconcile_done(run, intent, &lane, target, listings, observed);
     }
     let overseer = fleet(run.engine.path)?.overseer;
@@ -1506,7 +1526,12 @@ pub(super) fn reconcile_close(
     // writer replaced, or a replacement foreground whose pane is gone, is read
     // here whatever the lane record names now.
     operation.engine().read_standing(overseer)?;
-    if operation.lane_moved(&lane) {
+    if operation.lane_moved(&lane)
+        || members
+            .merge_attempt
+            .as_ref()
+            .is_some_and(|proof| !proof.matches(&lane))
+    {
         return moved_lane(
             run,
             operation,

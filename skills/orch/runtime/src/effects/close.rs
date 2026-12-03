@@ -37,7 +37,7 @@ use crate::watch::lanes::{self, LaneState};
 use crate::watch::tracker::{self, CloseRead, TerminalState, VerdictUnread};
 use agent_runtime::clock::Clock;
 use agent_runtime::harness::Harness;
-use agent_runtime::intent::{Intent, PrincipalKeys, launch_obligations};
+use agent_runtime::intent::Intent;
 use agent_runtime::journal::Env;
 use agent_runtime::observe::WallKind;
 use agent_runtime::stop::reset;
@@ -352,6 +352,12 @@ pub fn close_lane(
 ) -> Result<Closed> {
     let (lane, socket, intents, valid_mail_root) = read_lane(path, &r.item)?;
     let who = Identity::of(&lane, &r.identity)?;
+    if (r.require_merge || r.recover_close_out) && r.mode != CloseMode::Close {
+        return Err(refused(
+            "request-invalid",
+            &[("item", &r.item), ("requires", "full-close")],
+        ));
+    }
     let answer = |word: Word, status: Option<LaneStatus>| Closed {
         item: r.item.clone(),
         word,
@@ -507,7 +513,11 @@ pub fn close_lane(
         mail_guard: Cell::new(retry_mail_guard),
         close_reads: RefCell::new(CloseReads::preflight(&lane, caps)),
         delivery_cycle: OnceCell::new(),
+        merge_attempt: RefCell::new(None),
     };
+    if (r.require_merge || r.recover_close_out) && !close.merged_and_done()? {
+        return Err(refused("merge-proof-missing", &[("item", &r.item)]));
+    }
     if let Some(target) = done_sandbox {
         if !cleanup_retry {
             let listed = close
@@ -565,6 +575,7 @@ struct Close<'a> {
     mail_guard: Cell<bool>,
     close_reads: RefCell<CloseReads>,
     delivery_cycle: OnceCell<std::result::Result<state::CycleRow, String>>,
+    merge_attempt: RefCell<Option<state::MergeClose>>,
 }
 
 /// What the wall's account reading said: the `account=` word of a
@@ -714,6 +725,14 @@ impl Close<'_> {
         self.host != "local" && self.lane.kind.as_deref() != Some(crate::ops::CLOUD_KIND)
     }
 
+    fn exited_ground(&self) -> Ground {
+        if self.merge_attempt.borrow().is_some() {
+            Ground::Ended("merged")
+        } else {
+            Ground::Exited
+        }
+    }
+
     fn prepare_step(&self) -> Option<&str> {
         self.lane
             .extra
@@ -816,7 +835,7 @@ impl Close<'_> {
         let ground = if self.keep() {
             Ground::Keep(None)
         } else {
-            self.by_verdict(Ground::Exited, &mut notes)?
+            self.by_verdict(self.exited_ground(), &mut notes)?
         };
         let asks_read = match self.lane.close_mail() {
             CloseMail::Read | CloseMail::AsksOnly => true,
@@ -862,7 +881,7 @@ impl Close<'_> {
             return Ok(closed);
         }
         let mut notes = Vec::new();
-        let ground = self.by_verdict(Ground::Exited, &mut notes)?;
+        let ground = self.by_verdict(self.exited_ground(), &mut notes)?;
         let mut closed = self.close_on(ground, false)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
@@ -885,7 +904,7 @@ impl Close<'_> {
         let ground = if self.keep() {
             Ground::Keep(None)
         } else {
-            self.by_verdict(Ground::Exited, &mut notes)?
+            self.by_verdict(self.exited_ground(), &mut notes)?
         };
         let mut closed = self.close_on(ground, false)?;
         closed.notes.splice(0..0, notes);
@@ -930,7 +949,7 @@ impl Close<'_> {
             return self.park_sandbox(&park, notes);
         }
         let ground = match &judged {
-            LaneState::Exited => self.by_verdict(Ground::Exited, &mut notes)?,
+            LaneState::Exited => self.by_verdict(self.exited_ground(), &mut notes)?,
             LaneState::Gone => self.windowless(&mut notes)?,
             LaneState::Unjudged { cause } if cause == "pane-unrecorded" => {
                 self.windowless(&mut notes)?
@@ -957,7 +976,7 @@ impl Close<'_> {
             // A host that holds no lane of the item runs nothing to protect:
             // the lane ends as an exited one does.
             LaneState::Unjudged { cause } if hosted::status_unowned(cause, self.item()) => {
-                self.by_verdict(Ground::Exited, &mut notes)?
+                self.by_verdict(self.exited_ground(), &mut notes)?
             }
             LaneState::Unjudged { .. } => return Err(self.live("unjudged")),
             LaneState::Walled { .. } => return Err(self.walled(wall.as_ref())),
@@ -979,12 +998,16 @@ impl Close<'_> {
         let host_absent =
             acts && !self.mail_guard.get() && self.refuse_ask_unless_gone(&mut notes, None)?;
         let landing = self.landing(&ground, host_absent, true)?;
+        let merge_authorized = self.merge_attempt.borrow().is_some();
+        if let Some(proof) = &mut *self.merge_attempt.borrow_mut() {
+            proof.stop_host = acts && !host_absent;
+        }
         // A sandbox gone asks no provider stop. An ended item's asks the
         // provider nothing more; an open item's keeps its ground, the
         // provider's close answering its sandbox absent and the item's files
         // staying.
         let ground = if !host_absent {
-            if acts && !self.mail_guard.get() && !matches!(ground, Ground::Ended("merged")) {
+            if acts && !self.mail_guard.get() && !merge_authorized {
                 self.host_stop(&mut notes)?;
             }
             ground
@@ -1058,7 +1081,7 @@ impl Close<'_> {
                 Ok(row) => {
                     landing.notes.extend(row.notes.iter().cloned());
                     let mut row = row.clone();
-                    if matches!(ground, Ground::Ended("merged")) && self.r.recover_close_out {
+                    if self.r.recover_close_out && self.merge_attempt.borrow().is_some() {
                         row.cycle[state::RECOVERED_MERGE_SESSION] = json!(self.lane.session_since);
                     }
                     landing.cycle = Some(row);
@@ -1369,6 +1392,9 @@ impl Close<'_> {
     /// worktree therefore needs affirmative close-out evidence. The merge
     /// must also belong to the current session, including a named delivery.
     fn merged_and_done(&self) -> Result<bool> {
+        if self.merge_attempt.borrow().is_some() {
+            return Ok(true);
+        }
         let delivery = self.r.delivery.as_ref();
         let cycle = self.lane.extra.get("cycle");
         if delivery.is_none()
@@ -1426,23 +1452,31 @@ impl Close<'_> {
                 ));
             }
         }
-        let Some(delivery) = delivery else {
-            return Ok(true);
-        };
-        let row = self
-            .delivery_cycle(delivery)
-            .as_ref()
-            .map_err(|cause| self.cycle_unrecorded(cause))?;
-        if let Some(cause) = &row.merge_unread {
-            return Err(self.cycle_unrecorded(cause));
+        if let Some(delivery) = delivery {
+            let row = self
+                .delivery_cycle(delivery)
+                .as_ref()
+                .map_err(|cause| self.cycle_unrecorded(cause))?;
+            if let Some(cause) = &row.merge_unread {
+                return Err(self.cycle_unrecorded(cause));
+            }
+            let landed = match proof {
+                CloseOutProof::Current(_) => super::stop::attempt_landed(self.lane, &row.cycle),
+                CloseOutProof::Replacement => self.recovery_landed(row)?,
+            };
+            if !landed {
+                return Ok(false);
+            }
         }
-        match proof {
-            CloseOutProof::Current(_) => Ok(super::stop::attempt_landed(self.lane, &row.cycle)),
-            CloseOutProof::Replacement => self.recovery_landed(&row.cycle),
-        }
+        self.merge_attempt.replace(Some(state::MergeClose::of(
+            self.lane,
+            self.r.recover_close_out,
+        )));
+        Ok(true)
     }
 
-    fn recovery_landed(&self, cycle: &Value) -> Result<bool> {
+    fn recovery_landed(&self, row: &state::CycleRow) -> Result<bool> {
+        let cycle = &row.cycle;
         let phase = self
             .lane
             .extra
@@ -1467,12 +1501,16 @@ impl Close<'_> {
         let (Some(repo), Some(pr)) = (cycle["repo"].as_str(), cycle["pr"].as_u64()) else {
             return Ok(false);
         };
-        crate::watch::github::recovery_merge(
-            &self.settings.roots.project,
+        if !matches!(&self.r.delivery, Some(ops::Delivery::Pr { pr: asked, .. }) if *asked == pr) {
+            return Ok(false);
+        }
+        crate::ops::cycle::recovery_merge(
+            self.settings,
             self.lane,
+            row,
             repo,
             pr,
-            merged,
+            (merged, session),
         )
     }
 
@@ -1717,12 +1755,7 @@ impl Close<'_> {
     fn persist(&self, ground: Ground, landing: Landing) -> Result<Closed> {
         let mut identity = self.r.identity.clone();
         identity.mail_guard = self.mail_guard.get();
-        if matches!(ground, Ground::Ended("merged")) {
-            identity.merge_attempt = Some(PrincipalKeys {
-                since: self.lane.session_since.clone(),
-                keys: launch_obligations(self.lane.launch.as_ref()),
-            });
-        }
+        identity.merge_attempt = self.merge_attempt.borrow().clone();
         let close_reads = self.close_reads.take();
         let (terminal, no_landing, ended) = match ground {
             Ground::Terminal(t) => (Some(t), None, None),
