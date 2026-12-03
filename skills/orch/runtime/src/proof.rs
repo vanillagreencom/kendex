@@ -12,7 +12,7 @@ use std::time::Duration;
 use agent_runtime::host::{self, Place};
 
 use crate::error::{Error, Result};
-use crate::ops::proof::{Declaration, ProofRead, ReadProof, RestackSkip};
+use crate::ops::proof::{Declaration, Need, ProofRead, ReadProof, RestackEvidence, RestackSkip};
 use crate::settings::Settings;
 use crate::state::{self, ItemState};
 use crate::validate;
@@ -44,14 +44,46 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
         let (worktree, base) = (worktree.as_deref()?, docs_base?);
         validate::docs_only(settings, Path::new(worktree), commit, base)
     };
+    let restack = skips
+        .into_iter()
+        .rev()
+        .find(|skip| request.need == Need::Restack && request.head.as_ref() == Some(&skip.head))
+        .map(|skip| RestackEvidence {
+            previous_base: worktree.as_deref().and_then(|worktree| {
+                if tree_of(&skip.head).as_deref() != Some(request.tree.as_str()) {
+                    return None;
+                }
+                previous_base(
+                    Path::new(worktree),
+                    &skip.validated_head,
+                    request.base.as_deref()?,
+                )
+            }),
+            skip,
+        });
     Ok(crate::ops::proof::read(
         &stages,
-        &skips,
+        restack.as_slice(),
         request,
         &declaration,
         &mut tree_of,
         &mut docs_only,
     ))
+}
+
+/// A range may start at a fix head within the prior branch. The common
+/// ancestor with the landing base supplies a boundary independent of its run.
+fn previous_base(worktree: &Path, validated_head: &str, landing_base: &str) -> Option<String> {
+    let bases = validate::git(
+        worktree,
+        "restack-proof-base",
+        &["merge-base", "--all", "--", validated_head, landing_base],
+        &mut String::new(),
+    )
+    .ok()??;
+    let mut bases = bases.lines();
+    let base = bases.next()?;
+    (!base.is_empty() && bases.next().is_none()).then(|| base.to_owned())
 }
 
 /// The committed tree of `commit` in `worktree`, `None` where git cannot

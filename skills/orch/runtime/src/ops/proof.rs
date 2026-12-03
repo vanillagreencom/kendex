@@ -114,6 +114,12 @@ pub struct RestackSkip {
     pub validated_head: String,
 }
 
+pub struct RestackEvidence {
+    pub skip: RestackSkip,
+    /// The validated head's unique merge base with the landing base.
+    pub previous_base: Option<String>,
+}
+
 /// The reader's word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -319,20 +325,20 @@ pub type DocsOnly<'a> = dyn FnMut(&str) -> Option<bool> + 'a;
 /// with a base.
 pub fn read(
     stages: &[Stage],
-    skips: &[RestackSkip],
+    restacks: &[RestackEvidence],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
     docs_only: &mut DocsOnly,
 ) -> ProofRead {
-    read_with_bound_run(stages, skips, r, declaration, tree_of, docs_only, None).0
+    read_with_bound_run(stages, restacks, r, declaration, tree_of, docs_only, None).0
 }
 
 /// Also report an uncovered range base for the bound stage when it passed
 /// admission and was not voided, but the round's tree remains unproved.
 pub(super) fn read_with_bound_run(
     stages: &[Stage],
-    skips: &[RestackSkip],
+    restacks: &[RestackEvidence],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
@@ -377,13 +383,17 @@ pub(super) fn read_with_bound_run(
         &r.tree,
         r.head.as_deref(),
         r.base.as_deref(),
+        r.base.is_some(),
         &mut vec![r.tree.clone()],
     ) {
         return (answer(Verdict::Complete, rows, None), None);
     }
     if r.need == Need::Restack
         && let Some(head) = r.head.as_deref()
-        && let Some(skip) = skips.iter().rev().find(|s| s.head == head)
+        && let Some(RestackEvidence {
+            skip,
+            previous_base,
+        }) = restacks.iter().rev().find(|r| r.skip.head == head)
         && !stages
             .iter()
             .any(|s| unpassed_at(&r.tree, s, &reader.excused))
@@ -394,7 +404,15 @@ pub(super) fn read_with_bound_run(
             .map(|row| row.tree)
             .collect();
         for tree in trees {
-            if let Some(rows) = reader.covers(&tree, None, None, &mut vec![tree.clone()]) {
+            // The skip carries an admitted docs pass as recorded. Partial
+            // passes must still cover the prior branch from its own base.
+            if let Some(rows) = reader.covers(
+                &tree,
+                None,
+                previous_base.as_deref(),
+                false,
+                &mut vec![tree.clone()],
+            ) {
                 return (answer(Verdict::Complete, rows, Some(skip.clone())), None);
             }
         }
@@ -470,6 +488,7 @@ impl Reader<'_> {
         tree: &str,
         commit: Option<&str>,
         base: Option<&str>,
+        recheck_docs: bool,
         visited: &mut Vec<String>,
     ) -> Option<Vec<ProofRow>> {
         if tree.is_empty() {
@@ -484,11 +503,8 @@ impl Reader<'_> {
                 // The docs pass read its tree against the base its run
                 // classified with; a base that moved can turn the same tree
                 // into a code change.
-                let still_docs = match (base, commit) {
-                    (None, _) => true,
-                    (Some(_), Some(commit)) => (self.docs_only)(commit) == Some(true),
-                    (Some(_), None) => false,
-                };
+                let still_docs = !recheck_docs
+                    || commit.is_some_and(|commit| (self.docs_only)(commit) == Some(true));
                 if still_docs {
                     return Some(vec![row]);
                 }
@@ -508,7 +524,8 @@ impl Reader<'_> {
                 && !visited.contains(&next)
             {
                 visited.push(next.clone());
-                if let Some(mut chain) = self.covers(&next, Some(from), base, visited) {
+                if let Some(mut chain) = self.covers(&next, Some(from), base, recheck_docs, visited)
+                {
                     chain.insert(0, row);
                     return Some(chain);
                 }
@@ -1184,6 +1201,126 @@ mod tests {
                 Vec::new()
             };
             assert_eq!(asked, judged, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn a_restack_skip_carries_only_covered_prior_branch_proof() {
+        let range_pass = |start, tree, base| {
+            stage(
+                start,
+                Some(StageOutcome::Pass),
+                proof(ValidateMode::Range, tree, base),
+            )
+        };
+        let direct = [range_pass(20, "validated", "old-main")];
+        let probe_only = [range_pass(20, "validated", "head-probe")];
+        let chained = [range_pass(10, "probe", "old-main"), probe_only[0].clone()];
+        let red = |tree| {
+            stage(
+                30,
+                Some(StageOutcome::Fail),
+                proof(ValidateMode::Range, tree, "old-main"),
+            )
+        };
+        let prior_red = [direct[0].clone(), red("validated")];
+        let current_red = [direct[0].clone(), red("restacked")];
+        let full = [stage(
+            20,
+            Some(StageOutcome::Pass),
+            proof(ValidateMode::Full, "validated", ""),
+        )];
+        let mut docs_proof = proof(ValidateMode::Docs, "validated", "old-main");
+        docs_proof.docs_only = true;
+        let docs = [stage(20, Some(StageOutcome::Pass), docs_proof)];
+        let evidence =
+            |head: &str, validated_head: &str, previous_base: Option<&str>| RestackEvidence {
+                skip: RestackSkip {
+                    head: head.into(),
+                    validated_head: validated_head.into(),
+                },
+                previous_base: previous_base.map(str::to_owned),
+            };
+        let matching = [evidence(
+            "head-restacked",
+            "head-validated",
+            Some("old-main"),
+        )];
+        let wrong_head = [evidence("other-head", "head-validated", Some("old-main"))];
+        let wrong_prior_head = [evidence("head-restacked", "other-head", Some("old-main"))];
+        let unknown_base = [evidence("head-restacked", "head-validated", None)];
+        let request = ReadProof {
+            head: Some("head-restacked".into()),
+            ..ask(Need::Restack, "restacked", Some("new-main"))
+        };
+
+        type Case<'a> = (&'a str, &'a [Stage], &'a [RestackEvidence], bool, &'a [u64]);
+        let cases: &[Case<'_>] = &[
+            ("prior branch pass", &direct, &matching, false, &[20]),
+            (
+                "probe with prior coverage",
+                &chained,
+                &matching,
+                false,
+                &[20, 10],
+            ),
+            ("probe alone", &probe_only, &matching, false, &[]),
+            ("no skip", &direct, &[], false, &[]),
+            ("unmatched restacked head", &direct, &wrong_head, false, &[]),
+            (
+                "unmatched validated head",
+                &direct,
+                &wrong_prior_head,
+                false,
+                &[],
+            ),
+            ("no run", &[], &matching, false, &[]),
+            ("prior base unreadable", &direct, &unknown_base, false, &[]),
+            ("prior result superseded", &prior_red, &matching, false, &[]),
+            ("restacked tree failed", &current_red, &matching, false, &[]),
+            ("range excluded under CI", &direct, &matching, true, &[]),
+            ("full pass", &full, &unknown_base, true, &[20]),
+            ("docs pass", &docs, &matching, true, &[20]),
+        ];
+        for &(name, stages, evidence, ci_declared, expected) in cases {
+            let read = read(
+                stages,
+                evidence,
+                &request,
+                &Declaration {
+                    ci_declared,
+                    docs_cmd: Some("docs".into()),
+                    ..range_declared()
+                },
+                &mut |commit| (commit == "head-probe").then(|| "probe".to_owned()),
+                &mut |_| Some(false),
+            );
+            let mode = if ci_declared {
+                ValidateMode::Ci
+            } else {
+                ValidateMode::Range
+            };
+            if expected.is_empty() {
+                assert_eq!(read.proof, Verdict::Missing, "{name}");
+                assert_eq!(
+                    read.lacks,
+                    Some(Lacks {
+                        tree: request.tree.clone(),
+                        mode
+                    }),
+                    "{name}"
+                );
+                assert_eq!(read.skip, None, "{name}");
+            } else {
+                assert_eq!(read.proof, Verdict::Complete, "{name}");
+                assert_eq!(read.lacks, None, "{name}");
+                assert_eq!(read.skip.as_ref(), Some(&evidence[0].skip), "{name}");
+            }
+            assert_eq!(
+                read.rows.iter().map(|row| row.start).collect::<Vec<_>>(),
+                expected,
+                "{name}"
+            );
         }
     }
 }
