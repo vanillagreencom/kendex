@@ -1596,6 +1596,23 @@ impl CloseAttempt {
             CloseAuthorization::LegacyExit => None,
         }
     }
+
+    /// The checklist mode the close admitted for exactly this pull.
+    pub(crate) fn checklist_explicit(&self, pull: &BoxDelivery) -> Option<bool> {
+        let CloseAuthorization::Merge {
+            implicit,
+            delivery:
+                crate::ops::Delivery::Pr {
+                    repo: Some(repo),
+                    pr,
+                },
+            ..
+        } = &self.authorization
+        else {
+            return None;
+        };
+        (*pr == pull.pr && repo.eq_ignore_ascii_case(&pull.repo)).then_some(!*implicit)
+    }
 }
 
 /// Write one member: a value the row already holds as the same member, in

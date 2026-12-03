@@ -1160,6 +1160,14 @@ impl Close<'_> {
             .extra
             .get("cycle")
             .and_then(|cycle| cycle["pr"].as_u64());
+        let named_pr = match self.merge_delivery() {
+            Some(ops::Delivery::Pr {
+                repo: Some(repo),
+                pr,
+            }) => self.checklist_mode(&state::BoxDelivery { repo, pr }),
+            _ => None,
+        }
+        .unwrap_or(matches!(self.r.delivery, Some(ops::Delivery::Pr { .. })));
         let direct_or_no_pr = match &self.r.delivery {
             Some(ops::Delivery::Pr { .. }) => false,
             Some(ops::Delivery::Commit { .. }) => !matches!(
@@ -1169,6 +1177,7 @@ impl Close<'_> {
             None => recorded_pr.is_none() && completed,
         };
         let implicit_pr = self.r.delivery.is_none()
+            && !named_pr
             && recorded_pr.is_some()
             && (completed || matches!(ground, Ground::Ended("merged")));
         let approved_close = if self.who.tracker == "linear" && (direct_or_no_pr || implicit_pr) {
@@ -1208,7 +1217,6 @@ impl Close<'_> {
             }
         }
         let mut refresh_primary = false;
-        let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
         if let Some((cause, done)) = boxes_cause(
             ground,
             named_pr,
@@ -1296,6 +1304,13 @@ impl Close<'_> {
         Ok(landing)
     }
 
+    fn checklist_mode(&self, delivery: &state::BoxDelivery) -> Option<bool> {
+        self.close_attempt
+            .borrow()
+            .as_ref()?
+            .checklist_explicit(delivery)
+    }
+
     /// A merged item's branch-provable boxes completed from its merged pull
     /// request's evidence where the close ends a lane that did not complete
     /// them; `None` where the close completes none: an item no Linear
@@ -1359,15 +1374,18 @@ impl Close<'_> {
             }
             Err(error) => return Err(error),
         };
+        let delivery = state::BoxDelivery { repo, pr };
+        let admitted = self.checklist_mode(&delivery);
+        let explicit = admitted.unwrap_or(self.r.delivery.is_some());
         let merged = boxes::Merged {
-            repo: &repo,
-            pr,
-            explicit: self.r.delivery.is_some(),
+            repo: &delivery.repo,
+            pr: delivery.pr,
+            explicit,
         };
         let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
         Ok(Some(BoxCompletion {
             item: Some(item),
-            delivery: merged.explicit.then_some(state::BoxDelivery { repo, pr }),
+            delivery: (explicit || admitted.is_some()).then_some(delivery),
             result,
         }))
     }
