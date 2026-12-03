@@ -85,6 +85,7 @@ DONE_CLAIM = "Done claim; delegate verification is still required."
 DELIVERY_UNCONFIRMED = "Delivery is not confirmed; retry with the same request identity and text."
 PRESENTATION_HELD = "Mailbox retention is unproved. Use the manual owner-ask route."
 LOCK_REFUSAL = '{"mailbox-refusal":"lock-failed"}'
+LOCK_EXPIRY = '{"mailbox-refusal":"lock-failed","deadline-expired":true}'
 DIAGNOSTIC_LOCK = threading.Lock()
 # The caller's mailbox code over each root's data. Each registered root
 # answers one record and each distinct mailbox one read, so the caller can
@@ -98,7 +99,8 @@ DIAGNOSTIC_LOCK = threading.Lock()
 # first id. Presentation delivery also reads inward events for close receipts.
 # Mailboxes are read side by side and joined in root order; one failed read
 # fails the whole pass with that read's own status and stderr.
-MAILBOX_READS = "lock_refusal=" + shlex.quote(LOCK_REFUSAL) + "\n" + r"""set -euo pipefail
+MAILBOX_READS = ("lock_refusal=" + shlex.quote(LOCK_REFUSAL) + "\n"
+                 + "lock_expiry=" + shlex.quote(LOCK_EXPIRY) + "\n") + r"""set -euo pipefail
 mail=$1
 lock_deadline=$2
 if [ "$3" = relative ]; then
@@ -177,7 +179,11 @@ read_mail() {
   (cd -- "$common" && "$BASH" "$mail" "$@") 2>"$job.read.err" || status=$?
   [ ! -s "$job.read.err" ] || cat -- "$job.read.err" >&2
   if [ "$status" = 2 ] && grep -q '^lane-mail: lock-failed=' "$job.read.err"; then
-    printf '%s\n' "$lock_refusal" >"$job.refusal"
+    if [ "$(tail -n 1 "$job.read.err")" = 'lane-mail: lock-deadline-expired' ]; then
+      printf '%s\n' "$lock_expiry" >"$job.refusal"
+    else
+      printf '%s\n' "$lock_refusal" >"$job.refusal"
+    fi
   fi
   return "$status"
 }
@@ -309,11 +315,16 @@ class DeliveryTrace:
         self.origin_deadline = None
         self.timed_out = False
         self.steps = []
+        self.ssh_reads = []
         self.lock = threading.Lock()
 
     def record(self, step, destination, started, ended, deadline):
         with self.lock:
             self.steps.append((step, destination, started, ended, deadline))
+
+    def record_ssh(self, destination, phases, ended, deadline):
+        with self.lock:
+            self.ssh_reads.append((destination, phases, ended, deadline))
 
     @contextmanager
     def step(self, step, destination, deadline, *, started=None):
@@ -339,7 +350,12 @@ class DeliveryTrace:
 
         steps = [{"step": step, "destination": dest, "start_s": offset(start),
                   "duration_s": round(end - start, 6), "deadline_s": offset(deadline)}
-                 for step, dest, start, end, deadline in sorted(self.steps, key=lambda row: row[2])]
+                 for step, dest, start, end, deadline in self.steps]
+        for dest, phases, ended_at, deadline in self.ssh_reads:
+            steps.extend({"step": step, "destination": dest, "start_s": offset(start),
+                          "duration_s": round(end - start, 6), "subprocess_deadline_s": offset(deadline)}
+                         for step, start, end in mailbox_phases(phases, ended_at))
+        steps.sort(key=lambda row: row["start_s"])
         print("jarvis-session: owner-asks-timeout=" + encoded({
             "deadline_s": offset(self.deadline), "origin_deadline_s": offset(self.origin_deadline),
             "duration_s": offset(ended), "steps": steps,
@@ -366,8 +382,15 @@ def read_phase(line):
     return phase if line.startswith(READ_PHASE_PREFIX) and phase in READ_PHASES else None
 
 
+def mailbox_phases(phases, ended):
+    ends = [*phases.values(), ended][1:]
+    for (step, start), end in zip(phases.items(), ends):
+        yield step, min(start, ended), min(end, ended)
+
+
 def timed_mailbox_read(argv, data, operation, timeout, *, trace=None, destination=None):
     start = time.monotonic()
+    deadline = start + timeout
     phases = {"ssh-start": start}
     stopped = threading.Event()
     with tempfile.TemporaryFile(mode="w+") as stderr:
@@ -392,26 +415,26 @@ def timed_mailbox_read(argv, data, operation, timeout, *, trace=None, destinatio
 
         with ThreadPoolExecutor(max_workers=1) as observer:
             watching = observer.submit(observe)
+            expired = None
             try:
                 result = subprocess.run(argv, input=data, text=True, stdout=subprocess.PIPE, stderr=stderr,
-                                        timeout=max(0, start + timeout - time.monotonic()))
+                                        timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired as error:
-                end = min(time.monotonic(), start + timeout)
-                stopped.set()
-                watching.result()
-                failure = watch.failure(operation, error)
-                ends = [*phases.values(), end][1:]
-                elapsed = {}
-                for (step, begin), finish in zip(phases.items(), ends):
-                    begin, finish = min(begin, end), min(finish, end)
-                    elapsed[step] = round(finish - begin, 3)
-                    if trace is not None:
-                        trace.record(step, destination, begin, finish, start + timeout)
-                failure.record.update(phase=next(reversed(phases)), elapsed_seconds=elapsed)
-                raise failure from error
+                end = min(time.monotonic(), deadline)
+                expired = error
+            else:
+                if trace is not None:
+                    end = time.monotonic()
             finally:
                 stopped.set()
             watching.result()
+        if trace is not None:
+            trace.record_ssh(destination, phases, end, deadline)
+        if expired is not None:
+            failure = watch.failure(operation, expired)
+            elapsed = {step: round(finish - begin, 3) for step, begin, finish in mailbox_phases(phases, end)}
+            failure.record.update(phase=next(reversed(phases)), elapsed_seconds=elapsed)
+            raise failure from expired
         stderr.seek(0)
         result.stderr = "\n".join(line for line in stderr.read().split("\n") if read_phase(line) is None)
         return result
@@ -575,8 +598,12 @@ class Sources:
                     result = watch.run(argv, None if target.host else self.session.home, data,
                                        operation=operation, timeout=timeout)
             if check and result.returncode:
-                if mailbox_read and result.returncode == 2 and result.stdout.rsplit("\n", 2)[-2:] == [LOCK_REFUSAL, ""]:
-                    raise watch.Failure(operation, "refusal", "lock-failed", result.stderr.strip())
+                if mailbox_read and result.returncode == 2:
+                    receipt = result.stdout.rsplit("\n", 2)[-2:]
+                    if receipt in ([LOCK_REFUSAL, ""], [LOCK_EXPIRY, ""]):
+                        if self.trace is not None and receipt[0] == LOCK_EXPIRY:
+                            self.trace.timed_out = True
+                        raise watch.Failure(operation, "refusal", "lock-failed", result.stderr.strip())
                 raise watch.child_failure(operation, result)
             return result
         except (OSError, watch.Failure) as error:

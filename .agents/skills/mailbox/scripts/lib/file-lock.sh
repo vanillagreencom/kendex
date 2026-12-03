@@ -59,14 +59,21 @@ print(max(0, (int(sys.argv[1]) - now) // 1_000_000))' "$1"
 # flock locks; the mutex arm ignores it and locks the path. Failure to take
 # the lock is a non-zero return the caller reports — never an unguarded write.
 orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
-  local fd="$1" lock_file="$2" wait_s="$3" deadline="${4:-}" tries=0 limit left_ms sleep_s=0.1
+  local fd="$1" lock_file="$2" wait_s="$3" deadline="${4:-}" tries=0 limit left_ms sleep_s=0.1 status=0
   if [ -n "$deadline" ]; then
+    ORCH_LOCK_DEADLINE_EXPIRED=0
     left_ms="$(file_lock_ms_left "$deadline")" || return 1
     printf -v wait_s '%d.%03d' "$((left_ms / 1000))" "$((left_ms % 1000))"
   fi
   if command -v flock >/dev/null 2>&1; then
     if [ -n "$deadline" ]; then
-      LC_ALL=C flock -w "$wait_s" "$fd"
+      # flock(1) reserves the -E status for contention at this wait's timeout.
+      LC_ALL=C flock -E 200 -w "$wait_s" "$fd" || status=$?
+      if [ "$status" -eq 200 ]; then
+        ORCH_LOCK_DEADLINE_EXPIRED=1
+        return 1
+      fi
+      return "$status"
     else
       flock -w "$wait_s" "$fd"
     fi
@@ -109,6 +116,7 @@ orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
       sleep "$sleep_s"
     fi
   done
+  [ -z "$deadline" ] || ORCH_LOCK_DEADLINE_EXPIRED=1
   file_lock_message lock-timeout "$@" >&2
   return 1
 }

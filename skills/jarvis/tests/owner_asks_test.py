@@ -1285,6 +1285,27 @@ os.execvp(argv[0], argv)
         self.assertIn("trace: built-in: git", record["detail"])
         self.assertNotIn("owner-asks: phase=", record["detail"])
 
+    def test_delivery_traces_expiry_of_a_held_mailbox_lock(self):
+        origin, _, notice = self.owner_presentation(stable=True)
+        reply = self.queue_notice_reply(notice, 2)
+        with self.held_mailbox(origin), patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "7"}):
+            result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
+                         (1, [], [notice]), result.stderr)
+        failure, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                    if line.startswith("jarvis-session: owner-asks-failure=")]
+        self.assertEqual(failure["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
+        self.assertEqual(failure["phase"], "mailbox-lock-wait")
+        trace, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                  if line.startswith("jarvis-session: owner-asks-timeout=")]
+        self.assertLess(trace["duration_s"], trace["deadline_s"])
+        read, = [row for row in trace["steps"] if row["step"] == "read-mailboxes"]
+        self.assertEqual((read["destination"], read["deadline_s"]), ("local", trace["origin_deadline_s"]))
+
+        result, deliveries = self.run_cli("deliver")
+        self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
+                         (0, [reply], []), result.stderr)
+
     def test_slow_destination_keeps_list_render_and_healthy_action(self):
         local = self.mail(self.home, "ask", "Local question", "--to", "owner", "--options", "a,b", "--reserved")
         remote, _ = self.remote_origin("remote")
@@ -1881,7 +1902,13 @@ sys.exit(result.returncode)
         wait = by_step["project-list", "ssh:fixture"]
         self.assertEqual(wait["deadline_s"], timing["origin_deadline_s"])
         self.assertAlmostEqual(wait["start_s"] + wait["duration_s"], wait["deadline_s"], delta=0.5)
-        self.assertEqual(by_step["read-mailboxes", "ssh:healthy"]["deadline_s"], timing["origin_deadline_s"])
+        healthy_read = by_step["read-mailboxes", "ssh:healthy"]
+        self.assertEqual(healthy_read["deadline_s"], timing["origin_deadline_s"])
+        phases = [row for row in steps if row["destination"] == "ssh:healthy" and "subprocess_deadline_s" in row]
+        self.assertEqual([row["step"] for row in phases], ["ssh-start", "package-start", "mailbox-read"])
+        self.assertGreaterEqual(phases[0]["start_s"], healthy_read["start_s"])
+        self.assertGreater(phases[-1]["duration_s"], 0)
+        self.assertGreaterEqual(phases[-1]["subprocess_deadline_s"], healthy_read["deadline_s"])
         self.assertEqual(by_step["lane-mail/send", "ssh:healthy"]["deadline_s"], timing["deadline_s"])
         answer, = [entry for entry in self.box(healthy, "to-lane") if entry["kind"] == "answer"]
         self.assertEqual((answer["re"], answer["delivery_id"]), (ask, "C123:1.000003"))

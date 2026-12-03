@@ -179,12 +179,15 @@ def validate_and_lock_pair(box, paths, deadline_ns=None):
                 break
             except OSError as error:
                 refuse = error.errno not in (errno.EACCES, errno.EAGAIN)
+                expiry = False
                 if deadline_ns is None:
                     refuse = refuse or time.monotonic() >= deadline
                     left = 0 if refuse else max(0, deadline - time.monotonic())
                 else:
                     left = (deadline_ns - lock_clock_ns()) / 1_000_000_000
-                    refuse = refuse or left <= 0
+                    expiry = not refuse and left <= 0
+                if expiry:
+                    raise StoreRefusal("lock-deadline-expired", path) from error
                 if refuse:
                     raise StoreRefusal("lock-failed", path) from error
                 time.sleep(min(0.1, left))
