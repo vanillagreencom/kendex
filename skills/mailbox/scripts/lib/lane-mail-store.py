@@ -590,6 +590,26 @@ def plan(box, dest, cutoff, seen, jq_defs, set_aside=False):
                if obj and obj.get("kind") == "answer" and isinstance(obj.get("re"), str)}
     owner_closed = {obj.get("re") for obj, row in zip(objects[1], metadata[1])
                     if obj and row["class"] == "close" and isinstance(obj.get("re"), str)}
+    progress_refs, final_refs = set(), set()
+    progress_roots = {}
+    # notice --ref verifies the referenced row before appending, so a reply
+    # to a progress notice can use the root already found for that notice.
+    for obj in objects[0]:
+        if not obj or obj.get("kind") != "notice" or obj.get("to") != "owner":
+            continue
+        ref = obj.get("ref")
+        if not isinstance(ref, str):
+            continue
+        root = progress_roots.get(ref, ref)
+        if obj.get("progress") is True:
+            progress_refs.add(root)
+            if isinstance(obj.get("id"), str):
+                progress_roots[obj["id"]] = root
+        else:
+            final_refs.add(root)
+    # A progress notice leaves an answer owed even after the owner message
+    # was read. Keep the message so the link pass keeps its progress notices.
+    partly_answered = progress_refs - final_refs - answers - owner_closed
     presentations = {obj["id"] for obj in objects[0]
                      if obj and obj.get("kind") == "notice" and "presentation" in obj and isinstance(obj.get("id"), str)}
     presented_asks = {obj["re"] for obj in objects[0]
@@ -626,7 +646,8 @@ def plan(box, dest, cutoff, seen, jq_defs, set_aside=False):
                       (obj["id"] in presented_asks or obj["id"] in presentations or
                        obj["id"] in projected_asks or obj["id"] in legacy_asks or
                        obj.get("projection_requested") is True or legacy_pending)))
-            retain = (at is None or at >= cutoff or unread or open_ask or awaiting_delivery or bound
+            owes_reply = obj and isinstance(obj.get("id"), str) and obj["id"] in partly_answered
+            retain = (at is None or at >= cutoff or unread or open_ask or owes_reply or awaiting_delivery or bound
                       or (b == 1 and i == directive_to_keep))
             selected.append(retain)
             if obj:
