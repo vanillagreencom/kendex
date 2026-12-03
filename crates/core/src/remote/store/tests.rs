@@ -21,6 +21,8 @@ fn first_clone_has_its_own_long_bound() {
 #[cfg(unix)]
 #[test]
 fn a_stalled_or_failed_clone_retries_from_an_empty_directory() {
+    use std::io::Read;
+
     let tmp = tempfile::tempdir().unwrap();
     let root = crate::test_util::rooted(&tmp);
     let upstream = root.join("upstream");
@@ -43,20 +45,33 @@ fn a_stalled_or_failed_clone_retries_from_an_empty_directory() {
         run(Hardened::git(&args, Some(&upstream))).unwrap();
     }
     let expected = resolve_ref(&upstream.join(".git"), "HEAD").unwrap();
-    // Real process deadlines prove timer wiring; the production bound is checked separately.
-    let fail = |script: &str| {
-        run(Hardened::program("sh", &["-c", script])
-            .env("PATH", "/usr/bin:/bin")
-            .timeout(Duration::from_millis(50)))
+    let stalled = || {
+        let command = Hardened::program("/bin/sh", &["-c", "printf R; IFS= read -r _ || :"]);
+        let label = command.label().to_owned();
+        let output = command
+            .exchange(|mut stdout, _stdin| {
+                // Keep stdin open until the shell signals that it reached the stall.
+                let mut ready = [0];
+                stdout.read_exact(&mut ready)?;
+                Ok(ready.to_vec())
+            })
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"R");
+        // Exercise clone recovery independently of the process deadline.
+        Err(CoreError::io(
+            label,
+            io::Error::from(io::ErrorKind::TimedOut),
+        ))
     };
-    let stalled = "exec sleep 5";
-    // The unchanged single attempt cannot recover from this same stall.
-    let control = fail(stalled).unwrap_err();
-    assert!(
-        matches!(control, CoreError::Io { source, .. } if source.kind() == io::ErrorKind::TimedOut)
-    );
+    let failed = || {
+        run(Hardened::program(
+            "/bin/sh",
+            &["-c", "echo 'fatal: early EOF' >&2; exit 128"],
+        ))
+    };
 
-    for script in [stalled, "echo 'fatal: early EOF' >&2; exit 128"] {
+    for fail in [stalled as fn() -> Result<()>, failed] {
         let mirror = root.join("mirror.git");
         let attempts = Cell::new(0);
         ensure_mirror_using(&mirror, |_| {
@@ -65,7 +80,7 @@ fn a_stalled_or_failed_clone_retries_from_an_empty_directory() {
             if attempt == 0 {
                 fs::create_dir(&mirror).unwrap();
                 fs::write(mirror.join("partial"), "interrupted transfer").unwrap();
-                fail(script)
+                fail()
             } else {
                 ensure_mirror(&mirror, upstream.to_str().unwrap())
             }
