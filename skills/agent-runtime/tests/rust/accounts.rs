@@ -2826,6 +2826,16 @@ fn roster_projects_provider_allowances_from_one_usage_request_per_account() {
                    "rate_limit_reset_credits": {"available_count": 0}}),
             json!({"plan": "pro", "available_full_resets": 0}),
         ),
+        // Plus response excerpt from https://github.com/tddworks/ClaudeBar/blob/main/docs/providers/codex/design.md#response-body
+        (
+            "plus-without-reset-summary",
+            "codex",
+            json!({"plan_type": "plus", "rate_limit": {
+                "primary_window": {"used_percent": 25.5, "reset_at": now() + 3_600},
+                "secondary_window": {"used_percent": 45, "reset_at": now() + 432_000},
+            }}),
+            json!({"plan": "plus", "available_full_resets": null}),
+        ),
         (
             "reset-omitted",
             "codex",
@@ -2870,10 +2880,12 @@ fn roster_projects_provider_allowances_from_one_usage_request_per_account() {
             "allowance-unspent",
             "claude",
             json!({"seven_day": claude_window,
+                   "iguana_necktie": null,
                    "extra_usage": {"is_enabled": true, "monthly_limit": 1000, "used_credits": 0.0,
                                    "utilization": null}}),
             json!({"extra_usage": {"is_enabled": true, "monthly_limit": 1000, "used_credits": 0,
-                                   "utilization": null, "currency": null, "decimal_places": null}}),
+                                   "utilization": null, "currency": null, "decimal_places": null},
+                   "credits": null}),
         ),
     ];
     let rows: Vec<Value> = cases
