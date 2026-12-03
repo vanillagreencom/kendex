@@ -2957,10 +2957,23 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
             ));
             assert!(runner.fleet()["controller"].is_null());
         }
+        let stale_tmux = if start_row_first {
+            let departed = Server::start(parent.path(), "departed");
+            let selectors = format!(
+                "export TMUX='{},{},0' TMUX_PANE='{}'",
+                departed.socket.display(),
+                departed.pid,
+                departed.panes()[0],
+            );
+            drop(departed);
+            selectors
+        } else {
+            String::new()
+        };
         let orch = binary();
         let shell = |path: &Path| format!("'{}'", path.display());
         let script = format!(
-            "#!/bin/bash\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload} 2>{turn_reply}\nprobe() {{ : >\"$2\"; PATH={tools}:\"$PATH\" FIXTURE_CONNECTS=\"$2\" {orch} turn-end --hook-dir {hook_dir} \"$1\" <{payload}; }}\nprobe halt {halt_connects}\nprobe deliver {deliver_connects}\n: >{finished}\nexec sleep 30\n",
+            "#!/bin/bash\n{stale_tmux}\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload} 2>{turn_reply}\nprobe() {{ : >\"$2\"; PATH={tools}:\"$PATH\" FIXTURE_CONNECTS=\"$2\" {orch} turn-end --hook-dir {hook_dir} \"$1\" <{payload}; }}\nprobe halt {halt_connects}\nprobe deliver {deliver_connects}\n: >{finished}\nexec sleep 30\n",
             project = shell(&project),
             home = shell(&project.join("home")),
             harness = shell(&harness),
@@ -3356,7 +3369,7 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
         "jarvis",
         checkout,
         &format!(
-            "exec env HC_TERMINAL_ID=t1 HC_TERMINAL_SOCKET=/dev/null/outer-herdr.sock CLAUDE_CONFIG_DIR={} CLAUDE_PROJECT_DIR={} AGENT_RUNTIME_CACHE={} ORCH_STATE_DIR={} STUB_SESSION_START={} {}",
+            "exec env HC_TERMINAL_ID=t1 HC_TERMINAL_SOCKET=/dev/null/outer-herdr.sock AGENT_RUNTIME_TERMINAL=outer-core/t1 CLAUDE_CONFIG_DIR={} CLAUDE_PROJECT_DIR={} AGENT_RUNTIME_CACHE={} ORCH_STATE_DIR={} STUB_SESSION_START={} {}",
             home.display(),
             checkout.display(),
             cache.display(),

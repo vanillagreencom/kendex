@@ -180,6 +180,22 @@ pub struct HerdrReceipt {
     attempt: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HerdrWire {
+    intent: String,
+    pane: host::HerdrAddress,
+    pid: u32,
+    outcome: HerdrOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum HerdrOutcome {
+    Opened,
+    SocketDirectoryUnsafe,
+}
+
 impl HerdrReceipt {
     pub fn for_record(record: &Path, attempt: &str) -> Result<Self> {
         // Env::round_id produces two decimal values. A stored id must not
@@ -203,22 +219,27 @@ impl HerdrReceipt {
         })
     }
 
-    pub fn argv(&self, argv: [String; 3]) -> Result<Vec<String>> {
+    pub fn argv(&self, [shell, flag, command]: [String; 3]) -> Result<Vec<String>> {
         let path = self
             .path
             .to_str()
             .ok_or_else(|| crate::Error::refused("receipt-path-invalid", &[]))?;
-        let line = receipt_line(path, "\"$1\"", "\"${HC_TERMINAL_ID:?}\"");
-        Ok([
-            "/bin/sh".into(),
-            "-c".into(),
-            format!("(umask 077 && {line}) && shift && exec \"$@\""),
+        let temp = shell_quote(&format!("{path}.tmp"));
+        let receipt = shell_quote(path);
+        // The check and exec run in this shell. The socket mask uses the
+        // directory checked before the shell marks the launch opened.
+        let script = format!(
+            "attempt=$1\nherdr_launch_receipt() {{ (umask 077 && \
+             printf '{{\"intent\":\"%s\",\"pane\":\"%s\",\"pid\":%s,\"outcome\":\"%s\"}}\\n' \
+             \"$attempt\" \"${{HC_TERMINAL_ID:?}}\" \"$$\" \"$1\" > {temp} && mv {temp} {receipt}); }}\n{command}"
+        );
+        Ok(vec![
+            shell,
+            flag,
+            script,
             host::HERDR_RECEIPT_ARG0.into(),
             self.attempt.clone(),
-        ]
-        .into_iter()
-        .chain(argv)
-        .collect())
+        ])
     }
 
     pub fn arm(&self) -> Result<()> {
@@ -232,30 +253,37 @@ impl HerdrReceipt {
         core: &host::HerdrCore,
         acknowledged: Option<&host::HerdrTerminal>,
     ) -> Result<Option<(host::HerdrTerminal, crate::process::Identity)>> {
-        let Some(address) = self.address()? else {
+        let Some(bytes) = read_bytes(&self.path)? else {
             return Ok(None);
         };
+        let wire: HerdrWire = serde_json::from_slice(&bytes)
+            .map_err(|_| crate::Error::refused("receipt-invalid", &[]))?;
+        if wire.intent != self.attempt || wire.pid == 0 {
+            return Err(crate::Error::refused("receipt-invalid", &[]));
+        }
         let terminal = host::HerdrTerminal {
             core: core.clone(),
-            address,
+            address: wire.pane,
         };
         if acknowledged.is_some_and(|ack| ack != &terminal) {
             return Err(crate::Error::refused("receipt-terminal-mismatch", &[]));
         }
-        let original = terminal.launch_identity(&self.attempt)?;
-        Ok(Some((terminal, original)))
-    }
-
-    fn address(&self) -> Result<Option<host::HerdrAddress>> {
-        let Some(bytes) = read_bytes(&self.path)? else {
-            return Ok(None);
-        };
-        let wire: Wire = serde_json::from_slice(&bytes)
-            .map_err(|_| crate::Error::refused("receipt-invalid", &[]))?;
-        if wire.intent != self.attempt || !u32::try_from(wire.pid).is_ok_and(|pid| pid > 0) {
-            return Err(crate::Error::refused("receipt-invalid", &[]));
+        match wire.outcome {
+            HerdrOutcome::Opened => {
+                let original = terminal.launch_identity(&self.attempt)?;
+                Ok(Some((terminal, original)))
+            }
+            HerdrOutcome::SocketDirectoryUnsafe => {
+                if terminal.socket_directory_refused(&self.attempt, wire.pid)? {
+                    Err(crate::Error::refused(
+                        crate::confine::HERDR_SOCKET_DIRECTORY_UNSAFE,
+                        &[("hint", "use a dedicated private Herdr socket directory")],
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
         }
-        Ok(Some(host::HerdrAddress::try_from(wire.pane)?))
     }
 
     pub fn remove(&self) {

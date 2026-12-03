@@ -36,6 +36,7 @@ mod herdr {
     const LAUNCH_LABEL: &str = "kendex.launch";
     const ADOPTED_VALUE: &str = "1";
     pub(crate) const RECEIPT_ARG0: &str = "kendex-launch-receipt";
+    pub(crate) const SOCKET_REFUSAL_EXIT: i32 = 125;
 
     /// Herdr documents the core id as permanent until its state is wiped.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,12 +318,7 @@ mod herdr {
         /// Recover a live original program. A kept terminal's replacement
         /// uses the configured guard alone and no longer carries our argv.
         pub(crate) fn launch_identity(&self, attempt: &str) -> Result<Identity> {
-            let unreadable = || {
-                Error::refused(
-                    "hc-launch-identity-unreadable",
-                    &[("terminal", self.address.as_str())],
-                )
-            };
+            let unreadable = || self.launch_identity_unreadable();
             with_connection(Some(&self.core), |rpc, _| {
                 let first = self.detail_on(rpc)?;
                 let pid = first.launch_pid(attempt).ok_or_else(unreadable)?;
@@ -338,6 +334,36 @@ mod herdr {
                     Err(unreadable())
                 }
             })
+        }
+
+        /// The first-start refusal must be from this attempt, and the
+        /// original must have finished with the guard's refusal status.
+        pub(crate) fn socket_directory_refused(
+            &self,
+            attempt: &str,
+            receipt_pid: u32,
+        ) -> Result<bool> {
+            with_connection(Some(&self.core), |rpc, _| {
+                let detail = self.detail_on(rpc)?;
+                if !detail.names_attempt(attempt) {
+                    return Err(self.launch_identity_unreadable());
+                }
+                match detail.program(receipt_pid) {
+                    Program::Live => Ok(false),
+                    Program::Exited { code } if code == SOCKET_REFUSAL_EXIT => Ok(true),
+                    Program::Exited { .. }
+                    | Program::Stopped
+                    | Program::Lost
+                    | Program::Unreadable => Err(self.launch_identity_unreadable()),
+                }
+            })
+        }
+
+        fn launch_identity_unreadable(&self) -> Error {
+            Error::refused(
+                "hc-launch-identity-unreadable",
+                &[("terminal", self.address.as_str())],
+            )
         }
         pub fn detail(&self) -> Reading<Detail> {
             match with_connection(Some(&self.core), |rpc, _| self.detail_on(rpc)) {
@@ -618,20 +644,17 @@ mod herdr {
     }
 
     impl Detail {
-        fn launch_pid(&self, attempt: &str) -> Option<u32> {
-            let start = self.argv.iter().position(|word| word == "--first-start")?;
-            let [_, separator, shell, flag, _script, argv0, key, ..] = &self.argv[start..] else {
-                return None;
+        fn names_attempt(&self, attempt: &str) -> bool {
+            let Some(start) = self.argv.iter().position(|word| word == "--first-start") else {
+                return false;
             };
-            if separator != "--"
-                || shell != "/bin/sh"
-                || flag != "-c"
-                || argv0 != RECEIPT_ARG0
-                || key != attempt
-            {
-                return None;
-            }
-            self.pid.filter(|pid| self.program(*pid) == Program::Live)
+            matches!(&self.argv[start..], [_, separator, shell, flag, _script, argv0, key, ..]
+                if separator == "--" && shell == "/bin/sh" && flag == "-c" && argv0 == RECEIPT_ARG0 && key == attempt)
+        }
+
+        fn launch_pid(&self, attempt: &str) -> Option<u32> {
+            self.pid
+                .filter(|pid| self.names_attempt(attempt) && self.program(*pid) == Program::Live)
         }
     }
 
@@ -1134,6 +1157,7 @@ mod herdr {
 
 pub(crate) use herdr::RECEIPT_ARG0 as HERDR_RECEIPT_ARG0;
 pub(crate) use herdr::Retirement as HerdrRetirement;
+pub(crate) use herdr::SOCKET_REFUSAL_EXIT as HERDR_SOCKET_REFUSAL_EXIT;
 pub use herdr::{
     Address as HerdrAddress, ControllerTerminal as HerdrController, Core as HerdrCore,
     Detail as HerdrDetail, Foreground as HerdrForeground, MANAGED_VAR as HERDR_MANAGED_VAR,

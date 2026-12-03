@@ -26,7 +26,7 @@ use super::{Arm, Flow, Turn, Vars};
 /// and the subagent checks, so those checks cannot hide an unavailable key.
 pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
-    let key = match (&role.key, &role.herdr, vars.managed_herdr.as_deref()) {
+    let key = match (&role.key, &role.herdr, role.managed_herdr.as_deref()) {
         (_, _, Some(address)) => SessionKey::ManagedHerdr(address),
         (Some(key), _, None) => SessionKey::Tmux(key),
         (None, Some(binding), None) => SessionKey::Herdr(binding),

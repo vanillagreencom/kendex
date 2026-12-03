@@ -2120,7 +2120,7 @@ jobs:
         env: *pane-hc-env
         run: *pane-hc
       - name: Require Bubblewrap for the Herdr confinement fixture
-        if: contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/test/integration') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/*')
+        if: contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/integration') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/*')
         run: |
           if ! command -v bwrap >/dev/null; then
             APT_IMAGE_FIRST=1 tools/apt-install bubblewrap

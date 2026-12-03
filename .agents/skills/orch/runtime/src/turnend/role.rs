@@ -47,6 +47,7 @@ pub(super) struct Role {
     /// `None` outside tmux, or where no pane is named or recovered.
     pub key: Option<Key>,
     pub herdr: Option<host::HerdrController>,
+    pub managed_herdr: Option<String>,
     herdr_address: Option<host::HerdrAddress>,
     /// Why no key was made for the pane `TMUX_PANE` names: the server
     /// `$TMUX` names did not answer.
@@ -119,10 +120,8 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     if lane.item.is_some() {
         return Ok(());
     }
-    if vars.managed_herdr.is_some() {
-        return Ok(());
-    }
-    let caller = if vars.tmux_pane.is_some() || vars.herdr_terminal {
+    let caller = if vars.tmux_pane.is_some() || vars.herdr_terminal || vars.managed_herdr.is_some()
+    {
         effects::caller_host()
     } else {
         Ok(None)
@@ -136,6 +135,13 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
                     start: server.start,
                     pane,
                 }),
+                ..Role::default()
+            });
+            return Ok(());
+        }
+        Ok(Some(CallerHost::ManagedHerdr { row_address, .. })) => {
+            turn.role = Rc::new(Role {
+                managed_herdr: Some(row_address),
                 ..Role::default()
             });
             return Ok(());
@@ -367,6 +373,7 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
         kind,
         binding,
         herdr: None,
+        managed_herdr: None,
         herdr_address: None,
     });
 }

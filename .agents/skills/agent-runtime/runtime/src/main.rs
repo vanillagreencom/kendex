@@ -1523,19 +1523,6 @@ struct LaunchRecord<P = RecordedTarget, F = LaunchFields> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HerdrOpening {
     core: host::HerdrCore,
-    #[serde(rename = "attempt", default, skip_serializing)]
-    legacy_attempt: Option<String>,
-}
-
-impl HerdrOpening {
-    fn attempt<'a>(&'a self, fields: &'a LaunchFields) -> Result<&'a str> {
-        match (&fields.herdr_attempt, &self.legacy_attempt) {
-            (Some(attempt), legacy) if legacy.as_ref().is_none_or(|old| old == attempt) => {
-                Ok(attempt)
-            }
-            _ => Err(launch_held("record-changed")),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1692,14 +1679,50 @@ fn read_record(path: &Path) -> Result<OpenLaunch> {
             saved.extra,
         )),
         SavedTarget::Pending(PendingTarget::HerdrOpening(opening)) => {
-            let attempt = opening.attempt(&saved.body.fields)?;
+            let attempt = saved
+                .body
+                .fields
+                .herdr_attempt
+                .as_deref()
+                .ok_or_else(|| launch_held("record-changed"))?;
             finish_herdr_launch(path, &opening.core, attempt, saved.revision, None)
         }
     }
 }
 
+const HERDR_LAUNCH_HELD: &str = "hc-launch-unconfirmed";
+
 fn launch_held(cause: &str) -> Error {
-    Error::refused("hc-launch-unconfirmed", &[("cause", cause)])
+    Error::refused(HERDR_LAUNCH_HELD, &[("cause", cause)])
+}
+
+fn launch_held_after_run(error: Error) -> Error {
+    let mut fields = vec![("cause".to_owned(), error.key().to_owned())];
+    if let Error::Refused {
+        fields: diagnostic, ..
+    } = error
+    {
+        fields.extend(diagnostic.into_iter().map(|(name, value)| {
+            (
+                if name == "cause" {
+                    "detail".to_owned()
+                } else {
+                    name
+                },
+                value,
+            )
+        }));
+    } else if let Error::External {
+        operation, cause, ..
+    } = error
+    {
+        fields.push(("operation".to_owned(), operation.to_owned()));
+        fields.push(("detail".to_owned(), cause));
+    }
+    Error::Refused {
+        key: HERDR_LAUNCH_HELD,
+        fields,
+    }
 }
 
 fn herdr_launch_reply(mut record: LaunchRecord) -> Value {
@@ -1723,9 +1746,7 @@ fn settle_herdr_launch(
         match &current.body.pane {
             SavedTarget::Open(pane) if opened == Some(pane) => Ok(record::Edit::Keep),
             SavedTarget::Pending(PendingTarget::HerdrOpening(opening))
-                if current.revision == revision
-                    && &opening.core == core
-                    && opening.attempt(&current.body.fields)? == attempt =>
+                if current.revision == revision && &opening.core == core =>
             {
                 Ok(match opened {
                     Some(pane) => record::Edit::Replace(LaunchRecord {
@@ -1791,11 +1812,15 @@ fn finish_herdr_launch(
     let receipt = HerdrReceipt::for_record(path, attempt)?;
     let deadline = Instant::now() + host::HERDR_READ_TIMEOUT;
     let (terminal, original) = loop {
-        if let Some(opened) = receipt
-            .read_opened(core, acknowledged)
-            .map_err(|error| launch_held(error.key()))?
-        {
-            break opened;
+        match receipt.read_opened(core, acknowledged) {
+            Ok(Some(opened)) => break opened,
+            Ok(None) => {}
+            Err(error) if error.key() == agent_runtime::confine::HERDR_SOCKET_DIRECTORY_UNSAFE => {
+                settle_herdr_launch(path, core, attempt, revision, None)?;
+                receipt.remove();
+                return Err(error);
+            }
+            Err(error) => return Err(launch_held(error.key())),
         }
         // A concurrent reader can resolve this attempt and clear its receipt.
         if let Some(opened) = opened_herdr_attempt(path, core, attempt, acknowledged)? {
@@ -1831,10 +1856,7 @@ fn start_herdr(
     let mut revision = None;
     fields.herdr_attempt = Some(attempt.clone());
     let pending = LaunchRecord {
-        pane: PendingTarget::HerdrOpening(HerdrOpening {
-            core: core.clone(),
-            legacy_attempt: None,
-        }),
+        pane: PendingTarget::HerdrOpening(HerdrOpening { core: core.clone() }),
         fields,
     };
     let run = core.run_guarded(&pending.fields.intent.cwd, &argv, || {
@@ -1857,7 +1879,7 @@ fn start_herdr(
             receipt.remove();
             Err(error)
         }
-        (Err(error), Some(_)) => Err(launch_held(error.key())),
+        (Err(error), Some(_)) => Err(launch_held_after_run(error)),
         (Err(error), None) => Err(error),
         (Ok(_), None) => unreachable!("the host reserved the record before opening"),
     }

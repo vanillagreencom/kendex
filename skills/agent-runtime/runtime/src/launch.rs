@@ -812,14 +812,20 @@ impl LaunchCommand {
     pub(crate) fn herdr_argv(&self, core_id: &str) -> [String; 3] {
         let terminal = crate::host::HERDR_TERMINAL_VAR;
         let core_id = shell_quote(core_id);
+        let mut script = format!(
+            "export {terminal}={core_id}/\"${{HC_TERMINAL_ID:?}}\" && unset CLAUDE_CODE_CHILD_SESSION || exit 1\n"
+        );
+        if let Some(Confinement::Confined { wrapper }) = &self.confinement {
+            script.push_str(&wrapper.herdr_socket_directory_check());
+            script.push_str(&format!(
+                " || {{ herdr_launch_receipt socket-directory-unsafe || exit 1; exit {}; }}\n",
+                crate::host::HERDR_SOCKET_REFUSAL_EXIT
+            ));
+        }
         let line = self.shell_line_for(Some(terminal));
-        [
-            "/bin/sh".into(),
-            "-c".into(),
-            format!(
-                "export {terminal}={core_id}/\"${{HC_TERMINAL_ID:?}}\" && unset CLAUDE_CODE_CHILD_SESSION && {line}"
-            ),
-        ]
+        script.push_str("herdr_launch_receipt opened && ");
+        script.push_str(&line);
+        ["/bin/sh".into(), "-c".into(), script]
     }
 
     /// The one-line shell form a pane runs: `cd DIR && exec env -u ...
@@ -850,9 +856,6 @@ impl LaunchCommand {
             Some(Confinement::Unconfined { .. }) | None => None,
         };
         if let Some(wrapper) = wrapper {
-            if terminal_var.is_some() {
-                line.push_str(&wrapper.herdr_socket_directory_check());
-            }
             line.push_str(&format!(
                 "printf '%s\\n' {} > {} && ",
                 shell_quote(&wrapper.text),

@@ -24,6 +24,9 @@ use crate::harness::Harness;
 /// the tree.
 pub const CONFINED_VAR: &str = "AGENT_RUNTIME_CONFINED";
 
+/// First-start refusal whose receipt can release a Herdr launch reservation.
+pub const HERDR_SOCKET_DIRECTORY_UNSAFE: &str = "hc-socket-directory-unsafe";
+
 /// Whether this process runs inside the wrapper. There [`linux_words`]
 /// hide the user's runtime folder, and with it the user manager's socket:
 /// no `systemctl --user` call answers.
@@ -398,7 +401,6 @@ herdr_socket_dir"#,
                 ));
             }
         }
-        check.push_str(" || { printf '%s\\n' 'hc-socket-directory-unsafe: use a dedicated private Herdr socket directory' >&2; exit 1; }; ");
         check
     }
 

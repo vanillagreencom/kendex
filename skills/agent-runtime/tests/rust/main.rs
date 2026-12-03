@@ -2548,6 +2548,17 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         std::fs::write(&intent, confined.to_string()).unwrap();
         std::fs::remove_file(&socket_probe).unwrap();
         let confined_record = root.join("confined.json");
+        let ordinary_file = core.socket().with_file_name("not-a-socket");
+        std::fs::write(&ordinary_file, "fixture data").unwrap();
+        let refused = core.cli(&launch, &confined_record);
+        assert_eq!(
+            refused["refusal"]["key"], "hc-socket-directory-unsafe",
+            "{refused}"
+        );
+        assert!(refusal_field(&refused, "hint").is_some());
+        assert!(!confined_record.exists());
+        assert!(!socket_probe.exists());
+        std::fs::remove_file(&ordinary_file).unwrap();
         let launched = core.cli(&launch, &confined_record);
         assert_eq!(launched["ok"], true, "{launched}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -2627,6 +2638,15 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     );
     let lost = relay("save-failed");
     assert_eq!(lost["refusal"]["key"], "hc-launch-unconfirmed", "{lost}");
+    assert_eq!(refusal_field(&lost, "kind").as_deref(), Some("unavailable"));
+    assert!(
+        refusal_field(&lost, "message")
+            .is_some_and(|message| message.contains("fixture write failed"))
+    );
+    assert_eq!(
+        refusal_field(&lost, "hint").as_deref(),
+        Some("check the terminal and disk before retrying")
+    );
     let opened_once = std::fs::read_to_string(opened).unwrap();
     let observed: serde_json::Value = serde_json::from_str(&opened_once).unwrap();
     let pending = std::fs::read(&record).unwrap();
@@ -2735,10 +2755,9 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
         second.engine(&["get", "--json", address])["pid"],
         neighbour["pid"]
     );
-    let mut legacy: serde_json::Value = serde_json::from_slice(&pending).unwrap();
-    legacy["pane"]["attempt"] = attempt.clone().into();
-    legacy["future_field"] = "preserved".into();
-    std::fs::write(&record, legacy.to_string()).unwrap();
+    let mut extended: serde_json::Value = serde_json::from_slice(&pending).unwrap();
+    extended["future_field"] = "preserved".into();
+    std::fs::write(&record, extended.to_string()).unwrap();
     let recovered = relay("drop");
     assert_eq!(recovered["ok"], true, "{recovered}");
     assert_eq!(
