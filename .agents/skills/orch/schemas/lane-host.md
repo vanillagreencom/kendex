@@ -414,10 +414,13 @@ Inventory rows use `mode: static` by default. A row with `mode: worker` supplies
 The host-local `scripts/lane-host-worker` entry reserves and releases an assignment. Host enrollment supplies its absolute state directory, worker UID, repository and installed Git and agent-runtime executables. Run the entry under the enrolled non-root UID. The state directory is private to the provider and outside the checkout. The trusted host launcher owns these arguments.
 
 - `create` binds the item to its assignment generation before creating a private Git directory with the enrolled HTTPS origin. A failed initialization keeps the reservation so the same generation can retry. A successful repeat uses the same directory. Different generations cannot replace a live reservation.
+- The host-local `exec -- PROGRAM [ARG...]` form requires a prepared assignment, an enrolled `--image` directory and an absolute installed `--bwrap` executable. The trusted host launcher supplies a curated runtime image outside the provider state directory and passes output through nonterminal streams. This is the one entrance for project setup, dependency installs, hooks, validation, native probes and harness commands on a worker assignment. It uses the same boundary for workloads with no GitHub grant.
 - `status` reads the assignment and, where present, the group recorded by agent-runtime. `stop` confirms the group through the installed agent-runtime. An unconfirmed stop holds the assignment and prevents reuse.
 - `close` confirms stop before releasing the assignment, even when its checkout has already gone. A close that stopped its group and then lost its reply can finish releasing the same assignment.
 
-The entry prepares empty Git repositories. Fetch, checkout of repository code, remote dispatch and workload execution require worker activation.
+The entry passes the assignment to `agent-runtime process lead --worker-view`. The group record stays outside the view. Linux Bubblewrap starts the command with the runtime image mounted read-only, the assignment at `/workspace`, a fresh runtime directory, temporary directory and process table, and private network and IPC namespaces. The command receives only the sandbox's explicit environment and standard streams. A missing wrapper or a refused namespace ends the operation before the workload runs.
+
+The SSH route stays disabled. The host-local route can initialize an empty Git repository and exercise the boundary. Authenticated fetch, native account views and production worker dispatch require activation.
 
 ## Test provider
 

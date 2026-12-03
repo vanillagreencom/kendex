@@ -1316,6 +1316,11 @@ enum ProcessOp {
         /// `group-file-uncounted` before anything is written or run.
         #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         account: Option<String>,
+        /// Run through an installed Bubblewrap and runtime image with only
+        /// the assignment checkout visible. Requires a provider-owned record.
+        #[arg(long, requires = "file", conflicts_with = "account", num_args = 3,
+              value_names = ["BWRAP", "IMAGE", "CHECKOUT"])]
+        worker_view: Option<Vec<PathBuf>>,
         /// PROGRAM and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -2693,6 +2698,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             ProcessOp::Lead {
                 record,
                 account,
+                worker_view,
                 command,
             } => {
                 let (program, args) = command
@@ -2714,6 +2720,24 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     }
                     record => record.path()?,
                 };
+                if let Some(paths) = worker_view {
+                    let [bwrap, image, checkout] = paths.as_slice() else {
+                        return Err(Error::refused("worker-view-arguments", &[]));
+                    };
+                    let view = agent_runtime::confine::WorkerView {
+                        bwrap,
+                        image,
+                        checkout,
+                    };
+                    let args = view.command(&file, &command)?;
+                    agent_runtime::confine::worker_close_on_exec()?;
+                    return Err(agent_runtime::group::lead(
+                        &file,
+                        None,
+                        bwrap.as_os_str(),
+                        &args,
+                    ));
+                }
                 Err(agent_runtime::group::lead(
                     &file,
                     account.as_deref(),

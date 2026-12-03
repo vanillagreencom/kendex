@@ -9,6 +9,7 @@ import hashlib
 import os
 from pathlib import Path
 import pty
+import re
 import runpy
 import select
 import shutil
@@ -4416,16 +4417,26 @@ fi
         self.assertEqual(sum(line.startswith("-T ") for line in calls), 2)
         self.assertFalse(any("worker.example" in line for line in calls))
 
-    def worker_call(self, verb, item="TEST-1", assignment="first", git=None, runtime=None, uid=None):
+    def worker_command(self, verb, item="TEST-1", assignment="first", git=None, runtime=None,
+                       uid=None, image=None, bwrap=None):
         pool = self.root / "worker-pool"
         pool.mkdir(mode=0o700, exist_ok=True)
-        return subprocess.run([
+        command = [
             sys.executable, PACKAGE / "scripts/lane-host-worker", "--root", pool,
             "--uid", str(os.getuid() if uid is None else uid), "--repo", "owner/repo",
             "--git", git or self.env["REAL_GIT"],
             "--agent-runtime", runtime or self.agent_runtime_binary(),
             verb, "--item", item, "--assignment", assignment,
-        ], env=self.env, cwd=self.root, capture_output=True, timeout=35)
+        ]
+        if image is not None:
+            command.extend(["--image", image])
+        if bwrap is not None:
+            command.extend(["--bwrap", bwrap])
+        return command
+
+    def worker_call(self, verb, **options):
+        return subprocess.run(self.worker_command(verb, **options), env=self.env, cwd=self.root,
+                              capture_output=True, timeout=35)
 
     def worker_answer(self, *args, **kwargs):
         answer = self.worker_call(*args, **kwargs)
@@ -4516,6 +4527,133 @@ exec {shlex.quote(self.env["REAL_GIT"])} "$@"
         self.assertIsNone(other_child.poll())
         self.assertTrue(Path(sibling["process"]).is_file())
         self.assertTrue(Path(sibling["checkout"]).is_dir())
+
+    def test_worker_workload_never_falls_back_to_an_unwrapped_program(self):
+        assignment = self.worker_answer("create")
+        probe = Path(assignment["checkout"]) / "unwrapped"
+        image = self.root / "image"
+        image.mkdir()
+        unsupported = self.worker_command("exec", image=image, bwrap=self.root / "missing")
+        answer = subprocess.run([*unsupported, "--", "/bin/sh", "-c",
+                                 "printf unwrapped > \"$1\"", "probe", probe],
+                                env=self.env, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual(answer.returncode, 1, answer.stderr)
+        refusal = json.loads(answer.stdout)["refusal"]
+        self.assertEqual(refusal["key"], "confinement-unavailable")
+        self.assertEqual(dict(refusal["fields"])["cause"],
+                         "worker-bwrap-unavailable" if sys.platform == "linux" else "worker-linux-required")
+        self.assertFalse(probe.exists())
+        self.assertFalse(Path(assignment["process"]).exists())
+        self.assertEqual(self.worker_answer("status")["state"], "prepared")
+
+    def worker_image(self):
+        image = self.root / "image"
+        for name in ("bin", "dev", "proc", "run", "tmp", "workspace"):
+            (image / name).mkdir(parents=True)
+        for program in (Path("/bin/sh"), Path(shutil.which("readlink")), Path(self.env["REAL_GIT"])):
+            shutil.copy2(program, image / "bin" / program.name)
+            libraries = subprocess.check_output(["ldd", program], text=True, timeout=10)
+            for library in re.findall(r"(/[^\s]+)\s+\(", libraries):
+                target = image / library.lstrip("/")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(library, target)
+        return image
+
+    def test_worker_workloads_enter_before_running_and_hide_sibling_authority(self):
+        bwrap = shutil.which("bwrap")
+        if sys.platform != "linux" or bwrap is None or not all(map(shutil.which, ("ldd", "readlink"))):
+            self.skipTest("worker namespace evidence requires Linux, Bubblewrap, ldd and readlink")
+        bwrap = Path(bwrap).resolve()
+        image = self.worker_image()
+        first = self.worker_answer("create")
+        second = self.worker_answer("create", item="TEST-2", assignment="second")
+        leader = self.worker_command("exec", image=image, bwrap=bwrap)
+        # A descendant keeps stdout open until it exits, even if the outer
+        # wrapper has already been reaped by the time close comes back.
+        child = subprocess.Popen([*leader, "--", "/bin/sh", "-c",
+                                  """exec 3<&0
+/bin/sh -c 'echo ready; read -r line <&3' &
+wait"""], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env)
+
+        def reap():
+            if child.poll() is None:
+                child.stdin.close()
+                child.wait(timeout=10)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                stream.close()
+
+        self.addCleanup(reap)
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0], "worker did not report readiness")
+        if child.stdout.readline() != b"ready\n":
+            child.wait(timeout=10)
+            failure = child.stderr.read()
+            refusal = b"Creating new namespace failed: Operation not permitted"
+            if failure.startswith(b"bwrap: " + refusal):
+                self.skipTest(failure.decode().strip())
+            self.fail(failure)
+        self.assertEqual(self.worker_answer("status")["state"], "running")
+
+        outside = self.root / "controller-sentinel"
+        outside.write_text("controller fixture")
+        visible = Path(second["checkout"]) / "assigned"
+        visible.write_text("assignment fixture")
+        isolated = self.worker_command("exec", item="TEST-2", assignment="second",
+                                       image=image, bwrap=bwrap)
+        # Each command is the first code from its assignment. No credential,
+        # host path or descriptor is needed to deliver its input.
+        script = r"""
+set -eu
+test "${AGENT_RUNTIME_CONFINED:-}" = 1
+test "$PWD" = /workspace
+test "$XDG_RUNTIME_DIR" = /run
+test -z "${GH_TOKEN:-}${SSH_AUTH_SOCK:-}${DBUS_SESSION_BUS_ADDRESS:-}"
+test -f assigned
+test ! -e "$1"
+test ! -e "$2"
+test ! -e "$3"
+test ! -e "/proc/$4/status"
+test ! -e "/proc/self/fd/$5"
+test "$(/bin/readlink /proc/self/ns/net)" != "$6"
+test "$(/bin/readlink /proc/self/ns/ipc)" != "$7"
+printf '%s\n' "$8" >> passed
+"""
+        env = {**self.env, "GH_TOKEN": "fixture-credential",
+               "SSH_AUTH_SOCK": str(outside), "DBUS_SESSION_BUS_ADDRESS": "fixture-bus"}
+        # Exercise the same launch boundary for every workload producer;
+        # their real production routing remains disabled in this slice.
+        stages = ("setup", "dependency", "validation", "native-probe", "harness")
+        with outside.open("rb") as control:
+            for stage in stages:
+                answer = subprocess.run([
+                    *isolated, "--", "/bin/sh", "-c", script, "worker-fixture",
+                    outside, first["checkout"], first["process"], str(child.pid), str(control.fileno()),
+                    os.readlink("/proc/self/ns/net"), os.readlink("/proc/self/ns/ipc"), stage,
+                ], env=env, cwd=self.root, pass_fds=(control.fileno(),),
+                    capture_output=True, timeout=15)
+                self.assertEqual(answer.returncode, 0, (stage, answer.stderr, answer.stdout))
+        hook = Path(second["checkout"]) / ".git/hooks/post-commit"
+        hook.parent.mkdir(exist_ok=True)
+        self.executable(hook, """#!/bin/sh
+set -eu
+test "$AGENT_RUNTIME_CONFINED" = 1
+test "$PWD" = /workspace
+test -z "${GH_TOKEN:-}${SSH_AUTH_SOCK:-}"
+echo git-hook >> passed
+""")
+        committed = subprocess.run([
+            *isolated, "--", "/bin/git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--quiet", "--allow-empty", "-m", "worker hook fixture",
+        ], env=env, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.assertEqual((Path(second["checkout"]) / "passed").read_text().splitlines(), [*stages, "git-hook"])
+        self.assertEqual(outside.read_text(), "controller fixture")
+        shutil.rmtree(first["checkout"])
+        self.assertEqual(self.worker_answer("close")["state"], "closed")
+        child.wait(timeout=10)
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0], "worker descendant retained stdout")
+        self.assertEqual(child.stdout.read(1), b"")
+        self.assertTrue(visible.exists())
 
 
 if __name__ == "__main__":

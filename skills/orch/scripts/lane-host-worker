@@ -34,14 +34,17 @@ def trusted_program(path, root):
     return program
 
 
-def run(program, args, cwd, lease, failure):
+def installed_environment():
     # This entry runs only installed host programs. Even Git's template,
     # config and executable lookups must begin outside controller settings.
-    env = {"HOME": os.devnull, "PATH": os.defpath, "LC_ALL": "C",
-           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_TERMINAL_PROMPT": "0"}
+    return {"HOME": os.devnull, "PATH": os.defpath, "LC_ALL": "C",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0"}
+
+
+def run(program, args, cwd, lease, failure):
     try:
-        answer = subprocess.run([program, *args], cwd=cwd, env=env,
+        answer = subprocess.run([program, *args], cwd=cwd, env=installed_environment(),
                                 pass_fds=(lease,), stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -170,6 +173,23 @@ class Assignment:
             return "stopped"
         raise Refusal("process-group-unconfirmed")
 
+    def exec(self, phase, bwrap, image, command):
+        if phase != "prepared":
+            raise Refusal("assignment-not-prepared")
+        if not self.checkout_exists():
+            raise Refusal("checkout-missing")
+        if any(os.isatty(fd) for fd in (0, 1, 2)):
+            raise Refusal("worker-terminal")
+        self.private_file(self.process)
+        os.chdir(self.root)
+        # The existing process owner records the group before exec drops
+        # the lease. The workload itself must never inherit it.
+        os.set_inheritable(self.root_fd, True)
+        os.execve(self.runtime, [
+            self.runtime, "process", "lead", "--file", self.process,
+            "--worker-view", bwrap, image, self.checkout, "--", *command,
+        ], installed_environment())
+
     def stop(self, phase):
         if phase is None:
             return "absent"
@@ -206,10 +226,20 @@ def main():
     parser.add_argument("--repo", required=True, help="enrolled GitHub OWNER/REPO")
     parser.add_argument("--git", type=Path, required=True, help="trusted installed Git")
     parser.add_argument("--agent-runtime", type=Path, required=True, help="trusted installed agent-runtime")
-    parser.add_argument("verb", choices=("create", "status", "stop", "close"))
+    parser.add_argument("--bwrap", type=Path, help="trusted installed Bubblewrap for exec")
+    parser.add_argument("--image", type=Path, help="enrolled read-only runtime image for exec")
+    parser.add_argument("verb", choices=("create", "status", "exec", "stop", "close"))
     parser.add_argument("--item", required=True)
     parser.add_argument("--assignment", required=True, help="controller's opaque assignment generation")
-    args = parser.parse_args()
+    words = sys.argv[1:]
+    boundary = words.index("--") if "--" in words else len(words)
+    args = parser.parse_args(words[:boundary])
+    command = words[boundary + 1:]
+    if args.verb == "exec":
+        if not command or args.bwrap is None or args.image is None:
+            raise Refusal("worker-exec-arguments")
+    elif boundary != len(words) or args.bwrap is not None or args.image is not None:
+        raise Refusal("worker-exec-arguments")
     if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", args.repo) or args.repo.split("/")[1] in (".", ".."):
         raise Refusal("repo-invalid")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", args.item):
@@ -233,6 +263,8 @@ def main():
             raise Refusal("assignment-busy") from None
         assignment = Assignment(args, root_fd)
         phase = assignment.phase()
+        if args.verb == "exec":
+            assignment.exec(phase, args.bwrap, args.image, command)
         operation = {"create": assignment.create, "status": assignment.status,
                      "stop": assignment.stop, "close": assignment.close}[args.verb]
         state = operation(phase)
