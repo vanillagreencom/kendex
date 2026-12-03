@@ -1945,7 +1945,8 @@ fn close_terminal_lanes(
         // cannot be recorded holds the close: its line is said once per
         // cause, and every pass asks again, since a GitHub read can clear on
         // any of them.
-        let cycle = match cycle_of(ctx, tick, lane) {
+        let previous_close = ops::cycle::last_close(&fleet.fleet_log, &lane.item, u64::MAX);
+        let cycle = match cycle_of(ctx, tick, lane, previous_close) {
             Ok(cycle) => cycle,
             Err(cause) => {
                 if tick
@@ -2062,6 +2063,7 @@ fn cycle_of(
     ctx: &Context,
     tick: &Tick,
     lane: &Lane,
+    previous_close: Option<u64>,
 ) -> std::result::Result<Option<CycleRow>, String> {
     let gh = github::handle(&ctx.gh);
     let since_iso = ctx.since.map(clock::iso_utc);
@@ -2079,12 +2081,16 @@ fn cycle_of(
     let Some((repo, pr)) = own else {
         return Ok(None);
     };
-    let cycle_pr = lane
-        .extra
-        .get("cycle")
-        .and_then(|c| c.get("pr"))
-        .and_then(serde_json::Value::as_u64);
-    if cycle_pr == Some(pr) {
+    let same_delivery = lane.extra.get("cycle").is_some_and(|cycle| {
+        cycle["pr"].as_u64() == Some(pr)
+            && cycle["repo"]
+                .as_str()
+                .is_some_and(|saved| saved.eq_ignore_ascii_case(&repo))
+            && previous_close.is_none_or(|close| {
+                ops::cycle::merged_at(cycle).is_some_and(|merged| merged > close)
+            })
+    });
+    if same_delivery {
         return Ok(None);
     }
     let delivery = Delivery::Pr {

@@ -2686,6 +2686,31 @@ pub fn lane_moved(lane: &Lane, keys: &PrincipalKeys) -> bool {
             .any(|named| !keys.keys.contains(named))
 }
 
+/// The standing full close's cycle already owns the landing read.
+pub(crate) fn held_cycle_ground(
+    path: &Path,
+    doc: &Document,
+    intents: &[Intent],
+) -> Result<Option<CloseGround>> {
+    let Some(intent) = intents
+        .iter()
+        .find(|i| i.open() && i.op == EffectOp::CloseResources)
+    else {
+        return Ok(None);
+    };
+    let members = LaneMembers::of(path, intent)?;
+    if members.cycle.is_some()
+        && CloseKind::of(members.close.as_ref()) == CloseKind::Full
+        && matches!(
+            intent_lane(path, doc, intent, None)?,
+            IntentTarget::Current { .. }
+        )
+    {
+        return Ok(members.close);
+    }
+    Ok(None)
+}
+
 /// The target of `intent` under `keys`, the terminal's where it carries
 /// them, else the intent's own recorded set's; an intent with neither is
 /// judged by its stamp alone, the one reading a hand-written outcome
@@ -3246,7 +3271,8 @@ pub(super) fn record_close_outcome(
     }
     match r.outcome {
         Outcome::Confirmed => {
-            let previous_close = super::cycle::last_close(doc, &intent.target);
+            let previous_close =
+                super::cycle::last_close(super::cycle::close_log(doc), &intent.target, u64::MAX);
             let mut row = json!({
                 "at": at,
                 "kind": "close",

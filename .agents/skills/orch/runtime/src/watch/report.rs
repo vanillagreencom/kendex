@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, Refusal};
-use crate::ops::cycle::PrLanding;
+use crate::ops::cycle::{PrLanding, close_log, last_close};
 use crate::ops::lane::{self, QueuedLaunchChecks};
 use crate::settings::{LINEAR_TEAM_KEY, Settings};
 use crate::state::{self, FleetState, Lane, LaneStatus, Record};
@@ -25,7 +25,7 @@ const FLEET: &str = "fleet";
 const BOUND: Duration = Duration::from_secs(300);
 const TAG: &str = "report";
 const GITHUB_CLI_DEFAULT: &str = ".agents/skills/github/scripts/github.sh";
-const LOOKBACK: u64 = 604800;
+pub(crate) const LOOKBACK: u64 = 604800;
 
 pub const ENABLED_KEY: &str = "ORCH_REPORT";
 pub const MINUTES_KEY: &str = "ORCH_REPORT_EVERY_MINUTES";
@@ -414,12 +414,7 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
     })
 }
 
-struct RecordedLanding {
-    delivery: PrLanding,
-    closed_at: u64,
-}
-
-type RecordedLandings<'a> = BTreeMap<&'a str, Vec<RecordedLanding>>;
+type RecordedLandings<'a> = BTreeMap<&'a str, Vec<PrLanding>>;
 
 fn completions<'a>(
     ctx: &Context,
@@ -433,12 +428,8 @@ fn completions<'a>(
     let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
     let mut rows = super::github::report_merges(&gh, &repos, &lanes, since, now, closed)?;
     let mut recorded = RecordedLandings::new();
-    for row in doc
-        .get("fleet_log")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    let log = close_log(doc);
+    for row in log {
         if field(row, "kind") != Some("cycle") {
             continue;
         }
@@ -449,10 +440,7 @@ fn completions<'a>(
             let delivery = serde_json::from_value(delivery.clone())
                 .map_err(|_| unjudged(&[("cause", "cycle-delivery")]))?;
             let item = field(row, "item").ok_or_else(|| unjudged(&[("cause", "cycle-item")]))?;
-            recorded.entry(item).or_default().push(RecordedLanding {
-                delivery,
-                closed_at: at,
-            });
+            recorded.entry(item).or_default().push(delivery);
         }
         let Some(text) = field(row, "text") else {
             continue;
@@ -467,7 +455,24 @@ fn completions<'a>(
             });
         }
     }
-    add_recorded_merges(&gh, &lanes, &recorded, since, now, closed, &mut rows)?;
+    add_recorded_merges(&gh, &recorded, since, now, closed, &mut rows)?;
+    rows.retain(|row| {
+        if row.number == 0 {
+            return true;
+        }
+        let history = recorded
+            .get(row.item.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        if history.iter().any(|delivery| same_pull(row, delivery)) {
+            return true;
+        }
+        let phase = last_close(log, &row.item, row.at);
+        // A same-number merge in a new repository can deliver a later
+        // phase. It cannot stand for an earlier phase's scoped delivery.
+        !history.iter().any(|delivery| {
+            delivery.pr == row.number && last_close(log, &row.item, delivery.merged_at) == phase
+        })
+    });
     rows.sort_by_key(|r| r.at);
     Ok((rows, recorded))
 }
@@ -478,7 +483,6 @@ fn same_pull(row: &super::github::Completion, delivery: &PrLanding) -> bool {
 
 fn add_recorded_merges(
     gh: &crate::verify::Gh,
-    lanes: &[Lane],
     recorded: &RecordedLandings,
     since: u64,
     now: u64,
@@ -487,38 +491,31 @@ fn add_recorded_merges(
 ) -> Result<()> {
     let mut historical = Vec::new();
     let mut repos = BTreeSet::new();
-    for lane in lanes {
-        for landing in recorded.get(lane.item.as_str()).into_iter().flatten() {
-            let delivery = &landing.delivery;
+    for (&item, deliveries) in recorded {
+        for delivery in deliveries {
             if !(since..now).contains(&delivery.merged_at)
                 || rows
                     .iter()
-                    .any(|row| row.item == lane.item && same_pull(row, delivery))
+                    .any(|row| row.item == item && same_pull(row, delivery))
             {
                 continue;
             }
             // The report's GitHub reader can verify the exact saved pull
             // even when the new phase no longer names it on the lane.
-            let mut view = lane.clone();
-            view.repo = Some(delivery.repo.clone());
-            view.tracker = Some("github".to_owned());
-            view.extra.remove("parked");
-            view.extra.remove("pending_pr");
-            view.extra.insert(
-                "cycle".to_owned(),
-                json!({"repo": delivery.repo, "pr": delivery.pr}),
-            );
+            let view = serde_json::from_value(json!({
+                "item": item, "status": "done", "tracker": "github", "repo": delivery.repo,
+                "cycle": {"repo": delivery.repo, "pr": delivery.pr}
+            }))?;
             historical.push(view);
             repos.insert(delivery.repo.clone());
         }
     }
     let repos: Vec<_> = repos.into_iter().collect();
     for row in super::github::report_merges(gh, &repos, &historical, since, now, closed)? {
-        if recorded.get(row.item.as_str()).is_some_and(|landings| {
-            landings
-                .iter()
-                .any(|landing| same_pull(&row, &landing.delivery))
-        }) && !rows.contains(&row)
+        if recorded
+            .get(row.item.as_str())
+            .is_some_and(|landings| landings.iter().any(|delivery| same_pull(&row, delivery)))
+            && !rows.contains(&row)
         {
             rows.push(row);
         }
@@ -769,22 +766,12 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
         let history = recorded
             .get(row.item.as_str())
             .map_or(&[][..], Vec::as_slice);
-        if let Some(landing) = history
-            .iter()
-            .find(|landing| same_pull(row, &landing.delivery))
-        {
-            items.extend(landing.delivery.carried_items.iter().map(String::as_str));
+        if let Some(delivery) = history.iter().find(|delivery| same_pull(row, delivery)) {
+            items.extend(delivery.carried_items.iter().map(String::as_str));
             continue;
         }
-        let phase_floor = history.iter().map(|landing| landing.closed_at).max();
+        let phase_floor = last_close(close_log(&doc), &row.item, row.at);
         for lane in lanes.iter().filter(|lane| lane.item == row.item) {
-            if row.number != 0
-                && super::github::recorded(lane).is_some_and(|(repo, pr)| {
-                    pr == row.number && !repo.eq_ignore_ascii_case(&row.repo)
-                })
-            {
-                continue;
-            }
             items.extend(lane.carried.iter().filter_map(|join| {
                 let joined_at = clock::epoch_secs(&join.at)?;
                 (joined_at <= row.at && phase_floor.is_none_or(|floor| joined_at > floor))

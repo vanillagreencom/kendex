@@ -110,7 +110,9 @@ pub fn record(
     let (timeline, merge) = match delivery {
         Delivery::Pr { pr, .. } => {
             let timeline = pr_timeline(settings, *pr, repo.as_deref())?;
-            if let Some(resolved) = timeline.get("repo").and_then(Value::as_str) {
+            if repo.is_none()
+                && let Some(resolved) = timeline.get("repo").and_then(Value::as_str)
+            {
                 repo = Some(resolved.to_owned());
             }
             let merge = timeline
@@ -228,10 +230,7 @@ impl PrLanding {
     pub(super) fn of(cycle: &Value, lane: &Lane, previous_close: Option<u64>) -> Option<Self> {
         let repo = cycle.get("repo")?.as_str()?.to_ascii_lowercase();
         let pr = cycle.get("pr")?.as_u64()?;
-        let merged_at = cycle
-            .pointer("/stamps/merged")?
-            .as_str()
-            .and_then(clock::epoch_secs)?;
+        let merged_at = merged_at(cycle)?;
         if previous_close.is_some_and(|close| merged_at <= close) {
             return None;
         }
@@ -254,18 +253,32 @@ impl PrLanding {
     }
 }
 
+pub(crate) fn merged_at(cycle: &Value) -> Option<u64> {
+    clock::epoch_secs(cycle.pointer("/stamps/merged")?.as_str()?)
+}
+
 /// A confirmed full close ends the admission phase that held its joins.
-pub(crate) fn last_close(doc: &record::Document, item: &str) -> Option<u64> {
-    doc.get("fleet_log")?
-        .as_array()?
-        .iter()
-        .rev()
-        .find(|row| {
-            row["kind"] == "close" && row["item"] == item && row["disposition"] != "no-landing"
-        })?
-        .get("at")?
-        .as_str()
-        .and_then(clock::epoch_secs)
+pub(crate) fn close_boundary(row: &Value) -> Option<(&str, u64)> {
+    if row["kind"] != "close" || row["disposition"] == "no-landing" {
+        return None;
+    }
+    Some((
+        row["item"].as_str()?,
+        clock::epoch_secs(row["at"].as_str()?)?,
+    ))
+}
+
+pub(crate) fn close_log(doc: &record::Document) -> &[Value] {
+    doc.get("fleet_log")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+pub(crate) fn last_close(log: &[Value], item: &str, before: u64) -> Option<u64> {
+    log.iter()
+        .filter_map(close_boundary)
+        .filter_map(|(closed, at)| (closed == item && at < before).then_some(at))
+        .max()
 }
 
 /// A reporting error belongs in the cycle's notes. The lane can still close

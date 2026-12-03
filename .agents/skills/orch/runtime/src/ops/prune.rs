@@ -54,6 +54,7 @@ pub struct RecordsPruned {
 
 pub(crate) struct RetentionRequest {
     pub records: PruneRecords,
+    pub now: u64,
     /// Closed intent rows exactly as the duty archived them.
     pub intents: Vec<Value>,
 }
@@ -174,6 +175,7 @@ fn selection(
     doc: &Document,
     r: &PruneRecords,
     expected_intents: &ExpectedIntents,
+    now: u64,
 ) -> Result<Selection> {
     let lanes = array(path, doc, "lanes")?;
     let intents = array(path, doc, "intents")?;
@@ -209,10 +211,53 @@ fn selection(
         })
         .map(|(index, _)| index)
         .collect();
-    out.log = array(path, doc, "fleet_log")?
+    let log = array(path, doc, "fleet_log")?;
+    let report_floor = now.saturating_sub(crate::watch::report::LOOKBACK);
+    let report_delivery = |row: &Value| {
+        field(row, "kind") == Some("cycle")
+            && row
+                .pointer("/delivery/merged_at")
+                .and_then(Value::as_u64)
+                .is_some_and(|at| at >= report_floor)
+    };
+    let carriers: BTreeSet<_> = lanes
+        .iter()
+        .filter(|lane| {
+            lane["carried"]
+                .as_array()
+                .is_some_and(|joins| !joins.is_empty())
+        })
+        .filter_map(|lane| field(lane, "item"))
+        .chain(
+            log.iter()
+                .filter(|row| report_delivery(row))
+                .filter_map(|row| field(row, "item")),
+        )
+        .collect();
+    // Reports need the boundaries inside their window and its predecessor.
+    // A carrier still standing with joins also needs that predecessor at close.
+    let mut prior = BTreeMap::new();
+    for (index, row) in log.iter().enumerate() {
+        if let Some((item, at)) = super::cycle::close_boundary(row)
+            && at < report_floor
+            && carriers.contains(item)
+        {
+            let latest = prior.entry(item).or_insert((at, index));
+            *latest = (*latest).max((at, index));
+        }
+    }
+    out.log = log
         .iter()
         .enumerate()
-        .filter(|(_, row)| {
+        .filter(|(index, row)| {
+            if report_delivery(row)
+                || super::cycle::close_boundary(row).is_some_and(|(item, at)| {
+                    carriers.contains(item)
+                        && (at >= report_floor || prior.get(item) == Some(&(at, *index)))
+                })
+            {
+                return false;
+            }
             field(row, "at")
                 .and_then(clock::epoch_secs)
                 .is_some_and(|at| at < r.cutoff)
@@ -248,8 +293,8 @@ fn selection(
 }
 
 /// The selection, each array read as the record holds it.
-pub fn dropped(path: &Path, doc: &Document, r: &PruneRecords) -> Result<Dropped> {
-    let selected = selection(path, doc, r, &ExpectedIntents::new())?;
+pub fn dropped(path: &Path, doc: &Document, r: &PruneRecords, now: u64) -> Result<Dropped> {
+    let selected = selection(path, doc, r, &ExpectedIntents::new(), now)?;
     let rows = |key, indices: Vec<usize>| -> Result<Vec<Value>> {
         let source = array(path, doc, key)?;
         Ok(indices
@@ -279,14 +324,14 @@ fn retain(doc: &mut Document, key: &str, indices: &[usize]) {
 /// The transition: what [`dropped`] selects leaves the corresponding array, so a
 /// fresh fleet record with no arrays and a
 /// pass that drops nothing leave the document as found and the store
-/// writes nothing. The request's epoch second is the clock.
+/// writes nothing. The environment supplies the clock for the report window.
 pub fn prune_records(
     path: &Path,
     doc: &mut Document,
     r: &PruneRecords,
-    _env: &Env,
+    env: &Env,
 ) -> Result<RecordsPruned> {
-    prune(path, doc, r, &ExpectedIntents::new()).map(|pruned| pruned.records)
+    prune(path, doc, r, &ExpectedIntents::new(), env.now_secs).map(|pruned| pruned.records)
 }
 
 /// Retention's archive is tied to one plan. A stale journal commit leaves
@@ -317,7 +362,7 @@ pub(crate) fn apply_retention(
         .collect::<serde_json::Result<_>>()?;
     journal::commit(path, locking, &|| {}, |doc| {
         crate::state::queue_read(path, doc)?;
-        prune(path, doc, &records, &expected_intents)
+        prune(path, doc, &records, &expected_intents, request.now)
     })
 }
 
@@ -326,8 +371,9 @@ fn prune(
     doc: &mut Document,
     r: &PruneRecords,
     expected_intents: &ExpectedIntents,
+    now: u64,
 ) -> Result<RetentionPruned> {
-    let selected = selection(path, doc, r, expected_intents)?;
+    let selected = selection(path, doc, r, expected_intents, now)?;
     let labels = |key, member, indices: &[usize]| -> Result<Vec<String>> {
         let source = array(path, doc, key)?;
         Ok(indices

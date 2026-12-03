@@ -291,6 +291,7 @@ struct LaneRead {
     intents: Vec<Intent>,
     valid_mail_root: bool,
     previous_close: Option<u64>,
+    held_cycle_ground: Option<state::CloseGround>,
 }
 
 /// The item's lane record and close evidence from the same fleet snapshot.
@@ -338,9 +339,14 @@ fn read_lane(path: &Path, item: &str) -> Result<LaneRead> {
                     .overseer
                     .as_ref()
                     .and_then(agent_runtime::effects::overseer_socket),
+                held_cycle_ground: ops::lane::held_cycle_ground(
+                    path,
+                    &snapshot.doc,
+                    &fleet.intents,
+                )?,
                 intents: fleet.intents,
                 valid_mail_root,
-                previous_close: cycle::last_close(&snapshot.doc, item),
+                previous_close: cycle::last_close(cycle::close_log(&snapshot.doc), item, u64::MAX),
             })
         }
         many => Err(refused(
@@ -366,6 +372,7 @@ pub fn close_lane(
         intents,
         valid_mail_root,
         previous_close,
+        held_cycle_ground,
     } = read_lane(path, &r.item)?;
     let who = Identity::of(&lane, &r.identity)?;
     let answer = |word: Word, status: Option<LaneStatus>| Closed {
@@ -392,7 +399,13 @@ pub fn close_lane(
             &[("item", &r.item), ("field", "mail_root")],
         ));
     }
-    let mut prechecked = None;
+    let mut prechecked = match &held_cycle_ground {
+        Some(state::CloseGround::Terminal { verdict, .. }) => Some(match verdict {
+            state::TerminalVerdict::Completed => TerminalState::Completed,
+            state::TerminalVerdict::Canceled => TerminalState::Canceled,
+        }),
+        _ => None,
+    };
     let read = CloseRead::new(
         settings,
         &lane,
@@ -407,7 +420,7 @@ pub fn close_lane(
             return Ok(closed);
         }
         CloseMode::IfTerminal => {
-            let state = verdict(&read, &lane, &who, true)?;
+            let state = prechecked.map_or_else(|| verdict(&read, &lane, &who, true), Ok)?;
             if state == TerminalState::Open {
                 return Err(refused("item-open", &[("item", &r.item)]));
             }
@@ -519,6 +532,7 @@ pub fn close_lane(
         read,
         lane: &lane,
         previous_close,
+        held_cycle: held_cycle_ground.is_some(),
         socket,
         journal_root,
         mail_guard: Cell::new(retry_mail_guard),
@@ -575,6 +589,7 @@ struct Close<'a> {
     read: CloseRead<'a>,
     lane: &'a Lane,
     previous_close: Option<u64>,
+    held_cycle: bool,
     /// The controller record's tmux socket, where the lane's server is
     /// looked for first.
     socket: Option<PathBuf>,
@@ -1045,32 +1060,39 @@ impl Close<'_> {
                 }));
             }
         }
-        let repo = crate::repo::of_lane(self.who.repo.as_deref(), &self.settings.roots.project)
-            .map_err(|error| error.to_string())?
-            .to_ascii_lowercase();
-        let hits = github::landings(
+        let mut lane = std::borrow::Cow::Borrowed(self.lane);
+        if lane.repo != self.who.repo {
+            lane.to_mut().repo = self.who.repo.clone();
+        }
+        let project_repo = match &self.who.repo {
+            Some(repo) => vec![repo.clone()],
+            None => match crate::repo::of_lane(None, &self.settings.roots.project) {
+                Ok(repo) => vec![repo],
+                Err(crate::repo::Unread::Unresolved)
+                    if !self.settings.reads.connected_repos.is_empty() =>
+                {
+                    Vec::new()
+                }
+                Err(error) => return Err(error.to_string()),
+            },
+        };
+        let floor_iso = agent_runtime::clock::iso_utc(floor);
+        let hits = github::terminal_merge_candidates(
             &gh,
-            std::slice::from_ref(&repo),
-            &[github::Landing {
-                item: self.item(),
-                floor: Some(floor),
-                recorded: None,
-            }],
+            &lane,
+            &project_repo,
+            self.settings,
+            Some(floor),
+            Some(&floor_iso),
         )
         .map_err(|error| error.to_string())?;
-        match hits.get(self.item()).map(Vec::as_slice) {
-            None | Some([]) => Ok(None),
-            Some([key]) => {
-                let pr = key
-                    .rsplit_once('#')
-                    .and_then(|(_, number)| number.parse().ok())
-                    .ok_or_else(|| "pull-number-unread".to_owned())?;
-                Ok(Some(ops::Delivery::Pr {
-                    pr,
-                    repo: Some(repo),
-                }))
-            }
-            Some(_) => Err("multiple-owned-merges".to_owned()),
+        match hits.as_slice() {
+            [] => Ok(None),
+            [(repo, pr)] => Ok(Some(ops::Delivery::Pr {
+                pr: *pr,
+                repo: Some(repo.clone()),
+            })),
+            _ => Err("multiple-owned-merges".to_owned()),
         }
     }
 
@@ -1123,9 +1145,13 @@ impl Close<'_> {
         let (mut record, mut open) = (false, false);
         // Inferred delivery only supplies the cycle. Checklist completion
         // continues to use the request's delivery.
-        if !matches!(ground, Ground::Keep(_)) {
+        if !self.held_cycle && !matches!(ground, Ground::Keep(_)) {
             let delivery = match &self.r.delivery {
-                Some(delivery) => Ok(Some(delivery.clone())),
+                Some(ops::Delivery::Pr { pr, repo }) => Ok(Some(ops::Delivery::Pr {
+                    pr: *pr,
+                    repo: repo.clone().or_else(|| self.who.repo.clone()),
+                })),
+                Some(delivery @ ops::Delivery::Commit { .. }) => Ok(Some(delivery.clone())),
                 None if completed => self.joined_delivery(),
                 None => Ok(None),
             };
