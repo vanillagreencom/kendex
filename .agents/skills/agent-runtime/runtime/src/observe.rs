@@ -370,42 +370,95 @@ pub fn codex_capacity_refused(slice: &str) -> bool {
 // editor when that drawing has only a bottom rule.
 static COPILOT_POLICY_LOADING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*! Managed account policy is still loading\.").unwrap());
+const COPILOT_PROMPT_INDICATOR: &str = "Start of Prompt Indicator";
 
 /// Copilot can drop Enter while it loads account policy. The editor still
-/// shows the draft even when the policy warning is absent.
+/// shows the draft even when the policy warning is absent. Copilot's
+/// [hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference)
+/// describes `userPromptSubmitted` after submission. No hook reports a
+/// dropped submit or an unsent draft, so retry reads the active composer.
 pub(crate) fn copilot_retains_brief(screen: &str, brief: &str) -> bool {
     if brief.trim().is_empty() || is_working(screen) || is_asking(screen, Harness::Copilot) {
         return false;
     }
     let lines: Vec<&str> = screen.lines().collect();
-    let Some(bottom) = lines.iter().rposition(|line| {
+    match copilot_composer(&lines, CopilotComposerRead::Draft) {
+        Some(CopilotComposer::Rule { first, rest }) => {
+            same_rendered_brief(std::iter::once(first).chain(rest.iter().copied()), brief)
+        }
+        Some(CopilotComposer::HalfBlock(rows)) => {
+            same_rendered_brief(rows.iter().filter_map(|row| row.strip_prefix('┃')), brief)
+        }
+        Some(CopilotComposer::ReadinessOnly) | None => false,
+    }
+}
+
+enum CopilotComposer<'a> {
+    Rule { first: &'a str, rest: &'a [&'a str] },
+    HalfBlock(&'a [&'a str]),
+    // Older layouts can establish readiness without locating the current draft.
+    ReadinessOnly,
+}
+
+enum CopilotComposerRead {
+    Readiness,
+    Draft,
+}
+
+fn copilot_composer<'a>(
+    lines: &'a [&'a str],
+    read: CopilotComposerRead,
+) -> Option<CopilotComposer<'a>> {
+    let half_block = copilot_half_block_input(lines);
+    if matches!(read, CopilotComposerRead::Readiness) {
+        return (half_block.is_some()
+            || lines
+                .windows(2)
+                .any(|w| MARKER.is_match(w[0]) && FRAME_RULE.is_match(w[1]))
+            || lines.windows(3).any(|w| {
+                FRAME_RULE.is_match(w[0])
+                    && FRAME_RULE.is_match(w[2])
+                    && matches!(
+                        copilot_rule_input(&w[..2]),
+                        Some(CopilotComposer::Rule { first, .. }) if first.trim().is_empty()
+                    )
+            }))
+        .then_some(CopilotComposer::ReadinessOnly);
+    }
+    let bottom = lines.iter().rposition(|line| {
         FRAME_RULE.is_match(line)
             || HALF_BLOCK_BOTTOM.is_match(line)
             || HALF_BLOCK_TOP.is_match(line)
-    }) else {
-        return false;
-    };
+    })?;
     if HALF_BLOCK_BOTTOM.is_match(lines[bottom]) {
-        return copilot_half_block_input(&lines[..=bottom]).is_some_and(|rows| {
-            same_rendered_brief(rows.iter().filter_map(|row| row.strip_prefix('┃')), brief)
-        });
+        half_block.map(CopilotComposer::HalfBlock)
+    } else if FRAME_RULE.is_match(lines[bottom]) {
+        copilot_rule_input(&lines[..bottom])
+    } else {
+        None
     }
-    if !FRAME_RULE.is_match(lines[bottom]) {
-        return false;
-    }
-    let Some(top) = lines[..bottom]
+}
+
+fn copilot_rule_input<'a>(lines: &'a [&'a str]) -> Option<CopilotComposer<'a>> {
+    let top = lines
         .iter()
-        .rposition(|line| FRAME_RULE.is_match(line) || COPILOT_POLICY_LOADING.is_match(line))
-    else {
-        return false;
+        .rposition(|line| FRAME_RULE.is_match(line) || COPILOT_POLICY_LOADING.is_match(line))?;
+    let input = &lines[top + 1..];
+    let legacy = COPILOT_POLICY_LOADING.is_match(lines[top]);
+    let input = if legacy {
+        // A narrow pane can wrap the warning before it draws the marker.
+        &input[input.iter().position(|line| MARKER.is_match(line))?..]
+    } else {
+        input
     };
-    let [first, rest @ ..] = &lines[top + 1..bottom] else {
-        return false;
+    let [marker, rest @ ..] = input else {
+        return None;
     };
-    let Some(input) = first.strip_prefix('❯') else {
-        return false;
-    };
-    same_rendered_brief(std::iter::once(input).chain(rest.iter().copied()), brief)
+    let first = marker.strip_prefix(['❯', '›']).or_else(|| {
+        let draft = marker.strip_prefix(COPILOT_PROMPT_INDICATOR)?;
+        (!legacy && (draft.is_empty() || draft.starts_with(char::is_whitespace))).then_some(draft)
+    })?;
+    Some(CopilotComposer::Rule { first, rest })
 }
 
 fn same_rendered_brief<'a>(rows: impl Iterator<Item = &'a str>, mut brief: &str) -> bool {
@@ -745,17 +798,7 @@ pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
         // the interactive composer is drawn or which control in the pane
         // takes the next keys, and a delivery pastes into this pane, so the
         // drawn composer is read from the pane itself.
-        Harness::Copilot => {
-            lines
-                .windows(2)
-                .any(|w| MARKER.is_match(w[0]) && FRAME_RULE.is_match(w[1]))
-                || copilot_half_block_input(&lines).is_some()
-                || lines.windows(3).any(|rows| {
-                    rows[1].trim_end() == "Start of Prompt Indicator"
-                        && FRAME_RULE.is_match(rows[0])
-                        && FRAME_RULE.is_match(rows[2])
-                })
-        }
+        Harness::Copilot => copilot_composer(&lines, CopilotComposerRead::Readiness).is_some(),
         Harness::Pi => pi_composer_drawn(slice),
     }
 }
@@ -1832,7 +1875,21 @@ Start of Prompt Indicator
         for (screen, retained) in [
             (at_rest.clone(), true),
             (
+                format!("{rule}\nStart of Prompt Indicator held brie\nf\n{rule}\n"),
+                true,
+            ),
+            (
+                format!("{rule}\nStart of Prompt Indicator other draft\n{rule}\n"),
+                false,
+            ),
+            (
                 format!("! Managed account policy is still loading.\n❯ held brief\n{rule}\n"),
+                true,
+            ),
+            (
+                format!(
+                    "! Managed account policy is still loading. Please\n  wait a moment and try again.\n❯ held brief\n{rule}\n"
+                ),
                 true,
             ),
             (
