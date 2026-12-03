@@ -4,7 +4,8 @@
 # Held-render rows use a
 # real kendex, an isolated HOME and a local catalog.
 # Inputs: skills/github/, skills/github-repository-settings/scripts/,
-# skills/bot-instructions/, skills/harness-ci/,
+# skills/bot-instructions/scripts/, skills/bot-instructions/SKILL.md,
+# skills/bot-instructions/schemas/renders.md, skills/harness-ci/SKILL.md,
 # skills/github-repository-settings/SKILL.md, skills/github-repository-settings/schemas/renders.md,
 # skills/github-repository-settings/schemas/repo-toml.md,
 # skills/github-repository-settings/tests/lib/.
