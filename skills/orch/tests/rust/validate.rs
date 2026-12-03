@@ -3746,7 +3746,7 @@ fn an_admitted_entry_run_resolves_its_mode_from_its_base_and_an_unadmitted_id_is
 #[test]
 fn an_admitted_entry_directs_targeted_checks_only_when_required_ci_takes_the_change() {
     for (world, mode, verdict, lanes) in [
-        ("required", "ci", "pending", "scoped"),
+        ("required", "ci", "pending", ""),
         ("context-unrequired", "full", "pass", "full"),
     ] {
         let w = World::new();
@@ -4486,54 +4486,23 @@ fn an_implement_round_ci_admits_runs_no_command_under_every_publication_order() 
 }
 
 #[test]
-fn a_measured_ci_round_passes_ci_mode_to_its_scoped_command() {
-    let w = World::new();
-    let base = w.base_with(&[(INVENTORY, "[]\n")]);
-    w.commit("source.rs");
-    let (path, replies, log) = ci_world(&w, "required");
-    let selector = "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then printf 'scoped-mode=%s\\n' \"$DEV_VALIDATE_MODE\"; echo 'validate: lanes=unit selection=subset'; else echo selection=subset; fi";
-    let out = w.local(
-        &["--validate-mode", "ci", "--base", &base],
-        &[
-            ("PATH", path.as_str()),
-            ("GH_FAKE_REPLIES", replies.as_str()),
-            ("GH_FAKE_LOG", log.as_str()),
-            ("GH_REPO", "o/r"),
-            ("ORCH_DELIVERY", "pr"),
-            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-            ("DEV_VALIDATE_SELECTION_CMD", selector),
-        ],
-    );
-    assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
-    let dir = directory(&out);
-    let record = read_record(&w, &dir);
-    assert_eq!(field(&run_file(&dir, "start"), "class"), "small");
-    assert_eq!(field(&record, "validate-mode"), "ci");
-    assert_eq!(field(&record, "scoped"), "true");
-    assert_eq!(field(&record, "verdict"), "pending");
-    let log = run_file(&dir, "log");
-    assert_eq!(
-        log.lines()
-            .find_map(|line| line.strip_prefix("scoped-mode=")),
-        Some("ci"),
-        "{log}"
-    );
-}
-
-#[test]
-fn an_admitted_ci_round_executes_scoped_suites_but_a_restack_skips_the_selector() {
-    for restack in [false, true] {
+fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
+    for (managed, world, mode, verdict) in [
+        (false, "required", "ci", "pending"),
+        (true, "required", "ci", "pending"),
+        (true, "context-unrequired", "range", "pass"),
+        (false, "context-unrequired", "range", "pass"),
+    ] {
         let w = World::new();
-        let base = w.head();
-        w.commit("source.rs");
-        let (path, replies, log) = ci_world(&w, "required");
-        // A restack never asks the selector, so one that fails its preview
-        // leaves the round to required CI.
-        let selector = if restack {
-            "exit 1"
-        } else {
-            "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo scoped-ran; echo 'validate: lanes=unit selection=subset'; else echo selection=subset; fi"
-        };
+        let base = w.base_with(&[(INVENTORY, "[]\n")]);
+        let wt = w.worktree.to_str().unwrap();
+        let identity = ["--worktree", wt, "--issue", ITEM_ID, "--round-id", ROUND];
+        let mut stamp = vec!["round", "stamp"];
+        stamp.extend(identity);
+        stamp.extend(["--item", "1", "Repair validation", "fix round fixture"]);
+        ok(&w.run(&stamp, &[]));
+        let (path, replies, log) = ci_world(&w, world);
+        let head = w.head();
         let extra = [
             ("PATH", path.as_str()),
             ("GH_FAKE_REPLIES", replies.as_str()),
@@ -4541,22 +4510,212 @@ fn an_admitted_ci_round_executes_scoped_suites_but_a_restack_skips_the_selector(
             ("GH_REPO", "o/r"),
             ("ORCH_DELIVERY", "pr"),
             ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-            ("DEV_VALIDATE_RANGE_CMD", "echo range"),
-            ("DEV_VALIDATE_SELECTION_CMD", selector),
+            ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then touch tmp/selector-ran; else echo selection=subset; fi",
+            ),
         ];
-        let mut args = vec!["--validate-mode", "ci", "--base", base.as_str()];
-        if restack {
-            args.push("--restack");
-        }
-        let out = w.local(&args, &extra);
-        assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+        let out = if managed {
+            let admitted = ok(&w.op(
+                &json!({"op":"record-validation-admission","round_id":ROUND}),
+                &[],
+            ));
+            let id = admitted["report"]["run_id"].as_str().unwrap();
+            w.local(&["--run-id", id, "--base", &base], &extra)
+        } else {
+            w.local(&["--validate-mode", "range", "--base", &base], &extra)
+        };
+        assert!(
+            out.status.success(),
+            "{world}: {} {}",
+            text(&out),
+            stderr(&out)
+        );
+        assert!(
+            !w.worktree.join("tmp/selector-ran").exists(),
+            "{world}: selector ran"
+        );
+        assert_eq!(
+            w.worktree.join("tmp/range-ran").exists(),
+            mode == "range",
+            "{world}"
+        );
         let dir = directory(&out);
         let record = read_record(&w, &dir);
-        assert_eq!(field(&record, "validate-mode"), "ci");
-        assert_eq!(field(&record, "verdict"), "pending");
-        assert_eq!(run_file(&dir, "log").contains("scoped-ran"), !restack);
-        assert_eq!(field(&record, "scoped"), if restack { "" } else { "true" });
+        assert_eq!(field(&record, "validate-mode"), mode, "{world}: {record}");
+        assert_eq!(field(&record, "verdict"), verdict, "{world}: {record}");
+        assert_eq!(field(&record, "scoped"), "", "{world}: {record}");
+
+        let mut write = vec!["dev-return", "write"];
+        write.extend(identity);
+        write.extend([
+            "--kind",
+            "fix",
+            "--branch",
+            "main",
+            "--commit",
+            &head,
+            "--validate",
+            "pass",
+            "--validate-run-dir",
+            &dir,
+            "--item",
+            "1",
+            "Applied",
+            "Kept proof for the fix",
+            "--no-labels",
+            "--no-summary",
+        ]);
+        if !managed && mode == "ci" {
+            assert_incomplete_ci_cannot_write_a_fix_pass(&w, Path::new(&dir), &write, &extra);
+        }
+        let receipt = ok(&w.run(&write, &extra));
+        let file = receipt["path"].as_str().unwrap();
+        let receipt: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(receipt["validate"], "pass", "{world}: {receipt}");
+        assert_eq!(receipt["validate_mode"], mode, "{world}: {receipt}");
     }
+}
+
+#[test]
+fn a_historical_standalone_ci_no_verdict_writes_only_a_no_verdict_receipt() {
+    let w = World::new();
+    let base = w.base_with(&[(INVENTORY, "[]\n")]);
+    let identity = [
+        "--worktree",
+        w.worktree.to_str().unwrap(),
+        "--issue",
+        ITEM_ID,
+        "--round-id",
+        ROUND,
+    ];
+    let mut stamp = vec!["round", "stamp"];
+    stamp.extend(identity);
+    stamp.extend(["--item", "1", "Repair validation", "fix round fixture"]);
+    ok(&w.run(&stamp, &[]));
+    let head = w.commit("source.rs");
+    let selector = "if [ \"$DEV_VALIDATE_CI_ADMISSION\" = admitted ] && [ \"$DEV_VALIDATE_SCOPED\" = false ]; then echo selection=subset; else exit 3; fi";
+    let extra = [
+        ("DEV_VALIDATE_RANGE_CMD", selector),
+        ("DEV_VALIDATE_SELECTION_CMD", selector),
+        ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+    ];
+    let out = w.local(
+        &["--validate-mode", "range", "--base", &base, "--reproduce"],
+        &extra,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let dir = directory(&out);
+    assert_eq!(field(&run_file(&dir, "exit"), "guard-exit"), "3");
+    assert_eq!(run_file(&dir, "cmd"), selector);
+
+    // Use the executor's real command, exit and timing. The scoped CI
+    // writer at f6deb3da6 recorded these start fields for that route.
+    let start = run_file(&dir, "start");
+    assert_eq!(start.matches("validate-mode=range\n").count(), 1);
+    fs::write(
+        Path::new(&dir).join("start"),
+        start.replace(
+            "validate-mode=range\n",
+            "validate-mode=ci\nscoped=true\nselection=subset\nci-event=pull_request\n",
+        ),
+    )
+    .unwrap();
+    let record = read_record(&w, &dir);
+    assert_eq!(field(&record, "validate-mode"), "ci");
+    assert_eq!(field(&record, "verdict"), "no-verdict");
+
+    let mut write = vec!["dev-return", "write"];
+    write.extend(identity);
+    write.extend([
+        "--kind",
+        "fix",
+        "--branch",
+        "main",
+        "--commit",
+        &head,
+        "--validate-run-dir",
+        &dir,
+        "--item",
+        "1",
+        "Applied",
+        "Preserved the selector outcome",
+        "--no-labels",
+        "--no-summary",
+        "--validate",
+    ]);
+    let mut pass = write.clone();
+    pass.push("pass");
+    assert_eq!(refusal(&w.run(&pass, &extra)), "validate-disagrees");
+
+    write.push("no-verdict");
+    assert_eq!(refusal(&w.run(&write, &extra)), "required");
+    let note = "The selector could not run its build check";
+    write.extend(["--validate-note", note]);
+    let result = ok(&w.run(&write, &extra));
+    let file = result["path"].as_str().unwrap();
+    let receipt: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(receipt["validate"], "no-verdict");
+    assert_eq!(receipt["validate_mode"], "ci");
+    assert_eq!(receipt["validate_note"], note);
+    assert_eq!(
+        receipt["validate_time"]["ended_at"],
+        field(&record, "ended-at")
+    );
+}
+
+fn assert_incomplete_ci_cannot_write_a_fix_pass(
+    w: &World,
+    dir: &Path,
+    write: &[&str],
+    extra: &[(&str, &str)],
+) {
+    for (file, replacement, expected) in [
+        ("cmd", None, "run-off-round"),
+        ("paths", None, "run-off-round"),
+        ("exit", None, "validate-disagrees"),
+        ("exit", Some("guard-exit=1\n"), "validate-disagrees"),
+        ("exit", Some("guard-exit=0\n"), "run-off-round"),
+    ] {
+        let path = dir.join(file);
+        let saved = dir.join("saved-input");
+        fs::rename(&path, &saved).unwrap();
+        if let Some(text) = replacement {
+            fs::write(&path, text).unwrap();
+        }
+        let out = w.run(write, extra);
+        fs::rename(saved, path).unwrap();
+        assert_eq!(refusal(&out), expected, "{file}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_ci_restack_skips_the_selector_preview() {
+    let w = World::new();
+    let base = w.head();
+    w.commit("source.rs");
+    let (path, replies, log) = ci_world(&w, "required");
+    let out = w.local(
+        &["--validate-mode", "ci", "--base", &base, "--restack"],
+        &[
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.as_str()),
+            ("GH_FAKE_LOG", log.as_str()),
+            ("GH_REPO", "o/r"),
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                "touch tmp/selector-ran; exit 1",
+            ),
+        ],
+    );
+    assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+    let record = read_record(&w, &directory(&out));
+    assert_eq!(field(&record, "validate-mode"), "ci");
+    assert_eq!(field(&record, "verdict"), "pending");
+    assert!(!w.worktree.join("tmp/selector-ran").exists());
 }
 
 #[test]
@@ -4569,14 +4728,8 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
     // `trivial` a trivial class; `queue` queue-only work; `branch-queue`
     // queue-only work on the branch whole and not in the round.
     for (requested, sel, world, fixture, want) in [
-        ("full", "all", "required", "", ("ci", "true", "", "pending")),
-        (
-            "full",
-            "subset",
-            "required",
-            "",
-            ("ci", "true", "", "pending"),
-        ),
+        ("full", "all", "required", "", ("ci", "", "", "pending")),
+        ("full", "subset", "required", "", ("ci", "", "", "pending")),
         (
             "full",
             "subset",
@@ -4584,13 +4737,7 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
             "",
             ("full", "", "context-unrequired", "pass"),
         ),
-        (
-            "range",
-            "subset",
-            "required",
-            "",
-            ("ci", "true", "", "pending"),
-        ),
+        ("range", "subset", "required", "", ("ci", "", "", "pending")),
         (
             "full",
             "all",
@@ -4633,7 +4780,7 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
             "",
             ("full", "", "selection-unread", "pass"),
         ),
-        ("full", "subset", "no-pr", "", ("ci", "true", "", "pending")),
+        ("full", "subset", "no-pr", "", ("ci", "", "", "pending")),
         (
             "ci",
             "unknown",
@@ -4824,29 +4971,17 @@ fn the_selectors_preview_reads_a_merge_group_admission() {
 }
 
 #[test]
-fn the_selectors_run_reads_the_admission_its_start_recorded() {
-    // An admitted round's scoped run reads the event its preview read; a
-    // pre-open whole selection's scoped run reads the fallback's cause.
-    for (world, file, sel, ci_request, want) in [
-        (
-            "queue-required",
-            "queue.rs",
-            "subset",
-            true,
-            "merge_group|admitted",
-        ),
-        ("pr-not-open", "source.rs", "all", false, "|pr-not-open"),
-    ] {
-        let (w, dir, _preview) = ci_reading_start(world, file, sel, ci_request);
-        let record = read_record(&w, &dir);
-        assert_eq!(field(&record, "scoped"), "true", "{world}: {record}");
-        let log = run_file(&dir, "log");
-        assert_eq!(
-            log.lines().find_map(|l| l.strip_prefix("ci=")),
-            Some(want),
-            "{world}: {log}"
-        );
-    }
+fn a_local_scoped_selector_reads_the_ci_fallback_its_start_recorded() {
+    let (w, dir, preview) = ci_reading_start("pr-not-open", "source.rs", "all", false);
+    let record = read_record(&w, &dir);
+    assert_eq!(field(&record, "scoped"), "true", "{record}");
+    let log = run_file(&dir, "log");
+    assert_eq!(preview, "|pr-not-open");
+    assert_eq!(
+        log.lines().find_map(|l| l.strip_prefix("ci=")),
+        Some("|pr-not-open"),
+        "{log}"
+    );
 }
 
 #[test]

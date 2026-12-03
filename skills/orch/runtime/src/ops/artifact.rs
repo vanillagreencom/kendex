@@ -936,15 +936,29 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
             }
         };
         stage.round_id = Some(r.id.round_id.clone());
+        // A standalone CI receipt needs the run's actual close. The
+        // released scoped selector can also close with no verdict.
+        let completed = stage.end.and(stage.outcome);
+        let Some(proof) = stage.proof.as_mut().filter(|p| match p.mode {
+            ValidateMode::Ci => match (r.validate.as_str(), run.verdict.as_str(), completed) {
+                ("pass", "pending", Some(StageOutcome::Pass)) => true,
+                (
+                    "no-verdict",
+                    "no-verdict",
+                    Some(StageOutcome::NoVerdict | StageOutcome::Stopped),
+                ) => !p.cmd.is_empty(),
+                _ => false,
+            },
+            ValidateMode::Full | ValidateMode::Range | ValidateMode::Docs => !p.cmd.is_empty(),
+        }) else {
+            return Err(refuse(
+                "run-off-round",
+                "the run carries no applicable validation proof",
+            ));
+        };
         if stage.end.is_none() && stage.outcome.is_some() {
             stage.end = Some(stage.start);
         }
-        let Some(proof) = stage.proof.as_mut().filter(|p| !p.cmd.is_empty()) else {
-            return Err(refuse(
-                "run-off-round",
-                "the run carries no declared command proof",
-            ));
-        };
         proof.tree = tree.clone();
         let run_base = r.validate_run_dir.is_some().then(|| proof.base.clone());
         if proof.base.is_empty() {

@@ -39,9 +39,10 @@ Start `.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKT
 
 Run the delegation's required verification commands and follow the Visual QA rule in [dev-implement.md § 5](../workflows/dev-implement.md#5-validate). Before choosing local verification commands, read the entry's startup output.
 
-- `validate-mode=ci local-checks=targeted-only` limits local verification to the fixture rows and must-fail controls the change needs, including delegated verification that fits that scope. Required CI runs the full lanes. The independent gates in this list still apply.
+- `validate-mode=ci local-checks=targeted-only` limits local suite execution to the fixture rows and must-fail controls the change needs, including delegated verification within that scope. These checks prove the round's changes and show that its regression tests catch the original defect. Required CI runs the declared suites on the published head. The other gates in this list still apply.
 - When resuming this round's own run without its startup output, read `.agents/skills/orch/scripts/orch-runtime validate entry --record --run-dir [RUN_DIR]`. Use the same targeted scope if the record says `validate-mode=ci`. If the read fails or the mode is missing or unrecognized, record a validation failure with its cause and stop before choosing verification commands.
-- Where the project sets `DEV_VALIDATE_SELECTION_CMD`, the entry previews selection and runs the selector scoped for an admitted CI run. The project owns what the selector runs, and a red scoped run is a failing `validate=` value like any other.
+- Where the project sets `DEV_VALIDATE_SELECTION_CMD`, the entry can preview selection for admission. After CI admission the entry completes without running local suites.
+- For `validate-mode=ci`, prove formatting, compilation and lint for the changed code before handing it to review. Credit each check the commit hook runs. The project names its existing commands for any checks the hook omits alongside its validation declaration. Run those commands once for the round. If a required command is missing or fails, record a validation failure and stop before handing the round to review.
 - A successful CI run records required CI as pending. The [accepted CI receipt route](../../orch/workflows/submit-pr.md#11-preflight) assigns downstream proof.
 
 ## Must-fail controls

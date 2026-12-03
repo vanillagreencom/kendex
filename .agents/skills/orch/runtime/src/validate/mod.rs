@@ -1242,9 +1242,6 @@ fn settle(
             scoped = true;
         }
     }
-    if mode == ValidateMode::Ci && !req.restack && settings.validate.selection_cmd.is_some() {
-        scoped = true;
-    }
     if scoped {
         cmd = settings.validate.selection_cmd.clone().unwrap_or_default();
         if class_base.is_empty() {
@@ -1354,15 +1351,15 @@ fn resolve(
             .map(|run_dir| Reused::PassRun { run_dir });
     }
     let at = env.iso();
-    let ran_nothing = match (&reused, mode, scoped) {
-        (None, ValidateMode::Ci, false) => Some(RanNothing {
+    let ran_nothing = match (&reused, mode) {
+        (None, ValidateMode::Ci) => Some(RanNothing {
             log: format!(
                 "runner=none class={} ci-event={ci_event}: required CI validates this change\n",
                 class.class
             ),
             sentinel: format!("guard-exit=0 at={at}\n"),
         }),
-        (Some(Reused::PassRun { run_dir }), _, _) => {
+        (Some(Reused::PassRun { run_dir }), _) => {
             let last = fs::read_to_string(Path::new(run_dir).join("log"))
                 .ok()
                 .and_then(|log| files::selection_line(&log).map(str::to_owned));
@@ -1378,8 +1375,7 @@ fn resolve(
                 sentinel: format!("guard-exit=0 at={at}\n"),
             })
         }
-        (None, ValidateMode::Full | ValidateMode::Range | ValidateMode::Docs, _)
-        | (None, ValidateMode::Ci, true) => None,
+        (None, ValidateMode::Full | ValidateMode::Range | ValidateMode::Docs) => None,
     };
     // A foreground command forks through the github skill's group-leader
     // prefix, which runs perl; a detached one needs neither.
