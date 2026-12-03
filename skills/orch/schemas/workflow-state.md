@@ -341,7 +341,7 @@ The writers:
 
 ### Lane records
 
-A first `launch-lane` appends the record `{item, tracker, repo, harness, window, account, host, kind, mail_root, surface, model, effort, class, class_reason, permission, session_id, session_since, launched_at, running_at, status, over_cap, allow_all, tier, tier_inputs, launch}`, with `status` `preparing`. `item` is the record's identity. [state.rs](../runtime/src/state.rs) `Lane` is the typed view; [`ops/lane.rs`](../runtime/src/ops/lane.rs) holds the writes.
+A first `launch-lane` appends the record `{item, tracker, repo, harness, window, account, host, kind, mail_root, surface, model, effort, class, class_reason, permission, session_id, session_since, phase_since, launched_at, running_at, status, over_cap, allow_all, tier, tier_inputs, launch}`, with `status` `preparing`. `item` is the record's identity. [state.rs](../runtime/src/state.rs) `Lane` is the typed view; [`ops/lane.rs`](../runtime/src/ops/lane.rs) holds the writes.
 
 `register --fleet` refuses the released statuses `closed`, `handed-off` and `canceled` with `released-lane-status`. The diagnostic names the fleet file, lane row, item and status. Set the named row's `status` to `done`, then retry registration.
 
@@ -360,6 +360,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `model`, `effort`, `permission`, `allow_all` | The launch line's model, effort word and permission word, each null where the line names none, and the Copilot allow-all grant. |
 | `class`, `class_reason`, `class_missed` | The model class the assignment runs at (`top`, `standard`, `light`, `fast`), its reason, and a retired attempt below `standard`. |
 | `session_id`, `session_since`, `launched_at`, `running_at` | The bound harness session; the UTC time the launch or relaunch started; the first launch's time; the time the lane read `running`. |
+| `phase_since` | The UTC start of the current phase. A launch over a `done` row starts a new phase. A same-phase relaunch keeps this field. When a legacy row has no phase date, a relaunch uses the prior session's start as the earliest proven date in the phase. |
 | `status` | `preparing`, `running`, `stopped`, `parked` or `done`. |
 | `restart_closed` | The intent id of the `restart-recovery` close that left the lane `stopped` with no successor launch. |
 | `unstarted` | `true` on a hosted record whose first launch's `create` the provider acknowledged, a launch that then failed before it asked for its harness's start. |
@@ -582,7 +583,8 @@ A lane runs `remove` at [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-th
 
 - A confined lane's call sets the item record's `closed_out_at` to the current UTC time (`YYYY-MM-DDThh:mm:ssZ`), the one close-out write its grants hold, then answers `state-remove: left cause=confined owner=overseer` and exits 0. It archives and removes nothing.
 - When `remove` unlinks the live item record, it first writes `items/[ITEM]/close-out.json` with the same `closed_out_at` field. It writes the receipt under the item lock after the other removals and before unlinking the record, even with archives disabled. A retry with no live record keeps the existing receipt and its timestamp.
-- Automatic merge-based close requires a merge and proof of close-out from the current attempt. While the worktree stands, the close accepts the live record's confined stamp or a receipt beside an absent record. Both the merge and the stamp must be at or after `session_since`, or `launched_at` when `session_since` is absent. A missing record without a current receipt can be a lane before its first state write.
+- Automatic merge-based close requires a merge at or after `session_since`, or `launched_at` where the record has no session date. While the worktree stands, close-out needs the live record's confined stamp, a receipt beside the absent record, or the legacy saved state copy for that PR and item in the lane's clone. A stamp or receipt must date from the current session.
+- An explicit `close-lane` with `"recover_close_out":true` verifies the named PR belongs to the lane and merged between `phase_since` and the replacement's `session_since`. It requires the replacement's own stamp or receipt. The confirmed cycle records the replacement's `session_since` in `recovered_merge_session`.
 - A stamp that cannot be written refuses, as any record write does.
 - The runtime's close runs the same close-out at a close that ends the item: a terminal tracker verdict, or a terminal close of a sandbox its provider does not list.
 - A park, a `keep-sandbox` close, or a close of an item still open keeps the files a relaunch resumes into.

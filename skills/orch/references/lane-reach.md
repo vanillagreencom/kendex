@@ -154,11 +154,12 @@ A full close supersedes a parked relaunch held at an unanswered `start`. A host 
 
 The close reads those grounds this way:
 
-- A merge stands where the record's `cycle` or the request's `delivery` names one.
+- For an automatic merge close, the record's `cycle` or the named `delivery` must date the merge at or after `session_since`. A record without `session_since` uses `launched_at`.
 - The work is over where its worktree is gone or the item's close-out ran.
-- An unconfined lane's close-out removes the item's state record.
-- A confined lane's stamps it `closed_out_at`, and the stamp counts where it is at or after the lane's current session began; the record then stays with the open item, and its post-merge boxes stay open for the verification pass.
-- A recorded merge alone is no proof: a lane relaunched on a merged item works on with its `cycle` and an earlier stamp kept.
+- An unconfined lane's close-out leaves a current `close-out.json` receipt beside the absent record. For an older writer, a saved state copy for the same item and current merged PR in the lane's own clone proves close-out when the live record is absent.
+- A confined lane's close-out stamps the live record with `closed_out_at`. The stamp must date from the current session. The record stays with the open item, and post-merge boxes stay open for the verification pass.
+- Each new phase clears the earlier delivery and starts a new `phase_since`. A same-phase relaunch keeps `phase_since` and starts a new `session_since`.
+- After a same-phase recovery relaunch, request a full close with `"recover_close_out":true` and the original pull request as `delivery`. The close verifies that the PR belongs to the lane and merged within the same phase before the replacement session. The replacement must supply its own close-out stamp or receipt.
 
 Before it acts on a named pull request delivery, the merged ground, or an item its tracker completed, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes.
 
@@ -179,7 +180,7 @@ The close stops a hosted lane's harness through its provider. An exited lane nee
 
 The close ends the harness, the detached turn its `wake` names and, on every mode but `keep-sandbox`, the validation runs of its local worktree. On the tracker's terminal verdict it archives and removes the item's files. It closes a hosted lane's sandbox, releases the window, releases or keeps the worktree, and moves the record. Nothing else is typed into the pane.
 
-A hosted full close with a landing recorded for the current attempt takes the provider's ordinary removal, including when the watch closes an exited lane. The provider's merged archive flag still requires the tracker to complete the item. A cycle from an earlier attempt cannot qualify that close.
+A hosted full close with a landing recorded for the current attempt or a proven same-phase recovery takes the provider's ordinary removal, including when the watch closes an exited lane with a current landing. The provider's merged archive flag still requires the tracker to complete the item.
 
 For other full closes of writing lanes recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` proves the retained tip reaches the origin default branch or publishes its item branch before releasing the disk. A push refusal keeps the disk and lane place. For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
 

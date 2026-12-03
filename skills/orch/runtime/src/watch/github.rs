@@ -673,6 +673,31 @@ fn merged_at(pull: &Pull, since: Option<u64>) -> Option<u64> {
     since.is_none_or(|floor| at >= floor).then_some(at)
 }
 
+/// Confirm a named recovery PR is this lane's own merge. The close also
+/// reads the timeline independently and uses the same merge time.
+pub(crate) fn recovery_merge(
+    project: &Path,
+    lane: &Lane,
+    repo: &str,
+    pr: u64,
+    merged: u64,
+) -> Result<bool> {
+    verify::validate_repo(repo)?;
+    let owner = repo.split('/').next().unwrap_or(repo);
+    let recorded_pr = recorded(lane)
+        .filter(|(recorded_repo, _)| recorded_repo.eq_ignore_ascii_case(repo))
+        .map(|(_, pr)| pr);
+    let gh = handle(Path::new("gh")).in_dir(project);
+    let path = format!("repos/{repo}/pulls/{pr}");
+    Ok(gh
+        .object::<Pull>("recovery-merge", &path)?
+        .is_some_and(|pull| {
+            pull.number == pr
+                && lane_own(&pull, &lane.item, owner, recorded_pr)
+                && merged_at(&pull, None) == Some(merged)
+        }))
+}
+
 // --- the reads ------------------------------------------------------------------------------
 
 /// A lane's part in the merged index: its own recorded pull request where

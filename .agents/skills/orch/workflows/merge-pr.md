@@ -630,7 +630,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Read its path, the reply's `result.path`, with `orch-runtime state path --item [STATE_KEY]` from `[MAIN_REPO_ROOT]`.
    - Create `[MAIN_REPO_ROOT]/tmp/cycle-state/` if needed.
    - Copy the record once to `[MAIN_REPO_ROOT]/tmp/cycle-state/workflow-state-pr-[PR_NUMBER].json`, named by the merged PR whatever `[STATE_KEY]` is.
-   - If an earlier close-out removed the record and the saved copy reads as a JSON object, keep the saved copy. The close-out is complete. Go to **The worktree**.
+   - If an earlier close-out removed the record, keep the saved copy for the cycle. For a standing worktree, [the close-out evidence rules](../references/lane-reach.md#how-a-running-lane-is-judged) determine whether close-out is complete. Go to **The worktree** once the required evidence stands.
    - Where neither reads as a JSON object, report the failure and keep the worktree.
 
    Close the item out before any worktree removal, whatever the item's tracker state: Done, Verifying, or In Review with a box still open.
@@ -675,7 +675,7 @@ For a start handoff at close-out, results or return, select the merged pull requ
 
 Bind `[ISSUE]` and `[STATE_KEY]` from the caller's `[ISSUE_ID]`. Use § 1's common-root read for `[MAIN_REPO_ROOT]` and § 4's worktree lookup for `[WORKTREE_PATH]`. Use § 3's state-path read for `[ITEM_DIR]` when presenting results. A failed context read takes § 7's unfinished close-out route.
 
-When resuming at results or return, establish close-out success from the confined stamp accepted by [lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged) or step 6's saved-record recovery. Run any remaining work of step 6 before presenting results. Use the handoff's existing facts for completed steps and report unread results as unread. Present § 6 only if it is still owed or the resumed close-out changes its result. Then run § 7 with the close-out outcome.
+When resuming at results or return, establish close-out success under [lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged). A replacement session completing its phase's earlier merge needs its own stamp or receipt. Run any remaining work of step 6 before presenting results. Use the handoff's existing facts for completed steps and report unread results as unread. Present § 6 only if it is still owed or the resumed close-out changes its result. Then run § 7 with the close-out outcome.
 
 ## 6. Present Results
 
