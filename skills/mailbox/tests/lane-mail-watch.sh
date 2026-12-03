@@ -458,11 +458,25 @@ RC=0
 lm watch --item KEN-9 --interval 1 >/dev/null 2>"$TMP_ROOT/err" || RC=$?
 assert_eq "$RC=$(head -n 1 "$TMP_ROOT/err")" "2=lane-mail: mailbox-missing=$LANE/tmp/lane-mail/KEN-9" \
   "a watch of a mailbox no launch created is refused rather than polling nothing"
+
+new_lane malformed-cursor
+send_directive 'This directive must stay unread.'
+if [ -s "$BOX/to-lane.jsonl" ]; then
+  pass "the malformed-cursor fixture contains unread mail"
+else
+  fail "the malformed-cursor fixture contains unread mail"
+fi
 printf 'two\n' >"$BOX/to-lane.cursor"
 RC=0
-lm watch --item KEN-1 --interval 1 >/dev/null 2>"$TMP_ROOT/err" || RC=$?
-assert_eq "$RC=$(head -n 1 "$TMP_ROOT/err")" "2=lane-mail: cursor-invalid=$BOX/to-lane.cursor" \
-  "a cursor that holds no count stops the watch rather than announcing from zero"
+# A watch that fell back to zero would announce the directive and exit under --once.
+lm watch --item KEN-1 --interval 1 --once >"$WATCH_OUT" 2>"$WATCH_ERR" || RC=$?
+printf 'malformed-cursor stderr (watch exit=%s):\n' "$RC"
+cat "$WATCH_ERR"
+assert_eq "$RC" "2" "the watch refuses a malformed cursor"
+# Bash job control can write before the watch's keyed diagnostic.
+assert_eq "$(grep -Fxc -- "lane-mail: cursor-invalid=$BOX/to-lane.cursor" "$WATCH_ERR" || :)" "1" \
+  "the watch emits the exact cursor-invalid diagnostic"
+assert_eq "$(announced)" "0" "the watch announces no unread mail from a malformed cursor"
 
 new_lane removed
 start_watch
