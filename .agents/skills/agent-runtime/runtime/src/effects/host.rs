@@ -1849,6 +1849,8 @@ fn adopt_on(
     let fleet = fleet_view(path)?;
     let overseer = fleet.overseer;
     let harness = Harness::named(&r.harness)?;
+    let request;
+    let mut r = r;
     let (identity, host, pane, same) = match host {
         AdoptHost::Tmux(confirmed) => {
             if !is_pane_id(&r.pane) {
@@ -1876,9 +1878,29 @@ fn adopt_on(
             (identity, read, r.pane.clone(), same)
         }
         AdoptHost::Herdr(terminal) => {
-            let binding = terminal.controller_candidate(|pid| {
+            let (binding, reported_cwd) = terminal.controller_candidate(|pid| {
                 selected_foreground(settings, harness, terminal.address.as_str(), pid)
             })?;
+            if r.cwd.is_none() {
+                let cwd = std::fs::read_link(format!("/proc/{}/cwd", binding.foreground.pid))
+                    .ok()
+                    .or(reported_cwd)
+                    .filter(|cwd| cwd.is_absolute() && cwd.is_dir())
+                    .filter(|_| {
+                        matches!(process::still_runs(&binding.foreground), Reading::Live(_))
+                    })
+                    .ok_or_else(|| {
+                        Error::refused(
+                            "hc-cwd-unreadable",
+                            &[("terminal", terminal.address.as_str())],
+                        )
+                    })?;
+                request = AdoptController {
+                    cwd: Some(cwd.display().to_string()),
+                    ..r.clone()
+                };
+                r = &request;
+            }
             herdr_adoption(overseer.as_ref(), binding)?
         }
         AdoptHost::Caller(binding) => herdr_adoption(overseer.as_ref(), binding)?,
@@ -2003,37 +2025,75 @@ fn selected_foreground(
     })
 }
 
-/// Read the engine terminal that serves this caller, for registration and
-/// the SessionStart and native-heal paths. Other processes cannot claim
-/// its native session by carrying the two terminal variables alone.
+pub enum CallerHost {
+    Tmux { server: host::Server, pane: String },
+    Herdr(host::HerdrAddress),
+}
+
+/// An explicit tmux pane belongs to the inner host even when the tmux
+/// server's environment carries the Herdr selector of its outer terminal.
+pub fn caller_host() -> Result<Option<CallerHost>> {
+    if let Some(pane) = caller_var("TMUX_PANE") {
+        if !is_pane_id(&pane) {
+            return Err(Error::refused("pane-invalid", &[("pane", &pane)]));
+        }
+        let server = host::server(&caller_socket()?)?;
+        if std::env::var_os("HC_TERMINAL_ID").is_none()
+            && std::env::var_os("HC_TERMINAL_SOCKET").is_none()
+        {
+            return Ok(Some(CallerHost::Tmux { server, pane }));
+        }
+        let serves = match host::pane_fields(&server, &pane) {
+            Reading::Live(fields) => crate::rows::served_by_here(fields.pid, &|_| false)
+                .map_err(|unread| Error::refused("pane-unreadable", &[("cause", unread.cause)]))?,
+            Reading::Gone => false,
+            Reading::Unreadable { cause } => {
+                return Err(Error::refused(
+                    "pane-unreadable",
+                    &[("pane", &pane), ("cause", cause)],
+                ));
+            }
+        };
+        if serves {
+            return Ok(Some(CallerHost::Tmux { server, pane }));
+        }
+    }
+    host::HerdrTerminal::caller_address().map(|address| address.map(CallerHost::Herdr))
+}
+
+/// Prove which Herdr foreground serves the caller. The terminal variables
+/// select a local terminal but do not prove the caller's process ancestry.
 pub fn herdr_caller(
     settings: &EngineSettings,
     known: Option<Harness>,
-) -> Result<Option<(Harness, host::HerdrController)>> {
-    let Some(terminal) = host::HerdrTerminal::caller()? else {
-        return Ok(None);
-    };
-    let pane = terminal.address.as_str();
+    address: host::HerdrAddress,
+    expected: Option<&host::HerdrController>,
+) -> Result<(Harness, host::HerdrController)> {
+    let pane = address.clone();
     let mut harness = known;
-    let binding = terminal.controller_candidate(|root| {
+    let binding = host::HerdrTerminal::caller_candidate(address, expected, |root| {
         let (selected, identity) = match known {
-            Some(harness) => (harness, selected_foreground(settings, harness, pane, root)?),
-            None => foreground_harness(settings, pane, root)?,
+            Some(harness) => (
+                harness,
+                selected_foreground(settings, harness, pane.as_str(), root)?,
+            ),
+            None => foreground_harness(settings, pane.as_str(), root)?,
         };
-        let binaries = settings.harness_binaries.get()?;
-        let served = crate::rows::served_by_here(identity.pid, &|name| {
-            Harness::ALL
-                .into_iter()
-                .any(|h| h.owns_process_of(binaries.get(&h).map(PathBuf::as_path), name))
-        })
-        .map_err(|unread| Error::refused("hc-caller-unreadable", &[("cause", unread.cause)]))?;
-        if !served {
-            return Err(Error::refused("hc-caller-unproved", &[]));
-        }
         harness = Some(selected);
         Ok(identity)
     })?;
-    Ok(harness.map(|harness| (harness, binding)))
+    let binaries = settings.harness_binaries.get()?;
+    let served = crate::rows::served_by_here(binding.foreground.pid, &|name| {
+        Harness::ALL
+            .into_iter()
+            .any(|h| h.owns_process_of(binaries.get(&h).map(PathBuf::as_path), name))
+    })
+    .map_err(|unread| Error::refused("hc-caller-unreadable", &[("cause", unread.cause)]))?;
+    if !served {
+        return Err(Error::refused("hc-caller-unproved", &[]));
+    }
+    let harness = harness.ok_or_else(|| Error::refused("hc-caller-harness-missing", &[]))?;
+    Ok((harness, binding))
 }
 
 /// The Claude home a record keeps with its mode; `None` where it keeps no
@@ -2549,24 +2609,20 @@ pub fn register_controller(
     root: &Path,
     locking: Locking,
 ) -> Result<(Value, Harness)> {
-    let herdr = herdr_caller(settings, None)?;
-    let (pane, tmux, resolved) = match herdr {
-        Some((harness, binding)) => (
-            binding.terminal.address.as_str().to_owned(),
-            None,
-            Some((harness, binding)),
-        ),
-        None => {
-            let pane = caller_var("TMUX_PANE")
-                .ok_or_else(|| Error::refused("tmux-missing", &[("var", "TMUX_PANE")]))?;
-            if !is_pane_id(&pane) {
-                return Err(Error::refused("pane-invalid", &[("pane", &pane)]));
-            }
-            let socket = caller_socket()?;
-            let server = host::server(&socket)?;
+    let (pane, tmux, resolved) = match caller_host()? {
+        Some(CallerHost::Herdr(address)) => {
+            let (harness, binding) = herdr_caller(settings, None, address, None)?;
+            (
+                binding.terminal.address.as_str().to_owned(),
+                None,
+                Some((harness, binding)),
+            )
+        }
+        Some(CallerHost::Tmux { server, pane }) => {
             let fields = pane_read(&server, &pane)?;
             (pane, Some((server, fields)), None)
         }
+        None => return Err(Error::refused("tmux-missing", &[("var", "TMUX_PANE")])),
     };
     let dir = root.join(crate::rows::OVERSEER_DIR);
     let rows = match (&tmux, &resolved) {

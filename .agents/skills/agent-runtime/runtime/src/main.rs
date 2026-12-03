@@ -162,7 +162,7 @@ enum Verb {
         /// pane's foreground is the harness, or the transport's client.
         #[arg(long, conflicts_with_all = ["file", "line", "no_paste", "force"])]
         key: Option<String>,
-        /// Deliver whatever the screen says; for a probe that knows better.
+        /// Bypass the screen check for a tmux probe.
         #[arg(long)]
         force: bool,
         /// The caller read the session's account with room after its reset:

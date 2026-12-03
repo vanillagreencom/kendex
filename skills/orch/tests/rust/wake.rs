@@ -33,7 +33,7 @@ use agent_runtime::process::Identity;
 use agent_runtime::settings::Roots;
 use orch_runtime::error::Error;
 use orch_runtime::mailbox::Mailbox;
-use orch_runtime::ops::wake::{HerdrWakeNative, WakeMark, WakeOutcome, WakeRecord, WakeTarget};
+use orch_runtime::ops::wake::{WakeMark, WakeOutcome, WakeRecord, WakeTarget};
 use orch_runtime::schedule::Duty;
 use orch_runtime::settings::{self, Flags as SettingsFlags, Settings};
 use orch_runtime::watch::wake::{self, OVERSEER_TARGET, UNREAD_KIND};
@@ -4324,9 +4324,7 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         panic!("{mark:?}")
     };
     assert_eq!(herdr.binding.terminal.address.as_str(), address);
-    let HerdrWakeNative::Lookup { lookup } = &herdr.native else {
-        panic!("{mark:?}")
-    };
+    let lookup = &herdr.lookup;
     assert_eq!(lookup.session_id, "lead-herdr");
     assert_eq!(lookup.home.as_deref(), Some(fleet.home.as_path()));
     assert_eq!(lookup.cwd, fleet.cwd);
@@ -4334,21 +4332,6 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         mark.outcome,
         Some(WakeOutcome::Delivered { turns_after: 1 })
     );
-    assert_eq!(fleet.turns("lead-herdr").len(), 1);
-
-    // A pre-upgrade receipt cannot establish the transcript coordinates.
-    // Preserve its at-most-once protection without reading it against this file.
-    let mut legacy: Value =
-        serde_json::from_slice(&std::fs::read(fleet.record_file()).unwrap()).unwrap();
-    let old = &mut legacy["marks"][OVERSEER_TARGET];
-    old["outcome"] = Value::Null;
-    let key = old["herdr"].as_object_mut().unwrap();
-    key.remove("lookup").unwrap();
-    key.insert("session_id".to_owned(), json!("lead-herdr"));
-    std::fs::write(fleet.record_file(), serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let held = run_once(&mut body, &baseline, &clock).unwrap();
-    assert!(held.failed.is_none(), "{:?}", held.failed);
-    assert_eq!(fleet.mark(OVERSEER_TARGET).unwrap().outcome, None);
     assert_eq!(fleet.turns("lead-herdr").len(), 1);
 
     // Restore the pre-answer mark from this run's accepted input.

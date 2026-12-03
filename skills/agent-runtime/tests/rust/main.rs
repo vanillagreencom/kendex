@@ -1196,8 +1196,6 @@ fn herdr_controller_adoption_checks_guard_label_identity_and_retries_after_inter
         "claude",
         "--home",
         home.to_str().unwrap(),
-        "--cwd",
-        root.to_str().unwrap(),
         "--session-id",
         "adopted",
     ];
@@ -1264,6 +1262,10 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
 
     let adopted = core.cli(&adopt, &record);
     assert_eq!(adopted["result"]["generation"], 1, "{adopted}");
+    assert_eq!(
+        read_record()["controller"]["cwd"],
+        serde_json::json!(root.canonicalize().unwrap())
+    );
     let binding = read_record()["controller"]["herdr"].clone();
     assert_eq!(binding["terminal"]["address"], address);
     assert_eq!(binding["original"]["pid"], detail()["pid"]);
@@ -1291,6 +1293,17 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
     };
     let delivered = deliver(&core, "guarded adoption turn");
     assert_eq!(delivered["result"]["delivery"], "confirmed", "{delivered}");
+
+    let without_session = core.cli(&adopt[..adopt.len() - 2], &record);
+    assert_eq!(
+        without_session["result"]["generation"], 1,
+        "{without_session}"
+    );
+    assert!(read_record()["controller"]["session_id"].is_null());
+    let unbound = deliver(&core, "unbound controller sentinel");
+    assert_eq!(unbound["result"]["cause"], "session-unbound", "{unbound}");
+    let rebound = core.cli(&adopt, &record);
+    assert_eq!(rebound["result"]["generation"], 1, "{rebound}");
 
     let second = PrivateHerdr::start();
     let other = second.engine(&[

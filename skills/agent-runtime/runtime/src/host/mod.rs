@@ -125,6 +125,7 @@ mod herdr {
     pub struct Foreground {
         pub pid: i32,
         pub name: String,
+        cwd: Option<PathBuf>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -230,7 +231,7 @@ mod herdr {
         /// Resolve the caller's address only on the socket Herdr handed
         /// to that terminal. An inherited selector for another core cannot
         /// make a terminal with a coincidentally equal address the caller.
-        pub fn caller() -> Result<Option<Self>> {
+        pub(crate) fn caller_address() -> Result<Option<Address>> {
             match (
                 std::env::var_os("HC_TERMINAL_ID"),
                 std::env::var_os("HC_TERMINAL_SOCKET"),
@@ -244,7 +245,7 @@ mod herdr {
                     let address = address
                         .into_string()
                         .map_err(|_| Error::refused("hc-address-invalid", &[]))?;
-                    Self::local(Address::try_from(address)?).map(Some)
+                    Address::try_from(address).map(Some)
                 }
                 _ => Err(Error::refused("hc-caller-unproved", &[])),
             }
@@ -253,23 +254,64 @@ mod herdr {
         pub(crate) fn controller_candidate(
             &self,
             foreground: impl FnOnce(u32) -> Result<Identity>,
-        ) -> Result<ControllerTerminal> {
+        ) -> Result<(ControllerTerminal, Option<PathBuf>)> {
             with_connection(Some(&self.core), |rpc, _| {
-                let detail = self.detail_on(rpc)?;
-                let pid = detail
-                    .pid
-                    .filter(|pid| detail.program(*pid) == Program::Live)
-                    .ok_or_else(|| Error::refused("hc-program-mismatch", &[]))?;
-                let original = live_identity(process::identity(pid), "hc-program-mismatch")?;
-                let foreground = foreground(pid)?;
-                let binding = ControllerTerminal {
-                    terminal: self.clone(),
-                    original,
-                    foreground,
-                };
-                binding.require_foreground(rpc)?;
-                Ok(binding)
+                self.candidate_on(rpc, foreground)
             })
+        }
+
+        fn candidate_on(
+            &self,
+            rpc: &mut Rpc,
+            foreground: impl FnOnce(u32) -> Result<Identity>,
+        ) -> Result<(ControllerTerminal, Option<PathBuf>)> {
+            let detail = self.detail_on(rpc)?;
+            let pid = detail
+                .pid
+                .filter(|pid| detail.program(*pid) == Program::Live)
+                .ok_or_else(|| Error::refused("hc-program-mismatch", &[]))?;
+            let original = live_identity(process::identity(pid), "hc-program-mismatch")?;
+            let foreground = foreground(pid)?;
+            let binding = ControllerTerminal {
+                terminal: self.clone(),
+                original,
+                foreground,
+            };
+            let detail = binding.require_foreground(rpc)?;
+            // Herdr's foreground report names the process group leader and
+            // its OS-resolved cwd (v0.1.21 foreground.rs). Use it only for
+            // the same process the local foreground check just proved.
+            let cwd = detail
+                .foreground
+                .filter(|row| u32::try_from(row.pid) == Ok(binding.foreground.pid))
+                .and_then(|row| row.cwd)
+                .filter(|cwd| cwd.is_absolute());
+            Ok((binding, cwd))
+        }
+
+        pub(crate) fn caller_candidate(
+            address: Address,
+            expected: Option<&ControllerTerminal>,
+            foreground: impl FnOnce(u32) -> Result<Identity>,
+        ) -> Result<ControllerTerminal> {
+            with_connection(
+                expected.map(|binding| &binding.terminal.core),
+                |rpc, core| {
+                    let terminal = Self { core, address };
+                    if let Some(binding) = expected {
+                        if binding.terminal != terminal {
+                            return Err(Error::refused("hc-caller-unproved", &[]));
+                        }
+                        let detail = binding.require_foreground(rpc)?;
+                        guarded_entry(rpc, &terminal.core)?;
+                        require_label(&detail)?;
+                        return Ok(binding.clone());
+                    }
+                    terminal
+                        .candidate_on(rpc, foreground)
+                        .map(|(binding, _)| binding)
+                },
+            )
         }
 
         /// Recover a live original program. A kept terminal's replacement

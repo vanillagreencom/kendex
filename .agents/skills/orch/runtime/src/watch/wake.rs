@@ -108,8 +108,7 @@ use crate::error::{Error, Result, WatchError};
 use crate::mailbox::{DATA_RULE, Mailbox};
 pub use crate::ops::wake::OVERSEER_TARGET;
 use crate::ops::wake::{
-    HerdrWake, HerdrWakeNative, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome,
-    WakeRecord, WakeTarget,
+    HerdrWake, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord, WakeTarget,
 };
 use crate::schedule::Duty;
 use crate::settings::Settings;
@@ -434,10 +433,7 @@ impl Target {
     fn stands_for(&self, mark: &WakeMark, unread: &str) -> bool {
         match &self.key {
             WakeTarget::Tmux { pane, server, .. } => mark.stands_for(unread, pane, *server),
-            WakeTarget::Herdr { herdr } => {
-                mark.unread == unread
-                    && matches!(&mark.target, WakeTarget::Herdr { herdr: prior } if herdr.covers(prior))
-            }
+            WakeTarget::Herdr { .. } => mark.unread == unread && self.key == mark.target,
         }
     }
 
@@ -769,9 +765,7 @@ fn overseer_target(
             herdr: HerdrWake {
                 binding,
                 generation: overseer.generation?,
-                native: HerdrWakeNative::Lookup {
-                    lookup: overseer.native_lookup()?,
-                },
+                lookup: overseer.native_lookup()?,
             },
         },
         None => WakeTarget::Tmux {
@@ -1627,9 +1621,6 @@ impl Wake {
         record: &mut WakeRecord,
         produced: &mut Produced,
     ) -> Result<()> {
-        if matches!(target.key, WakeTarget::Herdr { .. }) && mark.target != target.key {
-            return Ok(());
-        }
         let name = target.name.clone();
         let key = receipt.key;
         let resume = receipt.resume;
@@ -2405,9 +2396,7 @@ impl Wake {
                         key: "wake-binding-encode",
                         cause: error.to_string(),
                     })?;
-                let HerdrWakeNative::Lookup { lookup } = &herdr.native else {
-                    unreachable!("controller targets resolve their transcript lookup")
-                };
+                let lookup = &herdr.lookup;
                 let encoded_lookup =
                     serde_json::to_string(lookup).map_err(|error| Error::Artifact {
                         key: "wake-lookup-encode",

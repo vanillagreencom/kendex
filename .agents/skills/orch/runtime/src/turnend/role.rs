@@ -7,8 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use agent_runtime::controller::heal::{Heal, HerdrHeal};
+use agent_runtime::controller::heal::{self, Heal, HerdrHeal};
 use agent_runtime::controller::status::{self, CallerKey};
+use agent_runtime::effects::{self, CallerHost};
 use agent_runtime::host;
 use agent_runtime::journal::Env;
 use agent_runtime::record::{self, Locking};
@@ -46,6 +47,7 @@ pub(super) struct Role {
     /// `None` outside tmux, or where no pane is named or recovered.
     pub key: Option<Key>,
     pub herdr: Option<host::HerdrController>,
+    herdr_address: Option<host::HerdrAddress>,
     /// Why no key was made for the pane `TMUX_PANE` names: the server
     /// `$TMUX` names did not answer.
     pub unkeyed: Option<String>,
@@ -120,56 +122,68 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     if vars.managed_herdr.is_some() {
         return Ok(());
     }
-    if vars.herdr_terminal {
-        if turn.caller != Caller::Subagent {
-            let answer =
-                marks::marks_settings(turn, &lane.root, vars.private_env).and_then(|settings| {
-                    agent_runtime::effects::herdr_caller(
-                        &settings.engine,
-                        agent_runtime::Harness::parse(marks::harness_word(turn.harness)),
-                    )
-                    .map(|caller| caller.map(|(_, binding)| binding))
-                    .map_err(|error| error.to_string())
-                });
-            turn.role = Rc::new(match answer {
-                Ok(herdr) => Role {
-                    herdr,
-                    ..Role::default()
-                },
-                Err(cause) => Role {
-                    unkeyed: Some(cause),
-                    ..Role::default()
-                },
+    let caller = if vars.tmux_pane.is_some() || vars.herdr_terminal {
+        effects::caller_host()
+    } else {
+        Ok(None)
+    };
+    let herdr_address = match caller {
+        Ok(Some(CallerHost::Tmux { server, pane })) => {
+            turn.role = Rc::new(Role {
+                key: Some(Key {
+                    socket: server.socket,
+                    server: server.pid,
+                    start: server.start,
+                    pane,
+                }),
+                ..Role::default()
             });
+            return Ok(());
         }
-        return Ok(());
-    }
+        Ok(Some(CallerHost::Herdr(address))) if turn.caller != Caller::Subagent => Some(address),
+        Ok(Some(CallerHost::Herdr(_)) | None) => None,
+        Err(cause) => {
+            turn.role = Rc::new(Role {
+                unkeyed: Some(cause.to_string()),
+                ..Role::default()
+            });
+            return Ok(());
+        }
+    };
     let recovers = match &turn.arm {
         Some(Arm::Row { .. } | Arm::Stop | Arm::Deliver | Arm::Halt | Arm::Usage) => true,
         Some(Arm::Compact) => payload.trigger == "auto",
         _ => false,
     };
-    let key = match vars.tmux_pane.as_deref() {
-        Some(pane) => key_on(vars, pane),
-        None if vars.tmux_socket.is_some() && recovers && turn.caller != Caller::Subagent => {
-            match recovered(turn, vars, lane, payload) {
-                Ok(key) => Some(key),
-                Err(cause) => return unjudged(turn, vars, lane, payload, &cause),
-            }
+    let key = if herdr_address.is_none()
+        && vars.tmux_socket.is_some()
+        && recovers
+        && turn.caller != Caller::Subagent
+    {
+        match recovered(turn, vars, lane, payload) {
+            Ok(key) => Some(key),
+            Err(cause) => return unjudged(turn, vars, lane, payload, &cause),
         }
-        None => None,
+    } else {
+        None
     };
-    // A named pane on a socket that is set keys nothing only where its
-    // server did not answer.
-    let unkeyed = match (&key, vars.tmux_pane.as_deref(), &vars.tmux_socket) {
-        (None, Some(pane), Some(_)) => Some(format!("pane=unkeyed tmux_pane={pane}")),
-        _ => None,
-    };
-    turn.role = Rc::new(Role {
+    let mut role = Role {
         key,
-        unkeyed,
         ..Role::default()
-    });
+    };
+    if role.key.is_none() {
+        if let (Some(Arm::Row { .. }), Some(address)) = (&turn.arm, &herdr_address) {
+            let answer = marks::marks_settings(turn, &lane.root, vars.private_env)
+                .and_then(|settings| prove_herdr(turn, &settings, address.clone(), None));
+            match answer {
+                Ok(binding) => role.herdr = Some(binding),
+                Err(cause) => role.unkeyed = Some(cause),
+            }
+        } else {
+            role.herdr_address = herdr_address;
+        }
+    }
+    turn.role = Rc::new(role);
     Ok(())
 }
 
@@ -317,9 +331,10 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
     if lane.item.is_some() || turn.caller == Caller::Subagent {
         return;
     }
-    if let Some(binding) = turn.role.herdr.clone() {
-        if !payload.session.is_empty()
-            && let Err(cause) = heal_herdr(turn, vars, lane, payload, binding)
+    if let Some(address) = turn.role.herdr_address.clone() {
+        // A halt cannot read the overseer mailbox or write a session row.
+        if !matches!(turn.arm, Some(Arm::Halt))
+            && let Err(cause) = read_herdr(turn, vars, lane, payload, address)
         {
             turn.note(&Said::ControllerUnjudged("herdr"), &cause);
         }
@@ -352,57 +367,79 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
         kind,
         binding,
         herdr: None,
+        herdr_address: None,
     });
 }
 
-fn heal_herdr(
+fn prove_herdr(
+    turn: &Turn,
+    settings: &Settings,
+    address: host::HerdrAddress,
+    expected: Option<&host::HerdrController>,
+) -> Result<host::HerdrController, String> {
+    let harness = agent_runtime::Harness::parse(marks::harness_word(turn.harness));
+    effects::herdr_caller(&settings.engine, harness, address, expected)
+        .map(|(_, binding)| binding)
+        .map_err(|error| error.to_string())
+}
+
+fn read_herdr(
     turn: &mut Turn,
     vars: &Vars,
     lane: &Lane,
     payload: &Payload,
-    terminal: host::HerdrController,
+    address: host::HerdrAddress,
 ) -> Result<(), String> {
     let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
     let fleet = record::fleet_path(&settings.state_dir);
-    let binding = match agent_runtime::effects::fleet_view(&fleet) {
-        Ok(view) => view.overseer,
-        Err(agent_runtime::Error::RecordMissing { .. }) => return Ok(()),
-        Err(error) => return Err(error.to_string()),
-    };
-    let Some(overseer) = binding else {
-        return Ok(());
-    };
-    if overseer
-        .herdr()
-        .map_err(|error| error.to_string())?
-        .as_ref()
-        != Some(&terminal)
-    {
-        return Ok(());
-    }
-    if !terminal.live().map_err(|error| error.to_string())? {
-        return Ok(());
-    }
+    let recorded = status::herdr_record(&fleet).map_err(|error| error.to_string())?;
+    let harness = marks::harness_word(turn.harness);
     let home = caller_home(turn.harness, vars);
-    if overseer.session_id.as_ref() == Some(&payload.session)
-        && overseer
-            .extra
-            .get("home")
-            .and_then(Value::as_str)
-            .is_some_and(|word| !word.is_empty())
-    {
-        return Ok(());
-    }
-    let write = Write::HealHerdr(HerdrHeal {
-        terminal,
-        harness: marks::harness_word(turn.harness).to_owned(),
-        home,
-        session: payload.session.clone(),
+    let bound = recorded.filter(|(member, binding)| {
+        binding.terminal.address == address
+            && heal::native_match(member, harness, &home, &payload.session)
     });
-    let env = Env::system().map_err(|error| error.to_string())?;
-    store::run_write(&fleet, Locking::FLOCK, &settings.store, &env, &write)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    let Some((mut member, expected)) = bound else {
+        if matches!(turn.arm, Some(Arm::Stop)) {
+            let binding = prove_herdr(turn, &settings, address, None)?;
+            turn.role = Rc::new(Role {
+                herdr: Some(binding),
+                ..Role::default()
+            });
+        }
+        return Ok(());
+    };
+    let needs_heal = member["session_id"].as_str().is_none_or(str::is_empty)
+        || member["home"].as_str().is_none_or(str::is_empty) && !home.is_empty();
+    let binding = prove_herdr(turn, &settings, address, Some(&expected))?;
+    if needs_heal {
+        let write = Write::HealHerdr(HerdrHeal {
+            terminal: binding.clone(),
+            harness: harness.to_owned(),
+            home: home.clone(),
+            session: payload.session.clone(),
+        });
+        let env = Env::system().map_err(|error| error.to_string())?;
+        let healed = store::run_write(&fleet, Locking::FLOCK, &settings.store, &env, &write)
+            .map_err(|error| error.to_string())?;
+        member = healed["controller"].clone();
+    }
+    let home = member["home"]
+        .as_str()
+        .filter(|word| !word.is_empty())
+        .map_or(home, str::to_owned);
+    turn.role = Rc::new(Role {
+        // Herdr uses the binding's mailbox and wake duties while succession
+        // and model-switch handling still require a tmux role.
+        binding: Binding::Bound(Controller {
+            fleet,
+            recorded: member,
+            home,
+        }),
+        herdr: Some(binding),
+        ..Role::default()
+    });
+    Ok(())
 }
 
 /// Whether the bound controller is the Jarvis seat, read at a turn end or a

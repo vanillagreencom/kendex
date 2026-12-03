@@ -68,6 +68,7 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 
 - For Codex, `plan` is the plan name reported by Codex and `available_full_resets` is the number of saved resets for its usage limits. Each field is `null` when the usage data omits it.
 - For Claude, `extra_usage` reports the monthly spending allowance separately from cloud `credits`. It is `null` when the usage data omits it. The object carries `is_enabled`, `monthly_limit`, `used_credits`, `utilization` as a percentage, `currency` and `decimal_places`. The amounts use the currency scale reported by Claude. Missing members are `null`.
+- For Copilot, `credits_used` reports the response's raw monthly consumption and `credits.granted` reports the monthly entitlement. `credits.token_based_billing` gives the reported billing flag. `credits.unit` is `AIC` for token-based billing, `requests` for request-based billing, or `null` when the response gives no readable billing flag. Readable counts remain available when the response omits `remaining`. For unlimited quota, `credits.unlimited` is `true`.
 
 ## Setup
 
@@ -92,13 +93,15 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 - A hand-over's, an orch local lane's or `agent-runtime launch`'s launch on a declared account exports the file's text as `CLAUDE_CODE_OAUTH_TOKEN`. An orch cloud session exports no file and signs in by its account's stored login.
 - A launch on a named Claude account, a Pi `pi-claude/` seat among them, clears the Claude credentials its window inherits, so it signs in as that account alone.
 - A hand-over's, an orch local lane's or `agent-runtime launch`'s launch on an account holding no sign-in refuses `successor-not-signed-in` before any window opens.
-- Declare `AGENT_RUNTIME_ACCOUNT_TOKEN_FILES` in `kendex.settings.toml` `[env]`, `.env.local` or the tmux server's environment, which every new session inherits.
+- Declare `AGENT_RUNTIME_ACCOUNT_TOKEN_FILES` in `kendex.settings.toml` `[env]` or `.env.local` for Herdr launches. Tmux sessions also inherit the tmux server's environment and can take the mapping from there.
 
 ### Herdr host setup
 
 Set `AGENT_RUNTIME_HOST=hc` for standalone launches and run Herdr 0.1.21 or later. Configure the core's `shell` list with the guarded entry installed by [Fleet provisioning](https://linear.app/vanillagreen/issue/FLT-1889) or [owner provisioning](https://linear.app/vanillagreen/issue/BRAD-362).
 
 Keep that entry in the core's configuration while its managed terminals may recover, including through Herdr updates and rollbacks.
+
+For a confined first start, put the effective core socket in a dedicated directory owned by the core's user with mode `0700`. Keep only sockets in that directory. The worker hides the directory after mounting its grants, so a remapped seat grant must leave it outside the worker's view.
 
 - A managed launch sets `AGENT_RUNTIME_MANAGED`. Any set value identifies a managed terminal. The entry removes the mark before it runs the harness.
 - On first start the configured words are followed by `--first-start --` and the launch arguments. On recovery the core runs the configured words alone. The guard holds a recovered managed terminal without opening a shell.

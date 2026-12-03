@@ -129,9 +129,7 @@ fn adopt_controller(
             }
         }
         record_home_mode(record, home_mode);
-        if r.session_id.is_some() || matches!(read.host, AdoptionHostRead::Tmux { .. }) {
-            record::set(record, "session_id", json!(r.session_id));
-        }
+        record::set(record, "session_id", json!(r.session_id));
         for (key, value) in adopted_posture(path, r)? {
             record::set(record, key, value);
         }

@@ -2817,11 +2817,15 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
                 .args(args)
                 .env("HOME", &self.root)
                 .env("XDG_CONFIG_HOME", self.root.join("config"))
+                .env("XDG_DATA_HOME", self.root.join("data"))
+                .env("XDG_CACHE_HOME", self.root.join("cache"))
                 .env("XDG_STATE_HOME", self.root.join("state"))
                 .env("XDG_RUNTIME_DIR", &self.root)
                 .env("HC_SOCKET", self.root.join("hc.sock"))
                 .env_remove("HC_TERMINAL_ID")
                 .env_remove("HC_TERMINAL_SOCKET")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
                 .output()
                 .unwrap()
         }
@@ -2868,6 +2872,58 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         let registration = project.join("registration.json");
         let fleet = project.join("workflow-state-oversee.json");
         let gate = project.join("run-heal");
+        let turn_reply = project.join("turn-stderr");
+        let finished = project.join("turn-finished");
+        let halt_connects = project.join("halt-connects");
+        let deliver_connects = project.join("deliver-connects");
+        let tools = project.join("herdr-hook-tools");
+        std::fs::create_dir(&tools).unwrap();
+        let hc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join("hc"))
+            .find(|path| path.is_file())
+            .unwrap();
+        write_executable(
+            &tools.join("hc"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = connect ]; then printf 'connect\\n' >>\"$FIXTURE_CONNECTS\"; fi\nexec '{}' \"$@\"\n",
+                hc.display(),
+            ),
+        );
+        let mail = project.join("mail-fixture");
+        let mail_seen = project.join("mail-peeked");
+        write_executable(
+            &mail,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = inbox ] || exit 1\nprintf '%s\\n' \"$*\" > '{}'\nprintf 'count=0 first=none\\n'\n",
+                mail_seen.display()
+            ),
+        );
+        std::fs::write(dir.join("to-lane.jsonl"), "").unwrap();
+        let watch = start_row_first.then(Owned::sleep);
+        if let Some(watch) = &watch {
+            use orch_runtime::watch::claim;
+            let paths = claim::Paths::of(&fleet).unwrap();
+            let agent_runtime::reading::Reading::Live(identity) =
+                agent_runtime::process::identity(watch.pid())
+            else {
+                panic!("watch fixture did not start");
+            };
+            assert_eq!(
+                claim::write(
+                    &paths,
+                    &claim::Record {
+                        identity: &identity,
+                        pane: "",
+                        origin: "fixture",
+                        script: "fixture",
+                        cwd: project.to_str().unwrap(),
+                        cleanup: None,
+                    }
+                )
+                .unwrap(),
+                claim::Written::Claimed
+            );
+        }
         let hook_payload = project.join("hook.json");
         std::fs::write(
             &hook_payload,
@@ -2904,7 +2960,7 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         let orch = binary();
         let shell = |path: &Path| format!("'{}'", path.display());
         let script = format!(
-            "#!/bin/bash\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload}\nexec sleep 30\n",
+            "#!/bin/bash\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload} 2>{turn_reply}\nprobe() {{ : >\"$2\"; PATH={tools}:\"$PATH\" FIXTURE_CONNECTS=\"$2\" {orch} turn-end --hook-dir {hook_dir} \"$1\" <{payload}; }}\nprobe halt {halt_connects}\nprobe deliver {deliver_connects}\n: >{finished}\nexec sleep 30\n",
             project = shell(&project),
             home = shell(&project.join("home")),
             harness = shell(&harness),
@@ -2914,6 +2970,12 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
             first = if start_row_first { "row" } else { ":" },
             registration = shell(&registration),
             gate = shell(&gate),
+            mail = shell(&mail),
+            turn_reply = shell(&turn_reply),
+            finished = shell(&finished),
+            tools = shell(&tools),
+            halt_connects = shell(&halt_connects),
+            deliver_connects = shell(&deliver_connects),
         );
         write_executable(&harness, &script);
         let out = core.run(&[
@@ -2961,6 +3023,28 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         }
         assert_eq!(controller()["herdr"], before["herdr"]);
         assert_eq!(controller()["generation"], before["generation"]);
+        wait_until("the first turn end finished", secs(10), || {
+            finished.is_file()
+        });
+        let connects = |path: &Path| std::fs::read_to_string(path).unwrap().lines().count();
+        assert_eq!(
+            (connects(&halt_connects), connects(&deliver_connects)),
+            (0, 1)
+        );
+        if watch.is_some() {
+            assert!(!mail_seen.exists());
+            assert!(
+                std::fs::read_to_string(&turn_reply)
+                    .unwrap()
+                    .contains("wake=unarmed")
+            );
+        } else {
+            assert!(
+                std::fs::read_to_string(&mail_seen)
+                    .unwrap()
+                    .contains("--peek")
+            );
+        }
 
         let socket = core.root.join("hc.sock");
         let config = core.root.join("config");
@@ -3253,16 +3337,31 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     place_built_runtime(&cache);
     std::fs::create_dir_all(checkout.join("tmp/lane-mail/overseer")).unwrap();
     let home = checkout.join("pane-home");
+    let registration = checkout.join("nested-registration.json");
+    let nested_hook = checkout.join("register-from-pane");
+    std::fs::write(
+        &nested_hook,
+        format!(
+        "#!/bin/sh\nbash '{}' \"$@\" || exit\nPATH='{}':\"$PATH\" '{}' register --fleet > '{}'\n",
+            hook.display(),
+            runner.tools.as_ref().unwrap().display(),
+            binary().display(),
+            registration.display(),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&nested_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let pane = server.open_window(
         "jarvis",
         checkout,
         &format!(
-            "exec env CLAUDE_CONFIG_DIR={} CLAUDE_PROJECT_DIR={} AGENT_RUNTIME_CACHE={} ORCH_STATE_DIR={} STUB_SESSION_START={} {}",
+            "exec env HC_TERMINAL_ID=t1 HC_TERMINAL_SOCKET=/dev/null/outer-herdr.sock CLAUDE_CONFIG_DIR={} CLAUDE_PROJECT_DIR={} AGENT_RUNTIME_CACHE={} ORCH_STATE_DIR={} STUB_SESSION_START={} {}",
             home.display(),
             checkout.display(),
             cache.display(),
             checkout.display(),
-            hook.display(),
+            nested_hook.display(),
             stub("stub-start-row").display()
         ),
     );
@@ -3284,9 +3383,11 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
         "{row}"
     );
 
-    let out = register(&runner, &pane, &[], &[]);
-    let answer = reply(&out);
-    assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
+    let answer = wait_reply(&registration, Duration::from_secs(10), || {
+        String::from_utf8_lossy(&tmux(&server.socket, &["capture-pane", "-p", "-t", &pane]).stdout)
+            .into_owned()
+    });
+    assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["result"]["notices"], json!([]), "{answer}");
     let record = runner.fleet()["controller"].clone();
     assert_eq!(record["session_rows"], rows.display().to_string());

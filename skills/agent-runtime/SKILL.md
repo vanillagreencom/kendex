@@ -58,7 +58,7 @@ This package owns launch, account selection under the caller's policy, session i
   - For `deliver` without `--transport`, run `deliver --no-paste` with the same text and the reply's `turns_before` as `--turns-before`.
   - A `deliver --transport` paste answers `pasted`, and nothing on this machine confirms it.
   - Confirm a `--transport` paste's turn on the remote side before you paste again.
-- `deliver --force` is for a probe that knows better, never for a workflow.
+- Use `deliver --force` only for a tmux probe. Workflows use the screen check.
 - Stop a session with `stop`, by its recorded identity.
 - Never stop a session by process name or by a pid alone.
 - The launch intent:

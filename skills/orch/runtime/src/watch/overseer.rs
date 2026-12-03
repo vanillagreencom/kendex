@@ -1478,15 +1478,10 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
                 None,
             );
         }
-        let verdict = match overseer.herdr() {
-            Ok(Some(binding)) => Some(match binding.live() {
-                Ok(true) => Verdict::Live,
-                Ok(false) => Verdict::Exited {
-                    source: Source::Pane,
-                },
-                Err(error) => Verdict::Unreadable {
-                    cause: error.key().to_owned(),
-                },
+        let verdict = match agent_runtime::controller::status::observe_herdr(overseer) {
+            Ok(Some(true)) => Some(Verdict::Live),
+            Ok(Some(false)) => Some(Verdict::Exited {
+                source: Source::Pane,
             }),
             Ok(None) => None,
             Err(error) => Some(Verdict::Unreadable {
