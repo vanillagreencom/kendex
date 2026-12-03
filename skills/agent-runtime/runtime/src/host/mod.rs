@@ -636,12 +636,18 @@ fn lead_group(command: &mut Command) {
 // Reserved for groups owned by a timed call or a recorded job.
 const TIMED_GROUP: &str = "KENDEX_HOST_TIMED_GROUP";
 const RECORDED_SESSION: &str = "recorded-session";
+const GUARDED_GROUP: &str = "guarded";
+
+enum InheritedGroup {
+    Borrowed(libc::pid_t),
+    Guarded,
+}
 
 #[allow(
     unsafe_code,
     reason = "read the kernel's process-group and parent identities"
 )]
-fn inherited_timed_group(marker: &OsStr) -> Option<libc::pid_t> {
+fn inherited_timed_group(marker: &OsStr) -> Option<InheritedGroup> {
     let marker = marker.to_str()?;
     // SAFETY: Both functions read kernel process metadata with no pointer
     // arguments or caller-owned state and are thread-safe.
@@ -650,16 +656,21 @@ fn inherited_timed_group(marker: &OsStr) -> Option<libc::pid_t> {
         return None;
     }
     if marker == RECORDED_SESSION {
-        return leads_session().then_some(group);
+        return leads_session().then_some(InheritedGroup::Borrowed(group));
     }
     let (kind, pid) = marker.split_once(':')?;
     let pid = pid.parse::<libc::pid_t>().ok()?;
     match kind {
         // The explicit launcher knows its own PID before spawning, and
         // the newly isolated child leads the group after exec.
-        "parent" if pid == parent && group as u32 == std::process::id() => Some(group),
+        "parent" if pid == parent && group as u32 == std::process::id() => {
+            Some(InheritedGroup::Borrowed(group))
+        }
         // Default children may also invoke the host runner, in the same group.
-        "group" if pid == group => Some(group),
+        "group" if pid == group => Some(InheritedGroup::Borrowed(group)),
+        // A nested runtime owns its own deadline. Its lifelines close
+        // when the enclosing guard stops it.
+        GUARDED_GROUP if pid == group => Some(InheritedGroup::Guarded),
         _ => None,
     }
 }
@@ -672,9 +683,9 @@ fn leads_session() -> bool {
     session > 1 && session as u32 == std::process::id()
 }
 
-/// A default call in an unmarked session can outlive either deadline.
-/// Keep its group separate for the local timeout and let the guard stop it
-/// if the launching runtime dies. The writer drops before the child is reaped.
+/// Each guarded call owns its timeout. Its guard stops the group if its
+/// launcher dies, closing any nested runtime's lifelines in turn.
+/// The writer drops before the child is reaped.
 struct GroupGuard {
     writer: File,
     leader: Detached,
@@ -847,12 +858,15 @@ fn spawn(
     } else {
         std::env::var_os(TIMED_GROUP)
     };
-    let inherited_group = marker.as_deref().and_then(inherited_timed_group);
-    let guard = if !own_group && marker.is_none() && leads_session() {
-        Some(GroupGuard::start().map_err(Failed::GroupGuard)?)
-    } else {
-        None
+    let (inherited_group, guarded) = match marker.as_deref().and_then(inherited_timed_group) {
+        Some(InheritedGroup::Borrowed(group)) => (Some(group), false),
+        Some(InheritedGroup::Guarded) => (None, true),
+        None => (None, !own_group && marker.is_none() && leads_session()),
     };
+    let guard = guarded
+        .then(GroupGuard::start)
+        .transpose()
+        .map_err(Failed::GroupGuard)?;
     let guarded_group = guard.as_ref().map(GroupGuard::pid);
     if let Some(guard) = &guard {
         guard.join(&mut command);
@@ -865,10 +879,17 @@ fn spawn(
     for (name, value) in place.env {
         command.env(name, value);
     }
-    if own_group {
-        command.env(TIMED_GROUP, format!("parent:{}", std::process::id()));
-    } else if let Some(group) = inherited_group.or(guarded_group).filter(|_| !alone) {
-        command.env(TIMED_GROUP, format!("group:{group}"));
+    let child_marker = if own_group {
+        Some(format!("parent:{}", std::process::id()))
+    } else if alone {
+        None
+    } else if let Some(group) = guarded_group {
+        Some(format!("{GUARDED_GROUP}:{group}"))
+    } else {
+        inherited_group.map(|group| format!("group:{group}"))
+    };
+    if let Some(marker) = child_marker {
+        command.env(TIMED_GROUP, marker);
     } else {
         command.env_remove(TIMED_GROUP);
     }
@@ -1495,15 +1516,8 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
         }
     }
 
-    #[test]
-    fn an_inner_deadline_stops_host_grandchildren_in_an_outside_session() {
-        let mut runtime = outside_session(&mut Command::new(std::env::current_exe().unwrap()))
-            .args([
-                "--exact",
-                "host::tests::a_default_timeout_ends_the_child_and_grandchild",
-                "host::tests::a_placed_run_enters_its_cwd_and_adds_to_the_inherited_environment",
-                "host::tests::a_failed_spawn_counts_nothing_and_keeps_the_error_kind",
-            ])
+    fn outside_fixture_output(command: &mut Command) -> Output {
+        let mut runtime = outside_session(command)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1517,7 +1531,41 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let output = runtime.wait_with_output().unwrap();
+        runtime.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn an_inner_deadline_stops_host_grandchildren_in_an_outside_session() {
+        let output = outside_fixture_output(Command::new(std::env::current_exe().unwrap()).args([
+            "--exact",
+            "host::tests::a_default_timeout_ends_the_child_and_grandchild",
+            "host::tests::a_placed_run_enters_its_cwd_and_adds_to_the_inherited_environment",
+            "host::tests::a_failed_spawn_counts_nothing_and_keeps_the_error_kind",
+        ]));
+        assert!(output.status.success(), "{}", stdout_text(&output));
+    }
+
+    #[test]
+    fn a_nested_runtime_ends_its_own_timed_group_in_an_outside_session() {
+        const FIXTURE: &str = "KENDEX_TEST_OUTSIDE_NESTED_DEADLINE";
+        const CASE: &str =
+            "host::tests::a_nested_runtime_ends_its_own_timed_group_in_an_outside_session";
+        let exe = std::env::current_exe().unwrap();
+        let output = if std::env::var_os(FIXTURE).is_some() {
+            run(
+                "agent-runtime",
+                &exe,
+                "nested-runtime",
+                &[
+                    "--exact",
+                    "host::tests::a_default_timeout_ends_the_child_and_grandchild",
+                ],
+                BOUND,
+            )
+            .unwrap()
+        } else {
+            outside_fixture_output(Command::new(&exe).args(["--exact", CASE]).env(FIXTURE, "1"))
+        };
         assert!(output.status.success(), "{}", stdout_text(&output));
     }
 
@@ -1534,7 +1582,8 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
         const CASE: &str = "host::tests::an_outside_session_deadline_stops_default_host_children";
         let exe = std::env::current_exe().unwrap();
         if let Some(socket) = std::env::var_os(SOCKET) {
-            if let Some(role) = std::env::var_os(HELPER) {
+            let role = std::env::var(HELPER).unwrap();
+            if matches!(role.as_str(), "child" | "grandchild") {
                 let grandchild = (role == "child").then(|| {
                     Command::new(&exe)
                         .args(["--exact", CASE])
@@ -1552,6 +1601,11 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
                 }
                 return;
             }
+            let helper = match role.as_str() {
+                "direct" | "nested-runtime" => "child",
+                "nested" => "nested-runtime",
+                _ => panic!("unexpected fixture role {role}"),
+            };
             run_tagged_in(
                 "outside-deadline",
                 "agent-runtime",
@@ -1560,7 +1614,7 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
                 &["--exact", CASE],
                 Place {
                     cwd: None,
-                    env: &[(HELPER, OsStr::new("child"))],
+                    env: &[(HELPER, OsStr::new(helper))],
                 },
                 BOUND * 3,
             )
@@ -1569,45 +1623,51 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("ready");
-        let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut runtime = outside_session(&mut Command::new(exe))
-            .args(["--exact", CASE])
-            .env(SOCKET, &socket)
-            .env_remove(HELPER)
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + BOUND;
-        let accept = || loop {
-            match listener.accept() {
-                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                answer => break answer.map(|(stream, _)| stream),
-            }
-        };
-        let ready = accept().and_then(|child| Ok([child, accept()?]));
-
-        let group = libc::pid_t::try_from(runtime.id()).unwrap();
-        // SAFETY: setsid left the child leading this group and its unreaped
-        // PID reserves the group ID. kill takes only initialized scalars,
-        // has no caller-owned memory, and is thread-safe.
-        let stopped = unsafe { libc::kill(-group, libc::SIGKILL) };
-        let status = runtime.wait().unwrap();
-        assert_eq!(stopped, 0, "outside caller could not stop its group");
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
-        for mut helper in ready.expect("host descendants did not connect before the deadline") {
-            helper.set_nonblocking(false).unwrap();
-            helper
-                .set_read_timeout(Some(Duration::from_secs(1)))
+        for role in ["direct", "nested"] {
+            let socket = dir.path().join(role);
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut runtime = outside_session(&mut Command::new(&exe))
+                .args(["--exact", CASE])
+                .env(SOCKET, &socket)
+                .env(HELPER, role)
+                .spawn()
                 .unwrap();
+            let deadline = Instant::now() + BOUND;
+            let accept = || loop {
+                match listener.accept() {
+                    Err(err)
+                        if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    answer => break answer.map(|(stream, _)| stream),
+                }
+            };
+            let ready = accept().and_then(|child| Ok([child, accept()?]));
+
+            let group = libc::pid_t::try_from(runtime.id()).unwrap();
+            // SAFETY: setsid left the child leading this group and its unreaped
+            // PID reserves the group ID. kill takes only initialized scalars,
+            // has no caller-owned memory, and is thread-safe.
+            let stopped = unsafe { libc::kill(-group, libc::SIGKILL) };
+            let status = runtime.wait().unwrap();
             assert_eq!(
-                helper
-                    .read(&mut [0])
-                    .expect("a host descendant survived the caller's group stop"),
-                0
+                stopped, 0,
+                "{role}: outside caller could not stop its group"
             );
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{role}");
+            for mut helper in ready.expect("host descendants did not connect before the deadline") {
+                helper.set_nonblocking(false).unwrap();
+                helper
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let read = helper.read(&mut [0]);
+                assert!(
+                    matches!(read, Ok(0)),
+                    "{role}: descendant still alive: {read:?}"
+                );
+            }
         }
     }
 
