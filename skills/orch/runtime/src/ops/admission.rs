@@ -28,7 +28,8 @@
 //! touched set is its record's, else its item's Location paths read now;
 //! a holder whose set cannot be read blocks `holder-unreadable
 //! read=touched`. `changelog.d/` paths never count, and a path the request
-//! names in scope is left out of the comparison. A `read_only` lane, which
+//! names in scope is left out of the comparison. A relaunch also uses the
+//! scope each holder recorded for itself. A `read_only` lane, which
 //! changes no repository file, takes no join on either side: it is no
 //! holder, by a shared path or by the blockers it carries, and its first
 //! launch touches none of its sources' paths, so it meets no holder and
@@ -74,8 +75,8 @@
 //! as its own. A relaunch is bound the same way, on its request's checkout
 //! and its effective tracker and repository (the request's, else the
 //! record's). Its touched set, scope and Ancestor gate stand from its first
-//! admission, and that set meets the holders standing now as a running
-//! lane's added path does ([`relaunch_held`]). A `github` item of another repository than the checkout's,
+//! admission, and that set meets current holders ([`relaunch_held`]).
+//! A `github` item of another repository than the checkout's,
 //! or a `linear` item of another team than the fleet's `LINEAR_TEAM` on
 //! the fleet's own repository, refuses `item-foreign`, and a repository or
 //! team that cannot be resolved `item-repo-unresolved`.
@@ -2020,9 +2021,9 @@ fn bound(path: &Path, a: &Admission, checkout: &Path, host: &Host) -> Result<Opt
 
 /// A relaunch's holders (the module's binding paragraph): the record's
 /// touched set and scope, kept from its admission, met against the lanes
-/// that hold paths now, as a running lane's added path is, never joined. A
-/// stopped or parked record yields while it stands, so another lane can be
-/// admitted a path it holds; its relaunch must not take that path back.
+/// that hold paths now, with each holder's append-only scope. A stopped
+/// or parked record yields while it stands, so its relaunch must respect
+/// any hold another lane acquired in the meantime.
 /// `tracker` and `repo` are the relaunch's effective ones, the request's
 /// else the record's. A record no judgement wrote, a surface lane's, holds
 /// no set: its item's Location paths are its set, read as a first launch
@@ -2370,7 +2371,15 @@ pub(super) fn judge(
                 PathSet::included(&read)
             }
         };
-        let paths = shared(candidate, held, &in_scope, None);
+        // A peer admitted to append can still append when the other lane
+        // resumes. Its exemption applies to this holder alone.
+        let holder_scope = if matches!(a.launch, Launch::Relaunch(_)) {
+            lane.in_scope.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        };
+        let mut paths = shared(candidate, held, &in_scope, None);
+        paths.retain(|file| !holder_scope.iter().any(|scope| covers(scope, file)));
         let Some(file) = paths.first() else {
             // A blocker tie can already select this carrier. Its shared
             // companions still take the ordinary carried-item attribution.
@@ -7072,6 +7081,171 @@ esac
         .unwrap_err();
         assert_eq!(err.key(), "touched-unreadable");
         assert_eq!(err.fields()[1].1, "classification");
+    }
+
+    #[test]
+    fn a_relaunch_keeps_a_file_shared_with_an_append_only_lane() {
+        use super::super::{LaunchLane, Request, apply_on};
+        use agent_runtime::protocol::Outcome;
+        use std::cell::Cell;
+
+        let writer = "KEN-W";
+        let peer = "KEN-P";
+        for (first, appender, close_reason) in [
+            (writer, peer, "keep-sandbox"),
+            (writer, peer, "restart-recovery"),
+            (peer, writer, "keep-sandbox"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            let brief = dir.path().join("brief");
+            let append_brief = dir.path().join("append-brief");
+            std::fs::write(&brief, "Edit `docs/log.md`.\n").unwrap();
+            std::fs::write(&append_brief, "Append to `docs/log.md`.\n").unwrap();
+            let writer_live = Cell::new(true);
+            let still_runs = |id: &Identity| {
+                if id.pid == 6000 || (id.pid == 6001 && writer_live.get()) {
+                    Reading::Live(id.clone())
+                } else {
+                    Reading::Gone
+                }
+            };
+            let host = Host {
+                still_runs: &still_runs,
+                ..host()
+            };
+            let nonce = Cell::new(BASE_NONCE);
+            let apply = |request: &Request| {
+                let stamp = Env {
+                    nonce: nonce.get(),
+                    ..env()
+                };
+                nonce.set(stamp.nonce + 1);
+                apply_on(&path, request, &stamp, LOCK, &host)
+            };
+            let launch = |item, append| {
+                Request::LaunchLane(Box::new(LaunchLane {
+                    brief_file: Some(if append {
+                        append_brief.clone()
+                    } else {
+                        brief.clone()
+                    }),
+                    in_scope: if append {
+                        vec!["docs/log.md".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..launch_fields(item)
+                }))
+            };
+            let confirm = |id: &str, item| {
+                let (pane, pid) = if item == writer {
+                    ("%11", 6001)
+                } else {
+                    ("%12", 6000)
+                };
+                let Request::RecordOutcome(mut confirmation) = outcome(id, Outcome::Confirmed)
+                else {
+                    unreachable!()
+                };
+                confirmation.launch = Some(identity(pane, pid));
+                apply(&Request::RecordOutcome(confirmation)).unwrap();
+            };
+            let start = |item| {
+                let id = intent_id(&apply(&launch(item, appender == item)).unwrap());
+                confirm(&id, item);
+            };
+            let stop = || {
+                // The context handoff ends the attempt and keeps the worktree.
+                writer_live.set(false);
+                let close = serde_json::from_value(json!({
+                    "op": "close-owned-resources",
+                    "item": writer,
+                    "no_landing": {"reason": close_reason, "source": "overseer"},
+                }))
+                .unwrap();
+                let id = intent_id(&apply(&close).unwrap());
+                apply(&outcome(&id, Outcome::Confirmed)).unwrap();
+                assert_eq!(lane_doc(&path, writer)["status"], "stopped");
+            };
+            start(first);
+            start(if first == writer { peer } else { writer });
+
+            let peer_record = lane_doc(&path, peer);
+            let scopes = |append| {
+                if append {
+                    json!(["docs/log.md"])
+                } else {
+                    json!([])
+                }
+            };
+            assert_eq!(peer_record["status"], "running");
+            assert_eq!(peer_record["touched"], json!(["docs/log.md"]));
+            assert_eq!(peer_record["in_scope"], scopes(appender == peer));
+            assert_eq!(
+                lane_doc(&path, writer)["in_scope"],
+                scopes(appender == writer)
+            );
+
+            stop();
+            apply(&launch(writer, false))
+                .unwrap_or_else(|err| panic!("relaunch refused {}: {err}", err.key()));
+            let resumed = lane_doc(&path, writer);
+            assert_eq!(resumed["status"], "preparing");
+            assert_eq!(resumed["touched"], json!(["docs/log.md"]));
+            assert_eq!(resumed["in_scope"], scopes(appender == writer));
+            assert_eq!(lane_doc(&path, peer), peer_record);
+        }
+    }
+
+    #[test]
+    fn a_relaunch_checks_each_peers_scope_against_its_own_hold() {
+        let planted = Planted {
+            items: BTreeMap::new(),
+            readings: [11, 12]
+                .into_iter()
+                .map(|pid| {
+                    (
+                        pid,
+                        Reading::Live(Identity {
+                            pid,
+                            start: "ticks:1".into(),
+                        }),
+                    )
+                })
+                .collect(),
+            ranges: Vec::new(),
+            reads: RefCell::new(Vec::new()),
+        };
+        let file = "docs/log.md";
+        let other = "docs/notes.md";
+        // An append-only path can overlap both peers. The other path is
+        // held exclusively by the appender.
+        let mut appender = holder("KEN-A", "running", 11, Some(vec![file, other]));
+        appender.in_scope = Some(vec![file.into()]);
+        let exclusive = holder("KEN-E", "running", 12, Some(vec![file]));
+        let stopped = holder("KEN-S", "stopped", 13, Some(vec![file, other]));
+        let result = relaunch_held(
+            &fleet_path(),
+            &[appender, exclusive],
+            &[],
+            &stopped,
+            None,
+            None,
+            None,
+            &env(),
+            &planted.host(&planted.still_runs()),
+        );
+        let Err(Error::LaunchOverlap { overlaps, .. }) = result else {
+            panic!("expected the exclusive holds to block relaunch: {result:?}");
+        };
+        assert_eq!(
+            overlaps,
+            [
+                (other.to_owned(), "KEN-A".to_owned()),
+                (file.to_owned(), "KEN-E".to_owned())
+            ]
+        );
     }
 
     fn judge_brief_against_holder(text: &str) -> Result<Judged> {

@@ -335,7 +335,7 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 - A recorded `desktop` stands whatever the request names, and so does the record's `read_only`, set or not.
 - A relaunch naming no `permission` runs the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture. A confirmed launch clears the record's word if the destination harness cannot carry it. A failed launch keeps the word.
 - A relaunch keeps the record's touched set, scope, [Ancestor gate](skill-rules.md#ancestor-gate) and tier.
-- The set, or the item's Location paths where the record holds none, meets the holders standing now as a running lane's added path does. It is refused `launch-overlap`, `holder-unreadable` or `touched-unreadable`, before any close on a `restart-recovery`, `usage-limit`, `auth-wall`, `model-switch` or `provider-stop` reason. Under `ORCH_DELIVERY=push-base` it passes a local holder in its review.
+- The relaunch and its recovery close compare the record's touched set, or the item's Location paths where the record holds none, with each current holder. Each holder's append-only scope applies only to its own comparison. The check can refuse `launch-overlap`, `holder-unreadable` or `touched-unreadable` before any close on a `restart-recovery`, `usage-limit`, `auth-wall`, `model-switch` or `provider-stop` reason. Under `ORCH_DELIVERY=push-base` a relaunch passes a local holder in its review.
 - A record that reads `done` takes the request as the item's next phase, judged as a first launch, its tier read from the new brief.
 
 ### Watch recovery
