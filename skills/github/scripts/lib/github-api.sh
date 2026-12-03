@@ -425,7 +425,8 @@ load_bot_token() {
 }
 
 # Set the caller's local auth_mode, auth_source and auth_token together.
-# A managed selection holds no token. Verified gh dispatch renews on each call.
+# A managed selection holds no token. Verified gh dispatch reads the current
+# Fleet export for each authenticated call.
 select_bot_auth() {
     local selection
     auth_mode=current-user auth_source="" auth_token=""
