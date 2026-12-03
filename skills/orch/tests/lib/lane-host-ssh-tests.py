@@ -21,6 +21,7 @@ import tempfile
 import tarfile
 import time
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -4578,12 +4579,42 @@ echo 'fixture raw diagnostic' >&2
         programs = (Path("/bin/sh"), Path(shutil.which("readlink")), Path(self.env["REAL_GIT"]), *extra)
         for program in programs:
             shutil.copy2(program, image / "bin" / program.name)
-            libraries = subprocess.check_output(["ldd", program], text=True, timeout=10)
-            for library in re.findall(r"(/[^\s]+)\s+\(", libraries):
+            libraries = subprocess.run(["ldd", program], capture_output=True, text=True, timeout=10)
+            if libraries.returncode and libraries.stderr.strip() != "not a dynamic executable":
+                libraries.check_returncode()
+            for library in re.findall(r"(/[^\s]+)\s+\(", libraries.stdout):
                 target = image / library.lstrip("/")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(library, target)
         return image
+
+    def test_worker_fleet_grant_bootstrap_rotation_and_cleanup(self):
+        if sys.platform != "linux" or not all(map(shutil.which, ("unshare", "setpriv", "openssl", "gh", "bwrap"))):
+            self.skipTest("worker Fleet fixture needs Linux, namespaces, Bubblewrap, OpenSSL and gh")
+        unshare = shutil.which("unshare")
+        supported = subprocess.run([unshare, "--map-root-user", "--map-auto", "--mount", "--net",
+                                    "--", "true"], capture_output=True, timeout=10)
+        if supported.returncode:
+            self.skipTest("worker Fleet fixture needs a disposable publisher and worker UID mapping")
+        tools = self.root / "fixture-tools"
+        tools.mkdir()
+        self.executable(tools / "unshare", f'#!/bin/sh\nexec {shlex.quote(unshare)} --map-auto "$@"\n')
+        driver = self.root / "worker-fleet-fixture"
+        self.executable(driver, f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B '
+                        f'{shlex.quote(str(Path(__file__).resolve()))} --worker-fleet-fixture "$1"\n')
+        environment = {
+            "HOME": str(self.root),
+            "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+            "LC_ALL": "C",
+            "GH_TOKEN": "fixture-ambient",
+            "SSH_AUTH_SOCK": "/fixture/no-auth",
+        }
+        proof = subprocess.run([
+            "bash", PACKAGE.parent / "github/tests/git-https-auth.test.sh", "--wire-callback",
+            self.root, driver, self.agent_runtime_binary(),
+        ], env=environment, capture_output=True, text=True, timeout=100)
+        self.assertEqual(proof.returncode, 0, proof.stdout + proof.stderr)
+        self.assertIn("worker Fleet fixture: bootstrap, two generations, sibling and teardown passed", proof.stdout)
 
     def test_worker_workloads_enter_before_running_and_hide_sibling_authority(self):
         bwrap = shutil.which("bwrap")
@@ -4717,28 +4748,229 @@ echo git-hook >> passed
         self.assertEqual((outside / "fixture").read_text(), "sibling fixture")
 
 
-def run_required_worker_fixture(required):
+def worker_fleet_fixture(runtime):
+    """Run the installed provider with separate synthetic publisher and worker UIDs."""
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", "/run"], check=True)
+    fixture = Path("/run/worker-fleet-fixture")
+    fixture.mkdir(mode=0o755)
+    os.chmod(fixture, 0o755)
+    export = fixture / "fleet-worker"
+    export.mkdir()
+    fleet_root = Path(os.environ["FIXTURE_RUNTIME_DIR"]) / "fleet-worker"
+    subprocess.run(["mount", "--bind", fleet_root, export], check=True)
+    repo = os.environ["FIXTURE_REPO"]
+    directory = export / repo
+    token = directory / "token"
+    for path in (export, directory.parent, directory):
+        path.chmod(0o755)
+    token.chmod(0o644)
+    sibling_export = directory.parent / "other"
+    sibling_export.mkdir(mode=0o755)
+    (sibling_export / "token").write_text("synthetic sibling")
+    sibling_export.chmod(0o755)
+
+    native_git = Path(shutil.which("git")).resolve()
+    native_gh = Path(shutil.which("gh")).resolve()
+    git_core = Path(subprocess.check_output([native_git, "--exec-path"], text=True).strip())
+    http = (git_core / "git-remote-http").resolve()
+    interpreter = Path("/bin/bash").resolve()
+    auxiliary = tuple(Path(shutil.which(name)).resolve() for name in ("env", "dirname", "readlink"))
+    image = SshHostTests.worker_image(SimpleNamespace(root=fixture, env={"REAL_GIT": str(native_git)}),
+                                     extra=(native_gh, http, interpreter, *auxiliary))
+    (image / "usr/bin").mkdir(parents=True)
+    (image / "usr/bin/env").symlink_to("/bin/env")
+    (image / "etc").mkdir()
+    shutil.copyfile("/etc/hosts", image / "etc/hosts")
+
+    def kit(root, git, gh, helper):
+        (root / "native").mkdir(parents=True)
+        (root / "native/git").symlink_to(git)
+        (root / "native/gh").symlink_to(gh)
+        (root / "native/git-core").symlink_to(helper, target_is_directory=True)
+        shutil.copytree(PACKAGE.parent / "github/scripts", root / "scripts")
+        (root / "exec").mkdir()
+        for name in ("git-remote-http", "git-remote-https"):
+            (root / "exec" / name).symlink_to("../scripts/lane-bin/git")
+        shutil.copyfile(os.environ["FIXTURE_CA_FILE"], root / "ca.pem")
+
+    host_kit = fixture / "github"
+    kit(host_kit, native_git, native_gh, git_core)
+    image_kit = image / "opt/kendex/github"
+    # The image contract keeps executable resolution inside the kit.
+    kit(image_kit, "../native/git-image", "../native/gh-image", "../native/git-core-image")
+    shutil.copy2(image / "bin" / native_git.name, image_kit / "native/git-image")
+    shutil.copy2(image / "bin" / native_gh.name, image_kit / "native/gh-image")
+    helpers = image_kit / "native/git-core-image"
+    helpers.mkdir()
+    shutil.copy2(image / "bin" / http.name, helpers / "git-remote-http")
+    (helpers / "git-remote-https").symlink_to("git-remote-http")
+    for root, _, files in os.walk(fixture):
+        Path(root).chmod(0o755)
+        for name in files:
+            path = Path(root) / name
+            if not path.is_symlink():
+                path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+
+    entry = fixture / "lane-host-worker"
+    runtime_entry = fixture / "agent-runtime"
+    shutil.copy2(PACKAGE / "scripts/lane-host-worker", entry)
+    shutil.copy2(runtime, runtime_entry)
+    pool = fixture / "pool"
+    pool.mkdir()
+    os.chown(pool, 1, 1)
+    pool.chmod(0o700)
+    bwrap = Path(shutil.which("bwrap")).resolve()
+    network = fixture / "fixture-bwrap"
+    # This callback already runs in the forge's disposable network namespace.
+    # Only the credentialed test view can use that loopback; release uses the
+    # actual wrapper unchanged and has no egress contract.
+    network.write_text(f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+if "ORCH_LANE_GH_MODE" in args:
+    args.remove("--unshare-net")
+os.execv({str(bwrap)!r}, [{str(bwrap)!r}, *args])
+""")
+    network.chmod(0o755)
+
+    def command(verb, item="worker", *, grant=True, workload=None, selected_export=directory):
+        words = [
+            shutil.which("setpriv"), "--reuid", "1", "--regid", "1", "--clear-groups",
+            sys.executable, entry, "--root", pool, "--uid", "1", "--repo", repo,
+            "--git", native_git, "--agent-runtime", runtime_entry, verb,
+            "--item", item, "--assignment", "first",
+        ]
+        if grant:
+            words.extend(["--fleet-export", selected_export, "--fleet-publisher-uid", "0", "--github-kit", host_kit])
+        if workload is not None:
+            words.extend(["--bwrap", network, "--image", image, "--", "/bin/bash", "-ec", workload])
+        return words
+
+    def call(*args, refused=None, **kwargs):
+        result = subprocess.run(command(*args, **kwargs), capture_output=True, text=True, timeout=35)
+        if refused is not None:
+            assert result.returncode == 1 and f"lane-host-worker: {refused}" in result.stderr, result
+        else:
+            assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    directory.parent.chmod(0o777)
+    call("create", refused="worker-github-export")
+    directory.parent.chmod(0o755)
+    call("create", selected_export=sibling_export, refused="worker-github-export")
+    prepared = json.loads(call("create"))
+    checkout = Path(prepared["checkout"])
+    assert (checkout / ".git/refs/remotes/origin/main").is_file()
+    record = json.loads((pool / "worker.json").read_text())
+    assert record["repo"] == repo and record["github"]["inode"] == directory.stat().st_ino
+    assert "token" not in record["github"]
+
+    script = f"""
+test "$ORCH_LANE_GH_REPO" = {shlex.quote(repo)}
+test -z "${{GH_TOKEN:-}}${{GITHUB_TOKEN:-}}${{SSH_AUTH_SOCK:-}}"
+test ! -e {shlex.quote(str(sibling_export / "token"))}
+test ! -e {shlex.quote(str(pool))}
+read_only=
+while read -r mount_id parent_id device source point options rest; do
+    if test "$point" = /run/kendex-fleet; then
+        case ",$options," in *,ro,*) read_only=yes ;; esac
+    fi
+done </proc/self/mountinfo
+test "$read_only" = yes || {{ printf '%s\n' 'Fleet export mount was not read-only' >&2; exit 42; }}
+if (printf forbidden > /run/kendex-fleet/token) 2>/dev/null; then exit 41; fi
+git checkout -q -b feature origin/main
+for generation in first second; do
+    git -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m "$generation"
+    git push -q origin feature
+    gh api installation/repositories --silent
+    test "$(gh pr view 17 --repo "$ORCH_LANE_GH_REPO" --json headRefOid --jq .headRefOid)" = "$(git rev-parse HEAD)"
+    gh run rerun 88 --repo "$ORCH_LANE_GH_REPO" --failed >/dev/null
+    gh api "repos/$ORCH_LANE_GH_REPO/actions/runs/88/logs" --silent
+    printf '%s\n' "$generation"
+    read -r continue_work
+done
+"""
+    child = subprocess.Popen(command("exec", workload=script), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+    try:
+        def read_generation(name):
+            assert select.select([child.stdout], [], [], 20)[0], name
+            observed = child.stdout.readline().strip()
+            if observed != name:
+                child.wait(timeout=10)
+                raise AssertionError((name, observed, child.stderr.read()))
+
+        read_generation("first")
+        call("create", "sibling", grant=False)
+        call("exec", "sibling", grant=False, workload='test -z "${ORCH_LANE_GH_MODE:-}" && test ! -e /run/kendex-fleet')
+        call("close", "sibling", grant=False)
+        successor = directory / "next"
+        successor.write_text("ghs_fixture_second")
+        successor.chmod(0o644)
+        successor.replace(token)
+        child.stdin.write("rotate\n")
+        child.stdin.flush()
+        read_generation("second")
+
+        shutil.rmtree(checkout)
+        call("close")
+        assert child.wait(timeout=10) != 0
+        assert token.read_text() == "ghs_fixture_second"
+    finally:
+        if child.poll() is None:
+            child.stdin.close()
+            child.wait(timeout=10)
+        for stream in (child.stdin, child.stdout, child.stderr):
+            stream.close()
+
+    call("create", "replacement")
+    previous = directory.with_name("previous")
+    directory.rename(previous)
+    directory.mkdir(mode=0o755)
+    token.write_text("ghs_fixture_second")
+    token.chmod(0o644)
+    call("exec", "replacement", workload="exit 0", refused="worker-github-export")
+    call("close", "replacement")
+    assert token.exists() and (previous / "token").exists()
+    records = [json.loads(line) for line in Path(os.environ["FIXTURE_WIRE_LOG"]).read_text().splitlines()]
+    for generation in ("first", "second"):
+        paths = {row["path"] for row in records if row["generation"] == generation}
+        assert "/owner/service.git/git-receive-pack" in paths
+        assert "/installation/repositories" in paths
+        assert "/graphql" in paths
+        assert "/repos/owner/service/actions/runs/88/rerun-failed-jobs" in paths
+    redirected = [row["generation"] for row in records if row["path"] == "/signed-log"]
+    assert redirected == ["none", "none"]
+    print("worker Fleet fixture: bootstrap, two generations, sibling and teardown passed")
+
+
+def run_required_worker_fixture(required, *additional):
     """Fail selected CI unless unittest reports success for the named fixture."""
     class Result(unittest.TextTestResult):
-        required_passed = False
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.pending = {required, *additional}
 
         def addSuccess(self, test):
             super().addSuccess(test)
-            if test == required:
-                self.required_passed = True
+            self.pending.discard(test)
 
     class Runner(unittest.TextTestRunner):
         resultclass = Result
 
     result = unittest.main(testRunner=Runner, exit=False).result
-    if not result.required_passed:
-        print(f"required worker namespace fixture did not pass: {required.id()}", file=sys.stderr)
-    raise SystemExit(not (result.wasSuccessful() and result.required_passed))
+    for test in sorted(result.pending, key=unittest.TestCase.id):
+        print(f"required worker namespace fixture did not pass: {test.id()}", file=sys.stderr)
+    raise SystemExit(not (result.wasSuccessful() and not result.pending))
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker-fleet-fixture":
+        worker_fleet_fixture(Path(sys.argv[2]))
+        sys.exit(0)
     if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/orch/tests/lane-host-ssh.sh":
         run_required_worker_fixture(
-            SshHostTests("test_worker_workloads_enter_before_running_and_hide_sibling_authority")
+            SshHostTests("test_worker_workloads_enter_before_running_and_hide_sibling_authority"),
+            SshHostTests("test_worker_fleet_grant_bootstrap_rotation_and_cleanup"),
         )
     unittest.main()

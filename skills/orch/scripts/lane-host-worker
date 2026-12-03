@@ -26,6 +26,7 @@ RUNTIME_REFUSALS = {
     "confinement-unavailable", "exec-failed", "group-live", "group-shared", "group-unmade",
     "group-unread", "io-failed", "json-invalid", "process-failed", "record-shape",
     "worker-checkout-path", "worker-image-path", "worker-record-path", "worker-status-pipe", "worker-view-arguments",
+    "worker-github-assignment", "worker-github-export", "worker-github-kit",
 }
 TASK_START_REFUSALS = RUNTIME_REFUSALS | {"task-start-failed", "checkout-missing", "checkout-untrusted", "record-untrusted"}
 
@@ -67,9 +68,9 @@ def installed_environment():
             "GIT_TERMINAL_PROMPT": "0"}
 
 
-def run(program, args, cwd, lease, failure):
+def run(program, args, cwd, lease, failure, *, environment=None):
     try:
-        answer = subprocess.run([program, *args], cwd=cwd, env=installed_environment(),
+        answer = subprocess.run([program, *args], cwd=cwd, env=environment or installed_environment(),
                                 pass_fds=(lease,), stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -112,6 +113,116 @@ def status_frame(pipe):
     return {}
 
 
+def immutable_directory(path, worker_uid, refusal):
+    if not path.is_absolute() or path.resolve() != path:
+        raise Refusal(refusal)
+    for directory in reversed((path, *path.parents)):
+        entry = metadata(directory)
+        if (entry is None or not stat.S_ISDIR(entry.st_mode) or entry.st_uid == worker_uid
+                or stat.S_IMODE(entry.st_mode) & 0o022):
+            raise Refusal(refusal)
+    return entry
+
+
+def immutable_file(path, worker_uid, refusal, *, may_execute=False):
+    resolved = path.resolve()
+    immutable_directory(resolved.parent, worker_uid, refusal)
+    entry = metadata(resolved)
+    if (entry is None or not stat.S_ISREG(entry.st_mode) or entry.st_uid == worker_uid
+            or stat.S_IMODE(entry.st_mode) & 0o022 or may_execute and not os.access(resolved, os.X_OK)):
+        raise Refusal(refusal)
+
+
+class FleetGrant:
+    def __init__(self, args, repo):
+        self.export = args.fleet_export
+        self.publisher = args.fleet_publisher_uid
+        self.kit = args.github_kit
+        self.repo = repo
+        self.uid = args.uid
+        if self.publisher < 0 or self.publisher == self.uid or self.export.parts[-2:] != tuple(repo.split("/")):
+            raise Refusal("worker-github-export")
+        self.identity = None
+
+    def binding(self):
+        return {"export": str(self.export), "publisher": self.publisher, "kit": str(self.kit)}
+
+    def record(self):
+        device, inode = self.identity
+        return {**self.binding(), "device": device, "inode": inode}
+
+    def restore(self, record):
+        if not isinstance(record, dict):
+            raise Refusal("assignment-mismatch")
+        device, inode = record.pop("device", None), record.pop("inode", None)
+        if (record != self.binding() or type(device) is not int or device < 0
+                or type(inode) is not int or inode <= 0):
+            raise Refusal("assignment-mismatch")
+        self.identity = (device, inode)
+
+    def check(self):
+        entry = immutable_directory(self.export, self.uid, "worker-github-export")
+        token = self.export / "token"
+        current = metadata(token)
+        identity = (entry.st_dev, entry.st_ino)
+        if (entry.st_uid != self.publisher or self.identity not in (None, identity)
+                or current is None or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                or current.st_uid != self.publisher or stat.S_IMODE(current.st_mode) & 0o022
+                or not os.access(token, os.R_OK)):
+            raise Refusal("worker-github-export")
+        self.identity = identity
+
+    def environment(self, scratch):
+        immutable_directory(self.kit, self.uid, "worker-github-kit")
+        lane_bin = self.kit / "scripts/lane-bin"
+        for path in (lane_bin, self.kit / "native", self.kit / "exec", self.kit / "scripts/lib",
+                     (self.kit / "native/git-core").resolve()):
+            immutable_directory(path, self.uid, "worker-github-kit")
+        for path in (lane_bin / "git", lane_bin / "gh", self.kit / "native/git", self.kit / "native/gh",
+                     self.kit / "exec/git-remote-http", self.kit / "exec/git-remote-https",
+                     self.kit / "native/git-core/git-remote-http", self.kit / "native/git-core/git-remote-https"):
+            immutable_file(path, self.uid, "worker-github-kit", may_execute=True)
+        for name in ("gh-auth.sh", "gh-origin.sh", "bounded.sh", "group-leader.sh"):
+            immutable_file(self.kit / "scripts/lib" / name, self.uid, "worker-github-kit")
+        immutable_file(self.kit / "ca.pem", self.uid, "worker-github-kit")
+        return {
+            **installed_environment(),
+            "PATH": str(lane_bin) + os.pathsep + os.defpath,
+            "ORCH_LANE_GH_MODE": "worker",
+            "ORCH_LANE_GH_REPO": self.repo,
+            "ORCH_LANE_GH_TOKEN_FILE": str(self.export / "token"),
+            "ORCH_LANE_NATIVE_GIT": str(self.kit / "native/git"),
+            "ORCH_LANE_NATIVE_GIT_EXEC_DIR": str(self.kit / "native/git-core"),
+            "ORCH_LANE_NATIVE_GH": str(self.kit / "native/gh"),
+            "ORCH_LANE_GIT_DISPATCHER": str(lane_bin / "git"),
+            "ORCH_LANE_GH_DISPATCHER": str(lane_bin / "gh"),
+            "ORCH_LANE_GIT_EXEC_DIR": str(self.kit / "exec"),
+            "ORCH_LANE_TLS_CA_FILE": str(self.kit / "ca.pem"),
+            "ORCH_LANE_GH_CONFIG_DIR": scratch,
+        }
+
+    def bootstrap(self, checkout, lease, provider):
+        with tempfile.TemporaryDirectory(dir=provider, prefix=".github-") as scratch:
+            environment = self.environment(scratch)
+            probe = run(environment["ORCH_LANE_GH_DISPATCHER"], ["--lane-probe"],
+                        provider, lease, "worker-github-probe", environment=environment)
+            try:
+                report = json.loads(probe.stdout)
+            except ValueError:
+                raise Refusal("worker-github-probe") from None
+            repositories = report.get("repositories") if isinstance(report, dict) else None
+            if (probe.returncode or not isinstance(repositories, list) or len(repositories) != 1
+                    or not isinstance(repositories[0], str) or repositories[0].lower() != self.repo
+                    or report.get("status") != "ok" or report.get("total_count") != 1):
+                raise Refusal("worker-github-probe")
+            fetch = run(environment["ORCH_LANE_GIT_DISPATCHER"], [
+                "-c", f"core.hooksPath={os.devnull}", "fetch", "--quiet", "--no-tags", "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ], checkout, lease, "bootstrap-fetch-failed", environment=environment)
+            if fetch.returncode:
+                raise Refusal("bootstrap-fetch-failed", exit_code=fetch.returncode)
+
+
 class Assignment:
     def __init__(self, args, root_fd):
         self.root = args.root
@@ -120,8 +231,11 @@ class Assignment:
         self.generation = args.assignment.lower()
         self.repo = args.repo.lower()
         self.uid = args.uid
+        self.fleet = FleetGrant(args, self.repo) if args.fleet_export is not None else None
         self.git = trusted_program(args.git, self.root)
         self.runtime = trusted_program(args.agent_runtime, self.root)
+        if self.fleet is not None:
+            immutable_file(self.runtime, self.uid, "worker-github-kit", may_execute=True)
         self.record = self.root / f"{self.item}.json"
         stem = f"{self.item}.{self.generation}"
         self.checkout = self.root / f"{stem}.checkout"
@@ -143,6 +257,8 @@ class Assignment:
             raise Refusal("assignment-unreadable")
         phase = record.pop("phase", None)
         refusal = record.pop("refusal", None)
+        if self.fleet is not None:
+            self.fleet.restore(record.pop("github", None))
         if record != self.binding:
             raise Refusal("assignment-mismatch")
         if not isinstance(phase, str) or phase not in TASK_PHASES | {"preparing", "prepared", "stopping", "stopped", "closing"}:
@@ -172,6 +288,8 @@ class Assignment:
 
     def write_phase(self, phase, refusal=None):
         data = {**self.binding, "phase": phase}
+        if self.fleet is not None:
+            data["github"] = self.fleet.record()
         if refusal is not None:
             data["refusal"] = refusal.reply()
         with tempfile.NamedTemporaryFile(mode="w", dir=self.root, prefix=".assignment-", delete=False) as stream:
@@ -218,6 +336,9 @@ class Assignment:
         os.fsync(self.root_fd)
 
     def create(self, phase):
+        if self.fleet is not None:
+            self.fleet.check()
+            immutable_file(self.git, self.uid, "worker-github-kit", may_execute=True)
         if phase == "prepared":
             if not self.checkout_exists():
                 raise Refusal("checkout-missing")
@@ -241,6 +362,8 @@ class Assignment:
             answer = run(self.git, words, cwd, self.root_fd, key)
             if answer.returncode:
                 raise Refusal(key, exit_code=answer.returncode)
+        if self.fleet is not None:
+            self.fleet.bootstrap(self.checkout, self.root_fd, self.root)
         self.write_phase("prepared")
         return "prepared"
 
@@ -283,6 +406,8 @@ class Assignment:
         if not self.checkout_exists():
             raise Refusal("checkout-missing")
         self.private_file(self.process)
+        if self.fleet is not None:
+            self.fleet.check()
         argv = [self.runtime, "process", "lead", "--file", self.process,
                 "--worker-view", bwrap, image, self.checkout]
         if status_fd is not None:
@@ -511,6 +636,9 @@ def main():
     parser.add_argument("--repo", required=True, help="enrolled GitHub OWNER/REPO")
     parser.add_argument("--git", type=Path, required=True, help="trusted installed Git")
     parser.add_argument("--agent-runtime", type=Path, required=True, help="trusted installed agent-runtime")
+    parser.add_argument("--fleet-export", type=Path, help="enrolled Fleet directory for this repository")
+    parser.add_argument("--fleet-publisher-uid", type=int, help="enrolled Fleet publisher UID")
+    parser.add_argument("--github-kit", type=Path, help="installed host GitHub dispatch kit")
     parser.add_argument("--bwrap", type=Path, help="trusted installed Bubblewrap for exec")
     parser.add_argument("--image", type=Path, help="enrolled read-only runtime image for exec")
     parser.add_argument("--task-program", type=Path, help="enrolled task launcher inside the runtime image")
@@ -563,6 +691,9 @@ def operate(args, command, has_boundary):
         raise Refusal("assignment-invalid")
     if args.uid <= 0 or args.uid != os.getuid() or args.uid != os.geteuid():
         raise Refusal("worker-uid-mismatch")
+    fleet_options = (args.fleet_export, args.fleet_publisher_uid, args.github_kit)
+    if any(option is not None for option in fleet_options) and any(option is None for option in fleet_options):
+        raise Refusal("worker-github-arguments")
     if not args.root.is_absolute() or args.root != args.root.resolve(strict=True):
         raise Refusal("worker-root-untrusted")
     os.umask(0o077)

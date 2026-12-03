@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Inputs: skills/agent-runtime/runtime/, skills/agent-runtime/scripts/, skills/github/scripts/,
-# skills/mailbox/scripts/, skills/worktree/scripts/, skills/orch/scripts/lane-host-worker.
+# skills/github/tests/git-https-auth.test.sh, skills/mailbox/scripts/, skills/worktree/scripts/,
+# skills/orch/scripts/lane-host-worker.
 # lib/lane-host-ssh-tests.py copies or runs these from paths it builds on
 # its package's parent, reads the scan cannot see.
 set -euo pipefail

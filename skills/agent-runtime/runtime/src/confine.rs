@@ -81,7 +81,8 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 /// How long the probe's trial run may take before it reads as refused.
 const TRIAL: Duration = Duration::from_secs(30);
 
-/// The installed launcher and the only two host trees a worker can reach.
+/// The installed launcher and the worker's base view. The provider record
+/// supplies any assignment-scoped Fleet export.
 pub struct WorkerView<'a> {
     pub bwrap: &'a Path,
     pub image: &'a Path,
@@ -144,6 +145,15 @@ impl WorkerView<'_> {
             .map(OsString::from),
         );
         args.extend([self.checkout.as_os_str(), OsStr::new("/workspace")].map(OsString::from));
+        #[cfg(target_os = "linux")]
+        let github = self.github_mount(provider, record, &mut args)?;
+        #[cfg(not(target_os = "linux"))]
+        let github = false;
+        let path = if github {
+            "/opt/kendex/github/scripts/lane-bin:/usr/local/bin:/usr/bin:/bin"
+        } else {
+            "/usr/local/bin:/usr/bin:/bin"
+        };
         args.extend(
             [
                 "--chdir",
@@ -153,7 +163,7 @@ impl WorkerView<'_> {
                 "/tmp",
                 "--setenv",
                 "PATH",
-                "/usr/local/bin:/usr/bin:/bin",
+                path,
                 "--setenv",
                 "XDG_RUNTIME_DIR",
                 "/run",
@@ -167,6 +177,186 @@ impl WorkerView<'_> {
         args.extend_from_slice(argv);
         Ok(args)
     }
+
+    #[cfg(target_os = "linux")]
+    fn github_mount(
+        &self,
+        provider: &Path,
+        process: &Path,
+        args: &mut Vec<OsString>,
+    ) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        // The provider holds its inherited lease across this lookup and exec.
+        // Other process record names do not address a provider assignment.
+        let Some(stem) = process
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_suffix(".process"))
+        else {
+            return Ok(false);
+        };
+        let Some((item, generation)) = stem.rsplit_once('.') else {
+            return Ok(false);
+        };
+        if self.checkout.file_name() != Some(OsStr::new(&format!("{stem}.checkout"))) {
+            return Ok(false);
+        }
+        let unread = || Error::refused("worker-github-assignment", &[]);
+        let path = provider.join(format!("{item}.json"));
+        let entry = match std::fs::symlink_metadata(&path) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(unread()),
+        };
+        let root = std::fs::metadata(provider).map_err(|_| unread())?;
+        if !entry.is_file()
+            || entry.nlink() != 1
+            || entry.uid() != root.uid()
+            || entry.mode() & 0o077 != 0
+            || root.mode() & 0o777 != 0o700
+        {
+            return Err(unread());
+        }
+        let raw = std::fs::read(&path).map_err(|_| unread())?;
+        let assignment: WorkerGitHubAssignment =
+            serde_json::from_slice(&raw).map_err(|_| unread())?;
+        let Some(grant) = assignment.github else {
+            return Ok(false);
+        };
+        if assignment.version != 1
+            || assignment.item != item
+            || assignment.assignment != generation
+            || assignment.uid != root.uid()
+            || !matches!(assignment.phase.as_str(), "prepared" | "task-launching")
+        {
+            return Err(unread());
+        }
+        grant.check(&assignment.repo, assignment.uid)?;
+
+        let kit = self.image.join("opt/kendex/github");
+        if !worker_protected_path(self.bwrap, assignment.uid)
+            || !worker_protected_path(&kit, assignment.uid)
+        {
+            return Err(Error::refused("worker-github-kit", &[]));
+        }
+        for command in [
+            "native/git",
+            "native/gh",
+            "scripts/lane-bin/git",
+            "scripts/lane-bin/gh",
+            "exec/git-remote-http",
+            "exec/git-remote-https",
+        ] {
+            if !kit.join(command).canonicalize().is_ok_and(|path| {
+                path.starts_with(&kit)
+                    && executable(&path)
+                    && worker_protected_path(&path, assignment.uid)
+            }) {
+                return Err(Error::refused("worker-github-kit", &[]));
+            }
+        }
+        let ca = kit.join("ca.pem");
+        if !kit.join("native/git-core").is_dir()
+            || !ca.is_file()
+            || !worker_protected_path(&ca, assignment.uid)
+        {
+            return Err(Error::refused("worker-github-kit", &[]));
+        }
+
+        args.extend(
+            [
+                OsStr::new("--ro-bind"),
+                grant.export.as_os_str(),
+                OsStr::new("/run/kendex-fleet"),
+                OsStr::new("--dir"),
+                OsStr::new("/run/kendex-gh"),
+            ]
+            .map(OsString::from),
+        );
+        for (name, value) in [
+            ("ORCH_LANE_GH_MODE", "worker"),
+            ("ORCH_LANE_GH_REPO", assignment.repo.as_str()),
+            ("ORCH_LANE_GH_TOKEN_FILE", "/run/kendex-fleet/token"),
+            ("ORCH_LANE_NATIVE_GIT", "/opt/kendex/github/native/git"),
+            (
+                "ORCH_LANE_NATIVE_GIT_EXEC_DIR",
+                "/opt/kendex/github/native/git-core",
+            ),
+            ("ORCH_LANE_NATIVE_GH", "/opt/kendex/github/native/gh"),
+            (
+                "ORCH_LANE_GIT_DISPATCHER",
+                "/opt/kendex/github/scripts/lane-bin/git",
+            ),
+            (
+                "ORCH_LANE_GH_DISPATCHER",
+                "/opt/kendex/github/scripts/lane-bin/gh",
+            ),
+            ("ORCH_LANE_GIT_EXEC_DIR", "/opt/kendex/github/exec"),
+            ("ORCH_LANE_TLS_CA_FILE", "/opt/kendex/github/ca.pem"),
+            ("ORCH_LANE_GH_CONFIG_DIR", "/run/kendex-gh"),
+        ] {
+            args.extend(["--setenv", name, value].map(OsString::from));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct WorkerGitHubAssignment {
+    version: u8,
+    item: String,
+    assignment: String,
+    uid: u32,
+    repo: String,
+    phase: String,
+    github: Option<WorkerGitHubGrant>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct WorkerGitHubGrant {
+    export: PathBuf,
+    publisher: u32,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerGitHubGrant {
+    fn check(&self, repo: &str, worker: u32) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let refused = || Error::refused("worker-github-export", &[]);
+        if repo.is_empty()
+            || !self.export.ends_with(repo)
+            || self.publisher == worker
+            || !worker_directory(&self.export)
+            || !worker_protected_path(&self.export, worker)
+        {
+            return Err(refused());
+        }
+        let entry = std::fs::symlink_metadata(&self.export).map_err(|_| refused())?;
+        if entry.uid() != self.publisher || (entry.dev(), entry.ino()) != (self.device, self.inode)
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+}
+
+/// Bubblewrap opens a source by name. The worker cannot replace a protected
+/// entry or ancestor between validation and that open.
+#[cfg(target_os = "linux")]
+fn worker_protected_path(path: &Path, worker: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    path.ancestors().all(|ancestor| {
+        std::fs::symlink_metadata(ancestor).is_ok_and(|entry| {
+            !entry.file_type().is_symlink() && entry.uid() != worker && entry.mode() & 0o022 == 0
+        })
+    })
 }
 
 fn worker_directory(path: &Path) -> bool {

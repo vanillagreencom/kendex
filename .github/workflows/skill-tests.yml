@@ -1125,10 +1125,17 @@ jobs:
           printf 'WORKER_NAMESPACE_EVIDENCE_SUITE=%s\n' "$suite" >>"$GITHUB_ENV"
           printf 'worker-namespace-context: run=%s attempt=%s head=%s shard=%s suite=%s\n' \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUN_ALL_SHARD" "$suite"
-          if [ "$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null || true)" != installed ]; then
+          packages=()
+          state="$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null)" || state=""
+          [ "$state" = installed ] || packages+=(bubblewrap)
+          if [ "$RUN_ALL_SHARD" = orch-state ] &&
+            { ! command -v newuidmap >/dev/null || ! command -v newgidmap >/dev/null; }; then
+            packages+=(uidmap)
+          fi
+          if [ "${#packages[@]}" -gt 0 ]; then
             export APT_ARCHIVES_DIR="$RUNNER_TEMP/worker-bwrap-archives"
             mkdir -p "$APT_ARCHIVES_DIR"
-            tools/apt-install bubblewrap
+            tools/apt-install "${packages[@]}"
           fi
 
       # ---- shards: orch-state, orch-rest ---------------------------------
