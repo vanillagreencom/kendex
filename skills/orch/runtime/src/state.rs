@@ -458,30 +458,9 @@ pub struct SummaryComment {
     pub attachment_rounds: Vec<String>,
 }
 
-/// The one summary record. A pending mutation keeps the previous comment
-/// during an update. A create has no previous comment on the item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SummaryRecord {
-    Pending {
-        pending_attachments: PendingAttachments,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        previous: Option<SummaryComment>,
-    },
-    Posted(SummaryComment),
-}
-
-impl SummaryRecord {
-    pub fn comment(&self) -> Option<&SummaryComment> {
-        match self {
-            Self::Pending { previous, .. } => previous.as_ref(),
-            Self::Posted(comment) => Some(comment),
-        }
-    }
-}
-
 /// The draft saved before sending a comment mutation. Its body ends where
-/// the tracker CLI will append any uploads.
+/// the tracker CLI will append any uploads. It is stored separately from
+/// the posted comment so the comment record stays readable during recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAttachments {
     pub round: String,

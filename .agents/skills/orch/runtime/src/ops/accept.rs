@@ -17,8 +17,9 @@
 //! body file of every update. The tracker CLI appends each new screenshot
 //! to that body. Before an attachment-bearing create or update, acceptance
 //! records the submitted body and round. A later acceptance reads the
-//! item's comments if that mutation has no confirmed result. Acceptance records the
-//! comment on the item as `summary_comment` by repeating its own request. A list
+//! item's comments if that mutation has no confirmed result. The draft is
+//! recorded beside the posted `summary_comment` by repeating the acceptance
+//! request. A list
 //! or post that fails, or an id the store refused to record, is reported in
 //! the reply and the acceptance stands: the comment is advisory to
 //! `container-close`, never the close's condition. A failed list creates
@@ -40,9 +41,7 @@ use super::item::{AcceptResult, ResultAccepted};
 use super::{Applied, Report, Request, apply};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::state::{
-    self, Attachment, PendingAttachments, StageOutcome, SummaryComment, SummaryRecord,
-};
+use crate::state::{self, Attachment, PendingAttachments, StageOutcome, SummaryComment};
 use crate::verify::wire::{Issue as WireIssue, IssueComment, Nullable};
 use crate::verify::{Answer as GhAnswer, Gh};
 use crate::watch::tracker::{WORKFLOW_ROLES, WorkflowRoles, dropped, finished};
@@ -126,14 +125,16 @@ pub fn accept(
         return Ok(applied);
     };
     let recorded = accepted.summary_comment.as_deref().cloned();
+    let pending = accepted.pending_summary_attachments.take();
     let posted = match state::item_of(path) {
         Some(item) => post(
             &settings.reads.tracker_cli,
             item,
             recorded,
+            pending.as_deref(),
             file,
             r,
-            |comment| store_comment(path, r, accepted, comment, env, locking),
+            |comment, draft| store_summary(path, r, accepted, comment, draft, env, locking),
         ),
         None => Err("the path names no item".to_owned()),
     };
@@ -163,14 +164,7 @@ fn record_comment(
         attachments: posted.attachments.clone(),
         attachment_rounds: posted.attachment_rounds.clone(),
     };
-    match store_comment(
-        path,
-        r,
-        accepted,
-        SummaryRecord::Posted(comment),
-        env,
-        locking,
-    ) {
+    match store_summary(path, r, accepted, Some(comment), None, env, locking) {
         Ok(()) => posted.reply(env.iso()),
         Err(cause) => SummaryPost::Unrecorded { id, cause },
     }
@@ -180,16 +174,18 @@ fn record_comment(
     clippy::disallowed_methods,
     reason = "the acceptance's summary writes through `ops::apply`, repeating the closed request"
 )]
-fn store_comment(
+fn store_summary(
     path: &Path,
     r: &AcceptResult,
     accepted: &mut ResultAccepted,
-    comment: SummaryRecord,
+    comment: Option<SummaryComment>,
+    draft: Option<PendingAttachments>,
     env: &Env,
     locking: Locking,
 ) -> std::result::Result<(), String> {
     let record = AcceptResult {
-        summary_comment: Some(Box::new(comment)),
+        summary_comment: comment.map(Box::new),
+        pending_summary_attachments: draft.map(Box::new),
         ..r.clone()
     };
     // The close's report is the reply; the repeat lends it the
@@ -320,13 +316,7 @@ fn end_issue(
         number: issue.number,
         cause: cause.to_owned(),
     };
-    let on_issue = match (
-        accepted
-            .summary_comment
-            .as_deref()
-            .and_then(SummaryRecord::comment),
-        &r.summary_file,
-    ) {
+    let on_issue = match (&accepted.summary_comment, &r.summary_file) {
         (Some(_), _) => true,
         (None, None) => {
             accepted.issue = Some(held("summary-unnamed"));
@@ -462,25 +452,26 @@ impl Posted {
 fn post(
     cli: &Path,
     item: &str,
-    recorded: Option<SummaryRecord>,
+    recorded: Option<SummaryComment>,
+    pending: Option<&PendingAttachments>,
     file: &Path,
     r: &AcceptResult,
-    mut store: impl FnMut(SummaryRecord) -> std::result::Result<(), String>,
+    mut store: impl FnMut(
+        Option<SummaryComment>,
+        Option<PendingAttachments>,
+    ) -> std::result::Result<(), String>,
 ) -> std::result::Result<Posted, String> {
-    let (comment, retry_create) = match recorded {
-        Some(SummaryRecord::Posted(comment)) => (Some(comment), false),
-        Some(SummaryRecord::Pending {
-            pending_attachments,
-            previous,
-        }) => {
-            let comment = reconcile_attachments(cli, item, previous, &pending_attachments)?;
+    let (comment, retry_create) = match (pending, recorded) {
+        (Some(pending), previous) => {
+            let comment = reconcile_attachments(cli, item, previous, pending)?;
             if let Some(found) = &comment {
-                store(SummaryRecord::Posted(found.clone()))?;
+                store(Some(found.clone()), None)?;
             }
             let retry_create = comment.is_none();
             (comment, retry_create)
         }
-        None => (summary_of(cli, item)?, false),
+        (None, Some(comment)) => (Some(comment), false),
+        (None, None) => (summary_of(cli, item)?, false),
     };
     let attachments: &[PathBuf] = if comment
         .as_ref()
@@ -511,14 +502,14 @@ fn post(
     if !attachments.is_empty() || retry_create {
         let text = std::fs::read_to_string(&body)
             .map_err(|e| format!("{operation}: {}: {e}", body.display()))?;
-        store(SummaryRecord::Pending {
-            pending_attachments: PendingAttachments {
+        store(
+            comment.clone(),
+            Some(PendingAttachments {
                 round: r.round_id.clone(),
                 body: text.trim_end().to_owned(),
                 count: attachments.len(),
-            },
-            previous: comment.clone(),
-        })?;
+            }),
+        )?;
     }
     let body = body.display().to_string();
     let args = ["comments", action, target, "--body-file", &body];

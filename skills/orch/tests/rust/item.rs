@@ -143,6 +143,7 @@ fn accept(
         summary_file: None,
         attachments: Vec::new(),
         summary_comment: None,
+        pending_summary_attachments: None,
     })
 }
 
@@ -7314,6 +7315,7 @@ fn accept_as(round: &str, authorization: Option<Authorization>) -> Request {
         summary_file: None,
         attachments: Vec::new(),
         summary_comment: None,
+        pending_summary_attachments: None,
     })
 }
 
@@ -7339,6 +7341,25 @@ fn lines(path: &Path) -> Vec<String> {
 
 fn record_of(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The default-branch summary reader requires these fields at the top
+/// level of `summary_comment` in both the item record and a successful
+/// acceptance reply.
+#[derive(serde::Deserialize)]
+struct PreviousSummaryComment {
+    id: String,
+    at: String,
+    #[serde(default)]
+    attachments: Vec<orch_runtime::state::Attachment>,
+}
+
+fn previous_summary_comment(
+    record: &Value,
+) -> Option<(String, String, Vec<orch_runtime::state::Attachment>)> {
+    serde_json::from_value::<Option<PreviousSummaryComment>>(record["summary_comment"].clone())
+        .unwrap()
+        .map(|comment| (comment.id, comment.at, comment.attachments))
 }
 
 /// An acceptance records who accepted the step,
@@ -7676,6 +7697,7 @@ fn an_acceptance_appends_screenshots_to_the_recorded_summary_comment() {
             links.push(record_a);
         }
         let before = record_of(&path)["summary_comment"].clone();
+        let previous = previous_summary_comment(&report);
         assert_eq!(
             before["attachments"]
                 .as_array()
@@ -7721,14 +7743,14 @@ fn an_acceptance_appends_screenshots_to_the_recorded_summary_comment() {
         assert_eq!(report["closed_now"], true);
         assert_eq!(report["summary"]["posted"], "failed");
         let state = record_of(&path);
+        assert_eq!(previous_summary_comment(&state), previous);
+        assert_eq!(previous_summary_comment(&report), previous);
         assert_eq!(
-            state["summary_comment"]["previous"]["attachments"],
-            before["attachments"]
-        );
-        assert_eq!(
-            state["summary_comment"]["previous"]["attachment_rounds"],
+            state["summary_comment"]["attachment_rounds"],
             before["attachment_rounds"]
         );
+        assert_eq!(state["pending_summary_attachments"]["round"], second);
+        assert!(report.get("pending_summary_attachments").is_none());
 
         let live = if with_prior {
             format!("{}\n\n{link_a}\n", first_body.trim_end())
@@ -7877,7 +7899,8 @@ fn an_acceptance_reconciles_an_unconfirmed_attachment_update_before_replacing_th
     assert_eq!(report["summary"]["posted"], "failed");
     let remote = fs::read_to_string(applied_body).unwrap();
     assert!(remote.ends_with(&format!("{link_b}\n")));
-    let pending = record_of(&path)["summary_comment"].clone();
+    let pending = record_of(&path)["pending_summary_attachments"].clone();
+    assert_eq!(pending["round"], second);
 
     let third = next_round(dir.path(), &path);
     let rewritten = "## Completion Summary\n\nRound three\n";
@@ -7896,7 +7919,7 @@ fn an_acceptance_reconciles_an_unconfirmed_attachment_update_before_replacing_th
     assert_eq!(report["closed_now"], true);
     assert_eq!(report["summary"]["posted"], "failed");
     assert_eq!(lines(&log)[start..], ["comments list KEN-4687"]);
-    assert_eq!(record_of(&path)["summary_comment"], pending);
+    assert_eq!(record_of(&path)["pending_summary_attachments"], pending);
 
     let list = json!([
         listed("cmt-1", &remote, "2026-11-01T10:00:00.000Z"),
@@ -8011,11 +8034,8 @@ fn an_acceptance_after_a_crash_inside_the_create_finds_the_comment_on_any_page_a
     // The close committed and the create went out with its draft still on disk.
     let state = record_of(&path);
     assert_eq!(state["stages"][0]["outcome"], "pass");
-    assert_eq!(
-        state["summary_comment"]["pending_attachments"]["round"],
-        ROUND
-    );
-    assert_eq!(state["summary_comment"].get("previous"), None);
+    assert_eq!(state["pending_summary_attachments"]["round"], ROUND);
+    assert_eq!(previous_summary_comment(&state), None);
     assert_eq!(lines(&log).len(), 3, "{:?}", lines(&log));
     let second = next_round(dir.path(), &path);
     let page_one = json!([
@@ -8120,6 +8140,11 @@ fn an_acceptance_replay_recovers_the_upload_round_after_an_unconfirmed_create() 
     let report = accepted_report(&out);
     assert_eq!(report["closed_now"], true);
     assert_eq!(report["summary"]["posted"], "failed");
+    let state = record_of(&path);
+    assert_eq!(previous_summary_comment(&state), None);
+    assert_eq!(previous_summary_comment(&report), None);
+    assert_eq!(state["pending_summary_attachments"]["round"], ROUND);
+    assert!(report.get("pending_summary_attachments").is_none());
     let applied = fs::read_to_string(applied_body).unwrap();
     assert_eq!(
         lines(&log)[1],

@@ -486,6 +486,7 @@ fn end(path: &Path, doc: &mut Document, r: &RecordEnd, env: &Env) -> Result<Ende
             summary_file: None,
             attachments: Vec::new(),
             summary_comment: None,
+            pending_summary_attachments: None,
         },
         r.end.filter(|t| (stage.start..=env.now_secs).contains(t)),
         env,
