@@ -442,6 +442,27 @@ pub struct CloseOut {
     pub removed: Vec<PathBuf>,
 }
 
+/// The close-out time and the optional pull request that the verified workflow
+/// completed. Plain state cleanup supplies only its time.
+pub struct CloseOutDelivery {
+    now: u64,
+    stamp: state::CloseOutStamp,
+}
+
+impl CloseOutDelivery {
+    pub fn new(now: u64, delivery: Option<state::BoxDelivery>) -> Self {
+        let mut stamp = state::CloseOutStamp::from(now);
+        stamp.close_out_delivery = delivery;
+        Self { now, stamp }
+    }
+}
+
+impl From<u64> for CloseOutDelivery {
+    fn from(now: u64) -> Self {
+        Self::new(now, None)
+    }
+}
+
 /// One receipt per item, kept beside its retained lock across no-op retries.
 pub(crate) fn close_out_receipt(record: &Path) -> PathBuf {
     record.with_file_name("close-out.json")
@@ -459,8 +480,8 @@ pub(crate) fn close_out_receipt(record: &Path) -> PathBuf {
 /// the item's next close-out.
 ///
 /// The snapshot and the removal run under the item record's lock
-/// ([`records_locked`]); with neither the record nor its lock standing no
-/// writer has a record to write, and no lock file is made.
+/// ([`records_locked`]). A close of an existing state directory takes the
+/// item lock before enumerating files, including when the live state is absent.
 pub fn close_out(
     root: &ArchiveRoot,
     project: &Path,
@@ -468,8 +489,9 @@ pub fn close_out(
     item: &str,
     extra: &[PathBuf],
     locking: Locking,
-    now: u64,
+    close: impl Into<CloseOutDelivery>,
 ) -> Result<CloseOut> {
+    let close = close.into();
     let paths = if stands(state_dir)? {
         Some(Paths::of(&record::fleet_path(state_dir))?)
     } else {
@@ -479,15 +501,23 @@ pub fn close_out(
         .as_ref()
         .map_or(state_dir, |paths| paths.dir.as_path());
     let record = state::item_path(state_dir, item);
-    let held = if stands(&record)? || stands(&agent_runtime::record::lock_path(&record))? {
-        vec![record.clone()]
-    } else {
-        Vec::new()
-    };
+    let held = paths
+        .as_ref()
+        .map(|_| record)
+        .into_iter()
+        .collect::<Vec<_>>();
     records_locked(&held, locking, |unlocked| {
         match unlocked.into_iter().next() {
             Some((_, cause)) => Err(cause),
-            None => close_out_held(root, project, state_dir, paths.as_ref(), item, extra, now),
+            None => close_out_held(
+                root,
+                project,
+                state_dir,
+                paths.as_ref(),
+                item,
+                extra,
+                &close,
+            ),
         }
     })
 }
@@ -645,7 +675,7 @@ fn close_out_held(
     paths: Option<&Paths>,
     item: &str,
     extra: &[PathBuf],
-    now: u64,
+    close: &CloseOutDelivery,
 ) -> Result<CloseOut> {
     let mut evidence = Vec::new();
     let mut targets = Vec::new();
@@ -662,6 +692,19 @@ fn close_out_held(
         let mailbox = paths.dir.join("lane-mail").join(item);
         if std::fs::symlink_metadata(&mailbox).is_ok() {
             evidence.push(mailbox);
+        }
+    }
+    if let Some(expected) = close.stamp.close_out_delivery.as_ref()
+        && !targets.contains(&record)
+    {
+        let prior = record::read_value(&receipt)?
+            .map(serde_json::from_value::<state::CloseOutStamp>)
+            .transpose()?;
+        if !prior
+            .and_then(|stamp| stamp.close_out_delivery)
+            .is_some_and(|found| found.same_pull(expected))
+        {
+            return Err(refused("close-out-receipt-missing", &[("item", item)]));
         }
     }
     let mut standing = 0;
@@ -685,7 +728,7 @@ fn close_out_held(
             root,
             project,
             state_dir,
-            &format!("close-{item}-{now}"),
+            &format!("close-{item}-{}", close.now),
             Some(&serde_json::json!({ "members": members })),
             &evidence,
         )?
@@ -698,10 +741,7 @@ fn close_out_held(
         if state.is_some() {
             // A reader requires the live state to be absent. Keep its unlink
             // last so a crash always leaves either the state or its receipt.
-            record::replace_atomically(
-                &receipt,
-                &serde_json::json!({state::CLOSED_OUT_AT: agent_runtime::clock::iso_utc(now)}),
-            )?;
+            record::replace_atomically(&receipt, &serde_json::to_value(&close.stamp)?)?;
             remove(std::slice::from_ref(&record))?;
             targets.push(record);
         }

@@ -64,8 +64,25 @@ pub fn item_path(dir: &Path, item: &str) -> PathBuf {
 /// but not run it. The close reads a stamp of the lane's current attempt as
 /// it reads a removed record.
 pub const CLOSED_OUT_AT: &str = "closed_out_at";
+pub const CLOSE_OUT_DELIVERY: &str = "close_out_delivery";
+
+/// The verified merge workflow writes these members together.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CloseOutStamp {
+    pub closed_out_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_out_delivery: Option<BoxDelivery>,
+}
+
+impl From<u64> for CloseOutStamp {
+    fn from(now: u64) -> Self {
+        Self {
+            closed_out_at: agent_runtime::clock::iso_utc(now),
+            close_out_delivery: None,
+        }
+    }
+}
 pub(crate) const PHASE_SINCE: &str = "phase_since";
-pub(crate) const RECOVERED_MERGE_SESSION: &str = "recovered_merge_session";
 
 /// The state directory a state file of [`item_path`]'s stands in, its
 /// inverse; `None` for a path outside that layout.
@@ -1278,12 +1295,6 @@ pub struct CycleRow {
     /// `merged-unread`, `negative-interval`), for the close's answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// The read failure when a direct push's landing time could not be found.
-    #[serde(skip)]
-    pub(crate) merge_unread: Option<String>,
-    /// The existing close-out handoff when no fleet delivery is recorded.
-    #[serde(skip)]
-    pub(crate) recovery_handoff: Option<std::result::Result<Value, String>>,
 }
 
 impl CycleRow {
@@ -1470,11 +1481,18 @@ pub(crate) struct MergeClose {
     host: Option<String>,
     recovering: bool,
     original_delivery: Option<(String, u64)>,
+    delivery: crate::ops::Delivery,
+    implicit: bool,
     pub(crate) stop_host: bool,
 }
 
 impl MergeClose {
-    pub(crate) fn of(lane: &Lane, recovering: bool) -> Self {
+    pub(crate) fn of(
+        lane: &Lane,
+        delivery: crate::ops::Delivery,
+        recovering: bool,
+        implicit: bool,
+    ) -> Self {
         Self {
             keys: PrincipalKeys {
                 since: lane.session_since.clone(),
@@ -1491,8 +1509,10 @@ impl MergeClose {
             host: lane.host.clone(),
             recovering,
             original_delivery: recovering
-                .then(|| crate::ops::cycle::recovery_recorded(lane))
+                .then(|| crate::watch::github::recovery_recorded(lane))
                 .flatten(),
+            delivery,
+            implicit,
             stop_host: false,
         }
     }
@@ -1505,22 +1525,20 @@ impl MergeClose {
             && self.phase_since.as_deref() == lane.extra.get(PHASE_SINCE).and_then(Value::as_str)
             && self.mail_root == lane.mail_root
             && self.host == lane.host
+            && (!self.implicit
+                || crate::ops::Delivery::from_cycle(lane).is_some_and(|delivery| {
+                    delivery.with_repo(lane.repo.as_deref()) == self.delivery
+                }))
             && (!self.recovering
-                || self.original_delivery == crate::ops::cycle::recovery_recorded(lane))
+                || self.original_delivery == crate::watch::github::recovery_recorded(lane))
     }
 
     pub(crate) fn takes_up(&self, since: Option<&str>, previous: Option<&Self>) -> bool {
-        self.keys.since.as_deref() == since
-            && previous.is_none_or(|proof| {
-                proof.keys == self.keys
-                    && proof.status == self.status
-                    && proof.session_id == self.session_id
-                    && proof.phase_since == self.phase_since
-                    && proof.mail_root == self.mail_root
-                    && proof.host == self.host
-                    && proof.recovering == self.recovering
-                    && proof.original_delivery == self.original_delivery
-            })
+        self.keys.since.as_deref() == since && previous.is_none_or(|proof| proof == self)
+    }
+
+    pub(crate) fn admits(&self, delivery: Option<&crate::ops::Delivery>, recovering: bool) -> bool {
+        Some(&self.delivery) == delivery && self.recovering == recovering
     }
 }
 

@@ -156,10 +156,11 @@ The close reads those grounds this way:
 
 - For an automatic merge close, the record's `cycle` or the named `delivery` must date the merge at or after `session_since`. A record without `session_since` uses `launched_at`. The watch's finished request sets `"require_merge":true`; the close rechecks the proof even when the provider reports exit.
 - The work is over where its worktree is gone or the item's close-out ran.
-- An unconfined lane's close-out leaves a current `close-out.json` receipt beside the absent record. For an older writer, a saved state copy for the same item and current merged PR in the lane's own clone proves close-out when the live record is absent.
+- An unconfined lane's close-out leaves a current `close-out.json` receipt beside the absent record. The saved workflow copy supplies cycle metrics.
 - A confined lane's close-out stamps the live record with `closed_out_at`. The stamp must date from the current session. The record stays with the open item, and post-merge boxes stay open for the verification pass.
 - Each new phase clears the earlier delivery and starts a new `phase_since`. A same-phase relaunch keeps `phase_since` and starts a new `session_since`.
-- After a same-phase recovery relaunch, request a full close with `"recover_close_out":true` and the original pull request as `delivery`. The PR must match the recorded repository and number or the single merged PR in the replacement's resumed handoff. It must have merged within the same phase before the replacement session. The replacement must supply its own close-out stamp or receipt, including after it exits. A merge-authorized close binds the observed attempt under the fleet lock before it stops the provider.
+- After a same-phase recovery relaunch, request a full close with `"recover_close_out":true` and the original pull request as `delivery`. The replacement's close-out stamp or receipt must name that exact delivery. The project's GitHub reader verifies a merge during the same phase before the replacement started. A recorded delivery must agree. When the fleet has no delivery recorded, the PR must be the lane's own PR in its repository.
+- Before it stops the provider, a merge-authorized close binds the attempt and delivery in its close intent under the fleet lock. Repeat the same delivery to resume held teardown if the provider has already taken the receipt. A different attempt or delivery refuses.
 
 Before it acts on a named pull request delivery, the merged ground, or an item its tracker completed, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes.
 

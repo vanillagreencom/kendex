@@ -617,7 +617,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    **The close-out in a confined lane.** Skip the copy and the archived close-out below. Where the verification passed, run the close-out with no `--archive` pair:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY]
+   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]"
    ```
 
    - A successful call stamps the item's record and answers `state-remove: left cause=confined owner=overseer`. The stamp completes close-out.
@@ -641,7 +641,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Where § 4 found an issue worktree, name its `tmp/` for the close-out's archive. Otherwise drop the `--archive` pair:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --archive [WORKTREE_PATH]/tmp
+   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]" --archive [WORKTREE_PATH]/tmp
    ```
 
    - A successful call completes close-out. Use its `result.kept` on § 6's `tmp/ close-out` line. [schemas/workflow-state.md § Item close-out](../schemas/workflow-state.md#item-close-out) owns the archive and reply.
@@ -671,7 +671,15 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
 ### Resume Close-out
 
-For a start handoff at close-out, results or return, select the merged pull request for the handoff's `branch` from its `merged` entries. Read each recorded PR number through the github skill's `pr-view [N] --json number,state,headRefName,title` in the current repository. Bind `[PR_NUMBER]`, `[PR_BRANCH]` and `[TITLE]` from the one reply with state `MERGED` and the handoff's branch. If a read fails or the match is missing or ambiguous, report the cause and take § 7's unfinished close-out route.
+For a merged-event directive, use its repository and pull request as `[MERGE_REPO_SLUG]` and `[PR_NUMBER]` in step 6. Take the merge verification and close-out in that step before presenting the results.
+
+For a start handoff at close-out, results or return, read `[MERGE_REPO_SLUG]` from the checkout as § 5 directs. Pass the handoff's `branch` and every PR number in its `merged` list:
+
+```bash
+.agents/skills/orch/scripts/orch-runtime state close-out-delivery --repo [MERGE_REPO_SLUG] --branch [HANDOFF_BRANCH] [HANDOFF_PR_NUMBERS]
+```
+
+Bind `[PR_NUMBER]`, `[PR_BRANCH]` and `[TITLE]` from the reply's `result.pr`, `result.branch` and `result.title`. If the read fails or the match is missing or ambiguous, report the cause and take § 7's unfinished close-out route.
 
 Bind `[ISSUE]` and `[STATE_KEY]` from the caller's `[ISSUE_ID]`. Use § 1's common-root read for `[MAIN_REPO_ROOT]` and § 4's worktree lookup for `[WORKTREE_PATH]`. Use § 3's state-path read for `[ITEM_DIR]` when presenting results. A failed context read takes § 7's unfinished close-out route.
 

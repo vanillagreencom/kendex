@@ -97,6 +97,7 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `model_checks`, `lane_session`, `model_reset` | object | `state model-check`, the turn end | [§ Model checks](#model-checks). |
 | `finding_occurrences` | object | `state init`, `state findings record`, `dev-return check` | [§ Finding occurrences](#finding-occurrences). |
 | `closed_out_at` | string | `state remove` in a confined lane | The UTC time the lane's close-out ran, [§ Item close-out](#item-close-out). |
+| `close_out_delivery` | object or null | `state remove` in a confined lane | The repository `repo` and pull request number `pr` passed as `--merged OWNER/REPO#NUMBER` after verification. |
 
 The members' rules, in the table's order:
 
@@ -584,11 +585,10 @@ The reply's `result` carries `removed`, the paths that left; `kept`, the archive
 
 A lane runs `remove` at [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6:
 
-- A confined lane's call sets the item record's `closed_out_at` to the current UTC time (`YYYY-MM-DDThh:mm:ssZ`), the one close-out write its grants hold, then answers `state-remove: left cause=confined owner=overseer` and exits 0. It archives and removes nothing.
-- When `remove` unlinks the live item record, it first writes `items/[ITEM]/close-out.json` with the same `closed_out_at` field. It writes the receipt under the item lock after the other removals and before unlinking the record, even with archives disabled. A retry with no live record keeps the existing receipt and its timestamp.
-- Automatic merge-based close requires a merge at or after `session_since`, or `launched_at` where the record has no session date. While the worktree stands, close-out needs the live record's confined stamp, a receipt beside the absent record, or the legacy saved state copy for that PR and item in the lane's clone. A stamp or receipt must date from the current session.
-- A full `close-lane` with `"require_merge":true` rechecks current merge and close-out proof before dispatch. A full close with `"recover_close_out":true` checks the original recorded repo and PR, or the single merged PR in the resumed handoff. The original merge must be at or after `phase_since` and before the replacement's `session_since`. The replacement must supply its own stamp or receipt.
-- The close intent keeps the observed `merge_attempt` for a merge-authorized close alongside its final disposition. A confirmed recovery cycle records the replacement's `session_since` in `recovered_merge_session`.
+- A confined lane's call sets `closed_out_at` to the current UTC time and writes `close_out_delivery` in the same record update. It then answers `state-remove: left cause=confined owner=overseer` and exits 0.
+- When `remove` unlinks the live record, it writes those members to `items/[ITEM]/close-out.json` under the item lock after the other removals and before unlinking the record. This applies with archives disabled. A retry after unlink keeps the existing receipt.
+- For the current and recovered merge admission rules, see [lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged).
+- A merge-authorized close intent stores its attempt and delivery as `merge_attempt`, alongside its close disposition and effect progress.
 - A stamp that cannot be written refuses, as any record write does.
 - The runtime's close runs the same close-out at a close that ends the item: a terminal tracker verdict, or a terminal close of a sandbox its provider does not list.
 - A park, a `keep-sandbox` close, or a close of an item still open keeps the files a relaunch resumes into.

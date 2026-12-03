@@ -525,6 +525,8 @@ pub struct CloseIdentity {
     /// The attempt whose merge and close-out the close read before acting.
     #[serde(skip)]
     pub(crate) merge_attempt: Option<state::MergeClose>,
+    #[serde(skip)]
+    pub(crate) retry_merge: Option<String>,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -635,6 +637,34 @@ pub enum Delivery {
     Commit {
         commit: String,
     },
+}
+
+impl Delivery {
+    pub(crate) fn from_cycle(lane: &Lane) -> Option<Self> {
+        let cycle = lane.extra.get("cycle")?;
+        if let Some(pr) = cycle["pr"].as_u64() {
+            return Some(Self::Pr {
+                pr,
+                repo: cycle["repo"].as_str().map(str::to_owned),
+            });
+        }
+        let commit = cycle["commit"]
+            .as_str()
+            .filter(|commit| !commit.is_empty())?;
+        Some(Self::Commit {
+            commit: commit.to_owned(),
+        })
+    }
+
+    pub(crate) fn with_repo(self, fallback: Option<&str>) -> Self {
+        match self {
+            Self::Pr { repo, pr } => Self::Pr {
+                repo: repo.as_deref().or(fallback).map(str::to_ascii_lowercase),
+                pr,
+            },
+            commit => commit,
+        }
+    }
 }
 
 /// Record a hosted lane parked: its clean merge wait ended with its disk
@@ -2259,7 +2289,7 @@ pub(super) fn close_owned_resources(
         // its provider teardown is confirmed.
         let open = journal::intents_matching(path, doc, Intent::open)?;
         let effect = match journal::open_intent(&open, EffectOp::CloseResources, &r.item)? {
-            Some(intent) => {
+            Some(mut intent) => {
                 if LaneMembers::of(path, &intent)?
                     .close
                     .as_ref()
@@ -2270,12 +2300,22 @@ pub(super) fn close_owned_resources(
                         agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
                     );
                 }
+                update_close_on_repeat(path, doc, &mut intent, r)?;
                 Effect::Reconciled { intent }
             }
             None => {
+                if r.identity
+                    .as_ref()
+                    .is_some_and(|id| id.retry_merge.is_some())
+                {
+                    return Err(
+                        agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
+                    );
+                }
                 let mut intent = new_intent(EffectOp::CloseResources, &r.item, env)?;
                 LaneMembers {
                     lane_since: lane.session_since.clone(),
+                    merge_attempt: r.identity.as_ref().and_then(|id| id.merge_attempt.clone()),
                     close: Some(CloseGround::DoneCleanup {
                         target: target.clone(),
                     }),
@@ -2320,11 +2360,27 @@ pub(super) fn close_owned_resources(
             });
         }
     }
+    if r.identity
+        .as_ref()
+        .and_then(|id| id.retry_merge.as_deref())
+        .is_some()
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
     let lane = match &r.identity {
         Some(identity) => fill_identity(path, doc, &lane, identity)?,
         None => lane,
     };
     let ground = close_ground(&lane, r, host)?;
+    if ground.merged()
+        && r.identity
+            .as_ref()
+            .is_none_or(|id| id.merge_attempt.is_none())
+    {
+        return Err(
+            agent_runtime::Error::refused("merge-proof-missing", &[("item", &r.item)]).into(),
+        );
+    }
     // A recovery ground retires the lane for the record's own relaunch,
     // which meets the holders of its paths standing now: judged here, by
     // every caller's close, a relaunch they refuse leaves the lane as it
@@ -2385,6 +2441,19 @@ fn update_close_on_repeat(
 ) -> Result<()> {
     let mut members = LaneMembers::of(path, intent)?;
     let merge_attempt = r.identity.as_ref().and_then(|id| id.merge_attempt.as_ref());
+    if members
+        .merge_attempt
+        .as_ref()
+        .is_some_and(|held| Some(held) != merge_attempt)
+        || r.identity
+            .as_ref()
+            .and_then(|id| id.retry_merge.as_deref())
+            .is_some_and(|expected| expected != intent.id || members.merge_attempt.is_none())
+    {
+        return Err(
+            agent_runtime::Error::refused("merge-delivery-mismatch", &[("item", &r.item)]).into(),
+        );
+    }
     if let Some(proof) = merge_attempt
         && !proof.takes_up(
             members.lane_since.as_deref(),
@@ -2392,6 +2461,11 @@ fn update_close_on_repeat(
         )
     {
         return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
+    if members.close.as_ref().is_some_and(CloseGround::merged) && merge_attempt.is_none() {
+        return Err(
+            agent_runtime::Error::refused("merge-proof-missing", &[("item", &r.item)]).into(),
+        );
     }
     let record_merge = members.merge_attempt.is_none() && merge_attempt.is_some();
     let cycle = (members.cycle.is_none() || record_merge) && r.cycle.is_some();
@@ -4841,7 +4915,15 @@ mod tests {
             source: "merged".into(),
         });
         request.identity = Some(CloseIdentity {
-            merge_attempt: Some(state::MergeClose::of(&observed, false)),
+            merge_attempt: Some(state::MergeClose::of(
+                &observed,
+                Delivery::Pr {
+                    pr: 7,
+                    repo: Some("o/r".into()),
+                },
+                false,
+                false,
+            )),
             ..CloseIdentity::default()
         });
         let request = Request::CloseOwnedResources(request);

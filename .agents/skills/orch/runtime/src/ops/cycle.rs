@@ -107,7 +107,6 @@ pub fn record(
         ),
     };
     notes.extend(tier_note);
-    let mut merge_unread = None;
     let (timeline, merge) = match delivery {
         Delivery::Pr { pr, .. } => {
             let timeline = pr_timeline(settings, *pr, repo.as_deref())?;
@@ -150,7 +149,6 @@ pub fn record(
                     notes.push(format!(
                         "{CYCLE}: merged-unread commit={resolved} cause={cause}"
                     ));
-                    merge_unread = Some(cause.to_owned());
                     Value::Null
                 }
             };
@@ -207,19 +205,10 @@ pub fn record(
     if let Some(repeat) = repeat_miss(fleet, lane, &cycle, threshold)? {
         lines.push(repeat);
     }
-    let recovery_handoff = match state {
-        Ok(Some(doc)) if doc.get("issue_id").and_then(Value::as_str) == Some(item) => {
-            doc.get("handoff").cloned().map(Ok)
-        }
-        Err(cause) => Some(Err(cause)),
-        _ => None,
-    };
     Ok(CycleRow {
         cycle,
         lines,
         notes,
-        merge_unread,
-        recovery_handoff,
     })
 }
 
@@ -386,7 +375,7 @@ fn item_state(
             }
         };
         if let (Some(pr), Some(clone)) = (pr, clone) {
-            let saved = saved_pr_state_path(&clone, pr);
+            let saved = clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"));
             tried.push(saved.display().to_string());
             if let Some(doc) = fetch(&saved) {
                 return Ok(Some(doc));
@@ -397,22 +386,8 @@ fn item_state(
         }
         return Err(tried_line(item, &tried));
     }
-    let mut state_dir = settings.state_dir.clone();
-    if let Some(worktree) = lane.mail_root.as_deref().map(Path::new) {
-        let gitfile = worktree.join(".git");
-        if gitfile
-            .try_exists()
-            .map_err(|error| format!("{}: {error}", gitfile.display()))?
-        {
-            state_dir = crate::watch::lanes::local_state_dir(
-                worktree,
-                &settings.roots.project,
-                &state_dir,
-            )?;
-        }
-    }
     for key in &keys {
-        let path = state::item_path(&state_dir, key);
+        let path = state::item_path(&settings.state_dir, key);
         tried.push(path.display().to_string());
         if let Ok(text) = read_text(&path)
             && let Some(doc) = parse(&text)
@@ -428,9 +403,16 @@ fn item_state(
             // unreadable, leaves the read to the project's own clone,
             // which holds every lane's refs.
             .filter(|r| std::fs::metadata(r).is_ok_and(|m| m.is_dir()))
-            .and_then(|r| local_clone(Path::new(r)).ok())
+            .and_then(|r| {
+                git(
+                    Path::new(r),
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .ok()
+            })
+            .and_then(|common| PathBuf::from(common.trim()).parent().map(Path::to_path_buf))
             .unwrap_or_else(|| settings.roots.common.clone());
-        let saved = saved_pr_state_path(&clone, pr);
+        let saved = clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"));
         tried.push(saved.display().to_string());
         if let Ok(text) = read_text(&saved)
             && let Some(doc) = parse(&text)
@@ -439,21 +421,6 @@ fn item_state(
         }
     }
     Err(tried_line(item, &tried))
-}
-
-pub(crate) fn local_clone(checkout: &Path) -> std::result::Result<PathBuf, String> {
-    let common = git(
-        checkout,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    Path::new(common.trim())
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| format!("git-common-dir-unread path={}", checkout.display()))
-}
-
-pub(crate) fn saved_pr_state_path(clone: &Path, pr: u64) -> PathBuf {
-    clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"))
 }
 
 fn tried_line(item: &str, tried: &[String]) -> String {
@@ -697,32 +664,31 @@ fn git_in(
     }
 }
 
-/// The github router's authenticated JSON answer in the project checkout.
+/// The github skill's `pr-timeline PR [--repo R]`, its JSON.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the cycle record's GitHub reads through the project's router"
+    reason = "the cycle record's one run of the github skill's timeline reader through the one runner"
 )]
-fn github_json(
-    settings: &Settings,
-    command: &'static str,
-    args: &[&str],
-) -> std::result::Result<Value, String> {
+fn pr_timeline(settings: &Settings, pr: u64, repo: Option<&str>) -> Result<Value> {
     let cli = settings
         .roots
         .project
         .join(".agents/skills/github/scripts/github.sh");
+    let number = pr.to_string();
+    let mut args = vec!["pr-timeline", number.as_str()];
+    if let Some(repo) = repo {
+        args.extend(["--repo", repo]);
+    }
+    let failed = |cause: &str| refused("timeline-failed", &[("pr", &number), ("cause", cause)]);
     // The router selects from the token it inherits first: the watch's
     // renewed sign-in where one stands.
     let credential = crate::watch::github::renewed_credential();
     let env = crate::watch::github::credential_env(&credential);
-    let args: Vec<_> = std::iter::once(command)
-        .chain(args.iter().copied())
-        .collect();
     let out = host::run_tagged_in(
         TAG,
         "github",
         &cli,
-        command,
+        "pr-timeline",
         &args,
         host::Place {
             cwd: Some(&settings.roots.project),
@@ -730,112 +696,11 @@ fn github_json(
         },
         BOUND,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|e| failed(&e.to_string()))?;
     if !out.status.success() {
-        return Err(host::stderr_text(&out)
-            .lines()
-            .next()
-            .filter(|line| !line.is_empty())
-            .map_or_else(|| out.status.to_string(), str::to_owned));
+        return Err(failed(host::stderr_text(&out).lines().next().unwrap_or("")));
     }
-    serde_json::from_slice(&out.stdout).map_err(|error| error.to_string())
-}
-
-fn pr_timeline(settings: &Settings, pr: u64, repo: Option<&str>) -> Result<Value> {
-    let number = pr.to_string();
-    let mut args = vec![number.as_str()];
-    if let Some(repo) = repo {
-        args.extend(["--repo", repo]);
-    }
-    github_json(settings, "pr-timeline", &args)
-        .map_err(|cause| refused("timeline-failed", &[("pr", &number), ("cause", &cause)]))
-}
-
-/// The timeline already proved the merge. Bind it to the recorded original
-/// delivery, or to the one merged PR the replacement's handoff continued.
-pub(crate) fn recovery_merge(
-    settings: &Settings,
-    lane: &Lane,
-    row: &CycleRow,
-    repo: &str,
-    pr: u64,
-    (merged, session): (u64, u64),
-) -> Result<bool> {
-    crate::verify::validate_repo(repo)?;
-    let in_lane_repo = lane
-        .repo
-        .as_deref()
-        .is_some_and(|own| own.eq_ignore_ascii_case(repo));
-    if lane.tracker.as_deref() == Some("github") && !in_lane_repo {
-        return Ok(false);
-    }
-    if let Some((original_repo, original_pr)) = recovery_recorded(lane) {
-        return Ok(original_pr == pr && original_repo.eq_ignore_ascii_case(repo));
-    }
-    if !in_lane_repo {
-        return Ok(false);
-    }
-    let Some(handoff) = row.recovery_handoff.as_ref() else {
-        return Ok(false);
-    };
-    let handoff = handoff.as_ref().map_err(|cause| {
-        refused(
-            "recovery-delivery-unread",
-            &[("item", &lane.item), ("cause", cause)],
-        )
-    })?;
-    let number = pr.to_string();
-    let Some([Value::String(original_pr)]) = handoff["merged"].as_array().map(Vec::as_slice) else {
-        return Ok(false);
-    };
-    if *original_pr != number
-        || !handoff["written_at"]
-            .as_str()
-            .and_then(clock::epoch_secs)
-            .is_some_and(|at| (merged..session).contains(&at))
-        || handoff["resumed_at"].as_u64().is_none_or(|at| at < session)
-    {
-        return Ok(false);
-    }
-    let Some(branch) = handoff["branch"]
-        .as_str()
-        .filter(|branch| !branch.is_empty())
-    else {
-        return Ok(false);
-    };
-    let pr_view = github_json(
-        settings,
-        "pr-view",
-        &[
-            &number,
-            "--repo",
-            repo,
-            "--json",
-            "number,state,headRefName,mergedAt",
-        ],
-    )
-    .map_err(|cause| {
-        refused(
-            "recovery-delivery-unread",
-            &[("item", &lane.item), ("cause", &cause)],
-        )
-    })?;
-    Ok(pr_view["number"].as_u64() == Some(pr)
-        && pr_view["state"] == "MERGED"
-        && pr_view["headRefName"].as_str() == Some(branch)
-        && pr_view["mergedAt"].as_str().and_then(clock::epoch_secs) == Some(merged))
-}
-
-pub(crate) fn recovery_recorded(lane: &Lane) -> Option<(String, u64)> {
-    crate::watch::github::recorded(lane).or_else(|| {
-        let repo = lane.repo.as_ref()?;
-        ["parked", "pending_pr", "cycle"].iter().find_map(|key| {
-            Some((
-                repo.to_ascii_lowercase(),
-                lane.extra.get(*key)?.get("pr")?.as_u64()?,
-            ))
-        })
-    })
+    serde_json::from_slice(&out.stdout).map_err(|e| failed(&e.to_string()))
 }
 
 /// The class the classifier's merged reader gives, or the cause it is

@@ -1147,6 +1147,19 @@ enum StateOp {
         item: String,
         #[arg(long)]
         archive: Vec<PathBuf>,
+        /// The verified merge, as OWNER/REPO#NUMBER.
+        #[arg(long)]
+        merged: Option<String>,
+    },
+    /// Select the single merged pull request on a close-out handoff's branch.
+    CloseOutDelivery {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        branch: String,
+        /// All PR numbers from the handoff's merged list.
+        #[arg(required = true)]
+        pulls: Vec<u64>,
     },
     /// Create a state file with the init object, refusing a standing file.
     Init {
@@ -3418,6 +3431,7 @@ fn remove_item(
     archive: &[PathBuf],
     locking: Locking,
     now: u64,
+    delivery: Option<state::BoxDelivery>,
 ) -> Result<serde_json::Value> {
     let project = &settings.roots.project;
     let cwd = std::env::current_dir()
@@ -3436,7 +3450,7 @@ fn remove_item(
         item,
         &archive,
         locking,
-        now,
+        orch_runtime::archive::CloseOutDelivery::new(now, delivery),
     )?;
     let fleet = record::fleet_path(&settings.state_dir);
     let fleet_stands = match std::fs::metadata(&fleet) {
@@ -3814,25 +3828,40 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 Write::StandingExpire,
             ),
         },
-        StateOp::Remove { item, archive } => {
+        StateOp::CloseOutDelivery {
+            repo,
+            branch,
+            pulls,
+        } => watch::github::close_out_delivery(&settings.roots.project, &repo, &branch, &pulls),
+        StateOp::Remove {
+            item,
+            archive,
+            merged,
+        } => {
             let env = Env::system()?;
-            // A confined lane's close-out stamps its own record, the one
-            // close-out write its grants hold, so the overseer's
-            // close can tell that merge-pr's verification passed and this
-            // step ran: the archive and removals lie outside those grants.
+            let delivery = merged
+                .as_deref()
+                .map(watch::github::parse_close_out_delivery)
+                .transpose()?;
+            // A confined lane can write its own record under its grants.
+            // Commit the time and delivery together before reporting completion.
             if confine::confined() {
                 write(
                     &item_target(item),
-                    Write::Set {
-                        pointer: format!("/{}", state::CLOSED_OUT_AT),
-                        value: serde_json::Value::String(agent_runtime::clock::iso_utc(
-                            env.now_secs,
-                        )),
-                    },
+                    Write::Many(vec![
+                        Write::Set {
+                            pointer: format!("/{}", state::CLOSED_OUT_AT),
+                            value: serde_json::json!(agent_runtime::clock::iso_utc(env.now_secs)),
+                        },
+                        Write::Set {
+                            pointer: format!("/{}", state::CLOSE_OUT_DELIVERY),
+                            value: serde_json::to_value(&delivery)?,
+                        },
+                    ]),
                 )?;
                 left_to_overseer("state-remove");
             }
-            remove_item(&settings, &item, &archive, locking, env.now_secs)
+            remove_item(&settings, &item, &archive, locking, env.now_secs, delivery)
         }
         StateOp::NewLocalKey => {
             let key = store::local_key(&Env::system()?, std::process::id());

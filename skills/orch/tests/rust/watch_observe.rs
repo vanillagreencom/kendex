@@ -7350,13 +7350,14 @@ fn a_finished_hosted_close_reports_evidence_when_its_tracker_comment_is_unknown(
     lane["mail_root"] = json!(host.lane_root(item).display().to_string());
     lane["repo"] = json!("o/r");
     lane["tracker"] = json!("linear");
+    lane["session_since"] = json!(MERGED_CLOSE_SESSION);
     fleet.set_lanes(vec![lane]);
     let state = fleet.read();
     world.plant_gh(json!({
         "graphql number=7 cursor=": pull_seven_timeline(),
         "repos/o/r/pulls/7": {"body": {
             "number": 7, "state": "closed", "title": "work", "body": "## Summary\nWork landed",
-            "merged_at": "2026-01-29T16:30:00Z", "merge_commit_sha": "1111111111111111111111111111111111111111",
+            "merged_at": MERGED_CLOSE_AT, "merge_commit_sha": "1111111111111111111111111111111111111111",
             "head": {"sha": "2222222222222222222222222222222222222222", "ref": "ken-1", "repo": null},
             "base": {"sha": "1111111111111111111111111111111111111111", "ref": "main"},
             "author_association": "NONE", "user": null
@@ -7373,7 +7374,7 @@ fn a_finished_hosted_close_reports_evidence_when_its_tracker_comment_is_unknown(
     driver.baseline.apply(Change::Set {
         kind: "merged".into(),
         identity: item.into(),
-        value: "o/r#7".into(),
+        value: dated_close_merge("o/r#7"),
     });
     assert!(event_lines(&driver.pass(&state)).is_empty());
     let closed = driver.pass(&state);
@@ -8133,8 +8134,6 @@ fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() 
     let state = fleet.read();
     let state_dir = fleet.runner.state_dir();
     close_out_checkout(&worktree, state_dir);
-    std::fs::write(support::item_record(state_dir, "issue-1"), "{}").unwrap();
-    remove_close_out_state(&fleet, state_dir, "issue-1");
     let scripts = real_close_scripts(dir.path(), &server, &fleet);
     std::fs::write(
         dir.path().join("bin/gh.json"),
@@ -8145,6 +8144,21 @@ fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() 
     assert_eq!(before["/home/me/.eclaude"], json!(1), "{before}");
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = scripts;
+    let old_merge = clock::epoch_secs(MERGED_CLOSE_SESSION).unwrap() - 1;
+    driver.baseline.apply(Change::Set {
+        kind: "merged".into(),
+        identity: "issue-1".into(),
+        value: format!("o/r#7@{old_merge}"),
+    });
+    let startup = driver.pass(&state);
+    assert!(startup.failed.is_none(), "{:?}", startup.failed);
+    assert_eq!(closes(&fleet, "issue-1"), 0);
+    assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Running);
+    assert!(worktree.is_dir());
+    assert!(live(identity.pid));
+
+    std::fs::write(support::item_record(state_dir, "issue-1"), "{}").unwrap();
+    remove_close_out_state(&fleet, state_dir, "issue-1");
     driver.baseline.apply(Change::Set {
         kind: "merged".into(),
         identity: "issue-1".into(),
