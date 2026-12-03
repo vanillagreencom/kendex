@@ -47,6 +47,7 @@ Streamed tool rows keep only the static call preview in the transcript.
   - Cancellation removes queued work before it launches.
   - Session shutdown cancels and drains queued or active dispatch actions and owned commands, and it stops the persistent pane inbox poller before any drain waits.
   - Persistent pane agents can continue after their dispatch action returns.
+  - Reloading Pi or switching sessions keeps delegated panes running. When the Pi process quits, it closes the recorded panes whose original processes still own them. Pi retains one shutdown identity and one private launcher receipt directory per owned pane, and discards confirmed absent or replaced identities as new panes launch.
   - Command capture keeps the last 1,048,576 UTF-16 code units per output stream, with additional failure and signal diagnostics in stderr.
   - Pane title updates keep one active command and the latest pending title.
 
