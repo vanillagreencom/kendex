@@ -415,8 +415,11 @@ class OwnerUnanswered(MailWorld):
         self.assertEqual(self.check("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")), [text])
         self.assertEqual(self.check("--root", self.home, "--older", "1801"), [])
 
+        self.env = self.clocked(-60)
+        self.threaded("owner correction", "C1:1.0", "C1:2.0")
+        self.env = plain
         self.mail(self.home, "notice", "the answer", "--to", "owner", "--ref", progress)
-        self.assertEqual(self.check("--root", self.home), [])
+        self.assertEqual(self.check("--root", self.home), ["owner correction"])
 
     def test_a_file_in_the_window_represents_its_older_caption_with_progress(self):
         plain, self.env = self.env, self.clocked(-100)

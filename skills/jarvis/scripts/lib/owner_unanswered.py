@@ -127,11 +127,10 @@ def place(row):
 
 
 def in_thread(row):
-    """Whether the relay posts a to-overseer row with ref in its target's thread.
+    """Whether a direct outbound reference can also cover its target's thread.
 
-    skills/slack relay.py `routes` and `post_notice` post an owner notice
-    there. `post_ask` posts a new top-level question that only links the
-    target, so an ask answers its ref alone, not the rest of that thread.
+    The relay can thread an owner notice under its target. It posts an ask
+    as a new top-level question that only links the target.
     """
     return row.get("kind") == "notice" and row.get("to") == "owner"
 
@@ -196,11 +195,12 @@ def unanswered(lane, over, handoff, explicit, since, now, older):
             continue
         key = None
         if in_thread(row):
-            # lane-mail only accepts already-written notice refs. The relay
-            # posts each follow-up in its parent's thread.
+            # A follow-up can post top-level if Slack lost its parent's thread binding.
+            if ref not in notices:
+                key = thread_key(owners[ref]) if ref in owners else ("ask", ref)
+            # lane-mail only accepts refs to notices that already exist.
             while ref in notices:
                 ref = notices[ref]
-            key = thread_key(owners[ref]) if ref in owners else ("ask", ref)
         replies = progress_replies if row.get("progress") else final_replies
         replies.append((ref, key, row.get("at", "")))
     closed = {row.get("re") for row in lane if row.get("mail_class") == "close"}
