@@ -91,7 +91,7 @@ pub fn apply(
         .ok_or_else(|| super::err("selected configuration owner has no record directory"))?;
     let mut step = TransferStep::Retire;
     let result = (|| {
-        checked_script(scope, &previous, retire)?;
+        checked_uninstaller(scope, &previous, retire, None)?;
         step = TransferStep::Install;
         let report = super::arm(scope, declared)?;
         step = TransferStep::Record;
@@ -104,7 +104,7 @@ pub fn apply(
         // arm keeps no pre-image. The packages own their file grammar, so
         // their declared uninstaller and installer are the compensation.
         if step != TransferStep::Retire {
-            if let Err(error) = checked_script(scope, declared, cleanup) {
+            if let Err(error) = checked_uninstaller(scope, declared, cleanup, Some(true)) {
                 recovery.push(error.to_string());
             }
             if let Err(error) = super::armed::disarm(&selected_dir, &declared.name) {
@@ -139,12 +139,13 @@ fn uninstaller(declared: &DeclaredEffects) -> Result<&str, super::ArmError> {
     })
 }
 
-fn checked_script(
+fn checked_uninstaller(
     scope: &Scope,
     declared: &DeclaredEffects,
     script: &str,
+    predecessor_installed: Option<bool>,
 ) -> Result<crate::guard::GuardReport, super::ArmError> {
-    let report = super::run_script(scope, &declared.root, script)?;
+    let report = super::undo::run_uninstaller(scope, declared, script, predecessor_installed)?;
     if report.code != 0 {
         return Err(super::ArmError::Failed {
             name: declared.name.clone(),

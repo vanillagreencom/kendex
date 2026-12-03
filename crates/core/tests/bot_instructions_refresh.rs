@@ -344,6 +344,82 @@ fn trusted_verification_compares_whole_bot_files_without_running_installed_code(
     }
 }
 
+#[test]
+#[allow(clippy::unwrap_used)]
+fn trusted_successor_verifies_its_committed_mode_without_running_installed_code() {
+    for (mode, other_mode, tampered) in [
+        ("on", "off", ".github/copilot-instructions.md"),
+        ("off", "on", "AGENTS.md"),
+    ] {
+        let fixture = enabled_fixture_at(false, HarnessId::Claude, CLAUDE_PACKAGE);
+        let root = &fixture.root;
+        let settings = root.join("kendex.settings.toml");
+        let setting = |mode| format!("[env]\nGITHUB_STANDARD_BOT_REVIEW = \"{mode}\"\n");
+        fs::write(&settings, setting(mode)).unwrap();
+        run_package_at(root, CLAUDE_PACKAGE, "setup-install");
+        git(root, &["add", "-A"]);
+        commit_fixture(root);
+        fs::write(&settings, setting(other_mode)).unwrap();
+
+        for program in ["github-repository-settings", "bot-instructions"] {
+            fs::write(
+                root.join(CLAUDE_PACKAGE).join("scripts").join(program),
+                format!(
+                    "#!/bin/sh\ntouch '{}/judged-code-ran'\nexit 1\n",
+                    root.display()
+                ),
+            )
+            .unwrap();
+        }
+        let trusted = test_util::checkout_root().join("skills/github-repository-settings");
+        let verify =
+            || bot_instructions::verify_selected(&fixture.env, &fixture.scope, None, &trusted);
+        let index = fs::read(root.join(".git/index")).unwrap();
+
+        let verified = verify().unwrap().unwrap();
+        assert_eq!(verified.package, PACKAGE);
+        if mode == "on" {
+            assert!(verified.positions.iter().any(|position| {
+                position.path == root.join(tampered)
+                    && position.owns == kendex_core::engine::Owns::File
+            }));
+            assert!(
+                verified
+                    .positions
+                    .iter()
+                    .all(|position| { position.path != root.join("AGENTS.md") })
+            );
+        } else {
+            assert!(verified.positions.is_empty());
+        }
+
+        let file = root.join(tampered);
+        let text = fs::read_to_string(&file).unwrap();
+        let altered = if mode == "on" {
+            format!("{text}\nEdited instruction.\n")
+        } else {
+            text.replace(
+                "## Something else",
+                "Edited instruction.\n\n## Something else",
+            )
+        };
+        assert_ne!(altered, text);
+        fs::write(&file, &altered).unwrap();
+        assert!(matches!(
+            verify(),
+            Err(kendex_core::error::CoreError::Guard { check, .. }) if check == PACKAGE
+        ));
+        assert_eq!(fs::read_to_string(file).unwrap(), altered);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert!(!root.join("judged-code-ran").exists());
+        let declared =
+            kendex_core::engine::installed_declaration(&fixture.env, &fixture.scope, PACKAGE)
+                .unwrap()
+                .unwrap();
+        assert!(!kendex_core::repo_effects::armed_here(&fixture.scope, &declared).unwrap());
+    }
+}
+
 /// Interpreter startup settings come from a caller's process, not from the
 /// trusted checker. The selected tool path still has to reach the checker.
 #[test]
@@ -964,6 +1040,63 @@ fn an_unarmed_install_runs_no_package_code_and_names_the_setup_step() {
 }
 
 #[test]
+#[allow(clippy::unwrap_used)]
+fn removing_the_successor_preserves_output_with_a_predecessor_in_another_harness() {
+    for armed in [false, true] {
+        let fixture = enabled_fixture_with_arming(false);
+        let predecessor = fixture.root.join(".claude/skills/bot-instructions");
+        copy_tree(
+            &test_util::checkout_root().join("skills/bot-instructions"),
+            &predecessor,
+        );
+        record_named_install(
+            &fixture.env,
+            &fixture.root,
+            HarnessId::Claude,
+            "bot-instructions",
+            predecessor,
+        );
+        let repo = kendex_core::guard::Repo::at(&fixture.root).unwrap();
+        let records = kendex_core::repo_effects::armed::record_dir(&repo, false);
+        if armed {
+            kendex_core::repo_effects::armed::arm(records, "bot-instructions").unwrap();
+        }
+        let output = package_run(&fixture.root, CODEX_PACKAGE, &["check", "--json"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let files = output["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap())
+            .chain(["AGENTS.md"])
+            .map(|path| {
+                let path = fixture.root.join(path);
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect::<Vec<_>>();
+        let declared =
+            kendex_core::engine::installed_declaration(&fixture.env, &fixture.scope, PACKAGE)
+                .unwrap()
+                .unwrap();
+        kendex_core::repo_effects::undo(&fixture.env, &fixture.scope, &[declared], &mut |_| {})
+            .unwrap();
+        for (path, before) in files {
+            assert_eq!(fs::read(&path).unwrap(), before, "{}", path.display());
+        }
+        assert_eq!(
+            kendex_core::repo_effects::armed::recorded(records, "bot-instructions").unwrap(),
+            armed
+        );
+    }
+}
+
+#[test]
 fn removal_revokes_automatic_rendering_before_a_declined_reinstall() {
     let fixture = enabled_fixture();
     let lock_path = kendex_core::lock::lock_path(&fixture.env, &fixture.scope);
@@ -975,6 +1108,7 @@ fn removal_revokes_automatic_rendering_before_a_declined_reinstall() {
     let mut said = Vec::new();
 
     kendex_core::repo_effects::undo(
+        &fixture.env,
         &fixture.scope,
         std::slice::from_ref(&declared),
         &mut |line| said.push(line.into_line()),

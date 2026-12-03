@@ -81,10 +81,15 @@ fn installed(home: &Path, launcher: &str) -> PathBuf {
 
 #[allow(clippy::unwrap_used)]
 fn armed(project: &Path) -> bool {
+    recorded(project, "github-repository-settings")
+}
+
+#[allow(clippy::unwrap_used)]
+fn recorded(project: &Path, name: &str) -> bool {
     let repo = kendex_core::guard::Repo::at(project).unwrap();
     kendex_core::repo_effects::armed::recorded(
         kendex_core::repo_effects::armed::record_dir(&repo, false),
-        "github-repository-settings",
+        name,
     )
     .unwrap()
 }
@@ -134,28 +139,189 @@ fn add_reports_only_repository_setup_that_is_still_needed() {
     }
 }
 
+#[allow(clippy::unwrap_used)]
+fn copy_tree(source: &Path, target: &Path) {
+    fs::create_dir_all(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let destination = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+}
+
 #[test]
 #[allow(clippy::unwrap_used)]
-fn the_render_runs_where_nobody_set_the_package_up_and_records_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = rooted(&tmp).join("home");
-    let project = installed(&home, RENDERS);
-    assert!(
-        !project
-            .join(".agents/skills/github-repository-settings")
-            .exists(),
-        "the fixture meant a copy in the harness directory"
-    );
+fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
+    const SUCCESSOR: &str = "github-repository-settings";
+    const PREDECESSOR: &str = "bot-instructions";
+    for (mode, direct, owner, output) in [
+        ("on", true, SUCCESSOR, "full"),
+        ("off", true, SUCCESSOR, "local"),
+        ("off", false, PREDECESSOR, "full"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rooted(&tmp).join("home");
+        let project = home.join("dev/app");
+        let catalog = project.join("catalog/skills");
+        let sources = test_util::checkout_root().join("skills");
+        for name in [SUCCESSOR, PREDECESSOR] {
+            let from = sources.join(name);
+            let to = catalog.join(name);
+            write(
+                &to.join("SKILL.md"),
+                &fs::read_to_string(from.join("SKILL.md")).unwrap(),
+            );
+            for directory in ["scripts", "schemas"] {
+                copy_tree(&from.join(directory), &to.join(directory));
+            }
+        }
+        for name in ["reviewer", "review-gate", "consumer"] {
+            let requires = if name == "consumer" {
+                "dependencies:\n  required: [github-repository-settings]\n"
+            } else {
+                ""
+            };
+            write(
+                &catalog.join(name).join("SKILL.md"),
+                &format!("---\nname: {name}\ndescription: fixture\n{requires}---\nFixture.\n"),
+            );
+        }
+        let selected = if direct { SUCCESSOR } else { "consumer" };
+        write(
+            &project.join("kendex.toml"),
+            &format!(
+                "schema = 8\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\
+             [sources.cat]\npath = \"catalog\"\n[skills.bot-instructions]\nsource = \"cat\"\n\
+             [skills.{selected}]\nsource = \"cat\"\n[bot-instructions]\nschema = 1\n\
+             [bot-instructions.repo]\nname = \"Fixture\"\nsummary = \"Review file fixture.\"\n\
+             [bot-instructions.bots]\ncodex = true\ncopilot = true\n",
+            ),
+        );
+        write(
+            &project.join("kendex.settings.toml"),
+            &format!("[env]\nGITHUB_STANDARD_BOT_REVIEW = \"{mode}\"\n"),
+        );
+        write(
+            &project.join("AGENTS.md"),
+            "# Fixture\n\n## Code Review Rules\n\n## Project Notes\n\nKeep these notes.\n",
+        );
+        git(&project, &["init", "-q", "-b", "main"]);
+        let applied = kendex(&home, &project, &["apply", "--yes", "--leave"]);
+        assert!(
+            applied.status.success(),
+            "{}",
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        let install = project.join(".claude/skills");
+        for name in [SUCCESSOR, PREDECESSOR] {
+            assert!(install.join(name).join("SKILL.md").is_file());
+            assert!(!recorded(&project, name));
+        }
+        let checker = install.join(owner).join("scripts/bot-instructions");
+        let run_library = |verb: &str| {
+            Hardened::package_script(
+                &checker,
+                vec![verb.into(), "--output".into(), output.into()],
+                &project,
+                kendex_core::process::ScriptEnvironment::Installed,
+            )
+            .unwrap()
+            .run()
+            .unwrap()
+        };
+        let adopted = run_library("adopt");
+        assert!(
+            adopted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&adopted.stderr)
+        );
+        git(&project, &["add", "-A"]);
+        let before = fs::read(project.join("AGENTS.md")).unwrap();
 
-    let ran = kendex(&home, &project, &["bot-instructions-render"]);
-    assert_eq!(ran.status.code(), Some(0));
-    assert!(
-        String::from_utf8_lossy(&ran.stdout)
-            .lines()
-            .any(|line| line == "wrote .github/copilot-instructions.md")
-    );
-    assert!(project.join(".github/copilot-instructions.md").exists());
-    assert!(!armed(&project), "the run wrote a setup record");
+        let ran = kendex(&home, &project, &["bot-instructions-render"]);
+
+        assert_eq!(
+            ran.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert_ne!(fs::read(project.join("AGENTS.md")).unwrap(), before);
+        let checked = run_library("check");
+        assert!(
+            checked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        assert_eq!(
+            project.join(".github/copilot-instructions.md").exists(),
+            output == "full"
+        );
+
+        git(&project, &["add", "-A"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "rendered",
+            ],
+        );
+        let trusted_successor = sources.join(SUCCESSOR);
+        let trusted_predecessor = sources.join(PREDECESSOR);
+        let verified = kendex(
+            &home,
+            &project,
+            &[
+                "verify",
+                "--scope",
+                "project",
+                "--json",
+                "--github-repository-settings-from",
+                trusted_successor.to_str().unwrap(),
+                "--bot-instructions-from",
+                trusted_predecessor.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            verified.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        let document: kendex_core::attest::Document =
+            serde_json::from_slice(&verified.stdout).unwrap();
+        let proof = document
+            .rows
+            .iter()
+            .find(|row| row.kind == owner && row.name == owner)
+            .unwrap();
+        assert_eq!(proof.state, kendex_core::attest::State::Ok);
+        assert_eq!(
+            proof.positions.iter().any(|position| {
+                position.path == ".github/copilot-instructions.md"
+                    && position.owns == kendex_core::engine::Owns::File
+            }),
+            output == "full"
+        );
+        assert!(
+            proof
+                .positions
+                .iter()
+                .all(|position| position.path != "AGENTS.md")
+        );
+        assert!(!recorded(&project, SUCCESSOR));
+        assert!(!recorded(&project, PREDECESSOR));
+    }
 }
 
 #[test]

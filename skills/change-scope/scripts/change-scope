@@ -90,9 +90,10 @@
 # The render proof runs `kendex verify --scope
 # project --json` in the head revision's private checkout, with `--base` set to the base-rev:
 # line harness-only printed and `--at-record` beside it, and reads its
-# document. Where verify's help advertises `--bot-instructions-from`, that
-# option licenses the trusted sibling checker's comparison of bot files;
-# the judged package supplies doctrine data only.
+# document. Where supported, `--github-repository-settings-from` and
+# `--bot-instructions-from` supply trusted sibling checkers. The judged
+# packages supply doctrine data only. Older standalone proof cannot select
+# the successor, so it covers standalone installations alone.
 # The classes, first match winning:
 #
 #   render   every surviving changed path has trusted render ownership, `kendex verify`
@@ -286,6 +287,7 @@ HARNESS_ONLY="$SCRIPT_DIR/harness-only"
 # The trusted sibling checker the render proof hands `kendex verify`; absent,
 # verify refuses the option and the proof answers standard.
 BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../bot-instructions"
+GITHUB_REPOSITORY_SETTINGS_DIR="$SCRIPT_DIR/../../github-repository-settings"
 NARROW_CONF="$SCRIPT_DIR/../references/narrow-change.conf"
 # shellcheck source=lib/change-scope.sh
 . "$SCRIPT_DIR/lib/change-scope.sh"
@@ -332,6 +334,37 @@ NARROW_CONF="$SCRIPT_DIR/../references/narrow-change.conf"
 # measures-with: skills/bot-instructions/scripts/lib/verbs.py
 # measures-with: skills/bot-instructions/scripts/lib/writer.py
 # measures-with: skills/bot-instructions/scripts/lib/yamlemit.py
+# measures-with: skills/github-repository-settings/scripts/bot-instructions
+# measures-with: skills/github-repository-settings/scripts/github-repository-settings
+# measures-with: skills/github-repository-settings/scripts/lib/__init__.py
+# measures-with: skills/github-repository-settings/scripts/lib/cli.py
+# measures-with: skills/github-repository-settings/scripts/lib/config.py
+# measures-with: skills/github-repository-settings/scripts/lib/constants.py
+# measures-with: skills/github-repository-settings/scripts/lib/diagnostics.sh
+# measures-with: skills/github-repository-settings/scripts/lib/errors.py
+# measures-with: skills/github-repository-settings/scripts/lib/fsutil.py
+# measures-with: skills/github-repository-settings/scripts/lib/globs.py
+# measures-with: skills/github-repository-settings/scripts/lib/jsonschema.py
+# measures-with: skills/github-repository-settings/scripts/lib/main.py
+# measures-with: skills/github-repository-settings/scripts/lib/manifest.py
+# measures-with: skills/github-repository-settings/scripts/lib/markdown.py
+# measures-with: skills/github-repository-settings/scripts/lib/marker.py
+# measures-with: skills/github-repository-settings/scripts/lib/model.py
+# measures-with: skills/github-repository-settings/scripts/lib/refusals.py
+# measures-with: skills/github-repository-settings/scripts/lib/render.py
+# measures-with: skills/github-repository-settings/scripts/lib/render_coderabbit.py
+# measures-with: skills/github-repository-settings/scripts/lib/render_markdown.py
+# measures-with: skills/github-repository-settings/scripts/lib/render_qodo.py
+# measures-with: skills/github-repository-settings/scripts/lib/repo_toml.py
+# measures-with: skills/github-repository-settings/scripts/lib/run.py
+# measures-with: skills/github-repository-settings/scripts/lib/settings.sh
+# measures-with: skills/github-repository-settings/scripts/lib/spec.py
+# measures-with: skills/github-repository-settings/scripts/lib/tree.py
+# measures-with: skills/github-repository-settings/scripts/lib/validators_bytes.py
+# measures-with: skills/github-repository-settings/scripts/lib/validators_repo.py
+# measures-with: skills/github-repository-settings/scripts/lib/verbs.py
+# measures-with: skills/github-repository-settings/scripts/lib/writer.py
+# measures-with: skills/github-repository-settings/scripts/lib/yamlemit.py
 # The one version of `kendex verify --json` this script reads. The document
 # is the render proof's whole contract with kendex: a kendex printing another
 # version, or none, answers standard rather than being read by guesswork.
@@ -908,6 +941,7 @@ RENDER_REFUSAL=""
 RENDER_MEASURED=""
 VERIFY_JSON=""
 RENDER_BOT_INSTRUCTIONS=false
+RENDER_SUCCESSOR=false
 
 # harness-only validated both committed inventories. Include paths listed
 # at either endpoint so a dropped inventory entry still needs proof.
@@ -990,6 +1024,7 @@ renders_match() { # [mixed SKILL_MARKDOWN]
   fi
   verify_args=(verify --scope project --json)
   RENDER_BOT_INSTRUCTIONS=false
+  RENDER_SUCCESSOR=false
   # Released kendex 1.12.1 lacks this option; post-tag builds can share its
   # version, so help decides support. Keep the legacy proof until the next
   # major release permits removing compatibility with 1.12.1.
@@ -998,6 +1033,12 @@ renders_match() { # [mixed SKILL_MARKDOWN]
     if grep -Eq -- '(^|[[:space:]])--bot-instructions-from([[:space:]=]|$)' <<<"$verify_help"; then
       RENDER_BOT_INSTRUCTIONS=true
       verify_args=("${verify_args[@]}" --bot-instructions-from "$BOT_INSTRUCTIONS_DIR")
+    fi
+    if [ -x "$GITHUB_REPOSITORY_SETTINGS_DIR/scripts/github-repository-settings" ] &&
+      grep -Eq -- '(^|[[:space:]])--github-repository-settings-from([[:space:]=]|$)' <<<"$verify_help"; then
+      RENDER_BOT_INSTRUCTIONS=true
+      RENDER_SUCCESSOR=true
+      verify_args=("${verify_args[@]}" --github-repository-settings-from "$GITHUB_REPOSITORY_SETTINGS_DIR")
     fi
     if [ -n "$base_rev" ] && [ "${2:-}" = true ] &&
       grep -Eq -- '(^|[[:space:]])--allow-record-trails([[:space:]=]|$)' <<<"$verify_help"; then
@@ -1086,7 +1127,13 @@ base_owned() { jq -e --arg path "$1" '(.base_owned // []) | any(.[]; .path as $o
 #
 # Every position a passing row printed, one per line: what it owns, the
 # foreign judgement or `-`, and the path.
-named_positions() { jq -r '.rows[] | select(.state == "ok") | .positions[] | [.owns, (.foreign // "-"), .path] | @tsv' <<<"$VERIFY_JSON"; }
+named_positions() {
+  jq -r --argjson successor "$RENDER_SUCCESSOR" '
+    ($successor or (any(.rows[]; .kind == "skill" and .name == "github-repository-settings") | not)) as $bot_proof
+    | .rows[] | select(.state == "ok" and ($bot_proof or .kind != "bot-instructions")
+                      and ($successor or .kind != "github-repository-settings"))
+    | .positions[] | [.owns, (.foreign // "-"), .path] | @tsv' <<<"$VERIFY_JSON"
+}
 # Without verifier ownership, the shared refresh caller needs release proof.
 # Adoption accepts older shipped copies for replacement; this fallback judges
 # the pinned release under ../SKILL.md § Shared refresh caller ownership.

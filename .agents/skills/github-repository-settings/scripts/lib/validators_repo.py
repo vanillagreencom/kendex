@@ -6,7 +6,7 @@ its bytes are the fresh render `drift` compares against.
 import os
 import shlex
 
-from .constants import CODE_REVIEW_TREE, EXCLUSION_PROSE_COLUMNS
+from .constants import AGENTS_DIRECTIVE, CODE_REVIEW_TREE, EXCLUSION_PROSE_COLUMNS
 from .errors import Finding, RenderError
 from . import fsutil, globs, marker, render, render_markdown
 
@@ -83,6 +83,19 @@ def _marked_region(tree):
     text = tree.read("AGENTS.md")
     return text is not None and any(
         marker.owns("AGENTS.md", body) for body in render.section_bodies(text))
+
+
+def has_full_output(tree):
+    """Recognize a legacy full render after its package dependency leaves."""
+    if _marked_files(tree, ()):
+        return True
+    text = tree.read("AGENTS.md")
+    body = render.region_of(text) if text is not None else None
+    if not marker.owns("AGENTS.md", body):
+        return False
+    prefix, suffix = AGENTS_DIRECTIVE.split("{path}")
+    return any(line.startswith(f"{prefix}{CODE_REVIEW_TREE}/") and line.endswith(f".md{suffix}")
+               for line in body.splitlines())
 
 
 def orphan_files(ctx):

@@ -240,6 +240,7 @@ impl std::fmt::Display for ExecuteError {
 pub fn execute(env: &Env, report: &EngineReport) -> Result<Vec<String>, ExecuteError> {
     let mut said = Vec::new();
     if let Err(error) = kendex_core::repo_effects::undo(
+        env,
         &report.plan.scope,
         &report.repo_effects_leaving,
         // The package's own two streams go out escaped, the way the

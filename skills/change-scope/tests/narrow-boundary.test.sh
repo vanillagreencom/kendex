@@ -300,6 +300,7 @@ while IFS='|' read -r label edit expected; do
   # resolves to a catalog file and is named undeclared, never unresolved.
   cp -R "$CATALOG/orch/scripts" "$fixture/orch/scripts"
   cp -R "$CATALOG/bot-instructions" "$fixture/bot-instructions"
+  cp -R "$CATALOG/github-repository-settings" "$fixture/github-repository-settings"
   conf="$fixture/change-scope/references/narrow-change.conf"
   measured="$fixture/change-scope/scripts/change-scope"
   case "$edit" in

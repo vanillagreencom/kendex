@@ -11,7 +11,7 @@ fail() {
 
 effects() {
   python3 -B - "$@" <<'PY_EFFECTS'
-"""Private write boundary for the package launcher; core alone changes arming."""
+"""Read repository state and retire outputs. Core alone changes arming."""
 
 import os
 from pathlib import Path
@@ -83,8 +83,28 @@ def retire(root, scripts):
             print(f"removed {path}")
 
 
+def predecessor_installed(root, scripts):
+    # New hosts use the installed declaration, including non-sibling layouts.
+    # Older hosts can still recognize a sibling install or their own record.
+    present = os.environ.get("KENDEX_BOT_INSTRUCTIONS_INSTALLED")
+    if present is not None:
+        if present not in ("on", "off"):
+            raise OSError("KENDEX_BOT_INSTRUCTIONS_INSTALLED must be on or off")
+        return present == "on"
+    sibling = Path(scripts).parent.parent / "bot-instructions" / "SKILL.md"
+    if sibling.is_file() or armed(root, "bot-instructions"):
+        return True
+    # An older host with an install record can carry a predecessor in a
+    # different harness. Leave its output when the host cannot confirm absence.
+    try:
+        (Path(root) / ".kendex-lock.json").lstat()
+    except FileNotFoundError:
+        return False
+    return None
+
+
 def main():
-    operation, root, scripts = sys.argv[1:]
+    operation, root, scripts, *args = sys.argv[1:]
     try:
         if operation == "armed":
             if armed(root, "github-repository-settings"):
@@ -92,11 +112,29 @@ def main():
             print("github-repository-settings: not-set-up=github-repository-settings", file=sys.stderr)
             print("Use Set up on the github-repository-settings package page before writing.", file=sys.stderr)
             return 2
-        # Core recovery re-renders the still-armed predecessor. Both packages
-        # use its marker, so preserve all shared outputs until core revokes it.
-        if operation == "core-retire" and armed(root, "bot-instructions"):
-            print("github-repository-settings: cleanup-preserved=bot-instructions")
+        if operation == "adoption":
+            sys.path.insert(0, scripts)
+            from lib import manifest, tree, validators_repo
+            work = tree.open_tree(root, args == ["true"])
+            resolved = manifest.resolve(work)
+            skills = resolved.data.get("skills", {})
+            if not isinstance(skills, dict):
+                raise ValueError(f"{resolved.chosen}: [skills] must be a table")
+            if "github-repository-settings" in skills:
+                print("declared")
+            elif "bot-instructions" in resolved.data and validators_repo.has_full_output(work):
+                print("full")
+            else:
+                print("undeclared")
             return 0
+        # Both packages use the same marker. Preserve shared output as long
+        # as the predecessor is installed, including before setup.
+        if operation == "core-retire":
+            installed = predecessor_installed(root, scripts)
+            if installed is not False:
+                reason = "bot-instructions" if installed else "predecessor-installation-unknown"
+                print(f"github-repository-settings: cleanup-preserved={reason}")
+                return 0
         retire(root, scripts)
         return 0
     except Exception as error:
@@ -115,13 +153,15 @@ usage() {
 Usage: github-repository-settings <adopt|render|retire|setup-install|setup-retire|region-bounds|check [--staged]> [options]
 
 Options: --repo PATH, --dry-run, --discover, --json, --help
+Trusted check: check --repo ABS --spec ABS --json
 region-bounds forwards --input PATH to the shared library without repository settings.
 The bot-instructions library owns render, preview and check semantics.
 Exit codes: 0 clean, 1 findings, 2 could not complete.
 When review mode is unset and an installed bot-instructions package stands
 beside this one, render, setup-install and check run its full output.
-Otherwise check exits 0 with empty stdout, and its first stderr line is
-github-repository-settings: not-adopted=unset.
+Without the standalone package, a configured dependency keeps full output
+where existing full renders carry the marker. A configured direct install
+needs a mode. An unset mode with neither form reports not-adopted=unset.
 A completed check --json emits a report even when it verifies zero whole files.
 EOF
 }
@@ -140,8 +180,10 @@ if [ "$verb" = region-bounds ]; then
   exec "$library" "$@"
 fi
 repo=.
+spec=''
 preview=false
 staged=false
+json=false
 args=("$verb")
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -161,13 +203,30 @@ while [ "$#" -gt 0 ]; do
       preview=true; args+=("$1"); shift ;;
     --json)
       [ "$verb" = check ] || fail usage --json 'Only check accepts --json.'
+      json=true
       args+=("$1"); shift ;;
+    --spec)
+      [ "$verb" = check ] && [ "$#" -ge 2 ] && [ -n "$2" ] || fail usage --spec 'Supply a spec path for check.'
+      spec=$2
+      shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) fail usage "$1" 'Use --help for supported options.' ;;
   esac
 done
 
-cd -- "$repo" || fail repository "$repo" 'Could not open the repository.'
+if [ -n "$spec" ]; then
+  case "$repo" in /*|[A-Za-z]:[\\/]*) ;; *) fail usage --repo 'Trusted check requires an absolute repository path.' ;; esac
+  case "$spec" in /*|[A-Za-z]:[\\/]*) ;; *) fail usage --spec 'Trusted check requires an absolute spec path.' ;; esac
+  [ "$json" = true ] || fail usage --json 'Trusted check requires --json.'
+  [ "$staged" = false ] || fail usage --staged 'Trusted check reads committed settings.'
+  # Keep child executable lookup beside the trusted checker, including on
+  # Windows where the current directory can precede PATH.
+  cd -- "$script_dir"
+  args+=(--spec "$spec")
+else
+  cd -- "$repo" || fail repository "$repo" 'Could not open the repository.'
+  repo=$PWD
+fi
 # Core owns consent and arming. Ordinary writes only read its existing record;
 # setup-install is the declared operation core licenses before recording setup.
 if [ "$preview" = false ] && { [ "$verb" = render ] || [ "$verb" = adopt ] || [ "$verb" = retire ]; }; then
@@ -184,13 +243,22 @@ fi
 settings_lib="$script_dir/lib/settings.sh"
 [ -r "$settings_lib" ] || fail settings-load "$settings_lib" 'Could not load the settings library.'
 # shellcheck source=lib/settings.sh
-source "$settings_lib" || exit 2
-if [ "$staged" = true ]; then
+source "$script_dir/lib/settings.sh" || exit 2
+if [ "$staged" = true ] || [ -n "$spec" ]; then
   staged_settings="$(mktemp -d)" || fail scratch settings 'Could not create the staged settings copies.'
   trap 'rm -rf -- "$staged_settings"' EXIT
-  rg_settings_index_sources "$staged_settings" || exit 2
+  settings_source=index
+  if [ -n "$spec" ]; then
+    unset REVIEW_GATE_SETTINGS_FILE GITHUB_STANDARD_BOT_REVIEW
+    settings_source=committed
+  fi
+  rg_settings_git_sources "$staged_settings" "$repo" "$settings_source" || exit 2
 fi
-review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
+if [ -n "$spec" ]; then
+  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '' '')" || exit 2
+else
+  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
+fi
 # A consumer that has not chosen a mode keeps the standalone package's full
 # output while that package stands beside this one. Its retirement (KEN-2362
 # proposal c28ea5bc) removes this route together with the package.
@@ -199,15 +267,21 @@ case "$verb:$review" in
   *:off) mode=(--output local) ;;
   *:on) mode=(--output full) ;;
   render:|setup-install:|check:)
-    if [ -x "$standalone" ]; then
+    if [ -z "$spec" ] && [ -x "$standalone" ]; then
       library=$standalone
       mode=()
-    elif [ "$verb" = check ]; then
-      printf '%s\n' 'github-repository-settings: not-adopted=unset' \
-        'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
-      exit 0
     else
-      mode=(--require-output-mode)
+      adoption="$(effects adoption "$repo" "$script_dir" "$staged")" || exit 2
+      case "$adoption" in
+        full) mode=(--output full) ;;
+        *)
+          if [ "$verb:$adoption" = check:undeclared ]; then
+            printf '%s\n' 'github-repository-settings: not-adopted=unset' \
+              'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
+            exit 0
+          fi
+          mode=(--require-output-mode) ;;
+      esac
     fi
     ;;
   *) fail setting GITHUB_STANDARD_BOT_REVIEW 'Choose off or on.' ;;
@@ -217,9 +291,9 @@ esac
 [ "$verb" != setup-install ] || args[0]=render
 if [ "$verb" = adopt ] && [ "$preview" = false ]; then
   status=0
-  "$library" adopt --dry-run --repo "$PWD" "${mode[@]}" || status=$?
+  "$library" adopt --dry-run --repo "$repo" "${mode[@]}" || status=$?
   [ "$status" -le 1 ] || exit "$status"
 fi
 status=0
-"$library" "${args[@]}" --repo "$PWD" ${mode[@]+"${mode[@]}"} || status=$?
+"$library" "${args[@]}" --repo "$repo" ${mode[@]+"${mode[@]}"} || status=$?
 exit "$status"

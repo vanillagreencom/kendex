@@ -62,6 +62,9 @@ pub struct Output {
     /// Run this trusted bot-instructions package's checker once to compare whole bot files. DIR must be outside the checked project. The installed package supplies doctrine data only; no installed checker runs under this licence
     #[arg(long, value_name = "DIR")]
     pub bot_instructions_from: Option<PathBuf>,
+    /// Run this trusted github-repository-settings package's checker once to compare review files when it owns them. DIR must be outside the checked project. The installed package supplies doctrine data only
+    #[arg(long, value_name = "DIR")]
+    pub github_repository_settings_from: Option<PathBuf>,
 }
 
 impl Output {
@@ -485,22 +488,46 @@ fn bot_instruction_rows(
     tally: &mut Tally,
     style: &Style,
 ) {
-    if !named("bot-instructions") {
-        return;
-    }
-    let Some(trusted) = output.bot_instructions_from.as_deref() else {
-        return;
+    let standalone = output
+        .bot_instructions_from
+        .as_deref()
+        .filter(|_| named("bot-instructions"));
+    let successor = output
+        .github_repository_settings_from
+        .as_deref()
+        .filter(|_| named("github-repository-settings"));
+    use kendex_core::bot_instructions::{Verified, verify, verify_selected};
+    let verified = match (standalone, successor) {
+        (_, Some(successor)) => verify_selected(env, scope, standalone, successor),
+        (Some(standalone), None) => verify(env, scope, standalone).map(|result| {
+            result.map(|positions| Verified {
+                package: "bot-instructions".to_owned(),
+                positions,
+            })
+        }),
+        (None, None) => return,
     };
-    let (positions, problem) = match kendex_core::bot_instructions::verify(env, scope, trusted) {
-        Ok(Some(positions)) => (positions, None),
+    let (package, positions, problem) = match verified {
+        Ok(Some(Verified { package, positions })) => (package, positions, None),
         Ok(None) => return,
-        Err(error) => (Vec::new(), Some(error.to_string())),
+        Err(error) => {
+            let package = match &error {
+                kendex_core::error::CoreError::Guard { check, .. }
+                    if check == "bot-instructions" =>
+                {
+                    check
+                }
+                _ if successor.is_some() => "github-repository-settings",
+                _ => "bot-instructions",
+            };
+            (package.to_owned(), Vec::new(), Some(error.to_string()))
+        }
     };
-    ui::stderr(&style.report_verdict("bot-instructions", problem.as_deref()));
+    ui::stderr(&style.report_verdict(&package, problem.as_deref()));
     tally.bots_failed += usize::from(problem.is_some());
     tally.rows.push(placer.row(
-        "bot-instructions",
-        "bot-instructions",
+        &package,
+        &package,
         None,
         State::of(problem.is_none()),
         problem,

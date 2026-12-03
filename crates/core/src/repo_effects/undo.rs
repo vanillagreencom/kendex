@@ -5,7 +5,13 @@
 //! account — a second spelling of this would be a second answer to "was
 //! that repository disarmed".
 
-use super::{DeclaredEffects, armed, run_script, setup, touches_git};
+use crate::env::Env;
+use crate::model::Scope;
+use crate::process::{Hardened, ScriptEnvironment};
+
+use super::{
+    DeclaredEffects, armed, resolve_script, run_script, script_report, setup, touches_git,
+};
 
 /// A line an undo produced, tagged with where it came from.
 ///
@@ -103,12 +109,13 @@ impl From<crate::error::CoreError> for UndoError {
 /// outside a repository — is not run. Otherwise removing a package from a
 /// plain directory failed every time, over hooks it could never have had.
 pub fn undo(
-    scope: &crate::model::Scope,
+    env: &Env,
+    scope: &Scope,
     leaving: &[DeclaredEffects],
     spoke: &mut dyn FnMut(Spoken),
 ) -> std::result::Result<(), UndoError> {
     use crate::names::shown;
-    let crate::model::Scope::Project { root } = scope else {
+    let Scope::Project { root } = scope else {
         return Ok(());
     };
     // Asked once, and only when something leaving would need the answer:
@@ -143,11 +150,19 @@ pub fn undo(
             )));
             continue;
         };
+        let predecessor_installed =
+            match crate::bot_instructions::standalone_predecessor(&declared.name) {
+                Some(previous) => Some(
+                    !leaving.iter().any(|package| package.name == previous)
+                        && crate::engine::installed_declaration(env, scope, previous)?.is_some(),
+                ),
+                None => None,
+            };
         spoke(Spoken::Note(format!(
             "{name}: running {}",
             shown(uninstaller)
         )));
-        let report = run_script(scope, &declared.root, uninstaller)?;
+        let report = run_uninstaller(scope, declared, uninstaller, predecessor_installed)?;
         for line in report.stderr {
             spoke(Spoken::Stderr(line));
         }
@@ -177,4 +192,22 @@ pub fn undo(
         }
     }
     Ok(())
+}
+
+pub(super) fn run_uninstaller(
+    scope: &Scope,
+    declared: &DeclaredEffects,
+    uninstaller: &str,
+    predecessor_installed: Option<bool>,
+) -> crate::error::Result<crate::guard::GuardReport> {
+    let Some(installed) = predecessor_installed else {
+        return run_script(scope, &declared.root, uninstaller);
+    };
+    let (repo, program, argv) = resolve_script(scope, &declared.root, uninstaller)?;
+    let script = Hardened::package_script(&program, argv, repo, ScriptEnvironment::Installed)?;
+    // The package knows its markers. The host knows where installed skills land.
+    script_report(script.env(
+        "KENDEX_BOT_INSTRUCTIONS_INSTALLED",
+        if installed { "on" } else { "off" },
+    ))
 }

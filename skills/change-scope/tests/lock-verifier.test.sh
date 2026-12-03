@@ -23,7 +23,7 @@ export VERIFIER_DOCUMENT="$SANDBOX/verifier-document"
 printf '%s\n' '{"version":1,"clean":true,"checked":2,"failed":0,"rows":[{"state":"ok","positions":[{"path":".kendex-lock.json","owns":"file"}]},{"state":"ok","positions":[{"path":".agents/skills/orch","owns":"tree"}]}]}' \
   >"$VERIFIER_DOCUMENT"
 
-write_verifier() { # NAME VERSION BOT_FLAG_SUPPORTED SHAPE...
+write_verifier() { # NAME VERSION BOT_PROOF (false|true|successor) SHAPE...
   local dir="$SANDBOX/$1"
   mkdir -p "$dir"
   printf '%s\n' "$2" >"$dir/version"
@@ -43,15 +43,21 @@ if [ "$*" = --version ]; then
 fi
 if [ "$*" = 'verify --help' ]; then
   printf '%s\n' '  --scope <SCOPE> --json'
-  if [ "$bot_flag_supported" = true ]; then
+  if [ "$bot_flag_supported" != false ]; then
     printf '%s\n' '  --bot-instructions-from <DIR>'
+  fi
+  if [ "$bot_flag_supported" = successor ]; then
+    printf '%s\n' '  --github-repository-settings-from <DIR>'
   fi
   exit 0
 fi
 printf '%s\n' "${here##*/}" >>"$VERIFIER_CALLS"
 printf '%s\n' "$@" >>"$VERIFIER_ARGS"
 for arg in "$@"; do
-  if [ "$arg" = --bot-instructions-from ] && [ "$bot_flag_supported" != true ]; then
+  if [ "$arg" = --bot-instructions-from ] && [ "$bot_flag_supported" = false ]; then
+    exit 2
+  fi
+  if [ "$arg" = --github-repository-settings-from ] && [ "$bot_flag_supported" != successor ]; then
     exit 2
   fi
 done
@@ -64,6 +70,7 @@ STUB
 }
 write_verifier pinned 1.2.0 false v1
 write_verifier lock 1.2.0+main.365.1cdc8b27 true v1 v2
+write_verifier successor 1.2.0+main.366.1cdc8b27 successor v1 v2
 write_verifier unversioned '' false v1
 PINNED_PATH="$SANDBOX/pinned:$PATH"
 LOCK_KENDEX="$SANDBOX/lock/kendex"
@@ -128,6 +135,34 @@ a lock kendex that is not executable is no verifier|not-executable|record|class=
 a lock kendex whose version cannot be read is named unreadable in its refusal|unversioned|record|class=standard measured=false cause=verify-refused verifier=lock version=unreadable|unversioned|legacy
 CASES
 require_rows lock-verifier "$rows"
+
+# The old verifier could compare matching standalone bytes even where the
+# successor owns the effect. Its checkout rows locate the ambiguity.
+git -C "$repo" checkout -q -B bot "$base"
+commit_paths "$repo" 'matching review instructions' .github/workflows/ci.yml .agents/skills/orch/SKILL.md
+for capability in standalone with-successor successor; do
+  jq -cn --arg capability "$capability" '
+    {version:1,clean:true,checked:2,failed:0,rows:(
+      [{kind:(if $capability == "successor" then "github-repository-settings" else "bot-instructions" end),
+        state:"ok",positions:[{path:".github/workflows/ci.yml",owns:"file"}]},
+       {kind:"skill",name:"orch",state:"ok",positions:[{path:".agents/skills/orch",owns:"tree"}]}]
+      + (if $capability == "standalone" then [] else
+        [{kind:"skill",name:"github-repository-settings",state:"ok",positions:[]}] end))}' >"$VERIFIER_DOCUMENT"
+  verifier="$SANDBOX/lock"
+  wanted_class=render
+  case "$capability" in
+    with-successor) wanted_class=standard ;;
+    successor) verifier="$SANDBOX/successor" ;;
+  esac
+  : >"$VERIFIER_ARGS"
+  PATH="$verifier:$PATH" assert_class "$capability review ownership" "$wanted_class" \
+    --repo "$repo" --event pull_request --base "$base" --head HEAD
+  if [ "$capability" = successor ]; then
+    assert_eq 'the classifier passes the trusted successor package' \
+      "$(dirname "$CHANGE_SCOPE")/../../github-repository-settings" \
+      "$(sed -n '/^--github-repository-settings-from$/{n;p;}' "$VERIFIER_ARGS")"
+  fi
+done
 
 # The verifier that ran is on the log with its version, pass or refusal.
 git -C "$repo" checkout -q -B case "$base"
