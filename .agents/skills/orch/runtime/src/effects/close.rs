@@ -14,7 +14,7 @@
 //! answer refuses with its cause; nothing past a refusal runs.
 
 use agent_runtime::record::Locking;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -506,6 +506,7 @@ pub fn close_lane(
         journal_root,
         mail_guard: Cell::new(retry_mail_guard),
         close_reads: RefCell::new(CloseReads::preflight(&lane, caps)),
+        delivery_cycle: OnceCell::new(),
     };
     if let Some(target) = done_sandbox {
         if !cleanup_retry {
@@ -563,6 +564,7 @@ struct Close<'a> {
     journal_root: Option<&'a str>,
     mail_guard: Cell<bool>,
     close_reads: RefCell<CloseReads>,
+    delivery_cycle: OnceCell<std::result::Result<state::CycleRow, String>>,
 }
 
 /// What the wall's account reading said: the `account=` word of a
@@ -1047,17 +1049,10 @@ impl Close<'_> {
         if let Some(delivery) = &self.r.delivery
             && !matches!(ground, Ground::Keep(_))
         {
-            match crate::ops::cycle::recorded(
-                self.settings,
-                Path::new("gh"),
-                self.path,
-                self.lane,
-                delivery,
-                self.env.now_secs,
-            ) {
+            match self.delivery_cycle(delivery) {
                 Ok(row) => {
                     landing.notes.extend(row.notes.iter().cloned());
-                    landing.cycle = Some(row);
+                    landing.cycle = Some(row.clone());
                 }
                 Err(cause) if disposal.is_some_and(|d| d.of.record()) => {
                     landing
@@ -1065,12 +1060,7 @@ impl Close<'_> {
                         .push(format!("cycle-unrecorded cause={cause}"));
                     record = true;
                 }
-                Err(cause) => {
-                    return Err(refused(
-                        "cycle-unrecorded",
-                        &[("item", self.item()), ("cause", &cause)],
-                    ));
-                }
+                Err(cause) => return Err(self.cycle_unrecorded(cause)),
             }
         }
         let mut refresh_primary = false;
@@ -1343,27 +1333,54 @@ impl Close<'_> {
         )
     }
 
-    /// Whether the record's merge cycle, or the delivery the request names,
-    /// stands and the lane's last work is over: its item closed out or its
-    /// worktree gone, read here ([`hosted::left_locally`], the watch's own
-    /// reading) or on its host through the provider where it is hosted
-    /// ([`hosted::record_left`]). The close-out runs only once the project's
-    /// verification passed: it removes the live state record, or, in a
-    /// confined lane, stamps it with this attempt's end and leaves it for
-    /// the open item. The close stops the session before it releases the
-    /// worktree, so a lane need not remove the directory it runs in. A
-    /// recorded merge alone is no proof: a lane resumed on a merged item
-    /// works on with its record standing. A read that fails refuses.
+    fn delivery_cycle(
+        &self,
+        delivery: &ops::Delivery,
+    ) -> &std::result::Result<state::CycleRow, String> {
+        self.delivery_cycle.get_or_init(|| {
+            crate::ops::cycle::recorded(
+                self.settings,
+                Path::new("gh"),
+                self.path,
+                self.lane,
+                delivery,
+                self.env.now_secs,
+            )
+        })
+    }
+
+    fn cycle_unrecorded(&self, cause: &str) -> Error {
+        refused(
+            "cycle-unrecorded",
+            &[("item", self.item()), ("cause", cause)],
+        )
+    }
+
+    /// The close stops the session before releasing its worktree. A standing
+    /// worktree therefore needs affirmative close-out evidence. The merge
+    /// must also belong to the current session, including a named delivery.
     fn merged_and_done(&self) -> Result<bool> {
-        if !(super::stop::record_merged(self.lane) || self.r.delivery.is_some()) {
+        let delivery = self.r.delivery.as_ref();
+        if delivery.is_none()
+            && !self
+                .lane
+                .extra
+                .get("cycle")
+                .is_some_and(|cycle| super::stop::attempt_landed(self.lane, cycle))
+        {
             return Ok(false);
         }
         let root = self.lane.mail_root.as_deref().unwrap_or("");
-        if !self.hosted() {
-            return match hosted::left_locally(&self.settings.state_dir, self.lane) {
-                HostAnswer::Gone => Ok(true),
-                HostAnswer::Live(()) => Ok(false),
-                HostAnswer::Unreadable { cause } => Err(refused(
+        let left = if self.hosted() {
+            hosted::record_left(self.scripts, self.lane)
+        } else {
+            hosted::left_locally(&self.settings.state_dir, self.lane)
+        };
+        match left {
+            HostAnswer::Gone => {}
+            HostAnswer::Live(()) => return Ok(false),
+            HostAnswer::Unreadable { cause } if !self.hosted() => {
+                return Err(refused(
                     "state-unreadable",
                     &[
                         ("item", self.item()),
@@ -1375,21 +1392,26 @@ impl Close<'_> {
                         ),
                         ("cause", &cause),
                     ],
-                )),
-            };
+                ));
+            }
+            HostAnswer::Unreadable { cause } => {
+                return Err(refused(
+                    if cause.split_whitespace().nth(1) == Some(hosted::BUSY) {
+                        hosted::BUSY
+                    } else {
+                        "worktree-read-failed"
+                    },
+                    &[("item", self.item()), ("root", root), ("cause", &cause)],
+                ));
+            }
         }
-        match hosted::record_left(self.scripts, self.lane) {
-            HostAnswer::Gone => Ok(true),
-            HostAnswer::Live(()) => Ok(false),
-            HostAnswer::Unreadable { cause } => Err(refused(
-                if cause.split_whitespace().nth(1) == Some(hosted::BUSY) {
-                    hosted::BUSY
-                } else {
-                    "worktree-read-failed"
-                },
-                &[("item", self.item()), ("root", root), ("cause", &cause)],
-            )),
-        }
+        let Some(delivery) = delivery else {
+            return Ok(true);
+        };
+        self.delivery_cycle(delivery)
+            .as_ref()
+            .map(|row| super::stop::attempt_landed(self.lane, &row.cycle))
+            .map_err(|cause| self.cycle_unrecorded(cause))
     }
 
     /// An ask the lane holds unanswered refuses the close: the answer would

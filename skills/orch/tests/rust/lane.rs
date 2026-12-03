@@ -3966,6 +3966,18 @@ fn a_hosted_lane_whose_merge_landed_and_worktree_left_ends_with_its_items_files_
     assert_eq!(row["disposition"], "ended", "{row}");
 }
 
+fn remove_hosted_item_state(fleet: &Fleet, state_dir: &Path) -> Value {
+    let removed = isolated()
+        .current_dir(fleet.state_dir())
+        .env("ORCH_ARCHIVE_ROOT", "")
+        .arg("--state-dir")
+        .arg(state_dir)
+        .args(["state", "remove", "--item", "KEN-1"])
+        .output()
+        .unwrap();
+    reply(&removed)
+}
+
 /// A merged hosted lane whose worktree stands is done once its item's
 /// close-out removed the item's live record from the clone the worktree's
 /// `.git` names, both read on the provider's disk: with the record
@@ -3978,24 +3990,24 @@ fn a_hosted_lane_whose_merge_landed_and_worktree_left_ends_with_its_items_files_
 #[test]
 fn a_merged_hosted_lane_whose_worktree_stands_is_done_once_its_items_record_left_the_clone() {
     const RECORD: &str = "/w/clone/tmp/items/KEN-1/workflow-state-KEN-1.json";
-    for (case, standing, cat_status, refused) in [
-        ("record standing", true, None, Some(("pane-missing", None))),
+    for (case, close_out, cat_status, refused) in [
+        ("record standing", false, None, Some(("pane-missing", None))),
         (
             "record unreadable",
-            true,
+            false,
             Some("1"),
             Some(("worktree-read-failed", Some("cat exit=1"))),
         ),
         (
             "record read capped",
-            true,
+            false,
             Some("held"),
             Some((
                 "host-busy",
                 Some("cat host-busy count=1 cap=1 verb=cat item=KEN-1"),
             )),
         ),
-        ("record removed", false, None, None),
+        ("record removed", true, None, None),
     ] {
         let mut fleet = Fleet::hosted(4);
         let disk = fleet.state_dir().join("provider-disk");
@@ -4006,10 +4018,13 @@ fn a_merged_hosted_lane_whose_worktree_stands_is_done_once_its_items_record_left
             "gitdir: /w/clone/.git/worktrees/ken-1\n",
         )
         .unwrap();
-        if standing {
-            let record = disk.join(RECORD.trim_start_matches('/'));
-            std::fs::create_dir_all(record.parent().unwrap()).unwrap();
-            std::fs::write(&record, "{}").unwrap();
+        let record = disk.join(RECORD.trim_start_matches('/'));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        if close_out {
+            git_checkout(fleet.state_dir());
+            let removed = remove_hosted_item_state(&fleet, &disk.join("w/clone/tmp"));
+            assert_eq!(removed["ok"], true, "{case}: {removed}");
         }
         match cat_status {
             Some("held") => {
@@ -9146,19 +9161,34 @@ fn a_close_preserves_a_failed_tracker_read_before_box_repair() {
 /// its screen reads: on a provider that captures its own pane drawn at the
 /// harness's working hint, or failing its capture, the lane ends on its
 /// merge (`disposition: ended`, item files kept on its open item) with its
-/// harness stopped through the provider; with its item's record standing in
-/// the clone the same screen refuses `lane-live state=working` and stops
-/// nothing.
+/// harness stopped through the provider. While the state stands or before
+/// its first write, the same screen refuses and the sandbox remains.
 #[test]
 fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_reads() {
     const RECORD: &str = "/w/clone/tmp/items/KEN-1/workflow-state-KEN-1.json";
     let working = "❯ do the thing\n✻ Working… (esc to interrupt)\n";
-    for (case, capture_fails, standing) in [
-        ("working, its record standing", false, true),
-        ("working, its record left", false, false),
-        ("its capture failing, its record left", true, false),
+    for (case, capture_fails, state_present, closed_out, current_merge) in [
+        ("fresh attempt with prior merge", false, false, false, false),
+        (
+            "current merge before the first state write",
+            false,
+            false,
+            false,
+            true,
+        ),
+        ("working, its record standing", false, true, false, true),
+        ("its prior attempt merged", false, true, true, false),
+        ("working, its close-out complete", false, true, true, true),
+        (
+            "its capture failing, its close-out complete",
+            true,
+            true,
+            true,
+            true,
+        ),
     ] {
         let mut fleet = Fleet::verb_pane(working);
+        git_checkout(fleet.state_dir());
         if capture_fails {
             fleet.answer("CAPTURE_STATUS", "1");
         }
@@ -9170,17 +9200,25 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             "gitdir: /w/clone/.git/worktrees/ken-1\n",
         )
         .unwrap();
-        if standing {
+        if state_present {
             let record = disk.join(RECORD.trim_start_matches('/'));
             std::fs::create_dir_all(record.parent().unwrap()).unwrap();
             std::fs::write(&record, "{}").unwrap();
         }
+        if closed_out {
+            let removed = remove_hosted_item_state(&fleet, &disk.join("w/clone/tmp"));
+            assert_eq!(removed["ok"], true, "{case}: {removed}");
+        }
         fleet.answer("STOP_ENDS", "1");
-        fleet.write_lanes(vec![hosted_lane("KEN-1")]);
+        let mut lane = hosted_lane("KEN-1");
+        if !current_merge {
+            lane["session_since"] = json!("2026-01-29T15:20:00Z");
+        }
+        fleet.write_lanes(vec![lane]);
         fleet.plant_tracker("KEN-1", "started");
         let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
         let calls = fleet.provider_calls();
-        if standing {
+        if !closed_out || !current_merge {
             assert_eq!(answer["refusal"]["key"], "lane-live", "{case}: {answer}");
             assert_eq!(refusal_fields(&answer)["state"], "working", "{case}");
             assert!(
@@ -9188,6 +9226,7 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
                 "{case}: {calls:?}"
             );
             assert_eq!(fleet.lane("KEN-1")["status"], "running", "{case}");
+            assert!(worktree.exists(), "{case}: the working folder remains");
             continue;
         }
         assert_eq!(answer["result"]["word"], "closed", "{case}: {answer}");

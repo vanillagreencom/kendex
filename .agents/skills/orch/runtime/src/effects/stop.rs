@@ -605,7 +605,7 @@ impl Close<'_> {
     fn current_attempt_landed(&self) -> bool {
         self.cycle
             .or_else(|| self.lane.extra.get("cycle"))
-            .is_some_and(|cycle| hosted_attempt_landed(self.lane, cycle))
+            .is_some_and(|cycle| attempt_landed(self.lane, cycle))
     }
 
     /// Whether the provider's close takes `--merged`, which lets it cut the
@@ -1281,9 +1281,8 @@ fn cycle_merged(cycle: &Value) -> bool {
                 .is_some_and(|m| !m.is_empty()))
 }
 
-/// A hosted row keeps its previous cycle across launches. A landing counts
-/// for the current attempt at or after that attempt began.
-fn hosted_attempt_landed(lane: &Lane, cycle: &Value) -> bool {
+/// A resumed row can keep a delivery from an earlier session.
+pub(super) fn attempt_landed(lane: &Lane, cycle: &Value) -> bool {
     let started = lane
         .session_since
         .as_deref()

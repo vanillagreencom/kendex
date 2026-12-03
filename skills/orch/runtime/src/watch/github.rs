@@ -1434,7 +1434,7 @@ pub(super) enum FinishedMerge<'a> {
     None,
 }
 
-/// A hosted lane can see a baseline written before this attempt, while its
+/// A lane can see a baseline written before this attempt, while its
 /// first launch time persists across attempts. An undated or incomplete
 /// row can qualify once the GitHub duty refreshes it. The latest eligible hosted
 /// merge is the delivery, even when the GitHub reads return it out of order.
@@ -1449,11 +1449,10 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
         return FinishedMerge::Undated;
     }
     let hosted = super::hosted::host_of(lane) != "local";
-    let floor = if hosted
-        && let Some(stamp) = lane
-            .session_since
-            .as_deref()
-            .or(lane.launched_at.as_deref())
+    let floor = if let Some(stamp) = lane
+        .session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
     {
         let Some(at) = clock::epoch_secs(stamp) else {
             return FinishedMerge::None;
@@ -3593,6 +3592,28 @@ mod tests {
                     )
             ));
         }
+    }
+
+    #[test]
+    fn a_local_close_selects_a_current_merge_over_an_earlier_attempts_merge() {
+        let lane: Lane = serde_json::from_value(serde_json::json!({
+            "item": "KEN-1", "status": "running", "repo": "owner/repo",
+            "session_since": clock::iso_utc(1790812800),
+        }))
+        .unwrap();
+        let mut baseline = Baseline::default();
+        baseline.apply(Change::Set {
+            kind: MERGED_ROW.to_owned(),
+            identity: lane.item.clone(),
+            value: "owner/repo#8@1790812801 owner/repo#7@1790812799".to_owned(),
+        });
+        assert!(matches!(
+            finished_merge(&baseline, &lane),
+            FinishedMerge::Eligible {
+                repo: "owner/repo",
+                pr: 8,
+            }
+        ));
     }
 
     fn pull(number: u64, branch: &str, owner: Option<&str>, title: &str, body: &str) -> Pull {
