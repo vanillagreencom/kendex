@@ -280,14 +280,16 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
         );
     };
     assert_armed(copilot_turn(&world, &env, Some(HookWaiter::Bash(vm_wake))));
-    let absent = copilot_turn(&world, &env, None);
-    assert_eq!(absent.code, 0, "{}", absent.stderr);
-    assert!(
-        absent.keyed().contains(&"wake=unarmed"),
-        "{}",
-        absent.stderr
-    );
-    assert!(absent.stderr.contains(start), "{}", absent.stderr);
+    let assert_unarmed = |case: &str, absent: TurnOut| {
+        assert_eq!(absent.code, 0, "{case}: {}", absent.stderr);
+        assert!(
+            absent.keyed().contains(&"wake=unarmed"),
+            "{case}: {}",
+            absent.stderr
+        );
+        assert!(absent.stderr.contains(start), "{case}: {}", absent.stderr);
+    };
+    assert_unarmed("no waiter", copilot_turn(&world, &env, None));
 
     let unseen = registered_stop(&world, &env, "claude", None);
     assert_eq!(unseen.code, 2, "{}", unseen.stderr);
@@ -326,6 +328,22 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
         .unwrap()
         .1 = format!("sh {} ", regex::escape(service.to_str().unwrap()));
     assert_armed(copilot_turn(&world, &service_env, None));
+
+    #[cfg(target_os = "linux")]
+    {
+        // The attached FIFO reader stays alive with empty argv during each scan.
+        let fifo = world.root.join("empty-argv-with-service");
+        assert_armed(copilot_turn(
+            &world,
+            &service_env,
+            Some(HookWaiter::EmptyArgv(&fifo)),
+        ));
+        let fifo = world.root.join("empty-argv-without-match");
+        assert_unarmed(
+            "empty argv beside nonmatching processes",
+            copilot_turn(&world, &env, Some(HookWaiter::EmptyArgv(&fifo))),
+        );
+    }
 
     let watch = Owned::sleep();
     let cwd = live_claim(&world, &watch);
