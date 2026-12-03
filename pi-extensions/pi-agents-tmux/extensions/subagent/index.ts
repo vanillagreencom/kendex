@@ -1664,6 +1664,7 @@ export default function (pi: ExtensionAPI) {
 	registerSettledHandler(pi, handleChildSettled);
 
 	pi.on("session_shutdown", async (event) => {
+		const paneShutdown = event.reason === "quit" ? stopPaneOwner() : undefined;
 		resetModelWarning();
 		// Every poller stops before the first await: a tick during a stalled
 		// drain could otherwise claim and deliver work after shutdown began.
@@ -1675,7 +1676,7 @@ export default function (pi: ExtensionAPI) {
 		completionPoller = undefined;
 		childInboxPoller = undefined;
 		runtimeLaneRefresh = undefined;
-		if (event.reason === "quit") await stopPaneOwner();
+		await paneShutdown;
 		await drainCurrentTmuxPaneTitle();
 		await drainSessionPersistences();
 		if (dashboardCtx) setMiniDashboardWidget(dashboardCtx, SUBAGENT_WIDGET_KEY, MINI_DASHBOARD_RANK.AGENTS, undefined);

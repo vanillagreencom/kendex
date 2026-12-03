@@ -175,11 +175,11 @@ async function seedLatestTask(runtimeRoot: string, kind: "oneshot" | "pane") {
 	await upsertTaskRecord(runtimeRoot, { taskId: "generalist-1", agent: "generalist", task: "tidy the docs", status: "completed", kind, createdAt: now, updatedAt: now });
 }
 
-// One row per rule: a registry entry is stopped as a pane whatever ran last,
+// A pane entry requires verified ownership whatever ran last,
 // and only a one-shot latest task makes a missing entry a headless retirement.
 for (const row of [
 	{ label: "no pane entry and a one-shot latest task is headless", pane: false, kind: "oneshot", expect: "headless" },
-	{ label: "a pane entry is stopped as a pane after a one-shot task", pane: true, kind: "oneshot", expect: "pane" },
+	{ label: "an unverifiable pane entry does not retire as headless after a one-shot task", pane: true, kind: "oneshot", expect: { code: "PANE_OWNER_UNKNOWN" } },
 	{ label: "no pane entry and a pane latest task is refused", pane: false, kind: "pane", expect: /No pane registry entry for agent: generalist/ },
 ] as const) {
 	test(`retireSubagent: ${row.label}`, async () => {
@@ -188,7 +188,7 @@ for (const row of [
 		if (row.pane) await writePaneRegistry(runtimeRoot, { generalist: paneEntry(runtimeRoot) });
 		await seedLatestTask(runtimeRoot, row.kind);
 
-		if (row.expect instanceof RegExp) {
+		if (typeof row.expect !== "string") {
 			await assert.rejects(retireSubagent(runtimeRoot, "generalist"), row.expect);
 			return;
 		}

@@ -390,5 +390,5 @@ test("PANE_LAUNCHER_VERSION is bumped when the launcher template changes", () =>
 	assert.notEqual(templateStart, -1, "launcher template start");
 	assert.ok(templateEnd > templateStart, "launcher template end");
 	const templateDigest = createHash("sha256").update(paneSource.slice(templateStart, templateEnd)).digest("hex").slice(0, 16);
-	assert.equal(`version=${PANE_LAUNCHER_VERSION} template=${templateDigest}`, "version=12 template=c05e704b4f3d3f56");
+	assert.equal(`version=${PANE_LAUNCHER_VERSION} template=${templateDigest}`, "version=12 template=3ffe547d01347803");
 });

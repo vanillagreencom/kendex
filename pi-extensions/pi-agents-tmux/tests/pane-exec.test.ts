@@ -193,8 +193,8 @@ async function interruptedLifecycle(runtime: typeof import("../extensions/subage
 	const { testAgent, mockPiEvents } = await import("./single-agent-fixture.js");
 	const { withChildBudget } = await import("../extensions/subagent/child-budget.js");
 	for (const [operation, interruption] of [
-		["force", "timeout"], ["resume", "timeout"], ["stop", "timeout"], ["kill", "timeout"],
-		["force", "cancel"], ["resume", "cancel"], ["stop", "cancel"],
+		["force", "timeout"], ["resume", "timeout"], ["stop", "unverified"],
+		["force", "cancel"], ["resume", "cancel"],
 	] as const) {
 		const root = tempRuntime();
 		const controller = new AbortController();
@@ -205,28 +205,26 @@ async function interruptedLifecycle(runtime: typeof import("../extensions/subage
 		writeFileSync(session, "live session");
 		const entry = { agent: agent.name, paneId: "%42", windowName: "agent:test", cwd: root, sessionFile: session, promptFile: "prompt", launcherFile: "launcher", startedAt: "2026-10-01T00:00:00Z" };
 		await writePaneRegistry(root, { [agent.name]: entry });
-		runtime.setPaneExecCaptureForTests(async (_command, args) => {
+		runtime.setPaneExecCaptureForTests(async () => {
 			if (interruption === "cancel") controller.abort(new Error("cancel pane preparation"));
-			if (operation === "kill" && args[0] === "display-message") return { code: 0, stdout: "%42", stderr: "" };
-			return { code: 1, stdout: "", stderr: "tmux interrupted", ...(operation === "kill" ? {} : { error: new Error("tmux interrupted") }) };
+			return { code: 1, stdout: "", stderr: "tmux interrupted", error: new Error("tmux interrupted") };
 		});
 		try {
-			const call = withChildBudget(pi, root, controller.signal, () => operation === "stop" || operation === "kill" ? runtime.stopPersistentPane(root, agent.name)
+			const call = withChildBudget(pi, root, controller.signal, () => operation === "stop" ? runtime.stopPersistentPane(root, agent.name)
 				: runtime.runPersistentPaneAgent(root, root, "parent", [agent], agent.name, "inspect", undefined, undefined, undefined, undefined, pi, operation === "force", operation === "resume" ? "latest" : undefined));
-			await assert.rejects(call);
+			if (operation === "stop") await assert.rejects(call, { code: "PANE_OWNER_UNKNOWN" });
+			else await assert.rejects(call);
 			assert.equal(readFileSync(session, "utf8"), "live session", "interrupted probe must preserve live session");
 			assert.deepEqual(await readPaneRegistry(root), { [agent.name]: entry }, "failed stop must preserve pane ownership");
 		} finally { runtime.setPaneExecCaptureForTests(); }
 	}
 }
 
-test("interrupted pane probes and failed kill preserve session and ownership", async () => {
+test("interrupted pane probes and unverifiable stops preserve session and ownership", async () => {
 	const runtime = await import("../extensions/subagent/pane.js");
 	await interruptedLifecycle(runtime);
 	const absent = await importRuntimeCopy("pane.ts", 'const result = await execCapture("tmux", args);\n\tif (result.error) throw result.error;', 'const result = await execCapture("tmux", args);\n\tvoid result.error;') as typeof runtime;
 	await assert.rejects(interruptedLifecycle(absent), /ENOENT|interrupted probe must preserve live session/);
-	const falseStop = await importRuntimeCopy("pane.ts", "if (result.code !== 0) throw new Error(`Failed to kill tmux pane ${paneId}: ${result.stderr || result.stdout}`);", "void result.code;") as typeof runtime;
-	await assert.rejects(interruptedLifecycle(falseStop), /Missing expected rejection/);
 });
 
 async function cancelledReset(runtime: typeof import("../extensions/subagent/pane.js")): Promise<void> {
