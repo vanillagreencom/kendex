@@ -85,27 +85,76 @@ fn a_pi_hand_start_gets_approval_only_with_saved_trust() {
     let cwd = root.join("checkout with spaces");
     std::fs::create_dir(&cwd).unwrap();
     let key = cwd.to_str().unwrap();
+    let user = root.join("user home");
+    let allowed = root.join("allowed");
+    let denied = root.join("denied");
+    let unrecorded = root.join("unrecorded");
+    let malformed = root.join("malformed");
+    for (dir, record) in [
+        (allowed.clone(), serde_json::json!({key: true})),
+        (denied.clone(), serde_json::json!({key: false})),
+        (unrecorded.clone(), serde_json::json!({})),
+        (malformed.clone(), serde_json::json!([])),
+        (user.clone(), serde_json::json!({key: true})),
+        (user.join("profile"), serde_json::json!({key: true})),
+        (user.join(".pi/agent"), serde_json::json!({key: true})),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("trust.json"), record.to_string()).unwrap();
+    }
+    let missing = root.join("no-store");
     let rows = [
-        ("denied", Some(serde_json::json!({key: false})), true, false),
-        ("allowed", Some(serde_json::json!({key: true})), false, true),
-        ("no-store", None, true, false),
-        ("unrecorded", Some(serde_json::json!({})), true, false),
-        ("malformed", Some(serde_json::json!([])), true, false),
+        (
+            "named denial",
+            Some(denied.as_path()),
+            Some(allowed.as_path()),
+            false,
+        ),
+        (
+            "named allow",
+            Some(allowed.as_path()),
+            Some(denied.as_path()),
+            true,
+        ),
+        ("inherited allow", None, Some(allowed.as_path()), true),
+        ("no store", Some(missing.as_path()), None, false),
+        ("unrecorded", Some(unrecorded.as_path()), None, false),
+        ("malformed", Some(malformed.as_path()), None, false),
+        (
+            "named tilde",
+            Some(Path::new("~")),
+            Some(denied.as_path()),
+            true,
+        ),
+        (
+            "inherited tilde",
+            None,
+            Some(Path::new("~/missing/../profile")),
+            true,
+        ),
+        (
+            "unanchored profile",
+            None,
+            Some(Path::new("relative")),
+            false,
+        ),
+        ("default profile", None, None, true),
     ];
-    for (name, record, explicit_home, approved) in rows {
-        let home = root.join(name);
-        std::fs::create_dir(&home).unwrap();
-        if let Some(record) = record {
-            std::fs::write(home.join("trust.json"), record.to_string()).unwrap();
-        }
+    for (name, explicit_home, inherited_home, approved) in rows {
         let mut command = Command::new(binary());
         command
             .env_clear()
+            .env("HOME", &user)
+            .env("XDG_CONFIG_HOME", user.join(".config"))
+            .env("XDG_DATA_HOME", user.join(".local/share"))
+            .env("XDG_STATE_HOME", user.join(".local/state"))
+            .env("XDG_CACHE_HOME", user.join(".cache"))
             .args(["unattended-words", "--harness", "pi", "--hand-start"])
             .arg(&cwd);
-        if explicit_home {
+        if let Some(home) = explicit_home {
             command.arg("--home").arg(home);
-        } else {
+        }
+        if let Some(home) = inherited_home {
             command.env("PI_CODING_AGENT_DIR", home);
         }
         let out = command.output().unwrap();
