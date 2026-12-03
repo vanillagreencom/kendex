@@ -104,7 +104,7 @@ Field rules:
 - `validate` is `pass`, `no-verdict`, `not-run`, `handed-over` or `FAILING: check1,check2`, a closed set. § [`validate` and its note](#validate-and-its-note) gives each word's evidence rule.
 - `validate_mode`:
   - `full` is the whole battery, which may run scoped suites.
-  - `range` runs the declared range command on changes from its comparison commit to the validated tree. A run directory records the comparison commit as `validate-base`.
+  - `range` describes the changes from the run's comparison commit to the validated tree. A run directory records the comparison commit as `validate-base`.
   - `docs` is a docs-only snapshot's declared text checks.
   - `ci` is completed local edits with required CI pending.
   - A run directory reports the mode through `orch-runtime validate entry --record`; a [foreground validation record](#foreground-validation-record) states `full` or `range`.
