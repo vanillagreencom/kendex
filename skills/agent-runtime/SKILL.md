@@ -36,6 +36,7 @@ This package owns launch, account selection under the caller's policy, session i
 - Write no harness flag, process classifier or stop sequence of your own.
 - Use `agent-runtime unattended-words --harness <claude|codex|copilot|pi>` for the common launch settings and the arguments that disable the question tool.
   - The query starts no session. The JSON reply's `result.words` is an ordered array with one string per argument.
+  - Apply each entry in `result.env` to the child process environment. An older runtime may omit this map.
   - Supply model, account, session and permission options separately. For Copilot, `copilot-context-words` reads the context tier for a specific home and model.
 - The reply:
   - Every verb prints one JSON reply on stdout, except `session model`, `process lead`, which becomes its program, and `accounts pick --env`.

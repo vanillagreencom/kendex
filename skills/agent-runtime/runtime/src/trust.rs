@@ -796,12 +796,11 @@ fn reader_refused(detail: &str, file: &Path, cause: Option<&str>) -> Error {
 
 /// Make `home` run the context reader: the extension copied into
 /// `extensions/kendex-lane-context/`, rewritten only where its content
-/// differs, and `enabledFeatureFlags.EXTENSIONS` set true in settings.json,
-/// written through a link to its target so the link stays; then the pending
-/// directory made and proved writable. An `EXTENSIONS` flag set false is the
-/// operator's choice, never overridden: the launch is admitted only where
-/// the home's status line writes the fallback session record, else refused
-/// with that reader's own cause.
+/// differs, and `enabledFeatureFlags.EXTENSIONS` and `screenReader` set true
+/// in settings.json, written through a link to its target so the link stays.
+/// Then the pending directory is made and proved writable. Where the
+/// operator set `EXTENSIONS` to false, launch needs the home's status line
+/// to write the fallback session record.
 fn copilot(home: &Path, pending: Option<&Path>) -> Result<Prepared> {
     if !home.is_absolute() {
         return Err(Error::refused(
@@ -910,10 +909,8 @@ pub fn hosted_copilot_reader(
 
 /// The context reader made to stand: the extension at `extension`,
 /// rewritten only where its content differs, and
-/// `enabledFeatureFlags.EXTENSIONS` set true in the settings.json at
-/// `settings` where absent, every other key kept. The refusal names its file
-/// and its detail: the extension `unwritable`, the settings `unreadable` or
-/// `unwritable`.
+/// the settings for an enabled reader, with every other key kept. A
+/// refusal names the extension or settings file and the failed operation.
 fn context_reader(
     extension: &Path,
     settings: &Path,
@@ -942,25 +939,29 @@ fn context_reader(
         .get("enabledFeatureFlags")
         .and_then(|f| f.get("EXTENSIONS"))
     {
-        Some(Value::Bool(true)) => Ok(Flag::On),
-        Some(Value::Bool(false)) => Ok(Flag::Off),
-        None | Some(Value::Null) => {
-            let flags = object
-                .entry("enabledFeatureFlags")
-                .or_insert_with(|| Value::Object(Map::new()));
-            let Some(flags) = flags.as_object_mut() else {
-                return Err(unreadable(
-                    "`enabledFeatureFlags` is not an object".to_owned(),
-                ));
-            };
-            flags.insert("EXTENSIONS".to_owned(), Value::Bool(true));
-            let text = serde_json::to_string_pretty(&Value::Object(object))
-                .map_err(|e| (settings.to_path_buf(), ("unwritable", Some(e.to_string()))))?;
-            write(settings, &format!("{text}\n")).map_err(at(settings, "unwritable"))?;
-            Ok(Flag::On)
+        Some(Value::Bool(true)) if object.get("screenReader") == Some(&Value::Bool(true)) => {
+            return Ok(Flag::On);
         }
-        Some(_) => Err(unreadable("`EXTENSIONS` is not a boolean".to_owned())),
+        Some(Value::Bool(false)) => return Ok(Flag::Off),
+        Some(Value::Bool(true) | Value::Null) | None => {}
+        Some(_) => return Err(unreadable("`EXTENSIONS` is not a boolean".to_owned())),
     }
+    let flags = object
+        .entry("enabledFeatureFlags")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(flags) = flags.as_object_mut() else {
+        return Err(unreadable(
+            "`enabledFeatureFlags` is not an object".to_owned(),
+        ));
+    };
+    flags.insert("EXTENSIONS".to_owned(), Value::Bool(true));
+    // The equivalent CLI flag offers to save the preference and blocks the
+    // unattended composer. The persisted setting avoids that question.
+    object.insert("screenReader".to_owned(), Value::Bool(true));
+    let text = serde_json::to_string_pretty(&Value::Object(object))
+        .map_err(|e| (settings.to_path_buf(), ("unwritable", Some(e.to_string()))))?;
+    write(settings, &format!("{text}\n")).map_err(at(settings, "unwritable"))?;
+    Ok(Flag::On)
 }
 
 /// Whether a session starting on the Copilot home `home` loads a context
@@ -1547,6 +1548,7 @@ mod tests {
             settings["enabledFeatureFlags"]["EXTENSIONS"],
             Value::Bool(true)
         );
+        assert_eq!(settings["screenReader"], Value::Bool(true));
         assert!(fs::metadata(&pending).unwrap().is_dir());
         // A stale copy is replaced; other settings stay; a linked settings
         // file is written through and the link stands.
@@ -1560,7 +1562,7 @@ mod tests {
         let shared = root.path().join("shared-settings.json");
         fs::write(
             &shared,
-            "{\"theme\": \"dark\", \"enabledFeatureFlags\": {\"OTHER\": true}}\n",
+            r#"{"theme": "dark", "screenReader": false, "enabledFeatureFlags": {"EXTENSIONS": true, "OTHER": true}}"#,
         )
         .unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1583,11 +1585,13 @@ mod tests {
             0o600,
             "the operator's private settings stay private"
         );
-        assert_eq!(settings["theme"], "dark");
-        assert_eq!(settings["enabledFeatureFlags"]["OTHER"], Value::Bool(true));
         assert_eq!(
-            settings["enabledFeatureFlags"]["EXTENSIONS"],
-            Value::Bool(true)
+            settings,
+            serde_json::json!({
+                "theme": "dark",
+                "screenReader": true,
+                "enabledFeatureFlags": {"EXTENSIONS": true, "OTHER": true},
+            })
         );
         // The operator's `false`: admitted on a working status line alone,
         // and never overridden.
@@ -1624,6 +1628,7 @@ mod tests {
             settings["enabledFeatureFlags"]["EXTENSIONS"],
             Value::Bool(false)
         );
+        assert!(settings.get("screenReader").is_none());
         // Settings that are no object refuse as unreadable.
         let odd = root.path().join(".4copilot");
         fs::create_dir_all(&odd).unwrap();

@@ -9,6 +9,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -413,8 +414,10 @@ impl Harness {
     /// The settings words every unattended launch carries.
     pub fn settings_words(self) -> Vec<&'static str> {
         match self {
-            Harness::Claude => Vec::new(),
+            Harness::Claude => vec![CLAUDE_UNATTENDED_WORD.as_str()],
             Harness::Codex => vec![
+                "-c",
+                "tui.animations=false",
                 "-c",
                 "check_for_update_on_startup=false",
                 "-c",
@@ -432,12 +435,23 @@ impl Harness {
                 "--max-autopilot-continues",
                 "3",
                 "--no-auto-update",
+                "--stream=off",
             ],
             // Pi asks "Trust project folder?" before its composer in a folder
             // holding project resources (`.agents/skills` among them) whose
             // trust its root does not record; `--approve` trusts them for the
             // run, and came in the release that added the question.
             Harness::Pi => vec!["--approve"],
+        }
+    }
+
+    /// Settings the harness reads from the child environment instead of argv.
+    pub fn settings_env(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            // Pi's environment-variables.md distinguishes this version notice
+            // from `--offline`, which also disables startup model catalog refreshes.
+            Harness::Pi => &[("PI_SKIP_VERSION_CHECK", "1")],
+            Harness::Claude | Harness::Codex | Harness::Copilot => &[],
         }
     }
 
@@ -550,21 +564,22 @@ pub(crate) fn claude_env_trim(value: &str) -> &str {
     value.trim_matches(|ch: char| ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{0085}'))
 }
 
+static CLAUDE_UNATTENDED_WORD: LazyLock<String> =
+    LazyLock::new(|| format!("--settings={}", claude_settings(false, false)));
+
 pub(crate) fn claude_settings(compaction_off: bool, bypass_consent: bool) -> String {
-    let mut settings = serde_json::Map::new();
+    let mut settings = serde_json::json!({
+        "env": {"DISABLE_AUTOUPDATER": "1"},
+        "prefersReducedMotion": true,
+        "spinnerTipsEnabled": false,
+    });
     if compaction_off {
-        settings.insert(
-            "env".to_owned(),
-            serde_json::json!({"DISABLE_AUTO_COMPACT": "1"}),
-        );
+        settings["env"]["DISABLE_AUTO_COMPACT"] = serde_json::json!("1");
     }
     if bypass_consent {
-        settings.insert(
-            CLAUDE_BYPASS_CONSENT.to_owned(),
-            serde_json::Value::Bool(true),
-        );
+        settings[CLAUDE_BYPASS_CONSENT] = serde_json::Value::Bool(true);
     }
-    serde_json::Value::Object(settings).to_string()
+    settings.to_string()
 }
 
 pub(crate) const CLAUDE_BYPASS_CONSENT: &str = "skipDangerousModePermissionPrompt";

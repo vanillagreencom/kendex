@@ -11632,7 +11632,12 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
             assert_eq!(settings[0].1, "--settings");
             assert_eq!(
                 serde_json::from_str::<Value>(args[settings[0].0 + 1].as_str().unwrap()).unwrap(),
-                json!({"skipDangerousModePermissionPrompt": true, "env": {"DISABLE_AUTO_COMPACT": "1"}})
+                json!({
+                    "skipDangerousModePermissionPrompt": true,
+                    "env": {"DISABLE_AUTO_COMPACT": "1", "DISABLE_AUTOUPDATER": "1"},
+                    "prefersReducedMotion": true,
+                    "spinnerTipsEnabled": false,
+                })
             );
             assert!(
                 verbs.contains(&format!("cat --item KEN-2134 {record}")),
@@ -14678,7 +14683,7 @@ fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
 fn a_hosted_copilot_lane_installs_its_context_reader_and_runs_only_where_its_hooks_stand() {
     const EXTENSION: &str =
         include_str!("../../../agent-runtime/runtime/src/copilot-lane-context.mjs");
-    let enabled = r#"{"enabledFeatureFlags": {"EXTENSIONS": true}}"#;
+    let enabled = r#"{"enabledFeatureFlags": {"EXTENSIONS": true}, "screenReader": true}"#;
     let hooks = ["lane-mail-check", "lane-mail-compact", "lane-mail-start"];
     // The shipped provider names the inventory's account as the Copilot
     // home; the default home is a provider's that names none, planted. The
@@ -14703,7 +14708,7 @@ fn a_hosted_copilot_lane_installs_its_context_reader_and_runs_only_where_its_hoo
             r#"{"theme": "dark"}"#,
             true,
             Ok(Some(
-                json!({"theme": "dark", "enabledFeatureFlags": {"EXTENSIONS": true}}),
+                json!({"theme": "dark", "enabledFeatureFlags": {"EXTENSIONS": true}, "screenReader": true}),
             )),
         ),
         (
