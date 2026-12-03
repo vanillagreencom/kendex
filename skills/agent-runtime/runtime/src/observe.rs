@@ -692,14 +692,14 @@ pub fn pi_composer_drawn(slice: &str) -> bool {
 }
 
 /// At rest the composers draw Claude's marker padded with U+00A0, Codex's
-/// `› ` line, Copilot's marker with a rule below it or its half-block
-/// frame, and Pi's rule, prompt and footer, or under pi-qol its status line
-/// over its `π` composer. A shell prompt that happens to start with the
-/// marker, `❯ cd … && exec claude …` as the pane's shell echoes the launch
-/// line, matches none of them. Each rule
-/// reads a drawn row: the screen arrives row by row (`host::capture`),
-/// so an echo that fills its last row exactly stays apart from the composer
-/// drawn after it.
+/// `› ` line, Copilot's marker with a rule below it, its half-block frame,
+/// or its screen-reader label between rules, and Pi's rule, prompt and
+/// footer, or under pi-qol its status line over its `π` composer. A shell
+/// prompt that happens to start with the marker, `❯ cd … && exec claude …`
+/// as the pane's shell echoes the launch line, matches none of them.
+/// Each rule reads a drawn row: the screen arrives row by row
+/// (`host::capture`), so an echo that fills its last row exactly stays
+/// apart from the composer drawn after it.
 pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
     let lines: Vec<&str> = slice.lines().collect();
     match harness {
@@ -718,6 +718,11 @@ pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
                 .windows(2)
                 .any(|w| MARKER.is_match(w[0]) && FRAME_RULE.is_match(w[1]))
                 || copilot_half_block_drawn(&lines)
+                || lines.windows(3).any(|rows| {
+                    rows[1].trim_end() == "Start of Prompt Indicator"
+                        && FRAME_RULE.is_match(rows[0])
+                        && FRAME_RULE.is_match(rows[2])
+                })
         }
         Harness::Pi => pi_composer_drawn(slice),
     }
@@ -753,6 +758,11 @@ pub(crate) fn pane_wall(screen: &str, harness: Harness) -> Option<(WallKind, Str
     wall_in_slice(&below_last_turn(screen), harness)
 }
 
+enum AuthEvidence {
+    Refusal,
+    SignInNotice,
+}
+
 fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
     if is_working(slice) {
         return None;
@@ -762,22 +772,46 @@ fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
             .trim_start()
             .trim_start_matches(['⎿', '■', '✗', '●'])
             .trim();
-        AUTH_FAILURE.is_match(row) || crate::stop::auth_banner(harness, text)
+        // Copilot's errorOccurred hook reports an execution error
+        // (https://docs.github.com/en/copilot/reference/hooks-reference#erroroccurred).
+        // Its payload has no current authentication state, and Copilot draws
+        // the startup notice before a turn. Before delivery, read the notice
+        // or refusal that can stand alongside the composer in the pane.
+        if AUTH_FAILURE.is_match(row)
+            || crate::stop::auth_banner(harness, text)
+            || (harness == Harness::Copilot
+                && text == "Error: You must be logged in to send messages. Please run /login")
+        {
+            Some(AuthEvidence::Refusal)
+        } else if harness == Harness::Copilot
+            && text == "Please use /login to sign in to use Copilot"
+        {
+            Some(AuthEvidence::SignInNotice)
+        } else {
+            None
+        }
     };
     let rows: Vec<&str> = slice.lines().collect();
     let mut auth_rows = Vec::new();
+    let mut sign_in_notices = Vec::new();
     let mut usage_rows = Vec::new();
     let mut usage_continues = false;
     let mut i = 0;
     while let Some(&row) = rows.get(i) {
-        if auth(row) {
-            auth_rows.push(row);
-        } else if let Some(&next) = rows.get(i + 1)
-            && wrapped_auth_failure(row, next, &auth)
-        {
-            auth_rows.extend([row, next]);
-            i += 1;
-        } else if usage_wall(row) {
+        let evidence = auth(row).map(|kind| (kind, 1)).or_else(|| {
+            let next = rows.get(i + 1)?;
+            wrapped_auth_failure(row, next, &auth).map(|kind| (kind, 2))
+        });
+        if let Some((kind, count)) = evidence {
+            let matched = &rows[i..i + count];
+            match kind {
+                AuthEvidence::Refusal => auth_rows.extend_from_slice(matched),
+                AuthEvidence::SignInNotice => sign_in_notices.extend_from_slice(matched),
+            }
+            i += count;
+            continue;
+        }
+        if usage_wall(row) {
             usage_rows.push(row);
             // Codex wraps the rest of its error, including the reset
             // clause, onto the following rows in a narrow pane.
@@ -790,6 +824,11 @@ fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
         }
         i += 1;
     }
+    let auth_rows = if auth_rows.is_empty() {
+        sign_in_notices
+    } else {
+        auth_rows
+    };
     if !auth_rows.is_empty() {
         Some((WallKind::Auth, auth_rows.join("\n")))
     } else {
@@ -804,8 +843,15 @@ fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
 /// where either row is a wall's line alone is no wrap: the joined text of a
 /// blank row and a wall line under it would match, and carry the blank row
 /// into the banner.
-fn wrapped_auth_failure(row: &str, next: &str, auth: &impl Fn(&str) -> bool) -> bool {
-    !auth(row) && !auth(next) && auth(&format!("{} {}", row.trim_end(), next.trim_start()))
+fn wrapped_auth_failure(
+    row: &str,
+    next: &str,
+    auth: &impl Fn(&str) -> Option<AuthEvidence>,
+) -> Option<AuthEvidence> {
+    if auth(row).is_some() || auth(next).is_some() {
+        return None;
+    }
+    auth(&format!("{} {}", row.trim_end(), next.trim_start()))
 }
 
 /// Judge one captured pane drawn by `harness`. `process` is who holds the
@@ -1292,14 +1338,28 @@ Working (8s • esc to interrupt)
         }
     }
 
-    /// 120x40 Copilot panes with a `statusLine`, under the table's trimming.
-    /// `rule-style` is a plain capture of an idle 1.0.117 pane. The
-    /// `half-block` rows above the footer are verbatim from a 1.0.118 capture
-    /// taken while a turn ran; the rule-style capture's idle footer stands in
-    /// place of that capture's working line. `half-block-top-only` has no
-    /// bottom row drawn yet.
+    /// The 1.0.117 `rule-style` and 1.0.118 `half-block` panes were 120x40
+    /// with a `statusLine`, under the table's trimming. The half-block rows
+    /// above the footer are verbatim from a working pane, with the rule-style
+    /// capture's idle footer in place of its working line. `half-block-top-only`
+    /// has no bottom row drawn yet. `screen-reader` is the verbatim 1.0.119
+    /// capture from fleet's FLT-1990 lane with screen-reader mode on.
     #[test]
-    fn copilot_s_rule_style_and_half_block_composers_read_idle() {
+    fn copilot_composer_layouts_read_idle() {
+        const SCREEN_READER: &str = r#" Check for mistakes.          /model — Switch models across providers, or use Copilot Fusion
+ Warning: Connected Connectors could not be loaded; existing local and self-hosted MCP servers remain available.
+ ~/dev/.../flt-1990 [⎇ flt-1990*]     Plan: 206,000/1,000,000 (20% used) · Run on: This computer ctrl+e change environment · YOLO
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Start of Prompt Indicator
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ← open sidebar · Autopilot · Allow All · / commands · tab next tab                                Claude Haiku 5.5 · Low · (34%)
+claude-haiku-5.5 0% ctx 0.00 AIC
+"#;
+        // The runtime's tmux capture-pane -p -N preserves right padding.
+        let tmux_screen_reader = SCREEN_READER.replace(
+            "Start of Prompt Indicator\n",
+            "Start of Prompt Indicator                    \n",
+        );
         let cases = [
             (
                 "rule-style",
@@ -1335,6 +1395,12 @@ claude-opus-5.5 0% ctx 0.00 AIC
  ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab           Claude Opus 5.5 · High · (18%)
 claude-opus-5.5 32% ctx 1384.11 AIC
 "#,
+            ),
+            ("screen-reader", State::Idle, SCREEN_READER),
+            (
+                "screen-reader-tmux-padding",
+                State::Idle,
+                tmux_screen_reader.as_str(),
             ),
             (
                 "half-block-top-only",
@@ -1446,6 +1512,43 @@ claude-opus-5.5 32% ctx 1384.11 AIC
                 (state, None) => assert_eq!(state, State::Idle, "{screen}"),
                 (state, Some(_)) => panic!("{state:?} is no auth wall: {screen}"),
             }
+        }
+    }
+
+    /// Copilot CLI 1.0.119 screen-reader captures show a sign-in notice at
+    /// startup and an error after submitting while signed out. Each row must
+    /// take precedence over the frame even when it is the only warning visible.
+    #[test]
+    fn copilot_screen_reader_auth_walls_take_precedence_over_the_composer() {
+        const FRAME: &str = r#"──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Start of Prompt Indicator
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+"#;
+        let cases = [
+            ("startup", "Please use /login to sign in to use Copilot"),
+            (
+                "post-submit",
+                " Error: You must be logged in to send messages. Please run /login",
+            ),
+        ];
+        for (name, warning) in cases {
+            let state = observe_pane(
+                &format!("{warning}\n{FRAME}"),
+                Harness::Copilot,
+                &ProcessReading::HarnessUp,
+                None,
+            )
+            .state;
+            assert!(
+                matches!(
+                    state,
+                    State::Walled {
+                        kind: WallKind::Auth,
+                        ..
+                    }
+                ),
+                "{name}: {state:?}"
+            );
         }
     }
 
