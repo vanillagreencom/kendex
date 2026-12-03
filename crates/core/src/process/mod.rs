@@ -46,6 +46,9 @@ const POLL: Duration = Duration::from_millis(10);
 /// doubled up to [`POLL`]: an exit in progress finishes within it.
 const FIRST_REAP_PAUSE: Duration = Duration::from_micros(50);
 
+#[cfg(unix)]
+const GROUP_GRACE: Duration = Duration::from_millis(100);
+
 /// Environment that points git at a different repository than the caller
 /// named — inherited from whatever launched the app, including another
 /// harness mid-operation.
@@ -255,8 +258,12 @@ impl Hardened {
     {
         let deadline = Instant::now() + self.timeout;
         #[cfg(unix)]
-        let guard = GroupGuard::start(&mut self.command).map_err(|error| {
-            CoreError::not_started(&self.label, format_args!("process group guard: {error}"))
+        let guard = GroupGuard::start(&mut self.command, deadline).map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                timed_out(&self.label, self.timeout)
+            } else {
+                CoreError::not_started(&self.label, format_args!("process group guard: {error}"))
+            }
         })?;
         let mut child = match self.spawn_until(deadline) {
             Ok(child) => child,
@@ -302,7 +309,11 @@ impl Hardened {
         };
         let Some(status) = status else {
             #[cfg(unix)]
-            drop(guard);
+            if let Err(error) = guard.end_at_deadline() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CoreError::io(&self.label, error));
+            }
             #[cfg(not(unix))]
             let _ = child.kill();
             let _ = child.wait();
@@ -485,50 +496,112 @@ fn wait_until(
 struct GroupGuard {
     lifeline: Option<std::fs::File>,
     leader: std::process::Child,
+    group: rustix::process::Pid,
 }
 
 #[cfg(unix)]
 impl GroupGuard {
-    fn start(command: &mut Command) -> io::Result<Self> {
+    fn start(command: &mut Command, deadline: Instant) -> io::Result<Self> {
         use std::os::unix::process::CommandExt;
 
         let (reader, writer) = group_lifeline()?;
-        // On EOF the still-live leader owns the group ID through both
-        // signals. Ignoring TERM keeps it alive for the 100 ms grace period.
+        // A tty-using descendant can stop the background group with job
+        // control signals. Acknowledge readiness only after ignoring them.
+        // TERM comes from the parent while its grace timer is running.
         // The separator keeps the negative group operand out of option parsing.
         let leader = Command::new("/bin/sh")
             .args([
                 "-c",
-                r#"trap '' HUP TERM
-IFS= read -r _ && exit 0
-kill -s TERM -- "-$$"
-/bin/sleep 0.1
-kill -s KILL -- "-$$""#,
+                r#"trap '' HUP TERM TSTP TTIN TTOU || exit 1
+printf R
+IFS= read -r _ || kill -s KILL -- "-$$""#,
             ])
             .env_clear()
             .process_group(0)
             .stdin(reader)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let guard = Self {
+        let mut guard = Self {
             lifeline: Some(writer),
+            group: rustix::process::Pid::from_child(&leader),
             leader,
         };
-        let pgid = i32::try_from(guard.leader.id()).map_err(io::Error::other)?;
+        if let Err(error) = guard.wait_ready(deadline) {
+            // The worker has not joined. The child handle can stop the
+            // guard even if its group is not yet observable.
+            let _ = guard.disarm();
+            return Err(error);
+        }
         // The worker must join before exec closes its inherited writer.
-        command.process_group(pgid);
+        command.process_group(guard.group.as_raw_pid());
         #[cfg(target_os = "macos")]
         require_fork_before_exec(command);
         Ok(guard)
     }
 
-    fn disarm(mut self) -> io::Result<()> {
-        use io::Write;
-
-        if let Some(mut writer) = self.lifeline.take() {
-            writer.write_all(b"\n")?;
+    fn wait_ready(&mut self, deadline: Instant) -> io::Result<()> {
+        let mut ready = self
+            .leader
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("process group guard has no readiness pipe"))?;
+        rustix::io::ioctl_fionbio(&ready, true)?;
+        let mut pause = FIRST_REAP_PAUSE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let mut byte = [0];
+            match ready.read(&mut byte) {
+                Ok(1) if byte == [b'R'] => return Ok(()),
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "process group guard exited before readiness",
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(POLL);
         }
+    }
+
+    fn signal(&self, signal: rustix::process::Signal) -> io::Result<()> {
+        match rustix::process::kill_process_group(self.group, signal) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(error) => Err(io::Error::new(
+                io::Error::from(error).kind(),
+                format!(
+                    "could not send {signal:?} to process group {}: {error}",
+                    self.group.as_raw_pid()
+                ),
+            )),
+        }
+    }
+
+    fn end_at_deadline(mut self) -> io::Result<()> {
+        use rustix::process::Signal;
+
+        let terminate = self.signal(Signal::TERM);
+        std::thread::sleep(GROUP_GRACE);
+        self.signal(Signal::KILL)?;
+        self.lifeline.take();
+        terminate
+    }
+
+    fn disarm(mut self) -> io::Result<()> {
+        // A completed call no longer owns the group. Stop only its guard,
+        // then close the lifeline so EOF cannot signal remaining members.
+        self.leader.kill()?;
+        let _lifeline = self.lifeline.take();
+        self.leader.wait()?;
         Ok(())
     }
 }
@@ -536,6 +609,11 @@ kill -s KILL -- "-$$""#,
 #[cfg(unix)]
 impl Drop for GroupGuard {
     fn drop(&mut self) {
+        // All group signals precede the wait, which releases the group ID.
+        // A live caller can end a stopped guard without waiting for EOF.
+        if self.lifeline.is_some() {
+            let _ = self.signal(rustix::process::Signal::KILL);
+        }
         drop(self.lifeline.take());
         let _ = self.leader.wait();
     }
@@ -553,11 +631,13 @@ fn group_lifeline() -> io::Result<(Stdio, std::fs::File)> {
 fn group_lifeline() -> io::Result<(Stdio, std::fs::File)> {
     use rustix::fs::OFlags;
     use std::fs::File;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     // Darwin pipe() marks CLOEXEC after allocation. A concurrent exec can
     // retain the writer in that gap. File::open sets CLOEXEC atomically.
-    let directory = tempfile::tempdir()?;
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let fifo = directory.path().join("lifeline");
     let status = Command::new("/usr/bin/mkfifo")
         .args(["-m", "600"])
