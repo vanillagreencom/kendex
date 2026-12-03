@@ -514,6 +514,8 @@ if [[ " $* " == *' push '*':refs/heads/main '* ]]; then
 fi
 if [ "${1:-}" = push ]; then
   printf 'git push\n' >>"$TEST_STATE/calls"
+  printf '%s|git push\n' "${GH_TOKEN-}" >>"$TEST_STATE/tokens"
+  [ -z "${KENDEX_LAND_TOKEN+set}" ] || printf 'git push\n' >>"$TEST_STATE/land-token-seen"
   case "${TEST_PUSH_MODE:-normal}" in
     queued)
       # GitHub's refusal as git relayed it in vg run 37061917953, line
@@ -1165,9 +1167,9 @@ rm -f -- "$TMP/state/branch-rules" "$TMP/state/merge-methods"
 # merge queue holds no entry, and lands where GitHub takes the push. No
 # token, another class, a render that removes a path no emitted path of the
 # root lock covers, an unread lock, other sources, an unread queue and
-# GitHub's refusal keep the pull request route, a removal inside a position
-# the lock still emits lands, and a busy queue and a default branch that
-# moved defer to the next run with the rolling pull request left as it was.
+# GitHub's refusal keep the pull request route. A removal inside a position
+# the lock still emits lands. A busy queue takes the rolling pull request,
+# and a default branch that moved defers the render to the next run.
 # A retained head never lands, and a landed run
 # closes the open rolling pull request only while GitHub still holds it
 # open. SAID is the one refresh-land line the run prints, or none: every
@@ -1201,16 +1203,22 @@ land_matches() { # OUTCOME CLASS CLOSE SAID
         close) grep -qxF 'pr close 1 --repo acme/test' "$TMP/state/calls" ;;
         *) ! grep -q '^pr close ' "$TMP/state/calls" ;;
       esac ;;
-    base-moved | queued)
-      [ "$rolling" = "$land_rolling" ] &&
-        grep -qxF "refresh-state=deferred reason=$1" <<<"$OUT" &&
-        ! grep -q '^pr \|^api --method ' "$TMP/state/calls" || return 1
-      case "$1" in
-        base-moved)
-          [ "$main" = "$(cat "$TMP/state/moved-head")" ] &&
-            grep -qxF 'git push main token=land-token' "$TMP/state/calls" ;;
-        queued) [ "$main" = "$land_base" ] && ! grep -q '^git push main ' "$TMP/state/calls" ;;
-      esac ;;
+    base-moved)
+      [ "$rolling" = "$land_rolling" ] && [ "$main" = "$(cat "$TMP/state/moved-head")" ] &&
+        grep -qxF 'refresh-state=deferred reason=base-moved' <<<"$OUT" &&
+        ! grep -q '^pr \|^api --method ' "$TMP/state/calls" &&
+        grep -qxF 'git push main token=land-token' "$TMP/state/calls" ;;
+    queued)
+      [ "$main" = "$land_base" ] && [ "$rolling" != "$land_rolling" ] &&
+        refresh_arm_matches 0 queued 1 &&
+        ! grep -qxF 'refresh-state=deferred reason=queued' <<<"$OUT" &&
+        ! grep -q '^git push main ' "$TMP/state/calls" &&
+        ! grep -q '^land-token|' "$TMP/state/tokens" &&
+        grep -qxF 'test-token|git push' "$TMP/state/tokens" &&
+        grep -q '^test-token|api graphql .*mergeQueue' "$TMP/state/tokens" &&
+        grep -q '^test-token|api --method PATCH repos/acme/test/pulls/1 ' "$TMP/state/tokens" &&
+        grep -qxF "test-token|pr merge 1 --repo acme/test --auto --squash --match-head-commit $rolling" "$TMP/state/tokens" &&
+        [ ! -e "$TMP/state/land-token-seen" ] ;;
     land-check)
       [ "$main" = "$land_base" ] && [ "$rolling" = "$land_rolling" ] &&
         grep -qxF 'refresh-error=land-check value=unset' <<<"$OUT" &&
@@ -1370,7 +1378,13 @@ for row in \
   : >"$TMP/state/calls"
   : >"$TMP/state/tokens"
   rm -f -- "${TMP:?}/state/land-token-seen"
-  run_refresh "$content" pass "$class"
+  if [ "$expected" = queued ]; then
+    printf '[{"type":"merge_queue","parameters":{"merge_method":"SQUASH"}}]\n' >"$TMP/state/branch-rules"
+    ARM_MODE=queued run_refresh "$content" pass "$class"
+    rm -f -- "$TMP/state/branch-rules"
+  else
+    run_refresh "$content" pass "$class"
+  fi
   if land_matches "$expected" "$class" "$close" "$said"; then ok "$name landing outcome"; else bad "$name landing outcome" "$OUT"; fi
   git --git-dir="$TMP/remote" update-ref refs/heads/main "$land_base"
   case "$name" in

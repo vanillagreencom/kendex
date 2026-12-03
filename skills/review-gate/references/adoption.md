@@ -103,6 +103,7 @@ Before publication:
 An identical rolling tree retains its exact head and existing arm or hold, reports no new publication, and defers automatic admission even with no open pull request. Only a newly published head follows the merge and arm route:
 
 - The script disarms an armed pull request only before pushing a replacement head, after a fresh lifecycle read. A disarm GitHub refuses stops the run, unless the pull request is queued, merged or closed.
+- If the rolling pull request is already queued, the run defers with `refresh-state=deferred reason=queued` and leaves its head in the queue.
 - It waits for GitHub to show the published head.
 - If successful branch reads show no rules and no protection, it merges that head directly and reports `refresh-state=merged`. A failed direct merge reports `refresh-error=merge` and exits with the merge status.
 - A branch with rules or protection, or a failed branch read, keeps app-token auto-merge.
@@ -116,7 +117,7 @@ A run that committed a new head of measured class `render` first tries to land i
 
 - A push GitHub takes reports `refresh-state=landed pr=none class=render head=REVISION` and writes the report to the run summary. The run opens no pull request, and closes a rolling pull request GitHub still shows open.
 - A push git rejects because the default branch moved reports `refresh-state=deferred reason=base-moved`. The next run renders on the new base.
-- A merge queue that holds an entry reports `refresh-state=deferred reason=queued`. The run pushes nothing and opens or updates no pull request. A later run that meets an empty queue tries the landing again.
+- When the default branch's merge queue holds an entry, the run reports `refresh-land=skipped value=queued` and publishes and arms the head through the rolling pull request using the repository token.
 - A push GitHub refuses keeps the pull request route.
 - Any other precondition the run does not meet keeps that route too.
 - A retained head never lands.
@@ -176,12 +177,12 @@ GitHub's rulesets judge the landing push, and the run reads no ruleset first. A 
 - In the target, one organization ruleset holds `pull_request` and `workflows`, with the landing app as its only bypass actor in mode `always`.
 - The organization ruleset that holds `deletion` and `non_fast_forward` lists no bypass actor.
 - The repository's merge-queue and required-checks rulesets list the landing app.
-- Until the owner sets that shape, each ruleset that holds `pull_request`, `workflows`, the merge queue or the required checks and lists no bypass for the landing app refuses the landing push, and the update keeps the rolling pull request. There a deferral on a busy merge queue only delays that pull request.
+- Until the owner sets that shape, each ruleset that holds `pull_request`, `workflows`, the merge queue or the required checks and lists no bypass for the landing app refuses the landing push, and the update keeps the rolling pull request.
 - In the vanillagreen organization the landing app passes the rulesets: on 2026-11-24 GitHub took a landing push in vgshell, whose run 45449034468 printed `refresh-state=landed pr=none class=render`.
 
 The landing token holds Workflows write because GitHub requires it of an app that edits a file under `.github/workflows` ([GitHub App permissions](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app)). A render that rewrites the adopted caller `.github/workflows/kendex-refresh.yml` therefore lands like any other render. An installation keeps its old permissions until its owner accepts the new ones ([Modifying a GitHub App registration](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration#changing-the-permissions-of-a-github-app)). Where the landing app or its installation lacks Workflows write, the mint fails, the run prints `refresh-land=unavailable value=token`, and every update keeps the rolling pull request.
 
-A run that committed a new head and kept the pull request route prints one landing line ahead of that route's record. A run that deferred on a busy merge queue prints its line ahead of `refresh-state=deferred reason=queued`.
+A run that committed a new head and kept the pull request route prints one landing line ahead of that route's record when the caller set either landing name.
 
 - The shared workflow passes the script the boolean `KENDEX_LAND_CONFIGURED`: true where the run received either name of the pair, and never a secret value.
 - A run that received neither name prints no landing line.
@@ -205,7 +206,7 @@ A run that committed a new head and kept the pull request route prints one landi
 - On `value=verify`, the head goes to a draft pull request that names each finding.
 - On `value=lock-read`, stderr holds the md-refs lock reader's `refresh-lock:` line and its cause.
 - On `value=sources-read`, stderr holds what kendex printed, then `refresh-sources=unread value=PROJECT`, then the cause.
-- On `value=queued`, the run does not push because a push to that branch makes GitHub rebuild each running merge group. It defers the render with no pull request. Nothing starts another run for it, so the render waits for the next daily or release-dispatched run that meets an empty queue.
+- On `value=queued`, the run uses [the rolling pull request route](#publication) because a push to the default branch makes GitHub rebuild each running merge group.
 - On `refresh-land=refused`, `STATUS` is git's exit status, and stderr holds git's record of the push. The ruleset paragraph above names the refusal this route expects.
 - On `refresh-error=land-check`, the run prints the answer to stderr, exits 1 and publishes no head.
 
