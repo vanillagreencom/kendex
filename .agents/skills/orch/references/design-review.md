@@ -1,12 +1,18 @@
 # Design review
 
-Read at a `lane-long` event, at each `heartbeat`, before a recurring fix delegation, before the overseer files a fix item, and before an overseer answer changes a running item's Requirements or Done-when. The lane builds the item's Done-when on the approved design. The overseer reads and directs.
+Read at a `lane-long` event, at each `heartbeat`, when a launched lane admits its first own-regression blocker, before a recurring fix delegation, before the overseer files a fix item, and before an overseer answer changes a running item's Requirements or Done-when. The lane builds the item's Done-when on the approved design. The overseer reads and directs.
 
 ## The lane-long counts
 
 The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply ([lane-reach.md § Lane states](lane-reach.md#lane-states)) carry the same five counts, each a string of digits or `unread`.
 
 ## Inputs and actions
+
+**The first blocker a launched lane admits under [review-cycle.md § A fix round's own regression](review-cycle.md#a-fix-rounds-own-regression).** Use this route when the launch brief names the lane's status file and mailbox under [§ Lane Output](skill-rules.md#lane-output) or identifies the cloud session channel under [§ Lane mail](skill-rules.md#lane-mail). A primary session without a lane launch brief continues under the correction rule, including when its review lifecycle is `managed`.
+
+1. Report the blocker and the reviewed HEAD to the overseer. A mailbox lane sends a `lane-mail notice`. A cloud session lane uses [§ Lane mail](skill-rules.md#lane-mail)'s blocker route, reporting on the item branch before a pull request exists and under `## Lane status` in its body afterward.
+2. End the turn and resume on the Pause directive. The overseer starts [§ Patch-chain actions](#patch-chain-actions) at admission, including below the cap. The verdict ask in that procedure is the only mailbox ask and wait this route adds.
+3. Receive the approved brief before minting, pruning, stamping or delegating the correction round.
 
 **Before a proposed fix delegation.** Input: a matched class's `observed_count >= 2` in the reply of `orch-runtime state findings query`.
 
@@ -82,7 +88,7 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
    - Send one directive carrying the completed brief and either that verdict or the Second opinion instruction below.
    - The directive tells every paused lane to finish the current round, start no further fix round, complete any requested Second opinion, then return the supplied or produced verdict for approval.
    - A mailbox lane puts that verdict in its single approval `lane-mail ask`, then runs `lane-mail wait` for the matching answer. That wait is the only mailbox wait this review adds.
-   - A cloud session lane posts the verdict and the pause reason under `## Lane status` in its pull request body and ends its turn ([skill-rules.md § Lane mail](skill-rules.md#lane-mail)); the overseer reads that body.
+   - A cloud session lane reports the verdict and pause reason through [skill-rules.md § Lane mail](skill-rules.md#lane-mail)'s blocker route and ends its turn.
    - Send the directive through [oversee-lanes.md § Talking to a lane](oversee-lanes.md#talking-to-a-lane): `lane-mail send --directive` for a mailbox lane, `orch-runtime send` for a session lane.
    - With no current lane, take the filing entry above and carry the complete brief in its lane's directive before implementation.
 3. **Second opinion.**

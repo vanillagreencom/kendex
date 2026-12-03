@@ -33,8 +33,10 @@ A blocker in lines the last fix round wrote (`pre_delegate_sha` to HEAD), which 
    - A `Correction: own-regression [BOUNDARY_SHA]` line in an `items[].text` means this pull request has spent its correction.
    - An unmarked round, a cap-zero or `structural-close` round included, spends none.
 2. With no correction recorded, add these blockers to the fix set.
-   - Keep the new batch's boundary, the worktree's HEAD, before review-pr.md § Fix Delegation overwrites `pre_delegate_sha`.
-   - Append the correction line to each correction item's text.
+   - Before fix delegation, take the [first admitted blocker route](design-review.md#inputs-and-actions) if the launch brief identifies an overseer channel as that route requires. In that route, save the approved brief under `tmp/` in the worktree.
+   - Keep the new batch's boundary at the worktree's HEAD after any blocker or verdict report and brief approval, just before review-pr.md § Fix Delegation records that HEAD in `pre_delegate_sha`.
+   - Append the correction line to each correction item's text. With an approved brief, append this separate line after the marker: `Approved design: Read [WORKTREE_RELATIVE_BRIEF_PATH] and apply the approved design to this correction. Follow it where it changes the finding's recommendation.`
+   - Use the resulting item text for both the round stamp and `[FORMATTED_ITEMS]` in each correction group's delegation.
    - Every domain group delegated carries the same boundary and counts as one correction.
    - Complete the whole batch before re-review.
 3. review-pr.md § Bounded Re-Review finds that batch by the correction boundary matching `pre_delegate_sha`. It takes `verification_panel` before its cap-zero exit.
