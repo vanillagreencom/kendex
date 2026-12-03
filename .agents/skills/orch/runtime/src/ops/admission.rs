@@ -198,6 +198,17 @@ pub(super) struct PullsFailure {
     pub cause: String,
 }
 
+impl PullsFailure {
+    fn for_item(self, item: &str) -> Error {
+        Error::HoldersUnreadable {
+            item: item.to_owned(),
+            repo: self.repo,
+            read: self.read,
+            cause: self.cause,
+        }
+    }
+}
+
 /// The open list the heartbeat displays and hands to launch admission.
 #[derive(Deserialize)]
 pub(crate) struct ListedPull {
@@ -276,7 +287,12 @@ impl HeartbeatReads {
                     repo: repo.to_owned(),
                     cause,
                 })?;
-                read_open_details(clis, repo, listed.iter().map(|entry| entry.pull.number))
+                read_open_details(
+                    clis,
+                    repo,
+                    listed.iter().map(|entry| entry.pull.number),
+                    OpenPullScope::All,
+                )
             },
         )
     }
@@ -2107,11 +2123,9 @@ pub(super) fn judge(
     }
     let check_unowned = a.checkout().is_some() && !touched.is_empty();
     let check_narrowed = !touched.is_empty()
-        && lanes.iter().any(|lane| {
-            lane.item != a.item
-                && holds(lane, a.repo)
-                && lane.extra.contains_key(NARROWED_PUBLICATION)
-        });
+        && lanes
+            .iter()
+            .any(|lane| pr_owner_in_repo(lane, a.repo) && owns_narrowed_hold(lane, a.item));
     // Use the fleet project for an implicit lane's PR read. Its state may
     // be stored outside the project. Keep the lane's implicit identity for
     // holder attribution.
@@ -2144,26 +2158,26 @@ pub(super) fn judge(
                 read: "pulls",
                 cause: "admission-reads-unavailable".to_owned(),
             })?;
-        let read = match (a.heartbeat, a.repo) {
-            (Some(pass), Some(repo)) => pass.open_pulls(&reads.clis, repo).map(Some),
-            _ => (reads.pulls)(&reads.clis, a.repo, repo_dir).map(|pulls| pulls.map(Rc::new)),
+        let (read, owners) = if check_narrowed && !check_unowned {
+            let (pulls, owners) = read_narrowed_pulls(&reads.clis, a, repo_dir, path, lanes)?;
+            (pulls.map(Rc::new), owners)
+        } else {
+            let pulls = match (a.heartbeat, a.repo) {
+                (Some(pass), Some(repo)) => pass.open_pulls(&reads.clis, repo).map(Some),
+                _ => (reads.pulls)(&reads.clis, a.repo, repo_dir).map(|pulls| pulls.map(Rc::new)),
+            }
+            .map_err(|failure| failure.for_item(a.item))?;
+            (pulls, Vec::new())
         };
-        let read = read.map_err(|failure| Error::HoldersUnreadable {
-            item: a.item.to_owned(),
-            repo: failure.repo,
-            read: failure.read,
-            cause: failure.cause,
-        })?;
         if let Some(read) = read {
             let OpenPulls { repo, pulls } = read.as_ref();
             // A holder that owns an open pull request is in its review.
             if let Some(join) = &join {
                 let holder = &lanes[join.holder];
                 let branch = holder_branch(path, &holder.item)?;
-                if pulls
-                    .iter()
-                    .any(|pull| names_pull(holder, branch.as_deref(), pull, repo))
-                {
+                if pulls.iter().any(|pull| {
+                    names_pull(holder, branch.as_deref(), pull.number, &pull.branch, repo)
+                }) {
                     return Err(join.refusal(a.item, &holder.item));
                 }
             }
@@ -2175,12 +2189,11 @@ pub(super) fn judge(
                     None
                 };
                 let closes = issue_number.map_or_else(|| a.item.to_owned(), |n| format!("#{n}"));
-                let named = lanes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, lane)| lane.status != LaneStatus::Done && same_repo(lane, a.repo))
-                    .map(|(index, lane)| Ok((index, lane, holder_branch(path, &lane.item)?)))
-                    .collect::<Result<Vec<_>>>()?;
+                let owners = if check_unowned {
+                    read_pr_owners(path, lanes, a.repo)?
+                } else {
+                    owners
+                };
                 let mut owned_fixes = None;
                 for pull in pulls {
                     if own_branch.as_deref() == Some(pull.branch.as_str())
@@ -2190,23 +2203,18 @@ pub(super) fn judge(
                     {
                         continue;
                     }
-                    let owner = named.iter().find_map(|(index, lane, branch)| {
-                        names_pull(lane, branch.as_deref(), pull, repo).then_some((*index, *lane))
-                    });
+                    let owner = pull_owner(&owners, pull.number, &pull.branch, repo);
                     // A different PR base can bring a released path back
                     // into the diff. The PR holds the uncovered overlaps
                     // through this same overlap judge, without widening
                     // the lane's admission or taking a current lane's grant.
                     let covered = match owner {
-                        Some((index, lane))
-                            if !lane.carries(a.item)
-                                && lane.extra.contains_key(NARROWED_PUBLICATION) =>
-                        {
+                        Some(owner) if owns_narrowed_hold(owner.lane, a.item) => {
                             // An edit before relaunch changes the record's set
                             // while the pull remains the holder of its files.
                             live_narrowed_holders
-                                .contains(&index)
-                                .then(|| PathSet::from(lane))
+                                .contains(&owner.index)
+                                .then(|| PathSet::from(owner.lane))
                         }
                         None if check_unowned => None,
                         _ => continue,
@@ -2350,7 +2358,7 @@ fn join_checkout(
 /// branch its item state records or its item key. A record's own facts,
 /// not the merged index's mention rule: a stranger's pull request that
 /// cites an item in its title is exactly the holder kept.
-fn names_pull(lane: &Lane, branch: Option<&str>, pull: &OpenPull, repo: &str) -> bool {
+fn names_pull(lane: &Lane, branch: Option<&str>, number: u64, head: &str, repo: &str) -> bool {
     let numbered = ["pending_pr", "parked"]
         .iter()
         .filter_map(|key| lane.extra.get(*key))
@@ -2359,9 +2367,53 @@ fn names_pull(lane: &Lane, branch: Option<&str>, pull: &OpenPull, repo: &str) ->
                 .get("repo")
                 .and_then(Value::as_str)
                 .is_none_or(|r| r.eq_ignore_ascii_case(repo));
-            here && record.get("pr").and_then(Value::as_u64) == Some(pull.number)
+            here && record.get("pr").and_then(Value::as_u64) == Some(number)
         });
-    numbered || branch == Some(pull.branch.as_str()) || pull.branch.eq_ignore_ascii_case(&lane.item)
+    numbered || branch == Some(head) || head.eq_ignore_ascii_case(&lane.item)
+}
+
+struct PullOwner<'a> {
+    index: usize,
+    lane: &'a Lane,
+    branch: Option<String>,
+}
+
+fn pr_owner_in_repo(lane: &Lane, repo: Option<&str>) -> bool {
+    lane.status != LaneStatus::Done && same_repo(lane, repo)
+}
+
+fn owns_narrowed_hold(lane: &Lane, item: &str) -> bool {
+    !lane.carries(item) && lane.extra.contains_key(NARROWED_PUBLICATION)
+}
+
+fn read_pr_owners<'a>(
+    fleet: &Path,
+    lanes: &'a [Lane],
+    repo: Option<&str>,
+) -> Result<Vec<PullOwner<'a>>> {
+    lanes
+        .iter()
+        .enumerate()
+        .filter(|(_, lane)| pr_owner_in_repo(lane, repo))
+        .map(|(index, lane)| {
+            Ok(PullOwner {
+                index,
+                lane,
+                branch: holder_branch(fleet, &lane.item)?,
+            })
+        })
+        .collect()
+}
+
+fn pull_owner<'a, 'l>(
+    owners: &'a [PullOwner<'l>],
+    number: u64,
+    head: &str,
+    repo: &str,
+) -> Option<&'a PullOwner<'l>> {
+    owners
+        .iter()
+        .find(|owner| names_pull(owner.lane, owner.branch.as_deref(), number, head, repo))
 }
 
 /// `a` and `b` as one sorted set.
@@ -2959,6 +3011,14 @@ struct BranchPublication {
     proof: PublicationProof,
     send: PublishedRef,
     at: u64,
+    #[serde(skip)]
+    hosted_destinations: Option<HostedDestinations>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct HostedDestinations {
+    version: u32,
+    repositories: Vec<String>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -3024,7 +3084,8 @@ fn clean_branch_push(
 ) -> HoldRead<Option<(BranchPublication, Document)>> {
     use crate::watch::hosted::{self, Answer};
     let unread = |cause| HoldUnread::new(head, "workflow-state", cause);
-    let doc = if hosted::host_of(lane) == "local" {
+    let local = hosted::host_of(lane) == "local";
+    let doc = if local {
         state::load(path)
             .map_err(|error| unread(error.to_string()))?
             .map(|snapshot| snapshot.doc)
@@ -3045,8 +3106,20 @@ fn clean_branch_push(
     }) else {
         return Ok(None);
     };
-    let push: BranchPublication = serde_json::from_value(attempt.clone())
-        .map_err(|error| HoldUnread::new(attempt["head"].as_str(), "push-attempt", error))?;
+    let push_unread = |error| HoldUnread::new(attempt["head"].as_str(), "push-attempt", error);
+    let mut push: BranchPublication =
+        serde_json::from_value(attempt.clone()).map_err(push_unread)?;
+    if !local {
+        let destinations: HostedDestinations =
+            serde_json::from_value(attempt["send"].clone()).map_err(push_unread)?;
+        if destinations.version != 1
+            || destinations.repositories.is_empty()
+            || destinations.repositories.iter().any(String::is_empty)
+        {
+            return Ok(None);
+        }
+        push.hosted_destinations = Some(destinations);
+    }
     let Some(session_since) = lane.session_since.as_deref().and_then(hosted::epoch_of) else {
         return Ok(None);
     };
@@ -3130,12 +3203,72 @@ fn current_published_tip(
                     .is_empty()),
         )
     } else {
-        let head = hosted::worktree_head_evidence(&clis.scripts, host, &lane.item, root)
+        let Some(destinations) = &push.hosted_destinations else {
+            return Ok(false);
+        };
+        let head = hosted::worktree_head_evidence(&clis.scripts, host, &lane.item, root, false)
             .map_err(unread)?;
-        Ok(head.is_some_and(|head| {
-            head.branch == branch && head.head == push.head && (published_by_pr || head.pushed())
-        }))
+        if !head.is_some_and(|head| head.branch == branch && head.head == push.head) {
+            return Ok(false);
+        }
+        hosted_publication_ref(&clis.gh, branch, &push.send, &destinations.repositories)
+            .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
     }
+}
+
+/// The provider supplies the worktree's attached head. For publication,
+/// query GitHub itself for each recorded public GitHub destination. A
+/// lane record does not grant the watch access to a different transport.
+fn hosted_publication_ref(
+    gh: &Path,
+    branch: &str,
+    send: &PublishedRef,
+    destinations: &[String],
+) -> std::result::Result<bool, ReadFailure> {
+    #[derive(Deserialize)]
+    struct GitReference {
+        #[serde(rename = "ref")]
+        reference: String,
+        object: GitObject,
+    }
+
+    #[derive(Deserialize)]
+    struct GitObject {
+        sha: String,
+    }
+
+    let gh =
+        crate::watch::github::handle(gh).adding_env(vec![("GH_HOST".into(), "github.com".into())]);
+    let branch = crate::verify::segment(branch);
+    for destination in destinations {
+        let repo = [
+            "https://github.com/",
+            "git@github.com:",
+            "ssh://git@github.com/",
+            "ssh://git@ssh.github.com:443/",
+        ]
+        .iter()
+        .find_map(|prefix| destination.strip_prefix(prefix))
+        .ok_or_else(|| "unsupported hosted push destination".to_owned())?;
+        let repo = repo.strip_suffix('/').unwrap_or(repo);
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        crate::verify::validate_repo(repo)
+            .map_err(|_| "invalid hosted push destination".to_owned())?;
+        let path = format!("repos/{repo}/git/ref/heads/{branch}");
+        let remote: GitReference = gh
+            .object("publication-ref", &path)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "remote-ref-unavailable repo={repo} ref={} status=404",
+                    send.reference
+                )
+            })?;
+        if remote.reference != send.reference || remote.object.sha != send.head {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<PublishedPaths>> {
@@ -3223,7 +3356,7 @@ fn published_hold<'a>(
         row.pull.state == "open"
             && row.pull.head.branch == branch
             && row.pull.head.sha == push.head
-            && matches!(&row.pull.head.repo, Nullable::Present(head) if head.full_name.eq_ignore_ascii_case(&repo))
+            && head_repo_matches(&row.pull, &repo) == Some(true)
     });
     let target = targets.next();
     if targets.next().is_some() {
@@ -4069,6 +4202,34 @@ fn read_open_pulls(
     repo: Option<&str>,
     repo_dir: Option<&Path>,
 ) -> std::result::Result<Option<OpenPulls>, PullsFailure> {
+    let Some(slug) = open_pull_repo(clis, repo, repo_dir)? else {
+        return Ok(None);
+    };
+    let failed = |read: &'static str, cause: String| PullsFailure {
+        read,
+        repo: slug.clone(),
+        cause,
+    };
+    let gh = crate::watch::github::handle(&clis.gh);
+    let repo = slug.to_ascii_lowercase();
+    let listed: Vec<Pull> = gh
+        .list(PULLS_READ, &format!("repos/{repo}/pulls?state=open"))
+        .map_err(|e| failed("pulls", e.to_string()))?
+        .ok_or_else(|| failed("pulls", "not-found".to_owned()))?;
+    read_open_details(
+        clis,
+        &slug,
+        listed.into_iter().map(|pull| pull.number),
+        OpenPullScope::All,
+    )
+    .map(Some)
+}
+
+fn open_pull_repo(
+    clis: &Clis,
+    repo: Option<&str>,
+    repo_dir: Option<&Path>,
+) -> std::result::Result<Option<String>, PullsFailure> {
     let slug = match (repo, repo_dir) {
         (Some(named), _) => {
             crate::verify::validate_repo(named).map_err(|_| PullsFailure {
@@ -4087,24 +4248,70 @@ fn read_open_pulls(
         }
         (None, None) => return Ok(None),
     };
-    let failed = |read: &'static str, cause: String| PullsFailure {
-        read,
-        repo: slug.clone(),
-        cause,
+    Ok(Some(slug))
+}
+
+/// Widening only needs details of PRs a narrowed holder could own.
+/// The list rules out known forks. GitHub can return a null head repo
+/// for a deleted fork, so ownership candidates still need a detail read.
+fn read_narrowed_pulls<'a>(
+    clis: &Clis,
+    admission: &Admission,
+    repo_dir: Option<&Path>,
+    fleet: &Path,
+    lanes: &'a [Lane],
+) -> Result<(Option<OpenPulls>, Vec<PullOwner<'a>>)> {
+    let failed = |failure: PullsFailure| failure.for_item(admission.item);
+    let Some(slug) = open_pull_repo(clis, admission.repo, repo_dir).map_err(failed)? else {
+        return Ok((None, Vec::new()));
     };
-    let gh = crate::watch::github::handle(&clis.gh);
-    let repo = slug.to_ascii_lowercase();
-    let listed: Vec<Pull> = gh
-        .list(PULLS_READ, &format!("repos/{repo}/pulls?state=open"))
-        .map_err(|e| failed("pulls", e.to_string()))?
-        .ok_or_else(|| failed("pulls", "not-found".to_owned()))?;
-    read_open_details(clis, &slug, listed.into_iter().map(|pull| pull.number)).map(Some)
+    let local_reads = HeartbeatReads::default();
+    let reads = admission.heartbeat.unwrap_or(&local_reads);
+    let listed = reads
+        .listing(&clis.gh, &slug.to_ascii_lowercase())
+        .map_err(|cause| PullsFailure {
+            read: "pulls",
+            repo: slug.clone(),
+            cause,
+        })
+        .map_err(failed)?;
+    let mut candidates = listed
+        .iter()
+        .map(|entry| &entry.pull)
+        .filter(|pull| head_repo_matches(pull, &slug) != Some(false))
+        .peekable();
+    if candidates.peek().is_none() {
+        return Ok((None, Vec::new()));
+    }
+    let owners = read_pr_owners(fleet, lanes, admission.repo)?;
+    let numbers = candidates
+        .filter(|pull| {
+            pull_owner(&owners, pull.number, &pull.head.branch, &slug)
+                .is_some_and(|owner| owns_narrowed_hold(owner.lane, admission.item))
+        })
+        .map(|pull| pull.number);
+    let pulls =
+        read_open_details(clis, &slug, numbers, OpenPullScope::NarrowedHolders).map_err(failed)?;
+    Ok((Some(pulls), owners))
+}
+
+fn head_repo_matches(pull: &Pull, repo: &str) -> Option<bool> {
+    match &pull.head.repo {
+        Nullable::Present(head) => Some(head.full_name.eq_ignore_ascii_case(repo)),
+        Nullable::Null | Nullable::Absent => None,
+    }
+}
+
+enum OpenPullScope {
+    All,
+    NarrowedHolders,
 }
 
 fn read_open_details(
     clis: &Clis,
     slug: &str,
     numbers: impl IntoIterator<Item = u64>,
+    scope: OpenPullScope,
 ) -> std::result::Result<OpenPulls, PullsFailure> {
     let failed = |cause| PullsFailure {
         read: "pull",
@@ -4119,14 +4326,14 @@ fn read_open_details(
             .object(PULLS_READ, &format!("repos/{repo}/pulls/{number}"))
             .map_err(|e| failed(format!("#{number}: {e}")))?
             .ok_or_else(|| failed(format!("#{number}: not-found")))?;
-        let same_repo = match &pull.head.repo {
-            Nullable::Present(head) => head.full_name.eq_ignore_ascii_case(&repo),
-            Nullable::Absent | Nullable::Null => false,
-        };
-        match pull.state.as_str() {
-            "open" if same_repo => {}
-            "open" | "closed" => continue,
-            other => return Err(failed(format!("#{number}: state {other:?}"))),
+        match (pull.state.as_str(), head_repo_matches(&pull, &repo)) {
+            ("open", Some(true)) => {}
+            ("open", None) if matches!(scope, OpenPullScope::NarrowedHolders) => {
+                // The lane may already have released this pull's paths.
+                return Err(failed(format!("#{number}: head.repo unavailable")));
+            }
+            ("open" | "closed", _) => continue,
+            (other, _) => return Err(failed(format!("#{number}: state {other:?}"))),
         }
         out.push(OpenPull {
             number,
@@ -5237,13 +5444,6 @@ mod tests {
     /// another branch is not a name.
     #[test]
     fn a_pull_request_is_a_lanes_own_by_the_record_that_names_it() {
-        let pull = |number: u64, branch: &str| OpenPull {
-            number,
-            branch: branch.to_owned(),
-            body: Nullable::Null,
-            dependabot: false,
-            changed_files: None,
-        };
         let lane = |record: Value| -> Lane {
             let mut doc = json!({"item": "KEN-S", "status": "stopped"});
             for (key, value) in record.as_object().unwrap() {
@@ -5287,7 +5487,7 @@ mod tests {
         ];
         for (record, branch, (number, head), expected) in rows {
             assert_eq!(
-                names_pull(&lane(record.clone()), branch, &pull(number, head), "o/r"),
+                names_pull(&lane(record.clone()), branch, number, head, "o/r"),
                 expected,
                 "{record} {branch:?} #{number} {head}"
             );

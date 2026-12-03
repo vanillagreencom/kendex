@@ -691,18 +691,20 @@ pub(crate) fn worktree_head(
     item: &str,
     root: &str,
 ) -> Result<WorktreeHead, ()> {
-    worktree_head_evidence(scripts, host, item, root)
+    worktree_head_evidence(scripts, host, item, root, true)
         .map_err(|_| ())?
         .ok_or(())
 }
 
 /// Read the worktree's attached HEAD. A detached checkout supplies no
 /// branch, while an unread file keeps the path and provider refusal.
+/// Only callers that use origin's tracking ref ask to read it.
 pub(crate) fn worktree_head_evidence(
     scripts: &Path,
     host: &str,
     item: &str,
     root: &str,
+    read_origin: bool,
 ) -> Result<Option<WorktreeHead>, String> {
     let cat = |path: &str| match fetch(scripts, host, item, path) {
         Answer::Live(text) => Ok(Some(text)),
@@ -745,7 +747,11 @@ pub(crate) fn worktree_head_evidence(
     };
     let head = commit_of(reference)?
         .ok_or_else(|| format!("path={}/{} missing ref", common.display(), reference))?;
-    let remote = commit_of(&format!("refs/remotes/origin/{branch}"))?;
+    let remote = if read_origin {
+        commit_of(&format!("refs/remotes/origin/{branch}"))?
+    } else {
+        None
+    };
     Ok(Some(WorktreeHead {
         head,
         branch,

@@ -4184,6 +4184,7 @@ fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(St
 
 enum RetargetAdmission {
     Named,
+    NamedReadOnly,
     Implicit,
     ImplicitWithForeignState,
 }
@@ -4242,7 +4243,10 @@ fn retargeted_pull_admit(
         Some(&process),
         &["tools/own.sh"],
     );
-    if !matches!(placement, RetargetAdmission::Named) {
+    if matches!(
+        placement,
+        RetargetAdmission::Implicit | RetargetAdmission::ImplicitWithForeignState
+    ) {
         holder.as_object_mut().unwrap().remove("repo");
         asking.as_object_mut().unwrap().remove("repo");
     }
@@ -4252,22 +4256,52 @@ fn retargeted_pull_admit(
         json!({"attempt": "prior", "head": head, "base": "prior-base"});
     holder["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": head});
     holder["touched_excluded"] = json!(excluded);
-    world.write_fleet(&json!({"issue_id": "oversee", "lanes": [holder, asking]}));
+    let mut lanes = vec![holder, asking];
+    if matches!(placement, RetargetAdmission::NamedReadOnly) {
+        lanes[0]["read_only"] = json!(true);
+        let mut writer = queue_lane(
+            &world,
+            "KEN-N",
+            "running",
+            Some(&process),
+            &["tools/writer.sh"],
+        );
+        writer["paths_narrowed_publication"] = lanes[0]["paths_narrowed_publication"].clone();
+        lanes.push(writer);
+    }
+    world.write_fleet(&json!({"issue_id": "oversee", "lanes": lanes}));
 
     pull["state"] = json!("open");
     pull["merged_at"] = Value::Null;
+    let valid_files = json!({"body": [{
+        "filename": "src/renamed.sh", "previous_filename": changed, "status": "renamed"
+    }]});
+    let mut listing = vec![pull.clone()];
+    for number in 8..15 {
+        let mut fork = pull.clone();
+        fork["number"] = json!(number);
+        // Even the holder's own branch name does not attribute a fork.
+        fork["head"]["repo"]["full_name"] = json!(format!("fork-{number}/repo"));
+        world.gh(
+            &format!("repos/owner/repo/pulls/{number}"),
+            json!({"body": fork}),
+        );
+        listing.push(fork);
+    }
+    let mut unrelated = pull.clone();
+    unrelated["number"] = json!(15);
+    unrelated["head"]["ref"] = json!("unrelated");
+    world.gh("repos/owner/repo/pulls/15", json!({"body": unrelated}));
+    listing.push(unrelated);
+    let list_path = "repos/owner/repo/pulls?state=open&per_page=100&page=1";
+    let detail_path = "repos/owner/repo/pulls/7";
+    let files_path = "repos/owner/repo/pulls/7/files?per_page=100&page=1";
+    world.gh(list_path, json!({"body": listing}));
     pull["changed_files"] = json!(1);
-    world.gh(
-        "repos/owner/repo/pulls?state=open&per_page=100&page=1",
-        json!({"body": [pull.clone()]}),
-    );
-    world.gh("repos/owner/repo/pulls/7", json!({"body": pull}));
-    world.gh(
-        "repos/owner/repo/pulls/7/files?per_page=100&page=1",
-        json!({"body": [{"filename": changed}]}),
-    );
+    world.gh(detail_path, json!({"body": pull}));
+    world.gh(files_path, valid_files);
 
-    let root = world.dir.path();
+    let root = world.dir.path().to_path_buf();
     let file = root.join("paths-request.json");
     std::fs::write(
         &file,
@@ -4280,19 +4314,37 @@ fn retargeted_pull_admit(
     }
     let world_before = held_bytes(&world);
     let before = std::fs::read(&fleet).unwrap();
-    let admit = || {
+    let admit = |world: &World| {
         let out = isolated()
             .arg("--state-dir")
             .arg(&state_dir)
             .args(["admit", "--fleet", "--request"])
             .arg(&file)
-            .env("PATH", tool_path(&[root]))
-            .current_dir(root)
+            .env("PATH", tool_path(&[&root]))
+            .current_dir(&root)
             .output()
             .unwrap();
         (reply(&out), world.gh_calls())
     };
-    let (answer, calls) = admit();
+    let (answer, calls) = admit(&world);
+    let pull_calls = |calls: &[String]| {
+        calls
+            .iter()
+            .filter(|line| line.contains("repos/owner/repo/pulls"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let assert_selected = |calls: &[String]| {
+        let calls = pull_calls(calls);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        for (call, path) in calls.iter().zip([list_path, detail_path, files_path]) {
+            assert!(
+                call.split_ascii_whitespace().any(|word| word == path),
+                "{calls:?}"
+            );
+        }
+    };
+    assert_selected(&calls);
     assert_eq!(
         answer["refusal"]["key"], "launch-overlap",
         "{answer}, {calls:?}"
@@ -4324,8 +4376,8 @@ fn retargeted_pull_admit(
             "{calls:?}"
         );
 
-        publication_git(root, &["remote", "remove", "origin"]);
-        let (unread, calls_after) = admit();
+        publication_git(&root, &["remote", "remove", "origin"]);
+        let (unread, calls_after) = admit(&world);
         assert_eq!(unread["refusal"]["key"], "holders-unreadable", "{unread}");
         let fields = unread["refusal"]["fields"].as_array().unwrap();
         assert!(fields.contains(&json!(["read", "repo"])), "{unread}");
@@ -4344,6 +4396,36 @@ fn retargeted_pull_admit(
             before,
             "an unread checkout keeps the standing admission"
         );
+    }
+    if matches!(placement, RetargetAdmission::Named) {
+        std::fs::write(
+            &file,
+            json!({"item": "KEN-W", "paths": ["docs/free.md"]}).to_string(),
+        )
+        .unwrap();
+        pull["changed_files"] = json!(2);
+        world.gh(detail_path, json!({"body": pull}));
+        let (unread, partial_calls) = admit(&world);
+        assert_eq!(unread["refusal"]["key"], "holders-unreadable", "{unread}");
+        assert!(
+            unread["refusal"]["fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(["read", "files"])),
+            "{unread}"
+        );
+        assert_eq!(std::fs::read(&fleet).unwrap(), before);
+        assert_selected(&partial_calls[calls.len()..]);
+        pull["changed_files"] = json!(1);
+        world.gh(detail_path, json!({"body": pull}));
+        let (allowed, after) = admit(&world);
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        assert_eq!(
+            allowed["result"]["touched"],
+            json!(["docs/free.md", "tools/own.sh"]),
+            "{allowed}"
+        );
+        assert_selected(&after[partial_calls.len()..]);
     }
 }
 
@@ -4382,6 +4464,19 @@ fn retargeted_pull_refuses_locked_admit_for_a_released_descendant() {
             &["src/a/data"],
             "src/a",
             "src/a/data",
+        );
+    }
+}
+
+#[test]
+fn retargeted_pull_of_a_read_only_owner_still_holds_its_files() {
+    if isolated_row("retargeted_pull_of_a_read_only_owner_still_holds_its_files") {
+        retargeted_pull_admit(
+            RetargetAdmission::NamedReadOnly,
+            &[],
+            &[],
+            "src/a.sh",
+            "src/a.sh",
         );
     }
 }
@@ -4914,9 +5009,23 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
 }
 
 #[test]
-fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
-    const CASE: &str = "a_hosted_publication_distinguishes_detached_and_unread_provider_head";
+fn a_hosted_publication_requires_the_attached_head_and_exact_remote_ref() {
+    const CASE: &str = "a_hosted_publication_requires_the_attached_head_and_exact_remote_ref";
     if !isolated_row(CASE) {
+        return;
+    }
+    if std::env::var("GH_HOST").as_deref() != Ok("github.invalid") {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([CASE, "--exact"])
+            .env("GH_HOST", "github.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr(&out)
+        );
         return;
     }
     let mut world = queued_world();
@@ -4941,7 +5050,9 @@ fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
                 "end": SINCE_EPOCH + 1, "outcome": "pass"}],
             "push_attempt": {"id": "latest", "state": "confirmed", "mode": "branch",
                 "head": head, "hold_base": base, "at": SINCE_EPOCH + 2,
-                "clean_worktree": true, "send": {"head": head, "ref": "refs/heads/ken-h"}},
+                "clean_worktree": true, "send": {
+                    "version": 1, "repositories": ["git@github.com:owner/alternate.git"],
+                    "head": head, "ref": "refs/heads/ken-h"}},
         })
         .to_string(),
     )
@@ -4972,7 +5083,20 @@ fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
     );
     let clock = FakeClock::new();
     let mut baseline = Baseline::default();
-    let mut body = queue_heartbeat(&world, &[]);
+    let destination = "repos/owner/alternate/git/ref/heads/ken-h";
+    let gh_probe = root.join("gh-host-probe");
+    let host_log = root.join("gh-host.log");
+    write_executable(
+        &gh_probe,
+        format!(
+            "#!/bin/sh\ncase \"$2\" in\n  '{destination}'|repos/owner/repo/compare/*) printf '%s %s\\n' \"$GH_HOST\" \"$2\" >> '{}';;\nesac\nexec '{}' \"$@\"\n",
+            host_log.display(),
+            root.join("gh").display(),
+        ),
+    );
+    let mut context = queue_context(&world, &[]);
+    context.gh = gh_probe;
+    let mut body = heartbeat::body(context);
     let detached = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 240);
     assert!(
         !detached
@@ -4987,6 +5111,84 @@ fn a_hosted_publication_distinguishes_detached_and_unread_provider_head() {
         "launch-hold-narrow-unread item=KEN-H head={head} read=worktree-head cause=path={head_path}"
     )), "{failure}");
     assert!(failure.contains("state=fixture-unread"), "{failure}");
+
+    std::fs::remove_file(unread_flag).unwrap();
+    std::fs::write(on_disk, "ref: refs/heads/ken-h\n").unwrap();
+    let branch = disk.join("remote/clone/.git/refs/heads/ken-h");
+    std::fs::create_dir_all(branch.parent().unwrap()).unwrap();
+    std::fs::write(branch, format!("{head}\n")).unwrap();
+    let ref_reply = |name: &str, oid: &str| json!({"body": {"ref": name, "object": {"type": "commit", "sha": oid}}});
+    let saved_ref = "refs/heads/ken-h";
+    world.gh(destination, ref_reply(saved_ref, &base));
+    let moved = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 720);
+    assert!(
+        !moved
+            .failed
+            .unwrap_or_default()
+            .contains("launch-hold-narrow-unread")
+    );
+    world.gh(destination, json!({"exit": 1, "stderr": "gh: HTTP 502"}));
+    let unread = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 960);
+    assert!(
+        unread
+            .failed
+            .unwrap_or_default()
+            .contains("read=push-destination")
+    );
+    world.gh(destination, json!({"exit": 1, "stderr": "gh: HTTP 404"}));
+    let not_found = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1200);
+    assert!(
+        not_found.failed.unwrap_or_default().contains(
+            "remote-ref-unavailable repo=owner/alternate ref=refs/heads/ken-h status=404"
+        )
+    );
+    world.gh(destination, ref_reply("refs/heads/renamed", &head));
+    let renamed = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1440);
+    assert!(
+        !renamed
+            .failed
+            .unwrap_or_default()
+            .contains("launch-hold-narrow-unread")
+    );
+    assert_eq!(
+        world.fleet()["lanes"][0]["touched"],
+        json!(["src/"]),
+        "a different ref at the saved commit must retain the hold"
+    );
+    world.gh(
+        destination,
+        json!({"body": {"object": {"type": "commit", "sha": head}}}),
+    );
+    let unnamed = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1680);
+    let failure = unnamed.failed.unwrap_or_default();
+    assert!(
+        failure.contains("read=push-destination cause=refused github-response-invalid"),
+        "{failure}"
+    );
+    assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/"]));
+
+    world.gh(destination, ref_reply(saved_ref, &head));
+    pass_as(
+        Duty::Heartbeat,
+        &mut body,
+        &mut baseline,
+        &clock,
+        SINCE_EPOCH + 1920,
+    )
+    .unwrap();
+    assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/a.sh"]));
+    let hosts = lines(&host_log);
+    let expected = format!("github.com {destination}");
+    let publication_hosts: Vec<_> = hosts
+        .iter()
+        .filter(|line| line.contains(destination))
+        .collect();
+    assert_eq!(publication_hosts, vec![&expected; 6]);
+    assert!(
+        hosts
+            .iter()
+            .any(|line| line.starts_with("github.invalid repos/owner/repo/compare/"))
+    );
 }
 
 #[test]
