@@ -38,7 +38,7 @@
 //! statement, so a retired account keeps its figures in the roster and a
 //! stated end its credential contradicts is a line under it.
 
-use agent_runtime::intent::Owner;
+use agent_runtime::intent::{EffectOp, Owner};
 use agent_runtime::record::Locking;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::Error;
-use crate::state::Lane;
+use crate::state::{self, FleetState, Lane};
 use crate::verify::wire::Pull;
 use agent_runtime::clock;
 
@@ -580,6 +580,32 @@ fn queue_file_waits(
 
 #[allow(
     clippy::disallowed_methods,
+    reason = "the heartbeat validates one fleet snapshot for lane inventory and read-only queue verdicts"
+)]
+fn read_fleet(path: &Path) -> crate::error::Result<FleetState> {
+    let snapshot = state::load(path)?.ok_or_else(|| {
+        agent_runtime::Error::refused("fleet-missing", &[("path", &path.display().to_string())])
+    })?;
+    let has_queue = snapshot
+        .doc
+        .get("launch_queue")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|queue| !queue.is_empty());
+    // Queue checks reject any open intent on the item. Join admission reads
+    // the latest launch even if it failed, and occupancy reads the exact
+    // close that owns a wall handoff even after confirmation.
+    snapshot.into_fleet_matching(path, |intent| {
+        has_queue
+            && (intent.open()
+                || matches!(
+                    intent.op,
+                    EffectOp::LaunchSession | EffectOp::CloseResources
+                ))
+    })
+}
+
+#[allow(
+    clippy::disallowed_methods,
     reason = "the heartbeat and report use the same read-only admission host for queue verdicts"
 )]
 pub(super) fn admission_host<'a>(settings: &'a Settings, gh: &Path) -> Host<'a> {
@@ -651,7 +677,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         open: open_items.as_ref(),
         terminal: &terminal,
     };
-    let mut fleet = crate::watch::lanes::read_fleet(&ctx.path);
+    let mut fleet = read_fleet(&ctx.path);
     match &fleet {
         Ok(fleet) => {
             let scripts = crate::watch::overseer::scripts_dir(&ctx.settings.roots.project);
@@ -773,7 +799,8 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         ) {
             Ok(lines) if !lines.is_empty() => {
                 lines.into_iter().for_each(&mut body);
-                fleet = crate::watch::lanes::read_fleet(&ctx.path);
+                drop(fleet);
+                fleet = read_fleet(&ctx.path);
             }
             Ok(_) => {}
             Err(error) => fail(format!(
@@ -819,6 +846,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         },
         Err(_) => body("launch-queue unread".to_owned()),
     }
+    drop(fleet);
     if let Some(quota) = quota {
         body(quota.line(tick.wall));
     }
