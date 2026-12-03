@@ -135,6 +135,7 @@ from secret import checked_file
 from settings import CALLER_ENV, JARVIS_SESSION, RENAMED_SETTINGS, Presence, Settings, load_presence
 from store import (
     MARK_GIVEN_UP,
+    PRESENTATION_CLOSED_BEFORE_POST,
     READ,
     SEEN,
     Binding,
@@ -814,7 +815,7 @@ class RootRelay:
             if not self.state.held:
                 self.journal.append(t="hold", at=format_at(touched))
             self.post_events([routed for routed in self.routes(self.mail.events())
-                              if routed[1] in ("reply", "confirm", "presentation", "owner-followup", "resolution")])
+                              if routed[1] in ("reply", "confirm", "presentation", "presentation-skipped", "owner-followup", "resolution")])
         else:
             events = self.mail.events()
             if self.state.held:
@@ -1314,6 +1315,7 @@ class RootRelay:
         """Each envelope not yet carried and what it takes: `ask`, `notice`, `reply`,
         `answer`, `resolution`, `seen` for an ask or notice the Jarvis session read on resume,
         `confirm` for a recorded presentation thread,
+        `presentation-skipped` for a presentation closed before posting,
         `overdue` for a posted reserved ask open past its deadline, or `skip`
         for another that never posts; answers carry their ask's record, and a
         reply to a forwarded directive carries that directive with its `citation`."""
@@ -1366,9 +1368,16 @@ class RootRelay:
                 # New notices were admitted by the delegate's retention check.
                 # An old notice can recover its confirmed binding above.
                 if (re.fullmatch(r"jarvis-[0-9a-f]{64}", env_id) and presentation.get("presenter") == env_id
-                        and env_id not in closed and env_id not in state.carried
-                        and at_epoch(str(envelope["at"])) >= horizon):
-                    routed.append((envelope, "presentation", owner_notices))
+                        and env_id not in state.carried):
+                    if env_id in closed:
+                        # The carried check includes posts awaiting Slack readback.
+                        # A presentation outside this journal's window may have posted before a reset.
+                        if (state.seeded and (isinstance(state.start, ClockFloor) or envelope["line"] is not None)
+                                and not self.started_before(envelope) and env_id not in state.progress
+                                and not presentation.get("thread_ts") and not presentation.get("thread")):
+                            routed.append((envelope, "presentation-skipped", {}))
+                    elif at_epoch(str(envelope["at"])) >= horizon:
+                        routed.append((envelope, "presentation", owner_notices))
                 continue
             if (envelope.get("owner_followup") in ("resolution", "replacement") and env_id not in state.resolutions
                     and state.post_thread(str(envelope.get("ref"))) is not None):
@@ -1473,6 +1482,8 @@ class RootRelay:
                 self.confirm_presentation(envelope)
             elif route == "presentation":
                 self.post_presentation(envelope, record)
+            elif route == "presentation-skipped":
+                self._out(envelope, "presentation", "refused", reason=PRESENTATION_CLOSED_BEFORE_POST)
             elif route == "owner-followup":
                 self.post_notice(envelope)
             elif route in ("notice", "reply"):
@@ -1984,7 +1995,7 @@ class RootRelay:
                 "seen_ts": self.state.seen_ts,
                 "unknown": sorted(self.state.unknown),
                 "refused": sorted(env_id for env_id, reason in self.state.refused.items()
-                                  if reason != OVERDUE_HISTORY_UNKNOWN),
+                                  if reason not in (OVERDUE_HISTORY_UNKNOWN, PRESENTATION_CLOSED_BEFORE_POST)),
                 "open_asks": self.state.open_asks(),
                 "calls_last_minute": self.api.calls_last_minute(),
                 "connection": connection,

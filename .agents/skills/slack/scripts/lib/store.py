@@ -31,6 +31,7 @@ STATUS = "status.json"
 LOCK = "listen.lock"
 JARVIS_LOCK = "jarvis-session.lock"
 FILES = "files"
+PRESENTATION_CLOSED_BEFORE_POST = "presentation-closed-before-post"
 # `<id>-<name>` is cut to this many characters, each ASCII once substituted,
 # so it stays inside the 255 bytes a file name may take.
 NAME_CHARS = 200
@@ -368,15 +369,17 @@ def journal_exists(root: Path) -> bool:
 def read_journal(root: Path) -> State:
     state = State()
     path = root_dir(root) / JOURNAL
-    if not path.is_file():
+    try:
+        handle = path.open()
+    except FileNotFoundError:
         return state
-    with path.open() as handle:
+    with handle:
         for number, raw in enumerate(handle, 1):
             if not raw.strip():
                 continue
             try:
                 state.apply(json.loads(raw))
-            except (ValueError, KeyError, TypeError) as err:
+            except (ValueError, KeyError, TypeError, AttributeError) as err:
                 raise Refusal("journal-invalid", f"{path}:{number}") from err
     return state
 
@@ -406,13 +409,20 @@ def presentation_root(permalink: str, channel: str, stamp: str) -> Optional[str]
 
 
 def presentation_threads(root: Path) -> Dict:
-    """Jarvis's local relay confirms the exact presentation message."""
+    """Jarvis's local relay confirms the presentation message or its skip."""
     try:
         binding = read_binding(root)
         state = read_journal(root)
-    except (OSError, Refusal, ValueError):
-        return {}
+    except OSError as err:
+        raise Refusal("root-unreadable", str(err)) from err
+    except UnicodeError as err:
+        raise Refusal("journal-invalid", str(root_dir(root) / JOURNAL)) from err
     posts = {}
+    skipped = sorted(env_id for env_id, reason in state.refused.items()
+                     if reason == PRESENTATION_CLOSED_BEFORE_POST
+                     and env_id not in state.by_envelope and env_id not in state.unknown)
+    if skipped:
+        posts["skipped"] = skipped
     for thread in state.threads.values():
         if thread.missing:
             continue
