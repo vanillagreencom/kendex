@@ -6,6 +6,30 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 ## [Unreleased]
 
+## [1.27.0] - 2026-12-03
+
+### Added
+
+- `kendex verify --allow-record-trails` accepts older install record hashes for entries unchanged from the base revision whose renders already match their sources. Use it with `--json --base REV --at-record` to keep the typed `record-trails` evidence and all other verification checks.
+
+### Changed
+
+- Consumer refresh loads its environment checks, published-head proof and retired settings list from the release checkout. GitHub repository settings carries the shell settings reader used by both its own commands and refresh. [KEN-2363](https://linear.app/vanillagreen/issue/KEN-2363)
+
+  You do: nothing.
+
+### Removed
+
+- The GitHub platform report retires four old setting names. This ends the 1.24.0 promise to support those four names until 2.0. Jarvis, the item owner, approved the exception in note 1795994704. The removal follows migration of fleet, vg, talk, vsys, hyprtrade and hyprtrade-io. The old `review-gate/scripts/validate-standard.sh` command still warns and forwards to github-repository-settings. [KEN-5693](https://linear.app/vanillagreen/issue/KEN-5693)
+
+  You do: In the `[env]` table of `kendex.settings.toml`, rename `REVIEW_GATE_STANDARD_CONTEXTS` to `GITHUB_STANDARD_CONTEXTS`, `REVIEW_GATE_STANDARD_QUEUE_BYPASS` to `GITHUB_STANDARD_QUEUE_BYPASS`, `REVIEW_GATE_STANDARD_CHECKS_BYPASS` to `GITHUB_STANDARD_CHECKS_BYPASS`, and `REVIEW_GATE_STANDARD_LAND_BYPASS` to `GITHUB_STANDARD_LAND_BYPASS` wherever you set them.
+
+### Fixed
+
+- Consumer refresh can finish on a slower runner without hitting a fixed 30-minute job limit.
+- Hosted refresh and CI can render and verify review files for a declared github-repository-settings installation without setting it up in each checkout. Removing the successor preserves review files while bot-instructions remains installed. [KEN-6179](https://linear.app/vanillagreen/issue/KEN-6179)
+- On Linux and macOS, stopping `kendex update-pi` now stops npm and its subprocesses. The installed Pi package stays in place if the update is interrupted during npm.
+
 ## [1.26.0] - 2026-12-02
 
 ### Added
@@ -3229,7 +3253,8 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 Releases before 1.0.0 (the vstack-era numbering up to 5.0.1) are not listed here; their history is in git.
 
-[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.26.0..HEAD
+[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.27.0..HEAD
+[1.27.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.27.0
 [1.26.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.26.0
 [1.25.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.25.0
 [1.24.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.24.0

@@ -1,1 +1,0 @@
-- Hosted refresh and CI can render and verify review files for a declared github-repository-settings installation without setting it up in each checkout. Removing the successor preserves review files while bot-instructions remains installed.
