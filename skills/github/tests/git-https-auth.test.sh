@@ -49,10 +49,43 @@ TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 GIT_HELPER="$REPO_ROOT/skills/github/scripts/git-https-auth"
 
+# Both wire suites exercise this launcher. The selected CI job can supply a
+# scoped unshare executable and two delegated IDs for the publisher/worker case.
+# Local runs use the installed executable and util-linux's subordinate maps.
+wire_namespace() {
+  local role="$1" uid="${WORKER_NAMESPACE_SUBUID:-}" gid="${WORKER_NAMESPACE_SUBGID:-}"
+  shift
+  local -a options=(--user --map-root-user --mount --net)
+  if [[ "$role" == worker ]]; then
+    if [[ "$uid:$gid" == : ]]; then
+      options+=(--map-auto)
+    elif [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]]; then
+      options+=("--map-users=1:$uid:1" "--map-groups=1:$gid:1")
+    else
+      printf 'worker-namespace-mapping-invalid: expected a subordinate UID and GID\n' >&2
+      return 1
+    fi
+  fi
+  "${WORKER_NAMESPACE_UNSHARE:-unshare}" "${options[@]}" -- "$@"
+}
+
+wire_probe() {
+  case "$1" in
+    single) wire_namespace single true ;;
+    worker)
+      wire_namespace worker /bin/sh -ec '
+        test "$(id -u):$(id -g)" = 0:0
+        exec setpriv --reuid 1 --regid 1 --clear-groups -- "$@"
+      ' worker /bin/sh -c 'test "$(id -u):$(id -g)" = 1:1' ;;
+    *) return 2 ;;
+  esac
+}
+
 # An isolated network and hosts file keep both native clients on their real
 # HTTPS ports while making the synthetic GitHub peer the only reachable one.
 wire_lanes() (
-  local root="$TMP_ROOT/wire" client_bin="$REPO_ROOT/skills/github/scripts/lane-bin"
+  local root="$TMP_ROOT/wire" client_bin="$REPO_ROOT/skills/github/scripts/lane-bin" role=single
+  [[ "$#" -eq 0 ]] || role=worker
   export FIXTURE_NATIVE_PATH="$PATH"
   mkdir -p "$root/"{exec,config,home,server/owner}
   chmod 700 "$root/home"
@@ -95,7 +128,7 @@ wire_lanes() (
   done
 
   # shellcheck disable=SC2016
-  unshare --user --map-root-user --mount --net -- "$BASH" -c '
+  wire_namespace "$role" "$BASH" -c '
     set -e
     mount --bind "$1/hosts" /etc/hosts
     if [[ $# -gt 2 ]]; then
@@ -531,6 +564,13 @@ finally:
 PY
 )
 
+# CI and Orch probe the same namespace launcher as the full wire test.
+if [[ "${1:-}" == --wire-probe ]]; then
+  [[ "$#" == 2 ]] || exit 2
+  wire_probe "$2"
+  exit
+fi
+
 # The Orch integration test runs its worker inside this namespace and uses
 # the same forge. The caller owns the case directory and callback process.
 if [[ "${1:-}" == --wire-callback ]]; then
@@ -868,8 +908,10 @@ else
   assert_eq "${control%%$'\n'*}" '  FAIL  push selector control' "must-fail control rejects lost push selection"
 fi
 
-if [[ "$(uname -s)" != Linux ]] || ! unshare --user --map-root-user --mount --net -- true 2>/dev/null; then
+wire_probe_error=""
+if [[ "$(uname -s)" != Linux ]] || ! wire_probe_error="$(wire_probe single 2>&1)"; then
   if [[ "${WORKER_NAMESPACE_EVIDENCE_SUITE:-}" == skills/github/tests/git-https-auth.test.sh ]]; then
+    [[ -z "$wire_probe_error" ]] || printf '%s\n' "$wire_probe_error" >&2
     printf 'worker-namespace-evidence-unavailable: standalone GitHub wire proof requires Linux user, mount and network namespaces\n' >&2
     exit 1
   fi

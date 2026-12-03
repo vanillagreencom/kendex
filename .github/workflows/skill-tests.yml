@@ -1126,12 +1126,15 @@ jobs:
           printf 'WORKER_NAMESPACE_EVIDENCE_SUITE=%s\n' "$suite" >>"$GITHUB_ENV"
           printf 'worker-namespace-context: run=%s attempt=%s head=%s shard=%s suite=%s\n' \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUN_ALL_SHARD" "$suite"
-          [ "$RUN_ALL_SHARD" != rest ] || exit 0
+          # Namespace setup is owned by this disposable GitHub-hosted job.
+          [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || exit 0
           packages=()
-          state="$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null)" || state=""
-          [ "$state" = installed ] || packages+=(bubblewrap)
+          if [ "$RUN_ALL_SHARD" != rest ]; then
+            state="$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null)" || state=""
+            [ "$state" = installed ] || packages+=(bubblewrap)
+          fi
           if [ "$RUN_ALL_SHARD" = orch-state ] &&
-            { ! command -v newuidmap >/dev/null || ! command -v newgidmap >/dev/null; }; then
+            { ! command -v newuidmap >/dev/null || ! command -v newgidmap >/dev/null || ! command -v getsubids >/dev/null; }; then
             packages+=(uidmap)
           fi
           if [ "${#packages[@]}" -gt 0 ]; then
@@ -1139,6 +1142,74 @@ jobs:
             mkdir -p "$APT_ARCHIVES_DIR"
             tools/apt-install "${packages[@]}"
           fi
+
+          [ "$RUN_ALL_SHARD" != jarvis ] || exit 0
+          wire_suite=skills/github/tests/git-https-auth.test.sh
+          if ! bash "$wire_suite" --wire-probe single; then
+            # A working Bubblewrap trial says nothing about the policy attached
+            # to unshare. Scope the permission to a root-owned fixture executable.
+            restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+            if [ ! -r "$restriction" ] || [ "$(cat "$restriction")" != 1 ]; then
+              echo "worker-namespace-evidence-unavailable: single-ID namespace probe failed" >&2
+              exit 1
+            fi
+            launcher_dir="$(sudo mktemp -d /run/kendex-worker-ns.XXXXXX)"
+            sudo chmod 0755 "$launcher_dir"
+            export WORKER_NAMESPACE_UNSHARE="$launcher_dir/unshare"
+            sudo install -m 0755 /usr/bin/unshare "$WORKER_NAMESPACE_UNSHARE"
+            profile="$launcher_dir/profile"
+            sudo tee "$profile" >/dev/null <<EOF
+          abi <abi/4.0>,
+          $WORKER_NAMESPACE_UNSHARE flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -a "$profile"
+            printf 'WORKER_NAMESPACE_PROFILE=%s\nWORKER_NAMESPACE_UNSHARE=%s\n' \
+              "$profile" "$WORKER_NAMESPACE_UNSHARE" >>"$GITHUB_ENV"
+            if ! bash "$wire_suite" --wire-probe single; then
+              echo "worker-namespace-evidence-unavailable: single-ID probe failed with fixture policy" >&2
+              exit 1
+            fi
+          fi
+
+          echo "worker-namespace-ready: single-ID fixture"
+          [ "$RUN_ALL_SHARD" = orch-state ] || exit 0
+          subordinate_id() (
+            local kind="$1" database="$2" runner_user ranges slot
+            local -a options=()
+            [ "$kind" != gid ] || options=(-g)
+            runner_user="$(id -un)"
+            if ! ranges="$(getsubids "${options[@]}" "$runner_user")"; then
+              # Allocate after the file-backed ranges already assigned on the
+              # runner, and keep real account IDs out of the fixture mapping.
+              slot="$(awk -F: '
+                BEGIN { next_id = 100000 }
+                NF == 3 && $2 + $3 > next_id { next_id = $2 + $3 }
+                END { printf "%.0f\n", next_id }
+              ' "/etc/sub$kind")"
+              while getent "$database" "$slot" >/dev/null; do
+                slot=$((slot + 1))
+              done
+              if [ "$slot" -ge 4294967295 ] || ! sudo usermod "--add-sub${kind}s" "$slot-$slot" "$runner_user"; then
+                echo "worker-namespace-mapping-unavailable: could not allocate subordinate $kind" >&2
+                exit 1
+              fi
+              ranges="$(getsubids "${options[@]}" "$runner_user")"
+            fi
+            awk 'NR == 1 && $3 ~ /^[1-9][0-9]*$/ && $4 ~ /^[1-9][0-9]*$/ { print $3; found=1 }
+                 END { exit !found }' <<<"$ranges"
+          )
+          WORKER_NAMESPACE_SUBUID="$(subordinate_id uid passwd)"
+          WORKER_NAMESPACE_SUBGID="$(subordinate_id gid group)"
+          export WORKER_NAMESPACE_SUBUID WORKER_NAMESPACE_SUBGID
+          if ! bash "$wire_suite" --wire-probe worker; then
+            echo "worker-namespace-evidence-unavailable: distinct publisher and worker ID probe failed" >&2
+            exit 1
+          fi
+          echo "worker-namespace-ready: publisher and worker fixture"
+          printf 'WORKER_NAMESPACE_SUBUID=%s\nWORKER_NAMESPACE_SUBGID=%s\n' \
+            "$WORKER_NAMESPACE_SUBUID" "$WORKER_NAMESPACE_SUBGID" >>"$GITHUB_ENV"
 
       # ---- shards: orch-state, orch-rest ---------------------------------
       # run-all.sh's shard_of owns the family and its complement, by
@@ -1708,6 +1779,10 @@ jobs:
           # Run 38452700793 reached the deadline before the reviewer and
           # second-opinion packages started. One pool removes package barriers.
           bash skills/orch/tests/run-all.sh "${batteries[@]}" "$@"
+
+      - name: Remove worker namespace fixture policy
+        if: always() && runner.environment == 'github-hosted' && env.WORKER_NAMESPACE_PROFILE != ''
+        run: sudo apparmor_parser -R "$WORKER_NAMESPACE_PROFILE"
 
       # ---- shard: node — every node and bun suite here but pi-claude-bridge's,
       # which the shard below runs -----------------------------------------

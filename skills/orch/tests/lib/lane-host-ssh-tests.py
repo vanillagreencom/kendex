@@ -4589,31 +4589,32 @@ echo 'fixture raw diagnostic' >&2
         return image
 
     def test_worker_fleet_bootstrap_refuses_activation_and_closes(self):
-        if sys.platform != "linux" or not all(map(shutil.which, ("unshare", "setpriv", "openssl", "gh", "bwrap"))):
-            self.skipTest("worker Fleet fixture needs Linux, namespaces, Bubblewrap, OpenSSL and gh")
-        unshare = shutil.which("unshare")
-        supported = subprocess.run([unshare, "--map-root-user", "--map-auto", "--mount", "--net",
-                                    "--", "true"], capture_output=True, timeout=10)
-        if supported.returncode:
-            self.skipTest("worker Fleet fixture needs a disposable publisher and worker UID mapping")
-        tools = self.root / "fixture-tools"
-        tools.mkdir()
-        self.executable(tools / "unshare", f'#!/bin/sh\nexec {shlex.quote(unshare)} --map-auto "$@"\n')
-        driver = self.root / "worker-fleet-fixture"
-        self.executable(driver, f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B '
-                        f'{shlex.quote(str(Path(__file__).resolve()))} --worker-fleet-fixture "$1"\n')
+        if sys.platform != "linux" or not all(map(shutil.which, ("setpriv", "openssl", "gh"))):
+            self.skipTest("worker Fleet fixture needs Linux, namespaces, OpenSSL and gh")
+        wire_suite = PACKAGE.parent / "github/tests/git-https-auth.test.sh"
         environment = {
             "HOME": str(self.root),
-            "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+            "PATH": os.environ["PATH"],
             "LC_ALL": "C",
             "GH_TOKEN": "fixture-ambient",
             "SSH_AUTH_SOCK": "/fixture/no-auth",
         }
+        for name in ("WORKER_NAMESPACE_UNSHARE", "WORKER_NAMESPACE_SUBUID", "WORKER_NAMESPACE_SUBGID"):
+            if name in os.environ:
+                environment[name] = os.environ[name]
+        supported = subprocess.run(["bash", wire_suite, "--wire-probe", "worker"],
+                                   env=environment, capture_output=True, text=True, timeout=10)
+        if supported.returncode:
+            detail = supported.stderr.strip()
+            self.skipTest(f"worker Fleet fixture needs a disposable publisher and worker UID mapping: {detail}")
+        driver = self.root / "worker-fleet-fixture"
+        self.executable(driver, f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B '
+                        f'{shlex.quote(str(Path(__file__).resolve()))} --worker-fleet-fixture "$1"\n')
         proof = subprocess.run([
-            "bash", PACKAGE.parent / "github/tests/git-https-auth.test.sh", "--wire-callback",
-            self.root, driver, self.agent_runtime_binary(),
+            "bash", wire_suite, "--wire-callback", self.root, driver, self.agent_runtime_binary(),
         ], env=environment, capture_output=True, text=True, timeout=100)
         self.assertEqual(proof.returncode, 0, proof.stdout + proof.stderr)
+        self.assertIn("worker-fleet-fixture: passed", proof.stdout.splitlines())
 
     def test_worker_workloads_enter_before_running_and_hide_sibling_authority(self):
         bwrap = shutil.which("bwrap")
@@ -4883,6 +4884,7 @@ def worker_fleet_fixture(runtime):
     assert call("close")["state"] == "closed"
     assert call("close")["state"] == "absent"
     assert not record_path.exists() and not process.exists() and token.is_file()
+    print("worker-fleet-fixture: passed")
 
 
 def run_required_worker_fixture(required, *additional):
