@@ -375,8 +375,8 @@ class OwnerUnanswered(MailWorld):
         reader = ("        return watch.mailbox_events(bash, home, name)[1]\n",
                   "        box = home / 'tmp/lane-mail/overseer' / (name + '.jsonl')\n"
                   "        return [json.loads(row) for row in box.read_text().splitlines()]\n")
-        order = ("key == reply_key and after(at))", "key == reply_key)")
-        pair_reply = ("reaches(ref, at)", 'ref == row["id"]')
+        order = ('key == reply_key and at > row.get("at", ""))', "key == reply_key)")
+        pair_reply = ("reaches(row, identities, ref, at)", 'ref == row["id"]')
         for old, new in (reader, order, pair_reply):
             with self.subTest(planted=new), tempfile.TemporaryDirectory() as folder:
                 copy = Path(folder) / "jarvis/scripts"
@@ -396,15 +396,112 @@ class OwnerUnanswered(MailWorld):
                     case.doCleanups()
 
     def test_a_progress_notice_leaves_a_request_listed(self):
-        """A progress notice on a request's ref is no answer; a final notice on it is."""
-        plain, self.env = self.env, self.clocked(-60)
+        plain, self.env = self.env, self.clocked(-30 * 60 * 60)
         text = "voice-request: caller=owner operation=op-1 conversation=conv-1 provenance=call"
         request = self.owner(text, "--directive", "--delivery-id", "C1:1.0")
-        self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        quiet = "old request with no reply"
+        self.owner(quiet, "--directive", "--delivery-id", "C2:1.0")
         self.env = plain
-        self.assertEqual(self.check(), [text])
-        self.mail(self.home, "notice", "the answer", "--to", "owner", "--ref", request)
-        self.assertEqual(self.check(), [])
+        before = datetime.datetime.fromtimestamp(self.base - 31 * 3600, datetime.timezone.utc)
+        self.assertEqual(self.check("--root", self.home, "--since", before.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                         [text, quiet])
+        self.assertEqual(self.check("--root", self.home), [])
+
+        self.env = self.clocked(-29 * 60 * 60)
+        progress = self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        self.env = plain
+        self.assertEqual(self.check("--root", self.home), [text])
+        since = datetime.datetime.fromtimestamp(self.base - 3600, datetime.timezone.utc)
+        self.assertEqual(self.check("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")), [text])
+        self.assertEqual(self.check("--root", self.home, "--older", "1801"), [])
+
+        self.env = self.clocked(-60)
+        self.threaded("owner correction", "C1:1.0", "C1:2.0")
+        self.env = plain
+        self.mail(self.home, "notice", "the answer", "--to", "owner", "--ref", progress)
+        self.assertEqual(self.check("--root", self.home), ["owner correction"])
+
+    def test_a_file_in_the_window_represents_its_older_caption_with_progress(self):
+        plain, self.env = self.env, self.clocked(-100)
+        request = self.owner("caption", "--directive", "--delivery-id", "C1:1000.0")
+        self.env = self.clocked(-90)
+        self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        self.env = self.clocked(-20)
+        file_text = str(self.home / "tmp/slack/files/F1-photo.png")
+        self.owner(file_text, "--directive", "--delivery-id", "C1:1015.0")
+        self.env = plain
+        self.assertEqual(self.check("--root", self.home), ["caption"])
+        since = datetime.datetime.fromtimestamp(self.base - 20, datetime.timezone.utc)
+        self.assertEqual(self.check("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")), [file_text])
+
+    def test_a_final_followup_uses_the_progress_boundary_when_present(self):
+        plain = self.env
+        file_at = -60
+        cases = (("C1", None, False), ("C2", -40, False), ("C3", -80, True))
+        followups, delivered_files, open_files = [], [], []
+        for channel, progress_at, file_stays_open in cases:
+            self.env = self.clocked(-120)
+            caption = self.owner("caption", "--directive", "--delivery-id", channel + ":1000.0")
+            self.env = self.clocked(-100)
+            notice = self.mail(self.home, "notice", "first reply for " + channel, "--to", "owner", "--ref", caption)
+            file_text = str(self.home / ("tmp/slack/files/F-%s.png" % channel))
+            deliveries = [(file_at, False)]
+            if progress_at is not None:
+                deliveries.append((progress_at, True))
+            for offset, send_progress in sorted(deliveries):
+                self.env = self.clocked(offset)
+                if send_progress:
+                    notice = self.mail(self.home, "notice", "checking the file for " + channel,
+                                       "--to", "owner", "--ref", notice, "--progress")
+                else:
+                    self.owner(file_text, "--directive", "--delivery-id", channel + ":1015.0")
+            followups.append((channel, notice))
+            delivered_files.append(file_text)
+            if file_stays_open:
+                open_files.append(file_text)
+
+        self.env = self.clocked(-10)
+        self.threaded("owner correction", "C1:1000.0", "C1:1035.0")
+        self.assertEqual(self.check("--root", self.home), delivered_files + ["owner correction"])
+        self.env = self.clocked(0)
+        for channel, notice in followups:
+            self.mail(self.home, "notice", "final follow-up for " + channel, "--to", "owner", "--ref", notice)
+        self.env = plain
+        self.assertEqual(self.check("--root", self.home), open_files + ["owner correction"])
+
+    def test_a_final_notice_settles_an_ask_answer_acknowledged_by_progress(self):
+        plain, self.env = self.env, self.clocked(-30 * 60 * 60)
+        ask = self.mail(self.home, "ask", "question", "--to", "owner", "--options", "yes,no",
+                        "--recommend", "yes", "--effect", "none")
+        self.owner("yes", "--re", ask, "--delivery-id", "C1:1.0")
+        self.env = self.clocked(-29 * 60 * 60)
+        progress = self.mail(self.home, "notice", "acting on it", "--to", "owner", "--ref", ask, "--progress")
+        self.env = plain
+        self.assertEqual(self.check("--root", self.home), ["yes"])
+
+        self.env = self.clocked(-60)
+        self.owner("no, correction", "--re", ask, "--delivery-id", "C1:2.0")
+        self.env = plain
+        self.mail(self.home, "notice", "done", "--to", "owner", "--ref", progress)
+        self.assertEqual(self.check("--root", self.home), ["no, correction"])
+
+        result = self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.check("--root", self.home), [])
+
+    def test_an_old_archive_can_cover_an_old_request_with_progress(self):
+        plain, self.env = self.env, self.clocked(-30 * 60 * 60)
+        request = self.owner("old request", "--directive", "--delivery-id", "C1:1.0")
+        self.env = plain
+        self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        self.assertEqual(self.check("--root", self.home), ["old request"])
+        archive = self.home / "state/archive"
+        archive.mkdir(parents=True)
+        at = datetime.datetime.fromtimestamp(self.base - 29 * 3600, datetime.timezone.utc)
+        minute = at.strftime("%Y-%m-%dT%H:%MZ")
+        (archive / "INDEX.md").write_text("- a.md dates=%s..%s\n" % (minute, minute))
+        (archive / "a.md").write_text(record("1", "Handled " + request, "no reply", at.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        self.assertEqual(self.check("--root", self.home), [])
 
 
 if __name__ == "__main__":

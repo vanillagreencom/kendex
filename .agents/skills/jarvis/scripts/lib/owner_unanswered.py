@@ -127,27 +127,21 @@ def place(row):
 
 
 def in_thread(row):
-    """Whether the relay posts a to-overseer row with ref in its target's thread.
+    """Whether a direct outbound reference can also cover its target's thread.
 
-    skills/slack relay.py `routes` and `post_notice` post an owner notice
-    there. `post_ask` posts a new top-level question that only links the
-    target, so an ask answers its ref alone, not the rest of that thread.
+    The relay can thread an owner notice under its target. It posts an ask
+    as a new top-level question that only links the target.
     """
     return row.get("kind") == "notice" and row.get("to") == "owner"
 
 
-def thread_key(row, owners):
-    """The conversation a row belongs to, so a later reply in it covers its earlier owner rows.
+def thread_key(row):
+    """The conversation an owner row belongs to, so a later reply covers its earlier owner rows.
 
     An owner answer keys on its ask. A relay-delivered directive keys on its
     Slack thread: the thread it was posted in, or its own stamp at top level,
-    the root replies to it are posted under. A reply (an owner notice with
-    ref) keys as its ref target does, where the relay posts it; a ref naming
-    no owner row names an owner ask.
+    the root replies to it are posted under.
     """
-    if "ref" in row:
-        target = owners.get(row["ref"])
-        return ("ask", row["ref"]) if target is None else thread_key(target, owners)
     if row["mail_class"] == "resolution":
         return ("ask", row["re"]) if row.get("re") else None
     where = place(row)
@@ -186,15 +180,36 @@ def pairs(rows):
     return paired
 
 
-def unanswered(lane, over, logged, since, now, older):
-    """The open owner rows stamped at or after since and at least older seconds old at now.
+def unanswered(lane, over, handoff, explicit, since, now, older):
+    """Open owner rows at least older seconds old, with progress replies exempt from since.
 
     Coverage reads every row; the window applies before a pair collapses, so
     a file is hidden only behind a text that is listed.
     """
     owners = {row["id"]: row for row in lane if watch.owner_row(row)}
-    replies = [(row["ref"], thread_key(row, owners) if in_thread(row) else None, row.get("at", ""))
-               for row in over if row.get("ref") and not row.get("progress")]
+    notice_targets = {}
+    final_replies, progress_replies = [], []
+    for row in over:
+        ref = row.get("ref")
+        if not ref:
+            continue
+        key = acknowledged = None
+        owner_notice = in_thread(row)
+        if owner_notice:
+            # A follow-up can post top-level, so only a direct notice
+            # establishes thread coverage. lane-mail emits the parent first.
+            if ref in notice_targets:
+                ref, acknowledged = notice_targets[ref]
+            else:
+                key = thread_key(owners[ref]) if ref in owners else ("ask", ref)
+        coverage = acknowledged or (ref, key, row.get("at", ""))
+        progress = row.get("progress")
+        if owner_notice:
+            # Preserve the rows acknowledged by progress at its send time.
+            # Final-only chains keep the root ref and use each notice's time.
+            notice_targets[row["id"]] = (ref, coverage if progress else acknowledged)
+        replies = progress_replies if progress else final_replies
+        replies.append(coverage)
     closed = {row.get("re") for row in lane if row.get("mail_class") == "close"}
     paired = pairs(list(owners.values()))
     # A pair is one message: its ids cover together and it keys as its text.
@@ -207,38 +222,56 @@ def unanswered(lane, over, logged, since, now, older):
     for identity, text in paired.items():
         members[identity] = members[text["id"]]
 
-    def covered(row):
-        identities = members.get(row["id"], {row["id"]})
-        key = thread_key(paired.get(row["id"], row), owners)
+    def reaches(row, identities, identity, at):
+        # Only a direct ref can cover a row in the same second or without a timestamp.
+        return identity == row["id"] or (identity in identities and at > row.get("at", ""))
 
-        def after(at):
-            # Stamps are whole seconds and the boxes and the handoff share no
-            # order, so a cover in the row's own second is not after it. A
-            # legacy entry carries no date, so it is never after.
-            return at > row.get("at", "")
+    def replied(row, identities, replies):
+        key = thread_key(paired.get(row["id"], row))
+        return any(reaches(row, identities, ref, at)
+                   or (key is not None and key == reply_key and at > row.get("at", ""))
+                   for ref, reply_key, at in replies)
 
-        def reaches(identity, at):
-            return identity == row["id"] or (identity in identities and after(at))
+    def candidates():
+        for row in owners.values():
+            if row["mail_class"] == "resolution" and row.get("re") in closed:
+                continue
+            identities = members.get(row["id"], {row["id"]})
+            at = watch.instant(row["at"])
+            if now - at.timestamp() < older:
+                continue
+            if replied(row, identities, final_replies):
+                continue
+            if at >= since or replied(row, identities, progress_replies):
+                yield row, identities, at
 
-        if row["mail_class"] == "resolution" and row.get("re") in closed:
-            return True
-        if any(reaches(ref, at) or (key is not None and key == reply_key and after(at))
-               for ref, reply_key, at in replies):
-            return True
+    def recorded(row, identities, logged):
         request = row["mail_class"] == "owner-note"
         return any(any(names(record.get("Operation", "") + "\n" + record.get("Decision", ""), identity)
-                       and reaches(identity, record.get("at", "")) for identity in identities)
+                       and reaches(row, identities, identity, record.get("at", "")) for identity in identities)
                    and (not request or "no reply" in record.get("Decision", "").lower())
                    for record in logged)
 
-    def eligible(row):
-        at = watch.instant(row["at"])
-        return at >= since and now - at.timestamp() >= older
-
-    open_rows = [row for row in owners.values() if not covered(row) and eligible(row)]
-    listed = {row["id"] for row in open_rows}
-    # A pair lists once, as its text, while the text waits.
-    return [row for row in open_rows if row["id"] not in paired or paired[row["id"]]["id"] not in listed]
+    pending = list(candidates())
+    # An archive before since can still settle a message that a progress reply kept in scope.
+    oldest = min((at for _, _, at in pending), default=since)
+    logged = progress_records(handoff, explicit, min(oldest, since))
+    open_rows = {row["id"]: (row, at) for row, identities, at in pending if not recorded(row, identities, logged)}
+    captions_with_files_in_window = {paired[identity]["id"] for identity, (_, at) in open_rows.items()
+                                     if identity in paired and at >= since}
+    # Keep a pair's representative in the window when possible. The watch
+    # can be waiting on the file alone when a progress notice keeps its old caption open.
+    listed = []
+    for identity, (row, at) in open_rows.items():
+        text = paired.get(identity)
+        if text is None:
+            if at >= since or identity not in captions_with_files_in_window:
+                listed.append(row)
+        else:
+            caption = open_rows.get(text["id"])
+            if caption is None or at >= since > caption[1]:
+                listed.append(row)
+    return listed
 
 
 def main():
@@ -261,7 +294,8 @@ def main():
         "the handoff progress-log writes: an absolute path, or one relative to the home root; "
         "default %s, which may be missing" % DEFAULT_HANDOFF))
     parser.add_argument("--since", help=(
-        "only messages stamped at or after this UTC time, YYYY-MM-DDTHH:MM:SSZ; default %d hours ago"
+        "messages stamped at or after this UTC time, YYYY-MM-DDTHH:MM:SSZ; default %d hours ago. "
+        "Messages awaiting a final reply after a progress notice can be older."
         % (DEFAULT_WINDOW_SECS // 3600)))
     parser.add_argument("--older", default="0", help="only messages at least this many minutes old")
     args = parser.parse_args()
@@ -283,12 +317,12 @@ def main():
             raise Refusal("clock-unreadable", "date", str(error)) from error
         if since is None:
             since = datetime.datetime.fromtimestamp(now - DEFAULT_WINDOW_SECS, datetime.timezone.utc)
-        logged = progress_records(handoff_path(home, args.handoff or DEFAULT_HANDOFF), args.handoff is not None,
-                                  since)
+        handoff = handoff_path(home, args.handoff or DEFAULT_HANDOFF)
+        rows = unanswered(lane, over, handoff, args.handoff is not None, since, now, int(args.older) * 60)
     except Refusal as refusal:
         print("owner-unanswered: %s=%s\n%s" % refusal.args, file=sys.stderr)
         return 1
-    for row in unanswered(lane, over, logged, since, now, int(args.older) * 60):
+    for row in rows:
         print(json.dumps({"id": row["id"], "at": row["at"], "kind": row["kind"], "text": row.get("text", "")}))
     return 0
 
