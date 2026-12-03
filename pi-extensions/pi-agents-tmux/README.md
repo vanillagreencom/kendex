@@ -47,7 +47,7 @@ Streamed tool rows keep only the static call preview in the transcript.
   - Cancellation removes queued work before it launches.
   - Session shutdown cancels and drains queued or active dispatch actions and owned commands, and it stops the persistent pane inbox poller before any drain waits.
   - Persistent pane agents can continue after their dispatch action returns.
-  - Reloading Pi or switching sessions keeps delegated panes running. When the Pi process quits, it closes the recorded panes whose original processes still own them. Pi retains one shutdown identity and one private launcher receipt directory per owned pane, and discards confirmed absent or replaced identities as new panes launch.
+  - Reloading Pi or switching sessions keeps delegated panes running. When the Pi process quits, it closes the recorded panes whose original processes still own them, even if a reload disabled or unloaded the package. Pi retains one shutdown identity and one private launcher receipt directory per owned pane, and discards confirmed absent or replaced identities as new panes launch.
   - Command capture keeps the last 1,048,576 UTF-16 code units per output stream, with additional failure and signal diagnostics in stderr.
   - Pane title updates keep one active command and the latest pending title.
 
@@ -64,7 +64,7 @@ Streamed tool rows keep only the static call preview in the transcript.
 - Context handoff and background status reads inspect at most the last 2 MiB of the saved session for the prior final result. A normal or compact dashboard shows at most 512 characters of an unsuccessful task's reason.
 - Transcripts omit per-token updates unless `PI_AGENTS_TMUX_TRANSCRIPT_FULL=1` is set. Each event is saved once. Transcript collection pauses if more than 8 MiB waits to be saved, then resumes when saving catches up.
 - The dashboard retains one activity line of at most 180 characters per transcript, including its last-progress time. It keeps no argument history.
-- Transcripts live in `~/.pi/agent/kendex/sessions/<session>/pi-agents-tmux/transcripts/`, and full outputs too long for a tool result in `.../pi-agents-tmux/outputs/`.
+- Transcripts, full outputs too long for a tool result, and launcher receipts live in `transcripts/`, `outputs/`, and `pane-receipts/` under `~/.pi/agent/kendex/sessions/<session>/pi-agents-tmux/`.
   - Each directory is deleted once the session's working directory is gone (a merged worktree), and any file in it older than 5 days is deleted.
   - Pi applies both rules when a session starts.
   - Pi applies them only to a directory that holds the ownership record this package writes from 3.2.0 on.
