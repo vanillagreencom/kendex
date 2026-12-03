@@ -90,14 +90,15 @@ print(left_ms)' "$@"
 # the lock is a non-zero return the caller reports — never an unguarded write.
 orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
   local fd="$1" lock_file="$2" wait_s="$3" deadline="${4:-}" tries=0 limit left_ms sleep_s=0.1 status=0
+  local first_left_ms=""
   if [ -n "$deadline" ]; then
     ORCH_LOCK_DEADLINE_EXPIRED=0
     ORCH_LOCK_ERROR=""
-    left_ms="$(file_lock_wait_budget "$deadline")" || return 1
-    printf -v wait_s '%d.%03d' "$((left_ms / 1000))" "$((left_ms % 1000))"
   fi
   if command -v flock >/dev/null 2>&1; then
     if [ -n "$deadline" ]; then
+      left_ms="$(file_lock_wait_budget "$deadline")" || return 1
+      printf -v wait_s '%d.%03d' "$((left_ms / 1000))" "$((left_ms % 1000))"
       # flock(1) reserves the -E status for contention at this wait's timeout.
       LC_ALL=C flock -E 200 -w "$wait_s" "$fd" || status=$?
       if [ "$status" -eq 200 ]; then
@@ -141,6 +142,8 @@ orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
         ORCH_LOCK_MUTEX_DIR="$lock_file.d"
         return 0
       fi
+      # Use the first contended attempt's budget in the timeout message.
+      first_left_ms="${first_left_ms:-$left_ms}"
       [ "$left_ms" -gt 0 ] || break
       [ "$left_ms" -le 100 ] || left_ms=100
       printf -v sleep_s '0.%03d' "$left_ms"
@@ -154,7 +157,10 @@ orch_take_lock() { # FD LOCK_FILE WAIT_SECONDS [DEADLINE_NS]
       sleep "$sleep_s"
     fi
   done
-  [ -z "$deadline" ] || ORCH_LOCK_DEADLINE_EXPIRED=1
+  if [ -n "$deadline" ]; then
+    ORCH_LOCK_DEADLINE_EXPIRED=1
+    printf -v wait_s '%d.%03d' "$((first_left_ms / 1000))" "$((first_left_ms % 1000))"
+  fi
   file_lock_message lock-timeout "$@" >&2
   return 1
 }
