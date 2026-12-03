@@ -4904,7 +4904,9 @@ fn jwt(exp: u64) -> String {
 /// The Codex login written over the planted one: `access` expiring as its
 /// claim says, `refresh` beside it where given.
 fn write_codex_login(world: &World, access: &str, refresh: Option<&str>) {
-    let mut tokens = json!({"access_token": access, "account_id": "acct-1"});
+    let mut tokens = json!({
+        "access_token": access, "account_id": "acct-acodex", "login_owner_id": "fixture-login",
+    });
     if let Some(refresh) = refresh {
         tokens["refresh_token"] = json!(refresh);
     }
@@ -5412,8 +5414,10 @@ fn a_codex_renewal_is_the_cli_s_own_run_and_its_auth_json_read_back_is_the_verdi
     ];
     let mut codex_row = measured("acodex", 30, 0);
     codex_row["harness"] = json!("codex");
+    codex_row["login_owner_id"] = json!("fixture-login");
     let renewed_auth = json!({"tokens": {
-        "access_token": jwt(now() + 36_000), "refresh_token": "rotated-refresh", "account_id": "acct-1"}})
+        "access_token": jwt(now() + 36_000), "refresh_token": "rotated-refresh",
+        "account_id": "acct-acodex", "login_owner_id": "fixture-login"}})
     .to_string();
     for (renewed, says, answer, exits, expected, last) in cases {
         let mut world = World::new(&[]);
@@ -5486,6 +5490,84 @@ fn a_codex_renewal_is_the_cli_s_own_run_and_its_auth_json_read_back_is_the_verdi
     let row = roster["rows"][0]["record"].clone();
     assert_eq!(row["status"], json!("expired"), "{roster}");
     assert_eq!(codex_log(&world), Vec::<String>::new());
+}
+
+#[test]
+fn codex_renewal_leaves_foreign_quota_and_history_behind() {
+    for (case, prior_owner, ttl, refused) in [
+        ("replacement gets 429", "prior-login", "300", true),
+        ("replacement fetches", "prior-login", "0", false),
+        ("legacy cache misses", "fixture-login", "300", false),
+    ] {
+        let mut world = World::new(&[("AGENT_RUNTIME_USAGE_TTL", ttl)]);
+        let reset = now() + 86_400;
+        let mut account = measured("acodex", 2, 0);
+        account["harness"] = json!("codex");
+        account["login_owner_id"] = json!(prior_owner);
+        account["usage_age_s"] = json!(100);
+        account["resets"]["weekly"] = json!(stamp(reset));
+        world.plant_listing(&[account]);
+        let cache_path = world.record_path("codex", "acodex");
+        let mut cached: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cached["drop"] = json!({
+            "from_at": now() - 300, "from_pct": 95, "at": now() - 100, "to_pct": 2,
+        });
+        if case == "legacy cache misses" {
+            cached.as_object_mut().unwrap().remove("credential");
+        }
+        std::fs::write(&cache_path, cached.to_string()).unwrap();
+
+        write_codex_login(&world, &jwt(now() - 60), Some("refresh-codex"));
+        plant_codex_stub(&world);
+        let fresh_token = jwt(now() + 36_000);
+        plant_fixture(
+            &world,
+            "codex.renewed.json",
+            &json!({"tokens": {
+                "access_token": fresh_token, "refresh_token": "rotated-refresh",
+                "account_id": "acct-acodex", "login_owner_id": "fixture-login",
+            }})
+            .to_string(),
+        );
+        let mut usage = json!({"rate_limit": {"primary_window": {
+            "used_percent": 40, "reset_at": reset, "limit_window_seconds": 604_800,
+        }}});
+        if refused {
+            usage = json!({});
+            plant_fixture(&world, &format!("{fresh_token}.usage.first"), "429 1\n");
+        }
+        world.plant_answer(&fresh_token, "usage", &usage, refused.then_some("429 300"));
+
+        let row = listed_row(&world, "acodex");
+        assert_eq!(row["refreshable"], json!(true), "{case}: {row}");
+        let (status, headroom) = if refused {
+            ("rate_limited", Value::Null)
+        } else {
+            ("ok", json!(60))
+        };
+        assert_eq!(row["status"], json!(status), "{case}: {row}");
+        assert_eq!(row["headroom_pct"], headroom, "{case}: {row}");
+        assert_eq!(row["usage_rate_pct_per_min"], Value::Null, "{case}: {row}");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        for key in ["prior", "rated_from", "drop"] {
+            assert_eq!(saved[key], Value::Null, "{case}: carried {key}");
+        }
+        if refused {
+            assert_eq!(saved["usage"], Value::Null, "{case}");
+            assert_eq!(saved["refusal"]["code"], json!("429"));
+            assert_eq!(listed_row(&world, "acodex")["headroom_pct"], Value::Null);
+        }
+        assert_eq!(codex_log(&world).len(), 1, "{case}");
+        let requests = world.curl_argv("usage");
+        assert_eq!(requests.len(), if refused { 2 } else { 1 }, "{case}");
+        assert!(requests.iter().all(|args| curl_pair(
+            args,
+            "-H",
+            "chatgpt-account-id: acct-acodex"
+        )));
+    }
 }
 
 #[test]
@@ -6068,6 +6150,7 @@ fn a_codex_cli_ending_at_the_end_of_its_input_still_renews_while_stdin_is_held_f
     world.write_fleet(Vec::new(), None);
     let mut codex_row = measured("acodex", 30, 0);
     codex_row["harness"] = json!("codex");
+    codex_row["login_owner_id"] = json!("fixture-login");
     world.plant_listing(&[codex_row]);
     write_codex_login(&world, &jwt(now() - 60), Some("refresh-codex"));
     plant_codex_stub(&world);
@@ -6075,7 +6158,8 @@ fn a_codex_cli_ending_at_the_end_of_its_input_still_renews_while_stdin_is_held_f
         &world,
         "codex.renewed.json",
         &json!({"tokens": {
-            "access_token": jwt(now() + 36_000), "refresh_token": "rotated-refresh", "account_id": "acct-1"}})
+            "access_token": jwt(now() + 36_000), "refresh_token": "rotated-refresh",
+            "account_id": "acct-acodex", "login_owner_id": "fixture-login"}})
         .to_string(),
     );
     plant_fixture(&world, "codex.inflight", "");

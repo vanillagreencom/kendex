@@ -107,7 +107,7 @@ impl Record {
         Self {
             harness: key.harness.to_owned(),
             config_dir: key.dir.to_owned(),
-            credential: key.declared,
+            credential: key.credential(),
             fetched_at: now,
             usage: None,
             usage_fetched_at: None,
@@ -351,14 +351,20 @@ impl<'a> LocalPlan<'a> {
     }
 }
 
-/// The account and the credential that produced its observations. Stored
-/// logins keep their existing paths. A declared file has its own slot,
-/// shared by successive tokens so rotations do not accumulate cache files.
+#[derive(Clone, Copy)]
+enum CredentialBinding {
+    Unbound,
+    Declared([u8; 32]),
+    Codex([u8; 32]),
+}
+
+/// Stored logins share one slot per directory, including across Codex
+/// credential changes. A declared file uses a separate slot.
 #[derive(Clone, Copy)]
 pub(super) struct Key<'a> {
     pub(super) harness: &'a str,
     pub(super) dir: &'a str,
-    pub(super) declared: Option<[u8; 32]>,
+    binding: CredentialBinding,
 }
 
 impl<'a> Key<'a> {
@@ -366,12 +372,37 @@ impl<'a> Key<'a> {
         Self {
             harness,
             dir,
-            declared: None,
+            binding: CredentialBinding::Unbound,
         }
     }
 
+    pub(super) fn declared(harness: &'a str, dir: &'a str, credential: [u8; 32]) -> Self {
+        Self {
+            binding: CredentialBinding::Declared(credential),
+            ..Self::stored(harness, dir)
+        }
+    }
+
+    pub(super) fn codex(dir: &'a str, credential: [u8; 32]) -> Self {
+        Self {
+            binding: CredentialBinding::Codex(credential),
+            ..Self::stored("codex", dir)
+        }
+    }
+
+    fn credential(self) -> Option<[u8; 32]> {
+        match self.binding {
+            CredentialBinding::Unbound => None,
+            CredentialBinding::Declared(digest) | CredentialBinding::Codex(digest) => Some(digest),
+        }
+    }
+
+    pub(super) fn is_declared(self) -> bool {
+        matches!(self.binding, CredentialBinding::Declared(_))
+    }
+
     pub(super) fn path(self, usage_dir: &Path) -> PathBuf {
-        if self.declared.is_some() {
+        if self.is_declared() {
             record_path(&usage_dir.join("declared"), self.harness, self.dir)
         } else {
             record_path(usage_dir, self.harness, self.dir)
@@ -384,11 +415,16 @@ impl<'a> Key<'a> {
     }
 
     pub(super) fn read(self, path: &Path) -> Option<Record> {
+        // Older Codex records carry nothing that ties the figures, refusal,
+        // or rate history to the login that produced them.
+        if self.harness == "codex" && !matches!(self.binding, CredentialBinding::Codex(_)) {
+            return None;
+        }
         let record = read_record(path)?;
         (record.harness == self.harness
             && record.config_dir == self.dir
-            && record.credential == self.declared)
-            .then_some(record)
+            && record.credential == self.credential())
+        .then_some(record)
     }
 }
 
@@ -816,10 +852,7 @@ mod tests {
     fn a_plan_end_uses_the_newest_observation_across_mixed_version_writers() {
         let dir = tempfile::tempdir().unwrap();
         let plan = LocalPlan::new(dir.path(), "/h/.a");
-        let declared = Key {
-            declared: Some([1; 32]),
-            ..Key::stored("claude", "/h/.a")
-        };
+        let declared = Key::declared("claude", "/h/.a", [1; 32]);
         let stored = Key::stored("claude", "/h/.a");
         let end = |stamp| {
             write_refusal_keeping(

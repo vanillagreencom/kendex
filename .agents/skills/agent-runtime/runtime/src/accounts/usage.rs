@@ -17,6 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::wall::canon;
 use crate::harness::Harness;
@@ -533,6 +534,8 @@ pub enum Credential {
         plan: String,
         /// The ChatGPT account id (Codex), sent as a header where present.
         account_id: String,
+        /// The identity of the Codex credential and its quota scope.
+        codex_fingerprint: Option<[u8; 32]>,
     },
 }
 
@@ -605,13 +608,59 @@ pub fn credential(harness: Harness, dir: &str) -> Credential {
     if token.is_empty() {
         return Credential::NoToken { path, plan };
     }
+    let codex_fingerprint = (harness == Harness::Codex).then(|| {
+        let tokens = file.get("tokens").filter(|tokens| {
+            tokens.get("access_token").and_then(Value::as_str) == Some(token.as_str())
+        });
+        codex_fingerprint(tokens, &token, &account_id)
+    });
     Credential::Token {
         token,
         expires_ms,
         refresh_expires_ms,
         plan,
         account_id,
+        codex_fingerprint,
     }
+}
+
+/// Codex preserves its login owner across token rotation and compares it
+/// with the account and user. Older Codex exposes workspace and user in
+/// the ID token. Without those identifiers, reuse requires the exact
+/// bearer and routing account.
+///
+/// Producers: https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/login/src/auth/manager.rs#L1678-L1695
+/// https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/login/src/auth/account_grant.rs#L121-L125
+/// https://github.com/openai/codex/blob/rust-v0.159.0/codex-rs/login/src/token_data.rs#L160-L172
+fn codex_fingerprint(tokens: Option<&Value>, token: &str, account_id: &str) -> [u8; 32] {
+    fn identifier<'a>(object: Option<&'a Value>, key: &str) -> Option<&'a str> {
+        object?.get(key)?.as_str().filter(|id| !id.is_empty())
+    }
+
+    let claims = tokens
+        .and_then(|t| t.get("id_token").and_then(Value::as_str))
+        .and_then(jwt_claims);
+    let auth = claims
+        .as_ref()
+        .and_then(|c| c.get("https://api.openai.com/auth"));
+    let user = identifier(auth, "chatgpt_user_id").or_else(|| identifier(auth, "user_id"));
+    let owner = identifier(tokens, "login_owner_id");
+    let (kind, id, user) = if let Some(owner) = owner {
+        ("codex-login-owner", owner, user.unwrap_or(""))
+    } else if !account_id.is_empty()
+        && identifier(auth, "chatgpt_account_id") == Some(account_id)
+        && let Some(user) = user
+    {
+        ("codex-workspace-user", user, "")
+    } else {
+        ("codex-bearer", token, "")
+    };
+    let mut hash = Sha256::new();
+    for value in [kind, account_id, id, user] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.finalize().into()
 }
 
 /// Whether an expiry in milliseconds since the epoch has passed at `now`
@@ -795,16 +844,14 @@ pub(super) fn declared_token(file: &Path) -> Result<Vec<u8>, &'static str> {
 /// The `exp` claim of a JWT access token in milliseconds, 0 where the
 /// token is no JWT or carries none. The segments are unpadded base64url.
 pub fn jwt_exp_ms(token: &str) -> u64 {
-    let Some(payload) = token.split('.').nth(1) else {
-        return 0;
-    };
-    let Some(bytes) = base64url(payload) else {
-        return 0;
-    };
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
+    jwt_claims(token)
         .and_then(|claims| claims.get("exp").and_then(Value::as_f64))
         .map_or(0, |exp| (exp.floor() * 1000.0) as u64)
+}
+
+fn jwt_claims(token: &str) -> Option<Value> {
+    let payload = token.split('.').nth(1)?;
+    serde_json::from_slice(&base64url(payload)?).ok()
 }
 
 fn base64url(text: &str) -> Option<Vec<u8>> {

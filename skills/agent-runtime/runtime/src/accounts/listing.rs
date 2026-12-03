@@ -619,9 +619,9 @@ fn measure_login(
         )
     };
     let mut renewed = false;
-    let (token, account_id, plan) = match (harness, declared) {
+    let (token, account_id, plan, codex_fingerprint) = match (harness, declared) {
         (_, Some(file)) => match declared_bearer(file) {
-            Ok(token) => (token, String::new(), String::new()),
+            Ok(token) => (token, String::new(), String::new(), None),
             Err(cause) => {
                 let status = if cause == "declared-token-absent" {
                     "no_credentials"
@@ -638,7 +638,7 @@ fn measure_login(
             }
         },
         (Harness::Copilot | Harness::Pi, None) => match copilot_token(harness, dir) {
-            Ok(token) => (token, String::new(), String::new()),
+            Ok(token) => (token, String::new(), String::new(), None),
             Err(LoginUnread { status, why }) => {
                 return (unread(ctx, status, &why), UsageRefusal::None);
             }
@@ -677,6 +677,7 @@ fn measure_login(
                 refresh_expires_ms,
                 plan,
                 account_id,
+                codex_fingerprint,
             } => {
                 if harness == Harness::Claude && usage::expired(refresh_expires_ms, ctx.now) {
                     let mut reading = Reading::refused(
@@ -687,10 +688,28 @@ fn measure_login(
                     return (row(ctx, reading), UsageRefusal::None);
                 }
                 if usage::expired(expires_ms, ctx.now) {
-                    match renewed_token(ctx, harness, dir) {
+                    let key = usage_key(harness, dir, None, &token, codex_fingerprint);
+                    match renewed_token(ctx, harness, key) {
                         Ok(token) => {
                             renewed = true;
-                            (token, account_id, plan)
+                            if harness != Harness::Codex {
+                                (token, account_id, plan, None)
+                            } else if let Credential::Token {
+                                token: current,
+                                account_id,
+                                codex_fingerprint,
+                                ..
+                            } = usage::credential(harness, dir)
+                                && current == token
+                            {
+                                (current, account_id, plan, codex_fingerprint)
+                            } else {
+                                let reading = Reading::refused(
+                                    "error",
+                                    "Codex credential changed after renewal".to_owned(),
+                                );
+                                return (row(ctx, reading), UsageRefusal::None);
+                            }
                         }
                         Err(reading) => {
                             let mut reading = *reading;
@@ -699,14 +718,14 @@ fn measure_login(
                         }
                     }
                 } else {
-                    (token, account_id, plan)
+                    (token, account_id, plan, codex_fingerprint)
                 }
             }
         },
     };
     let query = UsageQuery {
         harness,
-        key: usage_key(harness, dir, declared, &token),
+        key: usage_key(harness, dir, declared, &token, codex_fingerprint),
         token: &token,
         account_id: &account_id,
         renewed,
@@ -895,10 +914,15 @@ impl LoginUnread {
 /// window, so no caller on the host posts the refused grant again; one
 /// this machine raised on its own posted nothing, and nothing stops the
 /// next listing from posting.
-fn renewed_token(ctx: &mut Ctx, harness: Harness, dir: &str) -> Result<String, Box<Reading>> {
-    let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
-    if !credential_newer(harness, dir, &path)
-        && let Some(record) = cache::read(&path, harness.name(), dir)
+fn renewed_token(
+    ctx: &mut Ctx,
+    harness: Harness,
+    key: cache::Key<'_>,
+) -> Result<String, Box<Reading>> {
+    let dir = key.dir;
+    let path = key.path(&ctx.usage_dir);
+    if (harness == Harness::Codex || !credential_newer(harness, dir, &path))
+        && let Some(record) = key.read(&path)
         && let Some((refusal, age)) = cache::refusal(&record, "token", ctx.now)
     {
         let mut reading = Reading::refused(&refusal.status, refusal.detail.clone());
@@ -924,7 +948,7 @@ fn renewed_token(ctx: &mut Ctx, harness: Harness, dir: &str) -> Result<String, B
             detail,
             expires_at: ctx.now + refusal_window(refused.retry_after.as_deref()),
         };
-        if let Err(cause) = cache::write_refusal(&path, harness.name(), dir, refusal, ctx.now) {
+        if let Err(cause) = cache::write_refusal_keeping(&path, key, refusal, ctx.now, true, None) {
             ctx.notes.push(format!(
                 "refusal-unrecorded dir={} cause={cause}",
                 ctx.usage_dir.display()
@@ -958,29 +982,29 @@ fn usage_key<'a>(
     dir: &'a str,
     declared: Option<&Path>,
     token: &str,
+    codex_fingerprint: Option<[u8; 32]>,
 ) -> cache::Key<'a> {
-    let declared = declared.map(|file| {
+    if let Some(fingerprint) = codex_fingerprint {
+        cache::Key::codex(dir, fingerprint)
+    } else if let Some(file) = declared {
         let mut digest = Sha256::new();
         digest.update(file.as_os_str().as_encoded_bytes());
         digest.update([0]);
         digest.update(token.as_bytes());
-        digest.finalize().into()
-    });
-    cache::Key {
-        harness: harness.name(),
-        dir,
-        declared,
+        cache::Key::declared(harness.name(), dir, digest.finalize().into())
+    } else {
+        cache::Key::stored(harness.name(), dir)
     }
 }
 
 impl UsageQuery<'_> {
     fn credential_newer(&self, record: &Path) -> bool {
         // The declared credential is checked by its fingerprint in Key::read.
-        self.key.declared.is_none() && credential_newer(self.harness, self.key.dir, record)
+        !self.key.is_declared() && credential_newer(self.harness, self.key.dir, record)
     }
 
     fn usage_login_unchanged(&self, record: &Path) -> bool {
-        self.renewed || !self.credential_newer(record)
+        self.harness == Harness::Codex || self.renewed || !self.credential_newer(record)
     }
 }
 
@@ -1022,8 +1046,8 @@ impl UsageRead {
 
 /// The account's usage: its fresh figure or live refusal, else a request
 /// under the host-wide lock. A waiter can use the holder's result if it
-/// belongs to the same credential. A stored credential newer than its
-/// record invalidates the read, except when this listing renewed it.
+/// belongs to the same credential. For Codex, the cache key proves that
+/// association across renewal. Other stored logins use the file timestamp.
 fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
     let path = query.key.path(&ctx.usage_dir);
     let harness = query.harness;
@@ -1558,7 +1582,7 @@ fn refused_answer(
     }
     // For a declared token, a retry's server error leaves the initial 429
     // as evidence of acceptance, just as an unread retry does.
-    let accepted_before_error = retried && query.key.declared.is_some() && status == "unreachable";
+    let accepted_before_error = retried && query.key.is_declared() && status == "unreachable";
     let refusal = Refusal {
         endpoint: "usage".to_owned(),
         status: if status == PLAN_ENDED && end_stamp.is_none() {
@@ -1587,7 +1611,7 @@ fn refused_answer(
 }
 
 fn keep_usage(query: &UsageQuery<'_>, path: &Path) -> bool {
-    !matches!(query.harness, Harness::Claude | Harness::Codex) || query.usage_login_unchanged(path)
+    query.harness != Harness::Claude || query.usage_login_unchanged(path)
 }
 
 fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<BackoffFigure> {
@@ -2160,7 +2184,7 @@ mod tests {
         let dir = account.to_str().unwrap();
         let query = UsageQuery {
             harness: Harness::Codex,
-            key: cache::Key::stored("codex", dir),
+            key: cache::Key::codex(dir, [1; 32]),
             token: "fixture",
             account_id: "",
             renewed: false,
@@ -2173,11 +2197,10 @@ mod tests {
             }},
             "credits": {"has_credits": true, "balance": "6000"},
         });
-        cache::write_figure(&path, "codex", dir, body.clone(), now - 295);
-        cache::write_refusal(
+        cache::write_figure_as(&path, query.key, body.clone(), now - 295, None);
+        cache::write_refusal_keeping(
             &path,
-            "codex",
-            dir,
+            query.key,
             Refusal {
                 endpoint: "usage".to_owned(),
                 status: "refused".to_owned(),
@@ -2186,6 +2209,8 @@ mod tests {
                 expires_at: now + 120,
             },
             now,
+            true,
+            None,
         )
         .unwrap();
         let read = usage_reading(&mut ctx, &query);
@@ -2193,7 +2218,7 @@ mod tests {
         assert_eq!(read.refusal, UsageRefusal::Accepted);
 
         let fetched_at = now - 100;
-        cache::write_figure(&path, "codex", dir, body, fetched_at);
+        cache::write_figure_as(&path, query.key, body, fetched_at, None);
         let read = usage_reading(&mut ctx, &query);
         let row = emit(
             &ctx,
@@ -2329,7 +2354,7 @@ mod tests {
                 };
                 UsageQuery {
                     harness,
-                    key: usage_key(harness, dir, select(credential), token),
+                    key: usage_key(harness, dir, select(credential), token, None),
                     token,
                     account_id: "",
                     renewed: false,
@@ -2621,8 +2646,8 @@ mod tests {
             // These are the records left by the two usage requests. The
             // declared credential has a live refusal and no kept figure.
             let usage_dir = state_dir.join("usage");
-            let folder_key = usage_key(Harness::Claude, dir, None, "folder");
-            let declared_key = usage_key(Harness::Claude, dir, Some(&file), "declared");
+            let folder_key = usage_key(Harness::Claude, dir, None, "folder", None);
+            let declared_key = usage_key(Harness::Claude, dir, Some(&file), "declared", None);
             let refuse = |key: cache::Key, code: Option<u16>, status: &str, detail: &str| {
                 let refusal = Refusal {
                     endpoint: "usage".to_owned(),
