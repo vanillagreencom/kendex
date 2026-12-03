@@ -45,7 +45,7 @@ test("Pi get_state reports the configured provider for a fresh launch and the sa
 	for (const path of [cwd, agent, home]) mkdirSync(path);
 	const env = {
 		HOME: home, PI_CODING_AGENT_DIR: agent, PATH: process.env.PATH, NO_COLOR: "1",
-		ANTHROPIC_API_KEY: "test-key",
+		ANTHROPIC_API_KEY: "test-key", CLAUDE_CODE_OAUTH_TOKEN: "test-token",
 	};
 	const settings = join(agent, "settings.json");
 	async function readModel(...args) {
@@ -76,6 +76,12 @@ test("Pi get_state reports the configured provider for a fresh launch and the sa
 	writeFileSync(settings, JSON.stringify({ packages: [packageRoot], defaultProvider: "anthropic", defaultModel: "claude-haiku-4-5" }));
 	assert.equal(await readModel("--no-session"), "anthropic");
 	assert.equal(await readModel("--session", session.getSessionFile()), "pi-claude");
+	env.OPENAI_API_KEY = "test-key";
+	delete env.ANTHROPIC_API_KEY;
+	writeFileSync(settings, JSON.stringify({ packages: [packageRoot], defaultProvider: "openai", defaultModel: "gpt-5.4" }));
+	assert.equal(await readModel("--no-session"), "openai");
+	assert.equal(await readModel("--no-session", "--model", "fable"), "pi-claude");
+	assert.equal(await readModel("--no-session", "--model", "pi-claude/claude-haiku-4-5"), "pi-claude");
 });
 
 test("the shipped and embedded transcript resolver agree for physical and linked checkouts", (t) => {

@@ -391,60 +391,147 @@ fn mask_credentials(words: &mut Vec<Word>, masks: impl IntoIterator<Item = Crede
     }
 }
 
-/// The bundled resolver needs the selected Node shim at its original path
-/// and the shim's install tree and configuration. Neither writes nor network
-/// access are needed to resolve a checkout directory.
-pub(crate) fn pi_resolver_words(
-    checkout: &str,
-    seat: &str,
-    project_key: &str,
-) -> Result<Vec<String>> {
-    let mut words: Vec<Word> = BASE.iter().map(|word| plain(word)).collect();
-    mask_credentials(&mut words, checked_credential_masks()?);
-    if Path::new(checkout).starts_with("/tmp") {
-        pair(&mut words, "--ro-bind", Path::new(checkout));
+/// Only the runtime loader and the real Node binary enter the resolver.
+/// The checkout path is already physical; an empty directory lets the
+/// bridge canonicalize it without exposing the checkout or host sockets.
+pub(crate) fn pi_resolver_words<'a>(
+    node: &'a str,
+    checkout: &'a str,
+    seat: &'a str,
+    project_key: &'a str,
+) -> Vec<&'a str> {
+    const NODE: &str = "/resolver/node";
+    let mut words = vec![
+        "--unshare-all",
+        "--die-with-parent",
+        "--clearenv",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+    ];
+    for lib in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+        words.extend(["--ro-bind-try", lib, lib]);
     }
-    words.extend([plain("--unshare-all"), plain("--clearenv")]);
-    for key in [
-        "HOME",
-        "PATH",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "ASDF_DATA_DIR",
-        "ASDF_CONFIG_FILE",
-        "MISE_DATA_DIR",
-        "MISE_CONFIG_DIR",
-        "MISE_CACHE_DIR",
-        "VOLTA_HOME",
-    ] {
-        if let Ok(value) = std::env::var(key) {
-            words.extend([plain("--setenv"), plain(key), Word::Plain(value)]);
+    if node.starts_with("/nix/store/") {
+        words.extend(["--ro-bind", "/nix/store", "/nix/store"]);
+    }
+    words.extend([
+        "--dir",
+        checkout,
+        "--ro-bind",
+        node,
+        NODE,
+        "--chdir",
+        "/",
+        "--",
+        NODE,
+        "--input-type=module",
+        "-",
+        checkout,
+        seat,
+        project_key,
+    ]);
+    words
+}
+
+/// Resolve the socket-free resolver's executables without using a worker's
+/// PATH or running a version-manager shim. Those shims can read project
+/// configuration before selecting an executable. Managed candidates come
+/// only from the user's standard release directories.
+pub(crate) fn pi_resolver_programs(name: &str, checkout: &Path, seat: &Path) -> Vec<PathBuf> {
+    let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+    let owner = home.as_deref().and_then(path_owner);
+    let system = [
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/run/current-system/sw/bin",
+        "/nix/var/nix/profiles/default/bin",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .chain(home.iter().map(|home| home.join(".nix-profile/bin")))
+    .filter_map(|dir| dir.join(name).canonicalize().ok())
+    .filter(|path| {
+        ["/usr", "/nix/store"]
+            .iter()
+            .any(|root| path.starts_with(root))
+            && trusted_resolver_binary(path, owner, checkout, seat)
+    });
+    let managed = home
+        .as_deref()
+        .filter(|_| name == "node")
+        .and_then(|home| managed_resolver_node(home, owner, checkout, seat));
+    let mut programs = Vec::new();
+    for path in managed.into_iter().chain(system) {
+        if !programs.contains(&path) {
+            programs.push(path);
         }
     }
-    words.extend(
-        [
-            "--chdir",
-            checkout,
-            "--",
-            "node",
-            "--input-type=module",
-            "-",
-            checkout,
-            seat,
-            project_key,
-        ]
-        .map(plain),
-    );
-    Ok(words
-        .into_iter()
-        .map(|word| match word {
-            Word::Plain(value) => value,
-            Word::Display(_) | Word::Text(_) => {
-                unreachable!("the resolver uses only plain wrapper words")
-            }
+    programs
+}
+
+fn managed_resolver_node(
+    home: &Path,
+    owner: Option<u32>,
+    checkout: &Path,
+    seat: &Path,
+) -> Option<PathBuf> {
+    [
+        ".local/share/mise/installs/node",
+        ".asdf/installs/nodejs",
+        ".nvm/versions/node",
+        ".volta/tools/image/node",
+    ]
+    .iter()
+    .map(|relative| home.join(relative))
+    .flat_map(|root| {
+        std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(move |entry| {
+                let version = entry.file_name();
+                let mut numbers = version.to_str()?.trim_start_matches('v').split('.');
+                let release = (
+                    numbers.next()?.parse::<u32>().ok()?,
+                    numbers.next()?.parse::<u32>().ok()?,
+                    numbers.next()?.parse::<u32>().ok()?,
+                );
+                let node = entry.path().join("bin/node").canonicalize().ok()?;
+                (numbers.next().is_none() && node.starts_with(&root)).then_some((release, node))
+            })
+    })
+    .filter(|(_, path)| trusted_resolver_binary(path, owner, checkout, seat))
+    .max()
+    .map(|(_, path)| path)
+}
+
+fn path_owner(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    path.metadata().ok().map(|meta| meta.uid())
+}
+
+fn trusted_resolver_binary(path: &Path, owner: Option<u32>, checkout: &Path, seat: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    if path.starts_with(checkout) || path.starts_with(seat) || !executable(path) {
+        return false;
+    }
+    if !path.ancestors().all(|entry| {
+        entry.metadata().is_ok_and(|meta| {
+            (meta.uid() == 0 || Some(meta.uid()) == owner) && meta.mode() & 0o022 == 0
         })
-        .collect())
+    }) {
+        return false;
+    }
+    let mut magic = [0; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF"
 }
 
 struct CredentialMask {
@@ -591,6 +678,68 @@ fn executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn managed_resolver_node_cannot_see_checkout_selection_or_runtime_socket() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        // Cargo may create a group-writable build directory. Model a user
+        // install under the trusted home instead of relaxing ownership.
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::home_dir().unwrap())
+            .unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let checkout = home.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(checkout.join(".tool-versions"), "nodejs 999.0.0\n").unwrap();
+        let socket_root = tempfile::tempdir().unwrap();
+        let socket = socket_root.path().join("session-bus");
+        let _listener = UnixListener::bind(&socket).unwrap();
+
+        let source = pi_resolver_programs("node", &checkout, socket_root.path())
+            .into_iter()
+            .next()
+            .expect("installed Node");
+        let wrapper = pi_resolver_programs(WRAPPER, &checkout, socket_root.path())
+            .into_iter()
+            .next()
+            .expect("installed Bubblewrap");
+        let bin = home.join(".asdf/installs/nodejs/24.0.0/bin");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&bin)
+            .unwrap();
+        let installed = bin.join("node");
+        std::fs::copy(source, &installed).unwrap();
+        assert_eq!(
+            managed_resolver_node(&home, path_owner(&home), &checkout, socket_root.path()),
+            Some(installed.clone())
+        );
+
+        let words = pi_resolver_words(
+            installed.to_str().unwrap(),
+            checkout.to_str().unwrap(),
+            socket.to_str().unwrap(),
+            "unused",
+        );
+        let output = crate::host::run_tagged_fed_own_group(
+            "test-resolver-mounts", WRAPPER, &wrapper, "inspect resolver mounts", &words,
+            crate::host::Place::default(), br#"import { existsSync } from 'node:fs';
+const [, , checkout, socket] = process.argv;
+process.stdout.write(JSON.stringify([existsSync(checkout), existsSync(checkout + '/.tool-versions'), existsSync(socket)]));"#,
+            None, TRIAL,
+        ).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"[true,false,false]");
+    }
 
     fn grants(writable: &str) -> Grants {
         Grants {

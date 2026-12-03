@@ -52,31 +52,58 @@ impl Operation<'_> {
         if !checkout.is_absolute() || !seat.is_absolute() {
             return Err(refusal("expected-absolute-paths"));
         }
+        let wrapper = crate::confine::pi_resolver_programs(crate::confine::WRAPPER, checkout, seat)
+            .into_iter()
+            .next()
+            .ok_or_else(|| refusal("trusted-sandbox-unavailable"))?;
+        let nodes = crate::confine::pi_resolver_programs("node", checkout, seat);
         let [checkout_word, seat_word] =
             [checkout, seat].map(|path| path.to_str().ok_or_else(|| refusal("path-encoding")));
-        let words = crate::confine::pi_resolver_words(checkout_word?, seat_word?, project_key)?;
-        let args: Vec<_> = words.iter().map(String::as_str).collect();
-        let output = host::run_tagged_fed_own_group(
-            "pi-claude-transcript-path",
-            crate::confine::WRAPPER,
-            Path::new(crate::confine::WRAPPER),
-            "resolve Claude bridge transcript directory",
-            &args,
-            host::Place::default(),
-            include_bytes!("../pi-claude-transcript-path.mjs"),
-            None,
-            Duration::from_secs(30),
-        )
-        .map_err(|error| pi_probe_failed("pi-claude-transcript-resolver", "resolver", &error))?;
-        if !output.status.success() {
-            return Err(pi_probe_exit(
-                "pi-claude-transcript-resolver",
-                "resolver",
-                &output,
-            ));
+        let (checkout_word, seat_word) = (checkout_word?, seat_word?);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut last_failure = None;
+        let mut response = None;
+        for node in nodes {
+            let node_word = node.to_str().ok_or_else(|| refusal("path-encoding"))?;
+            let failure = |output: &std::process::Output| {
+                pi_probe_exit(
+                    "pi-claude-transcript-resolver",
+                    "resolver",
+                    "resolver-exited",
+                    output,
+                    "Check the host's trusted Node and Bubblewrap installations",
+                )
+            };
+            let words =
+                crate::confine::pi_resolver_words(node_word, checkout_word, seat_word, project_key);
+            let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+            if timeout.is_zero() {
+                break;
+            }
+            let output = host::run_tagged_fed_own_group(
+                "pi-claude-transcript-path",
+                crate::confine::WRAPPER,
+                &wrapper,
+                "resolve Claude bridge transcript directory",
+                &words,
+                host::Place::default(),
+                include_bytes!("../pi-claude-transcript-path.mjs"),
+                None,
+                timeout,
+            )
+            .map_err(|error| {
+                pi_probe_failed("pi-claude-transcript-resolver", "resolver", &error)
+            })?;
+            if output.status.success() {
+                response = Some(output.stdout);
+                break;
+            }
+            last_failure = Some(failure(&output));
         }
-        let project: PathBuf = serde_json::from_slice(&output.stdout)
-            .map_err(|_| refusal("invalid-resolver-answer"))?;
+        let output = response
+            .ok_or_else(|| last_failure.unwrap_or_else(|| refusal("trusted-node-unavailable")))?;
+        let project: PathBuf =
+            serde_json::from_slice(&output).map_err(|_| refusal("invalid-resolver-answer"))?;
         let safe_parent = project
             .parent()
             .and_then(|path| path.strip_prefix(seat).ok());
@@ -127,12 +154,13 @@ impl Operation<'_> {
             bound,
         )
         .map_err(|error| pi_probe_failed(KEY, "pi-rpc", &error))?;
-        if !output.status.success() {
-            return Err(pi_probe_exit(KEY, "pi-rpc", &output));
-        }
-        let Some(reply) = pi_state_reply(&output.stdout) else {
-            return Err(pi_probe_exit(KEY, "pi-rpc", &output));
-        };
+        let recovery = "Check the model in Pi with the same settings and qualify it as provider/id if ambiguous";
+        let reply = output
+            .status
+            .success()
+            .then(|| pi_state_reply(&output.stdout))
+            .flatten()
+            .ok_or_else(|| pi_probe_exit(KEY, "pi-rpc", "model-unresolved", &output, recovery))?;
         if reply.get("success") != Some(&Value::Bool(true)) {
             return Err(Error::refused(KEY, &[("cause", "pi-rpc-rejected-state")]));
         }
@@ -158,18 +186,7 @@ impl Operation<'_> {
         command: &crate::launch::LaunchCommand,
     ) -> Result<()> {
         const KEY: &str = "pi-claude-transcript-bridge";
-        let refusal = |cause: &str| {
-            Error::refused(
-                KEY,
-                &[
-                    ("cause", cause),
-                    (
-                        "recovery",
-                        "Select and enable pi-claude-bridge 5.0.8 or newer in Pi, then relaunch",
-                    ),
-                ],
-            )
-        };
+        let recovery = "Check Pi startup with the same settings, select and enable pi-claude-bridge 5.0.8 or newer, then relaunch";
         let mut help = pi_probe_command(command);
         help.args.insert(0, "--help".to_owned());
         let line = help.shell_line();
@@ -187,18 +204,27 @@ impl Operation<'_> {
         )
         .map_err(|error| pi_probe_failed(KEY, "pi-help", &error))?;
         if !output.status.success() {
-            return Err(pi_probe_exit(KEY, "pi-help", &output));
+            return Err(pi_probe_exit(
+                KEY,
+                "pi-help",
+                "help-exited",
+                &output,
+                recovery,
+            ));
         }
         let stdout = std::str::from_utf8(&output.stdout)
-            .map_err(|_| Error::refused(KEY, &[("cause", "pi-help-unreadable")]))?;
+            .map_err(|_| pi_probe_exit(KEY, "pi-help", "help-unreadable", &output, recovery))?;
         if !stdout
             .lines()
             .any(|line| line.split_ascii_whitespace().next() == Some("--claude-transcript-grant"))
         {
-            if pi_probe_diagnostic(&output.stderr) != "none" {
-                return Err(pi_probe_exit(KEY, "pi-help", &output));
-            }
-            return Err(refusal("selected-bridge-lacks-checkout-transcript"));
+            return Err(pi_probe_exit(
+                KEY,
+                "pi-help",
+                "selected-bridge-lacks-checkout-transcript",
+                &output,
+                recovery,
+            ));
         }
         Ok(())
     }
@@ -252,40 +278,30 @@ fn pi_probe_failed(key: &'static str, operation: &str, error: &Error) -> Error {
     )
 }
 
-fn pi_probe_diagnostic(stderr: &[u8]) -> &'static str {
-    let text = String::from_utf8_lossy(&stderr[..stderr.len().min(4096)]);
-    for line in text.lines() {
-        if line.contains("Failed to load extension") || line.contains("Error loading extension") {
-            return "extension-load-failed";
-        }
-        if line.starts_with("bwrap:") {
-            return "sandbox-setup";
-        }
-        if line.contains("MODULE_NOT_FOUND") {
-            return "module-not-found";
-        }
-        if line.contains(": node: not found") || line.contains("execvp node:") {
-            return "node-unavailable";
-        }
-    }
-    "none"
-}
-
-fn pi_probe_exit(key: &'static str, operation: &str, output: &std::process::Output) -> Error {
-    let diagnostic = pi_probe_diagnostic(&output.stderr);
-    let cause = if diagnostic != "none" {
-        diagnostic
-    } else if output.status.success() {
-        "reply-missing"
-    } else {
-        "probe-failed"
-    };
+/// Exit status and RPC JSON are the probe interfaces. Startup stderr can
+/// contain arbitrary extension output, so record only its presence.
+fn pi_probe_exit(
+    key: &'static str,
+    operation: &str,
+    cause: &str,
+    output: &std::process::Output,
+    recovery: &str,
+) -> Error {
     Error::refused(
         key,
         &[
             ("operation", operation),
             ("cause", cause),
             ("status", &output.status.to_string()),
+            (
+                "startup-diagnostics",
+                if output.stderr.is_empty() {
+                    "absent"
+                } else {
+                    "present"
+                },
+            ),
+            ("recovery", recovery),
         ],
     )
 }

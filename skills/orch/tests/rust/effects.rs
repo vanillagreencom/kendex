@@ -16784,17 +16784,34 @@ fn confined_gh(repo_view: &str) -> String {
 #[cfg(target_os = "linux")]
 fn probe_script(harness: &Path) -> String {
     format!(
-        "#!/bin/bash\ncase \"${{1:-}}\" in --version|--help) exec '{harness}' \"$@\" ;; esac\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
+        "#!/bin/bash\ncase \"${{1:-}}\" in --version|--help|--mode) exec '{harness}' \"$@\" ;; esac\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
         harness = harness.display()
     )
 }
+
+const PI_MODEL_RPC: &str = r#"
+if [ "${1:-}" = --mode ] && [ "${2:-}" = rpc ]; then
+  read -r request
+  [ "$request" = '{"id":"kendex-start-model","type":"get_state"}' ] || exit 2
+  provider=anthropic
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = --model ]; then
+      case "${2%%:*}" in fable|pi-claude/fable|PI-CLAUDE/fable) provider=pi-claude ;; esac
+      break
+    fi
+    shift
+  done
+  printf '{"type":"response","id":"kendex-start-model","command":"get_state","success":true,"data":{"model":{"provider":"%s","id":"fable"}}}\n' "$provider"
+  exit 0
+fi
+"#;
 
 fn write_pi_transcript_stub(path: &Path, script: &str) {
     let (shebang, body) = script.split_once('\n').unwrap();
     write_executable(
         path,
         format!(
-            "{shebang}\nif [ \"${{1:-}}\" = --help ]; then\n  echo '  --claude-transcript-grant     Use kendex checkout transcripts'\n  exit 0\nfi\nif [ \"${{1:-}}\" = --mode ] && [ \"${{2:-}}\" = rpc ]; then\n  read -r request\n  [ \"$request\" = '{{\"id\":\"kendex-start-model\",\"type\":\"get_state\"}}' ] || exit 2\n  echo '{{\"type\":\"response\",\"id\":\"kendex-start-model\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"model\":{{\"provider\":\"pi-claude\",\"id\":\"fable\"}}}}}}'\n  exit 0\nfi\n{body}"
+            "{shebang}\n{PI_MODEL_RPC}\nif [ \"${{1:-}}\" = --help ]; then\n  echo '  --claude-transcript-grant     Use kendex checkout transcripts'\n  exit 0\nfi\n{body}"
         ),
     );
 }
@@ -17919,9 +17936,13 @@ fn a_pi_lane_leaves_the_pi_root_s_absent_code_folders_absent_and_starts() {
     plant_credential(&seat);
     let pi = world.runner.state_dir().join("pi-stub").join("pi");
     std::fs::create_dir_all(pi.parent().unwrap()).unwrap();
+    let seen_seat = world.runner.state_dir().join("pi-claude-seat");
     write_pi_transcript_stub(
         &pi,
-        "#!/bin/bash\nif [ -e \"$PI_CODING_AGENT_DIR/hooks\" ]; then\n  echo 'Warning: Global hooks/ directory found. Press any key to continue...'\n  while :; do read -r _line || sleep 1; done\nfi\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
+        &format!(
+            "#!/bin/bash\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > '{}'\nif [ -e \"$PI_CODING_AGENT_DIR/hooks\" ]; then\n  echo 'Warning: Global hooks/ directory found. Press any key to continue...'\n  while :; do read -r _line || sleep 1; done\nfi\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
+            seen_seat.display()
+        ),
     );
     world.runner.env.extend([
         (
@@ -17933,8 +17954,14 @@ fn a_pi_lane_leaves_the_pi_root_s_absent_code_folders_absent_and_starts() {
     let mut request = launch_request("KEN-2194", world.runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
-    request["account"] = json!(seat.display().to_string());
+    let alias = outside.join("picked-claude-seat");
+    std::os::unix::fs::symlink(&seat, &alias).unwrap();
+    request["account"] = json!(alias.display().to_string());
     world.launch(&request);
+    assert_eq!(
+        std::fs::read_to_string(seen_seat).unwrap(),
+        seat.display().to_string()
+    );
     for name in ["extensions", "hooks"] {
         assert!(
             std::fs::symlink_metadata(root.join(name)).is_err(),
@@ -18179,10 +18206,7 @@ fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
     let pi = transcript_recording_pi(&outside);
     let probe_pi = outside.join("probe/pi");
     std::fs::create_dir(probe_pi.parent().unwrap()).unwrap();
-    write_executable(
-        &probe_pi,
-        probe_script(&pi).replace("--version|--help)", "--version|--help|--mode)"),
-    );
+    write_executable(&probe_pi, probe_script(&pi));
     world.runner.env.extend([
         (
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
@@ -18209,20 +18233,13 @@ fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
     let child_row = neighbour_row("user", &delegated);
     let transcript = owned.join("delegated.jsonl");
     std::fs::write(&transcript, &child_row).unwrap();
-    let tools = outside.join("tools");
+    // A benign checkout-local PATH entry must never run during host grant planning.
+    let tools = physical.join("tools");
     std::fs::create_dir(&tools).unwrap();
-    let node = std::process::Command::new("sh")
-        .args(["-c", "command -v node"])
-        .output()
-        .unwrap();
-    assert!(node.status.success());
+    let unexpected = outside.join("unexpected-node-selection");
     write_executable(
         &tools.join("node"),
-        format!(
-            "#!/usr/bin/env bash\n[ \"$0\" = '{}' ] || exit 8\nexec '{}' \"$@\"\n",
-            tools.join("node").display(),
-            String::from_utf8_lossy(&node.stdout).trim()
-        ),
+        format!("#!/bin/sh\ntouch '{}'\nexit 21\n", unexpected.display()),
     );
     let mut path_prefix = vec![tools.as_path()];
     path_prefix.extend(world.runner.tools.as_deref());
@@ -18230,13 +18247,17 @@ fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
         .runner
         .env
         .push(("PATH".to_owned(), tool_path(&path_prefix)));
+    let shared = seat.join("sessions");
+    std::fs::create_dir(&shared).unwrap();
+    let existing = shared.join("operator-state");
+    std::fs::write(&existing, "owned by the operator").unwrap();
     world.probe_env("CLAUDE_CONFIG_DIR", seat.to_str().unwrap());
     request["model"] = json!("fable");
     request.as_object_mut().unwrap().remove("account");
 
     world.probe_env("PROBE_RUN", &format!(
-        "printf 'grant=%s\\n' \"$KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT\"\nprintf 'native-key=%s\\n' \"${{CLAUDE_CODE_PROJECT_DIR_NAME:-}}\"\ntouch '{}' 2>/dev/null\ntouch '{}' 2>/dev/null\ntouch '{}' 2>/dev/null",
-        owned.join("probe").display(), legacy.join("probe").display(), sibling_project.join("probe").display()
+        "printf 'grant=%s\\n' \"$KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT\"\nprintf 'native-key=%s\\n' \"${{CLAUDE_CODE_PROJECT_DIR_NAME:-}}\"\ntouch '{}' 2>/dev/null\ntouch '{}' 2>/dev/null\ntouch '{}' 2>/dev/null\n(printf x >> '{}') 2>/dev/null && echo shared=written || echo shared=read-only",
+        owned.join("probe").display(), legacy.join("probe").display(), sibling_project.join("probe").display(), existing.display()
     ));
     let report = effect_report(&world.runner.op_fleet(&request));
     assert_ne!(report["intent"]["outcome"], "failed", "{report}");
@@ -18257,6 +18278,15 @@ fn a_pi_claude_launch_writes_only_the_physical_checkouts_owned_project() {
     );
     assert!(output.lines().any(|line| line == "native-key="));
     assert!(owned.join("probe").exists());
+    assert!(
+        output.lines().any(|line| line == "shared=read-only"),
+        "{output}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(existing).unwrap(),
+        "owned by the operator"
+    );
+    assert!(!unexpected.exists());
     assert_eq!(std::fs::read_to_string(transcript).unwrap(), child_row);
     assert!(!legacy.join("probe").exists());
     assert!(!sibling_project.join("probe").exists());
@@ -18274,7 +18304,9 @@ fn a_confined_pi_lane_refuses_an_old_selected_claude_bridge_before_opening() {
     let pi = outside.join("pi");
     write_executable(
         &pi,
-        "#!/bin/bash\nif [ \"$1\" = --help ]; then echo 'Pi options'; exit 0; fi\ntouch worker-ran\n",
+        format!(
+            "#!/bin/bash\n{PI_MODEL_RPC}\nif [ \"$1\" = --help ]; then echo 'Pi options'; exit 0; fi\ntouch worker-ran\n"
+        ),
     );
     world.runner.env.extend([
         (
@@ -18286,7 +18318,7 @@ fn a_confined_pi_lane_refuses_an_old_selected_claude_bridge_before_opening() {
     let cwd = world.runner.state_dir();
     let mut request = launch_request("KEN-2212", cwd);
     request["harness"] = json!("pi");
-    request["model"] = json!("pi-claude/fable");
+    request["model"] = json!("PI-CLAUDE/fable");
     request.as_object_mut().unwrap().remove("account");
     world.probe_env("CLAUDE_CONFIG_DIR", seat.to_str().unwrap());
     let panes = world.server.panes();
@@ -18302,7 +18334,9 @@ fn a_confined_pi_lane_refuses_an_old_selected_claude_bridge_before_opening() {
 
     write_executable(
         &pi,
-        "#!/bin/bash\nif [ \"$1\" = --help ]; then echo 'Failed to load extension: private-diagnostic-fixture' >&2; exit 0; fi\ntouch worker-ran\n",
+        format!(
+            "#!/bin/bash\n{PI_MODEL_RPC}\nif [ \"$1\" = --help ]; then echo 'Failed to load extension: private-diagnostic-fixture' >&2; exit 0; fi\ntouch worker-ran\n"
+        ),
     );
     let refused = effect_report(&world.runner.op_fleet(&request));
     let observation = &refused["intent"]["observation"];
@@ -18310,9 +18344,31 @@ fn a_confined_pi_lane_refuses_an_old_selected_claude_bridge_before_opening() {
         observation["cause"], "pi-claude-transcript-bridge",
         "{refused}"
     );
-    assert_eq!(observation["detail"], "extension-load-failed", "{refused}");
-    assert!(observation.get("recovery").is_none(), "{refused}");
+    assert_eq!(
+        observation["detail"], "selected-bridge-lacks-checkout-transcript",
+        "{refused}"
+    );
+    assert_eq!(observation["startup-diagnostics"], "present");
+    assert!(observation["recovery"].as_str().unwrap().contains("5.0.8"));
     assert!(!refused.to_string().contains("private-diagnostic-fixture"));
+    assert_eq!(world.server.panes(), panes);
+
+    write_executable(
+        &pi,
+        "#!/bin/bash\nif [ \"$1\" = --mode ]; then echo 'private-model-diagnostic' >&2; exit 3; fi\ntouch worker-ran\n",
+    );
+    let refused = effect_report(&world.runner.op_fleet(&request));
+    let observation = &refused["intent"]["observation"];
+    assert_eq!(observation["cause"], "pi-start-model", "{refused}");
+    assert_eq!(observation["detail"], "model-unresolved");
+    assert!(observation["status"].as_str().unwrap().contains('3'));
+    assert!(
+        observation["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("provider/id")
+    );
+    assert!(!refused.to_string().contains("private-model-diagnostic"));
     assert_eq!(world.server.panes(), panes);
 }
 

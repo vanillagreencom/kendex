@@ -554,17 +554,12 @@ struct LaunchPrep {
 /// account signs in as it did.
 fn lane_sign_in(
     settings: &Settings,
-    harness: Harness,
-    r: &LaunchLane,
+    billed: Option<Harness>,
+    account: Option<&str>,
     now: u64,
 ) -> agent_runtime::Result<Option<ClaudeSignIn>> {
     use agent_runtime::accounts::usage;
-    let billed = harness.billed(r.model.as_deref().unwrap_or_default());
-    let Some(account) = r
-        .account
-        .as_deref()
-        .filter(|_| billed == Some(Harness::Claude))
-    else {
+    let Some(account) = account.filter(|_| billed == Some(Harness::Claude)) else {
         return Ok(None);
     };
     let files = usage::token_files(&settings.controller.account_tokens)?;
@@ -690,6 +685,19 @@ fn prepare_launch(
             unreachable!("a refuse route fails before prepare_launch")
         }
     };
+    let confined_pi = harness == Harness::Pi
+        && agent_runtime::confine::answer(agent_runtime::confine::Host::this(), harness)
+            == agent_runtime::confine::Answer::Confined;
+    let claude_sign_in = if confined_pi {
+        None
+    } else {
+        lane_sign_in(
+            settings,
+            harness.billed(r.model.as_deref().unwrap_or_default()),
+            r.account.as_deref(),
+            operation.wall_secs(),
+        )?
+    };
     let (mut intent, _) = build_launch(
         &settings.launch,
         &settings.engine,
@@ -711,7 +719,7 @@ fn prepare_launch(
             },
             extra_args: &permission,
             opener: &super::opener_env(harness, r.model.as_deref()),
-            claude_sign_in: lane_sign_in(settings, harness, r, operation.wall_secs())?,
+            claude_sign_in,
         },
     )?;
     lane_words(&mut intent, &cwd);
@@ -724,28 +732,9 @@ fn prepare_launch(
             session_file: None,
         });
     }
-    let confined_pi = harness == Harness::Pi
-        && agent_runtime::confine::answer(agent_runtime::confine::Host::this(), harness)
-            == agent_runtime::confine::Answer::Confined;
-    let pi_selection = confined_pi && r.model.as_deref().is_none_or(|model| !model.contains('/'));
-    let pi_claude_seat = if confined_pi
-        && harness.billed(r.model.as_deref().unwrap_or_default()) == Some(Harness::Claude)
-    {
-        Some(pi_claude_seat(&homes, &fleet.server, &fleet.session)?)
-    } else {
-        None
-    };
-    let granted = super::grants::of(
-        operation,
-        settings,
-        harness,
-        r,
-        &homes,
-        lane,
-        pi_claude_seat.as_deref(),
-    )?;
-    let mut keep_intent = pi_selection.then(|| intent.clone());
-    let command = local_command(operation, harness, &mut intent, &granted, pi_selection)?;
+    let granted = super::grants::of(operation, settings, harness, r, &homes, lane, None)?;
+    let mut keep_intent = confined_pi.then(|| intent.clone());
+    let command = local_command(operation, harness, &mut intent, &granted, confined_pi)?;
     if let Some(kept) = &mut keep_intent {
         kept.program = intent.program;
     }
@@ -1349,6 +1338,16 @@ fn check_pi_transcript_launch(
             == Some(Harness::Claude)
     {
         let seat = pi_claude_seat(&prep.homes, &prep.server, &prep.session)?;
+        // The grant's canonical seat supplies CLAUDE_CONFIG_DIR for both a
+        // named account and an inherited one. Use the original roster key
+        // for sign-in, including configured token files keyed by that alias.
+        intent.claude_sign_in = lane_sign_in(
+            settings,
+            Some(Harness::Claude),
+            request.account.as_deref(),
+            operation.wall_secs(),
+        )?;
+        intent.account = None;
         let granted = super::grants::of(
             operation,
             settings,

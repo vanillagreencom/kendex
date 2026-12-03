@@ -1,5 +1,5 @@
 import { type SpawnOptions, type SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
-import { spawn as spawnProcess, spawnSync } from "child_process";
+import { spawn as spawnProcess } from "child_process";
 import { accessSync, closeSync, constants as fsConstants, openSync, readSync, realpathSync, statSync } from "fs";
 import { delimiter, join } from "path";
 import { isolatedFromEnv } from "./config.js";
@@ -29,20 +29,46 @@ export function resolveClaudeExecutable(configured?: string): string | undefined
 	return executableFromPath("claude") ?? executableFromPath("claude-code");
 }
 
-export function requireClaudeProjectVersion(selected: SpawnOptions, minimum: string, executable?: string): string {
+export async function requireClaudeProjectVersion(selected: SpawnOptions, minimum: string, executable?: string, signal?: AbortSignal): Promise<string> {
 	const cli = executable ?? selected.command;
 	const prefix = cli === selected.command ? [] : selected.args.slice(0, 1);
-	const output = spawnSync(selected.command, [...prefix, "--version"], {
-		cwd: selected.cwd, env: selected.env, encoding: "utf8", timeout: 5_000,
-		maxBuffer: 16_384, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+	const unavailable = (cause: string) => new Error(`Cannot read the Claude Code version at ${cli} (${cause}). Use Claude Code ${minimum} or newer.`);
+	if (signal?.aborted) throw unavailable("cancelled");
+	const output = await new Promise<string>((resolve, reject) => {
+		const child = spawnProcess(selected.command, [...prefix, "--version"], {
+			cwd: selected.cwd, env: selected.env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+		});
+		const chunks: Buffer[] = [];
+		let size = 0;
+		const finish = (failure?: Error) => {
+			clearTimeout(deadline);
+			signal?.removeEventListener("abort", abort);
+			if (failure) reject(failure);
+			else resolve(Buffer.concat(chunks).toString("utf8"));
+		};
+		const stop = (cause: string) => {
+			// Node retains and reaps the child. Closing its pipe also releases
+			// the provider if a wrapper left another process holding stdout.
+			child.kill("SIGKILL");
+			child.stdout.destroy();
+			finish(unavailable(cause));
+		};
+		const abort = () => stop("cancelled");
+		const deadline = setTimeout(() => stop("deadline after 5 seconds"), 5_000);
+		signal?.addEventListener("abort", abort, { once: true });
+		child.stdout.on("data", (chunk: Buffer) => {
+			size += chunk.length;
+			if (size > 16_384) stop("version output exceeded 16 KiB");
+			else chunks.push(chunk);
+		});
+		child.once("error", (error: NodeJS.ErrnoException) => finish(unavailable(error.code ?? "spawn failed")));
+		child.once("close", (code, signal) => finish(code === 0 ? undefined : unavailable(signal ?? `exit status ${code}`)));
 	});
-	const version = output.stdout?.match(/^\s*(\d+\.\d+\.\d+)(?:\s|$)/)?.[1];
+	const version = output.match(/^\s*(\d+\.\d+\.\d+)(?:\s|$)/)?.[1];
 	const installed = version?.split(".").map(Number);
 	const required = minimum.split(".").map(Number);
-	if (output.status !== 0 || !installed || installed.some((part) => !Number.isSafeInteger(part))) {
-		const cause = output.error ? (output.error as NodeJS.ErrnoException).code
-			: output.signal ?? (output.status === 0 ? "invalid version output" : output.status);
-		throw new Error(`Cannot read the Claude Code version at ${cli} (${cause ?? "invalid version output"}). Use Claude Code ${minimum} or newer.`);
+	if (!installed || installed.some((part) => !Number.isSafeInteger(part))) {
+		throw unavailable("invalid version output");
 	}
 	const difference = installed.map((part, index) => part - required[index]).find((part) => part !== 0) ?? 0;
 	if (difference < 0) throw new Error(`Claude Code ${version} at ${cli} does not support the checkout transcript grant. Use Claude Code ${minimum} or newer.`);

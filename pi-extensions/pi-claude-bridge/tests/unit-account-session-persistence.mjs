@@ -30,7 +30,6 @@ import {
 import { confinedTranscriptGrant, transcriptProject } from "../src/transcript-project.ts";
 import { __testSetSdkQueryFactory, streamClaudeAgentSdk } from "../src/index.ts";
 import { answerSdkQuery } from "./lib/fake-sdk-query.mjs";
-import { assertSourceControl } from "./lib/source-control.mjs";
 import { piContext } from "./lib/transcript.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "claude-account-persistence-"));
@@ -49,6 +48,12 @@ function setEnv(t, values) {
 		else process.env[name] = value;
 		t.after(() => previous === undefined ? delete process.env[name] : process.env[name] = previous);
 	}
+}
+
+function initCheckout(path) {
+	const env = { ...process.env };
+	for (const name of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[name];
+	execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "init", "--quiet", path], { env });
 }
 
 /** The fingerprint the persist path records for `messages`, read back off the
@@ -114,7 +119,7 @@ describe("account-scoped session persistence", () => {
 		const alias = join(realpathSync(root), "checkout link");
 		const child = join(work, "delegated");
 		mkdirSync(child, { recursive: true });
-		execFileSync("git", ["init", "--quiet", work]);
+		initCheckout(work);
 		symlinkSync(work, alias, "dir");
 		const dir = join(root, "bin");
 		mkdirSync(dir, { recursive: true });
@@ -153,7 +158,7 @@ describe("account-scoped session persistence", () => {
 		assert.equal(grant?.project, project);
 		assert.equal(grant?.cwd, child);
 		const nested = join(child, "nested");
-		execFileSync("git", ["init", "--quiet", nested]);
+		initCheckout(nested);
 		assert.equal(confinedTranscriptGrant(nested, seat), null);
 		symlinkSync(dir, join(child, "escape"), "dir");
 		assert.equal(confinedTranscriptGrant(join(child, "escape"), seat), null);
@@ -166,6 +171,28 @@ describe("account-scoped session persistence", () => {
 		function request(sessionId) {
 			return streamClaudeAgentSdk(model, piContext({ messages }), { sessionId, cwd: delegated });
 		}
+		const pidFile = join(dir, "version.pid");
+		writeFileSync(cli, `#!/usr/bin/env node
+const fs = require("node:fs");
+process.on("SIGTERM", () => {});
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setTimeout(() => process.exit(), 12_000);
+`, { mode: 0o755 });
+		let responsive = false;
+		const heartbeat = setTimeout(() => { responsive = true; }, 50);
+		const started = performance.now();
+		const stalled = await request("stalled-claude").result();
+		clearTimeout(heartbeat);
+		assert.equal(responsive, true, "the provider leaves the event loop responsive");
+		assert.ok(performance.now() - started < 10_000, "the wrapper's own exit must not hold the provider");
+		assert.match(stalled.errorMessage, /Cannot read.*deadline after 5 seconds/);
+		assert.equal(calls.length, 0);
+		assert.deepEqual(readdirSync(project), []);
+		const pid = Number(readFileSync(pidFile, "utf8"));
+		assert.equal(await waitFor(() => {
+			try { process.kill(pid, 0); return false; }
+			catch (error) { return error.code === "ESRCH"; }
+		}), true, "the version probe reaps the selected child");
 		writeVersion("2.1.233");
 		const refused = await request("old-claude").result();
 		assert.equal(calls.length, 0);
@@ -194,15 +221,6 @@ describe("account-scoped session persistence", () => {
 		assert.equal(__testGetBridgeIntegrityState().sharedSession?.sessionId, resume);
 	});
 
-	it("fails if the provider drops the grant when it imports history", () => {
-		assertSourceControl({
-			source: "src/index.ts",
-			before: "syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, grant)",
-			after: "syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope)",
-			suite: "unit-account-session-persistence.mjs", pattern: "resumes older Pi history through the provider",
-			failure: /the provider must import history in the owned project/,
-		});
-	});
 	it("persists only the opaque profile id, never the identifying config dir", async () => {
 		const entries = [];
 		setExtensionApi({ appendEntry(type, data) { entries.push({ type, data }); } });

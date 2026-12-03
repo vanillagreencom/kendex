@@ -47249,7 +47249,7 @@ function connectorServersSnapshot(claudeConfigDir) {
 }
 
 // src/claude-executable.ts
-import { spawn as spawnProcess, spawnSync } from "child_process";
+import { spawn as spawnProcess } from "child_process";
 import { accessSync, closeSync, constants as fsConstants, openSync, readSync, realpathSync, statSync } from "fs";
 import { delimiter, join as join6 } from "path";
 function executableFromPath(name) {
@@ -47270,24 +47270,47 @@ function resolveClaudeExecutable(configured) {
   if (isolatedFromEnv()) return void 0;
   return executableFromPath("claude") ?? executableFromPath("claude-code");
 }
-function requireClaudeProjectVersion(selected, minimum, executable) {
+async function requireClaudeProjectVersion(selected, minimum, executable, signal) {
   const cli = executable ?? selected.command;
   const prefix = cli === selected.command ? [] : selected.args.slice(0, 1);
-  const output2 = spawnSync(selected.command, [...prefix, "--version"], {
-    cwd: selected.cwd,
-    env: selected.env,
-    encoding: "utf8",
-    timeout: 5e3,
-    maxBuffer: 16384,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"]
+  const unavailable = (cause) => new Error(`Cannot read the Claude Code version at ${cli} (${cause}). Use Claude Code ${minimum} or newer.`);
+  if (signal?.aborted) throw unavailable("cancelled");
+  const output2 = await new Promise((resolve5, reject) => {
+    const child = spawnProcess(selected.command, [...prefix, "--version"], {
+      cwd: selected.cwd,
+      env: selected.env,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const chunks = [];
+    let size = 0;
+    const finish = (failure2) => {
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", abort);
+      if (failure2) reject(failure2);
+      else resolve5(Buffer.concat(chunks).toString("utf8"));
+    };
+    const stop = (cause) => {
+      child.kill("SIGKILL");
+      child.stdout.destroy();
+      finish(unavailable(cause));
+    };
+    const abort = () => stop("cancelled");
+    const deadline = setTimeout(() => stop("deadline after 5 seconds"), 5e3);
+    signal?.addEventListener("abort", abort, { once: true });
+    child.stdout.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > 16384) stop("version output exceeded 16 KiB");
+      else chunks.push(chunk);
+    });
+    child.once("error", (error62) => finish(unavailable(error62.code ?? "spawn failed")));
+    child.once("close", (code, signal2) => finish(code === 0 ? void 0 : unavailable(signal2 ?? `exit status ${code}`)));
   });
-  const version2 = output2.stdout?.match(/^\s*(\d+\.\d+\.\d+)(?:\s|$)/)?.[1];
+  const version2 = output2.match(/^\s*(\d+\.\d+\.\d+)(?:\s|$)/)?.[1];
   const installed = version2?.split(".").map(Number);
   const required2 = minimum.split(".").map(Number);
-  if (output2.status !== 0 || !installed || installed.some((part) => !Number.isSafeInteger(part))) {
-    const cause = output2.error ? output2.error.code : output2.signal ?? (output2.status === 0 ? "invalid version output" : output2.status);
-    throw new Error(`Cannot read the Claude Code version at ${cli} (${cause ?? "invalid version output"}). Use Claude Code ${minimum} or newer.`);
+  if (!installed || installed.some((part) => !Number.isSafeInteger(part))) {
+    throw unavailable("invalid version output");
   }
   const difference = installed.map((part, index) => part - required2[index]).find((part) => part !== 0) ?? 0;
   if (difference < 0) throw new Error(`Claude Code ${version2} at ${cli} does not support the checkout transcript grant. Use Claude Code ${minimum} or newer.`);
@@ -52786,10 +52809,17 @@ function isPiDrivenOneShot(options) {
   return options?.cacheRetention === "none";
 }
 function streamClaudeAgentSdk(model, context, options) {
-  return runInRequestLane(options?.sessionId, () => streamClaudeAgentSdkInLane(model, context, options));
+  return runInRequestLane(options?.sessionId, () => {
+    const stream = newAssistantMessageEventStream();
+    void streamClaudeAgentSdkInLane(model, context, options, stream).catch((failure2) => {
+      const error62 = failedTurnOutput(model, "error", failure2 instanceof Error ? failure2.message : String(failure2));
+      stream.push({ type: "error", reason: "error", error: error62 });
+      stream.end();
+    });
+    return stream;
+  });
 }
-function streamClaudeAgentSdkInLane(model, context, options) {
-  const stream = newAssistantMessageEventStream();
+async function streamClaudeAgentSdkInLane(model, context, options, stream) {
   const laneId = currentRequestLaneId();
   const piOneShot = isPiDrivenOneShot(options);
   const ephemeralLane = laneId !== void 0 && piOneShot;
@@ -52959,7 +52989,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   const failFreshQuery = (error62) => {
     if (isReentrant) popContext();
     queueMicrotask(() => {
-      stream.push({ type: "error", reason: "error", error: error62 });
+      stream.push({ type: "error", reason: error62.stopReason === "aborted" ? "aborted" : "error", error: error62 });
       stream.end();
       releaseEphemeralLane();
     });
@@ -53056,9 +53086,9 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     try {
       const env = { ...account ? subscriberProfileEnv(account) : process.env, CLAUDE_CONFIG_DIR: grant.seat, [PROJECT_NAME_VAR]: grant.projectKey };
       const selected = selectedClaudeSpawn(cwd, env, claudeExecutable);
-      claudeExecutable = requireClaudeProjectVersion(selected, grant.minimumClaudeVersion, claudeExecutable);
+      claudeExecutable = await requireClaudeProjectVersion(selected, grant.minimumClaudeVersion, claudeExecutable, options?.signal);
     } catch (error62) {
-      return failFreshQuery(failedTurnOutput(model, "error", error62 instanceof Error ? error62.message : String(error62)));
+      return failFreshQuery(failedTurnOutput(model, options?.signal?.aborted ? "aborted" : "error", error62 instanceof Error ? error62.message : String(error62)));
     }
   }
   const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : void 0;

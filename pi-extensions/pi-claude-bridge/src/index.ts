@@ -667,11 +667,18 @@ function isPiDrivenOneShot(options?: SimpleStreamOptions): boolean {
  *  Two cases: tool result delivery (active query) or fresh query. Exported for
  *  the rotation-stream unit tests, which drive it with a fake SDK factory. */
 export function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
-	return runInRequestLane(options?.sessionId, () => streamClaudeAgentSdkInLane(model, context, options));
+	return runInRequestLane(options?.sessionId, () => {
+		const stream = newAssistantMessageEventStream();
+		void streamClaudeAgentSdkInLane(model, context, options, stream).catch((failure) => {
+			const error = failedTurnOutput(model, "error", failure instanceof Error ? failure.message : String(failure));
+			stream.push({ type: "error", reason: "error", error });
+			stream.end();
+		});
+		return stream;
+	});
 }
 
-function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
-	const stream = newAssistantMessageEventStream();
+async function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream): Promise<AssistantMessageEventStream> {
 	// The lane this request runs in, for callbacks that fire OUTSIDE it: an
 	// AbortSignal listener runs in the aborter's async context, not ours.
 	const laneId = currentRequestLaneId();
@@ -953,7 +960,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	const failFreshQuery = (error: AssistantMessage): AssistantMessageEventStream => {
 		if (isReentrant) popContext();
 		queueMicrotask(() => {
-			stream.push({ type: "error", reason: "error", error });
+			stream.push({ type: "error", reason: error.stopReason === "aborted" ? "aborted" : "error", error });
 			stream.end();
 			releaseEphemeralLane();
 		});
@@ -1094,9 +1101,9 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 		try {
 			const env = { ...(account ? subscriberProfileEnv(account) : process.env), CLAUDE_CONFIG_DIR: grant.seat, [PROJECT_NAME_VAR]: grant.projectKey };
 			const selected = selectedClaudeSpawn(cwd, env, claudeExecutable);
-			claudeExecutable = requireClaudeProjectVersion(selected, grant.minimumClaudeVersion, claudeExecutable);
+			claudeExecutable = await requireClaudeProjectVersion(selected, grant.minimumClaudeVersion, claudeExecutable, options?.signal);
 		} catch (error) {
-			return failFreshQuery(failedTurnOutput(model, "error", error instanceof Error ? error.message : String(error)));
+			return failFreshQuery(failedTurnOutput(model, options?.signal?.aborted ? "aborted" : "error", error instanceof Error ? error.message : String(error)));
 		}
 	}
 	const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : undefined;

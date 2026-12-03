@@ -749,6 +749,26 @@ pub(super) fn of(
         if uses_view(kind) {
             continue;
         }
+        if answer == Answer::Confined && harness == Harness::Pi && kind == Harness::Claude {
+            if root.starts_with(seat) {
+                return Err(refused(
+                    "grant-seat-contains-checkout",
+                    &[("path", &seat.display().to_string())],
+                ));
+            }
+            read_only.push(seat.clone());
+            if let HomeWrites::Folders(folders) = kind.home_writes() {
+                for folder in folders {
+                    let path = seat.join(folder);
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(_) => read_only.push(seat_folder(path, &mut kept)?),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(seat_read_failed(&path, error)),
+                    }
+                }
+            }
+            continue;
+        }
         let (name, empty) = settings_file(kind);
         let file = seat.join(name);
         let stands = std::fs::symlink_metadata(&file).is_ok();
