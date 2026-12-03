@@ -101,7 +101,8 @@
    - Add `--state-key KEY` when the local entry uses a different key.
    - An item can still hold an old `Jarvis next action:` comment. Write a line for each outcome it names: the first line that reads back deletes the comment, and its progress record keeps the text.
    - If the command refuses `tracker-body-changed`, run its `resume=` command after reading the item.
-   - If it refuses `tracker-opening-invalid` or `tracker-box-outside`, repair the item's opening or move the named box under Done when through the tracker's update route, then run the command again.
+   - If an update refuses `tracker-opening-invalid`, rewrite the item's Story or Why this matters in everyday words through the tracker's update route. Keep the original request and outcome where the item records them. Then run the command again.
+   - If it refuses `tracker-box-outside`, move the named box under Done when through the tracker's update route, then run the command again.
    - If it refuses `tracker-item-synced` or `tracker-item-cross-team`, write the line on a check item in the session's own task project that links the item, under [Homes](../references/long-session.md#homes), and name that check item with `--item`.
    - For work outside the selected project, read back the open linked check under [Homes](../references/long-session.md#homes) before clearing State.
    - For terminal or archived work, follow [Check the outcome](#4-check-the-outcome) first.
@@ -111,6 +112,7 @@
    - Then name that item with `--item ID`.
 5. For authorized capture with no terminal or archived binding to resolve, replace `--item ID` with `--task-project UUID --outcome TEXT`.
    - Use the original request reference and the same outcome text on repeat calls.
+   - If creation refuses `tracker-opening-invalid`, file the item through [Bind the request](#2-bind-the-request) with an opening in everyday words. Preserve the original request reference and the exact outcome text in the binding. Read it back, then run the command with `--item ID`.
    - If discovery reports ambiguity, read the named candidates.
    - Use `--item` once the binding is clear.
    - A tracker refusal leaves the handoff intact, except a refusal while deleting an old `Jarvis next action:` comment, which comes after the record that keeps its text. Read the tracker result before retrying.

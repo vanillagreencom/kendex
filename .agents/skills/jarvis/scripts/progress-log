@@ -42,7 +42,8 @@ else closes it. Each write replaces the box and its indented lines. An update
 the tracker refuses for the item's opening, for a box outside Done when, for
 a body synced with GitHub or for an item on another team refuses
 tracker-opening-invalid, tracker-box-outside, tracker-item-synced or
-tracker-item-cross-team.
+tracker-item-cross-team. A refused opening on an issue create also reports
+tracker-opening-invalid, with issues create as the value.
 Discovery matches the item that holds a line of request REF. Otherwise it
 matches an item bound to REF and the outcome. Lines of REF on two items, a
 line of REF on one item and that binding on another, or an uncertain or second
@@ -115,14 +116,16 @@ BINDING_SOURCE = re.compile(BINDING_FIELD % r"Jarvis request source|Original req
 BINDING_OUTCOME = re.compile(BINDING_FIELD % r"Jarvis requested outcome|Requested outcome|Outcome",
                              re.MULTILINE | re.IGNORECASE)
 MARKDOWN_REF = re.compile(r"\[[^]\n]+\]\((\S+)\)|<([^<>\s]+)>|`([^`\s]+)`")
-# skills/linear issues update refuses these before any write: lib/issue-validation.sh
+# Linear issues create and update refuse a malformed or code-shaped opening:
+# lib/issue-validation.sh
 # require_issue_header_shape prints a JSON line with its rule, and
 # commands/issues.sh require_unsynced_description and lib/common.sh
 # linear_cross_team_refusal print `linear: refused=RULE`.
-UPDATE_REFUSALS = {"issue-header-opening": "tracker-opening-invalid",
-                   "checkbox-outside-done-when": "tracker-box-outside",
-                   "synced-description": "tracker-item-synced",
-                   "cross-team": "tracker-item-cross-team"}
+ISSUE_WRITE_REFUSALS = {"issue-header-opening": "tracker-opening-invalid",
+                        "issue-opening-code": "tracker-opening-invalid",
+                        "checkbox-outside-done-when": "tracker-box-outside",
+                        "synced-description": "tracker-item-synced",
+                        "cross-team": "tracker-item-cross-team"}
 # The clock stamps every record; a value that opens with a time was typed.
 TYPED_TIME = re.compile(r"^\s*\[?(?:\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}|\d{1,2}:\d{2}(?!\d))")
 
@@ -233,9 +236,10 @@ def linear_call(home, *args, data=None):
                 if (isinstance(receipt, dict) and receipt.get("ok") is True
                         and receipt.get("writes_enabled") is False and receipt.get("team_source") == "unset"):
                     raise Refusal("tracker-team-missing", "LINEAR_TEAM")
-            refused = update_refusal(result.stderr) if args[:2] == ("issues", "update") else None
-            if refused is not None:
-                raise Refusal(refused, args[2])
+            if args[:2] in (("issues", "create"), ("issues", "update")):
+                refused = issue_write_refusal(result.stderr)
+                if refused is not None:
+                    raise Refusal(refused, args[2] if args[1] == "update" else operation)
             raise watch.child_failure(operation, result)
         return result.stdout
     except (watch.Failure, UnicodeError) as error:
@@ -243,8 +247,7 @@ def linear_call(home, *args, data=None):
         raise Refusal("tracker-unavailable", "%s (%s)" % (operation, detail[0] if detail else "unread")) from error
 
 
-def update_refusal(stderr):
-    """The progress-log key of an issues update refusal UPDATE_REFUSALS names, or None."""
+def issue_write_refusal(stderr):
     for line in stderr.splitlines():
         keyed = re.match(r"linear: refused=(\S+)", line)
         if keyed:
@@ -255,8 +258,8 @@ def update_refusal(stderr):
             except ValueError:
                 continue
             rule = row.get("rule") if isinstance(row, dict) else None
-        if rule in UPDATE_REFUSALS:
-            return UPDATE_REFUSALS[rule]
+        if isinstance(rule, str) and rule in ISSUE_WRITE_REFUSALS:
+            return ISSUE_WRITE_REFUSALS[rule]
     return None
 
 

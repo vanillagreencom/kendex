@@ -123,7 +123,8 @@
 5. Every create passes `--project` with the project [project-map.md § Routing](../references/project-map.md#routing) routes the item to from the team's live projects, a child included; an item it routes to `project_needed` is held.
 6. Opening and sections:
    - Write Story and Why this matters for the non-engineer product owner who reads only those two blocks.
-   - Keep function, variable, test, fixture and command names, code-site counts and engineering jargon out of Story.
+   - Keep code spans, paths, flags, file names and identifiers such as snake_case or camelCase out of both blocks. Remove code formatting from ordinary words and replace code-shaped words with everyday descriptions.
+   - Keep code-site counts and engineering jargon out of both blocks.
    - Name a system by what it does.
    - Put technical details in Requirements, Context or Evidence.
    - Keep the opening before the first heading, with an unquoted blank line between the quoted blocks and before that heading.
