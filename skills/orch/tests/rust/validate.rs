@@ -4487,9 +4487,11 @@ fn an_implement_round_ci_admits_runs_no_command_under_every_publication_order() 
 
 #[test]
 fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
-    for (world, mode, verdict) in [
-        ("required", "ci", "pending"),
-        ("context-unrequired", "range", "pass"),
+    for (managed, world, mode, verdict) in [
+        (false, "required", "ci", "pending"),
+        (true, "required", "ci", "pending"),
+        (true, "context-unrequired", "range", "pass"),
+        (false, "context-unrequired", "range", "pass"),
     ] {
         let w = World::new();
         let base = w.base_with(&[(INVENTORY, "[]\n")]);
@@ -4514,12 +4516,16 @@ fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
                 "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then touch tmp/selector-ran; else echo selection=subset; fi",
             ),
         ];
-        let admitted = ok(&w.op(
-            &json!({"op":"record-validation-admission","round_id":ROUND}),
-            &[],
-        ));
-        let id = admitted["report"]["run_id"].as_str().unwrap();
-        let out = w.local(&["--run-id", id, "--base", &base], &extra);
+        let out = if managed {
+            let admitted = ok(&w.op(
+                &json!({"op":"record-validation-admission","round_id":ROUND}),
+                &[],
+            ));
+            let id = admitted["report"]["run_id"].as_str().unwrap();
+            w.local(&["--run-id", id, "--base", &base], &extra)
+        } else {
+            w.local(&["--validate-mode", "range", "--base", &base], &extra)
+        };
         assert!(
             out.status.success(),
             "{world}: {} {}",
@@ -4561,11 +4567,39 @@ fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
             "--no-labels",
             "--no-summary",
         ]);
+        if !managed && mode == "ci" {
+            assert_incomplete_ci_cannot_write_a_fix_pass(&w, Path::new(&dir), &write, &extra);
+        }
         let receipt = ok(&w.run(&write, &extra));
         let file = receipt["path"].as_str().unwrap();
         let receipt: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(receipt["validate"], "pass", "{world}: {receipt}");
         assert_eq!(receipt["validate_mode"], mode, "{world}: {receipt}");
+    }
+}
+
+fn assert_incomplete_ci_cannot_write_a_fix_pass(
+    w: &World,
+    dir: &Path,
+    write: &[&str],
+    extra: &[(&str, &str)],
+) {
+    for (file, replacement, expected) in [
+        ("cmd", None, "run-off-round"),
+        ("paths", None, "run-off-round"),
+        ("exit", None, "validate-disagrees"),
+        ("exit", Some("guard-exit=1\n"), "validate-disagrees"),
+        ("exit", Some("guard-exit=0\n"), "run-off-round"),
+    ] {
+        let path = dir.join(file);
+        let saved = dir.join("saved-input");
+        fs::rename(&path, &saved).unwrap();
+        if let Some(text) = replacement {
+            fs::write(&path, text).unwrap();
+        }
+        let out = w.run(write, extra);
+        fs::rename(saved, path).unwrap();
+        assert_eq!(refusal(&out), expected, "{file}: {}", stderr(&out));
     }
 }
 

@@ -228,6 +228,11 @@ impl RunFile {
         })
     }
     pub fn proof(&self) -> Result<Proof> {
+        self.read_proof().map(|(proof, _)| proof)
+    }
+
+    /// Read the proof and whether both of its input files are present.
+    fn read_proof(&self) -> Result<(Proof, bool)> {
         let read = |name: &str| match fs::read_to_string(self.dir.join(name)) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -238,7 +243,7 @@ impl RunFile {
         let complete = paths.is_some() && cmd.is_some();
         let paths = paths.unwrap_or_default();
         let paths: Vec<_> = paths.lines().map(str::to_owned).collect();
-        Ok(Proof {
+        let proof = Proof {
             tree: self.get("tree").into(),
             head: self.get("head").into(),
             base: self.get("validate-base").into(),
@@ -265,7 +270,8 @@ impl RunFile {
             reused: (!self.get("pass-run").is_empty()).then(|| Reused::PassRun {
                 run_dir: self.get("pass-run").into(),
             }),
-        })
+        };
+        Ok((proof, complete))
     }
     pub fn stage(&self) -> Result<Stage> {
         let start = self
@@ -280,8 +286,8 @@ impl RunFile {
                 .find_map(|w| w.strip_prefix("at="))
                 .and_then(agent_runtime::clock::epoch_secs)
         });
-        let proof = self.proof()?;
-        let outcome = if proof.cmd.is_empty() {
+        let (proof, complete) = self.read_proof()?;
+        let outcome = if !complete || (proof.mode != ValidateMode::Ci && proof.cmd.is_empty()) {
             Some(StageOutcome::NoVerdict)
         } else {
             self.outcome()

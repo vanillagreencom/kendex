@@ -936,15 +936,22 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
             }
         };
         stage.round_id = Some(r.id.round_id.clone());
+        // An empty command can carry CI admission only with the run's actual close.
+        let ci_pending = run.verdict == "pending"
+            && stage.end.is_some()
+            && stage.outcome == Some(StageOutcome::Pass);
+        let Some(proof) = stage.proof.as_mut().filter(|p| match p.mode {
+            ValidateMode::Ci => ci_pending,
+            ValidateMode::Full | ValidateMode::Range | ValidateMode::Docs => !p.cmd.is_empty(),
+        }) else {
+            return Err(refuse(
+                "run-off-round",
+                "the run carries no applicable validation proof",
+            ));
+        };
         if stage.end.is_none() && stage.outcome.is_some() {
             stage.end = Some(stage.start);
         }
-        let Some(proof) = stage.proof.as_mut().filter(|p| !p.cmd.is_empty()) else {
-            return Err(refuse(
-                "run-off-round",
-                "the run carries no declared command proof",
-            ));
-        };
         proof.tree = tree.clone();
         let run_base = r.validate_run_dir.is_some().then(|| proof.base.clone());
         if proof.base.is_empty() {
