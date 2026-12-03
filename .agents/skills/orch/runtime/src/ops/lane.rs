@@ -522,6 +522,9 @@ pub struct CloseIdentity {
     pub(crate) done_sandbox: Option<DoneSandbox>,
     #[serde(skip)]
     pub(crate) mail_guard: bool,
+    /// The attempt whose merge and close-out the close read before acting.
+    #[serde(skip)]
+    pub(crate) merge_attempt: Option<PrincipalKeys>,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -541,6 +544,9 @@ pub struct CloseLane {
     /// records, and the delivery a merged-and-gone close rests on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
+    /// An explicit recovery of an already merged phase after a relaunch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recover_close_out: bool,
     /// What the caller decided of a landing the close could not record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
@@ -813,6 +819,7 @@ fn new_lane_record(
         "permission": r.permission_recorded(),
         "session_id": Value::Null,
         "session_since": at,
+        (state::PHASE_SINCE): at,
         "launched_at": at,
         "running_at": Value::Null,
         "status": LaneStatus::Preparing.word(),
@@ -1866,6 +1873,12 @@ pub(super) fn launch_lane(
                 record::set(lane, "tier", tier.tier);
                 record::set(lane, "tier_inputs", tier.inputs());
                 record::delete(lane, "cycle");
+                record::set(lane, state::PHASE_SINCE, at.as_str());
+            } else if !lane.contains_key(state::PHASE_SINCE)
+                && let Some(since) = previous.get("session_since").and_then(Value::as_str)
+            {
+                // A legacy row's last session is known to be in this phase.
+                record::set(lane, state::PHASE_SINCE, since);
             }
             record::set(lane, "launch", Value::Null);
             record::delete(lane, "session_rows_at_launch");
@@ -2222,6 +2235,16 @@ pub(super) fn close_owned_resources(
         .ok_or_else(|| Error::LaneMissing {
             item: r.item.clone(),
         })?;
+    if let Some(keys) = r
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.merge_attempt.as_ref())
+        && (lane.status != LaneStatus::Running
+            || lane_moved(&lane, keys)
+            || agent_runtime::intent::launch_obligations(lane.launch.as_ref()) != keys.keys)
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
     if let Some(target) = r
         .identity
         .as_ref()
@@ -3629,6 +3652,7 @@ mod tests {
                 "permission",
                 "session_id",
                 "session_since",
+                "phase_since",
                 "launched_at",
                 "running_at",
                 "status",
@@ -3680,11 +3704,10 @@ mod tests {
             (LaneStatus::Done, None),
         ];
         for (status, refusal) in rows {
-            fs::write(
-                &path,
-                fleet_fixture().replacen("\"done\"", &format!("\"{}\"", status.word()), 1),
-            )
-            .unwrap();
+            let mut before: Value = serde_json::from_str(&fleet_fixture()).unwrap();
+            before["lanes"][0]["status"] = json!(status.word());
+            before["lanes"][0]["phase_since"] = json!("2026-01-29T15:00:00Z");
+            fs::write(&path, before.to_string()).unwrap();
             let result = run(&path, &launch("KEN-4437"));
             match refusal {
                 Some(key) => {
@@ -3698,6 +3721,12 @@ mod tests {
                     let body = fleet(&path);
                     assert_eq!(body.lanes.len(), 1, "{}", status.word());
                     assert_eq!(body.lanes[0].status, LaneStatus::Preparing);
+                    let expected = if status == LaneStatus::Done {
+                        "2026-01-29T15:20:00Z"
+                    } else {
+                        "2026-01-29T15:00:00Z"
+                    };
+                    assert_eq!(body.lanes[0].extra[state::PHASE_SINCE], expected);
                     assert_eq!(body.intents.len(), 1);
                 }
             }
@@ -4774,6 +4803,44 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_merged_close_cannot_persist_on_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let item = "KEN-4468";
+        let mut original = record(item, "running", None);
+        original["session_since"] = json!("2026-01-29T15:20:00Z");
+        original["launch"] = json!({"pid": 100, "start": "ticks:80"});
+        fleet_with(&path, &[original.clone()]);
+        let observed = lane(&path, item);
+        let Request::CloseOwnedResources(mut request) = close(item) else {
+            panic!("a close request");
+        };
+        request.ended = Some(Ended {
+            source: "merged".into(),
+        });
+        request.identity = Some(CloseIdentity {
+            merge_attempt: Some(PrincipalKeys {
+                since: observed.session_since,
+                keys: agent_runtime::intent::launch_obligations(observed.launch.as_ref()),
+            }),
+            ..CloseIdentity::default()
+        });
+        let request = Request::CloseOwnedResources(request);
+
+        for (field, change) in [
+            ("session_since", json!("2026-01-29T15:21:00Z")),
+            ("launch", json!({"pid": 100, "start": "ticks:90"})),
+        ] {
+            let mut replacement = original.clone();
+            replacement[field] = change;
+            fleet_with(&path, &[replacement]);
+            let before = object(&path);
+            assert_eq!(run(&path, &request).unwrap_err().key(), "lane-moved");
+            assert_eq!(object(&path), before);
+        }
     }
 
     #[test]

@@ -30,14 +30,14 @@ use crate::state::{self, CloseKind, CloseMail, FleetState, Lane, LaneStatus};
 use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
 use crate::watch::hosted::{
-    self, Answer as HostAnswer, Asked, Capabilities, HostOwnership, HostStopped, PaneKind,
-    ParkKind, SandboxProof, Status, StopKind, WorktreeHead,
+    self, Answer as HostAnswer, Asked, Capabilities, CloseOutProof, HostOwnership, HostStopped,
+    PaneKind, ParkKind, SandboxProof, Status, StopKind, WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
 use crate::watch::tracker::{self, CloseRead, TerminalState, VerdictUnread};
 use agent_runtime::clock::Clock;
 use agent_runtime::harness::Harness;
-use agent_runtime::intent::Intent;
+use agent_runtime::intent::{Intent, PrincipalKeys, launch_obligations};
 use agent_runtime::journal::Env;
 use agent_runtime::observe::WallKind;
 use agent_runtime::stop::reset;
@@ -636,6 +636,11 @@ pub(crate) fn account_room(
 /// How often the exit wait reads the lane again.
 pub(super) const EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
+pub(super) fn send_copilot_exit(scripts: &Path, host: &str, item: &str, state_dir: &Path) -> bool {
+    hosted::send_key(scripts, host, item, "C-c").is_ok()
+        && hosted::send_text(scripts, host, item, state_dir, "/exit").is_ok()
+}
+
 /// The ground the close transition persists; a keep carries the judged park
 /// its sandbox stop follows.
 enum Ground {
@@ -979,7 +984,7 @@ impl Close<'_> {
         // provider's close answering its sandbox absent and the item's files
         // staying.
         let ground = if !host_absent {
-            if acts && !self.mail_guard.get() {
+            if acts && !self.mail_guard.get() && !matches!(ground, Ground::Ended("merged")) {
                 self.host_stop(&mut notes)?;
             }
             ground
@@ -1052,7 +1057,11 @@ impl Close<'_> {
             match self.delivery_cycle(delivery) {
                 Ok(row) => {
                     landing.notes.extend(row.notes.iter().cloned());
-                    landing.cycle = Some(row.clone());
+                    let mut row = row.clone();
+                    if matches!(ground, Ground::Ended("merged")) && self.r.recover_close_out {
+                        row.cycle[state::RECOVERED_MERGE_SESSION] = json!(self.lane.session_since);
+                    }
+                    landing.cycle = Some(row);
                 }
                 Err(cause) if disposal.is_some_and(|d| d.of.record()) => {
                     landing
@@ -1361,20 +1370,41 @@ impl Close<'_> {
     /// must also belong to the current session, including a named delivery.
     fn merged_and_done(&self) -> Result<bool> {
         let delivery = self.r.delivery.as_ref();
+        let cycle = self.lane.extra.get("cycle");
         if delivery.is_none()
-            && !self
-                .lane
-                .extra
-                .get("cycle")
-                .is_some_and(|cycle| super::stop::attempt_landed(self.lane, cycle))
+            && !cycle.is_some_and(|cycle| super::stop::attempt_landed(self.lane, cycle))
         {
             return Ok(false);
         }
+        let proof = if self.r.recover_close_out {
+            if self.r.mode != CloseMode::Close
+                || !matches!(delivery, Some(ops::Delivery::Pr { .. }))
+            {
+                return Ok(false);
+            }
+            CloseOutProof::Replacement
+        } else {
+            let pr = match delivery {
+                Some(ops::Delivery::Pr { repo, pr }) => {
+                    Some((repo.as_deref().or(self.lane.repo.as_deref()), *pr))
+                }
+                Some(ops::Delivery::Commit { .. }) => None,
+                None => {
+                    cycle.and_then(|cycle| Some((cycle["repo"].as_str(), cycle["pr"].as_u64()?)))
+                }
+            };
+            CloseOutProof::current(self.lane, pr)
+        };
         let root = self.lane.mail_root.as_deref().unwrap_or("");
         let left = if self.hosted() {
-            hosted::record_left(self.scripts, self.lane)
+            hosted::record_left_for(self.scripts, self.lane, proof)
         } else {
-            hosted::left_locally(&self.settings.state_dir, self.lane)
+            hosted::left_locally(
+                &self.settings.roots.project,
+                &self.settings.state_dir,
+                self.lane,
+                proof,
+            )
         };
         match left {
             HostAnswer::Gone => {}
@@ -1382,16 +1412,7 @@ impl Close<'_> {
             HostAnswer::Unreadable { cause } if !self.hosted() => {
                 return Err(refused(
                     "state-unreadable",
-                    &[
-                        ("item", self.item()),
-                        (
-                            "path",
-                            &state::item_path(&self.settings.state_dir, self.item())
-                                .display()
-                                .to_string(),
-                        ),
-                        ("cause", &cause),
-                    ],
+                    &[("item", self.item()), ("cause", &cause)],
                 ));
             }
             HostAnswer::Unreadable { cause } => {
@@ -1408,10 +1429,51 @@ impl Close<'_> {
         let Some(delivery) = delivery else {
             return Ok(true);
         };
-        self.delivery_cycle(delivery)
+        let row = self
+            .delivery_cycle(delivery)
             .as_ref()
-            .map(|row| super::stop::attempt_landed(self.lane, &row.cycle))
-            .map_err(|cause| self.cycle_unrecorded(cause))
+            .map_err(|cause| self.cycle_unrecorded(cause))?;
+        if let Some(cause) = &row.merge_unread {
+            return Err(self.cycle_unrecorded(cause));
+        }
+        match proof {
+            CloseOutProof::Current(_) => Ok(super::stop::attempt_landed(self.lane, &row.cycle)),
+            CloseOutProof::Replacement => self.recovery_landed(&row.cycle),
+        }
+    }
+
+    fn recovery_landed(&self, cycle: &Value) -> Result<bool> {
+        let phase = self
+            .lane
+            .extra
+            .get(state::PHASE_SINCE)
+            .and_then(Value::as_str)
+            .and_then(agent_runtime::clock::epoch_secs);
+        let session = self
+            .lane
+            .session_since
+            .as_deref()
+            .and_then(agent_runtime::clock::epoch_secs);
+        let Some((phase, session, merged)) = phase
+            .zip(session)
+            .zip(super::stop::merge_epoch(cycle))
+            .map(|((phase, session), merged)| (phase, session, merged))
+        else {
+            return Ok(false);
+        };
+        if !(phase..session).contains(&merged) {
+            return Ok(false);
+        }
+        let (Some(repo), Some(pr)) = (cycle["repo"].as_str(), cycle["pr"].as_u64()) else {
+            return Ok(false);
+        };
+        crate::watch::github::recovery_merge(
+            &self.settings.roots.project,
+            self.lane,
+            repo,
+            pr,
+            merged,
+        )
     }
 
     /// An ask the lane holds unanswered refuses the close: the answer would
@@ -1545,21 +1607,12 @@ impl Close<'_> {
                 ));
             }
         }
-        if hosted::send_key(self.scripts, self.host, self.item(), "C-c").is_err() {
-            return Ok(false);
-        }
-        if hosted::send_text(
+        Ok(send_copilot_exit(
             self.scripts,
             self.host,
             self.item(),
             &self.settings.state_dir,
-            "/exit",
-        )
-        .is_err()
-        {
-            return Ok(false);
-        }
-        Ok(self.await_exit(None).is_ok())
+        ) && self.await_exit(None).is_ok())
     }
 
     /// The lane's pane read exited within the close bound
@@ -1664,6 +1717,12 @@ impl Close<'_> {
     fn persist(&self, ground: Ground, landing: Landing) -> Result<Closed> {
         let mut identity = self.r.identity.clone();
         identity.mail_guard = self.mail_guard.get();
+        if matches!(ground, Ground::Ended("merged")) {
+            identity.merge_attempt = Some(PrincipalKeys {
+                since: self.lane.session_since.clone(),
+                keys: launch_obligations(self.lane.launch.as_ref()),
+            });
+        }
         let close_reads = self.close_reads.take();
         let (terminal, no_landing, ended) = match ground {
             Ground::Terminal(t) => (Some(t), None, None),

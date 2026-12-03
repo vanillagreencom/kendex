@@ -470,6 +470,14 @@ pub fn close_out(
     locking: Locking,
     now: u64,
 ) -> Result<CloseOut> {
+    let paths = if stands(state_dir)? {
+        Some(Paths::of(&record::fleet_path(state_dir))?)
+    } else {
+        None
+    };
+    let state_dir = paths
+        .as_ref()
+        .map_or(state_dir, |paths| paths.dir.as_path());
     let record = state::item_path(state_dir, item);
     let held = if stands(&record)? || stands(&agent_runtime::record::lock_path(&record))? {
         vec![record.clone()]
@@ -479,7 +487,7 @@ pub fn close_out(
     records_locked(&held, locking, |unlocked| {
         match unlocked.into_iter().next() {
             Some((_, cause)) => Err(cause),
-            None => close_out_held(root, project, state_dir, item, extra, now),
+            None => close_out_held(root, project, state_dir, paths.as_ref(), item, extra, now),
         }
     })
 }
@@ -634,6 +642,7 @@ fn close_out_held(
     root: &ArchiveRoot,
     project: &Path,
     state_dir: &Path,
+    paths: Option<&Paths>,
     item: &str,
     extra: &[PathBuf],
     now: u64,
@@ -642,9 +651,8 @@ fn close_out_held(
     let mut targets = Vec::new();
     let record = state::item_path(state_dir, item);
     let receipt = close_out_receipt(&record);
-    if stands(state_dir)? {
-        let paths = Paths::of(&record::fleet_path(state_dir))?;
-        for path in without_record_locks(lane_paths(&paths, item)?, std::slice::from_ref(&record)) {
+    if let Some(paths) = paths {
+        for path in without_record_locks(lane_paths(paths, item)?, std::slice::from_ref(&record)) {
             if path == receipt {
                 continue;
             }
@@ -722,6 +730,33 @@ fn close_out_held(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_out_uses_the_resolved_item_record_and_keeps_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        let alias = root.join("alias");
+        let item = "KEN-1";
+        let record = state::item_path(&real, item);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let removed = close_out(
+            &ArchiveRoot::Unplaced,
+            dir.path(),
+            &alias,
+            item,
+            &[],
+            Locking::FLOCK,
+            1_790_000_000,
+        )
+        .unwrap();
+        assert_eq!(removed.removed.as_slice(), std::slice::from_ref(&record));
+        assert!(!record.exists());
+        assert!(agent_runtime::record::lock_path(&record).exists());
+        assert!(close_out_receipt(&record).exists());
+    }
 
     /// A path that does not stand yet resolves through the links of the
     /// prefix that does, so a configured root under a linked state

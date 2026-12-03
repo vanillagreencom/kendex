@@ -107,6 +107,7 @@ pub fn record(
         ),
     };
     notes.extend(tier_note);
+    let mut merge_unread = None;
     let (timeline, merge) = match delivery {
         Delivery::Pr { pr, .. } => {
             let timeline = pr_timeline(settings, *pr, repo.as_deref())?;
@@ -149,6 +150,7 @@ pub fn record(
                     notes.push(format!(
                         "{CYCLE}: merged-unread commit={resolved} cause={cause}"
                     ));
+                    merge_unread = Some(cause.to_owned());
                     Value::Null
                 }
             };
@@ -209,6 +211,7 @@ pub fn record(
         cycle,
         lines,
         notes,
+        merge_unread,
     })
 }
 
@@ -375,7 +378,7 @@ fn item_state(
             }
         };
         if let (Some(pr), Some(clone)) = (pr, clone) {
-            let saved = clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"));
+            let saved = saved_pr_state_path(&clone, pr);
             tried.push(saved.display().to_string());
             if let Some(doc) = fetch(&saved) {
                 return Ok(Some(doc));
@@ -403,16 +406,9 @@ fn item_state(
             // unreadable, leaves the read to the project's own clone,
             // which holds every lane's refs.
             .filter(|r| std::fs::metadata(r).is_ok_and(|m| m.is_dir()))
-            .and_then(|r| {
-                git(
-                    Path::new(r),
-                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                )
-                .ok()
-            })
-            .and_then(|common| PathBuf::from(common.trim()).parent().map(Path::to_path_buf))
+            .and_then(|r| local_clone(Path::new(r)).ok())
             .unwrap_or_else(|| settings.roots.common.clone());
-        let saved = clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"));
+        let saved = saved_pr_state_path(&clone, pr);
         tried.push(saved.display().to_string());
         if let Ok(text) = read_text(&saved)
             && let Some(doc) = parse(&text)
@@ -421,6 +417,21 @@ fn item_state(
         }
     }
     Err(tried_line(item, &tried))
+}
+
+pub(crate) fn local_clone(checkout: &Path) -> std::result::Result<PathBuf, String> {
+    let common = git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Path::new(common.trim())
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("git-common-dir-unread path={}", checkout.display()))
+}
+
+pub(crate) fn saved_pr_state_path(clone: &Path, pr: u64) -> PathBuf {
+    clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"))
 }
 
 fn tried_line(item: &str, tried: &[String]) -> String {

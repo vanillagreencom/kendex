@@ -1570,13 +1570,17 @@ fn close_out_owns_boxes(
         return Ok(false);
     }
     let interval = baseline.cadences.as_ref().map_or(0, |c| c.interval_secs);
-    let Some(merged) = baseline
+    let Some((repo, pr, merged)) = baseline
         .get(github::MERGED_ROW, id)
         .unwrap_or_default()
         .split_whitespace()
-        .filter_map(|entry| entry.split_once('@')?.1.parse::<u64>().ok())
-        .filter(|at| *at <= now && now - at < interval.saturating_mul(2))
-        .max()
+        .filter_map(|entry| {
+            let (key, at) = entry.split_once('@')?;
+            let (repo, pr) = key.rsplit_once('#')?;
+            Some((repo, pr.parse().ok()?, at.parse::<u64>().ok()?))
+        })
+        .filter(|(_, _, at)| *at <= now && now - at < interval.saturating_mul(2))
+        .max_by_key(|(_, _, at)| *at)
     else {
         return Ok(false);
     };
@@ -1598,10 +1602,11 @@ fn close_out_owns_boxes(
     if began.is_none_or(|at| at > merged) {
         return Ok(false);
     }
+    let proof = hosted::CloseOutProof::current(lane, Some((Some(repo), pr)));
     match if hosted::host_of(lane) == "local" {
-        hosted::left_locally(state_dir, lane)
+        hosted::left_locally(project, state_dir, lane, proof)
     } else {
-        hosted::record_left(&super::overseer::scripts_dir(project), lane)
+        hosted::record_left_for(&super::overseer::scripts_dir(project), lane, proof)
     } {
         hosted::Answer::Live(()) => Ok(true),
         hosted::Answer::Gone => Ok(false),

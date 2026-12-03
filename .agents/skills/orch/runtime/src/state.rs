@@ -64,6 +64,8 @@ pub fn item_path(dir: &Path, item: &str) -> PathBuf {
 /// but not run it. The close reads a stamp of the lane's current attempt as
 /// it reads a removed record.
 pub const CLOSED_OUT_AT: &str = "closed_out_at";
+pub(crate) const PHASE_SINCE: &str = "phase_since";
+pub(crate) const RECOVERED_MERGE_SESSION: &str = "recovered_merge_session";
 
 /// The state directory a state file of [`item_path`]'s stands in, its
 /// inverse; `None` for a path outside that layout.
@@ -1240,6 +1242,10 @@ impl CloseKind {
 }
 
 impl CloseGround {
+    pub(crate) fn merged(&self) -> bool {
+        matches!(self, Self::Ended { source } if source == "merged")
+    }
+
     pub(crate) fn done_sandbox(&self) -> Option<&DoneSandbox> {
         match self {
             Self::DoneCleanup { target } => Some(target),
@@ -1272,6 +1278,9 @@ pub struct CycleRow {
     /// `merged-unread`, `negative-interval`), for the close's answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The read failure when a direct push's landing time could not be found.
+    #[serde(skip)]
+    pub(crate) merge_unread: Option<String>,
 }
 
 impl CycleRow {

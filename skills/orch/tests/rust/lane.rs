@@ -1826,6 +1826,7 @@ fn a_new_phase_starts_without_the_done_lanes_delivery_and_stays_running() {
     assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
     let lane = &launched["lane"];
     assert!(lane.get("cycle").is_none(), "{lane}");
+    assert_eq!(lane["phase_since"], lane["session_since"], "{lane}");
     let pane = lane["launch"]["pane"].as_str().unwrap();
     let state = orch_runtime::state::item_path(runner.state_dir(), "KEN-1");
     assert!(!state.exists());
@@ -9222,25 +9223,120 @@ fn a_close_preserves_a_failed_tracker_read_before_box_repair() {
 #[test]
 fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_reads() {
     const RECORD: &str = "/w/clone/tmp/items/KEN-1/workflow-state-KEN-1.json";
+    const SAVED: &str = "/w/clone/tmp/cycle-state/workflow-state-pr-7.json";
+    enum CloseOut {
+        Absent,
+        Live,
+        Receipt,
+        Saved(&'static str),
+    }
+    enum Merge {
+        CurrentCycle,
+        PriorCycle,
+        CurrentPr(&'static str),
+        PriorPr,
+        Recovery {
+            phase: &'static str,
+            branch: &'static str,
+        },
+    }
+    use CloseOut::*;
+    use Merge::*;
     let working = "❯ do the thing\n✻ Working… (esc to interrupt)\n";
-    for (case, capture_fails, state_present, closed_out, current_merge) in [
-        ("fresh attempt with prior merge", false, false, false, false),
+    let phase = "2026-01-29T15:00:00Z";
+    let replacement = "2026-01-29T16:30:00Z";
+    let recovery = |phase, branch| Recovery { phase, branch };
+    for (case, capture_fails, close_out, merge, closes) in [
         (
             "current merge before the first state write",
             false,
+            Absent,
+            CurrentCycle,
             false,
+        ),
+        (
+            "working, its record standing",
             false,
+            Live,
+            CurrentCycle,
+            false,
+        ),
+        (
+            "its prior attempt merged",
+            false,
+            Receipt,
+            PriorCycle,
+            false,
+        ),
+        (
+            "the watch names a prior merge",
+            false,
+            Receipt,
+            PriorPr,
+            false,
+        ),
+        (
+            "working, its close-out complete",
+            false,
+            Receipt,
+            CurrentCycle,
             true,
         ),
-        ("working, its record standing", false, true, false, true),
-        ("its prior attempt merged", false, true, true, false),
-        ("working, its close-out complete", false, true, true, true),
         (
             "its capture failing, its close-out complete",
             true,
+            Receipt,
+            CurrentCycle,
             true,
+        ),
+        (
+            "older writer completed close-out",
+            false,
+            Saved("KEN-1"),
+            CurrentPr("o/r"),
             true,
+        ),
+        (
+            "saved copy belongs to another item",
+            false,
+            Saved("KEN-2"),
+            CurrentPr("o/r"),
+            false,
+        ),
+        (
+            "the same PR number belongs to another repository",
+            false,
+            Saved("KEN-1"),
+            CurrentPr("other/r"),
+            false,
+        ),
+        (
+            "recovered close-out of this phase",
+            false,
+            Receipt,
+            recovery(phase, "ken-1"),
             true,
+        ),
+        (
+            "recovery on a new phase",
+            false,
+            Receipt,
+            recovery(replacement, "ken-1"),
+            false,
+        ),
+        (
+            "recovery names another PR",
+            false,
+            Receipt,
+            recovery(phase, "ken-other"),
+            false,
+        ),
+        (
+            "recovery has only the original saved copy",
+            false,
+            Saved("KEN-1"),
+            recovery(phase, "ken-1"),
+            false,
         ),
     ] {
         let mut fleet = Fleet::verb_pane(working);
@@ -9256,25 +9352,64 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             "gitdir: /w/clone/.git/worktrees/ken-1\n",
         )
         .unwrap();
-        if state_present {
+        if matches!(close_out, Live | Receipt) {
             let record = disk.join(RECORD.trim_start_matches('/'));
             std::fs::create_dir_all(record.parent().unwrap()).unwrap();
             std::fs::write(&record, "{}").unwrap();
         }
-        if closed_out {
+        if matches!(close_out, Receipt) {
             let removed = remove_hosted_item_state(&fleet, &disk.join("w/clone/tmp"));
             assert_eq!(removed["ok"], true, "{case}: {removed}");
         }
+        if let Saved(item) = close_out {
+            fleet.disk(SAVED, &json!({"issue_id": item}).to_string());
+        }
         fleet.answer("STOP_ENDS", "1");
         let mut lane = hosted_lane("KEN-1");
-        if !current_merge {
-            lane["session_since"] = json!("2026-01-29T15:20:00Z");
+        let mut request = json!({"op": "close-lane", "item": "KEN-1"});
+        if matches!(merge, PriorCycle | PriorPr | Recovery { .. }) {
+            lane["session_since"] = json!(replacement);
+        }
+        if matches!(merge, CurrentPr(_) | PriorPr | Recovery { .. }) {
+            lane.as_object_mut().unwrap().remove("cycle");
+            let mut replies = json!({"graphql number=7 cursor=": merged_timeline()});
+            if let Recovery { phase, branch } = merge {
+                lane["phase_since"] = json!(phase);
+                request["recover_close_out"] = json!(true);
+                replies["repos/o/r/pulls/7"] = json!({"body": {
+                    "number": 7, "state": "closed", "title": "work", "body": null,
+                    "merged_at": "2026-01-29T16:20:00Z", "merge_commit_sha": "m1",
+                    "author_association": "NONE", "user": null,
+                    "base": {"ref": "main", "sha": "before"},
+                    "head": {"sha": "h2", "ref": branch,
+                        "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}}
+                }});
+            }
+            let project = fleet.state_dir();
+            std::os::unix::fs::symlink(
+                orch_package().parent().unwrap().join("github"),
+                project.join(".agents/skills/github"),
+            )
+            .unwrap();
+            let bin = project.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
+            std::fs::write(bin.join("gh.json"), replies.to_string()).unwrap();
+            fleet.env.extend([
+                ("PATH".to_owned(), tool_path(&[bin.as_path()])),
+                ("GH_TOKEN".to_owned(), "fixture-token".to_owned()),
+            ]);
+            let repo = match merge {
+                CurrentPr(repo) => repo,
+                _ => "o/r",
+            };
+            request["delivery"] = json!({"pr": {"pr": 7, "repo": repo}});
         }
         fleet.write_lanes(vec![lane]);
         fleet.plant_tracker("KEN-1", "started");
-        let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+        let answer = fleet.close(request);
         let calls = fleet.provider_calls();
-        if !closed_out || !current_merge {
+        if !closes {
             assert_eq!(answer["refusal"]["key"], "lane-live", "{case}: {answer}");
             assert_eq!(refusal_fields(&answer)["state"], "working", "{case}");
             assert!(
@@ -9299,6 +9434,79 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             "{case}: {row}"
         );
     }
+}
+
+#[test]
+fn a_direct_close_requires_activity_proof_only_on_the_merge_ground() {
+    let idle = "❯ do the thing\n● Done.\n\n❯\u{a0}\n  ? for shortcuts\n";
+    let mut fleet = Fleet::verb_pane(idle);
+    fleet.answer("STOP_ENDS", "1");
+    fleet.answer(
+        "CAPABILITIES",
+        &format!("{VERB_PANE_LINE}\tpreserve-branch=verb"),
+    );
+    fleet.answer(
+        "CLOSE_LINE",
+        &format!("preserved={MERGE_SHA}\nkept=/srv/archive/KEN-1"),
+    );
+    let project = fleet.state_dir();
+    git_checkout(project);
+    let commit = program("git")
+        .current_dir(project)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Direct delivery",
+        ])
+        .output()
+        .unwrap();
+    assert!(commit.status.success(), "{}", stderr(&commit));
+    let bin = project.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
+    std::fs::write(bin.join("gh.json"), "{}").unwrap();
+    fleet
+        .env
+        .push(("PATH".to_owned(), tool_path(&[bin.as_path()])));
+    fleet.write_lanes(vec![hosted_lane("KEN-1")]);
+    fleet.plant_tracker("KEN-1", "started");
+    let request = json!({
+        "op": "close-lane", "item": "KEN-1",
+        "delivery": {"commit": {"commit": "HEAD"}},
+        "landing": {"disposed": {"by": "overseer", "id": "1769700000-9-31",
+            "reason": "GitHub activity is unreadable", "of": "record"}}
+    });
+    let answer = fleet.close(request.clone());
+    assert_eq!(answer["refusal"]["key"], "cycle-unrecorded", "{answer}");
+    assert_eq!(refusal_fields(&answer)["cause"], "activity-unread");
+    assert_eq!(fleet.lane("KEN-1")["status"], "running");
+    assert!(
+        !fleet
+            .provider_calls()
+            .iter()
+            .any(|line| line.starts_with("stop "))
+    );
+
+    fleet.plant_tracker("KEN-1", "completed");
+    let answer = fleet.close(request);
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    assert!(
+        answer["result"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| {
+                note.as_str()
+                    .unwrap_or_default()
+                    .ends_with("cause=activity-unread")
+            }),
+        "{answer}"
+    );
 }
 
 // --- the base checkout after a landing ------------------------------------------

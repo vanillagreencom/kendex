@@ -8076,6 +8076,26 @@ fn charges(fleet: &Fleet) -> Value {
     reply(&out)["result"]["charges"].clone()
 }
 
+fn close_out_checkout(worktree: &Path, state_dir: &Path) {
+    git_checkout(worktree);
+    for (key, value) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
+        let configured = program("git")
+            .current_dir(worktree)
+            .args(["config", key, value])
+            .output()
+            .unwrap();
+        assert!(configured.status.success(), "{}", stderr(&configured));
+    }
+    std::fs::write(
+        worktree.join("kendex.settings.toml"),
+        format!(
+            "[env]\nORCH_STATE_DIR = {:?}\n",
+            state_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+}
+
 /// A merged local lane whose work left nothing behind is closed by the
 /// watch's own pass whatever its screen reads, and its slot is free: a
 /// local Claude Code lane drawn at the harness's working hint, its item's
@@ -8116,6 +8136,7 @@ fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() 
     fleet.set_lanes(vec![lane]);
     let state = fleet.read();
     let state_dir = fleet.runner.state_dir();
+    close_out_checkout(&worktree, state_dir);
     std::fs::write(support::item_record(state_dir, "issue-1"), "{}").unwrap();
     remove_close_out_state(&fleet, state_dir, "issue-1");
     let scripts = real_close_scripts(dir.path(), &server, &fleet);
@@ -8292,6 +8313,9 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
     };
     harness.kill().unwrap();
     harness.wait().unwrap();
+    let idle_worktree = dir.path().join("worktree-1");
+    let exited_worktree = dir.path().join("worktree-2");
+    let state_dir = fleet.runner.state_dir();
     let mut one = lane_record(
         "issue-1",
         "gh-1",
@@ -8299,7 +8323,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         &server,
         &idle,
         Some(&identity),
-        &dir.path().join("worktree-1"),
+        &idle_worktree,
     );
     one["repo"] = json!("o/r");
     one["session_since"] = json!(MERGED_CLOSE_SESSION);
@@ -8310,14 +8334,15 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         &server,
         &exited,
         Some(&ended),
-        &dir.path().join("worktree-2"),
+        &exited_worktree,
     );
     two["repo"] = json!("o/r");
     two["session_since"] = json!(MERGED_CLOSE_SESSION);
     two["account"] = json!("/home/me/.fclaude");
     fleet.set_lanes(vec![one, two]);
     let state = fleet.read();
-    let state_dir = fleet.runner.state_dir();
+    close_out_checkout(&idle_worktree, state_dir);
+    close_out_checkout(&exited_worktree, state_dir);
     for item in ["issue-1", "issue-2"] {
         std::fs::write(support::item_record(state_dir, item), "{}").unwrap();
     }
