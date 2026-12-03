@@ -24,7 +24,7 @@ A run has no time limit: its executor ends it as stalled only after the start's 
 
 An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request without scoped execution.
 
-A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. It skips the full local command and runs the scoped selector where declared.
+A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. A declared selector can supply the admission preview. Required CI runs the suites.
 
 A docs-only snapshot runs the declared selector scoped, else DEV_VALIDATE_TEXT_CMD. Without either declaration it uses the range/full command and records that mode. A scoped docs pass proves that snapshot. Required CI records pending, never a local CI pass.
 
