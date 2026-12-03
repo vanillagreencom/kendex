@@ -2397,6 +2397,17 @@ exec "$BASH" -c "$2"
         channel = json.loads((self.home / "tmp/slack/binding.json").read_text())["channel"]
         return relay, control, channel
 
+    def project_owner_ask(self, origin, ask_id):
+        ask = next(row for row in self.box(origin, "to-overseer") if row["id"] == ask_id)
+        issue = "fixture-projected-issue"
+        url = "https://linear.app/fixture/issue/FIX-1"
+        projection = {"id": ask_id + "-projection", "kind": "owner-projection", "at": ask["at"],
+                      "re": ask_id, "text": "", "origin": ask["origin"],
+                      "projection": {"key": issue, "binding": {"key": issue, "issue_id": issue, "url": url}}}
+        with (origin / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
+            stream.write(json.dumps(projection) + "\n")
+        return url
+
     def test_stopped_session_retains_delegated_ask_and_thread(self):
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home, origin)
@@ -2609,45 +2620,99 @@ exec "$BASH" -c "$2"
             self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
             return receipt["presentation"]["presenter"]
 
-        def deliver():
+        def deliver(*presenters):
             result, receipt = self.run_cli("deliver")
             self.assertEqual((result.returncode, receipt["undelivered"]), (0, []), result.stderr)
-            return receipt["followups"]
+            return [row["id"] for row in self.box(self.home, "to-overseer")
+                    if row["id"] in receipt["followups"] and row["ref"] in presenters]
 
-        for accepted in (False, True):
-            with self.subTest(post_accepted=accepted):
-                original_text = f"Use the original setting for {accepted}?"
+        def poll_after_horizon():
+            # Advance the production relay's clock and compact as it would
+            # after rollover, including an unresolved accepted-post record.
+            code = """import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from relay import Relay
+from settings import load
+from store import compact
+from verbs import api_for
+settings = load()
+now = time.time() + 86402
+root = Path(sys.argv[2])
+compact(root, settings.horizon(now))
+sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True))
+"""
+            skills = LIB.parents[2]
+            lib = skills / "slack/scripts/lib"
+            result = self.command([sys.executable, "-B", "-c", code, lib, self.home],
+                                  self.home, env={**self.env, "SLACK_THREAD_DAYS": "1",
+                                                  "SLACK_ORCH_DIR": str(skills / "orch"),
+                                                  "SLACK_LINEAR_DIR": str(skills / "linear")})
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+        def check_failed_read(path, refusal, presenter, *, malformed=None):
+            saved = path.with_suffix(".saved")
+            path.rename(saved)
+            try:
+                if malformed is not None:
+                    empty = relay("listen", "--presentation-threads")
+                    self.assertEqual(json.loads(empty.stdout), {})
+                    path.write_text(malformed)
+                failed = relay("listen", "--presentation-threads", expected=2)
+                self.assertTrue(failed.stderr.startswith(f"slack: {refusal}="), failed.stderr)
+                result, receipt = self.run_cli("deliver")
+                self.assertEqual((result.returncode, receipt["followups"]), (1, []), result.stderr)
+                self.assertEqual([row["id"] for row in receipt["undelivered"]], [presenter], receipt)
+                self.assertIn(f"slack: {refusal}=", result.stderr)
+            finally:
+                saved.replace(path)
+
+        for outcome in ("withdrawn", "answered", "projected-answer", "projected-withdrawal", "accepted"):
+            with self.subTest(outcome=outcome):
+                original_text = f"Use the original setting for {outcome}?"
                 original = question(original_text)
                 presenter = present(original)
                 relay("listen", "--once")
                 initial, = [message for message in control("state")["messages"][channel] if original_text in message["text"]]
                 root = initial["ts"]
 
-                replacement_text = f"Use the revised setting for {accepted}?"
+                replacement_text = f"Use the revised setting for {outcome}?"
                 replacement = question(replacement_text, "--replaces", original)
+                issue_url = self.project_owner_ask(origin, replacement) if outcome.startswith("projected-") else None
                 successor = present(replacement)
+                accepted = outcome == "accepted"
                 if accepted:
                     control("fault", {"method": "chat.postMessage", "accepted": True, "error": "internal_error"})
                     relay("listen", "--once")
-                self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", replacement], origin).check_returncode()
-                resolution, = deliver()
+                resolve = [LANE_MAIL, "resolve", "--item", "overseer", "--id", replacement]
+                if outcome in ("answered", "projected-answer"):
+                    answer = self.mail(origin, "send", "Use the revised setting.", "--re", replacement, "--sender", "owner")
+                    resolve += ["--answer-id", answer]
+                self.command(resolve, origin).check_returncode()
+                resolution, = deliver(presenter, successor)
                 self.assertEqual([row["ref"] for row in self.box(self.home, "to-overseer") if row["id"] == resolution],
                                  [successor])
 
                 if accepted:
                     control("fault", {"method": "conversations.replies", "ts": root, "error": "not_in_channel"})
-                relay("listen", "--once")
+                if outcome in ("withdrawn", "accepted"):
+                    poll_after_horizon()
+                else:
+                    relay("listen", "--once")
                 status = json.loads(status_path.read_text())
                 self.assertIn(presenter, status["open_asks"])
                 self.assertNotIn(successor, status["open_asks"])
                 self.assertEqual(successor in status["unknown"], accepted)
                 if accepted:
-                    self.assertEqual(deliver(), [])
+                    self.assertEqual(deliver(presenter, successor), [])
                     relay("listen", "--once")
+                if outcome == "withdrawn":
+                    check_failed_read(status_path.with_name("binding.json"), "root-unbound", presenter)
+                    check_failed_read(status_path.with_name("journal.jsonl"), "journal-invalid", presenter, malformed="[]\n")
 
-                self.assertEqual(len(deliver()), 1)
+                self.assertEqual(len(deliver(presenter, successor)), 1)
                 relay("listen", "--once")
-                self.assertEqual(deliver(), [])
+                self.assertEqual(deliver(presenter, successor), [])
                 relay("listen", "--once")
                 messages = control("state")["messages"][channel]
                 thread = [message for message in messages if message.get("thread_ts") == root]
@@ -2657,8 +2722,14 @@ exec "$BASH" -c "$2"
                 if accepted:
                     stamp = posts[0]["ts"].replace(".", "")
                     self.assertIn(f"/archives/{channel}/p{stamp}?thread_ts={root}&cid={channel}", update["text"])
-                else:
+                elif issue_url:
+                    self.assertIn(issue_url, update["text"])
+                    self.assertEqual("The new question was withdrawn." in update["text"],
+                                     outcome == "projected-withdrawal")
+                elif outcome == "withdrawn":
                     self.assertIn("the new question was withdrawn", update["text"])
+                else:
+                    self.assertIn("closed before it was posted", update["text"])
                 open_asks = json.loads(status_path.read_text())["open_asks"]
                 self.assertNotIn(presenter, open_asks)
                 self.assertNotIn(successor, open_asks)
@@ -2689,14 +2760,7 @@ exec "$BASH" -c "$2"
         relay("listen", "--once")
         self.assertEqual(control("state")["messages"][channel], [initial])
 
-        ask = next(row for row in self.box(origin, "to-overseer") if row["id"] == successor)
-        issue = "fixture-projected-issue"
-        projection = {"id": successor + "-projection", "kind": "owner-projection", "at": ask["at"],
-                      "re": successor, "text": "", "origin": ask["origin"],
-                      "projection": {"key": issue, "binding": {"key": issue, "issue_id": issue,
-                                                                "url": "https://linear.app/fixture/issue/FIX-1"}}}
-        with (origin / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
-            stream.write(json.dumps(projection) + "\n")
+        self.project_owner_ask(origin, successor)
         self.command([LANE_MAIL, "replace", "--item", "overseer", "--id", successor], origin).check_returncode()
         result, receipt = present(successor)
         self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)

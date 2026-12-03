@@ -815,8 +815,7 @@ class RootRelay:
             if not self.state.held:
                 self.journal.append(t="hold", at=format_at(touched))
             self.post_events([routed for routed in self.routes(self.mail.events())
-                              if routed[1] in ("reply", "confirm", "presentation", "presentation-skipped",
-                                               "owner-followup", "resolution")])
+                              if routed[1] in ("reply", "confirm", "presentation", "presentation-skipped", "owner-followup", "resolution")])
         else:
             events = self.mail.events()
             if self.state.held:
@@ -1369,14 +1368,14 @@ class RootRelay:
                 # New notices were admitted by the delegate's retention check.
                 # An old notice can recover its confirmed binding above.
                 if (re.fullmatch(r"jarvis-[0-9a-f]{64}", env_id) and presentation.get("presenter") == env_id
-                        and env_id not in state.carried
-                        and at_epoch(str(envelope["at"])) >= horizon):
-                    if env_id not in closed:
-                        routed.append((envelope, "presentation", owner_notices))
-                    elif (env_id not in state.progress and not presentation.get("thread_ts")
-                          and not presentation.get("thread")):
+                        and env_id not in state.carried):
+                    if env_id in closed:
                         # The carried check includes posts awaiting Slack readback.
-                        routed.append((envelope, "presentation-skipped", {}))
+                        if (env_id not in state.progress and not presentation.get("thread_ts")
+                                and not presentation.get("thread")):
+                            routed.append((envelope, "presentation-skipped", {}))
+                    elif at_epoch(str(envelope["at"])) >= horizon:
+                        routed.append((envelope, "presentation", owner_notices))
                 continue
             if (envelope.get("owner_followup") in ("resolution", "replacement") and env_id not in state.resolutions
                     and state.post_thread(str(envelope.get("ref"))) is not None):

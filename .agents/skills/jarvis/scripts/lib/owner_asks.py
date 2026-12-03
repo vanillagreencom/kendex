@@ -209,7 +209,7 @@ for common in ${seen[@]+"${seen[@]}"}; do
        | if $include_closes then
            .closes = (reduce ($inward | split("\n") | .[1:][] | select(length > 0) | fromjson
                               | select(.mail_class == "close")) as $close
-                            ({}; .[$close.re] = ($close | {id, replaced_by})))
+                            ({}; .[$close.re] = ($close | {id, replaced_by, by, answer_id})))
          else . end'
   ) >"$job.out" 2>"$job.err" &
   pids+=("$!")
@@ -661,11 +661,13 @@ class Sources:
         return next((self.shaped(local, record, True)
                      for record in self.mailboxes(local, [self.session.home])), None)
 
-    def home_threads(self, outward, *, include_skipped=False):
-        if include_skipped or any((row.get("presentation") or {}).get("thread_ts") for row in outward["rows"]):
+    def home_threads(self, outward, *, required=False):
+        if required or any((row.get("presentation") or {}).get("thread_ts") for row in outward["rows"]):
             try:
                 return self.caller("slack", "slack", ["listen", "--root", self.session.home, "--presentation-threads"])
             except Unavailable as error:
+                if required:
+                    raise
                 diagnostic(error, "owner-asks-presentation-threads")
         return {}
 
@@ -1059,7 +1061,10 @@ class Sources:
                 following = {key: row.get("replaced_by") for key, row in mailbox["closes"].items()}
                 successors = list(replacement_lineage(close["replaced_by"], following))
                 terminal = mailbox["asks"].get(successors[-1]) or {}
-                close = dict(close, successors=successors, terminal_closed=successors[-1] in mailbox["closes"],
+                terminal_close = mailbox["closes"].get(successors[-1])
+                close = dict(close, successors=successors, terminal_closed=terminal_close is not None,
+                             terminal_withdrawn=bool(terminal_close and terminal_close.get("by") == "explicit"
+                                                     and not terminal_close.get("answer_id")),
                              terminal_presentation=terminal.get("presentation") or {},
                              terminal_issue=((terminal.get("projection") or {}).get("binding") or {}).get("url"))
             resolved[notice] = (dict(presentation, route=route), ask, close)
@@ -1129,7 +1134,12 @@ class Sources:
                 route = (row.get("presentation") or {}).get("route")
                 if route and presentation_route_key(route) in successor_keys:
                     successor_rows.append(row)
-        observed = self.home_threads({"rows": open_rows + successor_rows}, include_skipped=bool(successor_rows))
+        read_error = None
+        try:
+            observed = self.home_threads({"rows": open_rows + successor_rows}, required=bool(successor_rows))
+        except Unavailable as error:
+            observed, read_error = {}, error
+            diagnostic(error, "owner-asks-presentation-threads")
         skipped_presentations = set(observed.get("skipped", ()))
         replacements, skipped = {}, set()
         for row in successor_rows:
@@ -1145,10 +1155,14 @@ class Sources:
                 continue
             if close:
                 routes = successors.get(key, [])
+                retained = any(route in replacements for route in routes)
+                if read_error is not None and retained:
+                    unconfirmed.append({"id": key, "cause": str(read_error)})
+                    continue
                 url = next((replacements[route] for route in routes if replacements.get(route)), None)
-                withdrawn = False
-                if routes and url is None and not any(route in replacements for route in routes):
-                    withdrawn = close["terminal_closed"] and routes[-1] in skipped
+                replacement_skipped = False
+                if routes and url is None and not retained:
+                    replacement_skipped = close["terminal_closed"] and routes[-1] in skipped
                     terminal = close["terminal_presentation"]
                     route = presentation["route"]
                     origin = route.get("origin") or [route["destination"], route["root"]]
@@ -1157,7 +1171,7 @@ class Sources:
                     if close["terminal_closed"] or other_presenter:
                         issue = close.get("terminal_issue")
                         url = issue if http(issue) else ""
-                follow_up(key, presentation_outcomes(ask, close, presentation, url, withdrawn=withdrawn))
+                follow_up(key, presentation_outcomes(ask, close, presentation, url, replacement_skipped=replacement_skipped))
                 continue
             binding = matching_thread(presentation, observed.get(key))
             original = ask.get("presentation") or {}
@@ -1279,15 +1293,22 @@ def replacement_lineage(ask, links):
         ask = links.get(ask)
 
 
-def presentation_outcomes(ask, close, presentation, replacement_url=None, *, withdrawn=False):
+def presentation_outcomes(ask, close, presentation, replacement_url=None, *, replacement_skipped=False):
     if close:
         if not close.get("replaced_by"):
             yield "resolution", close["id"], "This ask is complete."
-        elif withdrawn:
-            yield "replacement", close["id"], "This ask was replaced, then the new question was withdrawn."
         elif replacement_url is not None:
-            text = (f"This ask was replaced by [the new question]({replacement_url})." if replacement_url
-                    else "This ask was replaced by a newer question.")
+            withdrawn = replacement_skipped and close["terminal_withdrawn"]
+            if replacement_url:
+                text = f"This ask was replaced by [the new question]({replacement_url})."
+                if withdrawn:
+                    text += " The new question was withdrawn."
+            elif withdrawn:
+                text = "This ask was replaced, then the new question was withdrawn."
+            elif replacement_skipped:
+                text = "This ask was replaced by a newer question that closed before it was posted."
+            else:
+                text = "This ask was replaced by a newer question."
             yield "replacement", close["id"], text
         return
     clarification = ask.get("clarification") or {}

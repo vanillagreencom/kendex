@@ -369,15 +369,17 @@ def journal_exists(root: Path) -> bool:
 def read_journal(root: Path) -> State:
     state = State()
     path = root_dir(root) / JOURNAL
-    if not path.is_file():
+    try:
+        handle = path.open()
+    except FileNotFoundError:
         return state
-    with path.open() as handle:
+    with handle:
         for number, raw in enumerate(handle, 1):
             if not raw.strip():
                 continue
             try:
                 state.apply(json.loads(raw))
-            except (ValueError, KeyError, TypeError) as err:
+            except (ValueError, KeyError, TypeError, AttributeError) as err:
                 raise Refusal("journal-invalid", f"{path}:{number}") from err
     return state
 
@@ -411,8 +413,10 @@ def presentation_threads(root: Path) -> Dict:
     try:
         binding = read_binding(root)
         state = read_journal(root)
-    except (OSError, Refusal, ValueError):
-        return {}
+    except OSError as err:
+        raise Refusal("root-unreadable", str(err)) from err
+    except UnicodeError as err:
+        raise Refusal("journal-invalid", str(root_dir(root) / JOURNAL)) from err
     posts = {}
     skipped = sorted(env_id for env_id, reason in state.refused.items()
                      if reason == PRESENTATION_CLOSED_BEFORE_POST
