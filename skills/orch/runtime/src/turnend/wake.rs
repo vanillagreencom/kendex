@@ -87,8 +87,14 @@ pub(super) fn check(
         return held(turn, payload, Said::WakeUnarmed, start);
     };
     let running = if matches!(&wake, Wake::Home(_)) && harness == Some(Harness::Copilot) {
-        copilot_processes(HookWaiters::AttachedOrService)
-            .and_then(|lines| claim::running_in(pattern, lines))
+        copilot_processes(HookWaiters::AttachedOrService).and_then(|lines| {
+            // The home pattern searches the host's readable arguments, including
+            // standalone processes that may exit or hide argv during the scan.
+            let readable = lines
+                .into_iter()
+                .filter(|(_, line)| matches!(line, CommandLine::Arguments(_)));
+            claim::running_in(pattern, readable)
+        })
     } else {
         claim::running(pattern)
     };
