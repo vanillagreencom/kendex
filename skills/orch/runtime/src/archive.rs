@@ -442,9 +442,14 @@ pub struct CloseOut {
     pub removed: Vec<PathBuf>,
 }
 
+/// One receipt per item, kept beside its retained lock across no-op retries.
+pub(crate) fn close_out_receipt(record: &Path) -> PathBuf {
+    record.with_file_name("close-out.json")
+}
+
 /// An item's close-out, its explicit end: every entry [`lane_paths`] names
-/// leaves, whatever its age, but the record's lock file
-/// ([`without_record_locks`]); the archive holds them, the lane mailbox,
+/// leaves, whatever its age, except the receipt and the record's locks
+/// ([`without_record_locks`]). The archive holds the removed entries, the lane mailbox,
 /// which no close-out removes, and each `extra` path that stands, which the
 /// caller removes after. The archive's `records.json` declares each path
 /// it packs as `members`, role `state` for the item's record and `along`
@@ -621,6 +626,10 @@ fn lane_paths(paths: &Paths, item: &str) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the receipt is written under the held item lock by the operation removing its state"
+)]
 fn close_out_held(
     root: &ArchiveRoot,
     project: &Path,
@@ -631,11 +640,14 @@ fn close_out_held(
 ) -> Result<CloseOut> {
     let mut evidence = Vec::new();
     let mut targets = Vec::new();
-    let mut own = Vec::new();
+    let record = state::item_path(state_dir, item);
+    let receipt = close_out_receipt(&record);
     if stands(state_dir)? {
         let paths = Paths::of(&record::fleet_path(state_dir))?;
-        own.push(state::item_path(&paths.dir, item));
-        for path in without_record_locks(lane_paths(&paths, item)?, &own) {
+        for path in without_record_locks(lane_paths(&paths, item)?, std::slice::from_ref(&record)) {
+            if path == receipt {
+                continue;
+            }
             targets.push(path.clone());
             evidence.push(path);
         }
@@ -657,7 +669,7 @@ fn close_out_held(
         let members: Vec<Value> = evidence
             .iter()
             .map(|path| {
-                let role = if own.contains(path) { "state" } else { "along" };
+                let role = if *path == record { "state" } else { "along" };
                 serde_json::json!({"path": relative(path), "role": role})
             })
             .collect();
@@ -670,7 +682,24 @@ fn close_out_held(
             &evidence,
         )?
     };
-    if let Err(e) = remove(&targets) {
+    let state = targets.iter().position(|path| *path == record);
+    if let Some(index) = state {
+        targets.remove(index);
+    }
+    let removed = remove(&targets).and_then(|()| {
+        if state.is_some() {
+            // A reader requires the live state to be absent. Keep its unlink
+            // last so a crash always leaves either the state or its receipt.
+            record::replace_atomically(
+                &receipt,
+                &serde_json::json!({state::CLOSED_OUT_AT: agent_runtime::clock::iso_utc(now)}),
+            )?;
+            remove(std::slice::from_ref(&record))?;
+            targets.push(record);
+        }
+        Ok(())
+    });
+    if let Err(e) = removed {
         let kept = archive
             .as_ref()
             .map_or_else(|| "none".to_owned(), |a| a.display().to_string());
