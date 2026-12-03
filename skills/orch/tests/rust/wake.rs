@@ -33,7 +33,7 @@ use agent_runtime::process::Identity;
 use agent_runtime::settings::Roots;
 use orch_runtime::error::Error;
 use orch_runtime::mailbox::Mailbox;
-use orch_runtime::ops::wake::{WakeMark, WakeOutcome, WakeRecord};
+use orch_runtime::ops::wake::{WakeMark, WakeOutcome, WakeRecord, WakeTarget};
 use orch_runtime::schedule::Duty;
 use orch_runtime::settings::{self, Flags as SettingsFlags, Settings};
 use orch_runtime::watch::wake::{self, OVERSEER_TARGET, UNREAD_KIND};
@@ -920,9 +920,11 @@ fn plant_lost(fleet: &Fleet, target: &str, pane: &str, unread: &str, resume: Opt
     record.set(
         target,
         WakeMark {
-            pane: pane.to_owned(),
-            server: u64::from(fleet.server.pid),
-            server_start: Some(fleet.server.start),
+            target: WakeTarget::Tmux {
+                pane: pane.to_owned(),
+                server: u64::from(fleet.server.pid),
+                server_start: Some(fleet.server.start),
+            },
             unread: unread.to_owned(),
             turns_before: 0,
             line_digest: 0,
@@ -1076,9 +1078,11 @@ fn a_wake_whose_line_never_reached_the_pane_types_it_on_the_next_pass() {
     // The mark an earlier resume left: the refused paste restores it, so
     // the resume it carries is never typed again.
     let standing = WakeMark {
-        pane: pane.id.clone(),
-        server: u64::from(fleet.server.pid),
-        server_start: Some(fleet.server.start),
+        target: WakeTarget::Tmux {
+            pane: pane.id.clone(),
+            server: u64::from(fleet.server.pid),
+            server_start: Some(fleet.server.start),
+        },
         unread: "m-0".into(),
         turns_before: 0,
         line_digest: 0,
@@ -3814,9 +3818,11 @@ fn an_idle_overseer_with_watch_lines_past_its_last_follow_and_none_running_is_ty
         record.set(
             OVERSEER_TARGET,
             WakeMark {
-                pane: pane.id.clone(),
-                server: u64::from(fleet.server.pid),
-                server_start: Some(fleet.server.start),
+                target: WakeTarget::Tmux {
+                    pane: pane.id.clone(),
+                    server: u64::from(fleet.server.pid),
+                    server_start: Some(fleet.server.start),
+                },
                 unread: "m-1".into(),
                 turns_before: 0,
                 line_digest: 0,
@@ -4112,4 +4118,250 @@ fn a_running_watch_whose_agent_runtime_answers_setup_required_fails_the_step_and
         2,
         "asked once by the body alone and once by the run's first pass"
     );
+}
+
+#[test]
+fn herdr_wake_keeps_the_native_receipt_and_refuses_a_stale_binding_or_wrong_core() {
+    if !Command::new("hc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    struct Core {
+        root: tempfile::TempDir,
+    }
+
+    impl Core {
+        fn start() -> Self {
+            let core = Self {
+                root: tempfile::tempdir().unwrap(),
+            };
+            let root = core.root.path();
+            let guard = root.join(".local/bin/agent-terminal-shell");
+            let config = root.join("config/herdr-core");
+            std::fs::create_dir_all(guard.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&config).unwrap();
+            write_executable(&guard, "#!/bin/sh\nexec sleep 60\n");
+            std::fs::write(
+                config.join("config.toml"),
+                format!("shell = {}\n", json!([guard])),
+            )
+            .unwrap();
+            let out = core
+                .command("hc")
+                .args(["server", "start"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            core
+        }
+
+        fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+            let root = self.root.path();
+            let mut command = Command::new(program);
+            command
+                .env("HOME", root)
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .env("XDG_STATE_HOME", root.join("state"))
+                .env("XDG_RUNTIME_DIR", root)
+                .env("HC_SOCKET", root.join("hc.sock"))
+                .env_remove("HC_TERMINAL_ID")
+                .env_remove("HC_TERMINAL_SOCKET")
+                .env_remove("HC_SCOPE")
+                .env_remove("HC_SESSION");
+            command
+        }
+
+        fn json(&self, args: &[&str]) -> Value {
+            let out = self.command("hc").args(args).output().unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            serde_json::from_slice(&out.stdout).unwrap()
+        }
+    }
+
+    impl Drop for Core {
+        fn drop(&mut self) {
+            let _ = self.command("hc").args(["server", "stop"]).output();
+        }
+    }
+
+    let core = Core::start();
+    let second = Core::start();
+    let root = core.root.path();
+    let runtime = agent_runtime();
+    let selector = root.join("selected-socket");
+    std::fs::write(&selector, root.join("hc.sock").display().to_string()).unwrap();
+    let race = root.join("stale-on-paste");
+    let wrapper = root.join("runtime");
+    write_executable(
+        &wrapper,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+os.environ["HOME"] = {home:?}
+os.environ["XDG_CONFIG_HOME"] = {config:?}
+os.environ["XDG_STATE_HOME"] = {state:?}
+os.environ["XDG_RUNTIME_DIR"] = {home:?}
+with open({selector:?}) as file:
+    os.environ["HC_SOCKET"] = file.read()
+if "--line" in args and os.path.exists({race:?}):
+    path = args[args.index("--controller-record") + 1]
+    with open(path) as file:
+        record = json.load(file)
+    record["controller"]["session_id"] = "moved-on-paste"
+    with open(path, "w") as file:
+        json.dump(record, file)
+os.execv({runtime:?}, [{runtime:?}] + args)
+"#,
+            home = root,
+            config = root.join("config"),
+            state = root.join("state"),
+        ),
+    );
+    let fleet = Fleet::with_agent_runtime(&wrapper);
+    let cwd = fleet.cwd.to_str().unwrap();
+    let home = fleet.home.to_str().unwrap();
+    let program = fixtures().join("stub-turns/claude");
+    let terminal = core.json(&[
+        "run",
+        "--json",
+        "--bg",
+        "--cwd",
+        cwd,
+        "--",
+        "/usr/bin/env",
+        &format!("CLAUDE_CONFIG_DIR={home}"),
+        program.to_str().unwrap(),
+        "--session-id",
+        "lead-herdr",
+    ]);
+    let address = terminal["address"].as_str().unwrap();
+    let deadline = Instant::now() + secs(8);
+    while !fleet.session_file("lead-herdr").is_file() {
+        assert!(Instant::now() < deadline, "{terminal}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let adopted = core
+        .command(runtime)
+        .args([
+            "controller",
+            "adopt",
+            "--terminal",
+            address,
+            "--harness",
+            "claude",
+            "--cwd",
+            cwd,
+            "--home",
+            home,
+            "--session-id",
+            "lead-herdr",
+            "--record",
+        ])
+        .arg(fleet.fleet_file())
+        .output()
+        .unwrap();
+    assert!(adopted.status.success(), "{}", stderr(&adopted));
+    let initial = fleet.read_fleet();
+    let clock = FakeClock::new();
+    let baseline = unread(&[(OVERSEER_TARGET, "m-1")]);
+    let mut body = fleet.body();
+    let delivered = run_once(&mut body, &baseline, &clock).unwrap();
+    assert!(delivered.failed.is_none(), "{:?}", delivered.failed);
+    let mark = fleet.mark(OVERSEER_TARGET).expect("the durable wake mark");
+    let WakeTarget::Herdr { herdr } = &mark.target else {
+        panic!("{mark:?}")
+    };
+    assert_eq!(herdr.binding.terminal.address.as_str(), address);
+    assert_eq!(herdr.session_id, "lead-herdr");
+    assert_eq!(
+        mark.outcome,
+        Some(WakeOutcome::Delivered { turns_after: 1 })
+    );
+    assert_eq!(fleet.turns("lead-herdr").len(), 1);
+
+    // Restore the pre-answer mark from this run's accepted input.
+    let mut record: WakeRecord =
+        serde_json::from_slice(&std::fs::read(fleet.record_file()).unwrap()).unwrap();
+    record.set(
+        OVERSEER_TARGET,
+        WakeMark {
+            outcome: None,
+            ..mark.clone()
+        },
+    );
+    std::fs::write(fleet.record_file(), serde_json::to_vec(&record).unwrap()).unwrap();
+    run_once(&mut body, &baseline, &clock).unwrap();
+    assert_eq!(fleet.mark(OVERSEER_TARGET).unwrap().outcome, mark.outcome);
+    assert_eq!(fleet.turns("lead-herdr").len(), 1);
+
+    let baseline = unread(&[(OVERSEER_TARGET, "m-2")]);
+    std::fs::write(&race, "").unwrap();
+    let stale = run_once(&mut body, &baseline, &clock).unwrap();
+    assert!(stale.failed.is_none(), "{:?}", stale.failed);
+    assert_eq!(
+        fleet.read_fleet()["controller"]["session_id"],
+        "moved-on-paste"
+    );
+    assert_eq!(fleet.mark(OVERSEER_TARGET).unwrap().unread, "m-1");
+    assert_eq!(fleet.turns("lead-herdr").len(), 1);
+    std::fs::remove_file(race).unwrap();
+    fleet.write_fleet(&initial);
+
+    let neighbour = second.json(&[
+        "run",
+        "--json",
+        "--bg",
+        "--label",
+        "kendex.launch=1",
+        "--cwd",
+        cwd,
+        "--",
+        "/usr/bin/env",
+        &format!("CLAUDE_CONFIG_DIR={home}"),
+        program.to_str().unwrap(),
+        "--session-id",
+        "neighbour",
+    ]);
+    assert_eq!(neighbour["address"], address);
+    let deadline = Instant::now() + secs(8);
+    while !fleet.session_file("neighbour").is_file() {
+        assert!(Instant::now() < deadline, "{neighbour}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let neighbour = second.json(&["get", "--json", address]);
+    std::fs::write(
+        &selector,
+        second.root.path().join("hc.sock").display().to_string(),
+    )
+    .unwrap();
+    let wrong_core = run_once(&mut body, &baseline, &clock).unwrap();
+    assert!(wrong_core.failed.is_none(), "{:?}", wrong_core.failed);
+    assert_eq!(fleet.mark(OVERSEER_TARGET).unwrap().unread, "m-1");
+    assert_eq!(fleet.turns("lead-herdr").len(), 1);
+    assert!(fleet.turns("neighbour").is_empty());
+    assert_eq!(
+        second.json(&["get", "--json", address])["pid"],
+        neighbour["pid"]
+    );
+
+    std::fs::write(&selector, root.join("hc.sock").display().to_string()).unwrap();
+    claim_in(&fleet, &fleet.cwd);
+    let follower = follow_from(&fleet.cwd, "hc", "1");
+    assert!(pass(&mut body, &clock).is_empty());
+    assert_eq!(wake_record(&fleet).follow_start, Some(1));
+    drop(follower);
+    log_more(&fleet, 1);
+    assert!(pass(&mut body, &clock).is_empty());
+    let follow = fleet.mark(wake::FOLLOW_TARGET).unwrap();
+    assert_eq!(follow.target, mark.target);
+    assert_eq!(
+        follow.outcome,
+        Some(WakeOutcome::Delivered { turns_after: 2 })
+    );
+    assert!(pass(&mut body, &clock).is_empty());
+    assert_eq!(fleet.turns("lead-herdr").len(), 2);
 }

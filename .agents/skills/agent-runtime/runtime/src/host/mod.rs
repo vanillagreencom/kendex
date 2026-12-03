@@ -60,6 +60,24 @@ mod herdr {
         pub foreground: Identity,
     }
 
+    pub(crate) enum Retirement {
+        Standing,
+        ForegroundEnded,
+        OriginalEnded,
+        TerminalAbsent,
+    }
+
+    impl Retirement {
+        pub(crate) fn word(&self) -> &'static str {
+            match self {
+                Self::Standing => "foreground-live",
+                Self::ForegroundEnded => "foreground-ended",
+                Self::OriginalEnded => "original-ended",
+                Self::TerminalAbsent => "terminal-absent",
+            }
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(try_from = "String")]
     pub struct Address(String);
@@ -428,6 +446,55 @@ mod herdr {
                         "labels": { LAUNCH_LABEL: ADOPTED_VALUE }
                     }),
                 )?;
+                require_label(&self.require_foreground(rpc)?)
+            })
+        }
+
+        /// Read the recorded terminal relation on its own core. A surviving
+        /// original shell and a recovered program are both left in place.
+        pub(crate) fn retirement(&self) -> Result<Retirement> {
+            with_connection(Some(&self.terminal.core), |rpc, _| {
+                let detail = match self.terminal.detail_on(rpc) {
+                    Ok(detail) => Some(detail),
+                    Err(error) if error.key() == "hc-terminal-not-found" => None,
+                    Err(error) => return Err(error),
+                };
+                let gone = |identity: &Identity| match process::still_runs(identity) {
+                    Reading::Live(_) => Ok(false),
+                    Reading::Gone => Ok(true),
+                    Reading::Unreadable { cause } => {
+                        Err(Error::refused("hc-program-unreadable", &[("cause", cause)]))
+                    }
+                };
+                let program = detail
+                    .as_ref()
+                    .map(|detail| detail.program(self.original.pid));
+                if matches!(program, Some(Program::Unreadable)) {
+                    return Err(Error::refused("hc-program-unreadable", &[]));
+                }
+                if gone(&self.original)? {
+                    return Ok(if detail.is_some() {
+                        Retirement::OriginalEnded
+                    } else {
+                        Retirement::TerminalAbsent
+                    });
+                }
+                if !matches!(program, Some(Program::Live)) {
+                    return Err(Error::refused("hc-terminal-disposition-unproven", &[]));
+                }
+                if gone(&self.foreground)? {
+                    Ok(Retirement::ForegroundEnded)
+                } else {
+                    Ok(Retirement::Standing)
+                }
+            })
+        }
+
+        /// This is an acting proof. A port, label or pid in isolation gives
+        /// no permission to stop the original or a replacement foreground.
+        pub(crate) fn require_retirement_target(&self) -> Result<()> {
+            with_connection(Some(&self.terminal.core), |rpc, core| {
+                guarded_entry(rpc, &core)?;
                 require_label(&self.require_foreground(rpc)?)
             })
         }
@@ -976,6 +1043,7 @@ mod herdr {
 }
 
 pub(crate) use herdr::RECEIPT_ARG0 as HERDR_RECEIPT_ARG0;
+pub(crate) use herdr::Retirement as HerdrRetirement;
 pub use herdr::{
     Address as HerdrAddress, ControllerTerminal as HerdrController, Core as HerdrCore,
     Detail as HerdrDetail, Foreground as HerdrForeground, MANAGED_VAR as HERDR_MANAGED_VAR,

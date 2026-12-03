@@ -974,6 +974,10 @@ impl Operation<'_> {
     /// or group. Run first by every reconcile.
     pub fn read_standing(&mut self, overseer: Option<&Overseer>) -> Result<()> {
         self.read_standing_processes()?;
+        let terminals = self.obligations.herdr_terminals();
+        for binding in terminals {
+            let _ = self.read_herdr_retirement(&binding)?;
+        }
         let sockets = self.sockets(overseer);
         let panes: Vec<(Option<String>, u64, Option<u64>)> = self
             .obligations
@@ -992,6 +996,7 @@ impl Operation<'_> {
                 Obligation::Process(_)
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
                 | Obligation::JobUnit { .. }
@@ -1036,6 +1041,46 @@ impl Operation<'_> {
         self.read_standing_jobs()
     }
 
+    pub(crate) fn read_herdr_retirement(
+        &mut self,
+        binding: &host::HerdrController,
+    ) -> Result<std::result::Result<host::HerdrRetirement, &'static str>> {
+        let disposition = match binding.retirement() {
+            Ok(disposition) => disposition,
+            Err(error) => return Ok(Err(error.key())),
+        };
+        if !matches!(disposition, host::HerdrRetirement::Standing) {
+            self.discharge(Discharge::HerdrTerminal {
+                binding: binding.clone(),
+                disposition: disposition.word(),
+            })?;
+        }
+        Ok(Ok(disposition))
+    }
+
+    /// Recheck the exact adopted target immediately before the existing
+    /// identity stop. Address-level kill has no compare-pid precondition
+    /// and can hit the recovery program if the original ends in between.
+    pub(crate) fn stop_adopted_foreground(
+        &mut self,
+        binding: &host::HerdrController,
+        owns: &dyn Fn(&str) -> bool,
+    ) -> Result<std::result::Result<Stopped, &'static str>> {
+        let terminal = Obligation::HerdrTerminal {
+            binding: binding.clone(),
+        };
+        let Some(token) = self.standing_process(&binding.foreground) else {
+            return Ok(Err("hc-foreground-not-standing"));
+        };
+        if !self.obligations.stands(&terminal) {
+            return Ok(Err("hc-terminal-not-standing"));
+        }
+        if let Err(error) = binding.require_retirement_target() {
+            return Ok(Err(error.key()));
+        }
+        self.stop_process(token, owns).map(Ok)
+    }
+
     /// Read every standing `Process` and `Pid` obligation by its own key
     /// through the one identity reader, discharging each read gone.
     pub fn read_standing_processes(&mut self) -> Result<()> {
@@ -1052,6 +1097,7 @@ impl Operation<'_> {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
                 | Obligation::JobUnit { .. }

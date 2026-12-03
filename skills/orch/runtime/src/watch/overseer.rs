@@ -1470,6 +1470,14 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
         );
     }
     if let Some(overseer) = pass.fleet.overseer.as_ref() {
+        if overseer.extra.get("off").is_some_and(|off| !off.is_null()) {
+            return judged(
+                Verdict::Unwatched {
+                    cause: "controller-off",
+                },
+                None,
+            );
+        }
         let verdict = match overseer.herdr() {
             Ok(Some(binding)) => Some(match binding.live() {
                 Ok(true) => Verdict::Live,
@@ -1497,16 +1505,6 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             None,
         );
     };
-    // A controller stopped on purpose: its stop closed the window, and no
-    // death or owner's alert follows from it.
-    if record.raw.get("off").is_some_and(|off| !off.is_null()) {
-        return judged(
-            Verdict::Unwatched {
-                cause: "controller-off",
-            },
-            None,
-        );
-    }
     let key = record.pane_key();
     // Rows of a pane that is no longer the controller's go with it.
     for kind in ROWS {
