@@ -396,15 +396,51 @@ class OwnerUnanswered(MailWorld):
                     case.doCleanups()
 
     def test_a_progress_notice_leaves_a_request_listed(self):
-        """A progress notice on a request's ref is no answer; a final notice on it is."""
-        plain, self.env = self.env, self.clocked(-60)
+        plain, self.env = self.env, self.clocked(-30 * 60 * 60)
         text = "voice-request: caller=owner operation=op-1 conversation=conv-1 provenance=call"
         request = self.owner(text, "--directive", "--delivery-id", "C1:1.0")
-        self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        quiet = "old request with no reply"
+        self.owner(quiet, "--directive", "--delivery-id", "C2:1.0")
         self.env = plain
-        self.assertEqual(self.check(), [text])
+        before = datetime.datetime.fromtimestamp(self.base - 31 * 3600, datetime.timezone.utc)
+        self.assertEqual(self.check("--root", self.home, "--since", before.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                         [text, quiet])
+        self.assertEqual(self.check("--root", self.home), [])
+
+        self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        self.assertEqual(self.check("--root", self.home), [text])
+        since = datetime.datetime.fromtimestamp(self.base - 3600, datetime.timezone.utc)
+        self.assertEqual(self.check("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")), [text])
+        self.assertEqual(self.check("--root", self.home, "--older", "1801"), [])
+
         self.mail(self.home, "notice", "the answer", "--to", "owner", "--ref", request)
-        self.assertEqual(self.check(), [])
+        self.assertEqual(self.check("--root", self.home), [])
+
+    def test_closing_an_ask_clears_an_old_answer_with_progress(self):
+        plain, self.env = self.env, self.clocked(-30 * 60 * 60)
+        ask = self.mail(self.home, "ask", "question", "--to", "owner", "--options", "yes,no",
+                        "--recommend", "yes", "--effect", "none")
+        self.owner("yes", "--re", ask, "--delivery-id", "C1:1.0")
+        self.env = plain
+        self.mail(self.home, "notice", "acting on it", "--to", "owner", "--ref", ask, "--progress")
+        self.assertEqual(self.check("--root", self.home), ["yes"])
+        result = self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.check("--root", self.home), [])
+
+    def test_an_old_archive_can_cover_an_old_request_with_progress(self):
+        plain, self.env = self.env, self.clocked(-30 * 60 * 60)
+        request = self.owner("old request", "--directive", "--delivery-id", "C1:1.0")
+        self.env = plain
+        self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        self.assertEqual(self.check("--root", self.home), ["old request"])
+        archive = self.home / "state/archive"
+        archive.mkdir(parents=True)
+        at = datetime.datetime.fromtimestamp(self.base - 29 * 3600, datetime.timezone.utc)
+        minute = at.strftime("%Y-%m-%dT%H:%MZ")
+        (archive / "INDEX.md").write_text("- a.md dates=%s..%s\n" % (minute, minute))
+        (archive / "a.md").write_text(record("1", "Handled " + request, "no reply", at.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        self.assertEqual(self.check("--root", self.home), [])
 
 
 if __name__ == "__main__":

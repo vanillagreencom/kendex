@@ -186,15 +186,18 @@ def pairs(rows):
     return paired
 
 
-def unanswered(lane, over, logged, since, now, older):
-    """The open owner rows stamped at or after since and at least older seconds old at now.
+def unanswered(lane, over, handoff, explicit, since, now, older):
+    """Open owner rows at least older seconds old, with progress replies exempt from since.
 
     Coverage reads every row; the window applies before a pair collapses, so
     a file is hidden only behind a text that is listed.
     """
     owners = {row["id"]: row for row in lane if watch.owner_row(row)}
-    replies = [(row["ref"], thread_key(row, owners) if in_thread(row) else None, row.get("at", ""))
-               for row in over if row.get("ref") and not row.get("progress")]
+    final_replies, progress_replies = [], []
+    for row in over:
+        if row.get("ref"):
+            replies = progress_replies if row.get("progress") else final_replies
+            replies.append((row["ref"], thread_key(row, owners) if in_thread(row) else None, row.get("at", "")))
     closed = {row.get("re") for row in lane if row.get("mail_class") == "close"}
     paired = pairs(list(owners.values()))
     # A pair is one message: its ids cover together and it keys as its text.
@@ -207,35 +210,41 @@ def unanswered(lane, over, logged, since, now, older):
     for identity, text in paired.items():
         members[identity] = members[text["id"]]
 
-    def covered(row):
-        identities = members.get(row["id"], {row["id"]})
+    def reaches(row, identities, identity, at):
+        # Only a direct ref can cover a row in the same second or without a timestamp.
+        return identity == row["id"] or (identity in identities and at > row.get("at", ""))
+
+    def replied(row, identities, replies):
         key = thread_key(paired.get(row["id"], row), owners)
+        return any(reaches(row, identities, ref, at)
+                   or (key is not None and key == reply_key and at > row.get("at", ""))
+                   for ref, reply_key, at in replies)
 
-        def after(at):
-            # Stamps are whole seconds and the boxes and the handoff share no
-            # order, so a cover in the row's own second is not after it. A
-            # legacy entry carries no date, so it is never after.
-            return at > row.get("at", "")
+    def candidates():
+        for row in owners.values():
+            if row["mail_class"] == "resolution" and row.get("re") in closed:
+                continue
+            identities = members.get(row["id"], {row["id"]})
+            at = watch.instant(row["at"])
+            if now - at.timestamp() < older:
+                continue
+            if replied(row, identities, final_replies):
+                continue
+            if at >= since or replied(row, identities, progress_replies):
+                yield row, identities, at
 
-        def reaches(identity, at):
-            return identity == row["id"] or (identity in identities and after(at))
-
-        if row["mail_class"] == "resolution" and row.get("re") in closed:
-            return True
-        if any(reaches(ref, at) or (key is not None and key == reply_key and after(at))
-               for ref, reply_key, at in replies):
-            return True
+    def recorded(row, identities, logged):
         request = row["mail_class"] == "owner-note"
         return any(any(names(record.get("Operation", "") + "\n" + record.get("Decision", ""), identity)
-                       and reaches(identity, record.get("at", "")) for identity in identities)
+                       and reaches(row, identities, identity, record.get("at", "")) for identity in identities)
                    and (not request or "no reply" in record.get("Decision", "").lower())
                    for record in logged)
 
-    def eligible(row):
-        at = watch.instant(row["at"])
-        return at >= since and now - at.timestamp() >= older
-
-    open_rows = [row for row in owners.values() if not covered(row) and eligible(row)]
+    pending = list(candidates())
+    # An archive before since can still settle a message that a progress reply kept in scope.
+    oldest = min((at for _, _, at in pending), default=since)
+    logged = progress_records(handoff, explicit, min(oldest, since))
+    open_rows = [row for row, identities, _ in pending if not recorded(row, identities, logged)]
     listed = {row["id"] for row in open_rows}
     # A pair lists once, as its text, while the text waits.
     return [row for row in open_rows if row["id"] not in paired or paired[row["id"]]["id"] not in listed]
@@ -261,7 +270,8 @@ def main():
         "the handoff progress-log writes: an absolute path, or one relative to the home root; "
         "default %s, which may be missing" % DEFAULT_HANDOFF))
     parser.add_argument("--since", help=(
-        "only messages stamped at or after this UTC time, YYYY-MM-DDTHH:MM:SSZ; default %d hours ago"
+        "messages stamped at or after this UTC time, YYYY-MM-DDTHH:MM:SSZ; default %d hours ago. "
+        "Messages awaiting a final reply after a progress notice can be older."
         % (DEFAULT_WINDOW_SECS // 3600)))
     parser.add_argument("--older", default="0", help="only messages at least this many minutes old")
     args = parser.parse_args()
@@ -283,12 +293,12 @@ def main():
             raise Refusal("clock-unreadable", "date", str(error)) from error
         if since is None:
             since = datetime.datetime.fromtimestamp(now - DEFAULT_WINDOW_SECS, datetime.timezone.utc)
-        logged = progress_records(handoff_path(home, args.handoff or DEFAULT_HANDOFF), args.handoff is not None,
-                                  since)
+        handoff = handoff_path(home, args.handoff or DEFAULT_HANDOFF)
+        rows = unanswered(lane, over, handoff, args.handoff is not None, since, now, int(args.older) * 60)
     except Refusal as refusal:
         print("owner-unanswered: %s=%s\n%s" % refusal.args, file=sys.stderr)
         return 1
-    for row in unanswered(lane, over, logged, since, now, int(args.older) * 60):
+    for row in rows:
         print(json.dumps({"id": row["id"], "at": row["at"], "kind": row["kind"], "text": row.get("text", "")}))
     return 0
 
