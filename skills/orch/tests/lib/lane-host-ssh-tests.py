@@ -4717,5 +4717,28 @@ echo git-hook >> passed
         self.assertEqual((outside / "fixture").read_text(), "sibling fixture")
 
 
+def run_required_worker_fixture(required):
+    """Fail selected CI unless unittest reports success for the named fixture."""
+    class Result(unittest.TextTestResult):
+        required_passed = False
+
+        def addSuccess(self, test):
+            super().addSuccess(test)
+            if test == required:
+                self.required_passed = True
+
+    class Runner(unittest.TextTestRunner):
+        resultclass = Result
+
+    result = unittest.main(testRunner=Runner, exit=False).result
+    if not result.required_passed:
+        print(f"required worker namespace fixture did not pass: {required.id()}", file=sys.stderr)
+    raise SystemExit(not (result.wasSuccessful() and result.required_passed))
+
+
 if __name__ == "__main__":
+    if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/orch/tests/lane-host-ssh.sh":
+        run_required_worker_fixture(
+            SshHostTests("test_worker_workloads_enter_before_running_and_hide_sibling_authority")
+        )
     unittest.main()

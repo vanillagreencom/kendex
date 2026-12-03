@@ -1113,7 +1113,7 @@ jobs:
           echo "$version"
           [ "$version" = "hc $HC_VERSION" ] || { echo "hc: version=unexpected got=$version want=$HC_VERSION" >&2; exit 1; }
 
-      - name: Prepare worker namespace fixture evidence
+      - name: Require worker namespace fixtures
         if: github.event_name == 'merge_group' && runner.os == 'Linux' && (matrix.shard == 'orch-state' || matrix.shard == 'jarvis')
         run: |
           case "$RUN_ALL_SHARD" in
@@ -1128,8 +1128,7 @@ jobs:
           if [ "$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null || true)" != installed ]; then
             export APT_ARCHIVES_DIR="$RUNNER_TEMP/worker-bwrap-archives"
             mkdir -p "$APT_ARCHIVES_DIR"
-            # The selected suite reports skips while the queue pilot gathers evidence.
-            tools/apt-install bubblewrap || echo '::warning title=Worker namespace evidence::Bubblewrap installation failed. Read the fixture results in the selected suite.'
+            tools/apt-install bubblewrap
           fi
 
       # ---- shards: orch-state, orch-rest ---------------------------------
