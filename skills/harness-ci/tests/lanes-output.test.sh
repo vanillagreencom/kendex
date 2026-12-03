@@ -130,9 +130,11 @@ done <<<"$(printf '%s' "$PATH" | tr ':' '\n')"
 # reader still sees the same committed range and all of its paths.
 mkdir -p "$SANDBOX/unreadable-inventory"
 real_git="$(command -v git)"
+unreadable_inventory_blob="$(git -C "$repo" rev-parse --verify "$base_default:.kendex-generated.json")"
 cat >"$SANDBOX/unreadable-inventory/git" <<'STUB'
 #!/usr/bin/env bash
-if [ "${5:-}" = show ] && [ "${6:-}" = "$UNREADABLE_INVENTORY:.kendex-generated.json" ]; then
+if [ "${1:-}" = -C ] && [ "${3:-}" = cat-file ] && [ "${4:-}" = blob ] &&
+  [ "${5:-}" = "$UNREADABLE_INVENTORY_BLOB" ]; then
   exit 1
 fi
 exec "$REAL_GIT" "$@"
@@ -147,9 +149,9 @@ rows=0
 while IFS='|' read -r name mixed_base markdown classifier_path mirror_missing expected_cause; do
   rows=$((rows + 1))
   write_row "$name" "$mixed_base" "$markdown $rendered_skill" 3
-  PATH="$classifier_path" MIRROR_MISSING="$mirror_missing" UNREADABLE_INVENTORY="$mixed_base" REAL_GIT="$real_git" \
+  PATH="$classifier_path" MIRROR_MISSING="$mirror_missing" UNREADABLE_INVENTORY_BLOB="$unreadable_inventory_blob" REAL_GIT="$real_git" \
     run_action merge_group "$mixed_base" "$SANDBOX/default" true
-  PATH="$classifier_path" MIRROR_MISSING="$mirror_missing" UNREADABLE_INVENTORY="$mixed_base" REAL_GIT="$real_git" \
+  PATH="$classifier_path" MIRROR_MISSING="$mirror_missing" UNREADABLE_INVENTORY_BLOB="$unreadable_inventory_blob" REAL_GIT="$real_git" \
     run_local "$CHANGE_CLASS" merge_group "$mixed_base" "$SANDBOX/default" true
   assert_eq "$name: class and docs membership" $'change_class=standard\ndocs_only=true' \
     "$(sed -n '/^change_class=/p; /^docs_only=/p' "$SANDBOX/action-output")"

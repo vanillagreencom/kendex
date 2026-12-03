@@ -7138,9 +7138,10 @@ fn a_crash_between_the_watch_launch_and_its_record_read_launches_no_second_watch
     assert_eq!(intent["outcome"], "not-started", "{intent}");
     let watch = standing_job_pid(&runner);
     assert!(live(watch), "the job the start recorded runs on: {intent}");
+    let crashed_start = start_of(watch);
     let record = std::fs::read_to_string(runner.state_dir().join("oversee-watch.runner")).unwrap();
     assert!(
-        record.contains(&format!("pid={watch}\nstart={}\n", start_of(watch))),
+        record.contains(&format!("pid={watch}\nstart={crashed_start}\n")),
         "the record names the job the set names: {record}"
     );
     assert_eq!(launches(&log), 1, "the crashed start's own launch");
@@ -7177,15 +7178,50 @@ fn a_crash_between_the_watch_launch_and_its_record_read_launches_no_second_watch
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(launches(&log), 2, "one more launch, for the job read gone");
     let intent = runner.fleet()["intents"][0].clone();
-    assert_eq!(discharged_by(&intent, "job-exited").len(), 1, "{intent}");
-    assert_eq!(discharged_by(&intent, "watch-claimed").len(), 1, "{intent}");
+    assert_eq!(
+        discharged_by(&intent, "job-exited"),
+        [json!({"kind": "job-group", "pid": watch, "start": crashed_start})],
+        "{intent}"
+    );
     assert_eq!(
         intent["notice"]["key"], "watch-unclaimed",
         "one notice per intent: {intent}"
     );
     let overseer = runner.fleet()["controller"].clone();
-    assert_eq!(overseer["watch"]["runner"], "setsid", "{overseer}");
+    let paths = orch_runtime::watch::claim::Paths::of(&state).unwrap();
+    let claim = orch_runtime::watch::claim::read(&paths)
+        .unwrap()
+        .expect("the replacement watch claimed the fleet state");
+    let record = std::fs::read_to_string(runner.state_dir().join("oversee-watch.runner")).unwrap();
     stop_live_watch(&runner, &state);
+    let start = claim
+        .start
+        .expect("the replacement claim records its start");
+    assert_ne!((claim.pid, &start), (watch, &crashed_start));
+    assert!(
+        record.starts_with(&format!(
+            "runner=setsid\npid={}\nstart={start}\n",
+            claim.pid
+        )),
+        "the launcher recorded the replacement claim's identity: {record}"
+    );
+    assert_eq!(
+        discharged_by(&intent, "watch-claimed"),
+        [json!({"kind": "job-group", "pid": claim.pid, "start": start})],
+        "{intent}"
+    );
+    // The watch's startup reconcile can publish after the launch obligation
+    // has been discharged. Both publishers report the replacement identity.
+    let recorded_watch = &overseer["watch"];
+    assert!(
+        matches!(
+            recorded_watch["runner"].as_str(),
+            Some("setsid" | "claimed")
+        ),
+        "{overseer}"
+    );
+    assert_eq!(recorded_watch["pid"], claim.pid, "{overseer}");
+    assert_eq!(recorded_watch["start"], start, "{overseer}");
 }
 
 /// The orch package's `scripts/` directory beside these tests.
