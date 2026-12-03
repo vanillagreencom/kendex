@@ -53,7 +53,7 @@ case "$query" in
   jq -cj --argjson team '{"id":"3f6b2a1e-8c4d-4e7a-9b05-6d2c1f8e4a73","key":"ENX","name":"ENG"}' \
     '{data: {issue: (.issue + {team: $team})}}' "$FIXTURE_DIR/label-team-issue.json"
   ;;
-*"workflowStates(filter:"*) printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-in-progress"}]}}}' ;;
+*"workflowStates(filter:"*) printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-in-progress","type":"backlog"}]}}}' ;;
 *"issues(filter:"*) printf '%s' '{"data":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}' ;;
 *"projects(filter:"*) printf '%s' '{"data":{"projects":{"pageInfo":{"hasNextPage":false,"endCursor":null},"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}' ;;
 *"issueLabels(filter:"*) printf '%s' '{"data":{"issueLabels":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}' ;;

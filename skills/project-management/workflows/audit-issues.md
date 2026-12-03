@@ -222,7 +222,9 @@ Tracker: [TRACKER] [OWNER/REPO]
    4. If neither holds, halt and request a TPM rerun with inline JSON.
    5. Read the resulting file.
 
-3. **Enforce the hierarchy contract** (issue mode with a `hierarchy_contract`; skip otherwise).
+3. **Validate Triage returns.** For `source: "triage"`, use the exact input coverage rule in [audit-output.md § Issue Mode](../schemas/audit-output.md#issue-mode). Refuse an incomplete result, another issue's row, or an acceptance missing the required fields before any write.
+
+4. **Enforce the hierarchy contract** (issue mode with a `hierarchy_contract`; skip otherwise).
    - Every item whose `index` is in `hierarchy_contract.child_indexes` must have `action: "create"`, `hierarchy.action: "make_child"`, `hierarchy.parent` equal to the contract parent (or `null`, which § 7.2 resolves), and a recommended project matching the contract parent's.
    - Any covered item downgraded to `skip`/`expand`/`update`/`combine`/`cancel`, left at `hierarchy.action: none`, or parented elsewhere makes the output non-compliant.
    - Do NOT present or execute a non-compliant output. Halt and request a TPM rerun citing tpm-audit.md § 7.0, listing the violating items.
@@ -283,7 +285,7 @@ In GitHub mode the Project column is `—` and hierarchy/relations render as the
 
 The accepted creation set contains every bar-passing proposed creation in § 5, including architecture gaps. Cancel covers issue-mode `cancel`, `supersede`, `combine` and `supersedes[]`, plus project/team `obsolete[]`, `duplicates[]` and `combine[]` as defined in [audit-output.md](../schemas/audit-output.md).
 
-**Triage.** Authorize each bar-passing acceptance and its field updates. Apply the owner-ask holds from the orch skill's `references/oversee-events.md` § `triage` first. Under `auto`, authorize the remaining duplicate or below-bar declines. Under `ask`, put only those declines in the Cancel selection below. Proceed to § 7 with the acceptances even when the session cannot ask about declines. Close a duplicate only after verifying its target as an active kept item or a verified acceptance in this batch.
+**Triage.** Apply the orch skill's `references/oversee-events.md` § `triage` gate. Authorize bar-passing acceptances and field writes immediately, except for outside contributions awaiting their owner decision. Under `auto`, authorize unprotected duplicate and below-bar declines. Under `ask`, carry declines to the same owner batch as any protected declines. A mirror uses its contribution ask. Reconciled explicit `keep` or `take-over` selects acceptance using the original row's acceptance fields. Reconciled explicit `decline` selects decline for the named row. Bind each authorization to the durable decision before execution. Proceed to § 7.2 and skip the generic Auto, Ask, multi-select and follow-up steps below.
 
 **Auto.**
 
@@ -332,7 +334,8 @@ Everything in the § 5 corrections block — priorities, labels, relations, hier
 **Hard precondition: § 6 authorization obtained in the primary session.**
 
 - Creations and cancellations execute only against its resolved `auto` policy or its `ask` approvals, including a validated carried approval (`approved_at_plan_gate`).
-- If § 6 did not run, § 7 MUST NOT execute: stop and return to the primary session.
+- If § 6 did not run, § 7 MUST NOT execute: stop and return to the primary session. A resumed Triage disposition consumes the same § 6 authorization recovered from the orch Triage decision.
+- For Triage, skip ordinary artifact publication, corrections, research references and cancellation follow-ups. Take only label preflight where accepting, the existing-entry route in § 7.2, and § 7.5 verification. The fleet decision keeps replay evidence.
 
 Apply [publish-artifacts.md](publish-artifacts.md) to each issue this section creates or updates.
 
@@ -346,7 +349,7 @@ Apply [publish-artifacts.md](publish-artifacts.md) to each issue this section cr
 Before any mutation that creates an issue or changes labels:
 
 1. Build the intended operation per finding:
-   - `create` and gap issues take the full `create_fields.labels[]`.
+   - `create` and gap issues take the full `create_fields.labels[]`. An authorized Triage acceptance takes the same fields even when the recommendation was `skip`.
    - `agent_mismatch` is `replace_category` on `agent`.
    - `label_cooccurrence` is `add`.
    - A `label_updates[]` entry carries its own mode and category.
@@ -407,17 +410,18 @@ Order per issue: relations first, then priority and labels, then project/state, 
 | cancel | workflow-actions § State Transitions: disposition descendants before commenting and canceling the parent |
 | skip, valid | No action except the existing Triage entries below |
 
-**Existing Triage entries.** Match the result to the input identifier and confirm the item is still in Triage before executing it.
+**Existing Triage entries.** Take only the effective action authorized by § 6, using the bound UUID, original row and expected effects in the orch Triage decision. A replay starts here even if the issue has left Triage. An absent, unread or different UUID or a state outside the recorded transition leaves the decision unresolved for the overseer.
 
-- For `create`, use the validated final label set, the project and priority in the row, and one update.
+- **Accept.** Before writing, run § 7.0 and record the final labels, project, priority, Backlog state, and the § 7.2.1 destination and sort order if Todo is owed. Where Routing returns `project_needed`, record the missing project in the report, leave its live project field, and record Backlog as the destination. If the TPM supplied a missing Location for an ordinary mirror, confirm the bound fleet-authored `Triage contract:` comment as the triage handler specifies. A contribution take-over uses its approved brief for Location.
+- If the live issue is still in Triage, apply the bound fields and Backlog in one update:
 
   ```bash
-  .agents/skills/linear/scripts/linear.sh issues update [ID] --state Backlog --project "[PROJECT_ID]" --labels "[VALIDATED_FINAL_LABELS]" --priority [PRIORITY]
+  .agents/skills/linear/scripts/linear.sh issues update [ID] --state "[BACKLOG_STATE]" --project "[PROJECT_ID]" --labels "[VALIDATED_FINAL_LABELS]" --priority [PRIORITY]
   ```
 
-  Apply § 7.2.1 to the same identifier. If Routing yields `project_needed`, report the missing project, omit `--project` and keep the existing item in Backlog.
-- For an authorized `skip`, write the reason to a file, naming the kept issue for a duplicate. Post it with `linear.sh comments create [ID] --body-file [FILE]`, then use `linear.sh issues update [ID] --state Canceled`. Reuse the confirmed reason comment on retry. A failed comment stops the cancellation.
-- Confirm each effect through § 7.5 before recording it in the report or handing off a verified result to the triage handler. Apply no creation, changes to the comparison set, or other effects from a Triage row.
+  Omit `--project` for `project_needed`. If the issue is already in Backlog, first verify the saved fields and resume only the recorded Todo positioning if owed. If it is already in the intended Todo state, verify the saved effects without rewriting it. A mismatch after it left Triage waits for reconciliation. A failed or unread write remains pending through the heartbeat resume route.
+- **Decline.** Check the kept item's live identity and state if this is a duplicate. Post the recorded reason using `linear.sh comments create [ID] --body-file [FILE]`, then set Canceled. Bind the comment to this decision by its author ID and a unique marker. On replay, complete the cancellation only if the reason comment is confirmed and the issue still stands in Triage. If Canceled already stands, verify both effects.
+- Apply § 7.5. Return the verified effects or name each outstanding operation. Never file a new issue or write the comparison set from a Triage disposition.
 
 A Linear create:
 
@@ -501,11 +505,13 @@ In the `**Supersession**:` line:
 
 **Linear only.** With `TRACKER=github`, record `positioning: n/a (github)` in § 8 and skip.
 
-Once every create has landed and its relations and parent are attached, never per create, position each created or accepted issue in Todo unless any of these hold:
+Plan the intended Triage position before the first mutation in § 7.2 and save it in the decision. Resolve the team's live backlog and unstarted workflow roles. For other creates, position once every create has landed and its relations and parent are attached. In either case, Todo applies unless any of these hold:
 
 - The project state is not `started`.
 - The issue's `blocked_by_open` names an issue in another project (linear references/writes.md § Blocked Label vs Issue Relations).
 - It is P4 with no blocking relations.
+
+For a Triage acceptance, substitute the saved unstarted state name for `Todo` below.
 
 ```bash
 .agents/skills/linear/scripts/linear.sh graphql --query 'query { project(id: "[PROJECT_ID]") { state } }' | jq -r '.project.state'
@@ -575,7 +581,7 @@ GitHub, per issue:
 gh issue view [N] --repo [OWNER/REPO] --json number,title,body,labels,state,url
 ```
 
-For a Triage decline, also re-read the reason comment via `linear.sh comments list [ID] --format=safe`. Report a read failure or mismatch in § 8. Count only verified acceptances and declines, and confirm a pending owner ask live before the overseer records a hold.
+For Triage compare the live UUID, destination state, project, complete label set and priority against the bound acceptance. When Todo was owed, also confirm its saved sort order. For a decline, confirm Canceled and re-read the exact bound reason comment with `linear.sh comments list [ID] --format=safe`. Report failed or mismatched reads in § 8 and keep the durable decision pending. Count only outcomes verified here.
 
 ---
 

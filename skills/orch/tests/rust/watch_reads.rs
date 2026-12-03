@@ -773,6 +773,7 @@ fn triage_reads_the_state_without_a_floor_and_skips_only_held_items() {
         .filter(|call| call.contains(" --select triage "))
         .collect::<Vec<_>>();
     assert_eq!(triage.len(), 1, "{calls:?}");
+    assert!(triage[0].contains(" --team kendex "), "{calls:?}");
     assert!(
         triage[0].contains(" --state Triage --select triage --max"),
         "{calls:?}"
@@ -5993,6 +5994,22 @@ fn a_queued_join_checks_the_holders_tier_without_writing() {
     world.write_fleet(&fleet);
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
+        ["launch-queue KEN-Q verdict=ready"]
+    );
+
+    // A synced issue edit cannot add the holder's paths to an approved take-over.
+    fleet["lanes"][0]["tier"] = json!("micro");
+    fleet["triage_decisions"]["KEN-Q"] = json!({
+        "uuid": "uuid-KEN-Q", "phase": "verified",
+        "launch": {"kind": "approved", "repo": "owner/repo", "number": 42,
+            "ask": "ask-1", "answer": "answer-1", "body": "**Location**: `docs/approved.md`"}
+    });
+    world.write_fleet(&fleet);
+    world.linear_replies.get_mut("issues get").unwrap()["body"]["description"] =
+        json!("**Location**: `src/a.sh`, `.github/workflows/ci.yml`");
+    world.store();
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1480),
         ["launch-queue KEN-Q verdict=ready"]
     );
 }

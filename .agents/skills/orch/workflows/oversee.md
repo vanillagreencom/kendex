@@ -26,7 +26,7 @@ Once per session, take the first surface that applies:
 
 Only a tmux lane is confined. Item work in a harness's managed session, or in the overseer's own session, runs with the operator's reach.
 
-On every surface the watch reports a lane's questions as `lane-question` and new tracker items as `triage`. Off the tmux surface, read session banners through the harness's session tooling.
+On every surface the watch reports a lane's questions as `lane-question` and unheld items in Linear Triage on every successful tracker pass. Handle their `triage` events through [oversee-events.md § triage](../references/oversee-events.md#triage). Off the tmux surface, read session banners through the harness's session tooling.
 
 ### Controller start and adoption
 

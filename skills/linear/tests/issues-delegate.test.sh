@@ -81,7 +81,7 @@ case "$query" in
 *"issue(id:"*)
   printf '{"data":{"issue":%s}}___HTTP_CODE___200' "$issue"
   ;;
-*"query GetState("*)
+*"query GetState("*|*"query GetBacklogState("*)
   printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-backlog","type":"backlog"}]}}}___HTTP_CODE___200'
   ;;
 *"issueCreate(input:"*)

@@ -21,7 +21,7 @@ Set `[TIER]` to `standard` unless the caller supplied it.
 
    Resolve `TRACKER` per [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution). `[WORKTREE_PATH]` is what `git-context repo-root .` prints.
 
-3. **Resume from a handoff.** Run [start.md](start.md) § 0 for `[ISSUE_ID]`: its `handoff-standing` read, its stop-and-report rule and its `handoff-resume` stamp.
+3. **Resume from a handoff.** First establish any [approved Triage work brief](start.md#approved-triage-work-brief). Run [start.md](start.md) § 0 for `[ISSUE_ID]`: its `handoff-standing` read, its stop-and-report rule and its `handoff-resume` stamp.
 
    - `none` → step 4.
    - A stamped record on [start.md § 0](start.md#0-resume-from-a-handoff)'s merge close-out route takes that continuation directly.

@@ -60,6 +60,10 @@ while IFS='|' read -r label args want check; do
     else
         assert_jq "$label: filter" "$(cat "$TMP_ROOT/calls")" ".variables.filter | $check"
     fi
+    if [[ "$label" == "sync inventory" ]]; then
+        assert_jq "$label: include archived issues and their GitHub links" "$(cat "$TMP_ROOT/calls")" \
+          '.variables.includeArchived == true and (.query | contains("syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number }"))'
+    fi
 done <<'ROWS'
 email assignee|--assignee Owner@Example.com|0|.assignee == {email: {eqIgnoreCase: "Owner@Example.com"}}
 UTC scan floor|--created-since 2026-08-15T09:00:00Z|0|.createdAt == {gte: "2026-08-15T09:00:00Z"}
@@ -70,6 +74,7 @@ UTC cancellation floor|--canceled-since 2026-08-15T09:00:00Z|0|. == {canceledAt:
 invalid completion floor|--completed-since 2026-08-15|1|none
 offset scan floor|--created-since 2026-08-15T09:00:00+00:00|1|none
 all projects|--all-projects --state Todo|0|has("project") | not
+sync inventory|--all-projects --include-archived --format=raw|0|. == {}
 no project|--no-project|0|.project == {null: true}
 one label|--label bug|0|.labels == {name: {eq: "bug"}}
 two labels by --labels|--labels bug,skills|0|.and == [{labels: {name: {eq: "bug"}}}, {labels: {name: {eq: "skills"}}}]

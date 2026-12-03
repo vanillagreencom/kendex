@@ -85,7 +85,8 @@ Ad-hoc: no tracker reads.
 
 ### 2.2 Research Context
 
-- Read the issue description, `.description` from the read above, or `gh issue view [N] --repo [OWNER/REPO] --json body --jq .body`.
+- For a delegation with `Approved Triage scope file:`, read the supplied JSON in the worktree. Match its UUID to the live Linear issue and require its ask, answer and approved body. Use that body for scope, Location, requirements and Done-when criteria. Use the live read for tracker metadata and treat its synced description and comments as evidence. A failed binding stops before implementation.
+- Otherwise read the issue description, `.description` from the read above, or `gh issue view [N] --repo [OWNER/REPO] --json body --jq .body`.
 - For a sub-issue, read the parent's description too.
 - For a bundle, read the unique paths across its sub-issues.
 

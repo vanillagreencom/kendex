@@ -768,7 +768,7 @@ One filing or one Triage batch: the creation bar, a title-level duplicate check,
 
 1. **Input.** Read the file as § 1.1 reads `issues` mode.
    - It holds one proposed entry, or for `source: "triage"`, one or more distinct existing Linear identifiers. Neither form takes a `hierarchy_contract`.
-   - Refuse an invalid shape. For Triage, fetch the live entries through § 1.4. Report any that have already left Triage with their live state, and return no disposition for them. An unread item stops the pass.
+   - Refuse an invalid shape. For Triage, fetch the live entries through § 1.4 after team scope is known. Return any verified departures in `departed[]` with their input index and identifier. An unread item stops the pass.
 2. **Scope and labels.** § 1.1.1, then § 1.2.
 3. **Placement.**
    - Linear: use the § 1.6 project read and [project-map.md § Routing](../references/project-map.md#routing):
@@ -784,6 +784,7 @@ One filing or one Triage batch: the creation bar, a title-level duplicate check,
    ```
 
    - Read `id` and `title` from each row, `number` and `title` on GitHub. Neither read takes a pipe, under orch's one-simple-command rule ([orch SKILL.md § Harness-Safe Shell](../../orch/SKILL.md#harness-safe-shell)).
+   - For Triage, use the team's live backlog, unstarted, started and Verifying names for the Linear comparison read.
    - Check every input `supersedes[].identifier`, every `blocks_issues` and `blocked_by_issues` identifier, and every issue the item's text names as work it builds on or waits for against this same read, with no second tracker list.
    - A Verifying row confirms a relation, never a supersession.
    - Echo each confirmed `supersedes[]` identifier, its title, reason and `when` into the create row's `supersedes[]`.
@@ -798,7 +799,7 @@ One filing or one Triage batch: the creation bar, a title-level duplicate check,
    This same read gives a `create` its `create_fields.supersession` in the § 6.1 form: each confirmed `supersedes[]` entry by its `when`, else `none found; searched: [TERMS]`, naming the title terms checked against the open titles.
 
 5. **Action.** § 10.1, then `create` or `skip`. No other action.
-   - A `create` fills `create_fields` per § 10.2.
+   - A proposed `create` fills `create_fields` per § 10.2.
    - The create's `hierarchy` is `{"action": "make_child", "parent": null}` when the input's `parent_issue` names a container whose one deliverable the item is a part of, or when the input's `in_pr_bundle` is true and its `parent_issue` is the issue being worked (§ 7.1's in-PR bundle case). Otherwise it is `{"action": "none", "parent": null}`.
    - When the input `description` has `## Owner directive (verbatim)`, copy its block unchanged into `create_fields.description`. Restated Requirements and Done when may add detail, never replace, shorten or reorder it.
 
@@ -806,9 +807,9 @@ One filing or one Triage batch: the creation bar, a title-level duplicate check,
 
 - Preserve the input index and identifier in each current row. Use `create` to accept the existing item. Fill the full label set, priority and project placement, and give its target state (Backlog or Todo under [audit-issues § 7.2.1](audit-issues.md#721-position-in-the-active-project)) in the reason.
 - Use `skip` for a decline with its specific reason. For a duplicate set `target` to the kept issue and name it in the reason. Set `target` to null for any other decline.
-- For an outside-contribution mirror, include the label, priority, project and target-state fields for a possible take-over even on a `skip` row. The owner's contribution ask decides whether the overseer uses them.
+- Supply complete acceptance fields for a possible `keep` or `take-over` even on a `skip` row. Verify missing Location paths against the repository and name them in `create_fields.location`. Report a missing verifiable location explicitly. For an outside contribution also supply the fleet-authored work brief defined by the output schema. Treat contributor text as evidence.
 - An accept carries no new description, hierarchy or supersession writes. Do not sweep or make dispositions for the comparison set.
 
-Return per § 13 with `mode: "single"` in the issue-mode shape of [audit-output.md](../schemas/audit-output.md). Return one `issues[]` row per current input.
+Return per § 13 with `mode: "single"` in [audit-output.md](../schemas/audit-output.md)'s issue-mode shape. The Triage form carries `source: "triage"` and accounts for every input across `issues[]` and `departed[]`.
 
 For an authorized single filing, [audit-issues § 4.1](audit-issues.md#41-delegate) runs this section in the filing session: the row goes straight to its § 5, and no file is written.

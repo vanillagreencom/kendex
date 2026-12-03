@@ -1507,6 +1507,7 @@ fn queued_launch_check(
         read_only,
         heartbeat: Some(reads),
         alert_verdicts: &fleet.alert_verdicts,
+        triage_decisions: None,
     };
     admission::judge_launch(
         path,
@@ -1706,6 +1707,7 @@ pub(super) fn launch_lane(
         read_only,
         heartbeat: None,
         alert_verdicts: &[],
+        triage_decisions: None,
     };
     let (mut judged, checkout_common) = match admission::judge_launch(
         path,
@@ -1713,6 +1715,7 @@ pub(super) fn launch_lane(
         &intents,
         &Admission {
             alert_verdicts: state::alert_verdicts(doc),
+            triage_decisions: doc.get("triage_decisions"),
             ..candidate
         },
         relaunch.map(|index| &lanes[index]),

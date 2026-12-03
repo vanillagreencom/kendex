@@ -34,6 +34,7 @@ case "$query" in
   name="$(jq -r '.variables.name' <<<"$payload")"
   case "$name" in
     Backlog) node='{"id":"state-backlog","type":"backlog"}' ;;
+    Intake) node='{"id":"state-intake","type":"backlog"}' ;;
     Todo) node='{"id":"state-todo","type":"unstarted"}' ;;
     *) exit 65 ;;
   esac
@@ -67,6 +68,12 @@ assert_eq "create --format=ids exits zero" "$ids_rc" 0
 assert_eq "create --format=ids prints exactly the identifier" "$ids_out" "PROJ-1"
 assert_jq "create without --state sends the Backlog state ID" \
   "$(cat "$TMP_ROOT/create-input.json")" '.stateId == "state-backlog"'
+
+renamed_rc=0
+renamed_out="$(LINEAR_STATE_BACKLOG=Intake run_create --title "New task" --team Claude --format=ids 2>&1)" || renamed_rc=$?
+assert_eq "create with a renamed backlog role returns the identifier" "$renamed_rc:$renamed_out" "0:PROJ-1"
+assert_jq "create without --state uses the configured backlog role" \
+  "$(cat "$TMP_ROOT/create-input.json")" '.stateId == "state-intake"'
 
 todo_rc=0
 todo_out="$(run_create --title "New task" --team Claude --state Todo --format=ids 2>&1)" || todo_rc=$?

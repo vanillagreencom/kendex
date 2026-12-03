@@ -58,7 +58,7 @@ case "$query" in
   ref="$(jq -r '.variables.id' <<<"$payload")"
   jq -cn --arg ref "$ref" '{data:{issue:{id:($ref + "-uuid"),identifier:$ref,description:null,state:{name:"Todo",type:"unstarted"},team:(if $ref == "CC-2" then null else (if ($ref | startswith("HT-")) or $ref == "CC-3" then {id:"ht-team",key:"HT"} else {id:"cc-team",key:"CC"} end) end),project:null}}}'
   ;;
-*"query GetState("*)
+*"query GetState("*|*"query GetBacklogState("*)
   printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-backlog","type":"backlog"}]}}}___HTTP_CODE___200'
   ;;
 *"issueCreate(input:"*)

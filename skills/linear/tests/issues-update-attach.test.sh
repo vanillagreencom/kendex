@@ -63,7 +63,7 @@ printf '%s\n' "$payload" >>"${CURL_LOG:?}"
 query="$(jq -r '.query' <<<"$payload")"
 
 case "$query" in
-*"query GetState("*)
+*"query GetState("*|*"query GetBacklogState("*)
   printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-backlog","type":"backlog"}]}}}___HTTP_CODE___200'
   ;;
 *"fileUpload("*)

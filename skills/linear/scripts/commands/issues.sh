@@ -135,7 +135,7 @@ Create Options:
   --description-file <path>  Read description from file (preferred for markdown)
   --label(s) <a,b,c>    Comma-separated label names
   --project <name|uuid> Project (name or UUID, auto-resolved)
-  --state <name>        Initial state (default Backlog; case-sensitive, fails with available list)
+  --state <name>        Initial state by name (default: the team's backlog state)
   --priority <0-4>      Priority: 0=None, 1=Urgent, 2=High, 3=Normal, 4=Low
   --estimate <1-5>      Effort estimate (points)
   --assignee <name|me|email|id>  Assignee: a name matches as a substring, an
@@ -703,7 +703,13 @@ labels { pageInfo { hasNextPage endCursor } nodes { name } }
 '"$ISSUE_BLOCKED_BY_FIELDS"
         page=250
         ;;
-    full) fields=$ISSUE_LIST_FIELDS ;;
+    full)
+        fields=$ISSUE_LIST_FIELDS
+        if [[ "$FORMAT" == raw ]]; then
+            fields="$fields
+syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } }"
+        fi
+        ;;
     esac
 
     # Server-side search: pipe-separated terms, each matched as a
@@ -1521,7 +1527,7 @@ create_issue() {
     local description_file=""
     local labels=""
     local project=""
-    local state="Backlog"
+    local state=""
     local priority=""
     local assignee=""
     local delegate=""
@@ -1783,6 +1789,8 @@ create_issue() {
     local state_id=""
     if [ -n "$state" ]; then
         state_id=$(resolve_state_id "$state" "$team_id") || return 1
+    else
+        state_id=$(resolve_backlog_state_id "$LINEAR_TEAM_TARGET" "$team_id") || return 1
     fi
 
     # Uploads run only after the routing guard and the resolvers above.

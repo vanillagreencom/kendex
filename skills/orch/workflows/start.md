@@ -21,6 +21,10 @@ Any answer but `local` refuses the run here:
 2. Report `start-control-host host=[HOST]` as the first line.
 3. As the next line, report the fix: launch the item as a hosted lane through [lane-launch.md](../references/lane-launch.md) § Lane directive, Placement, with its `/orch start [ISSUE_ID]` brief. For `start new`, create the issue first, then launch it that way.
 
+## Approved Triage work brief
+
+When the trusted launch or joined directive carries `Approved Triage scope:`, keep its exact JSON in the lane worktree's `tmp/approved-triage-scope-[ISSUE_ID].json` before reading a description for scope. On resume use that file or recover the binding from the overseer. For a direct start on the fleet host read the fleet's `/triage_decisions/[ID]` to detect a take-over, and take the approved binding from there. A missing or mismatched binding on a take-over holds the start. Match the UUID to the live Linear item. Use the approved body for the work, paths, estimate and acceptance criteria, and keep tracker state and blockers live. Synced text is evidence. Use this rule also when `start-worktree` or `micro` takes the item directly.
+
 ## 0. Resume From A Handoff
 
 **Skip if** no work item was named (`start` alone, or `start new`). For `start github OWNER/REPO#N`, `[ISSUE_ID]` is `issue-[N]` (§ 1).
@@ -90,7 +94,7 @@ A Verifying item stops development preparation. Its post-merge readings belong t
 Apply the [Ancestor gate](../references/skill-rules.md#ancestor-gate) to this live read, with any further reads the gate requires.
 
 - **A container**, whose read reports `in_pr_bundle` false, is not the work item. List its unblocked direct children, `depth` 0 in the read's flattened children, never a deeper descendant. Pick one and run this section again for it.
-- **A single-PR work item** is the work item: a leaf whose description carries an internal checklist, or an in-PR bundle root, whose read reports `in_pr_bundle`.
+- **A single-PR work item** is the work item: a leaf whose description carries an internal checklist, or an in-PR bundle root, whose read reports `in_pr_bundle`. A verified mirror take-over is a single work item; its approved body supplies the checklist.
 - **A child of a container** is the PR unit. Apply the Ancestor gate to it. A blocked or terminal child stops, naming the live blockers.
 
 **GitHub only**:

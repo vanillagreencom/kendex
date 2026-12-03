@@ -42,7 +42,7 @@ case "$query" in
   fi
   printf '%s' '{"data":{"issue":{"id":"parent-uuid"}}}___HTTP_CODE___200'
   ;;
-*"query GetState("*)
+*"query GetState("*|*"query GetBacklogState("*)
   printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-backlog","type":"backlog"}]}}}___HTTP_CODE___200'
   ;;
 *"issueCreate(input:"*)

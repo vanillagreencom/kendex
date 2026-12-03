@@ -299,6 +299,13 @@ case "$query" in
       | select(.name == $payload.variables.name or .key == $payload.variables.name)] | unique | map({id, key}))}}}' \
     "$FIXTURE_DIR/issue-team-labels.json"
   ;;
+*"query GetBacklogState("*|*'query GetState($name:'*'name: {eq:'*)
+  if [[ "$query" == *"query GetBacklogState("* || "$(jq -r '.variables.name' <<<"$payload")" == Backlog ]]; then
+    printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-backlog","type":"backlog"}]}}}'
+  else
+    printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-in-progress","type":"started"}]}}}'
+  fi
+  ;;
 *"workflowStates(filter:"*)
   printf '%s' '{"data":{"workflowStates":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"state-in-progress","type":"started"}]}}}'
   ;;
