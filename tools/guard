@@ -370,6 +370,7 @@ scoped_only=0
 checks_only=0
 release_version=""
 release_list=0
+release_plan_required=false
 # The release leg's share of its suites: every Nth from the Kth, as --part K/N.
 release_part=1
 release_parts=1
@@ -405,6 +406,9 @@ if [ "${1:-}" = --released-packages ]; then
     done
     [ "$release_part" -le "$release_parts" ] || refuse argument "--part=$2"
     shift 2
+  fi
+  if [ "$release_list" -eq 1 ] || [ "$release_parts" -gt 1 ]; then
+    release_plan_required=true
   fi
 fi
 # --suite-reach answers on fd 3 alone; every note the selection prints goes
@@ -476,11 +480,11 @@ case "${1:-}" in
       'Each lane and suite a run starts opens with validate-step: name=N command=C' \
       '  [expected-secs=E], the step a validation run names when slow or stalled.' \
       '--released-packages BINARY [--list] [--part K/N] --range BASE: in each changed shell package' \
-      '        calling kendex, run the suites a Linux CI leg gives a kendex' \
-      '        (run-all.sh --checkout-kendex) with BINARY first on PATH, without scans or' \
-      '        builds. --part K/N runs every Nth of those suites from the Kth. When that list' \
-      '        cannot be read, a run of more than one part fails and an unsplit run' \
-      '        runs every shell suite of the package.' \
+      '        calling kendex, map its changed paths to suites. Run the selected suites a Linux CI' \
+      '        leg gives a kendex (run-all.sh --checkout-kendex) with BINARY first on PATH, without' \
+      '        repository checks or builds. --part K/N runs every Nth selected suite from the Kth.' \
+      '        An unread reach keeps the whole eligible set in an unsplit run. An unread CI policy' \
+      '        keeps every shell suite of the package in an unsplit run. Split runs refuse either.' \
       '        The catalog workflow uses --list to print the completed plan, one path per line,' \
       '        before setup. It runs no suites and fails if the plan cannot be read.' \
       '        DEV_VALIDATE_BASE selects range; otherwise selects full.' \
@@ -646,6 +650,14 @@ elif [ "$MODE" != default ]; then
     { untracked_touched=""; say touched-set working-tree; }
   touched=$(printf '%s\n%s\n' "$branch_touched" "$tree_touched" | sort -u) ||
     { touched=""; say touched-set merge; }
+fi
+# The classifier measures committed endpoints. Use its docs verdict when
+# those endpoints cover this whole range; dirty ranges use ordinary reach.
+if [ -n "$release_version" ] && [ "$fail" -eq 0 ] && [ -n "$touched" ] && [ -z "$tree_status" ]; then
+  if release_docs=$("$TOOLS_DIR/../skills/change-scope/scripts/harness-only" --mode docs --event merge_group \
+    --base "$suites_base" --output /dev/null) && [ "$release_docs" = docs_only=true ]; then
+    reach_docs_only=true
+  fi
 fi
 # A lane name the selection does not carry is this script's own misspelling,
 # which would otherwise stand that lane down on every narrow class.
@@ -1855,7 +1867,7 @@ pi_suite_failed() { # DIR OUTPUT: classify each Bun failure before the suite
 # shell battery limits entrypoints here, not the implementations they execute.
 skill_suites() { # DIR [shell]
   local t
-  if [ "$release_list" -eq 1 ]; then
+  if [ "$release_plan_required" = true ]; then
     for t in "$1" "$1"/tests; do
       [ ! -d "$t" ] || { [ -r "$t" ] && [ -x "$t" ]; } || return 2
     done
@@ -1874,7 +1886,7 @@ skill_suites() { # DIR [shell]
 skill_files() { # DIR
   local f role
   local readable_dirs=()
-  if [ "$MODE" = suite-reach ] || [ "$release_list" -eq 1 ]; then
+  if [ "$MODE" = suite-reach ] || [ "$release_plan_required" = true ]; then
     [ -r "$1" ] && [ -x "$1" ] || return 2
     for f in "$1"/scripts "$1"/tests "$1"/runtime/src; do
       [ ! -d "$f" ] || readable_dirs+=("$f")
@@ -3031,7 +3043,7 @@ runtime_lib_count=0
 runtime_lib_trees=()
 runtime_lib_inputs=()
 if [ "$MODE" != default ] && lane_on shell_shards; then
-  if [ "$release_list" -eq 1 ]; then
+  if [ "$release_plan_required" = true ]; then
     for d in skills hooks refresh; do
       [ ! -d "$d" ] || { [ -r "$d" ] && [ -x "$d" ]; } || refuse scan "$d operation=directory-read"
     done
@@ -3202,6 +3214,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
     trees_done=$((trees_done + 1))
     reach_progress trees "$trees_done" "$trees_total" "$d"
     suite_script=""
+    release_policy_read=true
     if [ -n "$release_version" ]; then
       case "$d" in pi-extensions/*) continue ;; esac
       release_suites=$(skill_suites "$d" shell) || { say scan "$d/tests"; continue; }
@@ -3223,21 +3236,15 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
       # holds orch's shards and asks tools/ci-job-set for each suite.
       if release_kendex=$(bash "$TOOLS_DIR/../skills/orch/tests/run-all.sh" --checkout-kendex <<<"$release_suites"); then
         release_suites=$release_kendex
-      elif [ "$release_parts" -gt 1 ] || [ "$release_list" -eq 1 ]; then
+      elif [ "$release_plan_required" = true ]; then
         # Every part must split the same list: one part falling back to the
         # whole package shifts each later suite out of the other parts' shares.
         say kendex-unread "$d"
         continue
       else
         note suites "all reason=kendex-unread tree=$d"
+        release_policy_read=false
       fi
-      release_share=""
-      while IFS= read -r t; do
-        [ -n "$t" ] || continue
-        [ $((release_index % release_parts + 1)) -ne "$release_part" ] || release_share+="$t"$'\n'
-        release_index=$((release_index + 1))
-      done <<<"$release_suites"
-      release_suites=$release_share
       [ -n "$release_suites" ] || continue
     fi
     # The tree's own rows, in plan order, so no pass over them below or in
@@ -3296,7 +3303,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
         [ -d "$d/tests" ] || continue
         run=all
         case "$d" in skills/* | hooks | refresh | tools) run="" ;; esac
-        [ -z "$release_version" ] || run=all
+        [ "$release_policy_read" = true ] || run=all
         [ "$scoped_only" -eq 0 ] || run=""
         if [ "$run" != all ]; then
           tree_ci=""
@@ -3337,7 +3344,10 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
               1) if [ "$scoped_only" -eq 1 ]; then continue; fi
                  if [ "$run" != all ]; then note suites "all reason=unmapped path=$f"; run=all; fi
                  [ "$MODE" = suite-reach ] || break ;;
-              2) if [ "$MODE" = suite-reach ]; then say scan "$d operation=suite-read path=$f"; break; fi
+              2) if [ "$MODE" = suite-reach ] || [ "$release_plan_required" = true ]; then
+                   say scan "$d operation=suite-read path=$f"
+                   break
+                 fi
                  if [ "$scoped_only" -eq 1 ]; then say mapped-suites "$map_status path=$f"; break 2; fi
                  note suites "all reason=unreadable path=$f"; run=all; break ;;
               4) note suites "all reason=unidentified path=$f"; run=all; break ;;
@@ -3355,11 +3365,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
           suite_selection=all
           # The whole set of a tree with a runtime holds its Rust targets.
           [ "$MODE" != suite-reach ] || reach_runtime "$d"
-          if [ -n "$release_version" ]; then
-            run=$release_suites
-          else
-            run=$(skill_suites "$d")
-          fi
+          [ -n "$release_version" ] || run=$(skill_suites "$d")
         else
           selected_count=$(count_lines "$run")
           total_count=$(count_lines "$(skill_suites "$d")")
@@ -3371,6 +3377,18 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
           note suites "$selected_count/$total_count reason=mapped tree=$d"
           [ -n "$run" ] || continue
         fi
+        if [ -n "$release_version" ]; then
+          # Preserve checkout policy order so each part sees the same split.
+          release_share=""
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            [[ $run = all || $'\n'$run$'\n' == *$'\n'"$t"$'\n'* ]] || continue
+            [ $((release_index % release_parts + 1)) -ne "$release_part" ] || release_share+="$t"$'\n'
+            release_index=$((release_index + 1))
+          done <<<"$release_suites"
+          run=$release_share
+          [ -n "$run" ] || continue
+        fi
         preview_suites+="$run"$'\n'
         if [ "$selection_only" -eq 1 ] && [ "$scoped_only" -eq 0 ] && [ -z "$release_version" ]; then continue; fi
         ;;
@@ -3379,8 +3397,8 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
     suite_runs+=("$run")
     suite_scripts+=("$suite_script")
   done
+  [ "$release_plan_required" = false ] || [ "$fail" -eq 0 ] || exit "$fail"
   if [ "$release_list" -eq 1 ]; then
-    [ "$fail" -eq 0 ] || exit "$fail"
     for run in ${suite_runs[@]+"${suite_runs[@]}"}; do
       printf '%s' "$run" >&3 || exit 1
     done

@@ -4,6 +4,10 @@
 # skills/orch/*, skills/commit-guards/*,
 # skills/github/*, skills/deep-research/*, skills/slack/*, skills/bot-instructions/*,
 # skills/jarvis/scripts/lib/session-backend.sh, skills/jarvis/scripts/lib/watch.py,
+# skills/jarvis/scripts/progress-log, skills/jarvis/tests/consumer-recovery.test.sh,
+# skills/jarvis/tests/progress-log.test.sh, skills/jarvis/tests/progress_log_test.py,
+# skills/jarvis/tests/command-declarations.test.sh, skills/jarvis/workflows/tasks.md,
+# .agents/skills/jarvis/workflows/tasks.md, skills/change-scope/scripts/harness-only,
 # skills/change-scope/tests/change-scope.test.sh
 # Package selection and PATH are exercised through the production guard and
 # battery. The fixture engines model a command added after a release.
@@ -134,6 +138,16 @@ set -euo pipefail
 printf 'companion\n' >> "$SUITE_LOG"
 printf 'pass: 1 fail: 0\n'
 SH
+mkdir -p "$R/skills/jarvis/scripts/lib" "$R/skills/jarvis/tests" \
+  "$R/skills/jarvis/workflows" "$R/.agents/skills/jarvis/workflows"
+cp "$REPO/skills/jarvis/scripts/progress-log" "$R/skills/jarvis/scripts/"
+cp "$REPO/skills/jarvis/scripts/lib/watch.py" "$R/skills/jarvis/scripts/lib/"
+for suite in command-declarations.test.sh consumer-recovery.test.sh progress-log.test.sh progress_log_test.py; do
+  cp "$REPO/skills/jarvis/tests/$suite" "$R/skills/jarvis/tests/"
+done
+for path in skills/jarvis/workflows/tasks.md .agents/skills/jarvis/workflows/tasks.md; do
+  cp "$REPO/$path" "$R/$path"
+done
 cat > "$R/skills/quiet/tests/quiet.test.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -164,15 +178,34 @@ run_release() { # BINARY [GUARD [PART [--list]]]
   ENGINE_CALLS="$(cat "$ENGINE_LOG")"
 }
 
-# One changed input runs the whole package, including a suite the input
-# reach cannot find. A changed render maps to the same source package.
-for path in skills/demo/scripts/demo.sh skills/demo/README.md .agents/skills/demo/scripts/demo.sh; do
+# The merge-group range for #7663 changed this workflow and its render.
+# Both progress-log suites reach the program that emits the workflow link.
+printf '\nRevised workflow.\n' >> "$R/skills/jarvis/workflows/tasks.md"
+printf '\nRevised workflow.\n' >> "$R/.agents/skills/jarvis/workflows/tasks.md"
+git -C "$R" commit -qam 'docs: change the Jarvis task workflow and render'
+while IFS='|' read -r part expected; do
+  run_release "$TMP/released/kendex" "$GUARD" "$part" --list
+  [ "$RC:$RAN:$ENGINE_CALLS" = '0::' ] && [ "$OUT" = "$expected" ] \
+    && ok "Jarvis workflow range selects $expected for part $part" \
+    || bad "Jarvis workflow range, part $part" "$RC $OUT"
+done <<'ROWS'
+1/2|skills/jarvis/tests/consumer-recovery.test.sh
+2/2|skills/jarvis/tests/progress-log.test.sh
+ROWS
+git -C "$R" reset -q --hard "$BASE"
+
+# A source script or its render keeps its suite. An unread document has no reader.
+while IFS='|' read -r path expected; do
   printf '\n' >> "$R/$path"
   run_release "$TMP/released/kendex"
-  [ "$RC:$RAN" = '0:companion demo ' ] && ok "complete changed package: $path" || bad "complete changed package: $path" "$RC $RAN $OUT"
+  [ "$RC:${RAN% }" = "0:$expected" ] && ok "suite reach for $path" || bad "suite reach for $path" "$RC $RAN $OUT"
   git -C "$R" reset -q --hard "$BASE"
   git -C "$R" clean -qfd
-done
+done <<'ROWS'
+skills/demo/scripts/demo.sh|demo
+.agents/skills/demo/scripts/demo.sh|demo
+skills/demo/README.md|
+ROWS
 
 # The package rows use whole shipped noncallers, including Node comments and
 # shell strings. Positive rows retain actual caller source with short suites
@@ -404,7 +437,7 @@ run_release "$TMP/released/kendex"
   && ok 'unreleased command fails with package, suite and engine identified' \
   || bad 'unreleased command fails with package, suite and engine identified' "$RC $OUT"
 run_release "$TMP/main/kendex"
-[ "$RC:$RAN" = '0:companion demo ' ] && ok 'same package passes with the next engine' || bad 'same package passes with the next engine' "$RC $RAN $OUT"
+[ "$RC:$RAN" = '0:companion ' ] && ok 'selected suite passes with the next engine' || bad 'selected suite passes with the next engine' "$RC $RAN $OUT"
 
 # Must-fail: letting the inherited main engine outrank the supplied release
 # turns the same incompatible package green. Keep the export in the copy.
@@ -421,7 +454,7 @@ Path(sys.argv[2]).write_text(mutant)
 PY
 chmod +x "$MUTANT"
 run_release "$TMP/released/kendex" "$MUTANT"
-[ "$RC:$RAN" = '0:companion demo ' ] && ok 'control: main first on PATH hides the incompatibility' || bad 'control: main first on PATH hides the incompatibility' "$RC $RAN $OUT"
+[ "$RC:$RAN" = '0:companion ' ] && ok 'control: main first on PATH hides the incompatibility' || bad 'control: main first on PATH hides the incompatibility' "$RC $RAN $OUT"
 
 printf '\npass: %s fail: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
