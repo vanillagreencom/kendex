@@ -407,14 +407,29 @@ class OwnerUnanswered(MailWorld):
                          [text, quiet])
         self.assertEqual(self.check("--root", self.home), [])
 
-        self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        self.env = self.clocked(-29 * 60 * 60)
+        progress = self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        self.env = plain
         self.assertEqual(self.check("--root", self.home), [text])
         since = datetime.datetime.fromtimestamp(self.base - 3600, datetime.timezone.utc)
         self.assertEqual(self.check("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")), [text])
         self.assertEqual(self.check("--root", self.home, "--older", "1801"), [])
 
-        self.mail(self.home, "notice", "the answer", "--to", "owner", "--ref", request)
+        self.mail(self.home, "notice", "the answer", "--to", "owner", "--ref", progress)
         self.assertEqual(self.check("--root", self.home), [])
+
+    def test_a_file_in_the_window_represents_its_older_caption_with_progress(self):
+        plain, self.env = self.env, self.clocked(-100)
+        request = self.owner("caption", "--directive", "--delivery-id", "C1:1000.0")
+        self.env = self.clocked(-90)
+        self.mail(self.home, "notice", "looking it up", "--to", "owner", "--ref", request, "--progress")
+        self.env = self.clocked(-20)
+        file_text = str(self.home / "tmp/slack/files/F1-photo.png")
+        self.owner(file_text, "--directive", "--delivery-id", "C1:1015.0")
+        self.env = plain
+        self.assertEqual(self.check("--root", self.home), ["caption"])
+        since = datetime.datetime.fromtimestamp(self.base - 20, datetime.timezone.utc)
+        self.assertEqual(self.check("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")), [file_text])
 
     def test_closing_an_ask_clears_an_old_answer_with_progress(self):
         plain, self.env = self.env, self.clocked(-30 * 60 * 60)

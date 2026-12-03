@@ -136,18 +136,13 @@ def in_thread(row):
     return row.get("kind") == "notice" and row.get("to") == "owner"
 
 
-def thread_key(row, owners):
-    """The conversation a row belongs to, so a later reply in it covers its earlier owner rows.
+def thread_key(row):
+    """The conversation an owner row belongs to, so a later reply covers its earlier owner rows.
 
     An owner answer keys on its ask. A relay-delivered directive keys on its
     Slack thread: the thread it was posted in, or its own stamp at top level,
-    the root replies to it are posted under. A reply (an owner notice with
-    ref) keys as its ref target does, where the relay posts it; a ref naming
-    no owner row names an owner ask.
+    the root replies to it are posted under.
     """
-    if "ref" in row:
-        target = owners.get(row["ref"])
-        return ("ask", row["ref"]) if target is None else thread_key(target, owners)
     if row["mail_class"] == "resolution":
         return ("ask", row["re"]) if row.get("re") else None
     where = place(row)
@@ -193,11 +188,21 @@ def unanswered(lane, over, handoff, explicit, since, now, older):
     a file is hidden only behind a text that is listed.
     """
     owners = {row["id"]: row for row in lane if watch.owner_row(row)}
+    notices = {row["id"]: row["ref"] for row in over if in_thread(row) and row.get("ref")}
     final_replies, progress_replies = [], []
     for row in over:
-        if row.get("ref"):
-            replies = progress_replies if row.get("progress") else final_replies
-            replies.append((row["ref"], thread_key(row, owners) if in_thread(row) else None, row.get("at", "")))
+        ref = row.get("ref")
+        if not ref:
+            continue
+        key = None
+        if in_thread(row):
+            # lane-mail only accepts already-written notice refs. The relay
+            # posts each follow-up in its parent's thread.
+            while ref in notices:
+                ref = notices[ref]
+            key = thread_key(owners[ref]) if ref in owners else ("ask", ref)
+        replies = progress_replies if row.get("progress") else final_replies
+        replies.append((ref, key, row.get("at", "")))
     closed = {row.get("re") for row in lane if row.get("mail_class") == "close"}
     paired = pairs(list(owners.values()))
     # A pair is one message: its ids cover together and it keys as its text.
@@ -215,7 +220,7 @@ def unanswered(lane, over, handoff, explicit, since, now, older):
         return identity == row["id"] or (identity in identities and at > row.get("at", ""))
 
     def replied(row, identities, replies):
-        key = thread_key(paired.get(row["id"], row), owners)
+        key = thread_key(paired.get(row["id"], row))
         return any(reaches(row, identities, ref, at)
                    or (key is not None and key == reply_key and at > row.get("at", ""))
                    for ref, reply_key, at in replies)
@@ -244,10 +249,22 @@ def unanswered(lane, over, handoff, explicit, since, now, older):
     # An archive before since can still settle a message that a progress reply kept in scope.
     oldest = min((at for _, _, at in pending), default=since)
     logged = progress_records(handoff, explicit, min(oldest, since))
-    open_rows = [row for row, identities, _ in pending if not recorded(row, identities, logged)]
-    listed = {row["id"] for row in open_rows}
-    # A pair lists once, as its text, while the text waits.
-    return [row for row in open_rows if row["id"] not in paired or paired[row["id"]]["id"] not in listed]
+    open_rows = {row["id"]: (row, at) for row, identities, at in pending if not recorded(row, identities, logged)}
+    captions_with_files_in_window = {paired[identity]["id"] for identity, (_, at) in open_rows.items()
+                                     if identity in paired and at >= since}
+    # Keep a pair's representative in the window when possible. The watch
+    # can be waiting on the file alone when a progress notice keeps its old caption open.
+    listed = []
+    for identity, (row, at) in open_rows.items():
+        text = paired.get(identity)
+        if text is None:
+            if at >= since or identity not in captions_with_files_in_window:
+                listed.append(row)
+        else:
+            caption = open_rows.get(text["id"])
+            if caption is None or at >= since > caption[1]:
+                listed.append(row)
+    return listed
 
 
 def main():
