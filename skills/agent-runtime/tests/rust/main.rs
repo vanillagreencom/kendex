@@ -79,6 +79,53 @@ fn unattended_words_match_the_runtime_launch_for_each_overseer_harness() {
 }
 
 #[test]
+fn a_pi_hand_start_gets_approval_only_with_saved_trust() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let cwd = root.join("checkout with spaces");
+    std::fs::create_dir(&cwd).unwrap();
+    let key = cwd.to_str().unwrap();
+    let rows = [
+        ("denied", Some(serde_json::json!({key: false})), true, false),
+        ("allowed", Some(serde_json::json!({key: true})), false, true),
+        ("no-store", None, true, false),
+        ("unrecorded", Some(serde_json::json!({})), true, false),
+        ("malformed", Some(serde_json::json!([])), true, false),
+    ];
+    for (name, record, explicit_home, approved) in rows {
+        let home = root.join(name);
+        std::fs::create_dir(&home).unwrap();
+        if let Some(record) = record {
+            std::fs::write(home.join("trust.json"), record.to_string()).unwrap();
+        }
+        let mut command = Command::new(binary());
+        command
+            .env_clear()
+            .args(["unattended-words", "--harness", "pi", "--hand-start"])
+            .arg(&cwd);
+        if explicit_home {
+            command.arg("--home").arg(home);
+        } else {
+            command.env("PI_CODING_AGENT_DIR", home);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{name}: {}", isolation::stderr(&out));
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let words = if approved {
+            vec!["--approve", "--exclude-tools", "question"]
+        } else {
+            vec!["--exclude-tools", "question"]
+        };
+        assert_eq!(reply["result"]["words"], serde_json::json!(words), "{name}");
+        assert_eq!(
+            reply["result"]["env"],
+            serde_json::json!({"PI_SKIP_VERSION_CHECK": "1"}),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn copilot_context_words_use_the_named_home_and_report_each_tier() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();

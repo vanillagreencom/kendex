@@ -38,6 +38,7 @@ use agent_runtime::session;
 use agent_runtime::settings;
 use agent_runtime::stop;
 use agent_runtime::subagent;
+use agent_runtime::trust;
 
 const RECORD_VERSION: u64 = 1;
 // scripts/lib/key.sh also reads this declaration. Change it when the
@@ -89,6 +90,14 @@ enum Verb {
     UnattendedWords {
         #[arg(long)]
         harness: String,
+        /// The launch directory for a hand start. For Pi, include project
+        /// approval only when its saved trust decision allows this directory.
+        #[arg(long, value_name = "DIR")]
+        hand_start: Option<PathBuf>,
+        /// The Pi agent directory for a hand start. Defaults to
+        /// PI_CODING_AGENT_DIR or ~/.pi/agent.
+        #[arg(long, requires = "hand_start", value_name = "PI_ROOT")]
+        home: Option<PathBuf>,
     },
     /// Open a tmux window on the named socket and session, start the
     /// harness the intent file describes in it, and write the launch record.
@@ -2203,9 +2212,25 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             Ok(serde_json::Value::Array(rows))
         }
         Verb::CopilotContextWords { home, model } => copilot_context_words(home, model),
-        Verb::UnattendedWords { harness } => {
+        Verb::UnattendedWords {
+            harness,
+            hand_start,
+            home,
+        } => {
             let harness = Harness::named(&harness)?;
             let mut words = harness.settings_words();
+            if let Some(dir) = hand_start.filter(|_| harness == Harness::Pi) {
+                let root = home
+                    .or_else(|| {
+                        std::env::var_os(harness.home_var())
+                            .filter(|value| !value.is_empty())
+                            .map(PathBuf::from)
+                    })
+                    .or_else(|| session::default_home(harness));
+                if !root.is_some_and(|root| trust::pi_is_preapproved(&dir.join(root), &dir)) {
+                    words.retain(|word| *word != harness::PI_APPROVE_WORD);
+                }
+            }
             words.extend(harness.question_off_words());
             let env: BTreeMap<_, _> = harness.settings_env().iter().copied().collect();
             Ok(serde_json::json!({ "words": words, "env": env }))
