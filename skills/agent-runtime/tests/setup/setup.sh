@@ -111,7 +111,8 @@ export FAKE_CARGO_LOG="$TMP_ROOT/cargo.log"
 # The second caller acknowledges when it reaches the claim mutation guard.
 REAL_MKDIR="$(command -v mkdir)"
 REAL_RM="$(command -v rm)"
-export REAL_MKDIR REAL_RM
+REAL_MV="$(command -v mv)"
+export REAL_MKDIR REAL_RM REAL_MV
 cat >"$TMP_ROOT/bin/mkdir" <<'SHIM'
 #!/bin/sh
 status=0
@@ -138,7 +139,15 @@ if [ -n "$hold" ]; then
 fi
 exec "$REAL_RM" "$@"
 SHIM
-chmod 755 "$TMP_ROOT/bin/mkdir" "$TMP_ROOT/bin/rm"
+cat >"$TMP_ROOT/bin/mv" <<'SHIM'
+#!/bin/sh
+if [ "${SETUP_DENY_HANDOFF:-0}" -eq 1 ] && [ "$#" -eq 4 ] && [ "${4##*/}" = .owner ]; then
+  printf '%s\n' 'fixture: cannot replace private owner' >&2
+  exit 1
+fi
+exec "$REAL_MV" "$@"
+SHIM
+chmod 755 "$TMP_ROOT/bin/mkdir" "$TMP_ROOT/bin/rm" "$TMP_ROOT/bin/mv"
 
 run() { # CACHE CMD ARGS... — stdout to $OUT, stderr to $ERR, status to $RC
   local cache="$1"
@@ -736,10 +745,11 @@ assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY")" "$(printf './release\n.
 # is running. The completed executable must stay unpublished for that key.
 DC="$TMP_ROOT/cache-changing-detach"
 CHANGE_HOLD="$TMP_ROOT/change-hold"
+printf '[{"folder":"%s","state":"ok","worktree":null}]\n' "$TMP_ROOT/checkouts/package" >"$FAKE_KENDEX_REGISTRY"
 : >"$CHANGE_HOLD"
-FAKE_CARGO_HOLD="$CHANGE_HOLD" run "$DC" "$SETUP" --detach
+FAKE_CARGO_HOLD="$CHANGE_HOLD" run "$DC" "$SETUP" --detach --runtime "$PACKAGE"
 await_marker "$CHANGE_HOLD.pid" || fail 'detach: the changing checkout reaches Cargo'
-printf '// changed during Cargo\n' >>"$PKG/runtime/src/lib.rs"
+printf '// changed during Cargo\n' >>"$PACKAGE/src/lib.rs"
 rm -- "$CHANGE_HOLD"
 until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the changing checkout released its claim'
 if [ ! -e "$DC/bin/agent-runtime-$KEY" ] && [ ! -e "$DC/build/agent-runtime/$KEY.failed" ]; then
@@ -749,7 +759,63 @@ else
 fi
 assert_contains "$(cat "$DC/build/agent-runtime/$KEY.log")" "agent-runtime-setup: sources-changed key=$KEY" \
   'detach: a source change records the mismatch in the build log'
-cp -p "$SRC/runtime/src/lib.rs" "$PKG/runtime/src/lib.rs"
+OLD_TARGET="$DC/build/agent-runtime/$KEY"
+mkdir -p "$OLD_TARGET/release"
+printf 'legacy executable\n' >"$OLD_TARGET/release/agent-runtime"
+run "$DC" "$SETUP" --runtime "$PACKAGE"
+assert_eq "$RC" 0 'prune: the updated checkout builds successfully' "$TMP_ROOT/err"
+assert_eq "$(build_tree "$OLD_TARGET")" "$(printf './release\n./release/agent-runtime\n')" \
+  'prune: source drift retires the abandoned private target and preserves legacy output'
+cp -p "$SRC/runtime/src/lib.rs" "$PACKAGE/src/lib.rs"
+printf '[]\n' >"$FAKE_KENDEX_REGISTRY"
+
+if [ "$(id -u)" -ne 0 ]; then
+  DC="$TMP_ROOT/cache-start-read-only-log"
+  CLAIM="$DC/build/agent-runtime/$KEY"
+  mkdir -p "${CLAIM%/*}"
+  printf 'prior diagnostic\n' >"$CLAIM.log"
+  chmod 444 "$CLAIM.log"
+  for builder_path in "$PATH" "$NOCARGO"; do
+    PATH="$builder_path" run "$DC" "$SETUP" --detach
+    assert_eq "$RC|$OUT" '1|' 'detach: a read-only log refuses before announcing a build'
+    assert_contains "$ERR" "agent-runtime-setup: cache-unwritable path=$CLAIM.log" \
+      'detach: the refusal identifies the read-only log'
+    if [ -L "$CLAIM.lock" ] || [ -L "$CLAIM/.owner" ]; then
+      fail 'detach: log refusal releases both claim records'
+    else
+      pass 'detach: log refusal releases both claim records'
+    fi
+  done
+
+  DC="$TMP_ROOT/cache-start-staging-denied"
+  CLAIM="$DC/build/agent-runtime/$KEY"
+  mkdir -p "$DC/bin"
+  chmod 500 "$DC/bin"
+  run "$DC" "$SETUP" --detach
+  chmod 700 "$DC/bin"
+  assert_eq "$RC|$OUT" '1|' 'detach: denied staging refuses before announcing a build'
+  assert_contains "$ERR" "agent-runtime-setup: place-failed path=$DC/bin" \
+    'detach: the refusal identifies the staging directory'
+  if [ -L "$CLAIM.lock" ] || [ -L "$CLAIM/.owner" ]; then
+    fail 'detach: staging refusal releases both claim records'
+  else
+    pass 'detach: staging refusal releases both claim records'
+  fi
+fi
+
+DC="$TMP_ROOT/cache-start-handoff-denied"
+CLAIM="$DC/build/agent-runtime/$KEY"
+SETUP_DENY_HANDOFF=1 run "$DC" "$SETUP" --detach
+assert_eq "$RC|$OUT" "0|$(building_line "$DC")" 'detach: the handoff failure occurs after startup answers'
+until_gone "$CLAIM/.owner" || fail 'detach: a failed handoff releases its private claim'
+assert_eq "$(cat "$CLAIM.failed")" build-failed 'detach: a failed handoff records its terminal cause'
+assert_contains "$(cat "$CLAIM.log")" "agent-runtime-setup: cache-unwritable path=$CLAIM/.owner" \
+  'detach: a failed handoff records the failed owner update'
+if [ -L "$CLAIM.lock" ]; then
+  fail 'detach: a failed handoff rolls back its mirrored claim'
+else
+  pass 'detach: a failed handoff rolls back its mirrored claim'
+fi
 
 # A failed build holds a mailbox once per root and cause, then passes; it is
 # never started again by --detach, and a setup without it clears the record.
