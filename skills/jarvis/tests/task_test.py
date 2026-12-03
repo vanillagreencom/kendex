@@ -292,9 +292,10 @@ printf 'Output: %s / %s\n' "$brief" "$note" > result
         failing_task.chmod(0o755)
         pool = self.root / "worker-pool"
         pool.mkdir(mode=0o700)
+        self.worker_runtime = hosts.agent_runtime_binary()
         settings = [str(self.skills / "orch/scripts/lane-host-worker"), "--root", str(pool),
                     "--uid", str(os.getuid()), "--repo", "owner/repo", "--git", tools["git"],
-                    "--agent-runtime", str(hosts.agent_runtime_binary())]
+                    "--agent-runtime", str(self.worker_runtime)]
         launch = ["--bwrap", str(Path(tools["bwrap"]).resolve()), "--image", str(image),
                   "--task-program", "/bin/task-fixture"]
         bad_image = self.root / "failed-mount-image"
@@ -382,16 +383,36 @@ sys.exit(answer.returncode)
 
     def assert_start_refusal(self, record, cause):
         item = record["id"]
-        refused = self.call("status", "--id", item, success=False)
-        self.assertIn("refused=confinement-unavailable", refused.stderr)
-        self.assertIn("cause=" + cause, refused.stderr)
-        retry = subprocess.run([
-            str(self.skills / "orch/scripts/lane-host-ssh"), "task", "launch", "--item", record["worker"]["row"],
-            "--task-id", item, "--assignment", record["worker"]["assignment"], "--provider", record["worker"]["provider"],
-        ], input="", capture_output=True, text=True, timeout=20, env={"PATH": self.env["PATH"], "LC_ALL": "C"})
+        for action, extra in (("status", ()), ("complete", ("--outcome", "succeeded"))):
+            refused = self.call(action, "--id", item, *extra, success=False)
+            self.assertIn("refused=confinement-unavailable", refused.stderr)
+            self.assertIn("cause=" + cause, refused.stderr)
+        saved = next(task for task in self.saved_tasks() if task["id"] == item)
+        self.assertIsNone(saved["completion"])
+        self.assertFalse(Path(saved["result_path"]).exists())
+        retry = self.replay_worker_start(record)
         self.assertEqual(retry.returncode, 1, retry.stderr)
         self.assertEqual(json.loads(retry.stdout)["refusal"], {"key": "confinement-unavailable", "cause": cause})
         self.assertEqual(self.call("cancel", "--id", item)["cleanup"]["state"], "done")
+
+    def replay_worker_start(self, record):
+        return subprocess.run([
+            str(self.skills / "orch/scripts/lane-host-ssh"), "task", "launch", "--item", record["worker"]["row"],
+            "--task-id", record["id"], "--assignment", record["worker"]["assignment"], "--provider", record["worker"]["provider"],
+        ], input="", capture_output=True, text=True, timeout=20, env={"PATH": self.env["PATH"], "LC_ALL": "C"})
+
+    def await_worker_phase(self, assignment, phase):
+        deadline = time.monotonic() + 10
+        while True:
+            saved = json.loads(assignment.read_text())
+            if saved["phase"] == phase:
+                return saved
+            self.assertLess(time.monotonic(), deadline, f"worker did not record {phase}")
+            time.sleep(0.02)
+
+    def assert_exit_unconfirmed(self, reply):
+        self.assertIn("refused=task-exit-unconfirmed", reply.stderr)
+        self.assertIn("cause=process-group-gone", reply.stderr)
 
     def test_worker_task_reports_namespace_refusal_after_group_publication(self):
         pool, _, fault = self.worker_fixture()
@@ -399,17 +420,17 @@ sys.exit(answer.returncode)
         result = self.home / "unstarted result"
         launched = self.worker_request(result, success=None)
         if launched.returncode:
-            self.assertIn("refused=confinement-unavailable", launched.stderr)
-            self.assertIn("cause=worker-namespace-unconfirmed", launched.stderr)
+            if "refused=task-exit-unconfirmed" in launched.stderr:
+                self.assert_exit_unconfirmed(launched)
+            else:
+                self.assertIn("refused=confinement-unavailable", launched.stderr)
+                self.assertIn("cause=worker-namespace-unconfirmed", launched.stderr)
         else:
             self.assertEqual(json.loads(launched.stdout)["state"], "starting")
         record, = self.saved_tasks()
         item = record["id"]
         assignment = pool / (item + ".json")
-        deadline = time.monotonic() + 10
-        while json.loads(assignment.read_text())["phase"] != "task-start-refused":
-            self.assertLess(time.monotonic(), deadline, "namespace failure was not recorded")
-            time.sleep(0.02)
+        self.await_worker_phase(assignment, "task-start-refused")
         stem = item + "." + record["worker"]["assignment"]
         self.assertTrue((pool / (stem + ".process")).is_file())
         self.assertFalse((pool / (stem + ".checkout") / "ready").exists())
@@ -421,19 +442,60 @@ sys.exit(answer.returncode)
         pool, _, fault = self.worker_fixture()
         fault.write_text("workload-fails")
         result = self.home / "failed result"
-        record = self.worker_request(result)
+        record = self.launch_exiting_worker(result)
         item = record["id"]
         assignment = pool / (item + ".json")
-        deadline = time.monotonic() + 10
-        while json.loads(assignment.read_text())["phase"] != "task-failed":
-            self.assertLess(time.monotonic(), deadline, "workload exit was not recorded")
-            time.sleep(0.02)
+        self.await_worker_phase(assignment, "task-failed")
         stem = item + "." + record["worker"]["assignment"]
         self.assertEqual((pool / (stem + ".checkout") / "workload-ran").read_text(), "ran")
         self.assertEqual(self.call("status", "--id", item)["state"], "failed")
         refused = self.call("complete", "--id", item, "--outcome", "succeeded", success=False)
         self.assertIn("refused=task-result-not-ready", refused.stderr)
         self.assertEqual(self.call("complete", "--id", item, "--outcome", "failed")["cleanup"]["state"], "done")
+        self.assertFalse(result.exists())
+
+    def launch_exiting_worker(self, result):
+        launched = self.worker_request(result, success=None)
+        if launched.returncode:
+            self.assert_exit_unconfirmed(launched)
+        record, = self.saved_tasks()
+        return record
+
+    def test_worker_task_refuses_gone_group_without_an_outcome(self):
+        pool, _, fault = self.worker_fixture()
+        fault.write_text("workload-fails")
+        result = self.home / "missing result"
+        record = self.launch_exiting_worker(result)
+        item = record["id"]
+        assignment = pool / (item + ".json")
+        terminal = self.await_worker_phase(assignment, "task-failed")
+        stem = item + "." + record["worker"]["assignment"]
+        process = pool / (stem + ".process")
+        deadline = time.monotonic() + 10
+        while True:
+            reading = subprocess.run([self.worker_runtime, "process", "group", "--file", process],
+                                     capture_output=True, text=True, check=True, timeout=10)
+            if json.loads(reading.stdout)["result"]["reading"] == "gone":
+                break
+            self.assertLess(time.monotonic(), deadline, "fixture group did not exit")
+            time.sleep(0.02)
+        # Replay the durable record left if the supervisor died before it
+        # could publish the exit. Keep the real ended process record.
+        assignment.write_text(json.dumps({**terminal, "phase": "task"}))
+        self.assert_exit_unconfirmed(self.call("status", "--id", item, success=False))
+        retry = self.replay_worker_start(record)
+        self.assertEqual(retry.returncode, 1, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["refusal"],
+                         {"key": "task-exit-unconfirmed", "cause": "process-group-gone"})
+        unavailable = self.call("complete", "--id", item, "--outcome", "succeeded", success=False)
+        self.assertIn("refused=task-result-not-ready", unavailable.stderr)
+        saved, = self.saved_tasks()
+        self.assertIsNone(saved["completion"])
+        self.assertEqual(json.loads(assignment.read_text())["phase"], "task")
+        cancelled = self.call("cancel", "--id", item)
+        self.assertEqual((cancelled["completion"]["outcome"], cancelled["cleanup"]["state"]), ("cancelled", "done"))
+        self.assertFalse(process.exists())
+        self.assertFalse((pool / (stem + ".checkout")).exists())
         self.assertFalse(result.exists())
 
     def test_worker_task_result_and_cancel_stay_bound_to_the_assignment(self):

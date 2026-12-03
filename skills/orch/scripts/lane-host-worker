@@ -270,13 +270,12 @@ class Assignment:
             return "prepared" if self.checkout_exists() else "checkout-missing"
         result = self.process_result("group")
         reading = result.get("reading")
-        if phase in TASK_STARTING and reading in ("live", "gone"):
-            # Neither the group record nor the monitor's child-pid frame
-            # says the sandbox executed its workload. Await the exit frame.
-            return "starting"
         if reading == "live":
-            return "running"
+            return "starting" if phase in TASK_STARTING else "running"
         if reading == "gone":
+            if phase in TASK_STARTING:
+                # Group exit cannot supply the detached supervisor's verdict.
+                raise Refusal("task-exit-unconfirmed", "process-group-gone")
             return "stopped"
         raise Refusal("process-group-unconfirmed", result.get("cause") if reading == "unreadable" else None)
 
