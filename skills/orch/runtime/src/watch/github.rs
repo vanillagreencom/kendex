@@ -744,7 +744,7 @@ fn merge_items(lanes: &[Lane]) -> Vec<MergeItem<'_>> {
 
 /// A lane's recorded pull request as `(repo, number)`: its park, else its
 /// pending pull request, else its cycle's, the first record naming both.
-pub(super) fn recorded(lane: &Lane) -> Option<(String, u64)> {
+pub(crate) fn recorded(lane: &Lane) -> Option<(String, u64)> {
     ["parked", "pending_pr", "cycle"].iter().find_map(|key| {
         let record = lane.extra.get(*key)?;
         let repo = record.get("repo")?.as_str()?;
