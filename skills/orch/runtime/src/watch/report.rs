@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, Refusal};
-use crate::ops::cycle::{PrLanding, close_log, last_close};
+use crate::ops::cycle::{
+    self, DeliveryPlan, DeliveryPolicy, DeliveryWindow, MergeChoice, PrLanding, PullKey, close_log,
+    last_close,
+};
 use crate::ops::lane::{self, QueuedLaunchChecks};
 use crate::settings::{LINEAR_TEAM_KEY, Settings};
 use crate::state::{self, FleetState, Lane, LaneStatus, Record};
@@ -414,40 +417,50 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
     })
 }
 
-type RecordedLandings<'a> = BTreeMap<&'a str, Vec<PrLanding>>;
+#[derive(Default)]
+struct PhaseMerges {
+    activity: Vec<super::github::Completion>,
+    saved: Option<PrLanding>,
+}
 
-fn completions<'a>(
+fn completions(
     ctx: &Context,
-    doc: &'a Document,
+    doc: &Document,
     since: u64,
     now: u64,
     closed: &mut super::github::ClosedPulls,
-) -> Result<(Vec<super::github::Completion>, RecordedLandings<'a>)> {
+) -> Result<(Vec<super::github::Completion>, BTreeSet<String>)> {
     let gh = super::github::handle(&ctx.gh);
     let lanes = lanes(doc)?;
     let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
-    let mut rows = super::github::report_merges(&gh, &repos, &lanes, since, now, closed)?;
-    let mut recorded = RecordedLandings::new();
     let log = close_log(doc);
-    for row in log {
-        if field(row, "kind") != Some("cycle") {
-            continue;
-        }
+    let mut phases: BTreeMap<(String, Option<u64>), PhaseMerges> = BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut joined = BTreeSet::new();
+    for row in log.iter().filter(|row| field(row, "kind") == Some("cycle")) {
         let Some(at) = field(row, "at").and_then(clock::epoch_secs) else {
             return Err(unjudged(&[("cause", "cycle-time")]));
         };
         if let Some(delivery) = row.get("delivery") {
-            let delivery = serde_json::from_value(delivery.clone())
+            let delivery: PrLanding = serde_json::from_value(delivery.clone())
                 .map_err(|_| unjudged(&[("cause", "cycle-delivery")]))?;
             let item = field(row, "item").ok_or_else(|| unjudged(&[("cause", "cycle-item")]))?;
-            recorded.entry(item).or_default().push(delivery);
+            let floor = last_close(log, item, delivery.merged_at);
+            phases.entry((item.to_owned(), floor)).or_default().saved = Some(delivery);
         }
         let Some(text) = field(row, "text") else {
             continue;
         };
-        if at >= since && at < now && text.starts_with("cycle item=") && text.contains(" commit=") {
+        if (since..now).contains(&at)
+            && text.starts_with("cycle item=")
+            && text.contains(" commit=")
+        {
+            let item = field(row, "item").unwrap_or("-");
+            if let Some(lane) = lanes.iter().find(|lane| lane.item == item) {
+                credit_joins(&mut joined, lane, last_close(log, item, at), at);
+            }
             rows.push(super::github::Completion {
-                item: field(row, "item").unwrap_or("-").to_owned(),
+                item: item.to_owned(),
                 repo: String::new(),
                 number: 0,
                 at,
@@ -455,72 +468,192 @@ fn completions<'a>(
             });
         }
     }
-    add_recorded_merges(&gh, &recorded, since, now, closed, &mut rows)?;
-    rows.retain(|row| {
-        if row.number == 0 {
-            return true;
-        }
-        let history = recorded
-            .get(row.item.as_str())
-            .map_or(&[][..], Vec::as_slice);
-        if history.iter().any(|delivery| same_pull(row, delivery)) {
-            return true;
-        }
-        let phase = last_close(log, &row.item, row.at);
-        // A same-number merge in a new repository can deliver a later
-        // phase. It cannot stand for an earlier phase's scoped delivery.
-        !history.iter().any(|delivery| {
-            delivery.pr == row.number && last_close(log, &row.item, delivery.merged_at) == phase
-        })
-    });
-    rows.sort_by_key(|r| r.at);
-    Ok((rows, recorded))
-}
 
-fn same_pull(row: &super::github::Completion, delivery: &PrLanding) -> bool {
-    row.number == delivery.pr && row.repo.eq_ignore_ascii_case(&delivery.repo)
-}
+    let mut eligible = BTreeSet::new();
+    for lane in &lanes {
+        let previous_close = last_close(log, &lane.item, now);
+        let window = DeliveryWindow {
+            since: Some(since),
+            previous_close,
+            before: Some(now),
+        };
+        let plan = DeliveryPlan::of(
+            lane,
+            lane.repo.as_deref(),
+            &repos,
+            &ctx.settings,
+            window,
+            None,
+        );
+        if lane.tracker.as_deref() == Some("github") {
+            // The issue number belongs to its repository. Repository data
+            // on undated legacy cycles can still guide ordinary inventory.
+            eligible.extend(
+                lane.repo
+                    .as_deref()
+                    .filter(|repo| !repo.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .or_else(|| super::github::recorded(lane).map(|(repo, _)| repo)),
+            );
+        } else {
+            let undated_history = lane.status == LaneStatus::Done && previous_close.is_none();
+            let legacy_phase = log
+                .iter()
+                .filter_map(cycle::close_boundary)
+                .any(|(item, at)| {
+                    item == lane.item
+                        && (since..now).contains(&at)
+                        && phases
+                            .get(&(lane.item.clone(), last_close(log, item, at)))
+                            .is_none_or(|phase| phase.saved.is_none())
+                });
+            eligible.extend(
+                if undated_history || legacy_phase {
+                    &repos
+                } else {
+                    plan.repositories()
+                }
+                .iter()
+                .cloned(),
+            );
+        }
+    }
+    eligible.extend(
+        phases
+            .values()
+            .filter_map(|phase| phase.saved.as_ref())
+            .filter(|saved| (since..now).contains(&saved.merged_at))
+            .map(|saved| saved.repo.clone()),
+    );
+    let ordinary_repos: Vec<_> = repos
+        .iter()
+        .filter(|repo| eligible.contains(*repo))
+        .cloned()
+        .collect();
+    for row in super::github::report_merges(&gh, &ordinary_repos, &lanes, since, now, closed)? {
+        let floor = last_close(log, &row.item, row.at);
+        phases
+            .entry((row.item.clone(), floor))
+            .or_default()
+            .activity
+            .push(row);
+    }
 
-fn add_recorded_merges(
-    gh: &crate::verify::Gh,
-    recorded: &RecordedLandings,
-    since: u64,
-    now: u64,
-    closed: &mut super::github::ClosedPulls,
-    rows: &mut Vec<super::github::Completion>,
-) -> Result<()> {
-    let mut historical = Vec::new();
-    let mut repos = BTreeSet::new();
-    for (&item, deliveries) in recorded {
-        for delivery in deliveries {
-            if !(since..now).contains(&delivery.merged_at)
-                || rows
-                    .iter()
-                    .any(|row| row.item == item && same_pull(row, delivery))
-            {
-                continue;
+    let mut open = super::github::OpenPulls::default();
+    for (
+        (item, previous_close),
+        PhaseMerges {
+            mut activity,
+            saved,
+        },
+    ) in phases
+    {
+        let saved_in_window = saved
+            .as_ref()
+            .is_some_and(|saved| (since..now).contains(&saved.merged_at));
+        if activity.is_empty() && !saved_in_window {
+            continue;
+        }
+        let lane = lanes.iter().find(|lane| lane.item == item);
+        let current = previous_close == last_close(log, &item, now);
+        let historical;
+        let view = match (current, lane) {
+            (true, Some(lane)) if lane.status != LaneStatus::Done => lane,
+            (_, Some(lane)) => {
+                let mut phase = lane.clone();
+                // A later attempt's waiting pull and checkout cannot scope this phase.
+                phase.status = LaneStatus::Stopped;
+                phase.extra.remove("parked");
+                phase.extra.remove("pending_pr");
+                if phase.tracker.as_deref() != Some("github") {
+                    phase.repo = None;
+                }
+                historical = phase;
+                &historical
             }
-            // The report's GitHub reader can verify the exact saved pull
-            // even when the new phase no longer names it on the lane.
-            let view = serde_json::from_value(json!({
-                "item": item, "status": "done", "tracker": "github", "repo": delivery.repo,
-                "cycle": {"repo": delivery.repo, "pr": delivery.pr}
-            }))?;
-            historical.push(view);
-            repos.insert(delivery.repo.clone());
+            (_, None) => {
+                historical = serde_json::from_value(json!({"item": item, "status": "stopped"}))?;
+                &historical
+            }
+        };
+        // A merge stamped in the same second as the full close can have
+        // occurred before it. The next phase still starts strictly after it.
+        let before = log
+            .iter()
+            .filter_map(cycle::close_boundary)
+            .filter_map(|(owner, at)| {
+                (owner == item && previous_close.is_none_or(|prior| at > prior)).then_some(at)
+            })
+            .min()
+            .map_or(now, |at| now.min(at.saturating_add(1)));
+        let window = DeliveryWindow {
+            since: Some(since),
+            previous_close,
+            before: Some(before),
+        };
+        let proof = saved
+            .as_ref()
+            .map(|saved| PullKey::new(&saved.repo, saved.pr));
+        let legacy_repo = if view.tracker.as_deref() == Some("github") {
+            super::github::recorded(view).map(|(repo, _)| repo)
+        } else {
+            None
+        };
+        let plan = DeliveryPlan::of(
+            view,
+            view.repo
+                .as_deref()
+                .filter(|repo| !repo.is_empty())
+                .or(legacy_repo.as_deref()),
+            &repos,
+            &ctx.settings,
+            window,
+            proof,
+        );
+        if let Some(key) = plan.exact() {
+            // Ordinary PR activity remains visible except for a foreign row
+            // that would stand in for this phase's bound pull number.
+            activity.retain(|row| row.number != key.number || key.matches(&row.repo, row.number));
         }
-    }
-    let repos: Vec<_> = repos.into_iter().collect();
-    for row in super::github::report_merges(gh, &repos, &historical, since, now, closed)? {
-        if recorded
-            .get(row.item.as_str())
-            .is_some_and(|landings| landings.iter().any(|delivery| same_pull(&row, delivery)))
-            && !rows.contains(&row)
+        if (saved_in_window || (saved.is_none() && !view.carried.is_empty()))
+            && let MergeChoice::Found(delivery) = cycle::resolve_delivery(
+                &gh,
+                view,
+                &plan,
+                super::github::TerminalMergeSource::Indexed {
+                    closed,
+                    open: &mut open,
+                },
+                DeliveryPolicy::Unique,
+            )?
         {
-            rows.push(row);
+            let mut visible = activity
+                .iter()
+                .any(|row| delivery.key.matches(&row.repo, row.number));
+            if !visible && let Some(exact) = delivery.exact {
+                activity.push(exact);
+                visible = true;
+            }
+            if visible {
+                if let Some(saved) = saved {
+                    joined.extend(saved.carried_items);
+                } else {
+                    credit_joins(&mut joined, view, previous_close, delivery.at);
+                }
+            }
         }
+        rows.extend(activity);
     }
-    Ok(())
+    rows.sort_by_key(|row| row.at);
+    Ok((rows, joined))
+}
+
+fn credit_joins(joined: &mut BTreeSet<String>, lane: &Lane, previous_close: Option<u64>, at: u64) {
+    joined.extend(lane.carried.iter().filter_map(|join| {
+        let joined_at = clock::epoch_secs(&join.at)?;
+        (joined_at <= at && previous_close.is_none_or(|floor| joined_at > floor))
+            .then(|| join.item.clone())
+    }));
 }
 
 /// One row of the tracker CLI's safe issue list: the fields the created
@@ -752,33 +885,14 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
         marker,
         floor,
     } = owed;
-    let (rows, recorded) = completions(
+    let (rows, mut items) = completions(
         ctx,
         &doc,
         floor,
         now,
         &mut super::github::ClosedPulls::default(),
     )?;
-    let lanes = lanes(&doc)?;
-    let mut items = BTreeSet::new();
-    for row in &rows {
-        items.insert(row.item.as_str());
-        let history = recorded
-            .get(row.item.as_str())
-            .map_or(&[][..], Vec::as_slice);
-        if let Some(delivery) = history.iter().find(|delivery| same_pull(row, delivery)) {
-            items.extend(delivery.carried_items.iter().map(String::as_str));
-            continue;
-        }
-        let phase_floor = last_close(close_log(&doc), &row.item, row.at);
-        for lane in lanes.iter().filter(|lane| lane.item == row.item) {
-            items.extend(lane.carried.iter().filter_map(|join| {
-                let joined_at = clock::epoch_secs(&join.at)?;
-                (joined_at <= row.at && phase_floor.is_none_or(|floor| joined_at > floor))
-                    .then_some(join.item.as_str())
-            }));
-        }
-    }
+    items.extend(rows.into_iter().map(|row| row.item));
     let count = items.len() as u64;
     Ok(
         (count >= policy.issues || (floor > marker && count > 0)).then(|| {

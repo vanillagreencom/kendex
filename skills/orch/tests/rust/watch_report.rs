@@ -6886,6 +6886,9 @@ cat "${0%/*}/timeline.json"
     }
 
     fn github(&self, right: Value) {
+        let mut open = self.pull("right", "delivery-branch");
+        open["state"] = json!("open");
+        open["merged_at"] = Value::Null;
         self.world.plant(
             "gh.json",
             &json!({
@@ -6893,7 +6896,7 @@ cat "${0%/*}/timeline.json"
                     "number": 42, "state": "closed", "state_reason": "completed",
                     "user": null, "author_association": "OWNER"
                 }},
-                "repos/right/repo/pulls/7": {"body": right.pointer("/body/0")},
+                "repos/right/repo/pulls/7": {"body": right.pointer("/body/0").unwrap_or(&open)},
                 "repos/right/repo/pulls?state=closed&head=right%3Aissue-42&per_page=100&page=1": right,
                 format!("search/issues?q=repo%3Aright%2Frepo%20is%3Apr%20is%3Amerged%20%22issue-42%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D{}&per_page=100&page=1", self.joined.replace(':', "%3A")):
                     {"body": {"total_count": 0, "incomplete_results": false, "items": []}},
@@ -6941,7 +6944,10 @@ fn manual_close_retains_the_join_after_reopen_and_requires_the_right_github_merg
     }
     let mut fixture = JoinedPrWorld::new();
     fixture.github(json!({"body": [fixture.pull("right", "issue-42")]}));
-    let closed = fixture.close();
+    let closed = fixture.close_with_env(
+        json!({"op": "close-lane", "item": "issue-42", "mode": "if-terminal"}),
+        &[("ORCH_CONNECTED_REPOS", "unread/repo")],
+    );
     assert_eq!(closed["result"]["word"], "closed", "{closed:?}");
     let mut fleet = fixture.world.fleet();
     let saved = fleet["fleet_log"]
@@ -6975,6 +6981,9 @@ fn manual_close_retains_the_join_after_reopen_and_requires_the_right_github_merg
     assert!(!section(&body, "Completed").contains("wrong/repo#7"));
 
     let mut later = fixture.pull("wrong", "issue-42");
+    let mut open = fixture.pull("right", "delivery-branch");
+    open["state"] = json!("open");
+    open["merged_at"] = Value::Null;
     let merged = clock::iso_utc(fixture.now + 180);
     later["merged_at"] = json!(merged);
     later["updated_at"] = json!(merged);
@@ -6982,6 +6991,7 @@ fn manual_close_retains_the_join_after_reopen_and_requires_the_right_github_merg
         "gh.json",
         &json!({
             report_closed_page("right/repo", 1): {"body": []},
+            "repos/right/repo/pulls/7": {"body": open},
             report_closed_page("wrong/repo", 1): {"body": [later]}
         }),
     );
@@ -7063,30 +7073,89 @@ fn manual_close_resolves_a_replacement_without_its_dependency() {
     if !isolated_row("manual_close_resolves_a_replacement_without_its_dependency") {
         return;
     }
-    let fixture = JoinedPrWorld::new();
+    for ambiguous in [false, true] {
+        let fixture = JoinedPrWorld::new();
+        let mut fleet = fixture.world.fleet();
+        let lane = &mut fleet["lanes"][0];
+        lane["session_since"] = json!(fixture.launched);
+        lane["pending_pr"] = json!({"pr": 5, "repo": "right/repo", "until_pr": 6});
+        fixture.world.write_fleet(&fleet);
+        let replacement = fixture.pull("right", "issue-42");
+        let mut dependency = replacement.clone();
+        dependency["number"] = json!(6);
+        let mut unmerged = replacement.clone();
+        unmerged["number"] = json!(5);
+        unmerged["merged_at"] = Value::Null;
+        let mut merged = vec![dependency.clone(), replacement.clone()];
+        if ambiguous {
+            let mut competing = replacement;
+            competing["number"] = json!(8);
+            merged.push(competing);
+        }
+        fixture.github(json!({"body": merged}));
+        let mut github: Value =
+            serde_json::from_slice(&std::fs::read(fixture.world.path().join("gh.json")).unwrap())
+                .unwrap();
+        github["repos/right/repo/pulls/5"] = json!({"body": unmerged});
+        github["repos/right/repo/pulls/6"] = json!({"body": dependency});
+        merged.insert(0, unmerged);
+        github["repos/right/repo/pulls?state=all&head=right%3Aissue-42&per_page=100&page=1"] =
+            json!({"body": merged});
+        fixture.world.plant("gh.json", &github);
+        let closed = fixture.close();
+        if ambiguous {
+            assert_eq!(closed["refusal"]["key"], "cycle-unrecorded", "{closed:?}");
+            assert_eq!(fixture.world.fleet(), fleet);
+        } else {
+            assert_eq!(closed["result"]["word"], "closed", "{closed:?}");
+            assert_eq!(fixture.world.fleet()["lanes"][0]["cycle"]["pr"], 7);
+        }
+    }
+}
+
+#[test]
+fn report_does_not_credit_a_foreign_pr_against_the_active_binding() {
+    if !isolated_row("report_does_not_credit_a_foreign_pr_against_the_active_binding") {
+        return;
+    }
+    let mut fixture = JoinedPrWorld::new();
     let mut fleet = fixture.world.fleet();
     let lane = &mut fleet["lanes"][0];
-    lane["session_since"] = json!(fixture.launched);
-    lane["pending_pr"] = json!({"pr": 5, "repo": "right/repo", "until_pr": 6});
+    lane["item"] = json!("KEN-42");
+    lane["tracker"] = json!("linear");
+    lane["pending_pr"] = json!({"pr": 7, "repo": "right/repo"});
     fixture.world.write_fleet(&fleet);
-    let replacement = fixture.pull("right", "issue-42");
-    let mut dependency = replacement.clone();
-    dependency["number"] = json!(6);
-    let mut unmerged = replacement.clone();
-    unmerged["number"] = json!(5);
-    unmerged["merged_at"] = Value::Null;
-    fixture.github(json!({"body": [dependency, replacement]}));
-    let mut github: Value =
-        serde_json::from_slice(&std::fs::read(fixture.world.path().join("gh.json")).unwrap())
-            .unwrap();
-    github["repos/right/repo/pulls/5"] = json!({"body": unmerged});
-    github["repos/right/repo/pulls/6"] = json!({"body": dependency});
-    github["repos/right/repo/pulls?state=all&head=right%3Aissue-42&per_page=100&page=1"] =
-        json!({"body": [unmerged, dependency, replacement]});
-    fixture.world.plant("gh.json", &github);
-    let closed = fixture.close();
-    assert_eq!(closed["result"]["word"], "closed", "{closed:?}");
-    assert_eq!(fixture.world.fleet()["lanes"][0]["cycle"]["pr"], 7);
+    fixture.world.plant(
+        "gh.json",
+        &json!({
+            report_closed_page("right/repo", 1): {"body": [fixture.pull("right", "ken-42")]},
+            report_closed_page("wrong/repo", 1): {"exit": 1}
+        }),
+    );
+    assert!(fixture.due().is_some());
+
+    // Another unbound Linear lane makes the connected repository relevant
+    // to ordinary inventory, so per-phase validation still has to reject it.
+    fleet["lanes"].as_array_mut().unwrap().push(json!({
+        "item": "KEN-99", "tracker": "linear", "status": "running", "launched_at": fixture.launched,
+        "mail_root": fixture.world.path()
+    }));
+    fixture.world.write_fleet(&fleet);
+    let mut open = fixture.pull("right", "ken-42");
+    open["state"] = json!("open");
+    open["merged_at"] = Value::Null;
+    fixture.world.plant(
+        "gh.json",
+        &json!({
+            "repos/right/repo/pulls/7": {"body": open},
+            report_closed_page("right/repo", 1): {"body": []},
+            report_closed_page("wrong/repo", 1): {"body": [fixture.pull("wrong", "ken-42")]}
+        }),
+    );
+    set_report(&mut fixture.report, report::ISSUES_KEY, "1");
+    assert_eq!(fixture.due(), None);
+    let body = report::render(&fixture.report, fixture.now);
+    assert!(!section(&body.unwrap(), "Completed").contains("wrong/repo#7"));
 }
 
 #[test]
@@ -7153,7 +7222,10 @@ fn manual_close_retry_uses_the_standing_delivery_when_github_is_unread() {
     }
     use orch_runtime::ops::{self, Delivery};
     let fixture = JoinedPrWorld::new();
-    let lane = serde_json::from_value(fixture.world.fleet()["lanes"][0].clone()).unwrap();
+    let mut fleet = fixture.world.fleet();
+    fleet["lanes"][0]["pending_pr"] = json!({"repo": "right/repo", "pr": 7, "until_pr": 6});
+    let lane = serde_json::from_value(fleet["lanes"][0].clone()).unwrap();
+    fixture.world.write_fleet(&fleet);
     let mut owner = Owned::sleep();
     let env = Env {
         owner: Some(agent_runtime::intent::Owner {
@@ -7192,8 +7264,36 @@ fn manual_close_retry_uses_the_standing_delivery_when_github_is_unread() {
     let standing = fixture.world.fleet()["intents"][0].clone();
     owner.0.kill().unwrap();
     owner.0.wait().unwrap();
+    let selected = fixture.pull("right", "issue-42");
+    let mut dependency = fixture.pull("right", "dependency-branch");
+    dependency["number"] = json!(6);
+    dependency["state"] = json!("open");
+    dependency["merged_at"] = Value::Null;
+    for (read, key) in [
+        (json!({"body": dependency}), "item-open"),
+        (json!({"exit": 1}), "tracker-read-failed"),
+    ] {
+        fixture.world.plant(
+            "gh.json",
+            &json!({
+                "repos/right/repo/pulls/7": {"body": selected},
+                "repos/right/repo/pulls/6": read
+            }),
+        );
+        let refused = fixture.close();
+        assert_eq!(refused["refusal"]["key"], key, "{refused:?}");
+        if key == "tracker-read-failed" {
+            assert!(
+                refused["refusal"]["fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(["cause", "pr-read-failed"]))
+            );
+        }
+        assert_eq!(fixture.world.fleet()["intents"][0], standing);
+    }
     fixture.world.plant("gh.json", &json!({}));
-    let closed = fixture.close();
+    let closed = fixture.close_with(json!({"op": "close-lane", "item": "issue-42"}));
     assert_eq!(closed["ok"], true, "{closed:?}");
     let fleet = fixture.world.fleet();
     let intent = &fleet["intents"][0];
@@ -7233,20 +7333,26 @@ fn watch_close_records_the_reopened_phases_same_number_pull_request() {
     if !isolated_row("watch_close_records_the_reopened_phases_same_number_pull_request") {
         return;
     }
-    let fixture = JoinedPrWorld::new();
-    let mut fleet = fixture.world.fleet();
-    let prior_close = clock::iso_utc(fixture.now - 3 * 3600 + 60);
-    let lane = &mut fleet["lanes"][0];
-    lane["item"] = json!("KEN-42");
-    lane["tracker"] = json!("linear");
-    lane["repo"] = json!("wrong/repo");
-    lane["cycle"] = json!({"pr": 7, "repo": "right/repo", "stamps": {"merged": fixture.joined}});
-    lane["carried"] = json!([
-        {"item": "KEN-43", "tracker": "linear", "at": clock::iso_utc(fixture.now - 3 * 3600 + 120)}
-    ]);
-    fleet["fleet_log"] = json!([{"kind": "close", "item": "KEN-42", "at": prior_close}]);
-    fixture.world.write_fleet(&fleet);
-    fixture.world.plant(
+    for stale_only in [false, true] {
+        let fixture = JoinedPrWorld::new();
+        let mut fleet = fixture.world.fleet();
+        let prior_close = clock::iso_utc(fixture.now - 3 * 3600 + 60);
+        let lane = &mut fleet["lanes"][0];
+        lane["item"] = json!("KEN-42");
+        lane["tracker"] = json!("linear");
+        lane["repo"] = json!("wrong/repo");
+        let old_repo = if stale_only {
+            "wrong/repo"
+        } else {
+            "right/repo"
+        };
+        lane["cycle"] = json!({"pr": 7, "repo": old_repo, "stamps": {"merged": fixture.joined}});
+        lane["carried"] = json!([
+            {"item": "KEN-43", "tracker": "linear", "at": clock::iso_utc(fixture.now - 3 * 3600 + 120)}
+        ]);
+        fleet["fleet_log"] = json!([{"kind": "close", "item": "KEN-42", "at": prior_close}]);
+        fixture.world.write_fleet(&fleet);
+        fixture.world.plant(
         "linear.json",
         &json!({
             "statuses list": {"body": [{"name": "In Progress", "type": "started"}]},
@@ -7257,54 +7363,76 @@ fn watch_close_records_the_reopened_phases_same_number_pull_request() {
             ]}}}
         }),
     );
-    let pull = fixture.pull("wrong", "ken-42");
-    fixture.world.plant("gh.json", &json!({
+        let mut pull = fixture.pull("wrong", "ken-42");
+        if stale_only {
+            pull["merged_at"] = json!(fixture.joined);
+            std::fs::remove_file(
+                fixture
+                    .world
+                    .path()
+                    .join(".agents/skills/github/scripts/timeline.json"),
+            )
+            .unwrap();
+        }
+        let search_floor = clock::iso_utc(epoch(&prior_close) + 1).replace(':', "%3A");
+        fixture.world.plant("gh.json", &json!({
         "repos/wrong/repo/pulls?state=closed&head=wrong%3Aken-42&per_page=100&page=1": {"body": [pull]},
-        "search/issues?q=repo%3Awrong%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-42%22%20in%3Atitle%2Cbody&per_page=100&page=1":
+        format!("search/issues?q=repo%3Awrong%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-42%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D{search_floor}&per_page=100&page=1"):
             {"body": {"total_count": 0, "incomplete_results": false, "items": []}},
         report_closed_page("right/repo", 1): {"body": []},
         report_closed_page("wrong/repo", 1): {"body": [pull]}
     }));
-    let mut settings = fixture.report.settings.clone();
-    settings.linear_team = Some("kendex".to_owned());
-    settings.reach = Some(agent_runtime::effects::Reach {
-        mail_program: fixture.world.real_report_mail(),
-        mail_root: fixture.world.path().to_owned(),
-        notice_to: agent_runtime::effects::NoticeAudience::Owner,
-        socket: Some(fixture.world.path().join("no-server")),
-    });
-    let mut duty = tracker::body(tracker::Context {
-        fleet: fixture.world.fleet_path(),
-        settings,
-        since: None,
-        gh: fixture.report.gh.clone(),
-        repos: vec!["wrong/repo".to_owned()],
-        locking: Locking::FLOCK,
-        nonce: 7,
-        owner: Env::system().unwrap().owner,
-        shared: fixture.report.shared.clone(),
-    });
-    let mut baseline = Baseline::default();
-    let produced = pass(
-        Duty::Tracker,
-        &mut duty,
-        &mut baseline,
-        &FakeClock::new(),
-        fixture.now,
-    )
-    .unwrap();
-    assert_eq!(produced.failed, None);
-    let fleet = fixture.world.fleet();
-    assert_eq!(fleet["lanes"][0]["status"], "done", "{fleet:?}");
-    let saved = fleet["fleet_log"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find_map(|row| row.get("delivery"))
+        let mut settings = fixture.report.settings.clone();
+        settings.linear_team = Some("kendex".to_owned());
+        settings.reach = Some(agent_runtime::effects::Reach {
+            mail_program: fixture.world.real_report_mail(),
+            mail_root: fixture.world.path().to_owned(),
+            notice_to: agent_runtime::effects::NoticeAudience::Owner,
+            socket: Some(fixture.world.path().join("no-server")),
+        });
+        let mut duty = tracker::body(tracker::Context {
+            fleet: fixture.world.fleet_path(),
+            settings,
+            since: None,
+            gh: fixture.report.gh.clone(),
+            repos: vec!["wrong/repo".to_owned()],
+            locking: Locking::FLOCK,
+            nonce: 7,
+            owner: Env::system().unwrap().owner,
+            shared: fixture.report.shared.clone(),
+        });
+        let mut baseline = Baseline::default();
+        let produced = pass(
+            Duty::Tracker,
+            &mut duty,
+            &mut baseline,
+            &FakeClock::new(),
+            fixture.now,
+        )
         .unwrap();
-    assert_eq!(saved["repo"], "wrong/repo");
-    assert_eq!(saved["carried_items"], json!(["KEN-43"]));
-    assert!(fixture.due().is_some());
+        assert_eq!(produced.failed, None);
+        let fleet = fixture.world.fleet();
+        assert_eq!(fleet["lanes"][0]["status"], "done", "{fleet:?}");
+        if stale_only {
+            assert!(
+                fleet["fleet_log"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["kind"] != "cycle")
+            );
+            continue;
+        }
+        let saved = fleet["fleet_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|row| row.get("delivery"))
+            .unwrap();
+        assert_eq!(saved["repo"], "wrong/repo");
+        assert_eq!(saved["carried_items"], json!(["KEN-43"]));
+        assert!(fixture.due().is_some());
+    }
 }
 
 #[test]
@@ -7421,6 +7549,33 @@ fn retention_keeps_joined_close_proof_for_the_report_window() {
             .iter()
             .any(|row| row.get("delivery").is_some())
     );
+
+    // A direct-push close has no PR snapshot to keep its phase boundary.
+    let mut fixture = fixture;
+    let mut fleet = fixture.world.fleet();
+    fleet["lanes"][0]["carried"] = json!([
+        {"item": "issue-43", "at": clock::iso_utc(epoch(&old) - 1)},
+        {"item": "issue-44", "at": fixture.joined}
+    ]);
+    fleet["fleet_log"] = json!([
+        {"kind": "close", "item": "issue-42", "at": old},
+        {"kind": "cycle", "item": "issue-42", "at": old, "text": "cycle item=issue-42 commit=abcdef1"}
+    ]);
+    fixture.world.write_fleet(&fleet);
+    pass_at(&mut retain, &mut baseline, now);
+    let retained = fixture.world.fleet();
+    assert_eq!(
+        retained["fleet_log"],
+        json!([{"kind": "close", "item": "issue-42", "at": old}])
+    );
+    let mut merge = fixture.pull("right", "issue-42");
+    let merged_at = clock::iso_utc(now - 3600);
+    merge["merged_at"] = json!(merged_at);
+    merge["updated_at"] = json!(merged_at);
+    fixture.github(json!({"body": [merge]}));
+    set_report(&mut fixture.report, report::ISSUES_KEY, "2");
+    let due = report::due(&fixture.report, now, None).unwrap().unwrap();
+    assert!(due.ends_with(" landed=2"), "{due}");
 }
 
 #[test]

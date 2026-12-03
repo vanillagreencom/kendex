@@ -420,7 +420,7 @@ pub fn close_lane(
             return Ok(closed);
         }
         CloseMode::IfTerminal => {
-            let state = prechecked.map_or_else(|| verdict(&read, &lane, &who, true), Ok)?;
+            let state = verdict(&read, &lane, &who, true)?;
             if state == TerminalState::Open {
                 return Err(refused("item-open", &[("item", &r.item)]));
             }
@@ -1041,58 +1041,39 @@ impl Close<'_> {
         else {
             return Ok(None);
         };
-        let gh = github::handle(Path::new("gh"));
-        if let Some((repo, pr)) = github::recorded(self.lane) {
-            let hits = github::landings(
-                &gh,
-                &[],
-                &[github::Landing {
-                    item: self.item(),
-                    floor: Some(floor),
-                    recorded: Some((repo.clone(), pr)),
-                }],
-            )
-            .map_err(|error| error.to_string())?;
-            if hits.contains_key(self.item()) {
-                return Ok(Some(ops::Delivery::Pr {
-                    pr,
-                    repo: Some(repo),
-                }));
-            }
-        }
-        let mut lane = std::borrow::Cow::Borrowed(self.lane);
-        if lane.repo != self.who.repo {
-            lane.to_mut().repo = self.who.repo.clone();
-        }
-        let project_repo = match &self.who.repo {
-            Some(repo) => vec![repo.clone()],
-            None => match crate::repo::of_lane(None, &self.settings.roots.project) {
-                Ok(repo) => vec![repo],
-                Err(crate::repo::Unread::Unresolved)
-                    if !self.settings.reads.connected_repos.is_empty() =>
-                {
-                    Vec::new()
-                }
-                Err(error) => return Err(error.to_string()),
-            },
+        let window = cycle::DeliveryWindow {
+            since: Some(floor),
+            previous_close: self.previous_close,
+            before: None,
         };
-        let floor_iso = agent_runtime::clock::iso_utc(floor);
-        let hits = github::terminal_merge_candidates(
-            &gh,
-            &lane,
-            &project_repo,
+        let plan = cycle::DeliveryPlan::of(
+            self.lane,
+            self.who.repo.as_deref(),
+            &[],
             self.settings,
-            Some(floor),
-            Some(&floor_iso),
+            window,
+            None,
         )
+        .with_project(self.settings)
         .map_err(|error| error.to_string())?;
-        match hits.as_slice() {
-            [] => Ok(None),
-            [(repo, pr)] => Ok(Some(ops::Delivery::Pr {
-                pr: *pr,
-                repo: Some(repo.clone()),
+        let gh = github::handle(Path::new("gh"));
+        match cycle::resolve_delivery(
+            &gh,
+            self.lane,
+            &plan,
+            github::TerminalMergeSource::Live,
+            cycle::DeliveryPolicy::Unique,
+        )
+        .map_err(|error| error.to_string())?
+        {
+            cycle::MergeChoice::NoDelivery => Ok(None),
+            cycle::MergeChoice::Found(delivery) => Ok(Some(ops::Delivery::Pr {
+                pr: delivery.key.number,
+                repo: Some(delivery.key.repo),
             })),
-            _ => Err("multiple-owned-merges".to_owned()),
+            cycle::MergeChoice::Ambiguous { kind, candidates } => {
+                Err(format!("{} candidates={}", kind.cause(), candidates.len()))
+            }
         }
     }
 

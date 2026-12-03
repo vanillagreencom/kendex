@@ -1795,69 +1795,6 @@ fn own_merges(
     Ok(found)
 }
 
-/// The current delivery for a terminal close. A recorded number still
-/// identifies that delivery until the dependency lookup releases it.
-pub(super) fn merge_for_cycle(
-    gh: &Gh,
-    lane: &Lane,
-    repos: &[String],
-    settings: &Settings,
-    since: Option<u64>,
-    since_iso: Option<&str>,
-) -> Result<Option<(String, u64)>> {
-    let candidates = terminal_merge_candidates(gh, lane, repos, settings, since, since_iso)?;
-    Ok(candidates.into_iter().next())
-}
-
-/// The eligible deliveries for a terminal close, in selection order.
-pub(crate) fn terminal_merge_candidates(
-    gh: &Gh,
-    lane: &Lane,
-    repos: &[String],
-    settings: &Settings,
-    since: Option<u64>,
-    since_iso: Option<&str>,
-) -> Result<Vec<(String, u64)>> {
-    let lanes = std::slice::from_ref(lane);
-    let Some(entry) = merge_items(lanes).pop() else {
-        return Ok(Vec::new());
-    };
-    let repos = repositories(repos, lanes, settings);
-    let reads = MergeReads::TerminalClose(since_iso);
-    let OwnMerges {
-        hits, replacement, ..
-    } = own_merges(
-        gh,
-        &entry,
-        &repos,
-        MergeQuery {
-            since,
-            ..MergeQuery::default()
-        },
-        reads,
-    )?;
-    let recorded = lane
-        .extra
-        .get("parked")
-        .or_else(|| lane.extra.get("pending_pr"))
-        .and_then(|row| Some((row.get("repo")?.as_str()?, row.get("pr")?.as_u64()?)));
-    let repo = lane.repo.as_deref().filter(|repo| !repo.is_empty());
-    Ok(hits
-        .into_iter()
-        .filter(|(number, key_repo, _)| {
-            replacement
-                || match (recorded, repo) {
-                    (Some((recorded_repo, pr)), _) => {
-                        pr == *number && recorded_repo.eq_ignore_ascii_case(key_repo)
-                    }
-                    (None, Some(repo)) => repo.eq_ignore_ascii_case(key_repo),
-                    (None, None) => true,
-                }
-        })
-        .map(|(number, repo, _)| (repo, number))
-        .collect())
-}
-
 /// GitHub reads for an already scoped terminal merge lookup.
 #[allow(
     dead_code,

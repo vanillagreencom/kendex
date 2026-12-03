@@ -2500,6 +2500,12 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
         ]}}}));
         quiet_github(&mut world);
+        if hosted && !replacement && !notice {
+            world.gh(
+                "repos/owner/repo/pulls/7",
+                json!({"body": merged_pull(7, "ken-1")}),
+            );
+        }
         // The merged index's reads of the item: its head branch's closed
         // pull requests, the case's merged ones, and its mentions, none.
         let listed: Vec<Value> = pulls.iter().map(|n| merged_pull(*n, "ken-1")).collect();
@@ -2652,6 +2658,10 @@ fn a_parked_lane_whose_item_reads_duplicate_closes_as_a_canceled_one() {
         ]}}}));
         quiet_github(&mut world);
         world.gh(
+            "repos/owner/repo/pulls/7",
+            json!({"body": merged_pull(7, "ken-1")}),
+        );
+        world.gh(
             "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
             json!({ "body": [merged_pull(7, "ken-1")] }),
         );
@@ -2710,6 +2720,10 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
         {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
     ]}}}));
     quiet_github(&mut world);
+    world.gh(
+        "repos/owner/repo/pulls/7",
+        json!({"body": merged_pull(7, "ken-1")}),
+    );
     world.gh(
         "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
         json!({ "body": [merged_pull(7, "ken-1")] }),
@@ -2951,7 +2965,15 @@ fn terminal_close_retries_supersession_after_completion_writes_done() {
             lane["carried"] =
                 json!([{"item": "KEN-2", "tracker": "linear", "at": "2026-09-20T08:51:00Z"}]);
         }
-        world.write_fleet(&json!({"issue_id": "oversee", "lanes": [lane], "fleet_log": []}));
+        let fleet_log = if mode == "watch" {
+            json!([])
+        } else {
+            // Keep the carried item's supersession scope from the earlier phase.
+            // This attempt has no new joined work that needs a delivery read.
+            lane["session_since"] = json!("2026-09-20T08:53:00Z");
+            json!([{"kind": "close", "item": "KEN-1", "at": "2026-09-20T08:52:00Z"}])
+        };
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": [lane], "fleet_log": fleet_log}));
         let boxes = "## Done when\n- [x] Done\n  Evidence: merged\n";
         let mut nodes: Vec<_> = ["KEN-1", "KEN-2"]
             .into_iter()
@@ -3096,7 +3118,7 @@ esac
         } else {
             let request = serde_json::from_value(json!({"item": "KEN-1", "mode": mode})).unwrap();
             let env = agent_runtime::journal::Env {
-                now_secs: SINCE_EPOCH + 1240,
+                now_secs: agent_runtime::clock::epoch_secs("2026-09-20T09:00:00Z").unwrap(),
                 now_nanos: 0,
                 nonce: 7,
                 owner: world.context(settings.clone(), None).owner,

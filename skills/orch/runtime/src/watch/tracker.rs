@@ -2049,7 +2049,7 @@ fn close_terminal_lanes(
 }
 
 /// An ended lane's merge cycle (`ops::cycle`) for its own pull request.
-/// The merged index resolves that pull request ([`github::merge_for_cycle`])
+/// The shared resolver reads that pull request ([`ops::cycle::resolve_delivery`])
 /// before every terminal close whatever `merged` row stands: the item often
 /// ends at the merge, this duty runs before the GitHub duty on the shared
 /// cadence, and a row an earlier pass wrote can name an earlier pull request
@@ -2066,36 +2066,41 @@ fn cycle_of(
     previous_close: Option<u64>,
 ) -> std::result::Result<Option<CycleRow>, String> {
     let gh = github::handle(&ctx.gh);
-    let since_iso = ctx.since.map(clock::iso_utc);
-    let own = match github::merge_for_cycle(
-        &gh,
+    let window = ops::cycle::DeliveryWindow {
+        since: ctx.since,
+        previous_close,
+        before: None,
+    };
+    let plan = ops::cycle::DeliveryPlan::of(
         lane,
+        lane.repo.as_deref(),
         &ctx.repos,
         &ctx.settings,
-        ctx.since,
-        since_iso.as_deref(),
-    ) {
-        Ok(own) => own,
-        Err(e) => return Err(format!("merged-unread {e}")),
-    };
-    let Some((repo, pr)) = own else {
+        window,
+        None,
+    );
+    let choice = ops::cycle::resolve_delivery(
+        &gh,
+        lane,
+        &plan,
+        github::TerminalMergeSource::Live,
+        ops::cycle::DeliveryPolicy::Watch,
+    )
+    .map_err(|error| format!("merged-unread {error}"))?;
+    let ops::cycle::MergeChoice::Found(delivery) = choice else {
         return Ok(None);
     };
-    let same_delivery = lane.extra.get("cycle").is_some_and(|cycle| {
-        cycle["pr"].as_u64() == Some(pr)
-            && cycle["repo"]
-                .as_str()
-                .is_some_and(|saved| saved.eq_ignore_ascii_case(&repo))
-            && previous_close.is_none_or(|close| {
-                ops::cycle::merged_at(cycle).is_some_and(|merged| merged > close)
-            })
-    });
-    if same_delivery {
+    if lane
+        .extra
+        .get("cycle")
+        .and_then(|cycle| ops::cycle::current_pull(cycle, window))
+        .is_some_and(|key| key == delivery.key)
+    {
         return Ok(None);
     }
     let delivery = Delivery::Pr {
-        pr,
-        repo: Some(repo),
+        pr: delivery.key.number,
+        repo: Some(delivery.key.repo),
     };
     match ops::cycle::recorded(
         &ctx.settings,
