@@ -4692,6 +4692,88 @@ mod dev_artifacts {
                 .env("GH_FAKE_LOG", self.root.join("gh.log"));
             command
         }
+        fn proof_tracker(&self) -> Command {
+            let tracker = write(
+                &self.root,
+                "proof-linear.sh",
+                r#"#!/usr/bin/env bash
+set -eu
+case "$1/$2" in
+  graphql/--query)
+    key=$(jq -r '.id' <<<"$5")
+    cat "$LINEAR_ITEMS_DIR/$key.json"
+    ;;
+  issues/bulk-get)
+    jq -sc '{issues:{nodes:map(.issue)}}' "$LINEAR_ITEMS_DIR/$3.json"
+    ;;
+  done-when/parse)
+    exec "$SOURCE_LINEAR" "$@"
+    ;;
+  issues/complete)
+    printf '%s\n' "$*" >>"$LINEAR_FAKE_LOG"
+    printf '%s\n' '{"success":true}'
+    ;;
+  issues/get)
+    if [[ "${4:-}" == --approved-triage-file ]]; then
+      jq -e --arg uuid "uuid-$3" '.uuid == $uuid and .verification.actor == "fleet-app"' "$5" >/dev/null
+      cat "$LINEAR_ITEMS_DIR/$3.proof"
+    else
+      exec "$BASE_TRACKER" "$@"
+    fi
+    ;;
+  *)
+    printf '%s\n' "$*" >>"$LINEAR_FAKE_LOG"
+    exit 2
+    ;;
+esac
+"#,
+            );
+            let mut permissions = fs::metadata(&tracker).unwrap().permissions();
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(0o755);
+            fs::set_permissions(&tracker, permissions).unwrap();
+            let mut command = self.tracked();
+            command
+                .env("OVERSEE_WATCH_TRACKER", tracker)
+                .env("BASE_TRACKER", fixtures().join("linear-items/linear.sh"))
+                .env(
+                    "SOURCE_LINEAR",
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linear/scripts/linear.sh"),
+                );
+            command
+        }
+
+        fn approved_mirror(&self, body: &str) -> Value {
+            self.linear_item("KEN-9", Some("## Done when\n- [ ] Outside check\n\n**Supersedes**:\n- KEN-2 (at-completion): outside text"));
+            let file = self.root.join("items/KEN-9.json");
+            let mut issue: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            issue["issue"]["syncedWith"] =
+                json!([{"metadata":{"owner":"o","repo":"r","number":9}}]);
+            fs::write(file, issue.to_string()).unwrap();
+            let approval = json!({"uuid":"uuid-KEN-9","kind":"approved","ask":"owner-ask",
+                "answer":"owner-answer","body":body,"repo":"o/r","number":9,
+                "verification":{"actor":"fleet-app","kind":"bot","digest":"a".repeat(64)}});
+            self.approved_fleet(&approval);
+            fs::write(
+                self.root.join("items/KEN-9.proof"),
+                json!({"description":body,"completion_state":"Done","delivery":null}).to_string(),
+            )
+            .unwrap();
+            approval
+        }
+
+        fn approved_fleet(&self, approval: &Value) {
+            fs::write(
+                agent_runtime::record::fleet_path(&self.state),
+                json!({"lanes":[{"item":"KEN-9","tracker":"linear","repo":"o/r","status":"stopped",
+                    "mail_root":self.wt}],
+                    "triage_decisions":{"KEN-9":{"uuid":approval["uuid"],
+                        "phase":"verified","action":"take-over","launch":approval}}})
+                .to_string(),
+            )
+            .unwrap();
+        }
+
         /// The GitHub issue 8 of `o/r`, the world's own item, delegated at
         /// the current HEAD, its description `body`; the checkout's origin
         /// names the repository where `origin` holds.
@@ -4766,7 +4848,7 @@ mod dev_artifacts {
                 "## Completion Summary\n\nThe comparison found the two equal.\n",
             )
             .unwrap();
-            self.tracked()
+            self.proof_tracker()
                 .args(["dev-return", "--text", "write", "--worktree"])
                 .arg(&self.wt)
                 .args(["--issue", key, "--round-id", "r1", "--kind", kind])
@@ -4827,7 +4909,7 @@ mod dev_artifacts {
             r#"{"op": "accept-result", "round_id": "r1", "outcome": "no-change"}"#,
         );
         let closed = result(
-            &w.command()
+            &w.proof_tracker()
                 .args(["op", "--item", "KEN-9", "--request"])
                 .arg(&request)
                 .output()
@@ -4847,6 +4929,212 @@ mod dev_artifacts {
         let answer = check(&w);
         assert_eq!(answer["verdict"], "retry");
         assert_eq!(answer["reason"], "head_moved");
+    }
+
+    #[test]
+    fn a_hosted_approved_receipt_needs_the_controller_binding() {
+        let w = World::new();
+        let approval = w.approved_mirror(PERMIT);
+        fs::remove_file(agent_runtime::record::fleet_path(&w.state)).unwrap();
+        let stage = w.wt.join("tmp/approved-triage-scope-KEN-9.json");
+        let file = w.wt.join("tmp/approved-triage-checklist-KEN-9.json");
+        fs::write(&stage, approval.to_string()).unwrap();
+        fs::write(&file, approval.to_string()).unwrap();
+        let out = w.no_change("KEN-9", "implement", "not-run", PERMIT, &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let receipt = w.wt.join("tmp/dev-return-KEN-9-r1.json");
+        let candidate: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        assert_eq!(candidate["no_change_approval"]["actor"], "fleet-app");
+        let accept = || {
+            w.proof_tracker()
+                .args([
+                    "op",
+                    "--item",
+                    "KEN-9",
+                    "--request-json",
+                    &json!({"op":"accept-result","round_id":"r1","outcome":"no-change",
+                "end":{"from_artifact":receipt}})
+                    .to_string(),
+                ])
+                .output()
+                .unwrap()
+        };
+        let assert_refused = |out: Output| {
+            assert!(
+                !out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                stderr(&out).contains("no-change-unverifiable"),
+                "{}",
+                stderr(&out)
+            );
+        };
+        assert_refused(accept());
+        w.approved_fleet(&approval);
+        let mut forged = candidate.clone();
+        forged["no_change_approval"]["actor"] = json!("different-app");
+        fs::write(&receipt, forged.to_string()).unwrap();
+        assert_refused(accept());
+        let mut outside = candidate.clone();
+        outside["no_change"] = json!("Outside check");
+        fs::write(&receipt, outside.to_string()).unwrap();
+        assert_refused(accept());
+        fs::write(&receipt, candidate.to_string()).unwrap();
+        let out = accept();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(result(&out)["report"]["outcome"], "no-change");
+    }
+
+    #[test]
+    fn approved_publication_binds_the_original_pr_before_partial_settlement() {
+        let w = World::new();
+        let body = "## Done when\n- [ ] First branch box\n- [ ] Second branch box";
+        let approval = w.approved_mirror(body);
+        fs::write(
+            w.root.join("items/KEN-9.proof"),
+            json!({"description":body,"completion_state":null,"delivery":null}).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(fixtures().join("gh/gh"), w.root.join("gh")).unwrap();
+        let pull = |pr: u64, state: &str, merged: Value| {
+            let record = json!({"uuid":approval["uuid"],"ask":approval["ask"],"answer":approval["answer"],
+                "digest":approval["verification"]["digest"],"repo":"o/r","pr":pr,"head":"b".repeat(40),
+                "boxes":{"1":"observed"}});
+            json!({"number":pr,"state":state,"title":"Test", "body":format!("## Approved Triage evidence\nApproved Triage delivery: {record}\n"),
+                "merged_at":merged,"merge_commit_sha":"c".repeat(40),"author_association":"MEMBER",
+                "head":{"sha":"b".repeat(40),"ref":"ken-9","repo":null},"base":{"ref":"main","sha":"d".repeat(40)},"user":null})
+        };
+        let plant = |first: Value, second: Value| {
+            fs::write(
+                w.root.join("gh.json"),
+                json!({
+                    "repos/o/r/pulls/8":{"body":first},"repos/o/r/pulls/9":{"body":second}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let state_pr = |pr: &str, settle: bool| {
+            let mut command = w.proof_tracker();
+            command
+                .env("PATH", support::tool_path(&[w.root.as_path()]))
+                .args([
+                    "state",
+                    "approved-pr",
+                    "--item",
+                    "KEN-9",
+                    "--repo",
+                    "o/r",
+                    "--pr",
+                    pr,
+                ]);
+            if settle {
+                command.arg("--settle");
+            }
+            command.output().unwrap()
+        };
+        plant(pull(8, "open", Value::Null), pull(9, "open", Value::Null));
+        let bound = state_pr("8", false);
+        assert!(bound.status.success(), "{}", stderr(&bound));
+        assert_eq!(result(&bound)["delivery"]["pr"], 8);
+        let later = state_pr("9", false);
+        assert!(
+            !later.status.success(),
+            "{}",
+            String::from_utf8_lossy(&later.stdout)
+        );
+        plant(
+            pull(8, "closed", json!("2026-12-01T00:00:00Z")),
+            pull(9, "closed", json!("2026-12-02T00:00:00Z")),
+        );
+        let refused = state_pr("9", true);
+        assert_eq!(result(&refused)["status"], "unsettled");
+        let partial = state_pr("8", true);
+        assert!(partial.status.success(), "{}", stderr(&partial));
+        assert_eq!(
+            result(&partial)["note"],
+            "boxes-unticked cause=approved-triage-proof-incomplete"
+        );
+        let log = fs::read_to_string(w.root.join("linear.log")).unwrap();
+        let writes: Vec<_> = log
+            .lines()
+            .filter(|line| line.starts_with("issues complete "))
+            .collect();
+        assert_eq!(writes.len(), 1, "{log}");
+        assert!(
+            writes[0].contains("--record-evidence-only") && writes[0].contains("\"pr\":8"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn terminal_close_reads_attributed_proof_and_never_retries_outside_supersession() {
+        let w = World::new();
+        w.approved_mirror("## Done when\n- [x] Approved check\n  Evidence: observed");
+        let issue = w.root.join("items/KEN-9.json");
+        let mut node: Value = serde_json::from_slice(&fs::read(&issue).unwrap()).unwrap();
+        node["issue"]["state"] = json!({"name":"Done","type":"completed"});
+        fs::write(issue, node.to_string()).unwrap();
+        let verdict = || {
+            let out = w
+                .proof_tracker()
+                .args([
+                    "op",
+                    "--fleet",
+                    "--request-json",
+                    r#"{"op":"close-lane","item":"KEN-9","mode":"terminal-state"}"#,
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            result(&out)
+        };
+        assert_eq!(verdict()["state"], "completed");
+        fs::write(w.root.join("items/KEN-9.proof"), json!({"description":"## Done when\n- [ ] Approved check","completion_state":"Verifying","delivery":null}).to_string()).unwrap();
+        assert_eq!(verdict()["state"], "open");
+        let fleet = agent_runtime::record::fleet_path(&w.state);
+        let mut carrier: Value = serde_json::from_slice(&fs::read(&fleet).unwrap()).unwrap();
+        carrier["lanes"][0]["carried"] = json!([{"item":"KEN-10","tracker":"linear","repo":"o/r",
+            "at":"2026-12-01T00:00:00Z","paths":[]}]);
+        let mut canceled_approval = carrier["triage_decisions"]["KEN-9"].clone();
+        canceled_approval["uuid"] = json!("uuid-KEN-10");
+        canceled_approval["launch"]["uuid"] = json!("uuid-KEN-10");
+        carrier["triage_decisions"]["KEN-10"] = canceled_approval;
+        fs::write(&fleet, carrier.to_string()).unwrap();
+        fs::write(
+            w.root.join("items/KEN-10.json"),
+            json!({"issue":{"id":"uuid-KEN-10",
+            "identifier":"KEN-10","description":"## Done when\n- [ ] Outside check",
+            "state":{"name":"Canceled","type":"canceled"}}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            w.root.join("items/KEN-9.proof"),
+            json!({"description":"## Done when\n- [x] Approved check\n  Evidence: observed",
+                "completion_state":"Done","delivery":null})
+            .to_string(),
+        )
+        .unwrap();
+        let close = w
+            .proof_tracker()
+            .args([
+                "op",
+                "--fleet",
+                "--request-json",
+                r#"{"op":"close-lane","item":"KEN-9","mode":"if-terminal"}"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(close.status.success(), "{}", stderr(&close));
+        assert_eq!(result(&close)["word"], "closed");
+        assert!(
+            !fs::read_to_string(w.root.join("linear.log"))
+                .unwrap_or_default()
+                .contains("--retry-supersession")
+        );
     }
 
     /// A round that should have changed something cannot end as one that

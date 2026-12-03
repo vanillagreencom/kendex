@@ -27,8 +27,9 @@ A `verifying-merge-unread` item is one the reconciliation's search found no merg
 For an approved mirror, read the delivery from its attributed proof through
 [start.md § Approved Triage checklist](start.md#approved-triage-checklist).
 Use that delivery's merge time and revision. If no exact delivery is recorded,
-reconcile its original merge through [merge-pr.md § 5](merge-pr.md#5-execute-the-merge)
-before judging its remaining checks.
+run the approved merge settlement in [merge-pr.md § 5](merge-pr.md#5-execute-the-merge)
+for the original PR. Use its recorded approval and merge time to corroborate
+a legacy PR, and leave an ambiguous or unread original delivery unresolved.
 
 For other items:
 
@@ -71,7 +72,7 @@ On `idle-after-return` or a recovery event for an existing reading lane, take st
 
 **Completion.**
 
-- For a mirror take-over, use [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for each reading and completion, including a failure or waiver. Pass its approval file with the recorded delivery's merge time. A proof readback refusal identifies the comment to reconcile before retrying. Read attributed comments with `linear.sh comments list [ITEM] --actors`, use the bound author's numbered proof and preserve the synced description.
+- For a mirror take-over, use [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for each reading and completion, including a failure or waiver. Pass its approval file with the recorded delivery's merge time. A proof readback refusal identifies the comment to reconcile before retrying. Read attributed comments with `linear.sh comments bulk-list [ITEM] --format=safe`, use the bound author's numbered proof and preserve the synced description.
 - Complete a proved box, a merged item and a container through the steps of [oversee-events.md § Verification](../references/oversee-events.md#verification): the evidence comment and file, `linear.sh issues complete` with the merge's `--post-merge-at`, `orch-runtime container-close` for a container, and the parent's close.
 - For a recorded failed check on a Linear item, keep the box open until its repair item is filed. Once filed, write `[N]: [REPAIR_ID] [REASON]` to the evidence file and run `.agents/skills/linear/scripts/linear.sh issues complete [ITEM] --post-merge-at [MERGED_AT] --done-when-failed [N] --evidence-file [FILE]`. Cite the recorded failure in the reason.
 - A GitHub item, `[OWNER/REPO]#[N]`, takes that section's GitHub form in their place.
@@ -150,8 +151,8 @@ and do not take the rewrite steps below.
 
 - Select the reader through [communication-modes.md § Owner-only verification](../references/communication-modes.md#owner-only-verification). With no overseer, this pass takes an accessible tool reading and a delegate reading follows the delegate notice route.
 - For an owner-only reading or § 2's ask on a GitHub item, `[OWNER/REPO]#[N]`, use the [GitHub owner ask form in oversee-events.md § Verification](../references/oversee-events.md#github-owner-asks).
-- Read `lane-mail pending --item overseer --to owner` for an ask covering the same box. If none exists, record one under [communication-modes.md § Owner asks](../references/communication-modes.md#owner-asks). Name the box, the check, where to run it and the evidence you need.
-- For an approved mirror's missed deadline, send the ask with `--reserved`. On later passes, accept only the owner answer to the ask for that exact approval, box, delivery and deadline. A pending ask, a recommendation or a reply to another binding leaves the box open.
+- Read `lane-mail pending --item overseer --to owner`. For an approved missed deadline, reuse only a reserved ask for the exact approval, delivery, box and expired deadline. If the box has an ordinary reading ask, use the mailbox replacement route or send the reserved ask for the deadline under [communication-modes.md § Owner asks](../references/communication-modes.md#owner-asks). Only an explicit owner answer to the reserved ask resolves it.
+- For other readings, reuse a pending ask for the same box or record one under the same owner-ask rule. Name the box, check, source and evidence required.
 - On a later pass without an overseer, run `lane-mail owner-answers --item overseer` to import Linear answers. Read the answer bound to the ask ID in `lane-mail events --item overseer`. Leave the box open if the evidence is still owed.
 - Apply § 2's approved mirror rule to its bound deadline answer. Keep the ask open while its reading or waiver is still owed.
 - Apply § 2 step 3 to other choices. For a reading, record its evidence on the item and complete a passing check under § 1. Close the owner ask once its outcome is recorded.

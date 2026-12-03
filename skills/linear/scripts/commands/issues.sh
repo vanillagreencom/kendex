@@ -3751,7 +3751,7 @@ approved_triage_binding() {
 
 APPROVED_DELIVERY_JQ='def approved_delivery($approved):
     type == "object" and (.repo == ($approved.repo | ascii_downcase))
-    and (.pr | type == "number" and . > 0 and floor == .)
+    and (if .pr == null then .head == .commit else (.pr | type == "number" and . > 0 and floor == .) end)
     and all([.head, .commit][]; type == "string" and test("^[0-9a-f]{40}$"))
     and (.merged_at | type == "string" and test("Z$"));'
 
@@ -3813,12 +3813,13 @@ approved_triage_read() {
     progress=$(approved_triage_progress "$issue" "$approval") || return 1
     body=$(approved_triage_body "$approval" "$progress" | jq -er '.') || return 1
     parsed=$(done_when_parse "${body%.}" '[]') || return 1
-    jq -c --argjson progress "$progress" '{description, completion_state, merged_at: $progress.merged_at, delivery: $progress.delivery}' <<<"$parsed"
+    jq -c --argjson progress "$progress" '{description, completion_state, merged_at: $progress.merged_at,
+        delivery: $progress.delivery, proved_boxes: ($progress.boxes | keys | map(tonumber))}' <<<"$parsed"
 }
 
 approved_triage_record() {
     local issue="$1" approval="$2" prior="$3" stamp="$4" met="$5" retire="$6" proof="$7" delivery="$8"
-    local patch reply comment_id checked marker returned status=0 cause=readback-unavailable
+    local patch reply comment_id checked marker returned credential disposition status=0 cause=readback-unavailable
     patch=$(jq -ceS --arg at "$stamp" --argjson delivery "$delivery" --argjson met "$met" --argjson retire "$retire" \
         --argjson proof "$proof" '
         .boxes as $old
@@ -3836,7 +3837,11 @@ approved_triage_record() {
         return 0
     fi
     marker=$(jq -r '.marker' <<<"$approval") || return 1
-    comment_id=$(linear_effect_uuid kendex-approved-triage-proof "$marker" "$patch") || return 1
+    # Observation text changes on a later read. The disposition keeps its
+    # write identity, and a different credential can reconcile a wrong actor.
+    credential=$(linear_credential_binding) || return 1
+    disposition=$(jq -cS '.boxes |= map_values(.action)' <<<"$patch") || return 1
+    comment_id=$(linear_effect_uuid kendex-approved-triage-proof "$marker" "$credential" "$disposition") || return 1
     if jq -e --arg id "$comment_id" '.records | has($id)' <<<"$prior" >/dev/null; then
         cause=actor-or-proof-mismatch
     else

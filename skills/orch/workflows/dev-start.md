@@ -414,6 +414,7 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
    ```
 
    - `outcome` is the table's word: `pass`, `pass-excused`, `handed-over`, `no-change` or `fail`. `pass-excused` needs an exception the round began with.
+   - For an approved mirror's no-change result, give the real receipt to the overseer on the control host. The overseer runs this same acceptance there, adding `"end":{"from_artifact":"[RECEIPT_PATH]"}` with its retained copy of the checked receipt. The runtime matches its approval and verification actor against the current fleet record before the stage can close.
    - `summary_file` holds the receipt's `summary`, written to that path with the harness file tool.
    - `[SCREENSHOTS]` is the receipt's `screenshots` as the check echoed it, `[]` where it echoed none.
    - Omit `summary_file` and `attachments` for a bundled round. Its dev agent posts each sub-issue's summary under [dev-implement.md § 9.1](../../dev/workflows/dev-implement.md#91-completion-summary-file), and the parent's under [§ 11](../../dev/workflows/dev-implement.md#11-return-bundled).

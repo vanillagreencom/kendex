@@ -1811,11 +1811,13 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         )
     };
     use super::verifying::ReportCheck;
-    let check_status = |key: &IssueRef, result: &ReportCheck| -> &'static str {
+    let check_status = |key: &IssueRef, result: &ReportCheck| -> String {
         match result {
-            ReportCheck::Clear => "the checklist has no remaining final checks",
-            ReportCheck::Pending(status) => status,
-            ReportCheck::Invalid => "the final checklist needs correction before it can be checked",
+            ReportCheck::Clear => "the checklist has no remaining final checks".to_owned(),
+            ReportCheck::Pending(status) => status.clone(),
+            ReportCheck::Invalid => {
+                "the final checklist needs correction before it can be checked".to_owned()
+            }
             ReportCheck::Unread(cause) => {
                 let source = if matches!(key, IssueRef::Linear(_)) {
                     "Linear"
@@ -1823,7 +1825,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                     "GitHub"
                 };
                 note_issue_read(source, Some(&key.label()), cause);
-                "the final checklist could not be read"
+                "the final checklist could not be read".to_owned()
             }
         }
     };
@@ -1941,7 +1943,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 out.push_str(&if technical { format!(
                     "- {}: {}; issue stage age=unread (no stage-entry reader, as of {}); issue created {}.\n",
                     cell(&item.id),
-                    approved.as_ref().map_or("post-merge checks", |check| check_status(&key, check)),
+                    approved.as_ref().map_or_else(|| "post-merge checks".to_owned(), |check| check_status(&key, check)),
                     clock::iso_utc(now),
                     cell(&item.created_at)
                 ) } else {
@@ -1950,7 +1952,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                     let status = check_status(&key, &check);
                     let status = match item.blocked_by_open.first() {
                         Some(id) => format!("{} and {status}", dependency_reason(benefit(id))),
-                        None => status.to_owned(),
+                        None => status,
                     };
                     plain(&item.id, &status)
                 });
@@ -1971,7 +1973,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         out.push_str("- Some GitHub final checks could not be read.\n");
     }
     for (key, check) in &extra_checks {
-        out.push_str(&plain_key(key, check_status(key, check)));
+        out.push_str(&plain_key(key, &check_status(key, check)));
     }
     out.push_str("\nActive workers:\n");
     let scripts = ctx

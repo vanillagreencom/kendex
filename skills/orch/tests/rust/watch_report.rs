@@ -753,6 +753,93 @@ fn verification_and_report_run_with_the_controller_dead_walled_and_off() {
     assert_eq!(answers[0], answers[2], "dead reads as absent does");
 }
 
+#[test]
+fn approved_verification_and_report_keep_the_original_delivery_deadline() {
+    let world = World::new();
+    let body = "## Done when\n- [ ] Post-merge: job time <= 600 s; Where: https://github.com/owner/repo/actions/runs/5/job/77; Why after merge: main; Trigger: merge; Deadline: +48h";
+    let later = github::Inventory {
+        merged: [("KEN-9".to_owned(), vec!["owner/repo#19".to_owned()])].into(),
+        ..Default::default()
+    };
+    world.write_fleet(&json!({"lanes": [], "fleet_log": [], "launch_queue": [],
+        "triage_decisions":{"KEN-9":{"uuid":"uuid-KEN-9","phase":"verified","action":"take-over",
+            "launch":{"kind":"approved","ask":"owner-ask","answer":"owner-answer","repo":"owner/repo",
+                "number":42,"body":body,"verification":{"kind":"bot","actor":"fleet-app","digest":"a".repeat(64)}}}}}));
+    world.plant(
+        "gh.json",
+        &json!({
+            "repos/owner/repo/actions/jobs/77":{"body":{"id":77,"run_id":5,"name":"perf",
+                "head_sha":"a".repeat(40),"status":"completed","conclusion":"success",
+                "started_at":"2026-10-01T00:00:00Z","completed_at":"2026-10-01T00:00:05Z",
+                "check_run_url":"https://api.github.com/repos/owner/repo/check-runs/77"}}
+        }),
+    );
+    let clock = FakeClock::new();
+    let now = epoch("2026-10-04T00:00:00Z");
+    let delivery = json!({"repo":"owner/repo","pr":8,"head":"b".repeat(40),
+        "commit":"a".repeat(40),"merged_at":"2026-10-01T00:00:00Z"});
+    let replies = |delivery: Value| {
+        world.plant(
+            "linear.json",
+            &json!({
+                "issues get":{"body":{"description":body,"completion_state":"Verifying",
+                    "merged_at":"2026-10-01T00:00:00Z","delivery":delivery}}
+            }),
+        )
+    };
+    let shared = shared_with(vec![verifying_item("KEN-9", "1", DEADLINE_BOXES, false)]);
+    shared.lock().unwrap().github = Some(later);
+    let reported = Lines::default();
+    let mut run = verifying::body(world.verifying_context(shared.clone(), reported.clone()));
+    replies(Value::Null);
+    pass(
+        Duty::Verification,
+        &mut run,
+        &mut Baseline::default(),
+        &clock,
+        now,
+    )
+    .unwrap();
+    assert!(reported.lock().unwrap().is_empty());
+    let mut report = world.report_context();
+    report.shared = shared;
+    let unread = report::render(&report, now).unwrap();
+    assert!(
+        unread.contains("the final checklist could not be read"),
+        "{unread}"
+    );
+
+    replies(delivery);
+    let events = pass(
+        Duty::Verification,
+        &mut run,
+        &mut Baseline::default(),
+        &clock,
+        now,
+    )
+    .unwrap();
+    let rows = reported.lock().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("deadline=2026-10-03T00:00:00Z")
+                && row.contains("read=unread cause=owner-ruling")),
+        "{rows:?}"
+    );
+    assert!(
+        rendered(&events)
+            .iter()
+            .any(|line| line.contains("deadline=2026-10-03T00:00:00Z")
+                && line.contains("read=unread"))
+    );
+    let body = report::render(&report, now).unwrap();
+    assert!(body.contains("deadline 2026-10-03T00:00:00Z"), "{body}");
+    assert!(
+        !lines(&world.path().join("linear.log"))
+            .iter()
+            .any(|line| line.starts_with("issues complete "))
+    );
+}
+
 /// One owed item from its row: id, state, priority, lane, host, harness,
 /// model, delivery.
 type OwedRow<'a> = (

@@ -1125,6 +1125,17 @@ enum StateOp {
         #[arg(long)]
         item: String,
     },
+    /// Bind a published PR before arming it or settle its approved proof after merge.
+    ApprovedPr {
+        #[arg(long)]
+        item: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        pr: u64,
+        #[arg(long)]
+        settle: bool,
+    },
     /// A read-only snapshot with the file's version and revision.
     Inspect {
         #[command(flatten)]
@@ -3491,6 +3502,25 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 },
             )?;
             Ok(serde_json::json!({"item": item, "approval": scope}))
+        }
+        StateOp::ApprovedPr {
+            item,
+            repo,
+            pr,
+            settle,
+        } => {
+            if confine::confined() {
+                return Err(agent_runtime::Error::refused(
+                    "approved-triage-overseer-required",
+                    &[("item", &item)],
+                )
+                .into());
+            }
+            if settle {
+                ops::boxes::settle_publication(&settings, &item, &repo, pr)
+            } else {
+                ops::boxes::bind_publication(&settings, &item, &repo, pr, locking)
+            }
         }
         StateOp::Inspect {
             target,

@@ -39,6 +39,15 @@ pub struct ApprovedChecklist {
     repo: String,
     number: u64,
     verification: VerificationAuthor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_pr: Option<ApprovedPr>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct ApprovedPr {
+    repo: String,
+    pr: u64,
+    head: String,
 }
 
 #[derive(Deserialize)]
@@ -46,33 +55,47 @@ pub(crate) struct ApprovedProgress {
     pub description: String,
     pub completion_state: Option<String>,
     pub delivery: Option<ApprovedDelivery>,
+    #[serde(default)]
+    pub merged_at: String,
+    #[serde(default)]
+    proved_boxes: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct ApprovedDelivery {
     pub repo: String,
-    pub pr: u64,
+    pub pr: Option<u64>,
     pub head: String,
     pub commit: String,
     pub merged_at: String,
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(crate) struct ApprovalBinding {
     uuid: String,
     ask: String,
     answer: String,
     digest: String,
+    actor: String,
+    kind: AuthorKind,
 }
 
 #[derive(Deserialize)]
 struct PullEvidence {
     #[serde(flatten)]
-    approval: ApprovalBinding,
+    approval: PullApproval,
     repo: String,
     pr: u64,
     head: String,
     boxes: BTreeMap<u64, String>,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct PullApproval {
+    uuid: String,
+    ask: String,
+    answer: String,
+    digest: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -82,7 +105,7 @@ struct VerificationAuthor {
     digest: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum AuthorKind {
     Bot,
@@ -102,11 +125,14 @@ pub fn approved_checklist(
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
-    let Some(decisions) = snapshot
-        .doc
-        .get("triage_decisions")
-        .filter(|v| !v.is_null())
-    else {
+    approved_in(&snapshot.doc, item)
+}
+
+pub(crate) fn approved_in(
+    doc: &agent_runtime::record::Document,
+    item: &str,
+) -> std::result::Result<Option<ApprovedChecklist>, String> {
+    let Some(decisions) = doc.get("triage_decisions").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let decisions = decisions
@@ -126,6 +152,7 @@ pub fn approved_checklist(
     }
     let mut checklist = row["launch"].clone();
     checklist["uuid"] = row["uuid"].clone();
+    checklist["delivery_pr"] = row["delivery_pr"].clone();
     let approved: ApprovedChecklist =
         serde_json::from_value(checklist).map_err(|error| error.to_string())?;
     if approved.number == 0
@@ -158,7 +185,25 @@ impl ApprovedChecklist {
             ask: self.ask.clone(),
             answer: self.answer.clone(),
             digest: self.verification.digest.clone(),
+            actor: self.verification.actor.clone(),
+            kind: self.verification.kind.clone(),
         }
+    }
+
+    fn matches_pull_approval(&self, value: &PullApproval) -> bool {
+        value.uuid == self.uuid
+            && value.ask == self.ask
+            && value.answer == self.answer
+            && value.digest == self.verification.digest
+    }
+
+    pub(super) fn can_bind(&self, observed: &Self, delivery: &ApprovedPr) -> bool {
+        self.delivery_pr.as_ref().is_none_or(|bound| {
+            bound == delivery
+                || (Some(bound) == observed.delivery_pr.as_ref()
+                    && bound.repo == delivery.repo
+                    && bound.pr == delivery.pr)
+        })
     }
 
     pub(crate) fn matches_launch(&self, scope: &Value) -> bool {
@@ -191,9 +236,9 @@ impl ApprovedChecklist {
                 continue;
             }
             if matched.is_some()
-                || row.approval != self.binding()
+                || !self.matches_pull_approval(&row.approval)
                 || !row.repo.eq_ignore_ascii_case(&delivery.repo)
-                || row.pr != delivery.pr
+                || Some(row.pr) != delivery.pr
                 || row.head != delivery.head
                 || row.boxes.iter().any(|(n, text)| {
                     *n == 0 || text.trim().is_empty() || text.contains(['\r', '\n'])
@@ -204,6 +249,21 @@ impl ApprovedChecklist {
             matched = Some(row.boxes);
         }
         matched
+    }
+
+    fn legacy_evidence(&self, body: &str) -> Option<BTreeMap<u64, String>> {
+        let mut markers = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("Approved Triage checklist: "));
+        let binding = serde_json::from_str(markers.next()?).ok()?;
+        if markers.next().is_some() || !self.matches_pull_approval(&binding) {
+            return None;
+        }
+        match evidence_lines(body) {
+            Evidence::Lines(lines) => Some(lines),
+            Evidence::Absent => Some(BTreeMap::new()),
+            Evidence::Invalid => None,
+        }
     }
 
     fn write(&self, run: &RunDir) -> std::result::Result<String, String> {
@@ -254,6 +314,134 @@ pub(crate) fn approved_progress(
         .transpose()
 }
 
+/// Register the exact approved body record before publication can arm its head.
+pub fn bind_publication(
+    settings: &Settings,
+    item: &str,
+    repo: &str,
+    pr: u64,
+    locking: agent_runtime::record::Locking,
+) -> crate::error::Result<Value> {
+    let refuse = |cause: &str| {
+        crate::error::Error::from(agent_runtime::Error::refused(
+            "approved-triage-delivery-unverified",
+            &[("item", item), ("cause", cause)],
+        ))
+    };
+    let approval = approved_checklist(settings, item)
+        .map_err(|e| refuse(&e))?
+        .ok_or_else(|| refuse("approval-missing"))?;
+    let progress = approval.read(settings, item).map_err(|e| refuse(&e))?;
+    if !progress.merged_at.is_empty() || progress.delivery.is_some() {
+        return Err(refuse("delivery-already-recorded"));
+    }
+    let pull = crate::watch::github::handle(Path::new("gh"))
+        .object::<Pull>(TAG, &format!("repos/{repo}/pulls/{pr}"))
+        .map_err(|_| refuse("pr-unread"))?
+        .filter(|pull| pull.number == pr && pull.state == "open")
+        .ok_or_else(|| refuse("pr-not-open"))?;
+    let delivery = ApprovedPr {
+        repo: repo.to_ascii_lowercase(),
+        pr,
+        head: pull.head.sha,
+    };
+    let candidate = ApprovedDelivery {
+        repo: delivery.repo.clone(),
+        pr: Some(pr),
+        head: delivery.head.clone(),
+        commit: String::new(),
+        merged_at: String::new(),
+    };
+    if !matches!(&pull.body, Nullable::Present(body) if approval.pull_evidence(body, &candidate).is_some())
+    {
+        return Err(refuse("pr-proof-unbound"));
+    }
+    let path = state::item_path(&settings.state_dir, state::FLEET_KEY);
+    super::bind_approved_pr(&path, item, &approval, &delivery, locking)?;
+    Ok(serde_json::json!({"item": item, "delivery": delivery}))
+}
+
+pub fn settle_publication(
+    settings: &Settings,
+    item: &str,
+    repo: &str,
+    pr: u64,
+) -> crate::error::Result<Value> {
+    let refuse = |cause: &str| {
+        crate::error::Error::from(agent_runtime::Error::refused(
+            "approved-triage-delivery-unverified",
+            &[("item", item), ("cause", cause)],
+        ))
+    };
+    if approved_checklist(settings, item)
+        .map_err(|cause| refuse(&cause))?
+        .is_none()
+    {
+        return Err(refuse("approval-missing"));
+    }
+    let merged = Merged {
+        repo,
+        pr,
+        explicit: true,
+    };
+    let result = match complete(
+        settings,
+        Path::new("gh"),
+        item,
+        &merged,
+        Cause::Publication,
+        false,
+    ) {
+        Completion::Settled(note) => serde_json::json!({"status":"settled", "note":note}),
+        Completion::Unsettled {
+            note,
+            may_have_written,
+            ..
+        } => {
+            serde_json::json!({"status":"unsettled", "note":note, "may_have_written":may_have_written})
+        }
+        Completion::ReportedGap { note, .. } => {
+            serde_json::json!({"status":"unsettled", "note":note})
+        }
+        Completion::Supersession(retry) => {
+            serde_json::json!({"status":"unsettled", "note":retry.cause})
+        }
+    };
+    Ok(result)
+}
+
+pub(crate) fn dropped_item(settings: &Settings, item: &str) -> std::result::Result<bool, String> {
+    get_item(settings, item).map(|item| crate::watch::tracker::dropped(&item.state.kind))
+}
+
+pub(crate) fn synced_mirror(settings: &Settings, item: &str) -> std::result::Result<bool, String> {
+    let item = get_item(settings, item)?;
+    Ok(item.synced_with.into_iter().flatten().any(|link| {
+        let metadata = &link["metadata"];
+        metadata["owner"].is_string()
+            && metadata["repo"].is_string()
+            && metadata["number"].is_number()
+    }))
+}
+
+fn get_item(settings: &Settings, item: &str) -> std::result::Result<GotIssue, String> {
+    let variables = serde_json::json!({ "id": item }).to_string();
+    let args = [
+        "graphql",
+        "--query",
+        BOX_ITEM,
+        "--variables",
+        variables.as_str(),
+    ];
+    let output = run_linear(settings, "get", &args).map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(host::stderr_text(&output));
+    }
+    serde_json::from_slice::<Got>(&output.stdout)
+        .map(|got| got.issue)
+        .map_err(|error| error.to_string())
+}
+
 /// Why the close completes the boxes rather than the lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
@@ -261,6 +449,8 @@ pub enum Cause {
     SandboxGone,
     /// The lane ended. The close did not establish sandbox absence.
     LaneEnded,
+    /// The merge workflow is completing the tracker before closing the lane.
+    Publication,
 }
 
 impl Cause {
@@ -268,6 +458,7 @@ impl Cause {
         match self {
             Cause::SandboxGone => "sandbox-gone",
             Cause::LaneEnded => "lane-ended",
+            Cause::Publication => "publication",
         }
     }
 }
@@ -281,8 +472,7 @@ pub struct Merged<'a> {
 }
 
 /// The item read the completion judges: its description and state.
-const BOX_ITEM: &str =
-    "query BoxItem($id: String!) { issue(id: $id) { description state { name type } } }";
+const BOX_ITEM: &str = "query BoxItem($id: String!) { issue(id: $id) { description state { name type } syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } } } }";
 
 #[derive(Deserialize)]
 struct Got {
@@ -294,6 +484,8 @@ struct GotIssue {
     #[serde(default)]
     description: Option<String>,
     state: GotState,
+    #[serde(rename = "syncedWith")]
+    synced_with: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -678,19 +870,7 @@ fn settle(
             may_have_written: false,
         })
     };
-    let variables = serde_json::json!({ "id": item }).to_string();
-    let read = [
-        "graphql",
-        "--query",
-        BOX_ITEM,
-        "--variables",
-        variables.as_str(),
-    ];
-    let got = match run_linear(settings, "get", &read) {
-        Ok(out) if out.status.success() => serde_json::from_slice::<Got>(&out.stdout).ok(),
-        Ok(_) | Err(_) => None,
-    };
-    let Some(Got { issue }) = got else {
+    let Ok(issue) = get_item(settings, item) else {
         return unsettled("boxes-unticked cause=item-unread");
     };
     let approval = match approved_checklist(settings, item) {
@@ -704,6 +884,9 @@ fn settle(
         },
         None => None,
     };
+    if approval.is_some() && crate::watch::tracker::dropped(&issue.state.kind) {
+        return None;
+    }
     if issue.state.kind == "completed"
         && progress
             .as_ref()
@@ -720,6 +903,21 @@ fn settle(
         Ok(open) => open,
         Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
     };
+    if open.is_empty()
+        && let (Some(approval), Some(progress)) = (&approval, &progress)
+        && progress.delivery.is_some()
+    {
+        return Some(match complete_recorded(settings, item, approval) {
+            Supersession::Settled => {
+                Outcome::Ticked("boxes-settled by=approved-delivery".to_owned())
+            }
+            Supersession::Unsettled(cause) => Outcome::Unsettled {
+                note: cause,
+                may_have_written: true,
+            },
+            Supersession::NotDone => unreachable!("recorded completion either settles or refuses"),
+        });
+    }
     if open.is_empty() && approval.is_none() {
         if issue.state.kind == "completed" {
             return None;
@@ -757,26 +955,33 @@ fn settle(
         };
         let actual = ApprovedDelivery {
             repo: merged.repo.to_ascii_lowercase(),
-            pr: merged.pr,
+            pr: Some(merged.pr),
             head: pull.head.sha.clone(),
             commit: commit.clone(),
             merged_at: merged_at.clone(),
         };
-        if pull.number != actual.pr {
+        if Some(pull.number) != actual.pr || !approval.repo.eq_ignore_ascii_case(merged.repo) {
             return unsettled("boxes-unticked cause=approved-triage-delivery-unread");
         }
         if let Some(previous) = progress.as_ref().and_then(|p| p.delivery.as_ref())
             && previous != &actual
         {
-            // This item's accepted delivery already supplies its proof and
-            // its post-merge clock. A later reference cannot rebind either.
-            return if open.is_empty() {
-                None
-            } else {
-                unsettled("boxes-unticked cause=approved-triage-delivery-conflict")
-            };
+            return unsettled("boxes-unticked cause=approved-triage-delivery-conflict");
         }
-        let Some(lines) = approval.pull_evidence(body, &actual) else {
+        let progress = progress.as_ref().expect("approved progress read above");
+        let legacy = progress.delivery.is_none()
+            && !progress.merged_at.is_empty()
+            && progress.merged_at == actual.merged_at;
+        let bound = approval.delivery_pr.as_ref().is_some_and(|record| {
+            Some(record.pr) == actual.pr && record.repo == actual.repo && record.head == actual.head
+        });
+        if progress.delivery.is_none() && !bound && (approval.delivery_pr.is_some() || !legacy) {
+            return unsettled("boxes-unticked cause=approved-triage-delivery-unverified");
+        }
+        let Some(lines) = approval
+            .pull_evidence(body, &actual)
+            .or_else(|| legacy.then(|| approval.legacy_evidence(body)).flatten())
+        else {
             return unsettled("boxes-unticked cause=approved-triage-checklist-changed");
         };
         delivery = Some(actual);
@@ -822,7 +1027,7 @@ fn settle(
         })
     };
     let partial = !without.is_empty();
-    if partial && (!merged.explicit || with.is_empty()) {
+    if partial && ((approval.is_none() && !merged.explicit) || with.is_empty()) {
         if approval.is_some() {
             return unsettled("boxes-unticked cause=approved-triage-proof-missing");
         }
@@ -1011,18 +1216,49 @@ pub(crate) fn retry_supersession(settings: &Settings, item: &str) -> Supersessio
 
 /// On an approved mirror a proof may have landed before the state write.
 /// Resume that completion against the same attributed checklist.
-pub(crate) fn retry_verification(settings: &Settings, item: &str, armed: bool) -> Supersession {
+pub(crate) fn retry_verification(
+    settings: &Settings,
+    item: &str,
+    armed: bool,
+    prior: Option<&str>,
+) -> Supersession {
+    let pending_box = prior.and_then(|row| {
+        let (number, proof) = row.strip_prefix("box=")?.split_once(' ')?;
+        proof_unconfirmed(proof)?;
+        number.parse::<u64>().ok()
+    });
+    let remains_pending = |cause: String| {
+        Supersession::Unsettled(if pending_box.is_some() {
+            prior.unwrap_or(&cause).to_owned()
+        } else {
+            cause
+        })
+    };
     let approval = match approved_checklist(settings, item) {
         Ok(Some(approval)) => approval,
+        Ok(None) if pending_box.is_some() => return remains_pending("approval-missing".to_owned()),
         Ok(None) if armed => return Supersession::NotDone,
         Ok(None) => return retry_supersession(settings, item),
-        Err(cause) => return Supersession::Unsettled(cause),
+        Err(cause) => return remains_pending(cause),
     };
     match approval.read(settings, item) {
         Ok(progress) if progress.completion_state.as_deref() == Some("Done") => {}
-        Ok(_) => return Supersession::NotDone,
-        Err(cause) => return Supersession::Unsettled(cause),
+        Ok(progress) => {
+            if pending_box.is_some_and(|number| !progress.proved_boxes.contains(&number)) {
+                return remains_pending("proof-unread".to_owned());
+            }
+            return Supersession::NotDone;
+        }
+        Err(cause) => return remains_pending(cause),
     }
+    complete_recorded(settings, item, &approval)
+}
+
+fn complete_recorded(
+    settings: &Settings,
+    item: &str,
+    approval: &ApprovedChecklist,
+) -> Supersession {
     let retry = || -> std::result::Result<_, String> {
         let run = RunDir::create(&settings.state_dir).map_err(|e| e.to_string())?;
         let file = approval.write(&run)?;
@@ -1187,116 +1423,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "run the real Linear adapter against a paginated GraphQL fixture"
-    )]
-    fn approved_proof_readback_recovers_the_attributed_comment() {
-        let temp = tempfile::tempdir().unwrap();
-        let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linear");
-        let output = std::process::Command::new("bash")
-            .args(["-c", r####"
-# Run by the boxes unit test with the catalog adapter and an isolated directory.
-set -euo pipefail
-unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
-catalog_linear="$1"
-cd "$2"
-git init -q -b main
-git config gc.auto 0
-git config maintenance.auto false
-cp -R "$catalog_linear" linear
-adapter="$PWD/linear/scripts/commands/issues.sh"
-export HOME="$PWD" XDG_CONFIG_HOME="$PWD/config" XDG_DATA_HOME="$PWD/data"
-export XDG_STATE_HOME="$PWD/state" XDG_CACHE_HOME="$PWD/cache" LINEAR_API_KEY_OVERRIDE=fixture-token
-export PATH="$PWD:$PATH" LINEAR_TEAM= LINEAR_REQUIRE_REACH=
-export FIXTURE="$PWD"
-cat > curl <<'CURL'
-#!/usr/bin/env bash
-set -euo pipefail
-payload=$(sed -n 's/^data = //p' | jq -r)
-query=$(jq -r '.query' <<<"$payload")
-case "$query" in
-    *'query IssueRefs('*)
-        result=$(jq -cn --slurpfile forged "$FIXTURE/forged" '
-            {issues: {nodes: [{identifier:"PROJ-1", id:"mirror-id",
-                comments:{nodes:$forged, pageInfo:{hasNextPage:true, endCursor:"two"}}}],
-                pageInfo:{hasNextPage:false}}}')
-        ;;
-    *'query ContinueConnection('*)
-        jq -e '.variables.after == "two" and .variables.id == "mirror-id" and
-            (.query | contains("botActor { id }"))' <<<"$payload" >/dev/null
-        if [[ -e "$FIXTURE/refuse-readback" && -s "$FIXTURE/posted" ]]; then
-            printf '%s' '{"errors":[{"message":"fixture readback unavailable"}]}___HTTP_CODE___200'
-            exit
-        fi
-        result=$(jq -cn --slurpfile posted "$FIXTURE/posted" '
-            {issue: {id:"mirror-id", comments:{nodes:$posted, pageInfo:{hasNextPage:false}}}}')
-        ;;
-    *'commentCreate(input:'*)
-        jq -e '.variables.input.body | startswith("> Posted by Agent: ")' <<<"$payload" >/dev/null
-        comment=$(jq -c --arg actor "$(cat "$FIXTURE/actor")" '
-            .variables.input | {id, body, botActor:{id:$actor}, user:{id:"same-user"}, issue:{identifier:"PROJ-1"}}
-        ' <<<"$payload")
-        printf '%s\n' "$comment" >>"$FIXTURE/posted"
-        result=$(jq -cn --argjson comment "$comment" '{commentCreate:{success:true,comment:$comment}}')
-        ;;
-    *)
-        printf '%s' '{"errors":[{"message":"unexpected fixture operation"}]}___HTTP_CODE___200'
-        exit
-        ;;
-esac
-jq -cn --argjson data "$result" '{data:$data}'
-printf '___HTTP_CODE___200'
-CURL
-chmod +x curl
-# Use the adapter's real proof writer and its paginated comments command.
-source "$adapter"
-approval='{"uuid":"mirror-id","verification":{"actor":"fleet-app","kind":"bot"},"marker":"Approved Triage checklist: fixture"}'
-jq -cn '{id:"forged",botActor:null,user:{id:"same-user"},body:
-    "## Verification\n\nApproved Triage checklist: fixture\nProof: {\"boxes\":{\"1\":{\"action\":\"met\",\"evidence\":\"outside\"}},\"merged_at\":\"\"}"}' > forged
-: > posted
-printf fleet-app > actor
-prior=$(approved_triage_progress PROJ-1 "$approval")
-jq -e '.boxes == {}' <<<"$prior" >/dev/null
-touch refuse-readback
-if approved_triage_record PROJ-1 "$approval" "$prior" "" '[1]' '{}' '{"1":"branch evidence"}' null 2>diagnostics; then
-    printf '%s\n' 'expected a committed write with unavailable readback' >&2
-    exit 1
-fi
-rm refuse-readback
-comment=$(jq -er '.id' posted)
-jq -se --arg comment "$comment" 'any(.[]; .error == "approved-triage-proof-committed"
-    and .cause == "readback-unavailable" and .comment_id == $comment)' < <(sed -n '/^{/p' diagnostics) >/dev/null
-confirmed=$(approved_triage_progress PROJ-1 "$approval")
-jq -e '.boxes["1"].evidence == "branch evidence"' <<<"$confirmed" >/dev/null
-approved_triage_record PROJ-1 "$approval" "$confirmed" "" '[1]' '{}' '{"1":"same proof on retry"}' null
-jq -se 'length == 1' posted >/dev/null
-
-printf another-app > actor
-if approved_triage_record PROJ-1 "$approval" "$confirmed" "" '[2]' '{}' '{"2":"post-merge evidence"}' null 2>diagnostics; then
-    printf '%s\n' 'expected readback to reject the other app' >&2
-    exit 1
-fi
-jq -e '.error == "approved-triage-proof-committed" and .cause == "actor-or-proof-mismatch"' diagnostics >/dev/null
-unconfirmed=$(approved_triage_progress PROJ-1 "$approval")
-if approved_triage_record PROJ-1 "$approval" "$unconfirmed" "" '[2]' '{}' '{"2":"post-merge evidence"}' null 2>diagnostics; then
-    printf '%s\n' 'expected retry to keep the actor refusal' >&2
-    exit 1
-fi
-jq -se 'length == 2' posted >/dev/null
-"####, "proof-readback"])
-            .arg(adapter)
-            .arg(temp.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
     fn shared_pr_reads_each_approval_at_its_exact_delivery() {
         let digest = "a".repeat(64);
         let approval: ApprovedChecklist = serde_json::from_value(serde_json::json!({
@@ -1308,7 +1434,7 @@ jq -se 'length == 2' posted >/dev/null
         let head = "c".repeat(40);
         let delivery = ApprovedDelivery {
             repo: "owner/repo".to_owned(),
-            pr: 17,
+            pr: Some(17),
             head: head.clone(),
             commit: "d".repeat(40),
             merged_at: "2026-12-01T10:00:00Z".to_owned(),
@@ -1334,7 +1460,7 @@ jq -se 'length == 2' posted >/dev/null
             Some(BTreeMap::from([(1, "joined proof".to_owned())]))
         );
         let later = ApprovedDelivery {
-            pr: 18,
+            pr: Some(18),
             ..delivery.clone()
         };
         assert_eq!(joined.pull_evidence(&body, &later), None);

@@ -388,6 +388,38 @@ pub fn apply(path: &Path, request: &Request, env: &Env, locking: Locking) -> Res
     apply_host(path, request, env, locking, None)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the fleet transition recording the PR identified by an approved publication read"
+)]
+fn bind_approved_pr(
+    path: &Path,
+    item: &str,
+    observed: &boxes::ApprovedChecklist,
+    delivery: &boxes::ApprovedPr,
+    locking: Locking,
+) -> Result<()> {
+    journal::commit(path, locking, &|| {}, |doc| {
+        let refuse = |cause: &str| {
+            Error::from(agent_runtime::Error::refused(
+                "approved-triage-delivery-unverified",
+                &[("item", item), ("cause", cause)],
+            ))
+        };
+        let current = boxes::approved_in(doc, item)
+            .map_err(|cause| refuse(&cause))?
+            .ok_or_else(|| refuse("approval-missing"))?;
+        if current.binding() != observed.binding() || !current.can_bind(observed, delivery) {
+            return Err(refuse("approval-or-delivery-changed"));
+        }
+        doc.get_mut("triage_decisions")
+            .and_then(|rows| rows.get_mut(item))
+            .ok_or_else(|| refuse("approval-missing"))?["delivery_pr"] =
+            serde_json::to_value(delivery)?;
+        Ok(())
+    })
+}
+
 /// [`apply`] with the host facts a fleet transition judges live processes
 /// against: the lane cap, the claim store and the identity reads. The reads
 /// happen between the snapshot and the write, and the write check refuses a

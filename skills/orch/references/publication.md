@@ -72,6 +72,22 @@ git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEA
 - Use the same diff and the repository's release policy to determine whether `## Callers` is required. Report a missing section or missing search evidence as a body defect and correct it before posting.
 - A failed read stops the body build: never post a body that went unchecked.
 
+### Bind approved deliveries
+
+For every approved item carried by this pull request, run the following from
+the fleet control host after publishing its proof record and before any ready
+transition, arm or direct merge of this head:
+
+```bash
+.agents/skills/orch/scripts/orch-runtime state approved-pr --item [ITEM] --repo "[OWNER/REPO]" --pr [PR_NUMBER]
+```
+
+A hosted lane sends this step through its existing overseer route. Continue
+only when each reply records the live head. A refusal leaves the PR unarmed.
+On a restack, rebuild the records for the replacement head and repeat this
+step on the same pull request. Recording the delivery does not depend on how
+many numbered boxes the body proves.
+
 ## Arm auto-merge
 
 Read when [submit-pr.md § 2](../workflows/submit-pr.md#2-push-and-submit) step 5 arms a pull request, and when another workflow looks up when that arm runs or what its exit means.

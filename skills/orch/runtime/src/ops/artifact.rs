@@ -1357,7 +1357,21 @@ fn near_ceiling(r: &WriteReturn) -> (Value, Value) {
 /// read as the launch gate reads it, proves the sentence is the item's.
 /// Whether it permits the end is the acceptance's judgement, never the
 /// worker's. `Some` is the quoted sentence, which the receipt records.
-fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Result<Option<&'a str>> {
+struct NoChange<'a> {
+    clause: &'a str,
+    approval: Option<super::boxes::ApprovalBinding>,
+}
+
+fn holds_clause(body: &str, clause: &str) -> bool {
+    let folded = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    !clause.trim().is_empty() && folded(body).contains(&folded(clause))
+}
+
+fn no_change<'a>(
+    settings: &Settings,
+    r: &'a WriteReturn,
+    commit: &str,
+) -> Result<Option<NoChange<'a>>> {
     let clause = match (r.validate.as_str(), r.no_change.as_deref()) {
         ("not-run", Some(clause)) if nonempty(clause) => clause,
         ("not-run", _) => return Err(refuse("required", "no-change")),
@@ -1479,11 +1493,49 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
             .read(settings, issue)
             .map_err(|cause| refuse("no-change-unverifiable", cause))?;
     }
-    let folded = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !folded(body).contains(&folded(clause)) {
+    if !holds_clause(body, clause) {
         return Err(refuse("no-change-unpermitted", format!("item={issue}")));
     }
-    Ok(Some(clause))
+    Ok(Some(NoChange {
+        clause,
+        approval: approved.map(super::boxes::ApprovedChecklist::binding),
+    }))
+}
+
+pub(super) fn verify_approved_no_change(
+    settings: &Settings,
+    item: &str,
+    round: &str,
+    receipt: Option<&Path>,
+) -> Result<()> {
+    let unread = |cause: &str| refuse("no-change-unverifiable", cause);
+    let approval = super::boxes::approved_checklist(settings, item).map_err(|e| unread(&e))?;
+    let Some(approval) = approval else {
+        if super::boxes::synced_mirror(settings, item).map_err(|e| unread(&e))? {
+            return Err(unread("trusted approval is absent"));
+        }
+        return Ok(());
+    };
+    if agent_runtime::confine::confined() {
+        return Err(unread("approved acceptance belongs to the overseer"));
+    }
+    let file = receipt.ok_or_else(|| unread("approved receipt is required"))?;
+    let candidate = json_file(file, "no-change-unverifiable")?;
+    if candidate["issue"] != item
+        || candidate["round_id"] != round
+        || candidate["validate"] != "not-run"
+        || !scalars(&candidate)
+        || candidate["no_change_approval"] != serde_json::to_value(approval.binding())?
+        || !candidate["no_change"]
+            .as_str()
+            .is_some_and(|clause| holds_clause(&approval.body, clause))
+    {
+        return Err(unread("approved receipt binding changed"));
+    }
+    approval
+        .read(settings, item)
+        .map_err(|cause| unread(&cause))?;
+    Ok(())
 }
 
 fn hosted_approval(scope: &[u8], file: &Path) -> Result<super::boxes::ApprovedChecklist> {
@@ -1792,8 +1844,11 @@ pub fn write(settings: &Settings, r: &WriteReturn) -> Result<Answer> {
     if !screenshots.is_empty() {
         record["screenshots"] = json!(screenshots);
     }
-    if let Some(clause) = no_change {
-        record["no_change"] = json!(clause);
+    if let Some(no_change) = no_change {
+        record["no_change"] = json!(no_change.clause);
+        if let Some(binding) = no_change.approval {
+            record["no_change_approval"] = json!(binding);
+        }
     }
     if let Some(exception) = &exception {
         record["exception"] = serde_json::to_value(exception)?;

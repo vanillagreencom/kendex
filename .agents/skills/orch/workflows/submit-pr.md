@@ -352,6 +352,10 @@ Record whether `autoMergeRequest` is set.
    .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-edit-body "$PR_NUM" --body-file "$BODY_FILE"
    ```
 
+   After creation assigns the PR number, publish the approved proof records
+   through the existing `pr-edit-body` step. Follow [Bind approved deliveries](../references/publication.md#bind-approved-deliveries)
+   before marking ready or arming, for a new PR and for an updated head.
+
    **Push-first ready head.** With `pr_order` reading `push-first-returned`:
 
    1. Confirm the internal review's verdict is `pass`.
