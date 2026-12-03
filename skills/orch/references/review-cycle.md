@@ -37,6 +37,7 @@ A blocker in lines the last fix round wrote (`pre_delegate_sha` to HEAD), which 
    - Append the correction line to each correction item's text.
    - Every domain group delegated carries the same boundary and counts as one correction.
    - Complete the whole batch before re-review.
+   - Take [design-review.md § Inputs and actions](design-review.md#inputs-and-actions)'s first admitted blocker route before fix delegation. Carry the approved brief in each correction group's delegation and build the approved design.
 3. review-pr.md § Bounded Re-Review finds that batch by the correction boundary matching `pre_delegate_sha`. It takes `verification_panel` before its cap-zero exit.
 4. A later such blocker in the same pull request ends the fix rounds, even below the cap.
    - Where the Done-when does not need its code, add a cut item to the fix set.

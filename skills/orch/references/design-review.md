@@ -1,12 +1,14 @@
 # Design review
 
-Read at a `lane-long` event, at each `heartbeat`, before a recurring fix delegation, before the overseer files a fix item, and before an overseer answer changes a running item's Requirements or Done-when. The lane builds the item's Done-when on the approved design. The overseer reads and directs.
+Read at a `lane-long` event, at each `heartbeat`, when a fix round's first own-regression blocker is admitted, before a recurring fix delegation, before the overseer files a fix item, and before an overseer answer changes a running item's Requirements or Done-when. The lane builds the item's Done-when on the approved design. The overseer reads and directs.
 
 ## The lane-long counts
 
 The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply ([lane-reach.md § Lane states](lane-reach.md#lane-states)) carry the same five counts, each a string of digits or `unread`.
 
 ## Inputs and actions
+
+**The first blocker admitted under [review-cycle.md § A fix round's own regression](review-cycle.md#a-fix-rounds-own-regression).** The lane sends the blocker and correction boundary to the overseer. The overseer starts [§ Patch-chain actions](#patch-chain-actions) at admission, including below the cap. The lane waits for the approved brief before minting, pruning, stamping or delegating the correction round.
 
 **Before a proposed fix delegation.** Input: a matched class's `observed_count >= 2` in the reply of `orch-runtime state findings query`.
 
