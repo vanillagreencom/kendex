@@ -529,7 +529,10 @@ INPUTS_NOTE_AWK='
     count = split(substr(text, (text ~ /^# Inputs: / ? 11 : 2)), items, /[ ,]+/)
     for (j = 1; j <= count; j++) {
       sub(/\.$/, "", items[j])
-      if (items[j] != "") print "I\t" key "\t" items[j]
+      if (items[j] != "") {
+        print "I\t" key "\t" items[j]
+        if (!scan_links && possible_note(items[j])) scan_links = 1
+      }
     }
     noting[key] = text ~ /,[[:space:]]*$/
     return 1
@@ -1870,11 +1873,13 @@ skill_suites() { # DIR [shell]
 # file path_role gives a role other than doc.
 skill_files() { # DIR
   local f role
+  local readable_dirs=()
   if [ "$MODE" = suite-reach ] || [ "$release_list" -eq 1 ]; then
     [ -r "$1" ] && [ -x "$1" ] || return 2
     for f in "$1"/scripts "$1"/tests "$1"/runtime/src; do
-      [ ! -d "$f" ] || find "$f" -type d >/dev/null || return 2
+      [ ! -d "$f" ] || readable_dirs+=("$f")
     done
+    [ "${#readable_dirs[@]}" -eq 0 ] || find "${readable_dirs[@]}" -type d >/dev/null || return 2
   fi
   for f in "$1"/* "$1"/scripts/* "$1"/scripts/*/* "$1"/tests/lib/* "$1"/tests/*/*.sh "$1"/tests/*/*.bash "$1"/tests/*.sh "$1"/tests/*.test.mjs "$1"/tests/*.py \
     "$1"/runtime/* "$1"/runtime/src/*.rs "$1"/runtime/src/*/*.rs "$1"/runtime/src/*/*/*.rs "$1"/runtime/src/*/*/*/*.rs \
@@ -1896,12 +1901,15 @@ skill_files() { # DIR
 # the library root relative to runtime/ when [lib] gives a path. Status 2
 # is a manifest it could not read.
 runtime_facts() {
-  local manifest facts
+  local manifest facts manifests=()
   RUNTIME_FACTS=$'\n'
   for manifest in skills/*/runtime/Cargo.toml; do
-    [ -f "$manifest" ] || continue
-    facts=$(awk -v tree="${manifest%/runtime/Cargo.toml}" '
+    [ ! -f "$manifest" ] || manifests+=("$manifest")
+  done
+  [ "${#manifests[@]}" -gt 0 ] || return 0
+  facts=$(awk '
       function value(text) { sub(/^[^"]*"/, "", text); sub(/".*/, "", text); return text }
+      FNR == 1 { tree = FILENAME; sub(/\/runtime\/Cargo\.toml$/, "", tree); section = name = "" }
       /^\[/ { section = $0; name = ""; next }
       section ~ /^\[[[:space:]]*lib[[:space:]]*\][[:space:]]*(#.*)?$/ && /^[[:space:]]*path[[:space:]]*=/ {
         print tree " lib " value($0); next
@@ -1910,9 +1918,8 @@ runtime_facts() {
       section == "[[test]]" && /^name *=/ { name = value($0); next }
       section == "[[test]]" && /^path *=/ && name != "" { path = value($0); sub(/^\.\.\//, "", path); print tree " test " name " " path; next }
       /path *= *"\.\.\/\.\.\/[^"\/]+\/runtime"/ { dep = $0; sub(/.*path *= *"\.\.\/\.\.\//, "", dep); sub(/\/runtime".*/, "", dep); print tree " dep skills/" dep }
-    ' "$manifest") || return 2
-    [ -z "$facts" ] || RUNTIME_FACTS+="$facts"$'\n'
-  done
+  ' "${manifests[@]}") || return 2
+  [ -z "$facts" ] || RUNTIME_FACTS+="$facts"$'\n'
 }
 # Top-level Rust test files may be integration inputs or library modules.
 # Read the library's module tree on demand, once per runtime. If the walk
@@ -2062,14 +2069,18 @@ PY
 # tree_paths rows, which the tree loop sets. SCAN_ROW_QUERIES holds, for the
 # Nth row counted from 0, the queries of its doc,
 # whichever row asked them, and SCAN_NOTED the files with an input note, so
-# mapped_suites reads neither list whole per changed path. One batch extracts file metadata and compares
-# the document-read lines, retaining source text inside that process.
+# mapped_suites reads neither list whole per changed path. The batch reads
+# each candidate to completion, but only resolves reader lines in files
+# that could match a query and only extracts links in trees with a possible seed.
 # A name is the whole run of letters, digits, `.`, `_` and `-` after a slash,
 # less any trailing dots, so `/kendex-env` is no name in `/kendex-env.sh` and
 # `/orch` none in `/orch-runtime`. Status 2 is a file it could not read.
 scan_load() { # DIR
   local role f files tree rel path i q kind value record cache key key_tree row
   local scan_input="" scan_parts=() reader_patterns=() query_keys=() nl=$'\n' complete=false
+  local scan_links=0
+  # note_covers uses the calling shell's case matching.
+  if shopt -q nocasematch; then scan_links=1; fi
   SCAN_DIR=""
   SCAN_PATH=()
   SCAN_ROLE=()
@@ -2098,8 +2109,12 @@ scan_load() { # DIR
     row=$((row + 1))
     query_keys=("")
     case "$rel" in
-      ../*) ;;
+      # An external runtime change can seed its binary names in this tree.
+      ../skills/*/runtime/* | ../.agents/skills/*/runtime/*) scan_links=1 ;;
+      ../*) scan_parts+=("P ${rel#../}$nl") ;;
       *)
+        # An own-tree change can seed a name without a document reader.
+        scan_links=1
         if reach_file_only "$path"; then role=doc
         elif path_role "$1" "$rel"; then role=$ROLE
         else continue; fi
@@ -2128,6 +2143,16 @@ scan_load() { # DIR
   [ "${#scan_parts[@]}" -eq 0 ] || printf -v scan_input '%s' "${scan_parts[@]}"
   # File text stays inside the batch. Bash receives only reach metadata.
   cache=$(awk "$INPUTS_NOTE_AWK"'
+    # note_covers still evaluates the pattern and checks directory status.
+    # A literal must equal a changed path or a parent of one. A pattern
+    # must match the literal prefix before its first possible glob operator.
+    function possible_note(item, prefix, path) {
+      if (!match(item, /[][?*\\@+!()|]/)) return item in note_candidates
+      prefix = substr(item, 1, RSTART - 1)
+      for (path in note_paths)
+        if (index(path, prefix) == 1) return 1
+      return 0
+    }
     # TEXT read literally in an extended regex: each of []\.*^$+?(){}| escaped.
     function literal_ere(text, out, i, c) {
       out = ""
@@ -2152,18 +2177,20 @@ scan_load() { # DIR
       for (i = 2; i <= count; i++) printf " %s", names[i]
       printf "\n"
     }
-    # The kept lines LO to HI of READER, each after a newline, joined by halves
+    # The lines LO to HI, joined by halves
     # so each line is copied about log2(HI - LO) times in any awk.
-    function join_lines(reader, lo, hi, mid) {
-      if (lo == hi) return "\n" reader_lines[reader, lo]
+    function join_lines(lines, lo, hi, mid) {
+      if (lo == hi) return lines[lo]
       mid = int((lo + hi) / 2)
-      return join_lines(reader, lo, mid) join_lines(reader, mid + 1, hi)
+      return join_lines(lines, lo, mid) "\n" join_lines(lines, mid + 1, hi)
     }
-    function scan_names(reader, text, kind, rest) {
-      rest = text
-      while (match(rest, /\/[[:alnum:]._-]*[[:alnum:]_-]/)) {
-        add_name(kind, reader, substr(rest, RSTART, RLENGTH))
-        rest = substr(rest, RSTART + RLENGTH)
+    function scan_names(reader, text, sourced, pieces, n, j, name) {
+      n = split(text, pieces, "/")
+      for (j = 2; j <= n; j++) {
+        if (!match(pieces[j], /^[[:alnum:]._-]*[[:alnum:]_-]/)) continue
+        name = "/" substr(pieces[j], 1, RLENGTH)
+        add_name("N", reader, name)
+        if (sourced) add_name("S", reader, name)
       }
     }
     # A runtime or a Rust target runs a program by a quoted name, as
@@ -2199,28 +2226,36 @@ scan_load() { # DIR
         if (dotted ~ /\./) add_name("N", reader, dotted)
       }
     }
-    function scan_file(reader, path, role, text, status, closed, count, code, keep, read_names, assignment_names, assignment_lines, assignments, rest, name, i, sources) {
-      path = scan_paths[reader]; role = scan_roles[reader]
-      file_name_count = file_sourced_count = 0
+    function scan_file(reader, path, rust, text, status, closed, lines, count) {
+      path = scan_paths[reader]; rust = scan_roles[reader] ~ /^(runtime|rust-)/
       while ((status = (getline text < path)) > 0) {
         if (note_line(reader, text)) continue
         if (text ~ /^[[:space:]]*#/) continue
-        if ((role == "runtime" || role == "rust-target" || role == "rust-input") && text ~ /^[[:space:]]*\/\//) continue
-        code[++count] = text
-        scan_names(reader, text, "N")
-        if (role == "test-program") scan_imports(reader, text)
-        if (role == "runtime" || role == "rust-target" || role == "rust-input") scan_quoted(reader, text)
-        sources = text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/
-        if (sources)
-          scan_names(reader, text, "S")
-        if (role != "script" && role != "lib") {
-          keep[count] = 1
-          continue
-        }
+        if (rust && text ~ /^[[:space:]]*\/\//) continue
+        lines[++count] = text
+      }
+      closed = close(path)
+      if (status < 0 || closed != 0) {
+        printf "guard: scan-file=%s operation=%s\n", path, (status < 0 ? "read" : "close") > "/dev/stderr"
+        return 0
+      }
+      if (count) source_texts[reader] = join_lines(lines, 1, count)
+      return 1
+    }
+    function prepare_readers(reader, role, text, lines, count, keep, read_names, assignment_names, assignment_lines, assignments, rest, name, i) {
+      role = scan_roles[reader]
+      count = split(source_texts[reader], lines, "\n")
+      if (role != "script" && role != "lib") {
+        for (i = 1; i <= count; i++)
+          reader_lines[reader, ++reader_counts[reader]] = lines[i]
+        return
+      }
+      for (i = 1; i <= count; i++) {
+        text = lines[i]
         # A file a script sources is one it reads, in any tree.
-        if (sources) keep[count] = 1
+        if (text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/) keep[i] = 1
         if (text ~ /(^|[;&|({[:space:]])(cat|grep|sed|awk|head|tail|read|find)[[:space:]]|\/[^[:space:]]*["}]*[[:space:]]*\/?\*/) {
-          keep[count] = 1
+          keep[i] = 1
           rest = text
           while (match(rest, /\$\{?[[:alpha:]_][[:alnum:]_]*/)) {
             name = substr(rest, RSTART, RLENGTH)
@@ -2229,29 +2264,36 @@ scan_load() { # DIR
             rest = substr(rest, RSTART + RLENGTH)
           }
         }
+        if (!index(text, "=")) continue
         rest = text
         while (match(rest, /(^|[;&|({[:space:]])[[:alpha:]_][[:alnum:]_]*=["'\'']?(\$|[.\/])/)) {
           name = substr(rest, RSTART, RLENGTH)
           sub(/^[;&|({[:space:]]*/, "", name)
           sub(/=.*/, "", name)
           assignment_names[++assignments] = name
-          assignment_lines[assignments] = count
+          assignment_lines[assignments] = i
           rest = substr(rest, RSTART + RLENGTH)
         }
-      }
-      closed = close(path)
-      if (status < 0 || closed != 0) {
-        printf "guard: scan-file=%s operation=%s\n", path, (status < 0 ? "read" : "close") > "/dev/stderr"
-        return 0
       }
       for (i = 1; i <= assignments; i++)
         if (read_names[assignment_names[i]]) keep[assignment_lines[i]] = 1
       for (i = 1; i <= count; i++)
-        if (keep[i]) reader_lines[reader, ++reader_counts[reader]] = code[i]
-      if (reader in reader_counts) reader_texts[reader] = join_lines(reader, 1, reader_counts[reader])
+        if (keep[i]) reader_lines[reader, ++reader_counts[reader]] = lines[i]
+    }
+    function scan_file_names(reader, role, rust, lines, count, i, text) {
+      role = scan_roles[reader]
+      rust = role ~ /^(runtime|rust-)/
+      file_name_count = file_sourced_count = 0
+      count = split(source_texts[reader], lines, "\n")
+      for (i = 1; i <= count; i++) {
+        text = lines[i]
+        if (index(text, "/"))
+          scan_names(reader, text, text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/)
+        if (role == "test-program") scan_imports(reader, text)
+        if (rust && index(text, "\"")) scan_quoted(reader, text)
+      }
       print_names("N", reader, file_names, file_name_count)
       print_names("S", reader, file_sourced, file_sourced_count)
-      return 1
     }
     $1 == "F" {
       i = $2; scan_roles[i] = $3
@@ -2261,6 +2303,16 @@ scan_load() { # DIR
       scan_count++
       next
     }
+    $1 == "P" {
+      path = substr($0, 3)
+      note_paths[path] = 1
+      note_candidates[path] = 1
+      while (sub(/\/[^\/]*$/, "", path)) {
+        note_candidates[path] = 1
+        note_candidates[path "/"] = 1
+      }
+      next
+    }
     $1 == "Q" {
       q = $2; row = $3; queries[q] = 1
       query_count++
@@ -2268,6 +2320,10 @@ scan_load() { # DIR
         if (getline <= 0) { failed = 1; exit 2 }
         query_patterns[q, p] = $0
       }
+      query_needles[q, 0] = query_patterns[q, 0]
+      query_needles[q, 1] = query_patterns[q, 4]
+      query_needles[q, 2] = "-"
+      query_needles[q, 3] = "find"
       if (query_patterns[q, 1] == "@token")
         query_patterns[q, 1] = "(^|[^[:alnum:]._/-])" literal_ere(query_patterns[q, 4]) "([^[:alnum:]_/-]|$)"
       # Every query of a doc, whichever row asked it, answers for each row
@@ -2295,9 +2351,14 @@ scan_load() { # DIR
         for (q in queries) {
           pattern = query_patterns[q, reader_phase]
           if (pattern == "-") continue
-          needle = reader_phase == 0 ? pattern : reader_phase == 1 ? query_patterns[q, 4] : "-"
-          for (reader in reader_counts) {
-            if (needle != "-" && !index(reader_texts[reader], needle)) continue
+          needle = query_needles[q, reader_phase]
+          for (reader in source_texts) {
+            if (needle != "-" && !index(source_texts[reader], needle)) continue
+            if (!(reader in prepared)) {
+              prepare_readers(reader)
+              prepared[reader] = 1
+            }
+            if (!(reader in reader_counts)) continue
             hit_key = reader_phase SUBSEP pattern SUBSEP reader SUBSEP (query_paths[q] ~ /\.md$/)
             if (!(hit_key in reader_hits)) {
               reader_hits[hit_key] = 0
@@ -2316,13 +2377,18 @@ scan_load() { # DIR
                 }
               }
             }
-            if (reader_hits[hit_key]) print "R\t" q "\t" reader
+            if (reader_hits[hit_key]) {
+              print "R\t" q "\t" reader
+              scan_links = 1
+            }
           }
         }
       }
+      if (scan_links)
+        for (i = 0; i < scan_count; i++) scan_file_names(i)
       printf "E\t%d\t%d\n", scan_count, query_count
     }
-  ' <<<"$scan_input") || return 2
+  ' scan_links="$scan_links" <<<"$scan_input") || return 2
   while IFS= read -r record; do
     [ -n "$record" ] || continue
     [ "$complete" = false ] || return 2
