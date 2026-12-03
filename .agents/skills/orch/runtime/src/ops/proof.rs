@@ -114,6 +114,13 @@ pub struct RestackSkip {
     pub validated_head: String,
 }
 
+pub struct RestackEvidence<'a> {
+    pub skip: RestackSkip,
+    /// The validated head's unique merge base with the landing base.
+    pub previous_base: &'a dyn Fn() -> Option<String>,
+    pub matches_tree: &'a dyn Fn(&str) -> bool,
+}
+
 /// The reader's word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -319,20 +326,20 @@ pub type DocsOnly<'a> = dyn FnMut(&str) -> Option<bool> + 'a;
 /// with a base.
 pub fn read(
     stages: &[Stage],
-    skips: &[RestackSkip],
+    restacks: &[RestackEvidence<'_>],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
     docs_only: &mut DocsOnly,
 ) -> ProofRead {
-    read_with_bound_run(stages, skips, r, declaration, tree_of, docs_only, None).0
+    read_with_bound_run(stages, restacks, r, declaration, tree_of, docs_only, None).0
 }
 
 /// Also report an uncovered range base for the bound stage when it passed
 /// admission and was not voided, but the round's tree remains unproved.
 pub(super) fn read_with_bound_run(
     stages: &[Stage],
-    skips: &[RestackSkip],
+    restacks: &[RestackEvidence<'_>],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
@@ -377,24 +384,47 @@ pub(super) fn read_with_bound_run(
         &r.tree,
         r.head.as_deref(),
         r.base.as_deref(),
+        r.base.is_some(),
         &mut vec![r.tree.clone()],
     ) {
         return (answer(Verdict::Complete, rows, None), None);
     }
     if r.need == Need::Restack
         && let Some(head) = r.head.as_deref()
-        && let Some(skip) = skips.iter().rev().find(|s| s.head == head)
+        && let Some(RestackEvidence {
+            skip,
+            previous_base,
+            matches_tree,
+        }) = restacks.iter().rev().find(|r| r.skip.head == head)
         && !stages
             .iter()
             .any(|s| unpassed_at(&r.tree, s, &reader.excused))
     {
-        let trees: Vec<String> = reader
-            .rows()
-            .filter(|row| row.head == skip.validated_head && !row.tree.is_empty())
-            .map(|row| row.tree)
-            .collect();
+        let mut trees = Vec::new();
+        for row in reader.rows().filter(|row| {
+            row.head == skip.validated_head
+                && !row.tree.is_empty()
+                && !voided(stages, &row.tree, row, &reader.excused)
+        }) {
+            if !trees.contains(&row.tree) {
+                trees.push(row.tree);
+            }
+        }
         for tree in trees {
-            if let Some(rows) = reader.covers(&tree, None, None, &mut vec![tree.clone()]) {
+            if !matches_tree(&tree) {
+                continue;
+            }
+            // The skip carries an admitted docs pass as recorded. Partial
+            // passes must still cover the prior branch from its own base.
+            let mut covers = |base: Option<&str>| {
+                reader.covers(&tree, None, base, false, &mut vec![tree.clone()])
+            };
+            if let Some(rows) = covers(None) {
+                return (answer(Verdict::Complete, rows, Some(skip.clone())), None);
+            }
+            if let Some(base) = previous_base()
+                && let Some(rows) = covers(Some(&base))
+            {
                 return (answer(Verdict::Complete, rows, Some(skip.clone())), None);
             }
         }
@@ -470,6 +500,7 @@ impl Reader<'_> {
         tree: &str,
         commit: Option<&str>,
         base: Option<&str>,
+        recheck_docs: bool,
         visited: &mut Vec<String>,
     ) -> Option<Vec<ProofRow>> {
         if tree.is_empty() {
@@ -484,11 +515,8 @@ impl Reader<'_> {
                 // The docs pass read its tree against the base its run
                 // classified with; a base that moved can turn the same tree
                 // into a code change.
-                let still_docs = match (base, commit) {
-                    (None, _) => true,
-                    (Some(_), Some(commit)) => (self.docs_only)(commit) == Some(true),
-                    (Some(_), None) => false,
-                };
+                let still_docs = !recheck_docs
+                    || commit.is_some_and(|commit| (self.docs_only)(commit) == Some(true));
                 if still_docs {
                     return Some(vec![row]);
                 }
@@ -508,7 +536,8 @@ impl Reader<'_> {
                 && !visited.contains(&next)
             {
                 visited.push(next.clone());
-                if let Some(mut chain) = self.covers(&next, Some(from), base, visited) {
+                if let Some(mut chain) = self.covers(&next, Some(from), base, recheck_docs, visited)
+                {
                     chain.insert(0, row);
                     return Some(chain);
                 }
@@ -553,10 +582,7 @@ pub fn restack(
     env: &agent_runtime::journal::Env,
 ) -> crate::error::Result<(String, i32)> {
     use crate::validate::files;
-    use agent_runtime::host::{self, Place};
-    use std::ffi::OsStr;
     use std::path::Path;
-    use std::time::Duration;
     let retest = |cause: &str, path: Option<&str>, dir: Option<&Path>| {
         (
             format!(
@@ -574,7 +600,6 @@ pub fn restack(
         files::LastPass::None => return Ok(retest("no-passing-run", None, None)),
     };
     let dir = Some(run.dir.as_path());
-    let scratch = crate::validate::Scratch::new(env)?;
     let git_read = |args: &[&str]| {
         crate::validate::git(worktree, "restack", args, &mut String::new())
             .ok()
@@ -588,19 +613,126 @@ pub fn restack(
     let Some(head) = git_read(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]) else {
         return Ok(retest("head-unreadable", None, dir));
     };
-    let Some(objects) = git_read(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "objects",
-    ]) else {
-        return Ok(retest("object-missing", None, dir));
+    let validated = RestackTrees {
+        base: &new_base,
+        head: &head,
+        validated_head: run.get("head"),
+        validated_tree: run.get("tree"),
+    };
+    match compare_restack(worktree, &validated, env)? {
+        RestackComparison::Equivalent(paths) => {
+            let (condition, paths) = if paths.is_empty() {
+                ("no-conflict", "none".to_owned())
+            } else {
+                ("version-only", paths.join(","))
+            };
+            Ok((
+                format!(
+                    "restack=skip condition={condition} run-dir={} validated-head={} head={head} paths={paths}",
+                    run.dir.display(),
+                    validated.validated_head,
+                ),
+                0,
+            ))
+        }
+        RestackComparison::Different { cause, path, .. } => Ok(retest(cause, path.as_deref(), dir)),
+    }
+}
+
+pub(crate) struct RestackTrees<'a> {
+    pub base: &'a str,
+    pub head: &'a str,
+    pub validated_head: &'a str,
+    pub validated_tree: &'a str,
+}
+
+enum RestackComparison {
+    Equivalent(Vec<String>),
+    Different {
+        cause: &'static str,
+        path: Option<String>,
+        diagnostic: Option<String>,
+    },
+}
+
+pub(crate) fn matches_restack(
+    worktree: &std::path::Path,
+    trees: &RestackTrees<'_>,
+) -> crate::error::Result<bool> {
+    let env = agent_runtime::journal::Env::system()?;
+    match compare_restack(worktree, trees, &env)? {
+        RestackComparison::Equivalent(_) => Ok(true),
+        RestackComparison::Different {
+            cause,
+            diagnostic: Some(diagnostic),
+            ..
+        } => Err(crate::error::Error::ValidateUnreadable {
+            read: "restack snapshot comparison",
+            cause: format!(
+                "{cause} for validated tree {} at {} and prepared head {} on {}: {diagnostic}",
+                trees.validated_tree, trees.validated_head, trees.head, trees.base,
+            ),
+        }),
+        RestackComparison::Different { .. } => Ok(false),
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "restack equivalence reads git in a private object store and the project's changelog classifier"
+)]
+fn compare_restack(
+    worktree: &std::path::Path,
+    trees: &RestackTrees<'_>,
+    env: &agent_runtime::journal::Env,
+) -> crate::error::Result<RestackComparison> {
+    use crate::validate::files;
+    use agent_runtime::host::{self, Place};
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::time::Duration;
+
+    let RestackTrees {
+        base,
+        head,
+        validated_head,
+        validated_tree,
+    } = *trees;
+    let different = |cause, path: Option<&str>| RestackComparison::Different {
+        cause,
+        path: path.map(str::to_owned),
+        diagnostic: None,
+    };
+    let unreadable = |cause, path: Option<&str>, diagnostic| RestackComparison::Different {
+        cause,
+        path: path.map(str::to_owned),
+        diagnostic: Some(diagnostic),
+    };
+    let scratch = crate::validate::Scratch::new(env)?;
+    let mut log = String::new();
+    let objects = match crate::validate::git(
+        worktree,
+        "restack object store",
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+        &mut log,
+    ) {
+        Ok(Some(objects)) => objects,
+        Ok(None) => return Ok(unreadable("object-missing", None, log)),
+        Err(error) => return Ok(unreadable("object-missing", None, error.to_string())),
     };
     let private = scratch.0.join("objects");
     std::fs::create_dir(&private).map_err(|e| files::unreadable("objects", e))?;
     let store = [
         ("GIT_OBJECT_DIRECTORY", private.as_os_str()),
-        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", OsStr::new(&objects)),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            OsStr::new(objects.trim()),
+        ),
         ("GIT_AUTHOR_NAME", OsStr::new("restack-skip")),
         ("GIT_AUTHOR_EMAIL", OsStr::new("restack-skip@localhost")),
         ("GIT_COMMITTER_NAME", OsStr::new("restack-skip")),
@@ -633,47 +765,77 @@ pub fn restack(
             ),
         }
     };
-    let git = |args: &[&str]| call("git", Path::new("git"), args, None).ok();
-    let Some(validated) = git(&[
-        "commit-tree",
-        run.get("tree"),
-        "-p",
-        run.get("head"),
-        "-m",
-        "restack: validated",
-    ])
-    .filter(|o| o.status.success()) else {
-        return Ok(retest("object-missing", None, dir));
+    let checked = |program,
+                   args: &[&str],
+                   result: agent_runtime::Result<std::process::Output>,
+                   allow_conflicts| {
+        let out = result.map_err(|error| format!("{program} {}: {error}", args.join(" ")))?;
+        if out.status.success() || (allow_conflicts && out.status.code() == Some(1)) {
+            Ok(out)
+        } else {
+            Err(format!(
+                "{program} {}: {}: {}",
+                args.join(" "),
+                out.status,
+                host::stderr_text(&out),
+            ))
+        }
     };
-    let validated = host::stdout_text(&validated);
-    let Some(merged) = git(&[
-        "-c",
-        "merge.conflictStyle=merge",
-        "merge-tree",
-        "--write-tree",
-        "-z",
-        &new_base,
-        &validated,
-    ]) else {
-        return Ok(retest("merge-failed", None, dir));
+    let git = |args: &[&str], allow_conflicts| {
+        checked(
+            "git",
+            args,
+            call("git", Path::new("git"), args, None),
+            allow_conflicts,
+        )
     };
-    if !matches!(merged.status.code(), Some(0 | 1)) {
-        return Ok(retest("merge-failed", None, dir));
-    }
+    let validated = match git(
+        &[
+            "commit-tree",
+            validated_tree,
+            "-p",
+            validated_head,
+            "-m",
+            "restack: validated",
+        ],
+        false,
+    ) {
+        Ok(out) => host::stdout_text(&out),
+        Err(diagnostic) => return Ok(unreadable("object-missing", None, diagnostic)),
+    };
+    let merged = match git(
+        &[
+            "-c",
+            "merge.conflictStyle=merge",
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--",
+            base,
+            &validated,
+        ],
+        true,
+    ) {
+        Ok(out) => out,
+        Err(diagnostic) => return Ok(unreadable("merge-failed", None, diagnostic)),
+    };
     let (tree, conflicts) = match merge_output(&merged.stdout) {
         Ok(out) => out,
-        Err((cause, path)) => return Ok(retest(cause, path.as_deref(), dir)),
+        Err((cause, path)) => return Ok(different(cause, path.as_deref())),
     };
-    let Some(diff) = git(&[
-        "diff-tree",
-        "-r",
-        "-z",
-        "--no-renames",
-        &tree,
-        &format!("{head}^{{tree}}"),
-    ])
-    .filter(|o| o.status.success()) else {
-        return Ok(retest("diff-failed", None, dir));
+    let diff = match git(
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            &tree,
+            &format!("{head}^{{tree}}"),
+        ],
+        false,
+    ) {
+        Ok(out) => out,
+        Err(diagnostic) => return Ok(unreadable("diff-failed", None, diagnostic)),
     };
     let tokens: Vec<_> = diff
         .stdout
@@ -681,14 +843,14 @@ pub fn restack(
         .filter(|s| !s.is_empty())
         .collect();
     if !tokens.len().is_multiple_of(2) {
-        return Ok(retest("diff-failed", None, dir));
+        return Ok(different("diff-failed", None));
     }
     for pair in tokens.chunks(2) {
         let Ok(meta) = std::str::from_utf8(pair[0]) else {
-            return Ok(retest("path-shape", None, dir));
+            return Ok(different("path-shape", None));
         };
         let Ok(path) = std::str::from_utf8(pair[1]) else {
-            return Ok(retest("path-shape", None, dir));
+            return Ok(different("path-shape", None));
         };
         let words: Vec<_> = meta.trim_start_matches(':').split_whitespace().collect();
         if words.len() != 5
@@ -696,105 +858,91 @@ pub fn restack(
             || words[0] != words[1]
             || !matches!(words[0], "100644" | "100755")
         {
-            return Ok(retest("path-shape", Some(path), dir));
+            return Ok(different("path-shape", Some(path)));
         }
         if !conflicts.iter().any(|(p, _)| p == path) {
-            return Ok(retest("path-unconflicted", Some(path), dir));
+            return Ok(different("path-unconflicted", Some(path)));
         }
     }
     if conflicts.is_empty() {
-        return Ok((
-            format!(
-                "restack=skip condition=no-conflict run-dir={} validated-head={} head={head} paths=none",
-                run.dir.display(),
-                run.get("head")
-            ),
-            0,
-        ));
+        return Ok(RestackComparison::Equivalent(Vec::new()));
     }
     let classifier = worktree.join(".agents/skills/commit-guards/scripts/changelog-entries");
+    let classify = |args: &[&str], input: Option<&[u8]>, path: Option<&str>| {
+        let result = call("changelog-entries", &classifier, args, input);
+        let cause =
+            if input.is_none() && matches!(&result, Err(agent_runtime::Error::NotStarted { .. })) {
+                "classifier-missing"
+            } else {
+                "classifier-failed"
+            };
+        checked("changelog-entries", args, result, false)
+            .map_err(|diagnostic| unreadable(cause, path, diagnostic))
+    };
     let mut args = vec!["--classify"];
     args.extend(conflicts.iter().map(|(p, _)| p.as_str()));
-    let kinds = match call("changelog-entries", &classifier, &args, None) {
-        Ok(out) if out.status.success() => host::stdout_text(&out),
-        Err(agent_runtime::Error::NotStarted { .. }) => {
-            return Ok(retest("classifier-missing", None, dir));
-        }
-        _ => return Ok(retest("classifier-failed", None, dir)),
+    let kinds = match classify(&args, None, None) {
+        Ok(out) => host::stdout_text(&out),
+        Err(refusal) => return Ok(refusal),
     };
     let kinds: Vec<_> = kinds.lines().collect();
     if kinds.len() != conflicts.len() {
-        return Ok(retest("classifier-failed", None, dir));
+        return Ok(different("classifier-failed", None));
     }
     for ((path, mode), kind) in conflicts.iter().zip(kinds) {
         let Some((kind, named)) = kind.split_once('\t') else {
-            return Ok(retest("classifier-failed", None, dir));
+            return Ok(different("classifier-failed", None));
         };
         if named != path {
-            return Ok(retest("classifier-failed", None, dir));
+            return Ok(different("classifier-failed", None));
         }
         if !matches!(kind, "record" | "fragment" | "version") {
-            return Ok(retest("unclassified", Some(path), dir));
+            return Ok(different("unclassified", Some(path)));
         }
-        let Some(entry) =
-            git(&["ls-tree", "--full-tree", &head, "--", path]).filter(|o| o.status.success())
-        else {
-            return Ok(retest("path-shape", Some(path), dir));
+        let entry = match git(&["ls-tree", "--full-tree", head, "--", path], false) {
+            Ok(out) => out,
+            Err(diagnostic) => return Ok(unreadable("path-shape", Some(path), diagnostic)),
         };
         if host::stdout_text(&entry).split_whitespace().next() != Some(mode.as_str()) {
-            return Ok(retest("path-shape", Some(path), dir));
+            return Ok(different("path-shape", Some(path)));
         }
-        let (Some(merged), Some(current)) = (
-            git(&["cat-file", "blob", &format!("{tree}:{path}")]).filter(|o| o.status.success()),
-            git(&["cat-file", "blob", &format!("{head}:{path}")]).filter(|o| o.status.success()),
-        ) else {
-            return Ok(retest("object-missing", Some(path), dir));
+        let merged = git(&["cat-file", "blob", &format!("{tree}:{path}")], false);
+        let current = git(&["cat-file", "blob", &format!("{head}:{path}")], false);
+        let (merged, current) = match (merged, current) {
+            (Ok(merged), Ok(current)) => (merged, current),
+            (Err(diagnostic), _) | (_, Err(diagnostic)) => {
+                return Ok(unreadable("object-missing", Some(path), diagnostic));
+            }
         };
         if kind == "version" {
             let unversion = |bytes: &[u8]| {
-                call(
-                    "changelog-entries",
-                    &classifier,
-                    &["--unversion"],
-                    Some(bytes),
-                )
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| o.stdout)
+                classify(&["--unversion"], Some(bytes), Some(path)).map(|out| out.stdout)
             };
-            let Some(current) = unversion(&current.stdout) else {
-                return Ok(retest("classifier-failed", Some(path), dir));
+            let current = match unversion(&current.stdout) {
+                Ok(current) => current,
+                Err(refusal) => return Ok(refusal),
             };
             for side in [1, 2] {
                 let Some(merged) = merged_side(&merged.stdout, side) else {
-                    return Ok(retest("hunk", Some(path), dir));
+                    return Ok(different("hunk", Some(path)));
                 };
-                let Some(merged) = unversion(&merged) else {
-                    return Ok(retest("classifier-failed", Some(path), dir));
+                let merged = match unversion(&merged) {
+                    Ok(merged) => merged,
+                    Err(refusal) => return Ok(refusal),
                 };
                 if merged != current {
-                    return Ok(retest("hunk", Some(path), dir));
+                    return Ok(different("hunk", Some(path)));
                 }
             }
         } else if changelog_rest(&merged.stdout, true)
             .zip(changelog_rest(&current.stdout, false))
             .is_none_or(|(a, b)| a != b)
         {
-            return Ok(retest("hunk", Some(path), dir));
+            return Ok(different("hunk", Some(path)));
         }
     }
-    Ok((
-        format!(
-            "restack=skip condition=version-only run-dir={} validated-head={} head={head} paths={}",
-            run.dir.display(),
-            run.get("head"),
-            conflicts
-                .iter()
-                .map(|(p, _)| p.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        0,
+    Ok(RestackComparison::Equivalent(
+        conflicts.into_iter().map(|(path, _)| path).collect(),
     ))
 }
 
@@ -1184,6 +1332,123 @@ mod tests {
                 Vec::new()
             };
             assert_eq!(asked, judged, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn a_restack_skip_carries_only_covered_prior_branch_proof() {
+        let range_pass = |start, tree, base| {
+            stage(
+                start,
+                Some(StageOutcome::Pass),
+                proof(ValidateMode::Range, tree, base),
+            )
+        };
+        let direct = [range_pass(20, "validated", "old-main")];
+        let red = |tree| {
+            stage(
+                30,
+                Some(StageOutcome::Fail),
+                proof(ValidateMode::Range, tree, "old-main"),
+            )
+        };
+        let prior_red = [direct[0].clone(), red("validated")];
+        let full = [stage(
+            20,
+            Some(StageOutcome::Pass),
+            proof(ValidateMode::Full, "validated", ""),
+        )];
+        let mut docs_proof = proof(ValidateMode::Docs, "validated", "old-main");
+        docs_proof.docs_only = true;
+        let docs = [stage(20, Some(StageOutcome::Pass), docs_proof)];
+        fn evidence<'a>(
+            head: &str,
+            validated_head: &str,
+            previous_base: &'a dyn Fn() -> Option<String>,
+        ) -> RestackEvidence<'a> {
+            RestackEvidence {
+                skip: RestackSkip {
+                    head: head.into(),
+                    validated_head: validated_head.into(),
+                },
+                previous_base,
+                matches_tree: &|_| true,
+            }
+        }
+        let prior = || Some("old-main".into());
+        let matching = [evidence("head-restacked", "head-validated", &prior)];
+        let wrong_head = [evidence("other-head", "head-validated", &prior)];
+        let wrong_prior_head = [evidence("head-restacked", "other-head", &prior)];
+        let unknown_base = [evidence("head-restacked", "head-validated", &|| None)];
+        let request = ReadProof {
+            head: Some("head-restacked".into()),
+            ..ask(Need::Restack, "restacked", Some("new-main"))
+        };
+
+        type Case<'a> = (
+            &'a str,
+            &'a [Stage],
+            &'a [RestackEvidence<'a>],
+            bool,
+            &'a [u64],
+        );
+        let cases: &[Case<'_>] = &[
+            ("prior branch pass", &direct, &matching, false, &[20]),
+            ("no skip", &direct, &[], false, &[]),
+            ("unmatched restacked head", &direct, &wrong_head, false, &[]),
+            (
+                "unmatched validated head",
+                &direct,
+                &wrong_prior_head,
+                false,
+                &[],
+            ),
+            ("no run", &[], &matching, false, &[]),
+            ("prior base unreadable", &direct, &unknown_base, false, &[]),
+            ("prior result superseded", &prior_red, &matching, false, &[]),
+            ("range excluded under CI", &direct, &matching, true, &[]),
+            ("full pass", &full, &unknown_base, true, &[20]),
+            ("docs pass", &docs, &matching, true, &[20]),
+        ];
+        for &(name, stages, evidence, ci_declared, expected) in cases {
+            let read = read(
+                stages,
+                evidence,
+                &request,
+                &Declaration {
+                    ci_declared,
+                    docs_cmd: Some("docs".into()),
+                    ..range_declared()
+                },
+                &mut |_| None,
+                &mut |_| Some(false),
+            );
+            let mode = if ci_declared {
+                ValidateMode::Ci
+            } else {
+                ValidateMode::Range
+            };
+            if expected.is_empty() {
+                assert_eq!(read.proof, Verdict::Missing, "{name}");
+                assert_eq!(
+                    read.lacks,
+                    Some(Lacks {
+                        tree: request.tree.clone(),
+                        mode
+                    }),
+                    "{name}"
+                );
+                assert_eq!(read.skip, None, "{name}");
+            } else {
+                assert_eq!(read.proof, Verdict::Complete, "{name}");
+                assert_eq!(read.lacks, None, "{name}");
+                assert_eq!(read.skip.as_ref(), Some(&evidence[0].skip), "{name}");
+            }
+            assert_eq!(
+                read.rows.iter().map(|row| row.start).collect::<Vec<_>>(),
+                expected,
+                "{name}"
+            );
         }
     }
 }
