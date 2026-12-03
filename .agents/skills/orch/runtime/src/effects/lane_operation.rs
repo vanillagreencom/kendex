@@ -52,32 +52,6 @@ use agent_runtime::record::{self, Locking};
 
 pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, WorktreeRelease};
 
-fn checkout_common(lane: &Lane, settings: &Settings) -> PathBuf {
-    lane.extra
-        .get(ops::lane::CHECKOUT_COMMON)
-        .and_then(Value::as_str)
-        .map_or_else(|| settings.roots.common.join(".git"), PathBuf::from)
-}
-
-/// Name the trusted main checkout only after the recorded linked worktree
-/// still has the attached publication ref and required clean status.
-pub(crate) fn publication_worktree(
-    lane: &Lane,
-    settings: &Settings,
-    root: &str,
-    reference: &str,
-    head: &str,
-    require_clean: bool,
-) -> std::result::Result<Option<PathBuf>, String> {
-    worktree::publication_main(
-        root,
-        &checkout_common(lane, settings),
-        reference,
-        head,
-        require_clean,
-    )
-}
-
 use lane_obligations::{LaneDischarge, LaneObligations, ValidationEnd, WorktreeEnd};
 
 mod lane_obligations {
@@ -1355,6 +1329,16 @@ impl<'a> LaneOperation<'a> {
         self.discharge_read(LaneDischarge::Validation(ValidationEnd::LaneMoved))
     }
 
+    fn checkout_common(&self, lane: &Lane) -> PathBuf {
+        lane.extra
+            .get(ops::lane::CHECKOUT_COMMON)
+            .and_then(Value::as_str)
+            .map_or_else(
+                || self.run.settings.roots.common.join(".git"),
+                PathBuf::from,
+            )
+    }
+
     /// Release the lane's worktree the set records, or keep it with its
     /// reason, by this operation's own reads: the path gone discharges
     /// `worktree-gone`; a linked worktree (its `.git` a file,
@@ -1378,7 +1362,7 @@ impl<'a> LaneOperation<'a> {
         let Some(path) = self.lane.worktree() else {
             return Ok(None);
         };
-        let common = checkout_common(lane, self.run.settings);
+        let common = self.checkout_common(lane);
         let release = match worktree::plan(&path, &common) {
             worktree::Plan::Answered(release) => {
                 self.discharge_read(LaneDischarge::Worktree {
@@ -1434,7 +1418,7 @@ impl<'a> LaneOperation<'a> {
             && let Some((path, commit)) = self.lane.worktree().zip(delivered)
             && let Err(cause) = worktree::reconcile_landed_map(
                 &path,
-                &checkout_common(lane, self.run.settings),
+                &self.checkout_common(lane),
                 commit,
                 &lane.item,
                 settings,
@@ -1604,7 +1588,7 @@ impl<'a> LaneOperation<'a> {
         &mut self,
         lane: &Lane,
     ) -> Result<std::result::Result<BranchRelease, String>> {
-        let common = checkout_common(lane, self.run.settings);
+        let common = self.checkout_common(lane);
         let main = match (common.file_name(), common.parent()) {
             (Some(name), Some(main)) if name == ".git" => main.to_path_buf(),
             _ => return Ok(Err(format!("checkout-unread common={}", common.display()))),

@@ -3006,6 +3006,14 @@ struct BranchPublication {
     proof: PublicationProof,
     send: PublishedRef,
     at: u64,
+    #[serde(skip)]
+    hosted_destinations: Option<HostedDestinations>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct HostedDestinations {
+    version: u32,
+    repositories: Vec<String>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -3017,8 +3025,6 @@ enum PublicationProof {
 
 #[derive(Deserialize, PartialEq, Eq)]
 struct PublishedRef {
-    version: u32,
-    repositories: Vec<String>,
     #[serde(rename = "ref")]
     reference: String,
     head: String,
@@ -3073,7 +3079,8 @@ fn clean_branch_push(
 ) -> HoldRead<Option<(BranchPublication, Document)>> {
     use crate::watch::hosted::{self, Answer};
     let unread = |cause| HoldUnread::new(head, "workflow-state", cause);
-    let doc = if hosted::host_of(lane) == "local" {
+    let local = hosted::host_of(lane) == "local";
+    let doc = if local {
         state::load(path)
             .map_err(|error| unread(error.to_string()))?
             .map(|snapshot| snapshot.doc)
@@ -3094,8 +3101,20 @@ fn clean_branch_push(
     }) else {
         return Ok(None);
     };
-    let push: BranchPublication = serde_json::from_value(attempt.clone())
-        .map_err(|error| HoldUnread::new(attempt["head"].as_str(), "push-attempt", error))?;
+    let push_unread = |error| HoldUnread::new(attempt["head"].as_str(), "push-attempt", error);
+    let mut push: BranchPublication =
+        serde_json::from_value(attempt.clone()).map_err(push_unread)?;
+    if !local {
+        let destinations: HostedDestinations =
+            serde_json::from_value(attempt["send"].clone()).map_err(push_unread)?;
+        if destinations.version != 1
+            || destinations.repositories.is_empty()
+            || destinations.repositories.iter().any(String::is_empty)
+        {
+            return Ok(None);
+        }
+        push.hosted_destinations = Some(destinations);
+    }
     let Some(session_since) = lane.session_since.as_deref().and_then(hosted::epoch_of) else {
         return Ok(None);
     };
@@ -3112,9 +3131,6 @@ fn clean_branch_push(
         );
     Ok((push.at > session_since
         && owns_branch
-        && push.send.version == 1
-        && !push.send.repositories.is_empty()
-        && push.send.repositories.iter().all(|repo| !repo.is_empty())
         && super::artifact::sha(&push.head)
         && push.send.head == push.head)
         .then_some((push, doc)))
@@ -3151,9 +3167,9 @@ struct PublishedHold<'a> {
 
 fn current_published_tip(
     clis: &Clis,
-    settings: &Settings,
     lane: &Lane,
     push: &BranchPublication,
+    published_by_pr: bool,
 ) -> HoldRead<bool> {
     use crate::watch::hosted;
     let unread = |cause| HoldUnread::new(Some(&push.head), "worktree-head", cause);
@@ -3161,112 +3177,38 @@ fn current_published_tip(
     let branch = push.send.reference.trim_start_matches("refs/heads/");
     let host = hosted::host_of(lane);
     if host == "local" {
-        let Some(main) = local_publication_worktree(settings, lane, root, push, true)? else {
+        let root = Path::new(root);
+        let git = |args: &[&str]| {
+            super::artifact::git(root, args)
+                .map_err(|error| HoldUnread::new(Some(&push.head), "git", error))
+        };
+        let remote = format!("refs/remotes/origin/{branch}");
+        Ok(
+            super::push::matches_branch_tip(root, &push.send.reference, &push.head)
+                .map_err(unread)?
+                && (published_by_pr
+                    || git(&["for-each-ref", "--format=%(objectname)", &remote])? == push.head)
+                && (!matches!(push.proof, PublicationProof::Clean { .. })
+                    || git(&[
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                    ])?
+                    .is_empty()),
+        )
+    } else {
+        let Some(destinations) = &push.hosted_destinations else {
             return Ok(false);
         };
-        local_publication_ref(settings, &main, root, &push.send)
-            .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
-    } else {
         let head = hosted::worktree_head_evidence(&clis.scripts, host, &lane.item, root, false)
             .map_err(unread)?;
         if !head.is_some_and(|head| head.branch == branch && head.head == push.head) {
             return Ok(false);
         }
-        hosted_publication_ref(&clis.gh, branch, &push.send)
+        hosted_publication_ref(&clis.gh, branch, &push.send, &destinations.repositories)
             .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
     }
-}
-
-fn local_publication_worktree(
-    settings: &Settings,
-    lane: &Lane,
-    root: &str,
-    push: &BranchPublication,
-    check_clean: bool,
-) -> HoldRead<Option<PathBuf>> {
-    crate::effects::publication_worktree(
-        lane,
-        settings,
-        root,
-        &push.send.reference,
-        &push.head,
-        check_clean && matches!(push.proof, PublicationProof::Clean { .. }),
-    )
-    .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-head", cause))
-}
-
-/// Ask the worktree package to bind the recorded endpoints against the
-/// owning checkout's trusted push configuration before contacting Git.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "runs worktree's existing read-only trusted publication transport"
-)]
-fn local_publication_ref(
-    settings: &Settings,
-    main: &Path,
-    root: &str,
-    send: &PublishedRef,
-) -> std::result::Result<bool, ReadFailure> {
-    #[derive(Deserialize)]
-    struct Refs {
-        version: u32,
-        oids: Vec<String>,
-    }
-
-    let unread = |cause: &str| format!("{cause} ref={}", send.reference);
-    let mut args = vec!["push-read-trusted", root, &send.reference, "auto"];
-    args.extend(send.repositories.iter().map(String::as_str));
-    let read = |args: &[&str]| {
-        host::run_tagged_in_own_group(
-            TAG,
-            "worktree",
-            &settings.worktree_cli,
-            "push-read-trusted",
-            args,
-            host::Place {
-                cwd: Some(main),
-                env: crate::settings::worktree_env(),
-            },
-            READ_TIMEOUT,
-        )
-        .map_err(|error| unread(&error.to_string()))
-    };
-    // Worktree refuses an endpoint selection mismatch before its ref-read
-    // pipeline starts. That pipeline emits a receipt even on a Git error.
-    // An ordinary transport failure cannot authorize a second endpoint.
-    let mismatch = |output: &std::process::Output| {
-        output.status.code() == Some(1)
-            && output.stdout.is_empty()
-            && host::stderr_text(output)
-                .lines()
-                .any(|line| line.starts_with("worktree-push-target-mismatch: "))
-    };
-    let mut output = read(&args)?;
-    if mismatch(&output) {
-        args[3] = "origin";
-        output = read(&args)?;
-    }
-    if !output.status.success() {
-        let cause = if mismatch(&output) {
-            "branch-destination-mismatch"
-        } else if host::stderr_text(&output)
-            .lines()
-            .any(|line| line.starts_with("worktree-command-unknown: "))
-        {
-            "recovery-cli-incompatible"
-        } else {
-            "remote-unreadable"
-        };
-        // Git transport messages can carry endpoint values. Report the
-        // classified cause and exit status without copying those bytes.
-        return Err(format!("{} status={}", unread(cause), output.status));
-    }
-    let refs: Refs =
-        serde_json::from_slice(&output.stdout).map_err(|_| unread("invalid-ref-receipt"))?;
-    if refs.version != send.version || refs.oids.len() != send.repositories.len() {
-        return Err(unread("invalid-ref-receipt"));
-    }
-    Ok(refs.oids.iter().all(|oid| oid == &send.head))
 }
 
 /// The provider supplies the worktree's attached head. For publication,
@@ -3276,11 +3218,12 @@ fn hosted_publication_ref(
     gh: &Path,
     branch: &str,
     send: &PublishedRef,
+    destinations: &[String],
 ) -> std::result::Result<bool, ReadFailure> {
     let gh =
         crate::watch::github::handle(gh).adding_env(vec![("GH_HOST".into(), "github.com".into())]);
     let branch = crate::verify::segment(branch);
-    for destination in &send.repositories {
+    for destination in destinations {
         let repo = [
             "https://github.com/",
             "git@github.com:",
@@ -3355,7 +3298,7 @@ fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<
 
 fn published_hold<'a>(
     fleet: &Path,
-    settings: &Settings,
+    project: &Path,
     clis: &Clis,
     lane: &'a Lane,
     default_repo: Option<&str>,
@@ -3373,12 +3316,8 @@ fn published_hold<'a>(
         let Ok(root) = crate::watch::hosted::mail_root(lane) else {
             return Ok(None);
         };
-        local_dir = crate::watch::lanes::local_state_dir(
-            Path::new(root),
-            &settings.roots.project,
-            fleet_dir,
-        )
-        .map_err(|cause| HoldUnread::new(None, "workflow-state", cause))?;
+        local_dir = crate::watch::lanes::local_state_dir(Path::new(root), project, fleet_dir)
+            .map_err(|cause| HoldUnread::new(None, "workflow-state", cause))?;
         local_dir.as_path()
     } else {
         fleet_dir
@@ -3406,13 +3345,14 @@ fn published_hold<'a>(
     if targets.next().is_some() {
         return Ok(None);
     }
+    let published_by_pr = target.is_some();
     let recorded_base = match &push.proof {
         PublicationProof::Clean { hold_base } => hold_base.as_str(),
         PublicationProof::Unavailable {
             hold_evidence_unread,
         } => {
             if closed_edit_round(&path, &doc, &push)?
-                && current_published_tip(clis, settings, lane, &push)?
+                && current_published_tip(clis, lane, &push, published_by_pr)?
             {
                 return Err(unread("publisher-proof", hold_evidence_unread.clone()));
             }
@@ -3435,7 +3375,7 @@ fn published_hold<'a>(
     }
     let gh = crate::watch::github::handle(&clis.gh);
     let files = compare_branch_files(&gh, &repo, base, &push.head);
-    if !current_published_tip(clis, settings, lane, &push)? {
+    if !current_published_tip(clis, lane, &push, published_by_pr)? {
         return Ok(None);
     }
     let files = files.map_err(|cause| unread("comparison", cause))?;
@@ -3482,15 +3422,22 @@ pub(crate) fn narrow_published_holds(
     let holds: Vec<_> = fleet
         .lanes
         .iter()
-        .filter_map(
-            |lane| match published_hold(path, settings, clis, lane, default_repo, reads) {
+        .filter_map(|lane| {
+            match published_hold(
+                path,
+                &settings.roots.project,
+                clis,
+                lane,
+                default_repo,
+                reads,
+            ) {
                 Ok(hold) => hold,
                 Err(error) => {
                     unread(error.line(lane));
                     None
                 }
-            },
-        )
+            }
+        })
         .collect();
     if holds.is_empty() {
         return Ok(Vec::new());
@@ -3509,7 +3456,7 @@ pub(crate) fn narrow_published_holds(
                     continue;
                 };
                 if crate::watch::hosted::host_of(lane) == "local" {
-                    match local_hold_is_current(&hold.item_path, clis, settings, lane, &hold.push) {
+                    match local_hold_is_current(&hold.item_path, clis, lane, &hold.push) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(error) => {
@@ -3551,14 +3498,14 @@ pub(crate) fn narrow_published_holds(
 fn local_hold_is_current(
     item_path: &Path,
     clis: &Clis,
-    settings: &Settings,
     lane: &Lane,
     push: &BranchPublication,
 ) -> HoldRead<bool> {
     let root = crate::watch::hosted::mail_root(lane)
         .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-head", cause))?;
-    // Cleanliness was read before transport, outside the fleet launch lock.
-    if local_publication_worktree(settings, lane, root, push, false)?.is_none() {
+    if !super::push::matches_branch_tip(Path::new(root), &push.send.reference, &push.head)
+        .map_err(|error| HoldUnread::new(Some(&push.head), "worktree-head", error))?
+    {
         return Ok(false);
     }
     let Some((latest, doc)) = clean_branch_push(item_path, clis, lane, Some(&push.head))? else {

@@ -4656,118 +4656,46 @@ fn queue_publication_branch(root: &Path, common: &Path) -> (PathBuf, String, Str
     (worktree, base, head)
 }
 
-fn publication_worktree_cli() -> PathBuf {
-    orch_package().join("../worktree/scripts/worktree")
-}
-
-fn logged_publication_worktree(root: &Path) -> (PathBuf, PathBuf) {
-    let cli = root.join("publication-worktree");
-    let log = root.join("publication-worktree.log");
-    write_executable(
-        &cli,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = push-read-trusted ]; then printf '%s\\n' \"$4\" >> '{}'; fi\nexec '{}' \"$@\"\n",
-            log.display(),
-            publication_worktree_cli().display(),
-        ),
-    );
-    (cli, log)
-}
-
 #[test]
-fn a_connected_publication_checks_the_recorded_alternate_remote_before_a_pr() {
-    const CASE: &str = "a_connected_publication_checks_the_recorded_alternate_remote_before_a_pr";
+fn a_connected_publication_reads_workflow_state_from_its_common_checkout() {
+    const CASE: &str = "a_connected_publication_reads_workflow_state_from_its_common_checkout";
     if !isolated_row(CASE) {
         return;
     }
-    let Some(trace) = std::env::var_os("GIT_TRACE")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    else {
-        let dir = tempfile::tempdir().unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([CASE, "--exact"])
-            .env("GIT_TRACE", dir.path().join("git.trace"))
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
-            "{stdout}{}",
-            stderr(&out)
-        );
-        return;
-    };
     let mut world = queued_world();
     let root = world.dir.path().canonicalize().unwrap();
     git_checkout(&root);
     let common = root.join("connected");
-    let (worktree, base, gitlink_head) = queue_publication_branch(&root, &common);
-    let gitlink = "deps/sub";
-    let submodule = worktree.join(gitlink);
-    std::fs::create_dir_all(&submodule).unwrap();
-    publication_git(
-        &worktree,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            "160000",
-            &gitlink_head,
-            gitlink,
-        ],
-    );
-    publication_git(&worktree, &["commit", "-qm", "uninitialized gitlink"]);
-    let head = publication_git(&worktree, &["rev-parse", "HEAD"]);
+    let (worktree, base, head) = queue_publication_branch(&root, &common);
     std::fs::write(
         worktree.join("kendex.settings.toml"),
         "[env]\nORCH_STATE_DIR = \"connected-state\"\n",
     )
     .unwrap();
-    let alternate = root.join("alternate.git");
-    let alternate_path = alternate.to_str().unwrap();
-    let missing = root.join("unavailable-alternate.git");
-    let branch = "publication/ken-h";
-    let reference = "refs/heads/publication/ken-h";
-    let refspec = "HEAD:refs/heads/publication/ken-h";
-    publication_git(&worktree, &["branch", "-m", branch]);
-    publication_git(&worktree, &["init", "--bare", alternate_path]);
-    publication_git(&worktree, &["remote", "add", "alternate", alternate_path]);
-    std::fs::write(
-        common.join("kendex.settings.toml"),
-        "[env]\nBOT_REMOTE_NAME = \"alternate\"\n",
-    )
-    .unwrap();
-    publication_git(&worktree, &["push", "alternate", refspec]);
-    // The cached tracking ref still has head after the remote moves.
-    publication_git(
-        &worktree,
-        &["--git-dir", alternate_path, "update-ref", reference, &base],
-    );
+    publication_git(&worktree, &["push", "origin", "HEAD:refs/heads/ken-h"]);
     let process = Owned::sleep();
     let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), &["src/"]);
     holder["mail_root"] = json!(worktree);
     holder["repo"] = json!("owner/connected");
     holder["surface"] = json!("tmux");
     holder["tier"] = json!("standard");
-    holder["checkout_common"] = json!(common.join(".git"));
-    let starting_fleet = json!({"issue_id": "oversee", "lanes": [holder]});
-    world.write_fleet(&starting_fleet);
+    world.write_fleet(&json!({"issue_id": "oversee", "lanes": [holder]}));
 
     let item = orch_runtime::state::item_path(&common.join("connected-state"), "KEN-H");
     std::fs::create_dir_all(item.parent().unwrap()).unwrap();
-    let mut workflow = json!({
-        "dev_round_id": "accepted",
-        "branch": branch,
-        "stages": [{"kind": "implement", "round_id": "accepted", "start": SINCE_EPOCH + 1,
-            "end": SINCE_EPOCH + 2, "outcome": "pass"}],
-        "push_attempt": {"id": "connected-push", "state": "confirmed", "mode": "branch",
-            "head": head, "hold_base": base, "at": SINCE_EPOCH + 3, "clean_worktree": true,
-            "send": {"version": 1, "repositories": [alternate_path],
-                "ref": reference, "head": head}},
-    });
-    let write_workflow = |workflow: &Value| std::fs::write(&item, workflow.to_string()).unwrap();
-    write_workflow(&workflow);
+    std::fs::write(
+        &item,
+        json!({
+            "dev_round_id": "accepted",
+            "stages": [{"kind": "implement", "round_id": "accepted", "start": SINCE_EPOCH + 1,
+                "end": SINCE_EPOCH + 2, "outcome": "pass"}],
+            "push_attempt": {"id": "connected-push", "state": "confirmed", "mode": "branch",
+                "head": head, "hold_base": base, "at": SINCE_EPOCH + 3, "clean_worktree": true,
+                "send": {"ref": "refs/heads/ken-h", "head": head}},
+        })
+        .to_string(),
+    )
+    .unwrap();
     quiet_audits(&mut world, "owner/connected");
     world.gh(
         &format!("repos/owner/connected/compare/{base}...{head}"),
@@ -4775,94 +4703,15 @@ fn a_connected_publication_checks_the_recorded_alternate_remote_before_a_pr() {
     );
     let mut context = queue_context(&world, &[("ORCH_CONNECTED_REPOS", "owner/connected")]);
     context.settings.roots.project.clone_from(&root);
-    let (cli, calls) = logged_publication_worktree(&root);
-    context.settings.worktree_cli = cli;
     context.repos.push("owner/connected".to_owned());
-    let mut body = heartbeat::body(context);
-    let mut baseline = Baseline::default();
-    let clock = FakeClock::new();
-    let moved = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000);
-    assert!(
-        !moved
-            .failed
-            .unwrap_or_default()
-            .contains("launch-hold-narrow-unread")
-    );
-    std::fs::rename(&alternate, &missing).unwrap();
-    let unread = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240);
-    assert!(unread.failed.unwrap_or_default().contains(&format!(
-        "read=push-destination cause=remote-unreadable ref={reference}"
-    )),);
-    assert_eq!(lines(&calls), ["auto", "auto"]);
-    std::fs::rename(&missing, &alternate).unwrap();
-
-    workflow["push_attempt"]["send"]["repositories"] = json!([missing]);
-    write_workflow(&workflow);
-    let unbound = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1480);
-    assert!(unbound.failed.unwrap_or_default().contains(&format!(
-        "read=push-destination cause=branch-destination-mismatch ref={reference}"
-    )));
-    assert_eq!(lines(&calls), ["auto", "auto", "auto", "origin"]);
-    workflow["push_attempt"]["send"]["repositories"] = json!([alternate_path]);
-    write_workflow(&workflow);
-    publication_git(&worktree, &["push", "alternate", refspec]);
-
-    let before_dirty = lines(&calls);
-    publication_git(&worktree, &["rm", "--cached", "--", gitlink]);
-    queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1550);
-    assert_eq!(lines(&calls), before_dirty);
-    publication_git(&worktree, &["restore", "--staged", "--", gitlink]);
-    git_checkout(&submodule);
-    let populated = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1620);
-    assert!(
-        populated
-            .failed
-            .unwrap_or_default()
-            .contains("publication-submodule-unread")
-    );
-    assert_eq!(lines(&calls), before_dirty);
-    std::fs::remove_dir_all(submodule.join(".git")).unwrap();
-    std::fs::remove_dir(&submodule).unwrap();
-    queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1670);
-    assert_eq!(lines(&calls), before_dirty);
-    std::fs::create_dir(&submodule).unwrap();
-
-    let trace_before = lines(&trace).len();
     let report = pass_as(
         Duty::Heartbeat,
-        &mut body,
-        &mut baseline,
-        &clock,
-        SINCE_EPOCH + 1720,
+        &mut heartbeat::body(context),
+        &mut Baseline::default(),
+        &FakeClock::new(),
+        SINCE_EPOCH + 1000,
     )
     .unwrap();
-    let git_calls = lines(&trace);
-    let git_calls = &git_calls[trace_before..];
-    let call_positions = |pattern: &str| {
-        git_calls
-            .iter()
-            .enumerate()
-            .filter_map(|(i, line)| line.contains(pattern).then_some(i))
-            .collect::<Vec<_>>()
-    };
-    let attached = call_positions("symbolic-ref --quiet --no-recurse worktrees/");
-    let status = call_positions("status --porcelain --untracked-files=all --ignore-submodules=all");
-    let staged = call_positions("diff-index --cached --quiet");
-    let index = call_positions("ls-files --stage -t -z");
-    let transport = call_positions("ls-remote --refs");
-    assert_eq!(attached.len(), 2, "{git_calls:?}");
-    assert_eq!(status.len(), 1, "{git_calls:?}");
-    assert_eq!(staged.len(), 1, "{git_calls:?}");
-    assert_eq!(index.len(), 1, "{git_calls:?}");
-    assert_eq!(transport.len(), 1, "{git_calls:?}");
-    assert!(
-        attached[0] < staged[0]
-            && staged[0] < index[0]
-            && index[0] < status[0]
-            && status[0] < transport[0]
-            && transport[0] < attached[1],
-        "{git_calls:?}"
-    );
     assert_eq!(
         world.fleet()["lanes"][0]["touched"],
         json!(["src/b.sh"]),
@@ -4873,113 +4722,6 @@ fn a_connected_publication_checks_the_recorded_alternate_remote_before_a_pr() {
         rendered(&report)
             .iter()
             .any(|line| line.starts_with(&format!("launch-hold-narrowed item=KEN-H head={head} ")))
-    );
-
-    // The bounded review workflow explicitly selects origin for its push.
-    world.write_fleet(&starting_fleet);
-    workflow["push_attempt"]["id"] = json!("explicit-origin");
-    workflow["push_attempt"]["send"]["repositories"] = json!([root.join("origin.git")]);
-    write_workflow(&workflow);
-    publication_git(&worktree, &["push", "origin", refspec]);
-    // An excluded sparse gitlink is deliberately absent from disk.
-    publication_git(
-        &worktree,
-        &[
-            "sparse-checkout",
-            "set",
-            "--cone",
-            "--sparse-index",
-            "src",
-            "tools",
-        ],
-    );
-    if submodule.exists() {
-        std::fs::remove_dir(&submodule).unwrap();
-    }
-    assert!(
-        publication_git(&worktree, &["ls-files", "-t", "--stage", "--", gitlink])
-            .starts_with("S 160000 ")
-    );
-    let before_origin = lines(&calls).len();
-    pass_as(
-        Duty::Heartbeat,
-        &mut body,
-        &mut baseline,
-        &clock,
-        SINCE_EPOCH + 1960,
-    )
-    .unwrap();
-    assert_eq!(&lines(&calls)[before_origin..], ["auto", "origin"]);
-    assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/b.sh"]));
-
-    // A checkout with the same attached commit and a matching receipt must
-    // still belong to the controller's registered repository.
-    world.write_fleet(&starting_fleet);
-    let other = root.join("other");
-    publication_git(
-        &root,
-        &[
-            "clone",
-            "--no-hardlinks",
-            "--branch",
-            branch,
-            common.to_str().unwrap(),
-            other.to_str().unwrap(),
-        ],
-    );
-    publication_git(
-        &other,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            root.join("origin.git").to_str().unwrap(),
-        ],
-    );
-    std::fs::write(
-        other.join(".git/info/exclude"),
-        "/connected-state/\n/kendex.settings.toml\n",
-    )
-    .unwrap();
-    std::fs::rename(worktree.join(".git"), root.join("registered-gitfile")).unwrap();
-    std::fs::rename(other.join(".git"), worktree.join(".git")).unwrap();
-    let substituted = orch_runtime::state::item_path(&worktree.join("connected-state"), "KEN-H");
-    std::fs::create_dir_all(substituted.parent().unwrap()).unwrap();
-    std::fs::write(substituted, workflow.to_string()).unwrap();
-    let before_substitution = lines(&calls);
-    let refused = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 2200);
-    assert!(
-        refused
-            .failed
-            .unwrap_or_default()
-            .contains("read=worktree-head cause=unregistered-linked-worktree")
-    );
-    assert_eq!(lines(&calls), before_substitution);
-
-    // A genuine linked checkout with the same branch and commit still
-    // needs the controller's registered common directory.
-    std::fs::rename(worktree.join(".git"), other.join(".git")).unwrap();
-    std::fs::rename(&worktree, root.join("registered-checkout")).unwrap();
-    publication_git(&other, &["switch", "--detach", &head]);
-    publication_git(
-        &other,
-        &["worktree", "add", worktree.to_str().unwrap(), branch],
-    );
-    std::fs::write(
-        worktree.join("kendex.settings.toml"),
-        "[env]\nORCH_STATE_DIR = \"connected-state\"\n",
-    )
-    .unwrap();
-    let foreign = orch_runtime::state::item_path(&other.join("connected-state"), "KEN-H");
-    std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
-    std::fs::write(foreign, workflow.to_string()).unwrap();
-    let refused = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 2440);
-    assert_eq!(lines(&calls), before_substitution);
-    assert!(
-        refused
-            .failed
-            .unwrap_or_default()
-            .contains("read=worktree-head cause=git-dir-foreign")
     );
 }
 
@@ -5030,8 +4772,7 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
         "push_attempt": {
             "id": "push-first", "state": "confirmed", "mode": "branch", "head": head, "hold_base": base,
             "at": SINCE_EPOCH + 3, "clean_worktree": true,
-            "send": {"version": 1, "repositories": [root.join("origin.git")],
-                "ref": "refs/heads/ken-h", "head": head},
+            "send": {"ref": "refs/heads/ken-h", "head": head},
         },
     });
     let write_workflow = |value: &Value| {
@@ -5042,8 +4783,6 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
     let mut baseline = Baseline::default();
     let mut context = queue_context(&world, &[("ORCH_OVERSEER_LANES", "4")]);
     context.settings.roots.project.clone_from(&root);
-    let (cli, calls) = logged_publication_worktree(&root);
-    context.settings.worktree_cli = cli;
     let mut body = heartbeat::body(context);
     let overlap = ["launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=KEN-H"];
     assert_eq!(
@@ -5080,30 +4819,11 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
 
     let scratch = worktree.join("src/wip.sh");
     std::fs::write(&scratch, "unpublished\n").unwrap();
-    let before_dirty = lines(&calls);
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
         overlap,
     );
-    assert_eq!(lines(&calls), before_dirty);
     std::fs::remove_file(&scratch).unwrap();
-    // The live admin config is writable by the lane. A setting there
-    // cannot hide an executable-bit change from the publication check.
-    publication_git(&root, &["config", "extensions.worktreeConfig", "true"]);
-    let moded = worktree.join("src/b.sh");
-    let prior_permissions = std::fs::metadata(&moded).unwrap().permissions();
-    let with_exec = std::fs::Permissions::from_mode(prior_permissions.mode() | 0o100);
-    std::fs::set_permissions(&moded, with_exec).unwrap();
-    for (common_mode, linked_mode, tick) in [("true", "false", 1360), ("false", "true", 1420)] {
-        publication_git(&root, &["config", "core.filemode", common_mode]);
-        git(&["config", "--worktree", "core.filemode", linked_mode]);
-        assert_eq!(
-            queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + tick),
-            overlap,
-        );
-        assert_eq!(lines(&calls), before_dirty);
-    }
-    std::fs::set_permissions(moded, prior_permissions).unwrap();
     let old_workflow = workflow.clone();
     workflow["stages"].as_array_mut().unwrap().push(json!({
         "kind": "dev", "round_id": "new-round", "start": SINCE_EPOCH + 1250,

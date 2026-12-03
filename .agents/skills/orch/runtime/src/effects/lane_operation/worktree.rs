@@ -5,7 +5,6 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -405,56 +404,33 @@ fn holds_submodule(pinned: &Pinned) -> std::result::Result<bool, String> {
         }
     }
     let index = git_output(pinned, "ls-files", &["ls-files", "--stage", "-z"])?;
-    for entry in gitlinks(&index.stdout) {
-        if populated_gitlink(&Path::new(pinned.root).join(entry?.path))? {
-            return Ok(true);
+    for entry in index.stdout.split(|byte| *byte == 0) {
+        // `<mode> <object> <stage>\t<path>` (git-ls-files(1)).
+        let Some(rest) = entry.strip_prefix(b"160000 ") else {
+            continue;
+        };
+        let Some(tab) = rest.iter().position(|byte| *byte == b'\t') else {
+            return Err("ls-files:a gitlink entry names no path".to_owned());
+        };
+        let git_entry = Path::new(pinned.root)
+            .join(OsStr::from_bytes(&rest[tab + 1..]))
+            .join(".git");
+        // A file standing at the gitlink's path (a person's replacement of
+        // a vendored submodule) is no populated submodule, as git reads it;
+        // the status read lists it as dirt.
+        match std::fs::symlink_metadata(&git_entry) {
+            Ok(_) => return Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => {
+                return Err(format!("ls-files:{}:{}", git_entry.display(), e.kind()));
+            }
         }
     }
     Ok(false)
-}
-
-struct Gitlink<'a> {
-    path: &'a Path,
-    skip_worktree: bool,
-}
-
-fn gitlinks(index: &[u8]) -> impl Iterator<Item = std::result::Result<Gitlink<'_>, String>> {
-    index.split(|byte| *byte == 0).filter_map(|entry| {
-        // `<mode> <object> <stage>\t<path>`, with a status tag when
-        // the caller uses `-t`. Git prints `S` for skip-worktree entries.
-        let skip_worktree = entry.starts_with(b"S ");
-        let entry = if entry.get(1) == Some(&b' ') {
-            &entry[2..]
-        } else {
-            entry
-        };
-        let rest = entry.strip_prefix(b"160000 ")?;
-        Some(
-            rest.iter()
-                .position(|byte| *byte == b'\t')
-                .map(|tab| Gitlink {
-                    path: Path::new(OsStr::from_bytes(&rest[tab + 1..])),
-                    skip_worktree,
-                })
-                .ok_or_else(|| "ls-files:a gitlink entry names no path".to_owned()),
-        )
-    })
-}
-
-fn populated_gitlink(path: &Path) -> std::result::Result<bool, String> {
-    let git_entry = path.join(".git");
-    match std::fs::symlink_metadata(&git_entry) {
-        Ok(_) => Ok(true),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(e) => Err(format!("ls-files:{}:{}", git_entry.display(), e.kind())),
-    }
 }
 
 /// The git folders a close reads a linked worktree through: the worktree
@@ -483,47 +459,6 @@ struct Pinned<'a> {
 /// else `worktree-config`; it is judged wherever it stands, the extension
 /// unread. `Err` is a read that failed.
 fn pin<'a>(
-    root: &'a str,
-    common: &Path,
-) -> std::result::Result<std::result::Result<Pinned<'a>, KeptReason>, String> {
-    let pinned = match pin_layout(root, common)? {
-        Ok(pinned) => pinned,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    let config = pinned.admin.join("config.worktree");
-    match std::fs::symlink_metadata(&config) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("worktree-config:{}", e.kind())),
-        Ok(_) => {
-            let config = config.display().to_string();
-            // `--no-includes`: an `include.path` is itself a key, listed and
-            // judged, never followed (git-config(1)).
-            let names = git_output(
-                &pinned,
-                "worktree-config",
-                &[
-                    "config",
-                    "--file",
-                    &config,
-                    "--no-includes",
-                    "--name-only",
-                    "--list",
-                    "-z",
-                ],
-            )?;
-            if names
-                .stdout
-                .split(|byte| *byte == 0)
-                .any(|name| !name.is_empty() && !inert_worktree_key(name))
-            {
-                return Ok(Err(KeptReason::WorktreeConfig));
-            }
-        }
-    }
-    Ok(Ok(pinned))
-}
-
-fn pin_layout<'a>(
     root: &'a str,
     common: &Path,
 ) -> std::result::Result<std::result::Result<Pinned<'a>, KeptReason>, String> {
@@ -558,162 +493,43 @@ fn pin_layout<'a>(
     if !real_folder || admin.parent() != Some(worktrees.as_path()) {
         return foreign;
     }
-    Ok(Ok(Pinned {
+    let pinned = Pinned {
         root,
         admin,
         common,
         main: main.to_path_buf(),
-    }))
-}
-
-fn backlink_matches(pinned: &Pinned, root: &Path) -> bool {
-    std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
-        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
-    })
-}
-
-/// Read a live worktree through the registration and its backlink. Git sees
-/// only the trusted common config and a private admin directory. Reading the
-/// live admin config after checking its keys would let a running lane change
-/// those keys between the check and Git's use.
-pub(super) fn publication_main(
-    root: &str,
-    common: &Path,
-    reference: &str,
-    head: &str,
-    require_clean: bool,
-) -> std::result::Result<Option<PathBuf>, String> {
-    if !matches!(read_worktree(root), WorktreeRead::Linked) {
-        return Err("unregistered-linked-worktree".to_owned());
-    }
-    let pinned = pin_layout(root, common)?.map_err(|reason| reason.word())?;
-    let root = canonical(Path::new(root))?.ok_or("worktree-root-missing")?;
-    if !backlink_matches(&pinned, &root) {
-        return Err("worktree-backlink-mismatch".to_owned());
-    }
-    let id = pinned
-        .admin
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or("worktree-id-unreadable")?;
-    let scratch = tempfile::Builder::new()
-        .prefix("orch-publication-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(|e| format!("publication-git-dir:{}", e.kind()))?;
-    std::fs::write(scratch.path().join("HEAD"), format!("{head}\n"))
-        .and_then(|()| {
-            std::fs::write(
-                scratch.path().join("commondir"),
-                pinned.common.as_os_str().as_bytes(),
-            )
-        })
-        .map_err(|e| format!("publication-git-dir:{}", e.kind()))?;
-    let index = pinned.admin.join("index");
-    let env = [
-        ("GIT_DIR", scratch.path().as_os_str()),
-        ("GIT_COMMON_DIR", pinned.common.as_os_str()),
-        ("GIT_WORK_TREE", root.as_os_str()),
-        ("GIT_INDEX_FILE", index.as_os_str()),
-        ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
-        ("GIT_ALLOW_PROTOCOL", OsStr::new("")),
-    ];
-    let read = |operation, args: &[&str]| git_run(&pinned.main, &env, operation, args);
-    let attached = read(
-        "publication-branch",
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--no-recurse",
-            &format!("worktrees/{id}/HEAD"),
-        ],
-    )?;
-    if attached.status.code() == Some(1) {
-        return Ok(None);
-    }
-    let attached = checked_output("publication-branch", attached)?;
-    if host::stdout_text(&attached) != reference {
-        return Ok(None);
-    }
-    let tip = checked_output(
-        "publication-ref",
-        read(
-            "publication-ref",
-            &[
-                "for-each-ref",
-                "--format=%(refname) %(objectname) %(symref)",
-                reference,
-            ],
-        )?,
-    )?;
-    if tip.stdout != format!("{reference} {head} \n").as_bytes() {
-        return Ok(None);
-    }
-    if require_clean {
-        // The status below suppresses submodule reads. Compare the index
-        // to the published tree first, including any removed gitlink.
-        let staged = read(
-            "publication-staged",
-            &[
-                "diff-index",
-                "--cached",
-                "--quiet",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--ignore-submodules=none",
-                "HEAD",
-                "--",
-            ],
-        )?;
-        if staged.status.code() == Some(1) {
-            return Ok(None);
-        }
-        checked_output("publication-staged", staged)?;
-
-        let tracked = checked_output(
-            "publication-index",
-            read("publication-index", &["ls-files", "--stage", "-t", "-z"])?,
-        )?;
-        // A populated submodule has its own configuration. For a clean
-        // uninitialized one, require a directory with no nested Git entry
-        // or an absent path marked skip-worktree by the sparse checkout.
-        for entry in gitlinks(&tracked.stdout) {
-            let Gitlink {
-                path,
-                skip_worktree,
-            } = entry?;
-            let path = root.join(path);
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Ok(None),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && skip_worktree => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(format!("publication-gitlink:{}", e.kind())),
-            }
-            if populated_gitlink(&path)? {
-                return Err("publication-submodule-unread".to_owned());
-            }
-        }
-        let status = checked_output(
-            "publication-status",
-            read(
-                "publication-status",
+    };
+    let config = pinned.admin.join("config.worktree");
+    match std::fs::symlink_metadata(&config) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("worktree-config:{}", e.kind())),
+        Ok(_) => {
+            let config = config.display().to_string();
+            // `--no-includes`: an `include.path` is itself a key, listed and
+            // judged, never followed (git-config(1)).
+            let names = git_output(
+                &pinned,
+                "worktree-config",
                 &[
-                    "-c",
-                    "core.fileMode=true",
-                    "--no-optional-locks",
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
-                    "--ignore-submodules=all",
+                    "config",
+                    "--file",
+                    &config,
+                    "--no-includes",
+                    "--name-only",
+                    "--list",
+                    "-z",
                 ],
-            )?,
-        )?;
-        if !status.stdout.is_empty() {
-            return Ok(None);
+            )?;
+            if names
+                .stdout
+                .split(|byte| *byte == 0)
+                .any(|name| !name.is_empty() && !inert_worktree_key(name))
+            {
+                return Ok(Err(KeptReason::WorktreeConfig));
+            }
         }
     }
-    Ok(Some(pinned.main))
+    Ok(Ok(pinned))
 }
 
 /// `path` resolved, `None` where it or a folder on it is absent.
@@ -760,24 +576,6 @@ fn git_output(
     operation: &'static str,
     args: &[&str],
 ) -> std::result::Result<std::process::Output, String> {
-    let env = [
-        ("GIT_DIR", pinned.admin.as_os_str()),
-        ("GIT_COMMON_DIR", pinned.common.as_os_str()),
-        ("GIT_WORK_TREE", OsStr::new(pinned.root)),
-        ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
-    ];
-    checked_output(
-        operation,
-        git_run(Path::new(pinned.root), &env, operation, args)?,
-    )
-}
-
-fn git_run(
-    cwd: &Path,
-    env: &[(&str, &OsStr)],
-    operation: &'static str,
-    args: &[&str],
-) -> std::result::Result<std::process::Output, String> {
     let mut argv = vec![
         "-c",
         "core.fsmonitor=false",
@@ -785,25 +583,25 @@ fn git_run(
         "core.hooksPath=/dev/null",
     ];
     argv.extend_from_slice(args);
-    host::run_tagged_in(
+    let env = [
+        ("GIT_DIR", pinned.admin.as_os_str()),
+        ("GIT_COMMON_DIR", pinned.common.as_os_str()),
+        ("GIT_WORK_TREE", OsStr::new(pinned.root)),
+        ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+    ];
+    let output = host::run_tagged_in(
         "worktree",
         "git",
         Path::new("git"),
         operation,
         &argv,
         host::Place {
-            cwd: Some(cwd),
-            env,
+            cwd: Some(Path::new(pinned.root)),
+            env: &env,
         },
         CLI_TIMEOUT,
     )
-    .map_err(|e| e.to_string())
-}
-
-fn checked_output(
-    operation: &'static str,
-    output: std::process::Output,
-) -> std::result::Result<std::process::Output, String> {
+    .map_err(|e| e.to_string())?;
     if !output.status.success() {
         let line = host::stderr_text(&output)
             .lines()
@@ -913,7 +711,9 @@ pub(super) fn reconcile_landed_map(
     if !std::fs::symlink_metadata(&map).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         return Ok(());
     }
-    if !backlink_matches(&pinned, &root) {
+    if !std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
+        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
+    }) {
         return Ok(());
     }
     let Ok(base_ref) = crate::repo::publication_base(&settings.roots.project, &pinned.main) else {
