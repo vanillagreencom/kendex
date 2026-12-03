@@ -62,12 +62,12 @@ pub enum Close {
 /// brief would state a reading that was never made. A record with no
 /// account is judged on none and launches on none. A hosted lane runs
 /// where this machine's server is not its own, and refuses `lane-hosted`.
-pub fn composed(
+pub fn composed<'a>(
     settings: &Settings,
     path: &Path,
     item: &str,
     host: &ops::Host,
-    now: u64,
+    time: impl Into<agent_runtime::accounts::ReadTime<'a>>,
 ) -> Result<Relaunch> {
     let lane = super::lane_model::lane_of(path, item)?
         .ok_or_else(|| refused("lane-missing", &[("item", item)]))?;
@@ -99,7 +99,7 @@ pub fn composed(
             },
             Some(item),
             host,
-            now,
+            time.into(),
         )?;
     }
     let brief: Brief = match handoff_standing(&settings.state_dir, &lane) {

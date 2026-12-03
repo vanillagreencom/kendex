@@ -20,7 +20,7 @@ use agent_runtime::accounts::listing::{Ctx, Provider};
 use agent_runtime::accounts::walk::{self, Ground, Hosted, Scope, WalkRequest, Walked};
 use agent_runtime::accounts::{
     self, AccountRow, Env, FleetFacts, LOCAL, LocalUsage, Naming, PickAnswer, PickRequest,
-    ProviderDiagnostic, Roster, TAG, names, wall,
+    ProviderDiagnostic, ReadTime, Roster, TAG, names, wall,
 };
 use agent_runtime::accounts::{batch, cache};
 use agent_runtime::clock;
@@ -56,10 +56,10 @@ pub fn env<'a>(settings: &'a Settings, accounts: &'a Judged<AccountSettings>) ->
 /// configured provider: the roster, or the cause where it could not be
 /// read whole, for the caller to say in its place (`account-unread`'s
 /// fields).
-pub fn roster(
+pub fn roster<'a>(
     settings: &Settings,
     host: Option<&str>,
-    now: u64,
+    time: impl Into<ReadTime<'a>>,
 ) -> std::result::Result<Roster, String> {
     let restated = settings.accounts_now().map_err(|e| e.to_string())?;
     let accounts = Judged {
@@ -72,7 +72,7 @@ pub fn roster(
         &provider,
         source,
         None,
-        now,
+        time.into(),
         &mut Reads::default(),
     )?;
     roster.notes.extend(restated.skipped);
@@ -168,14 +168,14 @@ fn roster_naming(
     provider: &ProviderSettings,
     source: Option<(&str, ProviderRead)>,
     pick: Option<(&PickRequest, LocalUsage)>,
-    now: u64,
+    time: ReadTime<'_>,
     reads: &mut Reads,
 ) -> std::result::Result<(Roster, Option<ProviderDiagnostic>), String> {
     let mut reading = None;
     let mut occupancy = None;
     let mut occupancy_failure = None;
     if let Some((host, mode)) = source {
-        match provider_reading(env, provider, host, mode, now, reads) {
+        match provider_reading(env, provider, host, mode, time.snapshot, reads) {
             Ok(provider) => {
                 if mode == ProviderRead::Occupancy {
                     occupancy_failure =
@@ -193,9 +193,9 @@ fn roster_naming(
     }
     let mut roster = match pick {
         Some((req, local_usage)) => {
-            accounts::roster_for_pick_scoped(env, reading, req, local_usage, now)
+            accounts::roster_for_pick_scoped(env, reading, req, local_usage, time)
         }
-        None => accounts::roster(env, reading, now),
+        None => accounts::roster(env, reading, time),
     }?;
     if let Some(occupancy) = occupancy {
         let settings = env.accounts.get().map_err(|e| e.to_string())?;
@@ -548,14 +548,16 @@ pub(crate) fn judged_host<'a>(entry: Option<&'a str>, fleet: Option<&'a str>) ->
 /// request names none, each entry's host read through its capability line,
 /// each provider asked once for the walk, and every pick judged with the
 /// fleet's seats and live charges, the lane `replaces` names left out.
-pub fn walk(
+pub fn walk<'a>(
     settings: &Settings,
     fleet_path: &Path,
     kernel: &Host,
     replaces: Option<&str>,
     req: &WalkRequest,
-    now: u64,
+    time: impl Into<ReadTime<'a>>,
 ) -> crate::error::Result<Walked> {
+    let time = time.into();
+    let now = time.snapshot;
     let provider = settings.provider.get()?;
     let reads = RefCell::new(Reads {
         live_occupancy: true,
@@ -576,7 +578,7 @@ pub fn walk(
         path: fleet_path,
         host: kernel,
         replaces,
-        now,
+        time,
         local_usage: LocalUsage::All,
     };
     let mut pick = |request: &PickRequest, judge_host: Option<&str>| {
@@ -811,7 +813,7 @@ fn cloud_repo(
     clippy::too_many_arguments,
     reason = "one pick's inputs: the fleet's settings, record and host, the lane's host and the lane it replaces, the request, who named its account and the moment"
 )]
-pub fn pick_fleet(
+pub fn pick_fleet<'a>(
     settings: &Settings,
     fleet_path: &Path,
     host: &Host,
@@ -819,14 +821,14 @@ pub fn pick_fleet(
     replaces: Option<&str>,
     req: &PickRequest,
     naming: Naming,
-    now: u64,
+    time: impl Into<ReadTime<'a>>,
 ) -> PickAnswer {
     let fleet = Fleet {
         settings,
         path: fleet_path,
         host,
         replaces,
-        now,
+        time: time.into(),
         local_usage: LocalUsage::All,
     };
     let mut reads = Reads {
@@ -841,14 +843,14 @@ pub(crate) fn pick_account_for_marks(
     fleet_path: &Path,
     host: &Host,
     req: &PickRequest,
-    now: u64,
+    time: ReadTime<'_>,
 ) -> PickAnswer {
     let fleet = Fleet {
         settings,
         path: fleet_path,
         host,
         replaces: None,
-        now,
+        time,
         local_usage: LocalUsage::Named,
     };
     pick_read(&fleet, None, req, Naming::Judge, &mut Reads::default())
@@ -861,7 +863,7 @@ struct Fleet<'a> {
     path: &'a Path,
     host: &'a Host<'a>,
     replaces: Option<&'a str>,
-    now: u64,
+    time: ReadTime<'a>,
     local_usage: LocalUsage,
 }
 
@@ -879,9 +881,10 @@ fn pick_read(
         path: fleet_path,
         host,
         replaces,
-        now,
+        time,
         local_usage,
     } = fleet;
+    let now = time.snapshot;
     if let Some(answer) = accounts::unbilled(req) {
         return answer;
     }
@@ -902,7 +905,7 @@ fn pick_read(
         &provider,
         source,
         Some((req, local_usage)),
-        now,
+        time,
         reads,
     ) {
         Ok(roster) => roster,

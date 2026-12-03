@@ -802,29 +802,57 @@ impl Roster {
     }
 }
 
+/// The caller's judgment snapshot and the clock that observes new usage.
+#[derive(Clone, Copy)]
+pub struct ReadTime<'a> {
+    pub snapshot: u64,
+    pub clock: &'a dyn clock::Clock,
+}
+
+impl From<u64> for ReadTime<'_> {
+    fn from(snapshot: u64) -> Self {
+        Self {
+            snapshot,
+            clock: &clock::SystemClock,
+        }
+    }
+}
+
 /// The listing of this machine's accounts, with a provider's reading beside
 /// them where the caller read one: the roster, or the cause where it could
 /// not be read whole, for the caller to say in its place
 /// (`account-unread`'s fields).
-pub fn roster(
+pub fn roster<'a>(
     settings: &Env,
     provider: Option<Provider>,
-    now: u64,
+    time: impl Into<ReadTime<'a>>,
 ) -> std::result::Result<Roster, String> {
-    roster_naming(settings, provider, None, now)
+    roster_naming(settings, provider, None, time)
+}
+
+/// The local CLI roster reports observed quota. Codex can run out on
+/// either of its windows, independently of what an account pick judges.
+pub fn inventory(settings: &Env, now: u64) -> std::result::Result<Roster, String> {
+    roster_with(settings, None, None, listing::View::Inventory, now.into())
 }
 
 /// [`roster`], with the account a named pick asks about, `(harness,
 /// directory)`, measured beside the listing where the listing does not
 /// list it: a named account that exists is judged on what it reads, never
 /// taken for no account.
-pub fn roster_naming(
+pub fn roster_naming<'a>(
     settings: &Env,
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
-    now: u64,
+    time: impl Into<ReadTime<'a>>,
 ) -> std::result::Result<Roster, String> {
-    roster_with(settings, provider, named, LocalUsage::All, false, now)
+    roster_with(
+        settings,
+        provider,
+        named,
+        listing::View::Roster,
+        time.into(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -845,12 +873,12 @@ pub fn roster_for_pick(
 
 /// The watch's own-account judgement reads the named local account's
 /// usage while retaining the provider facts used by the fleet pick.
-pub fn roster_for_pick_scoped(
+pub fn roster_for_pick_scoped<'a>(
     settings: &Env,
     provider: Option<Provider>,
     req: &PickRequest,
     local_usage: LocalUsage,
-    now: u64,
+    time: impl Into<ReadTime<'a>>,
 ) -> std::result::Result<Roster, String> {
     let model = req.model.as_deref().unwrap_or("");
     let billed = req.harness.billed(model);
@@ -860,9 +888,11 @@ pub fn roster_for_pick_scoped(
         settings,
         provider,
         named,
-        local_usage,
-        use_declared_tokens,
-        now,
+        listing::View::Pick {
+            local_usage,
+            use_declared_tokens,
+        },
+        time.into(),
     )
 }
 
@@ -870,26 +900,17 @@ fn roster_with(
     settings: &Env,
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
-    local_usage: LocalUsage,
-    use_declared_tokens: bool,
-    now: u64,
+    view: listing::View,
+    time: ReadTime<'_>,
 ) -> std::result::Result<Roster, String> {
     let accounts = settings.accounts.get().map_err(|e| e.to_string())?;
     let host_word = provider
         .as_ref()
         .map_or(LOCAL, |p| p.host.as_str())
         .to_owned();
-    let listing = listing::list_with(
-        settings,
-        &accounts,
-        provider,
-        named,
-        local_usage,
-        use_declared_tokens,
-        now,
-    )
-    .map_err(|cause| format!("host={host_word} {cause}"))?;
-    Roster::from_listing(listing, &accounts, &today(now))
+    let listing = listing::list_with(settings, &accounts, provider, named, view, time)
+        .map_err(|cause| format!("host={host_word} {cause}"))?;
+    Roster::from_listing(listing, &accounts, &today(time.snapshot))
         .ok_or_else(|| format!("host={host_word} parse=failed"))
 }
 
@@ -1375,9 +1396,10 @@ pub(crate) const MODEL: &str = "model";
 
 /// The 5-hour window, which can stop a session hours before any plan
 /// window. A launch projects it. A controller's own question and a supplied
-/// Claude row in `accounts judge` read its current figure. The roster and
-/// a running lane's own pick read the plan windows. The usage cache also
-/// asks again a figure past its reset ([`cache::consumed_reset`]).
+/// Claude row in `accounts judge` read its current figure. The Codex
+/// inventory compares it to the weekly window. A running lane's own pick
+/// reads the plan windows. The usage cache asks again a figure past its
+/// reset ([`cache::consumed_reset`]).
 pub(crate) const SESSION: Window = Window {
     bucket: "session",
     field: "session_5h_pct",

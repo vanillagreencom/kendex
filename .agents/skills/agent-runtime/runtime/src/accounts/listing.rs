@@ -15,7 +15,7 @@
 //! figure the record holds while that figure is younger than five hours.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::clock;
 use crate::harness::Harness;
@@ -29,7 +29,7 @@ use super::usage::{
     self, CopilotLogin, Credential, FIVE_HOURS_S, ROUNDING_STEP, Rounding, same_reset,
 };
 use super::{AccountRow, LocalUsage, PLAN_ENDED, Reads, TAG, WINDOWS, grant};
-use super::{Env, wall};
+use super::{Env, ReadTime, wall};
 use crate::settings::{AccountSettings, CopilotPool};
 
 const COPILOT_CREDITS_URL: &str = "https://api.github.com/copilot_internal/user";
@@ -54,6 +54,16 @@ pub struct Listing {
     pub notes: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum View {
+    Roster,
+    Inventory,
+    Pick {
+        local_usage: LocalUsage,
+        use_declared_tokens: bool,
+    },
+}
+
 /// One listing's reading state: the settings, the cache's place, the clock
 /// and the lines said beside the rows. A provider's reader measures its
 /// rows through it as this machine's are measured.
@@ -68,10 +78,13 @@ pub struct Ctx<'a> {
     /// figure.
     pub serve_max_age: u64,
     pub now: u64,
+    clock: &'a dyn clock::Clock,
     started: Instant,
+    codex_started_at: Duration,
     today: String,
     pub notes: Vec<String>,
     retry_spent: bool,
+    view: View,
 }
 
 impl<'a> Ctx<'a> {
@@ -81,6 +94,14 @@ impl<'a> Ctx<'a> {
         settings: &'a Env<'a>,
         accounts: &'a AccountSettings,
         now: u64,
+    ) -> Result<Ctx<'a>, String> {
+        Self::with_time(settings, accounts, now.into())
+    }
+
+    fn with_time(
+        settings: &'a Env<'a>,
+        accounts: &'a AccountSettings,
+        time: ReadTime<'a>,
     ) -> Result<Ctx<'a>, String> {
         let account_state = settings.account_state.get().map_err(|e| e.to_string())?;
         let usage_dir = account_state.join("usage");
@@ -95,18 +116,33 @@ impl<'a> Ctx<'a> {
             account_state,
             usage_dir,
             serve_max_age,
-            now,
-            started: clock::Clock::now(&clock::SystemClock),
-            today: super::today(now),
+            now: time.snapshot,
+            clock: time.clock,
+            started: time.clock.now(),
+            // The caller may have sampled `now` before reading lane charges or a provider.
+            codex_started_at: time
+                .clock
+                .wall()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+            today: super::today(time.snapshot),
             notes: Vec::new(),
             retry_spent: false,
+            view: View::Roster,
         })
     }
 
-    fn usage_now(&self) -> u64 {
-        let elapsed =
-            clock::Clock::now(&clock::SystemClock).saturating_duration_since(self.started);
-        self.now.saturating_add(elapsed.as_secs())
+    fn usage_now(&self, harness: Harness) -> u64 {
+        let elapsed = self.clock.now().saturating_duration_since(self.started);
+        if harness == Harness::Codex {
+            self.codex_started_at.saturating_add(elapsed).as_secs()
+        } else {
+            self.now.saturating_add(elapsed.as_secs())
+        }
+    }
+
+    fn codex_inventory(&self, harness: Harness) -> bool {
+        matches!(self.view, View::Inventory) && harness == Harness::Codex
     }
 }
 
@@ -139,9 +175,8 @@ pub fn list(
         accounts,
         provider,
         named,
-        LocalUsage::All,
-        false,
-        now,
+        View::Roster,
+        now.into(),
     )
 }
 
@@ -150,11 +185,18 @@ pub(super) fn list_with(
     accounts: &AccountSettings,
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
-    local_usage: LocalUsage,
-    use_declared_tokens: bool,
-    now: u64,
+    view: View,
+    time: ReadTime<'_>,
 ) -> Result<Listing, String> {
-    let mut ctx = Ctx::new(settings, accounts, now)?;
+    let mut ctx = Ctx::with_time(settings, accounts, time)?;
+    ctx.view = view;
+    let (local_usage, use_declared_tokens) = match view {
+        View::Roster | View::Inventory => (LocalUsage::All, false),
+        View::Pick {
+            local_usage,
+            use_declared_tokens,
+        } => (local_usage, use_declared_tokens),
+    };
     let tokens = if use_declared_tokens {
         usage::token_files(settings.account_tokens).map_err(|e| e.to_string())?
     } else {
@@ -392,8 +434,8 @@ fn local_pool(harness: Harness, host_pool: &str) -> String {
 // --- one account measured ---------------------------------------------------------------------
 
 pub enum Usage {
-    /// A usage body the endpoint answered, parsed by its harness.
-    Body(Value),
+    /// An endpoint body and the usage cache timestamp shared by fresh and retained reads.
+    Body { body: Value, fetched_at: u64 },
     /// The provider's row, its windows as it stated them.
     Provider(Value),
     /// The owner's stated Copilot pool.
@@ -604,9 +646,9 @@ fn measure_login(
         )
     };
     let mut renewed = false;
-    let (token, account_id, plan) = match (harness, declared) {
+    let (token, account_id, plan, codex_fingerprint) = match (harness, declared) {
         (_, Some(file)) => match declared_bearer(file) {
-            Ok(token) => (token, String::new(), String::new()),
+            Ok(token) => (token, String::new(), String::new(), None),
             Err(cause) => {
                 let status = if cause == "declared-token-absent" {
                     "no_credentials"
@@ -623,7 +665,7 @@ fn measure_login(
             }
         },
         (Harness::Copilot | Harness::Pi, None) => match copilot_token(harness, dir) {
-            Ok(token) => (token, String::new(), String::new()),
+            Ok(token) => (token, String::new(), String::new(), None),
             Err(LoginUnread { status, why }) => {
                 return (unread(ctx, status, &why), UsageRefusal::None);
             }
@@ -662,6 +704,7 @@ fn measure_login(
                 refresh_expires_ms,
                 plan,
                 account_id,
+                codex_fingerprint,
             } => {
                 if harness == Harness::Claude && usage::expired(refresh_expires_ms, ctx.now) {
                     let mut reading = Reading::refused(
@@ -672,10 +715,28 @@ fn measure_login(
                     return (row(ctx, reading), UsageRefusal::None);
                 }
                 if usage::expired(expires_ms, ctx.now) {
-                    match renewed_token(ctx, harness, dir) {
+                    let key = usage_key(harness, dir, None, &token, codex_fingerprint);
+                    match renewed_token(ctx, harness, key) {
                         Ok(token) => {
                             renewed = true;
-                            (token, account_id, plan)
+                            if harness != Harness::Codex {
+                                (token, account_id, plan, None)
+                            } else if let Credential::Token {
+                                token: current,
+                                account_id,
+                                codex_fingerprint,
+                                ..
+                            } = usage::credential(harness, dir)
+                                && current == token
+                            {
+                                (current, account_id, plan, codex_fingerprint)
+                            } else {
+                                let reading = Reading::refused(
+                                    "error",
+                                    "Codex credential changed after renewal".to_owned(),
+                                );
+                                return (row(ctx, reading), UsageRefusal::None);
+                            }
                         }
                         Err(reading) => {
                             let mut reading = *reading;
@@ -684,14 +745,14 @@ fn measure_login(
                         }
                     }
                 } else {
-                    (token, account_id, plan)
+                    (token, account_id, plan, codex_fingerprint)
                 }
             }
         },
     };
     let query = UsageQuery {
         harness,
-        key: usage_key(harness, dir, declared, &token),
+        key: usage_key(harness, dir, declared, &token, codex_fingerprint),
         token: &token,
         account_id: &account_id,
         renewed,
@@ -703,7 +764,7 @@ fn measure_login(
         refusal,
     } = usage_reading(ctx, &query);
     reading.plan = match (harness, &reading.usage) {
-        (Harness::Copilot | Harness::Pi, Some(Usage::Body(body))) => body
+        (Harness::Copilot | Harness::Pi, Some(Usage::Body { body, .. })) => body
             .get("copilot_plan")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -880,10 +941,15 @@ impl LoginUnread {
 /// window, so no caller on the host posts the refused grant again; one
 /// this machine raised on its own posted nothing, and nothing stops the
 /// next listing from posting.
-fn renewed_token(ctx: &mut Ctx, harness: Harness, dir: &str) -> Result<String, Box<Reading>> {
-    let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
-    if !credential_newer(harness, dir, &path)
-        && let Some(record) = cache::read(&path, harness.name(), dir)
+fn renewed_token(
+    ctx: &mut Ctx,
+    harness: Harness,
+    key: cache::Key<'_>,
+) -> Result<String, Box<Reading>> {
+    let dir = key.dir;
+    let path = key.path(&ctx.usage_dir);
+    if (harness == Harness::Codex || !credential_newer(harness, dir, &path))
+        && let Some(record) = key.read(&path)
         && let Some((refusal, age)) = cache::refusal(&record, "token", ctx.now)
     {
         let mut reading = Reading::refused(&refusal.status, refusal.detail.clone());
@@ -909,7 +975,7 @@ fn renewed_token(ctx: &mut Ctx, harness: Harness, dir: &str) -> Result<String, B
             detail,
             expires_at: ctx.now + refusal_window(refused.retry_after.as_deref()),
         };
-        if let Err(cause) = cache::write_refusal(&path, harness.name(), dir, refusal, ctx.now) {
+        if let Err(cause) = cache::write_refusal_keeping(&path, key, refusal, ctx.now, true, None) {
             ctx.notes.push(format!(
                 "refusal-unrecorded dir={} cause={cause}",
                 ctx.usage_dir.display()
@@ -943,25 +1009,29 @@ fn usage_key<'a>(
     dir: &'a str,
     declared: Option<&Path>,
     token: &str,
+    codex_fingerprint: Option<[u8; 32]>,
 ) -> cache::Key<'a> {
-    let declared = declared.map(|file| {
+    if let Some(fingerprint) = codex_fingerprint {
+        cache::Key::codex(dir, fingerprint)
+    } else if let Some(file) = declared {
         let mut digest = Sha256::new();
         digest.update(file.as_os_str().as_encoded_bytes());
         digest.update([0]);
         digest.update(token.as_bytes());
-        digest.finalize().into()
-    });
-    cache::Key {
-        harness: harness.name(),
-        dir,
-        declared,
+        cache::Key::declared(harness.name(), dir, digest.finalize().into())
+    } else {
+        cache::Key::stored(harness.name(), dir)
     }
 }
 
 impl UsageQuery<'_> {
     fn credential_newer(&self, record: &Path) -> bool {
         // The declared credential is checked by its fingerprint in Key::read.
-        self.key.declared.is_none() && credential_newer(self.harness, self.key.dir, record)
+        !self.key.is_declared() && credential_newer(self.harness, self.key.dir, record)
+    }
+
+    fn usage_login_unchanged(&self, record: &Path) -> bool {
+        self.harness == Harness::Codex || self.renewed || !self.credential_newer(record)
     }
 }
 
@@ -1003,18 +1073,25 @@ impl UsageRead {
 
 /// The account's usage: its fresh figure or live refusal, else a request
 /// under the host-wide lock. A waiter can use the holder's result if it
-/// belongs to the same credential. A stored credential newer than its
-/// record invalidates the read, except when this listing renewed it.
+/// belongs to the same credential. For Codex, the cache key proves that
+/// association across renewal. Other stored logins use the file timestamp.
 fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
     let path = query.key.path(&ctx.usage_dir);
     let harness = query.harness;
     let dir = query.key.dir;
     let record = |ctx: &mut Ctx| -> Option<(Reading, UsageRefusal)> {
-        if !query.renewed && query.credential_newer(&path) {
+        if !query.usage_login_unchanged(&path) {
             return None;
         }
         let record = query.key.read(&path)?;
-        match cache::figure(&record, harness, Some(ctx.serve_max_age), ctx.now) {
+        // Earlier accounts and the refresh lock can delay this read.
+        let now = ctx.usage_now(harness);
+        let figure_now = if harness == Harness::Codex {
+            now
+        } else {
+            ctx.now
+        };
+        match cache::figure(&record, harness, Some(ctx.serve_max_age), figure_now) {
             FigureRead::Served(figure) => {
                 return Some((served(figure, "ok", String::new()), UsageRefusal::None));
             }
@@ -1023,13 +1100,10 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
                 .push(format!("usage-cache-reset account={dir} resets-at={reset}")),
             FigureRead::Miss => {}
         }
-        // A caller may have been measuring other accounts or waiting on
-        // the lock since ctx.now. Use the clock at the refusal read.
-        let now = ctx.usage_now();
         let (refusal, age) = cache::refusal(&record, "usage", now)?;
         let evidence = refusal_evidence(&refusal);
         Some((
-            refused_reading(&record, harness, &refusal, age, now),
+            refused_reading(ctx, &record, harness, &refusal, age, now),
             evidence,
         ))
     };
@@ -1083,7 +1157,10 @@ fn served(figure: Box<cache::Figure>, status: &str, detail: String) -> Reading {
         status: status.to_owned(),
         detail,
         plan: String::new(),
-        usage: Some(Usage::Body(figure.usage)),
+        usage: Some(Usage::Body {
+            body: figure.usage,
+            fetched_at: figure.fetched_at,
+        }),
         age: Some(figure.age),
         prior,
         rated_from,
@@ -1109,11 +1186,9 @@ fn spans(
     (prior, rated_from)
 }
 
-/// A recorded refusal as the account's reading: a 429 answered from the
-/// last figure beside it while that figure is younger than five hours and no consumed bucket reset arrived; any other refusal, and a
-/// 429 with no such figure, reported as the record states it with no
-/// windows and the record's own age.
+/// A recorded refusal can carry a retained figure or its age.
 fn refused_reading(
+    ctx: &Ctx,
     record: &cache::Record,
     harness: Harness,
     refusal: &Refusal,
@@ -1121,13 +1196,9 @@ fn refused_reading(
     now: u64,
 ) -> Reading {
     if refusal.status == "rate_limited"
-        && let FigureRead::Served(figure) = cache::figure(record, harness, Some(FIVE_HOURS_S), now)
+        && let Some(figure) = backoff_figure(ctx, record, harness, now)
     {
-        let mut reading = served(
-            figure,
-            "rate_limited",
-            format!("{}; these are the last figures it gave", refusal.detail),
-        );
+        let mut reading = figure.reading(&refusal.detail);
         reading.refused_endpoint = Some("usage");
         return reading;
     }
@@ -1140,6 +1211,54 @@ fn refused_reading(
     reading.age = Some(age);
     reading.refused_endpoint = Some("usage");
     reading
+}
+
+enum BackoffFigure {
+    Current(Box<cache::Figure>),
+    Expired(u64),
+}
+
+impl BackoffFigure {
+    fn reading(self, detail: &str) -> Reading {
+        match self {
+            Self::Current(figure) => served(
+                figure,
+                "rate_limited",
+                format!("{detail}; these are the last figures it gave"),
+            ),
+            Self::Expired(age) => {
+                let mut reading =
+                    Reading::refused("rate_limited", format!("{detail}; usage figure expired"));
+                reading.age = Some(age);
+                reading
+            }
+        }
+    }
+}
+
+fn backoff_figure(
+    ctx: &Ctx,
+    record: &cache::Record,
+    harness: Harness,
+    now: u64,
+) -> Option<BackoffFigure> {
+    let max_age = if ctx.codex_inventory(harness) {
+        ctx.serve_max_age.min(FIVE_HOURS_S)
+    } else {
+        FIVE_HOURS_S
+    };
+    match cache::figure(record, harness, Some(max_age), now) {
+        FigureRead::Served(figure) => Some(BackoffFigure::Current(figure)),
+        // A figure retained by the operational backoff still avoids
+        // immediately retrying the refused request.
+        FigureRead::Miss if max_age < FIVE_HOURS_S => {
+            match cache::figure(record, harness, Some(FIVE_HOURS_S), now) {
+                FigureRead::Served(figure) => Some(BackoffFigure::Expired(figure.age)),
+                FigureRead::Miss | FigureRead::Reset(_) => None,
+            }
+        }
+        FigureRead::Miss | FigureRead::Reset(_) => None,
+    }
 }
 
 /// A usage 429 can authorize succession. A 403 without a confirmed plan
@@ -1169,7 +1288,7 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> UsageRead {
         if kept.is_none() && !ctx.retry_spent {
             ctx.retry_spent = true;
             let window = refusal_window(limited.retry_after.as_deref());
-            retry_until = Some(ctx.usage_now().saturating_add(window));
+            retry_until = Some(ctx.usage_now(query.harness).saturating_add(window));
             std::thread::sleep(Duration::from_secs(window.min(RETRY_WAIT_MAX_S)));
             answer = request();
         }
@@ -1226,12 +1345,15 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> UsageRead {
     let observed_at = cache::LocalPlan::observed_at();
     let grants = claude_grants(ctx, query, Some(url));
     let written = remember_usage(ctx, query, usage.clone(), observed_at);
-    let (prior, rated_from) = spans(written.prior, written.rated_from, ctx.now);
+    let (prior, rated_from) = spans(written.prior, written.rated_from, written.fetched_at);
     let reading = Reading {
         status: "ok".to_owned(),
         detail: String::new(),
         plan: String::new(),
-        usage: Some(Usage::Body(usage)),
+        usage: Some(Usage::Body {
+            body: usage,
+            fetched_at: written.fetched_at,
+        }),
         age: Some(0),
         prior,
         rated_from,
@@ -1256,11 +1378,16 @@ fn remember_usage(
     if let Some(at) = stamp {
         observe_plan(ctx, query, at, None);
     }
+    let fetched_at = if query.harness == Harness::Codex {
+        ctx.usage_now(query.harness)
+    } else {
+        ctx.now
+    };
     cache::write_figure_as(
         &query.key.path(&ctx.usage_dir),
         query.key,
         usage,
-        ctx.now,
+        fetched_at,
         stamp,
     )
 }
@@ -1466,7 +1593,7 @@ fn refused_answer(
     query: &UsageQuery<'_>,
     url: &str,
     answer: &usage::Answer,
-    kept: Option<Box<cache::Figure>>,
+    kept: Option<BackoffFigure>,
     retried: bool,
 ) -> (Reading, UsageRefusal) {
     let harness = query.harness;
@@ -1487,7 +1614,7 @@ fn refused_answer(
     }
     // For a declared token, a retry's server error leaves the initial 429
     // as evidence of acceptance, just as an unread retry does.
-    let accepted_before_error = retried && query.key.declared.is_some() && status == "unreachable";
+    let accepted_before_error = retried && query.key.is_declared() && status == "unreachable";
     let refusal = Refusal {
         endpoint: "usage".to_owned(),
         status: if status == PLAN_ENDED && end_stamp.is_none() {
@@ -1498,7 +1625,7 @@ fn refused_answer(
         code: (!accepted_before_error).then(|| code.to_string()),
         detail: detail.clone(),
         expires_at: ctx
-            .usage_now()
+            .usage_now(harness)
             .saturating_add(refusal_window(answer.retry_after.as_deref())),
     };
     let evidence = if status == PLAN_ENDED {
@@ -1508,33 +1635,24 @@ fn refused_answer(
     };
     remember_usage_refusal(ctx, query, refusal, status != PLAN_ENDED, end_stamp);
     let mut reading = match kept {
-        Some(figure) => served(
-            figure,
-            "rate_limited",
-            format!("{detail}; these are the last figures it gave"),
-        ),
+        Some(figure) => figure.reading(&detail),
         None => Reading::refused(&status, detail),
     };
     reading.refused_endpoint = Some("usage");
     (reading, evidence)
 }
 
-fn keep_usage(ctx: &Ctx, query: &UsageQuery<'_>) -> bool {
-    query.harness != Harness::Claude
-        || query.renewed
-        || !query.credential_newer(&query.key.path(&ctx.usage_dir))
+fn keep_usage(query: &UsageQuery<'_>, path: &Path) -> bool {
+    query.harness != Harness::Claude || query.usage_login_unchanged(path)
 }
 
-fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<Box<cache::Figure>> {
-    if !keep_usage(ctx, query) {
+fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<BackoffFigure> {
+    let path = query.key.path(&ctx.usage_dir);
+    if !keep_usage(query, &path) {
         return None;
     }
-    let path = query.key.path(&ctx.usage_dir);
     let record = query.key.read(&path)?;
-    match cache::figure(&record, query.harness, Some(FIVE_HOURS_S), ctx.usage_now()) {
-        FigureRead::Served(figure) => Some(figure),
-        FigureRead::Reset(_) | FigureRead::Miss => None,
-    }
+    backoff_figure(ctx, &record, query.harness, ctx.usage_now(query.harness))
 }
 
 fn remember_usage_refusal(
@@ -1545,7 +1663,7 @@ fn remember_usage_refusal(
     end_stamp: Option<u64>,
 ) {
     let path = query.key.path(&ctx.usage_dir);
-    let keep = keep && keep_usage(ctx, query);
+    let keep = keep && keep_usage(query, &path);
     if let Err(cause) =
         cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, keep, end_stamp)
     {
@@ -1619,9 +1737,9 @@ pub struct Emit<'a> {
     pub words: Option<Map<String, Value>>,
 }
 
-fn buckets_of(harness: Harness, usage: &Usage) -> Value {
+fn buckets_of(harness: Harness, usage: &Usage, rounding: Rounding) -> Value {
     match usage {
-        Usage::Body(body) => usage::parse_body(harness, body, Rounding::Rounded),
+        Usage::Body { body, .. } => usage::parse_body(harness, body, rounding),
         Usage::Provider(buckets) => buckets.clone(),
         Usage::Stated { used, granted } => {
             let pct = if used >= granted {
@@ -1662,16 +1780,27 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
     } = &e.reading;
     let mut status = status.clone();
     let mut detail = detail.clone();
+    let codex_inventory = ctx.codex_inventory(e.harness);
+    let rounding = if codex_inventory {
+        Rounding::Unrounded
+    } else {
+        Rounding::Rounded
+    };
     let mut buckets = usage
         .as_ref()
-        .map(|u| buckets_of(e.harness, u))
+        .map(|u| buckets_of(e.harness, u, rounding))
         .unwrap_or_else(|| json!({}));
+    if codex_inventory && cache::consumed_reset(&buckets, ctx.usage_now(e.harness)).is_some() {
+        buckets = json!({});
+        detail = "usage figure crossed a limit reset".to_owned();
+    }
     let mut has_figure = WINDOWS
         .iter()
         .chain([&super::SESSION])
         .any(|window| buckets[window.field].is_number());
     usage::utc_resets(&mut buckets);
     if status != PLAN_ENDED
+        && (!codex_inventory || has_figure)
         && wall_overlay(ctx, e.dir, fall.as_ref(), &mut buckets)
             .and_then(|()| session_overlay(ctx, e.dir, &mut buckets))
             .is_err()
@@ -1682,7 +1811,12 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         detail = "wall record unreadable".to_owned();
     }
     let num = |key: &str| buckets.get(key).and_then(Value::as_f64);
-    let known: Vec<f64> = WINDOWS.iter().filter_map(|w| num(w.field)).collect();
+    let windows = || {
+        WINDOWS
+            .iter()
+            .chain(codex_inventory.then_some(&super::SESSION))
+    };
+    let known: Vec<f64> = windows().filter_map(|w| num(w.field)).collect();
     let credit_unit = buckets.pointer("/credits/unit").and_then(Value::as_str);
     if status == "ok" && known.is_empty() && credit_unit != Some("usd") {
         status = "no_usage_data".to_owned();
@@ -1690,8 +1824,7 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
     let measured = status == "ok" || status == "rate_limited";
     let largest = known.iter().cloned().fold(f64::MIN, f64::max);
     // A tie binds the longer window: the first at the largest figure.
-    let bind = WINDOWS
-        .iter()
+    let bind = windows()
         .find(|w| num(w.field) == Some(largest))
         .map(|w| w.bucket);
     let headroom = (measured && !known.is_empty()).then_some(100.0 - largest);
@@ -1702,17 +1835,35 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
     let retired = retire_date
         .as_deref()
         .is_some_and(|d| d <= ctx.today.as_str());
+    let codex_fetched_at = match usage {
+        Some(Usage::Body { fetched_at, .. }) if e.harness == Harness::Codex => Some(*fetched_at),
+        _ => None,
+    };
+    let age = if codex_inventory {
+        *age
+    } else {
+        // The chooser reconstructs the sample time from the caller's snapshot.
+        codex_fetched_at
+            .map(|at| ctx.now.saturating_sub(at))
+            .or(*age)
+    };
     let credits = buckets.get("credits").filter(|c| !c.is_null()).map(|c| {
         let mut c = c.clone();
-        c["measured_at"] = json!(clock::iso_utc(ctx.now.saturating_sub(age.unwrap_or(0))));
+        let measured_at =
+            codex_fetched_at.unwrap_or_else(|| ctx.now.saturating_sub(age.unwrap_or(0)));
+        c["measured_at"] = json!(clock::iso_utc(measured_at));
         c
     });
     if status == "no_usage_data" && detail.is_empty() {
-        detail = "authenticated, but the usage response carried no weekly, monthly or model window"
-            .to_owned();
+        detail = if codex_inventory {
+            "authenticated, but the usage response carried no weekly or five-hour window"
+        } else {
+            "authenticated, but the usage response carried no weekly, monthly or model window"
+        }
+        .to_owned();
     }
     if e.harness == Harness::Codex
-        && matches!(usage, Some(Usage::Body(_)))
+        && matches!(usage, Some(Usage::Body { .. }))
         && credits
             .as_ref()
             .is_some_and(|c| c["spend_control_reached"].is_null())
@@ -1855,11 +2006,11 @@ fn wall_overlay(
     Ok(())
 }
 
-/// The binding window (`wall`) and the rate the record's anchor exposes:
-/// measured where both samples are at least a minute apart, neither is an
-/// unlimited pool, the figure rose by more than [`ROUNDING_STEP`], and the
-/// prior's window is the one judged now (same bucket, its
-/// label in the normalized spelling, its reset within five minutes). A
+/// The binding window (`wall`) and the rate the record's anchor exposes.
+/// The five-hour window has no rate because anchors advance on plan windows.
+/// A plan rate needs two samples of a limited pool at least a minute apart
+/// with a rise greater than [`ROUNDING_STEP`]. The prior's window must match
+/// the current bucket and normalized label with resets within five minutes. A
 /// figure within that step of the anchor reads the rate the record last
 /// measured on the same window, `rated_from` to the anchor, its age the
 /// anchor's, where that pair measures one and its own prediction stands: a
@@ -1871,6 +2022,9 @@ fn binding_and_rate(
     prior: Option<&(Value, u64)>,
     rated_from: Option<&(Value, u64)>,
 ) {
+    row["usage_rate_state"] = json!("one-sample");
+    row["usage_rate_pct_per_min"] = Value::Null;
+    row["projected_wall_minutes"] = Value::Null;
     let ended = row["status"] == json!(PLAN_ENDED);
     let measured = matches!(row["status"].as_str(), Some("ok" | "rate_limited"));
     let headroom = row["headroom_pct"].as_f64();
@@ -1903,14 +2057,14 @@ fn binding_and_rate(
     };
     let Some((bucket, label, pct, resets_at)) = binding else {
         row["wall"] = Value::Null;
-        row["usage_rate_state"] = json!("one-sample");
-        row["usage_rate_pct_per_min"] = Value::Null;
-        row["projected_wall_minutes"] = Value::Null;
         return;
     };
     row["wall"] = json!(pct);
     row["binding_bucket"] = json!(bucket);
     row["binding_resets_at"] = resets_at.clone();
+    if bucket == super::SESSION.bucket {
+        return;
+    }
     // The judged window's figure in an earlier sample, and whether that
     // sample is an unlimited pool.
     let figure_in = |sample: &Value| -> (Option<f64>, bool) {
@@ -1955,7 +2109,13 @@ fn binding_and_rate(
             let (pct, unlimited) = figure_in(s);
             ((pct, unlimited || unlimited_now), *secs)
         });
-    let delta = prior_pct.map(|p| pct - p);
+    // Compare on the scale the cache uses to displace a plan anchor.
+    let rated_pct = if harness == Harness::Codex {
+        usage::codex_rounded_pct(pct)
+    } else {
+        pct
+    };
+    let delta = prior_pct.map(|p| rated_pct - p);
     let mut state = rate_state(delta, elapsed, unlimited);
     let mut rated = delta.filter(|_| state == "measured").map(|d| (d, elapsed));
     // Within one step of the anchor the figure measures nothing new, so the
@@ -1974,16 +2134,9 @@ fn binding_and_rate(
         }
     }
     row["usage_rate_state"] = json!(state);
-    match rated {
-        Some((d, elapsed)) => {
-            row["usage_rate_pct_per_min"] = json!(d * 60.0 / elapsed as f64);
-            row["projected_wall_minutes"] =
-                json!(((100.0 - pct) * elapsed as f64 / (d * 60.0)).ceil());
-        }
-        None => {
-            row["usage_rate_pct_per_min"] = Value::Null;
-            row["projected_wall_minutes"] = Value::Null;
-        }
+    if let Some((d, elapsed)) = rated {
+        row["usage_rate_pct_per_min"] = json!(d * 60.0 / elapsed as f64);
+        row["projected_wall_minutes"] = json!(((100.0 - pct) * elapsed as f64 / (d * 60.0)).ceil());
     }
 }
 
@@ -2029,13 +2182,13 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
                 row["refusal"] = json!({"cause": pool, "retry_at": Value::Null});
             }
         }
-        (Reads::Credits, _) => {
+        (Reads::Credits, _) if !ctx.codex_inventory(parsed.harness) => {
             row["binding_bucket"] = json!("credits");
             row["usage_rate_state"] = json!("credits");
             row["usage_rate_pct_per_min"] = Value::Null;
             row["projected_wall_minutes"] = Value::Null;
         }
-        (Reads::PlanEnded | Reads::Grant(_) | Reads::Wall(_), _) => {}
+        (Reads::PlanEnded | Reads::Grant(_) | Reads::Credits | Reads::Wall(_), _) => {}
     }
 }
 
@@ -2045,6 +2198,119 @@ mod tests {
     use crate::accounts::{FleetFacts, Naming, PickAnswer, PickRequest, pick};
     use crate::controller::views::{Caller, Seat};
     use crate::settings::Judged;
+
+    #[test]
+    fn codex_inventory_checks_cache_age_when_the_account_is_read() {
+        let now = 1_800_000_000;
+        let mut accounts = super::super::tests::settings();
+        accounts.usage_ttl = 300;
+        accounts.usage_max_age = 0;
+        accounts.codex_usage_url = ":".to_owned();
+        let accounts = Judged::of("accounts", Ok(accounts));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = Judged::of("state", Ok(root.clone()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &state,
+            home: None,
+            copilot_home: None,
+            controller_preference: "",
+            account_tokens: &tokens,
+        };
+        let settings = accounts.get().unwrap();
+        let mut ctx = Ctx::new(&env, &settings, now).unwrap();
+        ctx.view = View::Inventory;
+        ctx.codex_started_at = Duration::from_secs(now);
+        ctx.started -= Duration::from_secs(10);
+        let account = root.join(".codex");
+        let dir = account.to_str().unwrap();
+        let query = UsageQuery {
+            harness: Harness::Codex,
+            key: cache::Key::codex(dir, [1; 32]),
+            token: "fixture",
+            account_id: "",
+            renewed: false,
+            plan: None,
+        };
+        let path = query.key.path(&ctx.usage_dir);
+        let body = json!({
+            "rate_limit": {"primary_window": {
+                "used_percent": 42, "limit_window_seconds": 604_800, "reset_at": now + 86_400
+            }},
+            "credits": {"has_credits": true, "balance": "6000"},
+        });
+        cache::write_figure_as(&path, query.key, body.clone(), now - 295, None);
+        cache::write_refusal_keeping(
+            &path,
+            query.key,
+            Refusal {
+                endpoint: "usage".to_owned(),
+                status: "refused".to_owned(),
+                code: Some("403".to_owned()),
+                detail: String::new(),
+                expires_at: now + 120,
+            },
+            now,
+            true,
+            None,
+        )
+        .unwrap();
+        let read = usage_reading(&mut ctx, &query);
+        assert!(read.reading.usage.is_none());
+        assert_eq!(read.refusal, UsageRefusal::Accepted);
+
+        let fetched_at = now - 100;
+        cache::write_figure_as(&path, query.key, body.clone(), fetched_at, None);
+        let read_row = |ctx: &mut Ctx, view| {
+            ctx.view = view;
+            let read = usage_reading(ctx, &query);
+            emit(
+                ctx,
+                &Emit {
+                    alias: "codex",
+                    harness: Harness::Codex,
+                    dir,
+                    through: "local",
+                    reading: read.reading,
+                    words: None,
+                },
+            )
+        };
+        let inventory = read_row(&mut ctx, View::Inventory);
+        assert!(
+            inventory["usage_age_s"]
+                .as_u64()
+                .is_some_and(|age| age >= 110)
+        );
+        assert_eq!(
+            inventory["credits"]["measured_at"],
+            json!(clock::iso_utc(fetched_at))
+        );
+        let pick = View::Pick {
+            local_usage: LocalUsage::All,
+            use_declared_tokens: false,
+        };
+        for view in [View::Roster, pick] {
+            let row = read_row(&mut ctx, view);
+            assert_eq!(row["usage_age_s"], 100);
+        }
+
+        ctx.codex_started_at += Duration::from_secs(30);
+        ctx.started -= Duration::from_secs(300);
+        remember_usage(&mut ctx, &query, body, 0);
+        let observed_at = query.key.read(&path).unwrap().fetched_at;
+        assert!(observed_at >= now + 340);
+        for view in [View::Inventory, View::Roster, pick] {
+            let row = read_row(&mut ctx, view);
+            assert_eq!(row["status"], "ok");
+            assert_eq!(
+                row["credits"]["measured_at"],
+                json!(clock::iso_utc(observed_at))
+            );
+        }
+    }
 
     #[test]
     fn a_confirmed_plan_end_survives_credential_changes_and_backoff_until_measured_recovery() {
@@ -2162,7 +2428,7 @@ mod tests {
                 };
                 UsageQuery {
                     harness,
-                    key: usage_key(harness, dir, select(credential), token),
+                    key: usage_key(harness, dir, select(credential), token, None),
                     token,
                     account_id: "",
                     renewed: false,
@@ -2454,8 +2720,8 @@ mod tests {
             // These are the records left by the two usage requests. The
             // declared credential has a live refusal and no kept figure.
             let usage_dir = state_dir.join("usage");
-            let folder_key = usage_key(Harness::Claude, dir, None, "folder");
-            let declared_key = usage_key(Harness::Claude, dir, Some(&file), "declared");
+            let folder_key = usage_key(Harness::Claude, dir, None, "folder", None);
+            let declared_key = usage_key(Harness::Claude, dir, Some(&file), "declared", None);
             let refuse = |key: cache::Key, code: Option<u16>, status: &str, detail: &str| {
                 let refusal = Refusal {
                     endpoint: "usage".to_owned(),
@@ -2760,9 +3026,12 @@ mod tests {
             ("no program", json!({"eligible": false}), Value::Null),
         ] {
             let mut reading = Reading::refused("ok", String::new());
-            reading.usage = Some(Usage::Body(json!({
-                "seven_day": {"utilization": 20, "resets_at": "2026-11-29T00:00:00Z"},
-            })));
+            reading.usage = Some(Usage::Body {
+                body: json!({
+                    "seven_day": {"utilization": 20, "resets_at": "2026-11-29T00:00:00Z"},
+                }),
+                fetched_at: ctx.now,
+            });
             let mut row = emit(
                 &ctx,
                 &Emit {
@@ -2810,7 +3079,10 @@ mod tests {
                         status: "ok".to_owned(),
                         detail: String::new(),
                         plan: "max".to_owned(),
-                        usage: Some(Usage::Body(body(40, 40))),
+                        usage: Some(Usage::Body {
+                            body: body(40, 40),
+                            fetched_at: ctx.now,
+                        }),
                         age: Some(0),
                         prior,
                         rated_from: None,
@@ -2873,7 +3145,10 @@ mod tests {
                         status: "ok".to_owned(),
                         detail: String::new(),
                         plan: "business".to_owned(),
-                        usage: Some(Usage::Body(now.clone())),
+                        usage: Some(Usage::Body {
+                            body: now.clone(),
+                            fetched_at: ctx.now,
+                        }),
                         age: Some(0),
                         prior: Some((prior.clone(), 60)),
                         rated_from: None,

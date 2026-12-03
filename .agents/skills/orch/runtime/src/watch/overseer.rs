@@ -66,9 +66,9 @@ use super::owner_alert::{self, Word};
 use super::wake;
 use super::{Body, Produced, Runner, Tick};
 use crate::ops::{accounts, wall};
-use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::{self, WalkRequest};
 use agent_runtime::accounts::wall::canon;
+use agent_runtime::accounts::{PickRequest, ReadTime};
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
 use agent_runtime::controller::views::{
     AccountState, Caller, MarkKind, Record, Seat, near_binding_reset, text,
@@ -532,6 +532,13 @@ pub struct MarksAsk<'a> {
 /// name the account to leave. An unmeasured figure is its own answer, never
 /// a mark that lifted and never zero.
 pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
+    judge_marks_with_clock(ask, &agent_runtime::clock::SystemClock)
+}
+
+fn judge_marks_with_clock(
+    ask: &MarksAsk,
+    clock: &dyn agent_runtime::clock::Clock,
+) -> crate::error::Result<Marks> {
     let settings = ask.settings;
     let context_pct = settings.marks.context_pct.get()?;
     let context_cap = settings.marks.context_tokens.get()?;
@@ -585,7 +592,11 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
         return Err(agent_runtime::Error::refused("harness-unnamed", &[]).into());
     };
     let mut pick = |request: &PickRequest| {
-        accounts::pick_account_for_marks(settings, ask.fleet_path, ask.host, request, ask.now)
+        let time = ReadTime {
+            snapshot: ask.now,
+            clock,
+        };
+        accounts::pick_account_for_marks(settings, ask.fleet_path, ask.host, request, time)
     };
     let account = ask.caller.own_account(harness, &mut pick, trigger, ask.now);
     let memory = match (memory_pct, &ask.caller.identity) {
@@ -3752,6 +3763,10 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
         let watch = ctx.settings.watch.get()?;
         let succession = ctx.settings.controller.succession.get()?;
         let readers = LaneReaders::kernel();
+        let time = ReadTime {
+            snapshot: tick.wall,
+            clock: tick.clock,
+        };
         // The accounts judge over the fleet's own state and the kernel's
         // identity reader: the marks, the overseer walk and the wall
         // route's pick, each a verdict this duty receives.
@@ -3765,15 +3780,18 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             )
         };
         let marks = |caller: &Caller, context: Option<&str>| {
-            judge_marks(&MarksAsk {
-                settings: &ctx.settings,
-                fleet_path: &ctx.path,
-                host: &occupancy_host,
-                caller,
-                context,
-                memory: &memory,
-                now: tick.wall,
-            })
+            judge_marks_with_clock(
+                &MarksAsk {
+                    settings: &ctx.settings,
+                    fleet_path: &ctx.path,
+                    host: &occupancy_host,
+                    caller,
+                    context,
+                    memory: &memory,
+                    now: tick.wall,
+                },
+                tick.clock,
+            )
             .map_err(|e| e.to_string())
         };
         let walk = |request: &WalkRequest| {
@@ -3783,7 +3801,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
                 &occupancy_host,
                 None,
                 request,
-                tick.wall,
+                time,
             )
         };
         // The lane walk a worker's recovery lands it by, the lane's own
@@ -3795,7 +3813,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
                 &occupancy_host,
                 Some(item),
                 request,
-                tick.wall,
+                time,
             )
             .map_err(|e| e.to_string())
         };
@@ -3805,7 +3823,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
                 &ctx.path,
                 &lane.item,
                 &occupancy_host,
-                tick.wall,
+                time,
             )
             .map_err(|e| e.to_string())
         };
@@ -3925,7 +3943,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             // fleet's checkout and settings for a record naming no
             // repository of its own.
             let gh = std::path::PathBuf::from("gh");
-            let roster = || accounts::roster(&ctx.settings, None, tick.wall);
+            let roster = || accounts::roster(&ctx.settings, None, time);
             let hosted_reads = super::hosted::Reads {
                 gh: &gh,
                 roster: &roster,

@@ -318,7 +318,12 @@ fn plant_local(dir: &Path, state: &Path, row: &Value, now: u64) {
             "expiresAt": expires_ms, "refreshTokenExpiresAt": refresh_ms,
             "subscriptionType": row["plan"].as_str().unwrap_or("max")}})
         .to_string(),
-        "codex" => json!({"tokens": {"access_token": format!("token-{alias}"), "account_id": format!("acct-{alias}")}}).to_string(),
+        "codex" => json!({"tokens": {
+            "access_token": format!("token-{alias}"),
+            "account_id": format!("acct-{alias}"),
+            "login_owner_id": row["login_owner_id"],
+        }})
+        .to_string(),
         _ => json!({"copilotTokens": format!("token-{alias}")}).to_string(),
     };
     let file = match harness {
@@ -399,7 +404,7 @@ fn plant_local(dir: &Path, state: &Path, row: &Value, now: u64) {
             json!({"fetched_at": now - age - elapsed, "usage": body})
         })
         .unwrap_or(Value::Null);
-    let value = match status {
+    let mut value = match status {
         "ok" | "no_usage_data" => json!({"harness": harness, "config_dir": config_dir,
             "fetched_at": now - age, "usage": body, "sample_claims": 1, "prior": prior}),
         "rate_limited" => json!({"harness": harness, "config_dir": config_dir, "fetched_at": now,
@@ -417,6 +422,17 @@ fn plant_local(dir: &Path, state: &Path, row: &Value, now: u64) {
         }
         _ => return,
     };
+    if harness == "codex"
+        && let agent_runtime::accounts::usage::Credential::Token {
+            codex_fingerprint: Some(fingerprint),
+            ..
+        } = agent_runtime::accounts::usage::credential(
+            agent_runtime::harness::Harness::Codex,
+            &config_dir,
+        )
+    {
+        value["credential"] = json!(fingerprint);
+    }
     std::fs::write(&record, value.to_string()).unwrap();
     // The record is older than the credential it reads: a credential newer
     // than the record is a renewed login whose figure is another's.

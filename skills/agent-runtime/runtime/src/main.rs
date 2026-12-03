@@ -1023,7 +1023,7 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
     match op {
         AccountsOp::Roster => {
             let today = accounts::today(now);
-            Ok(match accounts::roster(&env, None, now) {
+            Ok(match accounts::inventory(&env, now) {
                 Ok(roster) => serde_json::json!({
                     "read": true,
                     "accounts": roster.rows.len(),
