@@ -7144,6 +7144,34 @@ fn hosted_pane_lane(server: &Server, item: &str, window: &str, dir: &Path) -> (V
     (lane, pane)
 }
 
+const MERGED_CLOSE_SESSION: &str = "2026-09-20T11:00:00Z";
+const MERGED_CLOSE_AT: &str = "2026-09-20T11:20:00Z";
+
+fn dated_close_merge(pull: &str) -> String {
+    let at = clock::epoch_secs(MERGED_CLOSE_AT).unwrap();
+    format!("{pull}@{at}")
+}
+
+fn remove_close_out_state(fleet: &Fleet, state_dir: &Path, item: &str) {
+    let out = isolated()
+        .current_dir(fleet.runner.state_dir())
+        .env("ORCH_ARCHIVE_ROOT", "")
+        .arg("--state-dir")
+        .arg(state_dir)
+        .args(["state", "remove", "--item", item])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{item}: {}", stderr(&out));
+    let record = state::item_path(state_dir, item);
+    let answer = reply(&out);
+    assert!(
+        answer["result"]["removed"]
+            .as_array()
+            .is_some_and(|paths| paths.contains(&json!(record))),
+        "{item}: {answer}"
+    );
+}
+
 /// A merged lane's close-out removes its item's live record, so a record
 /// that stands in the clone is a close-out still running or a lane resumed.
 /// A hosted lane the provider's status verb reads exited is `lane-exited`
@@ -7182,6 +7210,9 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
     let state_dir = host.clone_of("KEN-2").join("tmp");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::write(support::item_record(&state_dir, "KEN-2"), "{}").unwrap();
+    let closed_state = host.clone_of("KEN-4").join("tmp");
+    std::fs::write(support::item_record(&closed_state, "KEN-4"), "{}").unwrap();
+    remove_close_out_state(&fleet, &closed_state, "KEN-4");
     // A clone holding a file no render owns: the host's `kendex` owns none,
     // so the provider refuses the close and keeps the clone.
     std::fs::write(host.clone_of("KEN-5").join("notes.txt"), "kept\n").unwrap();
@@ -7200,6 +7231,9 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
         .map(|(item, window)| {
             let mut lane = hosted_pane_lane(&server, item, window, dir.path()).0;
             lane["mail_root"] = json!(host.lane_root(item).display().to_string());
+            if *item == "KEN-4" {
+                lane["session_since"] = json!(MERGED_CLOSE_SESSION);
+            }
             lane
         })
         .collect();
@@ -7226,7 +7260,11 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
         driver.baseline.apply(Change::Set {
             kind: "merged".into(),
             identity: item.into(),
-            value: key.into(),
+            value: if item == "KEN-4" {
+                dated_close_merge(key)
+            } else {
+                key.into()
+            },
         });
     }
     let first = driver.pass(&state);
@@ -7391,6 +7429,7 @@ fn a_merged_hosted_lane_read_working_is_closed_once_its_work_left_its_host() {
     let mut lane = hosted_lane(dir.path(), "issue-1", "gh-1", &root);
     lane["repo"] = json!("o/r");
     lane["launch"] = json!({"pane": pane, "server": server.pid});
+    lane["session_since"] = json!(MERGED_CLOSE_SESSION);
     fleet.set_lanes(vec![lane]);
     let state = fleet.read();
     world.plant_gh(json!({"graphql number=7 cursor=": pull_seven_timeline()}));
@@ -7399,7 +7438,7 @@ fn a_merged_hosted_lane_read_working_is_closed_once_its_work_left_its_host() {
     driver.baseline.apply(Change::Set {
         kind: "merged".into(),
         identity: "issue-1".into(),
-        value: "o/r#7".into(),
+        value: dated_close_merge("o/r#7"),
     });
     let unread = driver.pass(&state);
     assert!(
@@ -7775,7 +7814,7 @@ exec '{ssh}' "$@"
             driver.pass(&fleet.read())
         }
         FirstCloseOut::LateGone => {
-            std::fs::remove_file(&record).unwrap();
+            remove_close_out_state(&fleet, &state_dir, "issue-1");
             driver.baseline.apply(merge_row(dated));
             assert_closed(&driver.pass(&fleet.read()));
             return;
@@ -7803,7 +7842,7 @@ exec '{ssh}' "$@"
     assert_eq!(closes(&fleet, "issue-1"), 0);
     assert_eq!(repeated.failed, None);
 
-    std::fs::remove_file(&record).unwrap();
+    remove_close_out_state(&fleet, &state_dir, "issue-1");
     assert_closed(&driver.pass(&fleet.read()));
 }
 
@@ -8073,8 +8112,12 @@ fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() 
         &worktree,
     );
     lane["repo"] = json!("o/r");
+    lane["session_since"] = json!(MERGED_CLOSE_SESSION);
     fleet.set_lanes(vec![lane]);
     let state = fleet.read();
+    let state_dir = fleet.runner.state_dir();
+    std::fs::write(support::item_record(state_dir, "issue-1"), "{}").unwrap();
+    remove_close_out_state(&fleet, state_dir, "issue-1");
     let scripts = real_close_scripts(dir.path(), &server, &fleet);
     std::fs::write(
         dir.path().join("bin/gh.json"),
@@ -8088,7 +8131,7 @@ fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() 
     driver.baseline.apply(Change::Set {
         kind: "merged".into(),
         identity: "issue-1".into(),
-        value: "o/r#7".into(),
+        value: dated_close_merge("o/r#7"),
     });
     let first = driver.pass(&state);
     let said = lines(&first);
@@ -8259,6 +8302,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         &dir.path().join("worktree-1"),
     );
     one["repo"] = json!("o/r");
+    one["session_since"] = json!(MERGED_CLOSE_SESSION);
     let mut two = lane_record(
         "issue-2",
         "gh-2",
@@ -8269,9 +8313,15 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         &dir.path().join("worktree-2"),
     );
     two["repo"] = json!("o/r");
+    two["session_since"] = json!(MERGED_CLOSE_SESSION);
     two["account"] = json!("/home/me/.fclaude");
     fleet.set_lanes(vec![one, two]);
     let state = fleet.read();
+    let state_dir = fleet.runner.state_dir();
+    for item in ["issue-1", "issue-2"] {
+        std::fs::write(support::item_record(state_dir, item), "{}").unwrap();
+    }
+    remove_close_out_state(&fleet, state_dir, "issue-2");
     // The idle lane's turn ended on a provider stop.
     let rows_file = dir
         .path()
@@ -8309,7 +8359,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         driver.baseline.apply(Change::Set {
             kind: "merged".into(),
             identity: item.into(),
-            value: merged.into(),
+            value: dated_close_merge(merged),
         });
     };
     merge(&mut driver, "issue-2", "o/r#8");
@@ -8330,6 +8380,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
     );
     // The merge lands after the stop's resume was asked: the lane takes
     // its finished line and the close, never the resume.
+    remove_close_out_state(&fleet, state_dir, "issue-1");
     merge(&mut driver, "issue-1", "o/r#7");
     let third = driver.pass(&state);
     let said = event_lines(&third);
@@ -8436,7 +8487,7 @@ fn a_merged_lane_whose_work_is_live_is_resumed_at_a_provider_stop() {
 /// selections of `commits` planted under their arguments.
 fn pull_seven_timeline() -> Value {
     json!({"body": {"data": {"repository": {"pullRequest": {
-        "number": 7, "state": "MERGED", "body": "", "createdAt": "2026-09-20T09:10:00Z", "mergedAt": "2026-09-20T11:20:00Z",
+        "number": 7, "state": "MERGED", "body": "", "createdAt": "2026-09-20T09:10:00Z", "mergedAt": MERGED_CLOSE_AT,
         "author": {"login": "lane-app"}, "headRefName": "", "headRepository": null,
         "mergeCommit": {"__typename": "Commit", "oid": "m1",
             "checkSuites": {"__typename": "CheckSuiteConnection", "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []}},
