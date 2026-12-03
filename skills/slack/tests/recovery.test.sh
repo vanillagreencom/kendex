@@ -232,7 +232,7 @@ for mode in normal control replay-control; do
   sk_lm "$ROOT" notice --item overseer --to owner --file "$(sk_text "kill-$mode" "Kill $mode.")" >/dev/null
   ID="$(jq -r .id "$(sk_box "$ROOT")/to-overseer.jsonl")"
   if [ "$mode" = control ]; then
-    sk_mutant post-first relay.py '(                self\._out\(envelope, kind, "inflight"\)\n)(                ts = str\(self\.api\.post\("chat\.postMessage",[^\n]*\n[^\n]*\["ts"\]\)\n)' '\2\1'
+    sk_mutant post-first relay.py '(                self\._out\(envelope, kind, "inflight", \*\*fields\)\n)(                ts = str\(self\.api\.post\("chat\.postMessage",[^\n]*\n[^\n]*\["ts"\]\)\n)' '\2\1'
   fi
   sk_recovery "$ROOT" kill
   assert_eq "$RC|$(asks "$CH" "Kill $mode.")" '9|1' "$mode: Slack accepts before the process stops"
@@ -480,7 +480,7 @@ sk_ctl /_test/state | jq --arg c "$CH" --arg ts "$REPLY" '.messages[$c][] | sele
 sk_ctl /_test/delete "{\"channel\":\"$CH\",\"ts\":\"$PARENT\"}" >/dev/null
 sk_lm "$ROOT" notice --item overseer --to owner --file "$(sk_text pending 'Pending outbound.')" >/dev/null
 if [ "$mode" = control ]; then
-  sk_mutant pending-refusal relay.py 'err.error != "thread_not_found"' 'err.error == "thread_not_found"'
+  sk_mutant pending-refusal relay.py '(if err\.key != "slack-api-failed" or err\.error) != "thread_not_found":' '\1 == "thread_not_found":'
 fi
 sk_recovery "$ROOT" pending "$SK_TMP/event.json"
 GOT="$(printf '%s\n' "$OUT" | tail -n 1 | jq -r '[.error,.pending,.caught_up] | @json')|$(asks "$CH" 'Pending outbound.')"

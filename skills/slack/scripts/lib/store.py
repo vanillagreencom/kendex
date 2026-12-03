@@ -20,7 +20,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Callable, Dict, FrozenSet, List, Optional, Set, Union
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from refusals import LockRefusal, Refusal
 
@@ -135,6 +135,16 @@ def save_file(root: Path, file_id: str, name: str, fill: Callable[[BinaryIO], No
 
 
 @dataclass
+class PresentationPost:
+    """A delegated question posted as a reply inside another ask's thread."""
+
+    ts: str
+    channel: str
+    permalink: str = ""
+    open: bool = True
+
+
+@dataclass
 class Thread:
     """One bound Slack thread: the parent's ts and the envelope it carries."""
 
@@ -149,6 +159,7 @@ class Thread:
     presenter: str = ""
     channel: str = ""
     permalink: str = ""
+    presentations: Dict[str, PresentationPost] = field(default_factory=dict)
     # Per reader generation, the newest message of this thread it was delivered.
     reads: Dict[int, str] = field(default_factory=dict)
     # Answers deliver their own text, without the earlier thread context.
@@ -186,6 +197,7 @@ class State:
     threads: Dict[str, Thread] = field(default_factory=dict)
     by_envelope: Dict[str, str] = field(default_factory=dict)
     unknown: Dict[str, str] = field(default_factory=dict)
+    unknown_threads: Dict[str, str] = field(default_factory=dict)
     progress: Dict[str, Dict] = field(default_factory=dict)
     pending_files: Dict[str, str] = field(default_factory=dict)
     refused: Dict[str, str] = field(default_factory=dict)
@@ -203,6 +215,20 @@ class State:
         if thread_ts is None:
             return None
         return None if self.threads[thread_ts].missing else thread_ts
+
+    def replacement_before(self, thread_ts: str, reply_ts: str) -> Optional[str]:
+        thread = self.threads.get(thread_ts)
+        if thread is None:
+            return None
+        return max((env_id for env_id, post in thread.presentations.items() if float(post.ts) < float(reply_ts)),
+                   key=lambda env_id: float(thread.presentations[env_id].ts), default=None)
+
+    def open_asks(self) -> List[str]:
+        return sorted(env_id for env_id, stamp in self.by_envelope.items()
+                      for thread in (self.threads[stamp],)
+                      if not thread.missing and
+                      (thread.presentations[env_id].open if env_id in thread.presentations
+                       else thread.envelope == env_id and thread.open))
 
     def apply(self, line: Dict) -> None:
         kind = line.get("t")
@@ -249,9 +275,12 @@ class State:
             parse_at(str(line["at"]))  # the age `compact` judges the line by
             if state in ("inflight", "unknown"):
                 self.unknown[env_id] = str(line["kind"])
+                if "thread" in line:
+                    self.unknown_threads[env_id] = str(line["thread"])
                 self.carried.add(env_id)
                 return
             self.unknown.pop(env_id, None)
+            self.unknown_threads.pop(env_id, None)
             if state == "retry":
                 self.carried.discard(env_id)
                 return
@@ -269,6 +298,13 @@ class State:
                 self.pending_files[str(line["file"])] = env_id
                 return
             thread_ts = str(line["thread"])
+            if "message_ts" in line:
+                thread = self.threads.setdefault(thread_ts, Thread(ts=thread_ts, envelope="", kind="parent"))
+                thread.active = max(thread.active, parse_at(str(line["at"])))
+                thread.presentations[env_id] = PresentationPost(str(line["message_ts"]), str(line["channel"]),
+                                                               str(line.get("permalink", "")), state == "open")
+                self.by_envelope[env_id] = thread_ts
+                return
             if thread_ts not in self.threads:
                 self.threads[thread_ts] = Thread(ts=thread_ts, envelope=env_id, kind=line["kind"], open=state == "open")
             elif self.threads[thread_ts].kind == "parent" and "parent" in line:
@@ -288,11 +324,17 @@ class State:
         elif kind == "resolved":
             if "source" in line:
                 self.resolutions.add(str(line["source"]))
-            thread_ts = self.by_envelope.get(str(line["id"]))
+            env_id = str(line["id"])
+            thread_ts = self.by_envelope.get(env_id)
             if thread_ts in self.threads:
-                self.threads[thread_ts].open = False
+                thread = self.threads[thread_ts]
+                if thread.envelope == env_id:
+                    thread.open = False
+                if env_id in thread.presentations:
+                    thread.presentations[env_id].open = False
                 if line.get("reason") == "thread_not_found":
-                    self.threads[thread_ts].missing = True
+                    thread.open = False
+                    thread.missing = True
         elif kind == "bound":
             env_id = self.pending_files.pop(str(line["file"]), str(line["id"]))
             thread_ts = str(line["ts"])
@@ -339,14 +381,28 @@ def read_journal(root: Path) -> State:
     return state
 
 
-def presentation_permalink(thread: Thread) -> bool:
+def presentation_root(permalink: str, channel: str, stamp: str) -> Optional[str]:
     try:
-        url = urlsplit(thread.permalink)
+        url = urlsplit(permalink)
     except ValueError:
-        return False
-    return (url.scheme == "https" and url.netloc.endswith((".slack.com", ".slack-gov.com"))
-            and url.netloc == url.hostname and not url.fragment and not url.query
-            and url.path == f"/archives/{thread.channel}/p{thread.ts.replace('.', '')}")
+        return None
+    if (url.scheme != "https" or not url.netloc.endswith((".slack.com", ".slack-gov.com"))
+            or url.netloc != url.hostname or url.fragment
+            or url.path != f"/archives/{channel}/p{stamp.replace('.', '')}"):
+        return None
+    # CPython 3.8 and 3.9 reject an empty query under strict parsing.
+    if not url.query:
+        return stamp
+    try:
+        query = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    root = query.get("thread_ts", [""])[0]
+    if (query == {"thread_ts": [root], "cid": [channel]}
+            and re.fullmatch(r"[0-9]+\.[0-9]{6}", root)
+            and re.fullmatch(r"[0-9]+\.[0-9]{6}", stamp) and float(root) < float(stamp)):
+        return root
+    return None
 
 
 def presentation_threads(root: Path) -> Dict:
@@ -356,12 +412,20 @@ def presentation_threads(root: Path) -> Dict:
         state = read_journal(root)
     except (OSError, Refusal, ValueError):
         return {}
-    return {env_id: {"ts": thread.ts, "presenter": thread.presenter, "url": thread.permalink}
-            for env_id, ts in state.by_envelope.items()
-            for thread in (state.threads[ts],)
-            if env_id == thread.envelope and not thread.missing and thread.channel == binding.channel
-            and thread.presenter and presentation_permalink(thread)
-            and (thread.kind == "notice" or thread.kind == "ask" and thread.presenter == "slack:" + binding.channel)}
+    posts = {}
+    for thread in state.threads.values():
+        if thread.missing:
+            continue
+        if (state.by_envelope.get(thread.envelope) == thread.ts
+                and thread.channel == binding.channel and thread.presenter
+                and presentation_root(thread.permalink, binding.channel, thread.ts) == thread.ts
+                and (thread.kind == "notice" or thread.kind == "ask" and thread.presenter == "slack:" + binding.channel)):
+            posts[thread.envelope] = {"ts": thread.ts, "presenter": thread.presenter, "url": thread.permalink}
+        for env_id, post in thread.presentations.items():
+            if (state.by_envelope.get(env_id) == thread.ts and post.channel == binding.channel
+                    and presentation_root(post.permalink, post.channel, post.ts) == thread.ts):
+                posts[env_id] = {"ts": post.ts, "presenter": env_id, "url": post.permalink}
+    return posts
 
 
 class Journal:
@@ -406,7 +470,7 @@ def compact(root: Path, cutoff_ts: float) -> int:
     last_seen = max((i for i, line in enumerate(lines) if line.get("t") == "seen"), default=-1)
     last_hold = max((i for i, line in enumerate(lines) if line.get("t") in ("hold", "resume")), default=-1)
     live = {ts for ts, thread in state.threads.items()
-            if thread.presenter or thread.open or max(float(ts), float(thread.seen), thread.active) >= cutoff_ts}
+            if thread.presenter or thread.presentations or thread.open or max(float(ts), float(thread.seen), thread.active) >= cutoff_ts}
     # Live replies have no age limit. Keep only the context marks and the
     # answers beyond them, with their receipt marks, after history expires.
     received = {ts for thread in state.threads.values() for ts in thread.reads.values()}

@@ -2924,7 +2924,7 @@ lm_present_notice() {
     | {kind: "notice", at: ($now | todate), from: "overseer", to: "owner"} +
       (if .event != null then
         .event | select((.id | type) == "string" and (.id | test("\\A[0-9a-f]{64}\\z"))
-          and (.kind == "issue" or .kind == "clarification" or .kind == "resolution") and (.text | type) == "string")
+          and (.kind | IN("issue", "clarification", "resolution", "replacement")) and (.text | type) == "string")
         | {id: ($id + "-" + .id), ref: $id, text, owner_followup: .kind}
       else
         select((.route.destination | type) == "string" and (.route.root | type) == "string"
@@ -2932,11 +2932,14 @@ lm_present_notice() {
           and (.route.ask | test("\\A[A-Za-z0-9._-]+\\z"))
           and (.route.origin == null or ((.route.origin | type) == "string" and (.route.origin | length) > 0))
           and .question.id == .route.ask and (.question.text | type) == "string"
-          and (.question.from | type) == "string")
+          and (.question.from | type) == "string"
+          and (.ref == null or ((.ref | type) == "string" and .ref != $id and (.ref | test("\\Ajarvis-[0-9a-f]{64}\\z")))))
         | {id: $id, text: "",
            presentation: {presenter: $id, route: (.route | {destination, root, ask, origin} | with_entries(select(.value != null))),
              question: (.question | {id, from, text, ask_type, do, evidence, options, recommend, deadline, reserved, draft, projection}
-               | with_entries(select(.value != null)))}} end)' "$FILE" 2>"$WORK_DIR/presentation.err")" ||
+               | with_entries(select(.value != null)))}}
+          + (if .ref == null then {} else {ref} end)
+       end)' "$FILE" 2>"$WORK_DIR/presentation.err")" ||
     refuse option-conflict --file "$(cat -- "$WORK_DIR/presentation.err")"
   PRESENT_NOTICE_ID="$(jq -r '.id' <<<"$line")" || refuse option-conflict --file
   if [ "$PRESENT_NOTICE_ID" != "$MSGID" ]; then

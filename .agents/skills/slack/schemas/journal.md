@@ -78,7 +78,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 | `out` | `channel`, `id`, `kind`, `state` = `unknown`, `at` | A post whose response was lost, including a truncated response |
 | `out` | `channel`, `id`, `kind`, `state` = `retry`, `at`, `reason` | Slack refused the post or never received it |
 | `out` | `channel`, `id`, `kind`, `state` = `refused`, `at`, `reason` | A post refused before sending |
-| `resolved` | `id`, optional `source`, optional `reason` | The journal's ask thread with envelope `id` is closed |
+| `resolved` | `id`, optional `source`, optional `reason` | A recorded ask closure or missing thread |
 | `bound` | `file`, `id`, `ts` | The share message Slack made for an uploaded file |
 | `parent` | `ts`, `parent` | A retained parent |
 | `thread` | `ts`, `seen` | The thread under `ts` is read past the reply stamp `seen` |
@@ -135,7 +135,8 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 - `state` is `open` for an ask not yet closed, and `resolved` for a completed post, not question closure.
 - `thread` is the stamp the post is under, the ask's own for an ask.
 - `presenter` identifies an ask or presentation notice whose first receipt binds its replies. A delegated presentation remains a notice in the journal and uses the notice id in the parent pointer.
-- A later `out` line with `permalink` records the link Slack returned for that presentation's channel and thread stamp.
+- A delegated replacement posted in the original thread carries `message_ts`, the replacement's own stamp. `thread` stays the root stamp.
+- A later `out` line with `permalink` records the link Slack returned for `message_ts` when present, or `thread` for a root. [Slack permalink format](https://docs.slack.dev/reference/methods/chat.getPermalink/)
 - A forwarded directive's root is a `notice` line under the directive's own `id`. Its `thread` is the root's stamp, which the directive's notices post under.
 
 **`out`, `state` = `file`**
@@ -145,6 +146,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 **`out`, `state` = `inflight`**
 
 - Replay treats it as `unknown` until a later outcome line for the same id.
+- An in-thread replacement's in-flight record carries the requested `thread` for Slack readback.
 - An append failure sends nothing.
 - Compaction drops redundant settled pre-send lines; lone in-flight lines stay unknown.
 
@@ -161,7 +163,8 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 **`out`, `state` = `unknown`**
 
 - `--status` shows it. It is never repeated.
-- An ask or presentation notice carries its envelope id in Slack message metadata. A history read, bot event or targeted read of a reply's parent can confirm the root. Replay binds it as the original ask or notice. That readback supplies the thread link for the mailbox.
+- An ask or presentation notice carries its envelope id in Slack message metadata. A history read, bot event or targeted read of a reply's parent can confirm the root. For a delegated replacement inside a thread, a bot event or thread read can confirm the reply. The relay reads the permalink for the confirmed message and records it in the mailbox.
+- A replacement follow-up carries its envelope id in metadata. A bot event or thread read can confirm its post. A successor still posts at channel top level when a complete Slack read finds no predecessor thread.
 - A replacement root for a deleted approval thread follows the same rule. The new binding replaces the confirmed permalink and keeps the original ask and presenter.
 
 **`out`, `state` = `retry`**
@@ -236,10 +239,11 @@ Stamps (`ts`, `thread`, `seen`) are Slack message stamps, seconds with six decim
 | `parent.ts` | The same root stamp |
 | `parent.author` | `owner` for a user message, `bot` for a message carrying `bot_id` |
 | `parent.excerpt` | The parent's first 300 characters, with newlines collapsed to one line |
-| `parent.envelope` | The envelope id only when the relay posted the parent |
+| `parent.envelope` | The envelope id when the relay posted the parent or a delegated replacement |
 | `parent.thread` | Every thread message up to and including the reply, root and both sides, that the reader generation has not been delivered, oldest first |
 
 - `thread_ts` is absent on a top-level message or an ask's answer.
+- In a delegated ask thread, `parent.envelope` names the latest presented question that precedes the reply. `parent.ts` still names the root, and existing directives retain their envelope id.
 - Each `parent.thread` entry is `{ts, author, text}`: `author` is `owner` or `app`, and another person's message is left out.
 - A generation's first directive carries all earlier messages except answers already delivered to that generation.
 - `parent.thread` is read from Slack with the reply, never journaled.
@@ -285,7 +289,7 @@ One thread read was refused.
 | `last_error` | The keyed refusal of the last failed poll |
 | `last_delivered_ts` | The last stamp delivered |
 | `seen_ts` | The history position |
-| `open_asks` | Envelope ids of asks not yet closed |
+| `open_asks` | Envelope ids of posted asks the relay journal considers open |
 | `unknown` | Envelope ids of posts with a lost response |
 | `refused` | Envelope ids of posts refused |
 | `calls_last_minute` | Slack Web API calls made with the bot token in the last minute |
@@ -297,6 +301,7 @@ One thread read was refused.
 - A re-execution onto updated code keeps `pid`.
 - `code` is 12 hex characters of one sha256 over `scripts/slack`, sorted `scripts/lib/*.py`, and the mailbox store, projection definitions and common-root resolver from the mailbox package installed beside Slack.
 - `last_error` is empty after a successful poll.
+- A delegated ask leaves `open_asks` when the relay journals its close from the home mailbox follow-up.
 - `connection` is `connected` while the Socket Mode connection is open, `reconnecting` while the relay tries to open one, and `disconnected` for a `--once` run or the unused socket default in queue mode.
 - The reader uses `inbound` to choose its output, including for `--once` records.
 - `connection_error` is empty once a connection opens.

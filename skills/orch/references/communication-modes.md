@@ -90,7 +90,8 @@ Record who wrote each answer with `--sender` on `send --re` or `resolve --text`:
 - Close the ask once you hold the ruling: `lane-mail resolve --item overseer --id [ASK_ID]`.
 - At the deadline the watch closes an eligible unanswered decision on its recommendation. An owner reply leaves the ask open until the asker records its outcome.
 - Record the ruling per § Recording. Then send `lane-mail notice --item overseer --to owner --ref [ASK_ID] --file [PATH]` naming it, so the relay posts the ruling where the question was asked.
-- After a close or replacement, record a later owner reply under the original ask ID with `lane-mail send --item overseer --re [ASK_ID] --sender owner --delivery-id [KEY] --file [PATH]`. Use `linear:[COMMENT_ID]` for a Linear comment. The Slack relay supplies the bound presenter with `--presenter`, the owner sender and the Slack event's delivery ID. The reply carries the original question and its closed status.
+- Record a later reply to a closed question under that question's ID with `lane-mail send --item overseer --re [ASK_ID] --sender owner --delivery-id [KEY] --file [PATH]`. Use `linear:[COMMENT_ID]` for a Linear comment. The reply carries the closed question and its status.
+- In a shared Slack thread, the relay records a directive in the home mailbox for the latest delegated question posted before the reply. Jarvis's `owner-asks deliver` writes the answer to the originating mailbox with that question's presenter, the owner sender and the Slack event's delivery ID.
 
 For an owner request the relay delivered, `--ref [ENVELOPE_ID]` on the reply binds it to that request's delivery id. Answer it under [§ Owner delivery](#owner-delivery).
 

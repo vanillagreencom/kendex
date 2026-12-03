@@ -2345,20 +2345,7 @@ exec "$BASH" -c "$2"
             self.assertEqual((result.returncode, receipt.get("kind")), (0, "refused"), result.stderr)
         self.assertFalse(any(row["kind"] == "answer" for row in self.box(origin, "to-lane")))
 
-    def test_stopped_session_retains_delegated_ask_and_thread(self):
-        origin = make_project(self.root / "origin")
-        self.register(self.registry, self.home, origin)
-        ask = self.mail(origin, "ask", "Read the monitor test.", "--to", "owner", "--ask-type", "task",
-                        "--do", "Read the monitor test.", "--evidence", "The monitor's status.")
-        runtime = LIB.parents[2] / "orch/scripts/orch-runtime"
-        for checkout in (origin, self.home):
-            result = self.command([runtime, "--no-private-env", "watch", "retention", "--mail-root", checkout], self.home)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            proof = json.loads(result.stdout)["result"]
-            self.assertEqual((proof["retention"], proof["inventory"], proof["watches"]), ("proved", "complete", []), proof)
-        args = ("--destination", "local", "--root", origin, "--id", ask)
-        stamp = self.untrusted_runtime(origin)
-
+    def slack_fixture(self):
         port = self.root / "slack-port"
         process = subprocess.Popen([sys.executable, str(REPO / "skills/slack/tests/lib/fake_slack.py"),
                                     "--port-file", str(port), "--token", "bot-fixture",
@@ -2374,9 +2361,10 @@ exec "$BASH" -c "$2"
                         XDG_CONFIG_HOME=str(self.root / "config"),
                         KENDEX_USER_HANDLE="owner", SLACK_POLL_SECONDS="1")
         slack = LIB.parents[2] / "slack/scripts/slack"
-        def relay(*arguments):
+        def relay(*arguments, expected=0):
             result = self.command([slack, *arguments, "--root", self.home], self.home)
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+            return result
         def control(path, body=None):
             data = None if body is None else json.dumps(body).encode()
             with urlopen(Request(base + "/_test/" + path, data, {"Content-Type": "application/json"}), timeout=5) as response:
@@ -2384,6 +2372,22 @@ exec "$BASH" -c "$2"
         relay("setup")
         relay("listen", "--once")
         channel = json.loads((self.home / "tmp/slack/binding.json").read_text())["channel"]
+        return relay, control, channel
+
+    def test_stopped_session_retains_delegated_ask_and_thread(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        ask = self.mail(origin, "ask", "Read the monitor test.", "--to", "owner", "--ask-type", "task",
+                        "--do", "Read the monitor test.", "--evidence", "The monitor's status.")
+        runtime = LIB.parents[2] / "orch/scripts/orch-runtime"
+        for checkout in (origin, self.home):
+            result = self.command([runtime, "--no-private-env", "watch", "retention", "--mail-root", checkout], self.home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            proof = json.loads(result.stdout)["result"]
+            self.assertEqual((proof["retention"], proof["inventory"], proof["watches"]), ("proved", "complete", []), proof)
+        args = ("--destination", "local", "--root", origin, "--id", ask)
+        stamp = self.untrusted_runtime(origin)
+        relay, control, channel = self.slack_fixture()
         result, receipt = self.run_cli("present", None, None, *args)
         self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
         relay("listen", "--once")
@@ -2454,6 +2458,177 @@ exec "$BASH" -c "$2"
         self.assertEqual((result.returncode, len(arrived["delivered"]), arrived["followups"]), (0, 1, []), result.stderr)
         late_answer, = [row for row in self.box(origin, "to-lane") if row.get("delivery_id") == channel + ":" + late["ts"]]
         self.assertEqual((late_answer["re"], late_answer["ask_status"], late_answer["text"]), (ask, "closed", "Second detail."))
+
+    def test_replacement_continues_the_original_slack_thread_when_one_exists(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        relay, control, channel = self.slack_fixture()
+
+        def question(text, *args):
+            return self.mail(origin, "ask", text, "--to", "owner", "--options", "yes,no", "--reserved", *args)
+
+        def present(ask):
+            result, receipt = self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return receipt
+
+        def deliver():
+            result, receipt = self.run_cli("deliver")
+            self.assertEqual((result.returncode, receipt["undelivered"]), (0, []), result.stderr)
+            return receipt
+
+        def messages():
+            return control("state")["messages"][channel]
+
+        def post(text):
+            posted, = [message for message in messages() if text in message["text"]]
+            return posted
+
+        def reply(root, text):
+            return control("message", {"channel": channel, "user": "U001", "thread_ts": root, "text": text})["ts"]
+
+        original = question("Use the original monitor?")
+        present(original)
+        relay("listen", "--once")
+        root = post("Use the original monitor?")["ts"]
+        answered = reply(root, "The original monitor is on.")
+        relay("listen", "--once")
+        self.assertEqual(len(deliver()["delivered"]), 1)
+        queued = reply(root, "It also covers alerts.")
+        relay("listen", "--once")
+
+        intermediate = question("Use the spare monitor?", "--replaces", original)
+        replacement = question("Use the backup monitor?", "--replaces", intermediate)
+        receipt = present(replacement)
+        self.assertEqual(receipt["delivery"], "unconfirmed")
+        delayed = reply(root, "The alerts are quiet.")
+        control("fault", {"method": "conversations.replies", "ts": root, "error": "not_in_channel"})
+        control("fault", {"method": "chat.postMessage", "accepted": True, "error": "internal_error"})
+        relay("listen", "--once")
+        new_post = post("Use the backup monitor?")
+        unconfirmed = deliver()
+        relay("listen", "--once")
+        confirmed = deliver()
+        control("fault", {"method": "chat.postMessage", "accepted": True, "error": "internal_error"})
+        relay("listen", "--once")
+        followup_id, = confirmed["followups"]
+        status_path = self.home / "tmp/slack/status.json"
+        self.assertIn(followup_id, json.loads(status_path.read_text())["unknown"])
+        repeated = deliver()
+        relay("listen", "--once")
+
+        with self.subTest("follow-up waits for confirmation and posts once"):
+            self.assertEqual((len(unconfirmed["delivered"]), unconfirmed["followups"],
+                              len(confirmed["followups"]), repeated["followups"]), (1, [], 1, []))
+        with self.subTest("replacement placement"):
+            self.assertEqual(new_post.get("thread_ts"), root)
+        with self.subTest("replacement follow-up"):
+            updates = [message for message in messages()
+                       if message.get("bot_id") and message.get("thread_ts") == root and message["ts"] != new_post["ts"]]
+            self.assertEqual(len(updates), 1)
+            replacement_url = (f"https://workspace.slack.com/archives/{channel}/p{new_post['ts'].replace('.', '')}"
+                               f"?thread_ts={root}&cid={channel}")
+            self.assertIn("replaced", updates[0]["text"].lower())
+            self.assertIn(replacement_url, updates[0]["text"])
+            self.assertEqual(present(replacement)["thread"], replacement_url)
+            status = json.loads(status_path.read_text())
+            self.assertNotIn(followup_id, status["unknown"])
+            self.assertEqual(status["open_asks"], [receipt["presentation"]["presenter"]])
+
+        latest = reply(root, "Use the backup.")
+        relay("listen", "--once")
+        self.assertEqual(len(deliver()["delivered"]), 1)
+        replies = [(row["delivery_id"], row["re"]) for row in self.box(origin, "to-lane") if row["kind"] == "answer"]
+        self.assertEqual(replies, [(f"{channel}:{stamp}", ask) for stamp, ask in
+                                   ((answered, original), (queued, original), (delayed, original), (latest, replacement))])
+
+        terminal = question("Use the terminal monitor?", "--replaces", replacement)
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", terminal], origin).check_returncode()
+        self.assertEqual(len(deliver()["followups"]), 1)
+        relay("listen", "--once")
+        terminal_notices = [message for message in messages() if message["text"] == "This ask was replaced by a newer question."]
+        self.assertEqual([message.get("thread_ts") for message in terminal_notices], [root])
+        self.assertEqual(json.loads((self.home / "tmp/slack/status.json").read_text())["open_asks"], [])
+
+        predecessor_outcomes = (
+            ("unpresented", None, False, 0),
+            ("unknown", "internal_error", False, 0),
+            ("refused", "service_unavailable", False, 1),
+            ("accepted", "internal_error", True, 0),
+        )
+        for name, error, accepted, expected in predecessor_outcomes:
+            with self.subTest(predecessor=name), patch.dict(self.env, SLACK_INBOUND="queue"):
+                original_text = f"Original {name} question?"
+                replacement_text = f"Replacement for {name}?"
+                unseen = question(original_text)
+                if error:
+                    present(unseen)
+                    control("fault", {"method": "chat.postMessage", "error": error, "accepted": accepted})
+                    relay("listen", "--once", expected=expected)
+                fresh = question(replacement_text, "--replaces", unseen)
+                present(fresh)
+                relay("listen", "--once")
+                originals = [message["ts"] for message in messages() if original_text in message["text"]]
+                self.assertEqual(len(originals), int(accepted))
+                self.assertEqual(post(replacement_text).get("thread_ts"), originals[0] if accepted else None)
+
+    def test_projection_pending_replacement_waits_for_its_close_before_posting(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        relay, control, channel = self.slack_fixture()
+
+        def present(ask):
+            return self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask)
+
+        original = self.mail(origin, "ask", "Choose the first setting?", "--to", "owner",
+                             "--options", "yes,no", "--reserved")
+        result, receipt = present(original)
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        control("fault", {"method": "chat.postMessage", "accepted": True, "error": "internal_error"})
+        relay("listen", "--once")
+        initial, = control("state")["messages"][channel]
+        status = json.loads((self.home / "tmp/slack/status.json").read_text())
+        self.assertIn(receipt["presentation"]["presenter"], status["unknown"])
+        (origin / "kendex.settings.toml").write_text('[env]\nLINEAR_OWNER_ASK_TEAM="fixture"\n')
+        replacement_text = "Choose the revised setting?"
+        successor = self.mail(origin, "ask", replacement_text, "--to", "owner",
+                              "--options", "yes,no", "--reserved", "--replaces", original)
+        result, receipt = present(successor)
+        self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
+        relay("listen", "--once")
+        self.assertEqual(control("state")["messages"][channel], [initial])
+
+        ask = next(row for row in self.box(origin, "to-overseer") if row["id"] == successor)
+        issue = "fixture-projected-issue"
+        projection = {"id": successor + "-projection", "kind": "owner-projection", "at": ask["at"],
+                      "re": successor, "text": "", "origin": ask["origin"],
+                      "projection": {"key": issue, "binding": {"key": issue, "issue_id": issue,
+                                                                "url": "https://linear.app/fixture/issue/FIX-1"}}}
+        with (origin / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
+            stream.write(json.dumps(projection) + "\n")
+        self.command([LANE_MAIL, "replace", "--item", "overseer", "--id", successor], origin).check_returncode()
+        result, receipt = present(successor)
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        control("fault", {"method": "chat.getPermalink", "error": "service_unavailable"})
+        relay("listen", "--once", expected=1)
+        successor_post, = [message for message in control("state")["messages"][channel] if replacement_text in message["text"]]
+        self.assertEqual(successor_post.get("thread_ts"), initial["ts"])
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", successor], origin).check_returncode()
+        result, closed = self.run_cli("deliver")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        followups = [(row["ref"], row["owner_followup"]) for row in self.box(self.home, "to-overseer")
+                     if row["id"] in closed["followups"]]
+        self.assertEqual(followups, [(receipt["presentation"]["presenter"], "resolution")])
+
+        relay("listen", "--once")
+        result, linked = self.run_cli("deliver")
+        self.assertEqual((result.returncode, len(linked["followups"])), (0, 1), result.stderr)
+        relay("listen", "--once")
+        updates = [message for message in control("state")["messages"][channel] if "This ask was replaced" in message["text"]]
+        replacement_url = (f"https://workspace.slack.com/archives/{channel}/p{successor_post['ts'].replace('.', '')}"
+                           f"?thread_ts={initial['ts']}&cid={channel}")
+        self.assertEqual([message.get("thread_ts") for message in updates], [initial["ts"]])
+        self.assertIn(replacement_url, updates[0]["text"])
 
     def test_late_reply_reaches_a_closed_ask_and_an_unknown_ask_is_refused(self):
         # The close can land between the list and the owner's reply.
