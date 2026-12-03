@@ -132,11 +132,13 @@ elif verb == ("issues", "create"):
     # the Bash linear.sh requires. A null bash is a host with none: linear
     # refuses an older shell, so its guards are not run under one.
     if world["bash"]:
-        subprocess.run([world["bash"], "-c",
-                        'source "$1"; source "$2"; LINEAR_REQUIRE_REACH=1; LINEAR_AGENT_LABELS=agent:runtime; '
-                        'require_agent_routing_label "" "$3" && require_issue_reach "$4" 0 && require_issue_header_shape "$4"',
-                        "validate-description", world["validator"], world["routing_guard"],
-                        str(int("--no-agent-label" in args)), description], check=True)
+        judged = subprocess.run([world["bash"], "-c",
+                                 'source "$1"; source "$2"; LINEAR_REQUIRE_REACH=1; LINEAR_AGENT_LABELS=agent:runtime; '
+                                 'require_agent_routing_label "" "$3" && require_issue_reach "$4" 0 && require_issue_header_shape "$4"',
+                                 "validate-description", world["validator"], world["routing_guard"],
+                                 str(int("--no-agent-label" in args)), description])
+        if judged.returncode:
+            sys.exit(judged.returncode)
     issue = {"id": world["created"], "title": title, "description": description, "project_id": world["project"]}
     issues[issue["id"]] = issue
     store.write_text(json.dumps(world))
@@ -382,6 +384,27 @@ class ProgressLog(ProgressLogCommands):
             ("issues", "list"), ("comments", "bulk-list"), *NAMED_READBACK[1:],
             ("issues", "list"), ("comments", "bulk-list"), *NAMED_READBACK[1:],
             ("issues", "list"), ("comments", "bulk-list"), ("issues", "get"), ("comments", "list")])
+
+    def test_create_opening_refusal_preserves_the_original_outcome_for_recovery(self):
+        if LINEAR_BASH is None:
+            self.skipTest(NO_LINEAR_BASH)
+        outcome = "Put the receipt in ~/Downloads."
+        before = state_handoff("- " + REQUEST + ": retry\n")
+        self.handoff.write_text(before)
+        self.action_world(issues={})
+        refused = self.next_action(discover=True, outcome=outcome, state_key=REQUEST)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("tracker-opening-invalid=issues create", refused.stderr)
+        self.assertEqual(self.handoff.read_text(), before)
+        self.assertEqual(self.world()["issues"], {})
+
+        # A separately filed issue keeps the original binding below its plain opening.
+        binding = "Jarvis request source: " + REQUEST + "\n\nJarvis requested outcome: " + outcome
+        self.action_world(issues={"KEN-1": self.issue(description=binding)})
+        resumed = self.next_action(item="KEN-1", state_key=REQUEST)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assert_action("KEN-1", ACTION, "remove State " + REQUEST)
+        self.assertIn(binding, self.world()["issues"]["KEN-1"]["description"])
 
     def test_issue_guards_run_under_linear_bash(self):
         validator = self.root / "issue-validation.sh"
@@ -698,6 +721,8 @@ class ProgressLog(ProgressLogCommands):
         # (case, item body, stub mode, refusal key, or the body after the write; whether the shipped guard decides it)
         for name, body, mode, outcome, guarded in (
             ("no opening", "", "", "tracker-opening-invalid", True),
+            ("stored code in the opening", STORY.replace("> **Story:** ", "> **Story:** Read config.json. "), "",
+             "tracker-opening-invalid", True),
             ("box under another heading", notes, "", "tracker-box-outside", True),
             ("synced with GitHub", None, "synced", "tracker-item-synced", False),
             ("another team", None, "cross-team", "tracker-item-cross-team", False),

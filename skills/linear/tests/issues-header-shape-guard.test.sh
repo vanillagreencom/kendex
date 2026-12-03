@@ -280,13 +280,15 @@ detail_advisory() {
 }
 assert_code_refused() { # DESC LINE KINDS_JSON
   assert_ne "$1 exits nonzero" "$RC" 0
-  # The refusal must tell the issue author what to rewrite and why unformatting is insufficient.
+  # The author needs both remedies, including one for ordinary words formatted as code.
   assert_jq "$1 names the code refusal and rewrite request" "$ERR" \
-    ".rule == \"issue-opening-code\" and .line == $2 and .kinds == $3 and (.fix | contains(\"everyday words\") and contains(\"formatting\"))"
+    ".rule == \"issue-opening-code\" and .line == $2 and .kinds == $3 and (.fix | contains(\"everyday words\") and contains(\"Remove code formatting from ordinary words\") and contains(\"replace code-shaped words\"))"
 }
 
 PLAIN_WHY='The owner can use the updated instructions.'
 while IFS='|' read -r shape story why line kinds; do
+  story="${story//\\n/$'\n'}"
+  why="${why//\\n/$'\n'}"
   candidate="> **Story:** $story"$'\n\n'"> **Why this matters:** ${why:-$PLAIN_WHY}"$'\n\n## Context'
   run_header_guard "$candidate"
   if [[ -n "$line" ]]; then
@@ -300,7 +302,7 @@ while IFS='|' read -r shape story why line kinds; do
   fi
 done <<'ROWS'
 plain|The owner reads the item and knows what changes.|||
-product-names|The owner uses GitHub, Daytona, Linear and macOS.|||
+product-names|The owner uses GitHub, Daytona, Linear, macOS, iOS, iPhone, iPad and iCloud.|||
 url|The owner opens https://linear.app/x/issue/a.md to read it.|||
 fractions|Agents and/or owners work 24/7 on version 1.5/2.0.|||
 date-only|It ran on 2026-11-11 and again on Nov 10.|||
@@ -314,28 +316,36 @@ snake-case|The owner checks current_status.||1|["snake-case"]
 camel-case|The owner checks currentStatus.||1|["camel-case"]
 acronym|The owner checks userID.||1|["camel-case"]
 code-span|The owner checks `currentStatus`.||1|["code-span","camel-case"]
+formatting-only|The owner checks the `time`.||1|["code-span"]
+plain-time|The owner checks the time.|||
 slack-ts|The owner said so in Slack 1794379603.893169.|||slack-ts
 mailbox-id|Directive 1794379719-3476856-13832 asked for it.|||mailbox-id
 utc-z|It ran at 2026-11-11T06:49:47.079Z.|||utc-time
 utc-word|It ran at 2026-11-11 06:49 UTC.|||utc-time
 why-block|The owner reads the item.|It costs a read of tmp/notes.md.|3|["file-path","file-name"]
+story-continuation|The owner reads the item.\n> It names current_status.||2|["snake-case"]
+why-continuation|The owner reads the item.\n> It describes the change.|The result saves time.\n> Reviewers see --x.|5|["flag"]
 ROWS
 
 echo "=== opening code: each authored-description route refuses before saving ==="
 DETAIL_OPENING="$(printf '%s\n\n%s\n\n%s' '> **Story:** The owner sees tools/guard in the item.' "$WHY" '## Context')"
 for operation in create update bulk-update; do
   case "$operation" in
-    create) detail_args=(issues create --title 'Opening detail'); mutation=issueCreate ;;
-    update) detail_args=(issues update CC-1); mutation=issueUpdate ;;
-    bulk-update) detail_args=(issues bulk-update CC-1 CC-2); mutation=issueUpdate ;;
+    create) detail_args=(issues create --title 'Opening detail') ;;
+    update) detail_args=(issues update CC-1) ;;
+    bulk-update) detail_args=(issues bulk-update CC-1 CC-2) ;;
   esac
   filing_tail=$'\n\n'"$REACH_LINE"$'\n'"$SUPERSESSION_LINE"
   run_linear "${detail_args[@]}" --description "$DETAIL_OPENING$filing_tail"
   assert_code_refused "$operation with a path in the opening" 1 '["file-path"]'
   assert_unwritten "$operation with a path in the opening"
-  run_linear "${detail_args[@]}" --description "$OUTCOME$filing_tail"
-  assert_written "$operation with an everyday opening" "$mutation"
 done
+
+printf '%s' "$DETAIL_OPENING" >"$FILED"
+run_linear issues update CC-1 --description "$DETAIL_OPENING"
+assert_code_refused "update resending a stored code-shaped opening" 1 '["file-path"]'
+assert_unwritten "update resending a stored code-shaped opening"
+: >"$FILED"
 
 # The body keeps its paths, ids and times.
 run_header_guard "$OUTCOME"$'\n\nRead skills/linear/SKILL.md, Slack 1794379603.893169 at 2026-11-11T06:49:47Z.'

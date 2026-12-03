@@ -112,7 +112,7 @@ When describing a mechanism, give its effect on the person and the likelihood of
 - Use I only for work the speaking session did.
 - When a message says a fix is coming, say in the same sentence whether it existed before the person's message, with its item and filing date, or was filed because of that message.
 - Review the saved text before sending.
-- Message-format checks are advisory. A tool must not refuse a message because of its wording or layout.
+- Message-format checks are advisory. The Linear issue writer refuses code in the Story or Why this matters blocks of an authored description. The product owner reads those blocks to decide priorities and needs to understand them without reading the technical details.
 
 ## Medium and threads
 

@@ -123,7 +123,7 @@
 5. Every create passes `--project` with the project [project-map.md § Routing](../references/project-map.md#routing) routes the item to from the team's live projects, a child included; an item it routes to `project_needed` is held.
 6. Opening and sections:
    - Write Story and Why this matters for the non-engineer product owner who reads only those two blocks.
-   - Keep code spans, paths, flags, file names and identifiers such as snake_case or camelCase out of both blocks. When Linear refuses a code-shaped word, rewrite the sentence in everyday words. Removing its formatting leaves the technical word in place.
+   - Keep code spans, paths, flags, file names and identifiers such as snake_case or camelCase out of both blocks. Remove code formatting from ordinary words and replace code-shaped words with everyday descriptions.
    - Keep code-site counts and engineering jargon out of both blocks.
    - Name a system by what it does.
    - Put technical details in Requirements, Context or Evidence.

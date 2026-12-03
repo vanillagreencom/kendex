@@ -453,7 +453,7 @@ readonly LINEAR_ISSUE_OPENING_JQ='
 		| length > 0 and (test("^(\\[[^]\\r\\n]+\\]\\s*)+$") | not);
 	def opening_code_kinds:
 		# Links, ratios and the conjunction and/or share punctuation with
-		# paths. Keep macOS, the product name used in KEN openings, readable.
+		# paths. Apple platform and product names can share camelCase spelling.
 		gsub("\\b[A-Za-z][A-Za-z0-9+.-]*://[^\\s<>`]+"; " ")
 		| gsub("\\band/or\\b"; " "; "i") as $text
 		| [{kind: "code-span", pattern: "`[^`]+`"},
@@ -461,7 +461,7 @@ readonly LINEAR_ISSUE_OPENING_JQ='
 		   {kind: "flag", pattern: "(?<![\\w-])--[[:alpha:]][\\w-]*"},
 		   {kind: "file-name", pattern: "(?<![\\w.@-])[[:alnum:]_][\\w.-]*\\.[A-Za-z][A-Za-z0-9]*(?![\\w@-])"},
 		   {kind: "snake-case", pattern: "(?<!\\w)[[:alpha:]][[:alnum:]]*(?:_[[:alnum:]]+)+\\b"},
-		   {kind: "camel-case", pattern: "(?<!\\w)(?!macOS\\b)[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+[A-Za-z0-9]*|[A-Z]{2,})\\b"}]
+		   {kind: "camel-case", pattern: "(?<!\\w)(?!(?:macOS|iOS|iPhone|iPad|iCloud)\\b)[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+[A-Za-z0-9]*|[A-Z]{2,})\\b"}]
 		| map(.pattern as $p | select($text | test($p)) | .kind);
 	def opening_code($line):
 		. as $opening
@@ -486,9 +486,9 @@ readonly LINEAR_ISSUE_OPENING_JQ='
 # filing bar on or off.
 #
 # STORED is the issue's current description, which `issues update` passes. A
-# body equal to it apart from a retained legacy owner action line is judged
-# on that line alone. This lets a client update a historical description
-# without new advisories about unchanged header-first text.
+# body equal to it apart from an owner action line still takes the code check
+# on a quoted opening. For other checks, the legacy owner-action route judges
+# only that line so a client can preserve historical header-first text.
 # Every other body, and every body with no STORED, takes the full check.
 ISSUE_HEADER_MAX=500
 require_issue_header_shape() {
@@ -540,28 +540,24 @@ require_issue_header_shape() {
 				| . + {fix: "Use complete post-merge fields, a merge, UTC time or release OWNER/REPO TAG-GLOB trigger, and a valid Deadline."}
 			  end] | first) as $post
 		| ($parsed.outside_boxes | first) as $outside
-		| if $moves_action then
+		| ($lines | map(select($first != null and .line >= $first.line) | .text) | join("\n") | opening_parts) as $opening
+		| (if $opening == null then null else $opening | opening_code($first.line) | first end) as $code
+		| if $moves_action and $code == null then
 			$lines[:1][] | select((.text | owner_action) and .length > $max) | long_header($max)
 		  elif $outside != null then
 			{rule: "checkbox-outside-done-when", line: $outside.line, box: $outside.text, fix: "Move the box under ## Done when."}
 			| . + {error: (.rule + " line=\(.line) box=\(.box)\nfix=" + .fix)} | tojson
 		  elif $post != null then
 			$post + {error: ($post.rule + " box=\($post.box)\nfix=" + $post.fix)} | tojson
+		  elif ($opening == null or ($opening.story | opening_value | not) or ($opening.why | opening_value | not)) then
+			{rule: "issue-header-opening", line: ($first.line // 1),
+			 fix: "Open with nonempty quoted Story and Why this matters blocks, separated by an unquoted blank line, before a blank line and the first heading."}
+			| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
+		  elif $code != null then
+			$code + {rule: "issue-opening-code", fix: "Write the sentence in everyday words for a non-engineer. Remove code formatting from ordinary words and replace code-shaped words with plain descriptions."}
+			| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
 		  else
-			($lines | map(select($first != null and .line >= $first.line) | .text) | join("\n") | opening_parts) as $opening
-			| if ($opening == null or ($opening.story | opening_value | not) or ($opening.why | opening_value | not)) then
-				{rule: "issue-header-opening", line: ($first.line // 1),
-				 fix: "Open with nonempty quoted Story and Why this matters blocks, separated by an unquoted blank line, before a blank line and the first heading."}
-				| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
-			  else
-				($opening | opening_code($first.line) | first) as $code
-				| if $code != null then
-					$code + {rule: "issue-opening-code", fix: "Rewrite the sentence in everyday words for a non-engineer. The words themselves need to change even if you remove the formatting."}
-					| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
-				  else
-					($opening | opening_detail_advice($first.line)), ($long[] | long_header($max))
-				  end
-			  end
+			($opening | opening_detail_advice($first.line)), ($long[] | long_header($max))
 		  end') || return 1
 	[[ -n $verdict ]] || return 0
 	printf '%s\n' "$verdict" >&2

@@ -198,15 +198,16 @@ Create Options:
   500 characters prints one `linear: advisory=issue-header-length line=N
   length=N` line on stderr, and the write proceeds. An opening with a code span,
   file path, flag, file name, snake_case or camelCase word refuses with
-  `issue-opening-code` and the affected line. Rewrite the sentence in everyday
-  words for a non-engineer. Removing formatting leaves code-shaped words in
-  the sentence. A Slack message ts, mailbox id or UTC time stamp in the opening
+  `issue-opening-code` and the affected line. Write the sentence in everyday
+  words for a non-engineer. Remove code formatting from ordinary words and
+  replace code-shaped words with plain descriptions. A Slack message ts, mailbox
+  id or UTC time stamp in the opening
   still prints an `issue-opening-detail` advisory. These checks read only the
   opening.
   Unfilled placeholders count as empty. Authors and reviewers
   judge the prose. Update judges the body after it reads the issue: a body
-  equal to the stored one apart from a leading owner action line, which it
-  places, replaces or removes, is judged on that line's length alone.
+  equal to the stored one apart from a leading owner action line is checked
+  for code in its quoted opening and for the action line's length.
 
   Label taxonomy: where the repository declares one (project-management
   references/labels.md, plus LINEAR_AGENT_LABELS), create, update --labels,
