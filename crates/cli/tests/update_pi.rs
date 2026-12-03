@@ -10,6 +10,8 @@ use std::process::{Command, Output};
 
 use kendex_core::process::Hardened;
 
+mod interrupted;
+
 // Integration-test helpers sit outside #[test] fns, so clippy's
 // allow-unwrap-in-tests does not reach them.
 #[allow(clippy::expect_used)]

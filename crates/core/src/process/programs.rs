@@ -224,8 +224,8 @@ impl Hardened {
     /// Startup files are other people's code running before the window
     /// opens, so the supervision matters more than usual: the caller sets a
     /// short timeout, `stdin` is already closed so nothing can wait on a
-    /// prompt, and the child leads its own group so a file that starts
-    /// something is ended with it.
+    /// prompt, and on Unix the shell joins its guard's group so its subprocesses
+    /// end at the deadline or when kendex exits during the call.
     pub fn login_shell_path(shell: &Path) -> Hardened {
         Hardened::spawning(shell.as_os_str(), owned(&["-l", "-c", "printenv PATH"]))
     }

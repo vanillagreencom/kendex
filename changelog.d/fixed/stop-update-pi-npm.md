@@ -1,0 +1,1 @@
+- On Linux and macOS, stopping `kendex update-pi` now stops npm and its subprocesses. The installed Pi package stays in place if the update is interrupted during npm.
