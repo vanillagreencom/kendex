@@ -591,11 +591,22 @@ def plan(box, dest, cutoff, seen, jq_defs, set_aside=False):
     owner_closed = {obj.get("re") for obj, row in zip(objects[1], metadata[1])
                     if obj and row["class"] == "close" and isinstance(obj.get("re"), str)}
     progress_refs, final_refs = set(), set()
+    progress_roots = {}
+    # notice --ref verifies the referenced row before appending, so a reply
+    # to a progress notice can use the root already found for that notice.
     for obj in objects[0]:
-        if obj and obj.get("kind") == "notice" and obj.get("to") == "owner":
-            ref = obj.get("ref")
-            if isinstance(ref, str):
-                (progress_refs if obj.get("progress") is True else final_refs).add(ref)
+        if not obj or obj.get("kind") != "notice" or obj.get("to") != "owner":
+            continue
+        ref = obj.get("ref")
+        if not isinstance(ref, str):
+            continue
+        root = progress_roots.get(ref, ref)
+        if obj.get("progress") is True:
+            progress_refs.add(root)
+            if isinstance(obj.get("id"), str):
+                progress_roots[obj["id"]] = root
+        else:
+            final_refs.add(root)
     # A progress notice leaves an answer owed even after the owner message
     # was read. Keep the message so the link pass keeps its progress notices.
     partly_answered = progress_refs - final_refs - answers - owner_closed

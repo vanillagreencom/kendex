@@ -413,12 +413,17 @@ esac
         ask = {"id": "request", "kind": "ask", "to": "owner", "at": started}
         progress = {"id": "step", "kind": "notice", "to": "owner", "ref": "request",
                     "progress": True, "at": started}
+        chain = [progress, {**progress, "id": "step-2", "ref": "step"},
+                 {**progress, "id": "step-3", "ref": "step-2"}]
         reply = {"id": "final", "kind": "notice", "to": "owner", "ref": "request", "at": later}
         close = {"id": "close", "kind": "resolution", "re": "request", "by": "explicit", "at": later}
         for mode, lane, overseer, expected in (
                 ("progress only", [note], [progress], ["request", "step"]),
                 ("final reply", [note], [progress, reply], []),
-                ("explicit close", [close], [ask, progress], [])):
+                ("progress chain", [note], chain, ["request", "step", "step-2", "step-3"]),
+                ("final reply to request", [note], [*chain, reply], []),
+                ("final reply to a progress notice", [note], [*chain, {**reply, "ref": "step-3"}], []),
+                ("explicit close", [close], [ask, *chain], [])):
             with self.subTest(mode=mode):
                 repo, box = self.world()
                 self.rows(box, "to-lane", lane)
