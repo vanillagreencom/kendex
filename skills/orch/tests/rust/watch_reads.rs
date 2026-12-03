@@ -3153,13 +3153,30 @@ esac
 fn close_box_disposal_cannot_discard_supersession_after_the_done_write() {
     const PROOF: &str = "## Done-when evidence\n1: merged fixture proof\n";
     const CLAIM: &str = "\n**Supersedes**:\n- KEN-2 (at-completion): Replaced scope\n";
+    const ATTEMPT: &str = "launch-session:KEN-1:1789894200-1-fixture";
     for answer in ["receipt", "unanswered"] {
         let mut world = World::new();
         let mut lane = cycle_lane(&world, true);
         lane["status"] = json!("running");
         lane.as_object_mut().unwrap().remove("parked");
-        lane["cycle"] = json!({"pr": 7});
+        lane["launch_attempt"] = json!(ATTEMPT);
+        lane["cycle"] =
+            json!({"pr": 7, "repo": "owner/repo", "stamps": {"merged": "2026-09-20T11:20:00Z"}});
         world.write_fleet(&json!({"issue_id": "oversee", "lanes": [lane], "fleet_log": []}));
+        let record = world
+            .dir
+            .path()
+            .join("host-disk/remote/KEN-1/tmp/items/KEN-1/workflow-state-KEN-1.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(
+            record,
+            json!({"closed_out_at": "2026-09-20T11:25:00Z",
+                "close_out_attempt": ATTEMPT,
+                "close_out_delivery": {"repo": "owner/repo", "pr": 7}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mut pull = merged_pull(7, "ken-1");
         pull["body"] = json!(PROOF);
         world.gh("repos/owner/repo/pulls/7", json!({"body": pull}));

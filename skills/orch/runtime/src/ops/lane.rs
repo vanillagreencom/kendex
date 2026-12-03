@@ -4693,8 +4693,11 @@ mod tests {
         let expected: Vec<String> = keys(&before)
             .into_iter()
             .filter(|k| k != "prepare")
+            .chain([state::PHASE_SINCE, state::LAUNCH_ATTEMPT].map(str::to_owned))
             .collect();
         assert_eq!(keys(&after), expected, "kept keys keep their sequence");
+        assert_eq!(after.get(state::PHASE_SINCE), before.get("session_since"));
+        assert_eq!(view.launch_attempt(), Some(id.as_str()));
         // The confirmed launch writes the whole selection: the harness and
         // model it was asked for, and null for the account and effort the
         // request left out. A claude session after a codex one carries no

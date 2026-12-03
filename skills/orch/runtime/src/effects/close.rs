@@ -567,6 +567,20 @@ pub fn close_lane(
                 .as_ref()
                 .filter(|_| recorded_pull == Some(requested));
             close.landing(&ground, false, false, held_cycle)?
+        } else if members.box_gap.is_some()
+            && r.landing
+                .as_ref()
+                .is_some_and(|landing| landing.disposed.of.boxes())
+            && let Some(recorded @ ops::Delivery::Pr { repo: Some(_), .. }) = close.merge_delivery()
+            && members
+                .close_attempt
+                .as_ref()
+                .and_then(state::CloseAttempt::proven_delivery)
+                == Some(&recorded)
+        {
+            // A retry of the same recorded checklist disposal still owes
+            // its comment when the provider confirms the close.
+            close.landing(&ground, false, true, None)?
         } else {
             Landing::default()
         };
@@ -2008,6 +2022,15 @@ impl Close<'_> {
             .filter(|base| base.starts_with("refused "))
         {
             closed.notes.push(format!("base-follow {refused}"));
+        }
+        if self.close_attempt.borrow().is_some()
+            && let Some(skipped) = closed
+                .observation
+                .as_ref()
+                .and_then(|observation| observation["host_stop"].as_str())
+                .filter(|line| line.starts_with("stop-skipped "))
+        {
+            closed.notes.push(skipped.to_owned());
         }
         if let Some((item, text)) = comment.filter(|_| confirmed_now && closed.word == Word::Closed)
         {

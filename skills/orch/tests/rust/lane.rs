@@ -3758,11 +3758,10 @@ fn a_merged_item_in_the_teams_renamed_verification_state_closes_with_no_box_work
 /// A merged hosted lane whose clone left its host closes all the same: the
 /// shipped provider over a host holding no clone refuses `status` and
 /// `stop` `<verb>-unowned` with status 75 and answers its `close`
-/// `closed=absent`, its own word that no sandbox stands, so no `list` is
-/// asked; the close skips
-/// the stop it cannot make, ends the lane `done` with that line, and the
-/// item's files leave once the archive under the configured root holds
-/// them.
+/// `closed=absent`, its own word that no sandbox stands. The close checks
+/// the close-out receipt and the worktree's absence, reports the skipped
+/// stop, and archives the item's files before removing them. No `list` is
+/// asked.
 #[test]
 fn a_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_archived_and_removed() {
     let archive_root = tempfile::tempdir().unwrap();
@@ -3820,6 +3819,13 @@ fn a_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_archived_and_
                 "cat --item KEN-1 {}/tmp/items/KEN-1/workflow-state-KEN-1.json",
                 fleet.host().worktree().display()
             ),
+            "touch --item KEN-1".to_owned(),
+            format!(
+                "cat --item KEN-1 {}/tmp/items/KEN-1/close-out.json",
+                fleet.host().worktree().display()
+            ),
+            "touch --item KEN-1".to_owned(),
+            format!("cat --item KEN-1 {}", fleet.host().worktree().display()),
             "touch --item KEN-1".to_owned(),
             "stop --item KEN-1 --harness claude".to_owned(),
             "close --item KEN-1 --merged".to_owned(),
