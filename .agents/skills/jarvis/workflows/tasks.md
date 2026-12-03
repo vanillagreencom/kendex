@@ -55,6 +55,7 @@
    - Apply the authorized current decision under [Authority](../references/decisions.md#authority).
    - Preserve superseded decisions as history.
    - Resolve a linked answered ask through [Answer an ask](../references/agent-reach.md#answer-an-ask) in the same step that records the answer and resulting next action on the item.
+   - When recording an owner's ruling, rewrite the item's story, title and open Done-when boxes to reflect what remains, and lift or rewrite each hold the ruling ends.
    - An unresolved answer application remains work even when delivery succeeded.
 2. Before launching anything, inspect existing attempts and available results for this request and outcome.
    - Use the item's attempt references, the handoff's Sub-agents entries and the existing execution owner's records.
