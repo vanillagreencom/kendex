@@ -6695,7 +6695,8 @@ impl MergedLane {
         }
         let pid = launched["lane"]["launch"]["pid"].as_u64().unwrap() as u32;
         let mut fleet = runner.fleet();
-        fleet["lanes"][0]["cycle"] = json!({"pr": 7});
+        let session_since = fleet["lanes"][0]["session_since"].as_str().unwrap();
+        fleet["lanes"][0]["cycle"] = json!({"pr": 7, "stamps": {"merged": session_since}});
         fleet["lanes"][0]["repo"] = json!("o/r");
         runner.write_fleet(&fleet);
         let record = support::item_record(runner.state_dir(), "KEN-2139");
@@ -6767,7 +6768,16 @@ impl MergedLane {
 fn a_merged_lane_whose_close_out_is_done_is_stopped_before_its_worktree_is_released() {
     let lane = MergedLane::new();
     lane.assert_refused("the record standing", &lane.close());
-    std::fs::remove_file(&lane.record).unwrap();
+    let removed = lane.runner.run_in(
+        &lane.repo,
+        &["state", "remove", "--item", "KEN-2139"],
+        &[("AGENT_RUNTIME_CONFINED", "0")],
+    );
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
     lane.assert_closed(&lane.close());
 }
 
