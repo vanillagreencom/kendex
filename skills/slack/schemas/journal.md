@@ -177,7 +177,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 
 - `reason` is the refusal key: `secret-value`, `file-unreadable`, `text-too-long`, `text-not-literal` or `continuation-changed`.
 - `overdue-history-unknown` suppresses a historical reminder when the mailbox confirms the ask's thread but the journal has lost its posting history. The relay omits this deliberate suppression from its failed-post status.
-- `presentation-closed-before-post` records a closed presentation with no post in flight or recorded. The relay returns this outcome to Jarvis through `--presentation-threads` and omits it from failed-post status.
+- `presentation-closed-before-post` records a closed presentation after the retained journal's start floor with no post in flight or recorded. A presentation at or before the floor stays pending without confirmation of its post. The relay returns definite skips to Jarvis through `--presentation-threads` and omits them from failed-post status.
 
 **`resolved`**
 

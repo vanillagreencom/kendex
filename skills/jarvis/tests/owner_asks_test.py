@@ -2667,7 +2667,7 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
             finally:
                 saved.replace(path)
 
-        for outcome in ("withdrawn", "answered", "projected-answer", "projected-withdrawal", "accepted"):
+        for outcome in ("withdrawn", "answered", "projected-answer", "projected-withdrawal", "accepted", "reset"):
             with self.subTest(outcome=outcome):
                 original_text = f"Use the original setting for {outcome}?"
                 original = question(original_text)
@@ -2680,7 +2680,7 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
                 replacement = question(replacement_text, "--replaces", original)
                 issue_url = self.project_owner_ask(origin, replacement) if outcome.startswith("projected-") else None
                 successor = present(replacement)
-                accepted = outcome == "accepted"
+                accepted = outcome in ("accepted", "reset")
                 if accepted:
                     control("fault", {"method": "chat.postMessage", "accepted": True, "error": "internal_error"})
                     relay("listen", "--once")
@@ -2692,6 +2692,19 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
                 resolution, = deliver(presenter, successor)
                 self.assertEqual([row["ref"] for row in self.box(self.home, "to-overseer") if row["id"] == resolution],
                                  [successor])
+
+                if outcome == "reset":
+                    self.assertIn(successor, json.loads(status_path.read_text())["unknown"])
+                    posted = [message for message in control("state")["messages"][channel]
+                              if replacement_text in message["text"]]
+                    self.assertEqual([message.get("thread_ts") for message in posted], [root])
+                    status_path.with_name("journal.jsonl").rename(status_path.with_name("journal.before-reset"))
+                    poll_after_horizon()
+                    outcomes = json.loads(relay("listen", "--presentation-threads").stdout)
+                    self.assertNotIn(successor, outcomes.get("skipped", []))
+                    self.assertEqual(deliver(presenter, successor), [])
+                    self.assertIn(presenter, json.loads(status_path.read_text())["open_asks"])
+                    continue
 
                 if accepted:
                     control("fault", {"method": "conversations.replies", "ts": root, "error": "not_in_channel"})

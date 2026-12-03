@@ -1371,8 +1371,10 @@ class RootRelay:
                         and env_id not in state.carried):
                     if env_id in closed:
                         # The carried check includes posts awaiting Slack readback.
-                        if (env_id not in state.progress and not presentation.get("thread_ts")
-                                and not presentation.get("thread")):
+                        # A presentation outside this journal's window may have posted before a reset.
+                        if (state.seeded and (isinstance(state.start, ClockFloor) or envelope["line"] is not None)
+                                and not self.started_before(envelope) and env_id not in state.progress
+                                and not presentation.get("thread_ts") and not presentation.get("thread")):
                             routed.append((envelope, "presentation-skipped", {}))
                     elif at_epoch(str(envelope["at"])) >= horizon:
                         routed.append((envelope, "presentation", owner_notices))
