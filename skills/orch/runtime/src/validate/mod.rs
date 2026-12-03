@@ -71,6 +71,7 @@ pub struct StartRequest {
     pub foreground: bool,
     pub reproduce: bool,
     pub restack: bool,
+    pub restack_conflict: bool,
 }
 
 /// The start's reply: the fields of the `state=started` line, the
@@ -1106,7 +1107,7 @@ fn settle(
         base_sha.clone()
     };
     let class_base_of = |m: ValidateMode| {
-        if m == ValidateMode::Range {
+        if m == ValidateMode::Range || req.restack_conflict {
             round_class_base.clone()
         } else {
             String::new()
@@ -1147,6 +1148,13 @@ fn settle(
             mode = ValidateMode::Range;
         }
         match ci_admission(settings, worktree, &branch, &mut log)? {
+            CiAdmission::Admitted { .. }
+                if req.restack_conflict
+                    && settings.validate.selection_cmd.is_some()
+                    && class.fallback.is_some() =>
+            {
+                ci_fallback = Some("selection-unread".to_owned());
+            }
             CiAdmission::Admitted { event } => {
                 ci_event = event;
                 if req.restack || settings.validate.selection_cmd.is_none() {
@@ -1210,7 +1218,11 @@ fn settle(
         ValidateMode::Ci => String::new(),
         ValidateMode::Docs => text_cmd(&settings.validate).unwrap_or_default(),
     };
-    let mut scoped = false;
+    // A conflict resolution may edit code after the worker last checked it.
+    // Keep the admitted CI event and execute the selector's worker checks.
+    let mut scoped = mode == ValidateMode::Ci
+        && req.restack_conflict
+        && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
     // where CI cannot see the head yet.
     if !docs_mode
@@ -1345,21 +1357,26 @@ fn resolve(
     // A start reuses the item's earlier pass over this tree; a ci start, a
     // fresh run, a reproduction and a change left unclassified run anew.
     let mut reused = None;
-    if mode != ValidateMode::Ci && !req.fresh && !req.reproduce && class.fallback.is_none() {
+    if mode != ValidateMode::Ci
+        && !req.fresh
+        && !req.reproduce
+        && !req.restack_conflict
+        && class.fallback.is_none()
+    {
         let declaration = crate::ops::proof::Declaration::of(&settings.validate);
         reused = crate::ops::validate::reuse(stages, &class.tree, &base_sha, &declaration)
             .map(|run_dir| Reused::PassRun { run_dir });
     }
     let at = env.iso();
-    let ran_nothing = match (&reused, mode) {
-        (None, ValidateMode::Ci) => Some(RanNothing {
+    let ran_nothing = match &reused {
+        None if mode == ValidateMode::Ci && !scoped => Some(RanNothing {
             log: format!(
                 "runner=none class={} ci-event={ci_event}: required CI validates this change\n",
                 class.class
             ),
             sentinel: format!("guard-exit=0 at={at}\n"),
         }),
-        (Some(Reused::PassRun { run_dir }), _) => {
+        Some(Reused::PassRun { run_dir }) => {
             let last = fs::read_to_string(Path::new(run_dir).join("log"))
                 .ok()
                 .and_then(|log| files::selection_line(&log).map(str::to_owned));
@@ -1375,7 +1392,7 @@ fn resolve(
                 sentinel: format!("guard-exit=0 at={at}\n"),
             })
         }
-        (None, ValidateMode::Full | ValidateMode::Range | ValidateMode::Docs) => None,
+        None => None,
     };
     // A foreground command forks through the github skill's group-leader
     // prefix, which runs perl; a detached one needs neither.
@@ -2311,6 +2328,7 @@ mod tests {
             foreground: false,
             reproduce: false,
             restack: false,
+            restack_conflict: false,
         };
         let env = Env {
             now_secs: 2,

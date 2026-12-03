@@ -4691,31 +4691,106 @@ fn assert_incomplete_ci_cannot_write_a_fix_pass(
 }
 
 #[test]
-fn a_ci_restack_skips_the_selector_preview() {
+fn ci_restacks_run_worker_checks_only_after_a_conflict() {
+    let w = World::new();
+    let (path, replies, log) = ci_world(&w, "required");
+    let base = w.restack_onto(
+        &w.head(),
+        &[("source.rs", "pub fn upstream() {}\n")],
+        &[("source.rs", "pub fn resolved() {}\n")],
+    );
+    git(
+        &w.worktree,
+        &["update-ref", "refs/remotes/origin/main", &base],
+    );
+    let head = w.head();
+    let invocation = w.worktree.join("tmp/selector-invoked");
+    let selector = r#"
+        set -e
+        printf '%s\n' "$DEV_VALIDATE_SCOPED" > tmp/selector-invoked
+        test "$DEV_VALIDATE_SCOPED" = true
+        test "$DEV_VALIDATE_CI_EVENT" = pull_request
+        test "$DEV_VALIDATE_CI_ADMISSION" = admitted
+        test "$DEV_VALIDATE_BASE" = "$EXPECTED_BASE"
+        test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+        test "$(cat "$DEV_VALIDATE_PATHS")" = source.rs
+        test "$(cat source.rs)" = 'pub fn resolved() {}'
+        printf 'validate: lanes=worker selection=subset\n'
+        exit "$WORKER_EXIT"
+    "#;
+    for (conflict, worker_exit, entry_exit, verdict) in [
+        (false, "1", 0, "pending"),
+        (true, "0", 0, "pending"),
+        (true, "1", 1, "FAILING"),
+        (true, "3", 1, "no-verdict"),
+    ] {
+        let mut args = vec!["--validate-mode", "ci", "--base", &base, "--restack"];
+        if conflict {
+            args.push("--restack-conflict");
+        }
+        let out = w.local(
+            &args,
+            &[
+                ("PATH", &path),
+                ("GH_FAKE_REPLIES", &replies),
+                ("GH_FAKE_LOG", &log),
+                ("GH_REPO", "o/r"),
+                ("ORCH_DELIVERY", "pr"),
+                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+                ("DEV_VALIDATE_SELECTION_CMD", selector),
+                ("EXPECTED_BASE", &base),
+                ("EXPECTED_HEAD", &head),
+                ("WORKER_EXIT", worker_exit),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(entry_exit),
+            "{} {}",
+            text(&out),
+            stderr(&out)
+        );
+        let dir = directory(&out);
+        let record = read_record(&w, &dir);
+        assert_eq!(field(&record, "validate-mode"), "ci");
+        assert_eq!(field(&record, "head"), head);
+        assert_eq!(field(&record, "verdict"), verdict);
+        assert_eq!(
+            field(&record, "lanes"),
+            if conflict { "worker" } else { "" }
+        );
+        assert_eq!(field(&record, "scoped"), if conflict { "true" } else { "" });
+        if !conflict {
+            assert!(!invocation.exists());
+        }
+    }
+}
+
+#[test]
+fn a_conflict_restack_without_ci_or_a_range_command_runs_full_validation() {
     let w = World::new();
     let base = w.head();
-    w.commit("source.rs");
-    let (path, replies, log) = ci_world(&w, "required");
+    let head = w.commit("source.rs");
     let out = w.local(
-        &["--validate-mode", "ci", "--base", &base, "--restack"],
         &[
-            ("PATH", path.as_str()),
-            ("GH_FAKE_REPLIES", replies.as_str()),
-            ("GH_FAKE_LOG", log.as_str()),
-            ("GH_REPO", "o/r"),
-            ("ORCH_DELIVERY", "pr"),
-            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-            (
-                "DEV_VALIDATE_SELECTION_CMD",
-                "touch tmp/selector-ran; exit 1",
-            ),
+            "--validate-mode",
+            "ci",
+            "--base",
+            &base,
+            "--restack",
+            "--restack-conflict",
         ],
+        &[(
+            "DEV_VALIDATE_CMD",
+            "test -f source.rs && printf 'validate: lanes=full-check selection=all\n'",
+        )],
     );
     assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
     let record = read_record(&w, &directory(&out));
-    assert_eq!(field(&record, "validate-mode"), "ci");
-    assert_eq!(field(&record, "verdict"), "pending");
-    assert!(!w.worktree.join("tmp/selector-ran").exists());
+    assert_eq!(field(&record, "validate-mode"), "full");
+    assert_eq!(field(&record, "head"), head);
+    assert_eq!(field(&record, "verdict"), "pass");
+    assert_eq!(field(&record, "lanes"), "full-check");
 }
 
 #[test]
