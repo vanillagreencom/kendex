@@ -86,6 +86,7 @@ fn a_pi_hand_start_gets_approval_only_with_saved_trust() {
     std::fs::create_dir(&cwd).unwrap();
     let key = cwd.to_str().unwrap();
     let user = root.join("user home");
+    let default_denied_user = root.join("user with a denied default");
     let allowed = root.join("allowed");
     let denied = root.join("denied");
     let unrecorded = root.join("unrecorded");
@@ -95,9 +96,16 @@ fn a_pi_hand_start_gets_approval_only_with_saved_trust() {
         (denied.clone(), serde_json::json!({key: false})),
         (unrecorded.clone(), serde_json::json!({})),
         (malformed.clone(), serde_json::json!([])),
-        (user.clone(), serde_json::json!({key: true})),
-        (user.join("profile"), serde_json::json!({key: true})),
+        (user.clone(), serde_json::json!({key: false})),
         (user.join(".pi/agent"), serde_json::json!({key: true})),
+        (
+            default_denied_user.join("profile"),
+            serde_json::json!({key: true}),
+        ),
+        (
+            default_denied_user.join(".pi/agent"),
+            serde_json::json!({key: false}),
+        ),
     ] {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("trust.json"), record.to_string()).unwrap();
@@ -108,43 +116,54 @@ fn a_pi_hand_start_gets_approval_only_with_saved_trust() {
             "named denial",
             Some(denied.as_path()),
             Some(allowed.as_path()),
+            &user,
             false,
         ),
         (
             "named allow",
             Some(allowed.as_path()),
             Some(denied.as_path()),
+            &user,
             true,
         ),
-        ("inherited allow", None, Some(allowed.as_path()), true),
-        ("no store", Some(missing.as_path()), None, false),
-        ("unrecorded", Some(unrecorded.as_path()), None, false),
-        ("malformed", Some(malformed.as_path()), None, false),
+        (
+            "inherited allow",
+            None,
+            Some(allowed.as_path()),
+            &user,
+            true,
+        ),
+        ("no store", Some(missing.as_path()), None, &user, false),
+        ("unrecorded", Some(unrecorded.as_path()), None, &user, false),
+        ("malformed", Some(malformed.as_path()), None, &user, false),
         (
             "named tilde",
             Some(Path::new("~")),
-            Some(denied.as_path()),
-            true,
+            Some(allowed.as_path()),
+            &user,
+            false,
         ),
         (
             "inherited tilde",
             None,
             Some(Path::new("~/missing/../profile")),
+            &default_denied_user,
             true,
         ),
         (
             "unanchored profile",
             None,
             Some(Path::new("relative")),
+            &user,
             false,
         ),
-        ("default profile", None, None, true),
+        ("default profile", None, None, &user, true),
     ];
-    for (name, explicit_home, inherited_home, approved) in rows {
+    for (name, explicit_home, inherited_home, user, approved) in rows {
         let mut command = Command::new(binary());
         command
             .env_clear()
-            .env("HOME", &user)
+            .env("HOME", user)
             .env("XDG_CONFIG_HOME", user.join(".config"))
             .env("XDG_DATA_HOME", user.join(".local/share"))
             .env("XDG_STATE_HOME", user.join(".local/state"))
