@@ -406,6 +406,28 @@ esac
                         with self.assertRaises(AssertionError):
                             self.assertEqual(retained, expected)
 
+    def test_partly_answered_exchange(self):
+        started = "2026-09-23T16:00:00Z"  # Eight days before the fixture clock.
+        later = "2026-09-24T16:00:00Z"
+        note = {"id": "request", "kind": "directive", "from": "owner", "at": started}
+        ask = {"id": "request", "kind": "ask", "to": "owner", "at": started}
+        progress = {"id": "step", "kind": "notice", "to": "owner", "ref": "request",
+                    "progress": True, "at": started}
+        reply = {"id": "final", "kind": "notice", "to": "owner", "ref": "request", "at": later}
+        close = {"id": "close", "kind": "resolution", "re": "request", "by": "explicit", "at": later}
+        for mode, lane, overseer, expected in (
+                ("progress only", [note], [progress], ["request", "step"]),
+                ("final reply", [note], [progress, reply], []),
+                ("explicit close", [close], [ask, progress], [])):
+            with self.subTest(mode=mode):
+                repo, box = self.world()
+                self.rows(box, "to-lane", lane)
+                self.rows(box, "to-overseer", overseer)
+                self.run_cli(repo, "inbox")
+                self.run_cli(repo, "compact")
+                events = self.run_cli(repo, "events").stdout.splitlines()
+                self.assertEqual(sorted(json.loads(row)["id"] for row in events), expected)
+
     def test_refusal_beside_pre_1_3_close(self):
         # A Jarvis usage stop names its owner notice after compaction dropped
         # it, in a mailbox that still holds a pre-1.3 closing answer.
