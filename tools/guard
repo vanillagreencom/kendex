@@ -2184,6 +2184,9 @@ scan_load() { # DIR
       mid = int((lo + hi) / 2)
       return join_lines(lines, lo, mid) "\n" join_lines(lines, mid + 1, hi)
     }
+    function is_source_line(text) {
+      return text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/
+    }
     function scan_names(reader, text, sourced, pieces, n, j, name) {
       n = split(text, pieces, "/")
       for (j = 2; j <= n; j++) {
@@ -2254,7 +2257,7 @@ scan_load() { # DIR
       for (count = 1; count <= line_count; count++) {
         text = lines[count]
         # A file a script sources is one it reads, in any tree.
-        sources = text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/
+        sources = is_source_line(text)
         if (sources) keep[count] = 1
         if (text ~ /(^|[;&|({[:space:]])(cat|grep|sed|awk|head|tail|read|find)[[:space:]]|\/[^[:space:]]*["}]*[[:space:]]*\/?\*/) {
           keep[count] = 1
@@ -2289,7 +2292,7 @@ scan_load() { # DIR
       for (i = 1; i <= count; i++) {
         text = lines[i]
         if (index(text, "/"))
-          scan_names(reader, text, text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/)
+          scan_names(reader, text, is_source_line(text))
         if (role == "test-program") scan_imports(reader, text)
         if (role == "runtime" || role == "rust-target" || role == "rust-input") scan_quoted(reader, text)
       }
