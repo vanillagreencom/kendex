@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::harness::Harness;
 use crate::launch::Permission;
 use crate::process::Identity;
 
@@ -178,7 +179,38 @@ pub struct Overseer {
 /// their existing owners; a malformed new binding must refuse.
 pub const HERDR_BINDING: &str = "herdr";
 
+/// The effective inputs to the native transcript resolver. A delivery
+/// cursor belongs to this lookup, even when re-adoption keeps the terminal,
+/// generation and native id the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeLookup {
+    pub harness: Harness,
+    pub home: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub session_id: String,
+}
+
 impl Overseer {
+    pub fn native_lookup(&self) -> Option<NativeLookup> {
+        let word = |key| self.extra.get(key).and_then(Value::as_str);
+        let harness = Harness::parse(word("harness")?)?;
+        let cwd = word("cwd").filter(|cwd| !cwd.is_empty())?.into();
+        let session_id = self
+            .session_id
+            .as_ref()
+            .filter(|id| !id.is_empty())?
+            .clone();
+        let home = word("home")
+            .map(PathBuf::from)
+            .or_else(|| crate::session::default_home(harness));
+        Some(NativeLookup {
+            harness,
+            home,
+            cwd,
+            session_id,
+        })
+    }
+
     pub fn herdr(&self) -> crate::Result<Option<crate::host::HerdrController>> {
         let invalid = || crate::Error::refused("hc-adoption-record-invalid", &[]);
         match self.extra.get(HERDR_BINDING) {

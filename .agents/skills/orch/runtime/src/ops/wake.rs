@@ -123,7 +123,32 @@ pub enum WakeTarget {
 pub struct HerdrWake {
     pub binding: agent_runtime::host::HerdrController,
     pub generation: u64,
-    pub session_id: String,
+    #[serde(flatten)]
+    pub native: HerdrWakeNative,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HerdrWakeNative {
+    Lookup {
+        lookup: agent_runtime::controller::NativeLookup,
+    },
+    Legacy {
+        session_id: String,
+    },
+}
+
+impl HerdrWake {
+    /// A legacy receipt can prevent a duplicate for its unread state. Its
+    /// native id alone cannot authorize confirmation against a transcript.
+    pub(crate) fn covers(&self, previous: &Self) -> bool {
+        self == previous
+            || (self.binding == previous.binding
+                && self.generation == previous.generation
+                && matches!((&self.native, &previous.native),
+                (HerdrWakeNative::Lookup { lookup }, HerdrWakeNative::Legacy { session_id })
+                if lookup.session_id == *session_id))
+    }
 }
 
 impl WakeTarget {

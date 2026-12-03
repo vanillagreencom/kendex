@@ -225,7 +225,28 @@ impl HerdrReceipt {
         arm(&self.path)
     }
 
-    pub fn address(&self) -> Result<Option<host::HerdrAddress>> {
+    /// Resolve a receipt only to its exact terminal and original process on
+    /// the reserved core. An acknowledged reply must name that terminal too.
+    pub fn read_opened(
+        &self,
+        core: &host::HerdrCore,
+        acknowledged: Option<&host::HerdrTerminal>,
+    ) -> Result<Option<(host::HerdrTerminal, crate::process::Identity)>> {
+        let Some(address) = self.address()? else {
+            return Ok(None);
+        };
+        let terminal = host::HerdrTerminal {
+            core: core.clone(),
+            address,
+        };
+        if acknowledged.is_some_and(|ack| ack != &terminal) {
+            return Err(crate::Error::refused("receipt-terminal-mismatch", &[]));
+        }
+        let original = terminal.launch_identity(&self.attempt)?;
+        Ok(Some((terminal, original)))
+    }
+
+    fn address(&self) -> Result<Option<host::HerdrAddress>> {
         let Some(bytes) = read_bytes(&self.path)? else {
             return Ok(None);
         };
