@@ -21,6 +21,7 @@ import tempfile
 import tarfile
 import time
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -4578,12 +4579,42 @@ echo 'fixture raw diagnostic' >&2
         programs = (Path("/bin/sh"), Path(shutil.which("readlink")), Path(self.env["REAL_GIT"]), *extra)
         for program in programs:
             shutil.copy2(program, image / "bin" / program.name)
-            libraries = subprocess.check_output(["ldd", program], text=True, timeout=10)
-            for library in re.findall(r"(/[^\s]+)\s+\(", libraries):
+            libraries = subprocess.run(["ldd", program], capture_output=True, text=True, timeout=10)
+            if libraries.returncode and libraries.stderr.strip() != "not a dynamic executable":
+                libraries.check_returncode()
+            for library in re.findall(r"(/[^\s]+)\s+\(", libraries.stdout):
                 target = image / library.lstrip("/")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(library, target)
         return image
+
+    def test_worker_fleet_bootstrap_refuses_activation_and_closes(self):
+        if sys.platform != "linux" or not all(map(shutil.which, ("setpriv", "openssl", "gh"))):
+            self.skipTest("worker Fleet fixture needs Linux, namespaces, OpenSSL and gh")
+        wire_suite = PACKAGE.parent / "github/tests/git-https-auth.test.sh"
+        environment = {
+            "HOME": str(self.root),
+            "PATH": os.environ["PATH"],
+            "LC_ALL": "C",
+            "GH_TOKEN": "fixture-ambient",
+            "SSH_AUTH_SOCK": "/fixture/no-auth",
+        }
+        for name in ("WORKER_NAMESPACE_UNSHARE", "WORKER_NAMESPACE_SUBUID", "WORKER_NAMESPACE_SUBGID"):
+            if name in os.environ:
+                environment[name] = os.environ[name]
+        supported = subprocess.run(["bash", wire_suite, "--wire-probe", "worker"],
+                                   env=environment, capture_output=True, text=True, timeout=10)
+        if supported.returncode:
+            detail = supported.stderr.strip()
+            self.skipTest(f"worker Fleet fixture needs a disposable publisher and worker UID mapping: {detail}")
+        driver = self.root / "worker-fleet-fixture"
+        self.executable(driver, f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B '
+                        f'{shlex.quote(str(Path(__file__).resolve()))} --worker-fleet-fixture "$1"\n')
+        proof = subprocess.run([
+            "bash", wire_suite, "--wire-callback", self.root, driver, self.agent_runtime_binary(),
+        ], env=environment, capture_output=True, text=True, timeout=100)
+        self.assertEqual(proof.returncode, 0, proof.stdout + proof.stderr)
+        self.assertIn("worker-fleet-fixture: passed", proof.stdout.splitlines())
 
     def test_worker_workloads_enter_before_running_and_hide_sibling_authority(self):
         bwrap = shutil.which("bwrap")
@@ -4717,5 +4748,172 @@ echo git-hook >> passed
         self.assertEqual((outside / "fixture").read_text(), "sibling fixture")
 
 
+def worker_fleet_fixture(runtime):
+    """Run the installed provider with separate synthetic publisher and worker UIDs."""
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", "/run"], check=True)
+    fixture = Path("/run/worker-fleet-fixture")
+    fixture.mkdir(mode=0o755)
+    os.chmod(fixture, 0o755)
+    export = fixture / "fleet-worker"
+    export.mkdir()
+    fleet_root = Path(os.environ["FIXTURE_RUNTIME_DIR"]) / "fleet-worker"
+    subprocess.run(["mount", "--bind", fleet_root, export], check=True)
+    repo = os.environ["FIXTURE_REPO"]
+    directory = export / repo
+    token = directory / "token"
+    for path in (export, directory.parent, directory):
+        path.chmod(0o755)
+    token.chmod(0o644)
+    native_git = Path(shutil.which("git")).resolve()
+    native_gh = Path(shutil.which("gh")).resolve()
+    git_core = Path(subprocess.check_output([native_git, "--exec-path"], text=True).strip())
+    image = SshHostTests.worker_image(SimpleNamespace(root=fixture, env={"REAL_GIT": str(native_git)}))
+
+    def kit(root, git, gh, helper):
+        (root / "native").mkdir(parents=True)
+        (root / "native/git").symlink_to(git)
+        (root / "native/gh").symlink_to(gh)
+        (root / "native/git-core").symlink_to(helper, target_is_directory=True)
+        shutil.copytree(PACKAGE.parent / "github/scripts", root / "scripts")
+        (root / "exec").mkdir()
+        for name in ("git-remote-http", "git-remote-https"):
+            (root / "exec" / name).symlink_to("../scripts/lane-bin/git")
+        shutil.copyfile(os.environ["FIXTURE_CA_FILE"], root / "ca.pem")
+
+    host_kit = fixture / "github"
+    kit(host_kit, native_git, native_gh, git_core)
+    for root, _, files in os.walk(fixture):
+        Path(root).chmod(0o755)
+        for name in files:
+            path = Path(root) / name
+            if not path.is_symlink():
+                path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+
+    entry = fixture / "lane-host-worker"
+    runtime_entry = fixture / "agent-runtime"
+    shutil.copy2(PACKAGE / "scripts/lane-host-worker", entry)
+    shutil.copy2(runtime, runtime_entry)
+    pool = fixture / "pool"
+    pool.mkdir()
+    os.chown(pool, 1, 1)
+    pool.chmod(0o700)
+    marker = pool / "entered-wrapper"
+    bwrap = fixture / "fixture-bwrap"
+    bwrap.write_text(f"#!/bin/sh\nprintf entered > {shlex.quote(str(marker))}\nexit 1\n")
+    bwrap.chmod(0o755)
+
+    def command(verb, item="worker", *, grant=True, selected_export=directory):
+        words = [
+            shutil.which("setpriv"), "--reuid", "1", "--regid", "1", "--clear-groups",
+            sys.executable, entry, "--root", pool, "--uid", "1", "--repo", repo,
+            "--git", native_git, "--agent-runtime", runtime_entry, verb,
+            "--item", item, "--assignment", "first",
+        ]
+        if grant:
+            words.extend(["--fleet-export", selected_export, "--fleet-publisher-uid", "0", "--github-kit", host_kit])
+        return words
+
+    def invoke(words, *, request=None):
+        return subprocess.run(words, input=request, capture_output=True, text=True, timeout=40)
+
+    def call(*args, refused=None, **kwargs):
+        result = invoke(command(*args, **kwargs))
+        if refused is not None:
+            assert result.returncode == 1 and result.stderr.split()[:2] == ["lane-host-worker:", refused], result
+        else:
+            assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout) if result.stdout else None
+
+    def wire_since(offset):
+        log = Path(os.environ["FIXTURE_WIRE_LOG"])
+        return [json.loads(line) for line in log.read_text().splitlines()[offset:]] if log.exists() else []
+
+    directory.parent.chmod(0o777)
+    call("create", refused="worker-github-export")
+    directory.parent.chmod(0o755)
+    call("create", selected_export=directory.with_name("other"), refused="worker-github-export")
+
+    control = Path(os.environ["FIXTURE_FLEET_CASE"])
+    for case, key, cause in (
+        ("extra-repository", "worker-github-probe", "repository-scope-mismatch"),
+        ("slow-fetch", "bootstrap-fetch-failed", "TimeoutExpired"),
+    ):
+        before = len(wire_since(0))
+        control.write_text(case)
+        try:
+            result = invoke(command("create", case))
+        finally:
+            control.unlink()
+        assert result.returncode == 1 and result.stderr.split()[1:] == [key, f"cause={cause}"], result
+        events = wire_since(before)
+        assert any(row["path"].startswith("/installation/repositories?") for row in events), events
+        assert any("service=git-upload-pack" in row["path"]
+                   for row in events) == (case == "slow-fetch"), events
+        assert call("status", "sibling", grant=False)["state"] == "absent"
+        assert call("close", case)["state"] == "closed"
+
+    prepared = call("create")
+    checkout = Path(prepared["checkout"])
+    process = Path(prepared["process"])
+    record_path = pool / "worker.json"
+    record = record_path.read_bytes()
+    assert (checkout / ".git/refs/remotes/origin/main").is_file()
+    grant = json.loads(record)["github"]
+    assert grant["inode"] == directory.stat().st_ino and "token" not in grant
+    assert call("status")["state"] == "prepared"
+
+    for enrolled in (True, False):
+        execution = invoke([*command("exec", grant=enrolled), "--bwrap", bwrap, "--image", image,
+                            "--", "/bin/sh", "-c", "exit 0"])
+        assert execution.returncode == 1 and execution.stderr.split() == [
+            "lane-host-worker:", "worker-mode-disabled",
+        ], execution
+    assert record_path.read_bytes() == record and not process.exists()
+
+    provider = call("task-status", "bound-task")["provider"]
+    task = [*command("task-launch", "bound-task"), "--provider", provider,
+            "--bwrap", bwrap, "--image", image, "--task-program", "/bin/sh"]
+    request = {"harness": "codex", "model": "fixture", "effort": "default", "brief": "", "inputs": []}
+    result = invoke(task, request=json.dumps(request))
+    assert result.returncode == 1 and json.loads(result.stdout)["refusal"]["key"] == "worker-mode-disabled", result
+    assert call("task-status", "bound-task")["state"] == "absent"
+    assert not any(pool.glob("bound-task*")) and not marker.exists()
+
+    shutil.rmtree(checkout)
+    assert call("stop")["state"] == "stopped"
+    assert call("close")["state"] == "closed"
+    assert call("close")["state"] == "absent"
+    assert not record_path.exists() and not process.exists() and token.is_file()
+    print("worker-fleet-fixture: passed")
+
+
+def run_required_worker_fixture(required, *additional):
+    """Fail selected CI unless unittest reports success for the named fixture."""
+    class Result(unittest.TextTestResult):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.pending = {required, *additional}
+
+        def addSuccess(self, test):
+            super().addSuccess(test)
+            self.pending.discard(test)
+
+    class Runner(unittest.TextTestRunner):
+        resultclass = Result
+
+    result = unittest.main(testRunner=Runner, exit=False).result
+    for test in sorted(result.pending, key=unittest.TestCase.id):
+        print(f"required worker namespace fixture did not pass: {test.id()}", file=sys.stderr)
+    raise SystemExit(not (result.wasSuccessful() and not result.pending))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker-fleet-fixture":
+        worker_fleet_fixture(Path(sys.argv[2]))
+        sys.exit(0)
+    if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/orch/tests/lane-host-ssh.sh":
+        run_required_worker_fixture(
+            SshHostTests("test_worker_workloads_enter_before_running_and_hide_sibling_authority"),
+            SshHostTests("test_worker_fleet_bootstrap_refuses_activation_and_closes"),
+        )
     unittest.main()

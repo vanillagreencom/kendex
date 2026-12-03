@@ -19,6 +19,9 @@
 #       [keyring=CLASS] bot-token=CLASS`, each source tried with the class
 #       of its failure: absent, expired, refused or unreadable, keyring only
 #       where it was asked; 3 usage.
+#       Worker App mode probes the managed dispatcher. On success it prints
+#       empty token assignments, and gh reads the current Fleet export on
+#       each call. A failed worker probe exits 2 without printing assignments.
 #   gh-auth-ladder --help
 set -euo pipefail
 
@@ -38,6 +41,12 @@ done
 
 # shellcheck source=lib/gh-auth.sh
 source "$SCRIPT_DIR/lib/gh-auth.sh"
+
+if kendex_github_lane_auth; then
+  kendex_github_auth_status || exit 2
+  printf 'GH_TOKEN=\nGITHUB_TOKEN=\n'
+  exit 0
+fi
 
 # The keyring probe stays silent: what gh says of it can name the account.
 auth_status() {

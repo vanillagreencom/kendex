@@ -139,6 +139,10 @@ filter_prs_to_default_scope() {
 
 # Check gh CLI authentication
 check_gh_auth() {
+    if kendex_github_lane_auth; then
+        kendex_github_auth_status
+        return
+    fi
     if kendex_github_has_env_token; then
         return 0
     fi
@@ -420,6 +424,26 @@ load_bot_token() {
     return 0
 }
 
+# Set the caller's local auth_mode, auth_source and auth_token together.
+# A managed selection holds no token. Verified gh dispatch reads the current
+# Fleet export for each authenticated call.
+select_bot_auth() {
+    local selection
+    auth_mode=current-user auth_source="" auth_token=""
+    if kendex_github_lane_auth; then
+        auth_mode=managed
+        kendex_github_auth_status || return
+        auth_source=ORCH_LANE_GH_TOKEN_FILE
+        return
+    fi
+    selection=$(load_bot_token) || return
+    if [[ -n "$selection" ]]; then
+        auth_mode=token
+        auth_source="${selection%%=*}"
+        auth_token="${selection#*=}"
+    fi
+}
+
 # Get formal review verdict from GitHub API (primary source - structured data)
 # The bot submits a formal GitHub review (APPROVED/CHANGES_REQUESTED) which is
 # the most reliable verdict signal. Falls back to empty string if no formal review.
@@ -651,24 +675,24 @@ query($owner: String!, $repo: String!, $pr: Int!, $cursor: String) {
 # format: safe (default), text
 check_bot_token() {
     local format="${1:-safe}"
-    local selection token_source
+    # shellcheck disable=SC2034 # The selector writes all three output variables.
+    local auth_mode auth_source auth_token
     # A read-only status probe keeps its binary contract: a rejected
     # settings load reads as not-configured here rather than aborting —
     # the loud path belongs to the mutating commands.
-    selection=$(load_bot_token 2>/dev/null) || selection=""
-    token_source="${selection%%=*}"
+    select_bot_auth 2>/dev/null || auth_source=""
 
     case "$format" in
     safe | json | true) # "true" for backward compat with old boolean param
-        if [ -n "$selection" ]; then
-            printf '{"configured": true, "valid": true, "source": "%s"}\n' "$token_source"
+        if [ -n "$auth_source" ]; then
+            printf '{"configured": true, "valid": true, "source": "%s"}\n' "$auth_source"
         else
             echo '{"configured": false, "valid": false}'
         fi
         ;;
     text | false) # "false" for backward compat
-        if [ -n "$selection" ]; then
-            echo "configured ($token_source)"
+        if [ -n "$auth_source" ]; then
+            echo "configured ($auth_source)"
         else
             echo "not configured"
         fi

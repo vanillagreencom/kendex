@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+
+entry="${BASH_SOURCE[0]}"
+if [[ -L "$entry" ]]; then
+  entry="$(readlink -f -- "$entry")"
+fi
+bin="$(cd -- "$(dirname -- "$entry")" && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=../lib/gh-auth.sh
+source "$bin/../lib/gh-auth.sh"
+
+refuse() { kendex_github_lane_refuse "$1"; exit 1; }
+public_host() { [[ "$1" == [Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm] ]]; }
+public_repo() {
+  local authority
+  case "$1" in
+    https://*) authority="${1#https://}"; public_host "${authority%%/*}" ;;
+    *://*) return 1 ;;
+    */*/*) public_host "${1%%/*}" ;;
+    *) return 0 ;;
+  esac
+}
+
+# Check only gh's option values and positionals that explicitly select a
+# destination. Payloads (including URLs or flags in prose) are opaque.
+guard_destinations() {
+  local command="" verb="" selector="" end_options=0 arg option value short
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    shift
+    if [[ "$end_options" == 0 ]]; then
+      option="" value=""
+      case "$arg" in
+        --) end_options=1; continue ;;
+        --hostname|--host) option=host ;;
+        --hostname=*|--host=*) public_host "${arg#*=}" || refuse credential-host; continue ;;
+        --repo) option=repo ;;
+        --repo=*) public_repo "${arg#*=}" || refuse credential-host; continue ;;
+        --verbose|--verbose=*|--show-token|--show-token=*|--with-token) refuse auth-output ;;
+        --body|--body-file|--title|--head|--base|--label|--assignee|--milestone|--reviewer|--project|--template|--jq|--json|--search|--limit|--author|--author-email|--app|--state|--match-head-commit|--subject|--method|--field|--raw-field|--header|--preview|--input|--cache|--workflow|--job|--branch|--event|--status|--attempt|--interval|--name|--dir|--pattern|--source)
+          option=payload ;;
+        --*) continue ;;
+        -?*)
+          # pflag accepts a sequence of boolean shorthands before a flag
+          # that takes a value, such as -iX POST or -wR OWNER/REPO.
+          short="${arg#-}"
+          while [[ -n "$short" ]]; do
+            case "$command:$verb:${short:0:1}" in
+              auth:status:t) refuse auth-output ;;
+              auth:status:h) option=host ;;
+              *:*:R) option=repo ;;
+              api:*:[XFfHptq]|pr:checks:i|pr:view:[qt]|pr:list:[aABlLScqt]|pr:merge:[AbFt]|pr:checkout:b|pr:comment:[bF]|pr:create:[aBbFHlmpTtr]|pr:edit:[BbFmt]|issue:create:[abFlmpTt]|issue:edit:[bFmt]|issue:comment:[bF]|repo:view:[bqt]|run:view:[ajqt]|run:rerun:j)
+                option=payload ;;
+            esac
+            short="${short:1}"
+            [[ -z "$option" ]] || break
+          done
+          if [[ -z "$option" ]]; then continue; fi
+          if [[ -n "$short" ]]; then
+            value="${short#=}"
+            case "$option" in
+              host) public_host "$value" || refuse credential-host ;;
+              repo) public_repo "$value" || refuse credential-host ;;
+            esac
+            continue
+          fi
+          ;;
+      esac
+      if [[ -n "$option" ]]; then
+        [[ $# -gt 0 ]] || return 0 # gh diagnoses the missing value.
+        case "$option" in
+          host) public_host "$1" || refuse credential-host ;;
+          repo) public_repo "$1" || refuse credential-host ;;
+        esac
+        shift
+        continue
+      fi
+    fi
+
+    if [[ -z "$command" ]]; then
+      command="$arg"
+      case "$command" in
+        api) verb=api; selector=api ;;
+        auth|issue|pr|repo|run) ;;
+        alias|config|extension) refuse interactive-auth ;;
+        *) verb="$command" ;;
+      esac
+      continue
+    fi
+    if [[ -z "$verb" ]]; then
+      verb="$arg"
+      case "$command:$verb" in
+        auth:status) ;;
+        auth:*) refuse interactive-auth ;;
+        issue:create|issue:list|issue:status|pr:create|pr:list|pr:status) ;;
+        issue:*|pr:*) selector=object ;;
+        repo:archive|repo:clone|repo:delete|repo:edit|repo:fork|repo:set-default|repo:sync|repo:unarchive|repo:view)
+          selector=repo ;;
+      esac
+      continue
+    fi
+    case "$selector:$arg" in
+      api:https://api.github.com/*|api:https://github.com/*) ;;
+      api:*://*|api://*) refuse credential-host ;;
+      object:https://*) public_repo "$arg" || refuse credential-host ;;
+      object:*://*|object://*) refuse credential-host ;;
+      repo:*) public_repo "$arg" || refuse credential-host ;;
+    esac
+    if [[ "$command:$verb:$selector" == issue:transfer:object ]]; then
+      selector=repo
+      continue
+    fi
+    selector=""
+  done
+}
+
+kendex_github_lane_auth || refuse dispatch-mode
+kendex_github_lane_clear_auth
+if [[ "${1:-}" == --lane-probe ]]; then
+  export GH_HOST=github.com
+  unset GH_REPO GITHUB_REPOSITORY GH_FORCE_TTY
+  kendex_github_lane_probe_record "$entry" 2>/dev/null
+  exit
+fi
+[[ "${ORCH_LANE_NATIVE_GH:-}" == /* && -x "$ORCH_LANE_NATIVE_GH" ]] || refuse gh-binding-unavailable
+case "${1:-} ${2:-}" in
+  ' '|--help\ *|-h\ *|--version\ *|version\ *|help\ *) exec "$ORCH_LANE_NATIVE_GH" "$@" ;;
+  'auth status') ;;
+  auth\ *|alias\ *|extension\ *|config\ *) refuse interactive-auth ;;
+esac
+public_host "${GH_HOST:-github.com}" || refuse credential-host
+if ! public_repo "${GH_REPO:-}" || ! public_repo "${GITHUB_REPOSITORY:-}"; then
+  refuse credential-host
+fi
+guard_destinations "$@"
+
+[[ "${ORCH_LANE_TLS_CA_FILE:-}" == /* && -r "$ORCH_LANE_TLS_CA_FILE" ]] || refuse trust-bundle-unavailable
+[[ "${ORCH_LANE_GH_CONFIG_DIR:-}" == /* && -d "$ORCH_LANE_GH_CONFIG_DIR" ]] || refuse gh-config-unavailable
+export GH_CONFIG_DIR="$ORCH_LANE_GH_CONFIG_DIR" GH_PROMPT_DISABLED=1 GH_HOST=github.com
+export SSL_CERT_FILE="$ORCH_LANE_TLS_CA_FILE" SSL_CERT_DIR="$ORCH_LANE_GH_CONFIG_DIR"
+# A pager or editor launched by gh would inherit the child credential.
+export GH_PAGER=cat GH_BROWSER=false GH_EDITOR=false GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1
+kendex_github_lane_clear_proxy
+unset SSLKEYLOGFILE
+GH_TOKEN="$(kendex_github_lane_token)"
+export GH_TOKEN
+exec "$ORCH_LANE_NATIVE_GH" "$@"

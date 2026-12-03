@@ -1444,4 +1444,9 @@ sys.exit(task.main())
 
 
 if __name__ == "__main__":
+    if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/jarvis/tests/task.test.sh":
+        hosts = runpy.run_path(str(ROOT / "skills/orch/tests/lib/lane-host-ssh-tests.py"))
+        hosts["run_required_worker_fixture"](
+            TaskContract("test_worker_task_result_and_cancel_stay_bound_to_the_assignment")
+        )
     unittest.main()

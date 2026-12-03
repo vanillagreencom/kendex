@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+
+entry="${BASH_SOURCE[0]}"
+if [[ -L "$entry" ]]; then
+  entry="$(readlink -f -- "$entry")"
+fi
+bin="$(cd -- "$(dirname -- "$entry")" && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=../lib/gh-auth.sh
+source "$bin/../lib/gh-auth.sh"
+# shellcheck source=../lib/gh-origin.sh
+source "$bin/../lib/gh-origin.sh"
+
+refuse() { kendex_github_lane_refuse "$1"; exit 1; }
+
+bound_repo() (
+  shopt -s nocasematch
+  [[ "$1" == "${ORCH_LANE_GH_REPO:-}" ]]
+)
+
+github_ssh_as_https() (
+  local ssh='^(git@github\.com:|ssh://git@(github\.com(:22)?|ssh\.github\.com:443)/)([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/?$'
+  shopt -s nocasematch
+  [[ "$1" =~ $ssh ]] || return 1
+  local slug="${BASH_REMATCH[4]%.git}"
+  kendex_github_valid_slug "$slug" || return 1
+  printf 'https://github.com/%s.git\n' "$slug"
+)
+
+check_git_version() {
+  local version major minor
+  version="$("$ORCH_LANE_NATIVE_GIT" version 2>/dev/null)" || refuse git-version-unreadable
+  [[ "$version" =~ ^git\ version\ ([0-9]{1,6})\.([0-9]{1,6})([.[:space:]]|$) ]] || refuse git-version-unreadable
+  major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
+  if (( 10#$major < 2 || (10#$major == 2 && 10#$minor < 46) )); then
+    printf 'github-lane-auth: refused=git-proactive-auth-unavailable version=%s.%s\n' "$major" "$minor" >&2
+    return 1
+  fi
+}
+
+credential() {
+  [[ "${1:-}" == get ]] || exit 0
+  local line protocol="" host="" path="" token
+  while IFS= read -r line && [[ -n "$line" ]]; do
+    case "$line" in
+      protocol=*) protocol="${line#*=}" ;;
+      host=*) host="${line#*=}" ;;
+      path=*) path="${line#*=}" ;;
+      url=*) refuse credential-target ;;
+    esac
+  done
+  if ! [[ "$protocol" == https && "$host" == github.com && "$path" == *.git ]] ||
+    ! kendex_github_valid_slug "${path%.git}" || ! bound_repo "${path%.git}"; then
+    refuse credential-target
+  fi
+  if ! token="$(kendex_github_lane_token)"; then
+    printf 'quit=true\n'
+    exit 0
+  fi
+  printf 'username=x-access-token\npassword=%s\n' "$token"
+}
+
+remote_http() {
+  local transport="$1" remote="${2:-}" url="${3:-}" slug="" converted=""
+  local -a config=()
+  # The Git remote-helper protocol supplies the actual URL and tracking name.
+  # The exact URL scope outranks ambient per-host and per-path HTTP options.
+  local github_https='^https://github\.com(:443)?/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/?$'
+  local github_host='^[^:]+://([^/]*@)?(ssh\.)?github\.com\.?([:/]|$)'
+  shopt -s nocasematch
+  if [[ "$url" =~ $github_https ]]; then
+    slug="${BASH_REMATCH[2]}"
+    if [[ "$transport" != https ]] || ! kendex_github_valid_slug "${slug%.git}"; then
+      refuse unsafe-remote
+    fi
+    url="https://github.com/${slug%.git}.git"
+  elif [[ "$transport" == https ]] && converted="$(github_ssh_as_https "$url")"; then
+    url="$converted"
+  elif [[ "$url" =~ $github_host ]]; then
+    refuse unsafe-remote
+  fi
+  shopt -u nocasematch
+
+  config=(-c credential.helper= -c core.askPass=false)
+  kendex_github_lane_clear_proxy
+  unset GIT_SSL_NO_VERIFY GIT_SSL_CERT GIT_SSL_KEY GIT_SSL_CERT_PASSWORD_PROTECTED
+  unset GIT_SSL_VERSION GIT_SSL_CIPHER_LIST GIT_SSL_CAINFO GIT_SSL_CAPATH CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR SSLKEYLOGFILE
+  unset GIT_CURL_VERBOSE GIT_TRACE_CURL GIT_TRACE_CURL_NO_DATA
+  export GIT_TRACE_REDACT=1 NETRC=/dev/null GIT_ASKPASS=false GIT_TERMINAL_PROMPT=0
+
+  local normalized
+  if [[ "$url" == https://github.com/* ]]; then
+    check_git_version
+    slug="${url#https://github.com/}"
+    bound_repo "${slug%.git}" || refuse credential-repository
+    kendex_github_lane_token >/dev/null || return
+    # Git's helper shell expands the protected dispatcher path.
+    # shellcheck disable=SC2016
+    config+=(-c 'credential.helper=!exec "$ORCH_LANE_GIT_DISPATCHER" --lane-credential' -c credential.useHttpPath=true)
+    normalized="$url/"
+  elif [[ "$url" =~ ^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]]; then
+    normalized="${url%/}/"
+  else
+    refuse unsafe-remote
+  fi
+  [[ "${ORCH_LANE_TLS_CA_FILE:-}" == /* && -r "$ORCH_LANE_TLS_CA_FILE" ]] || refuse trust-bundle-unavailable
+  [[ "${ORCH_LANE_GH_CONFIG_DIR:-}" == /* && -d "$ORCH_LANE_GH_CONFIG_DIR" ]] || refuse trust-directory-unavailable
+  export GIT_SSL_CAINFO="$ORCH_LANE_TLS_CA_FILE" GIT_SSL_CAPATH="$ORCH_LANE_GH_CONFIG_DIR"
+
+  # Empty list settings reset all inherited entries, including any
+  # Authorization header. For the remaining transport options, Git's exact
+  # path match plus command scope wins over looser config URL matches.
+  local setting status
+  for setting in sslCert sslKey; do
+    status=0
+    "$ORCH_LANE_NATIVE_GIT" config --get-urlmatch "http.$setting" "$normalized" >/dev/null || status=$?
+    [[ "$status" == 1 ]] || refuse client-tls-configured
+  done
+  for setting in proxy= extraHeader= cookieFile=/dev/null saveCookies=false curloptResolve= \
+    followRedirects=false sslVerify=true \
+    sslCertPasswordProtected=false emptyAuth=false delegation=none; do
+    config+=(-c "http.$setting" -c "http.$normalized.$setting")
+  done
+  if [[ "$url" == https://github.com/* ]]; then
+    config+=(-c "http.$normalized.proactiveAuth=basic")
+  else
+    config+=(-c "http.$normalized.proactiveAuth=none")
+  fi
+  config+=(-c "remote.$remote.proxy=")
+
+  GIT_EXEC_PATH="$ORCH_LANE_NATIVE_GIT_EXEC_DIR" exec "$ORCH_LANE_NATIVE_GIT" "${config[@]}" "remote-$transport" "$remote" "$url"
+}
+
+adapt_named_helpers() {
+  local verb="$1"
+  shift
+  local remotes remote urls url needs_https eligible status
+  local -a selection=(ls-remote --get-url)
+  [[ "$verb" != push ]] || selection=(remote get-url --push --all)
+  local -a lookup=("$ORCH_LANE_NATIVE_GIT" "${dispatch_config[@]}" "$@")
+  remotes="$("${lookup[@]}" remote 2>/dev/null)" || return 0
+  while IFS= read -r remote; do
+    [[ -n "$remote" && "$remote" != *=* ]] || continue
+    urls="$("${lookup[@]}" "${selection[@]}" -- "$remote" 2>/dev/null)" || continue
+    needs_https=0 eligible=1
+    while IFS= read -r url; do
+      case "$url" in
+        http://*|https://*) ;;
+        *)
+          if github_ssh_as_https "$url" >/dev/null; then
+            needs_https=1
+          else
+            eligible=0
+            break
+          fi ;;
+      esac
+    done <<<"$urls"
+    [[ "$needs_https:$eligible" == 1:1 ]] || continue
+    status=0
+    "${lookup[@]}" config --get "remote.$remote.vcs" >/dev/null || status=$?
+    [[ "$status" == 1 ]] || continue
+    # An effective SSH URL can appear after Git has applied its URL rules.
+    # The named helper keeps tracking and hooks, and checks the actual URL
+    # it receives before attaching App auth.
+    dispatch_config+=(-c "remote.$remote.vcs=https")
+  done <<<"$remotes"
+}
+
+adapt_explicit_aliases() {
+  local index setting target converted arg
+  # worktree pins a prior effective push URL with a command-scoped alias.
+  # Preserve Git's raw URL readback and adapt the alias only for transport.
+  for arg in ${args[@]+"${args[@]:leading+1}"}; do
+    [[ "$arg" != --get-url ]] || return 0
+  done
+  for (( index=0; index < leading; index++ )); do
+    [[ "${args[index]}" == -c ]] || continue
+    index=$((index + 1))
+    setting="${args[index]:-}"
+    case "$setting" in
+      url.*.insteadOf=*)
+        target="${setting%%.insteadOf=*}"
+        if converted="$(github_ssh_as_https "${target#url.}")"; then
+          args[index]="url.$converted.insteadOf=${setting#*.insteadOf=}"
+        fi ;;
+    esac
+  done
+}
+
+kendex_github_lane_auth || refuse dispatch-mode
+kendex_github_lane_clear_auth
+if [[ "${1:-}" == --lane-credential ]]; then
+  credential "${2:-}"
+  exit
+fi
+if [[ "${1:-}" == --lane-ssh ]]; then
+  shift
+  shopt -s nocasematch
+  for argument in "$@"; do
+    case "${argument##*@}" in
+      github.com|ssh.github.com|github.com.|ssh.github.com.) refuse unsafe-remote ;;
+    esac
+  done
+  exec /usr/bin/ssh -F /dev/null -oBatchMode=yes -oIdentityAgent=none -oIdentityFile=none "$@"
+fi
+[[ "${ORCH_LANE_NATIVE_GIT:-}" == /* && -x "$ORCH_LANE_NATIVE_GIT" ]] || refuse git-binding-unavailable
+if [[ "${1:-}" == --lane-check-version ]]; then
+  check_git_version
+  exit
+fi
+[[ "${ORCH_LANE_NATIVE_GIT_EXEC_DIR:-}" == /* && -d "$ORCH_LANE_NATIVE_GIT_EXEC_DIR" ]] || refuse git-exec-binding-unavailable
+case "${0##*/}" in
+  git-remote-http) remote_http http "$@"; exit ;;
+  git-remote-https) remote_http https "$@"; exit ;;
+esac
+
+[[ "${ORCH_LANE_GIT_EXEC_DIR:-}" == /* && -d "$ORCH_LANE_GIT_EXEC_DIR" ]] || refuse git-dispatcher-unavailable
+export GIT_EXEC_PATH="$ORCH_LANE_GIT_EXEC_DIR" GIT_ASKPASS=false GIT_TERMINAL_PROMPT=0
+unset SSH_AUTH_SOCK SSH_AGENT_PID GIT_SSH
+export GIT_SSH_VARIANT=ssh
+# Git expands the dispatcher path in its SSH command shell.
+# shellcheck disable=SC2016
+export GIT_SSH_COMMAND='exec "$ORCH_LANE_GIT_DISPATCHER" --lane-ssh'
+
+leading=0
+args=("$@")
+while [[ "$leading" -lt "$#" ]]; do
+  case "${args[leading]}" in
+    --exec-path=*) refuse conflicting-git-exec-path ;;
+    -C|-c|--config-env|--git-dir|--work-tree|--namespace) leading=$((leading + 2)) ;;
+    -*) leading=$((leading + 1)) ;;
+    *) break ;;
+  esac
+done
+
+# The ordinary SSH forms can enter the native HTTPS helper via insteadOf.
+dispatch_config=(
+  -c credential.helper= -c core.askPass=false \
+  -c url.https://github.com/.insteadOf=git@github.com: \
+  -c url.https://github.com/.insteadOf=ssh://git@github.com/ \
+  -c url.https://github.com/.insteadOf=ssh://git@github.com:22/ \
+  -c url.https://github.com/.insteadOf=ssh://git@ssh.github.com:443/
+)
+case "${args[leading]:-}" in
+  fetch|ls-remote|pull|push)
+    adapt_named_helpers "${args[leading]}" ${args[@]+"${args[@]:0:leading}"}
+    if [[ "${args[leading]}" == ls-remote || "${args[leading]}" == fetch ]]; then
+      adapt_explicit_aliases
+    fi ;;
+esac
+exec "$ORCH_LANE_NATIVE_GIT" "${dispatch_config[@]}" ${args[@]+"${args[@]}"}

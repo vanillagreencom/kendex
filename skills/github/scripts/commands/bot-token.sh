@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Source shared library for load_bot_token (also sets PROJECT_ROOT)
+# Source shared library for check_bot_token (also sets PROJECT_ROOT)
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/../lib/github-api.sh"
 
@@ -23,6 +23,9 @@ Options:
 Checks whether the bot token ladder selects a valid token from the environment
 or project config/secrets, and names the variable it selected as the source.
 Supports direct tokens (ghp_*, gho_*, etc.) and 1Password references (op://...).
+In worker App mode, probes the managed gh dispatcher and reports
+ORCH_LANE_GH_TOKEN_FILE as the source on success. A failed probe reports
+configured and valid as false (not configured in text format).
 
 Examples:
   github.sh bot-token               # JSON: {"configured": true, "valid": true, "source": "GH_BOT_TOKEN"}
