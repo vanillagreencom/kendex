@@ -1094,15 +1094,7 @@ impl PrivateHerdr {
     }
 
     fn cli(&self, args: &[&str], record: &Path) -> serde_json::Value {
-        let output = self
-            .command(binary())
-            .args(args)
-            .arg("--record")
-            .arg(record)
-            .output()
-            .unwrap();
-        serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)))
+        standalone_reply(&mut self.command(binary()), args, record)
     }
 
     fn engine(&self, args: &[&str]) -> serde_json::Value {
@@ -1116,10 +1108,16 @@ impl PrivateHerdr {
     }
 
     fn guard(&self) {
+        self.guard_with_recovery("printf 'guard recovered without a shell\\n'\nexec sleep 60");
+    }
+
+    fn guard_with_recovery(&self, recovery: &str) {
         let entry = self.root.path().join(".local/bin/agent-terminal-shell");
         write_executable(
             &entry,
-            "#!/bin/sh\nif [ \"${AGENT_RUNTIME_MANAGED+x}\" = x ] && [ \"$1\" = --first-start ] && [ \"$2\" = -- ]; then\n  shift 2\n  unset AGENT_RUNTIME_MANAGED\n  umask 027\n  exec \"$@\" 2>>\"$HOME/guard-stderr\"\nfi\nprintf 'guard recovered without a shell\\n'\nexec sleep 60\n",
+            format!(
+                "#!/bin/sh\nif [ \"${{AGENT_RUNTIME_MANAGED+x}}\" = x ] && [ \"$1\" = --first-start ] && [ \"$2\" = -- ]; then\n  shift 2\n  unset AGENT_RUNTIME_MANAGED\n  umask 027\n  exec \"$@\" 2>>\"$HOME/guard-stderr\"\nfi\n{recovery}\n"
+            ),
         );
         let words = serde_json::json!([entry]);
         self.config(&format!("shell = {words}\nnotes = false\n"));
@@ -1615,6 +1613,691 @@ impl Drop for PrivateHerdr {
     }
 }
 
+#[cfg(unix)]
+fn standalone_reply(command: &mut Command, arguments: &[&str], record: &Path) -> serde_json::Value {
+    let out = command
+        .args(arguments)
+        .arg("--record")
+        .arg(record)
+        .output()
+        .unwrap();
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|error| panic!("{arguments:?}: {error}: {}", isolation::stderr(&out)))
+}
+
+#[cfg(unix)]
+fn standalone_intent(
+    cwd: &Path,
+    harness: agent_runtime::Harness,
+    home: &Path,
+    program: &Path,
+    session_id: &str,
+) -> PathBuf {
+    let path = cwd.join("intent.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "harness": harness, "home": home, "cwd": cwd, "program": program,
+            "session_id": harness.fixes_session_id().then_some(session_id),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn standalone_wait<T>(what: &str, mut read: impl FnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(value) = read() {
+            return value;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn herdr_available() -> bool {
+    Command::new("hc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(unix)]
+fn standalone_herdr_launch(
+    core: &PrivateHerdr,
+    cwd: &Path,
+    program: &Path,
+    home: &Path,
+    id: &str,
+    record: &Path,
+) -> serde_json::Value {
+    let intent = standalone_intent(cwd, agent_runtime::Harness::Claude, home, program, id);
+    let launched = core.cli(
+        &[
+            "launch",
+            "--intent",
+            intent.to_str().unwrap(),
+            "--window-name",
+            "fixture",
+        ],
+        record,
+    );
+    assert_eq!(
+        launched["ok"],
+        true,
+        "{launched}\n{}\n{:?}",
+        core.engine(&["ls", "--json"]),
+        std::fs::read_to_string(core.root.path().join("guard-stderr"))
+    );
+    launched["result"]["pane"].clone()
+}
+
+/// The shipping commands see the same screen, foreground, and native
+/// transcript on both hosts. The stubs write the formats of the native
+/// captures in fixtures/load. Only Claude takes a fixed launch ID.
+#[test]
+#[cfg(unix)]
+fn standalone_host_matrix_uses_each_harness_native_receipt() {
+    use agent_runtime::{Harness, launch::shell_quote, session};
+    use serde_json::json;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let tmux = PrivatePane::start(&root);
+    let herdr = herdr_available().then(|| {
+        let core = PrivateHerdr::start();
+        core.guard();
+        core
+    });
+    for host in ["tmux", "herdr"] {
+        if host == "herdr" && herdr.is_none() {
+            continue;
+        }
+        for (harness, capture) in [
+            (Harness::Claude, include_str!("fixtures/claude-idle.txt")),
+            (Harness::Codex, include_str!("fixtures/codex-idle.txt")),
+            (Harness::Copilot, include_str!("fixtures/copilot-idle.txt")),
+            (Harness::Pi, PI_IDLE),
+        ] {
+            let name = harness.name();
+            let cwd = root.join(format!("{host}-{name}"));
+            let home = cwd.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            if harness == Harness::Claude {
+                plant_login(&home);
+            }
+            let id = format!("fixture-{host}-{name}");
+            let text = format!("one {name} turn from {host}");
+            let (file, first, turn) = match harness {
+                Harness::Claude => (
+                    home.join("projects")
+                        .join(session::claude_slug(&cwd))
+                        .join(format!("{id}.jsonl")),
+                    json!({"type":"permission-mode", "permissionMode":"bypassPermissions", "sessionId":id, "cwd":cwd}),
+                    json!({"type":"user", "message":{"role":"user", "content":text}, "sessionId":id, "cwd":cwd}),
+                ),
+                Harness::Codex => (
+                    home.join("sessions/2026/11/23")
+                        .join(format!("rollout-fixture-{id}.jsonl")),
+                    json!({"type":"session_meta", "payload":{"id":id, "cwd":cwd, "parent_thread_id":null, "source":"cli"}}),
+                    json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":text}]}}}),
+                ),
+                Harness::Copilot => (
+                    home.join("session-state").join(&id).join("workspace.yaml"),
+                    json!({"type":"session.start", "data":{"sessionId":id, "version":1, "producer":"copilot-agent"}}),
+                    json!({"type":"user.message", "data":{"content":text, "interactionId":"fixture-turn"}}),
+                ),
+                Harness::Pi => (
+                    home.join("sessions")
+                        .join(session::pi_slug(&cwd))
+                        .join(format!("fixture_{id}.jsonl")),
+                    json!({"type":"session", "version":3, "id":id, "cwd":cwd}),
+                    json!({"type":"message", "id":"fixture-turn", "message":{"role":"user","content":[{"type":"text","text":text}]}}),
+                ),
+            };
+            let rows = if harness == Harness::Copilot {
+                file.with_file_name("events.jsonl")
+            } else {
+                file.clone()
+            };
+            let workspace = if harness == Harness::Copilot {
+                format!(
+                    "printf '%s\\n' {} > {}\n",
+                    shell_quote(&format!("id: {id}\ncwd: {}", cwd.display())),
+                    shell_quote(&file.display().to_string())
+                )
+            } else {
+                String::new()
+            };
+            // Keep the captured composer and footer inside both test PTYs.
+            let screen = cwd.join("screen");
+            let footer = capture.lines().rev().take(5).collect::<Vec<_>>();
+            let footer = footer
+                .into_iter()
+                .rev()
+                .map(|line| {
+                    let row = if harness == Harness::Pi && line.starts_with("~/") {
+                        "~/fixture (main)"
+                    } else {
+                        line.trim_end_matches(' ')
+                    };
+                    row.chars().take(72).collect::<String>() + "\n"
+                })
+                .collect::<String>();
+            std::fs::write(&screen, footer).unwrap();
+            let program = cwd.join(name);
+            let pid_file = cwd.join("harness.pid");
+            write_executable(
+                &program,
+                format!(
+                    "#!/bin/bash\nmkdir -p {parent}\nprintf '%s\\n' {first} > {rows}\n{workspace}printf '%s\\n' \"$$\" > {pid}\ncat {screen}\nwhile IFS= read -r line; do\n  if [ \"$line\" = {text} ]; then printf '%s\\n' {turn} >> {rows}; fi\ndone\n",
+                    parent = shell_quote(&rows.parent().unwrap().display().to_string()),
+                    first = shell_quote(&first.to_string()),
+                    rows = shell_quote(&rows.display().to_string()),
+                    pid = shell_quote(&pid_file.display().to_string()),
+                    screen = shell_quote(&screen.display().to_string()),
+                    text = shell_quote(&text),
+                    turn = shell_quote(&turn.to_string()),
+                ),
+            );
+            let intent = standalone_intent(&cwd, harness, &home, &program, &id);
+            let record = cwd.join("launch.json");
+            let command = || {
+                if host == "herdr" {
+                    herdr.as_ref().unwrap().command(binary())
+                } else {
+                    let mut command = isolation::program(binary());
+                    command.env("AGENT_RUNTIME_HOST", "tmux");
+                    command
+                }
+            };
+            let mut launch = vec![
+                "launch",
+                "--intent",
+                intent.to_str().unwrap(),
+                "--window-name",
+                name,
+            ];
+            if host == "tmux" {
+                launch.extend([
+                    "--socket",
+                    tmux.socket.to_str().unwrap(),
+                    "--session",
+                    &tmux.session,
+                ]);
+            }
+            let launched = standalone_reply(&mut command(), &launch, &record);
+            assert_eq!(launched["ok"], true, "{host}/{name}: {launched}");
+            let pid: u32 = standalone_wait("the stub writes its PID", || {
+                std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok()
+            });
+            let seen = standalone_wait(&format!("{host}/{name}: idle and bound"), || {
+                let reply = standalone_reply(&mut command(), &["inspect"], &record);
+                assert_eq!(reply["ok"], true, "{host}/{name}: {reply}");
+                let result = reply["result"].clone();
+                (result["state"]["state"] == "idle" && result["native_session"]["id"] == id)
+                    .then_some(result)
+            });
+            assert_eq!(seen["harness_process"]["pid"], pid, "{host}/{name}: {seen}");
+            assert_eq!(
+                seen["harness_process"]["start"],
+                identity_reading(pid)["start"]
+            );
+            assert_eq!(
+                seen["native_session"]["file"],
+                json!(file),
+                "{host}/{name}: {seen}"
+            );
+            let probe = standalone_reply(&mut command(), &["deliver", "--no-paste"], &record);
+            assert_eq!(probe["result"]["turns"], 0, "{host}/{name}: {probe}");
+            let sent = standalone_reply(
+                &mut command(),
+                &[
+                    "deliver",
+                    "--line",
+                    &text,
+                    "--turns-before",
+                    "0",
+                    "--bound-secs",
+                    "3",
+                ],
+                &record,
+            );
+            assert_eq!(
+                sent["result"]["delivery"], "confirmed",
+                "{host}/{name}: {sent}"
+            );
+            assert_eq!(sent["result"]["file"], json!(file), "{host}/{name}: {sent}");
+            assert_eq!(sent["result"]["turns_after"], 1, "{host}/{name}: {sent}");
+            assert_eq!(
+                session::user_texts_after(harness, &file, 0).unwrap(),
+                [text]
+            );
+            let stopped = standalone_reply(&mut command(), &["stop"], &record);
+            assert_eq!(
+                stopped["result"]["stop"]["outcome"], "stopped",
+                "{host}/{name}: {stopped}"
+            );
+            let identity = serde_json::from_value(seen["harness_process"].clone()).unwrap();
+            standalone_wait(&format!("{host}/{name}: exact foreground stopped"), || {
+                matches!(
+                    agent_runtime::process::still_runs(&identity),
+                    agent_runtime::reading::Reading::Gone
+                )
+                .then_some(())
+            });
+        }
+    }
+}
+
+/// One hc relay for losing a launch acknowledgement or delaying a delivery
+/// reply. Calls still go to the fixture's real core.
+#[cfg(unix)]
+struct HerdrRelay {
+    path: std::ffi::OsString,
+    executable: PathBuf,
+    seen: PathBuf,
+    release: PathBuf,
+    sent: PathBuf,
+}
+
+#[cfg(unix)]
+impl HerdrRelay {
+    fn new(root: &Path) -> Option<Self> {
+        let path = std::env::var_os("PATH")?;
+        let executable = std::env::split_paths(&path)
+            .map(|dir| dir.join("hc"))
+            .find(|file| file.is_file())?;
+        let dir = root.join("relay");
+        std::fs::create_dir(&dir).unwrap();
+        write_executable(
+            &dir.join("hc"),
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+from pathlib import Path
+mode = os.environ["FIXTURE_REPLY"]
+guarded = False
+with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
+    try:
+        for line in sys.stdin.buffer:
+            req = json.loads(line)
+            method = req["method"]
+            if method == "terminal.run" and mode == "refuse":
+                sys.stdout.write(json.dumps({"jsonrpc":"2.0", "id":req["id"],
+                    "error":{"code":-32000, "message":"fixture pre-spawn config refusal", "data":{"kind":"config"}}}) + "\n")
+                sys.stdout.flush()
+                break
+            core.stdin.write(line)
+            core.stdin.flush()
+            reply = core.stdout.readline()
+            result = json.loads(reply).get("result")
+            if method == "server.status":
+                guarded = True
+            if method == "terminal.run" and mode == "drop":
+                with Path(os.environ["FIXTURE_SEEN"]).open("a") as seen:
+                    seen.write(json.dumps(result) + "\n")
+                break
+            if method == "terminal.send":
+                Path(os.environ["FIXTURE_SENT"]).write_bytes(reply)
+            pause = (mode == "foreground" and method == "terminal.get" and guarded
+                     or mode == "accepted" and method == "terminal.send")
+            if pause and result is not None:
+                Path(os.environ["FIXTURE_SEEN"]).write_bytes(reply)
+                deadline = time.monotonic() + 8
+                while not Path(os.environ["FIXTURE_RELEASE"]).exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("fixture did not release this reply")
+                    time.sleep(0.01)
+            sys.stdout.buffer.write(reply)
+            sys.stdout.buffer.flush()
+    finally:
+        core.terminate()
+"#,
+        );
+        let path =
+            std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path))).unwrap();
+        Some(Self {
+            path,
+            executable,
+            seen: root.join("relay-reply.jsonl"),
+            release: root.join("relay-release"),
+            sent: root.join("relay-send.json"),
+        })
+    }
+
+    fn command(&self, core: &PrivateHerdr, mode: &str) -> Command {
+        let mut command = core.command(binary());
+        command
+            .env("PATH", &self.path)
+            .env("FIXTURE_HC", &self.executable)
+            .env("FIXTURE_REPLY", mode)
+            .env("FIXTURE_SEEN", &self.seen)
+            .env("FIXTURE_RELEASE", &self.release)
+            .env("FIXTURE_SENT", &self.sent);
+        command
+    }
+
+    fn paused_reply(&self) -> serde_json::Value {
+        standalone_wait("the relay received the selected core reply", || {
+            serde_json::from_slice(&std::fs::read(&self.seen).ok()?).ok()
+        })
+    }
+
+    fn release(&self) {
+        std::fs::write(&self.release, "").unwrap();
+    }
+}
+
+/// A Claude test program with an already identifiable, zero-turn native file.
+#[cfg(unix)]
+fn standalone_claude_program(cwd: &Path, home: &Path, id: &str, body: &str) -> (PathBuf, PathBuf) {
+    use agent_runtime::{launch::shell_quote, session::claude_slug};
+    use serde_json::json;
+
+    plant_login(home);
+    let project = home.join("projects").join(claude_slug(cwd));
+    let transcript = project.join(format!("{id}.jsonl"));
+    let program = cwd.join("claude");
+    write_executable(
+        &program,
+        format!(
+            "#!/bin/bash\nmkdir -p {project}\nprintf '%s\\n' {row} > {file}\nstty -echo\nprintf '❯\u{a0}\\n  ? for shortcuts\\n'\n{body}\n",
+            project = shell_quote(&project.display().to_string()),
+            row = shell_quote(
+                &json!({"type":"permission-mode", "sessionId":id, "cwd":cwd}).to_string()
+            ),
+            file = shell_quote(&transcript.display().to_string()),
+        ),
+    );
+    (program, transcript)
+}
+
+#[test]
+#[cfg(unix)]
+fn standalone_herdr_refuses_a_replaced_foreground_at_the_input_boundary() {
+    use agent_runtime::launch::shell_quote;
+    use serde_json::json;
+
+    if !herdr_available() {
+        return;
+    }
+    let core = PrivateHerdr::start();
+    core.guard();
+    let cwd = core.root.path().canonicalize().unwrap();
+    let relay = HerdrRelay::new(&cwd).unwrap();
+    let home = cwd.join("home");
+    let switch = cwd.join("switch-foreground");
+    let ready = cwd.join("replacement-pid");
+    let captured = cwd.join("replacement-input");
+    let id = "original-foreground";
+    let (program, transcript) = standalone_claude_program(
+        &cwd,
+        &home,
+        id,
+        &format!(
+            "while [ ! -f {} ]; do sleep 0.02; done",
+            shell_quote(&switch.display().to_string()),
+        ),
+    );
+    let replacement = cwd.join("replacement");
+    write_executable(
+        &replacement,
+        format!(
+            "#!/bin/bash\nprintf '❯\u{a0}\\n  ? for shortcuts\\n'\nprintf '%s\\n' \"$$\" > {ready}\nIFS= read -r line && printf '%s\\n' \"$line\" > {captured}\nread -r _\n",
+            ready = shell_quote(&ready.display().to_string()),
+            captured = shell_quote(&captured.display().to_string()),
+        ),
+    );
+    let wrapper = cwd.join("fixture-supervisor");
+    write_executable(
+        &wrapper,
+        format!(
+            "#!/usr/bin/env python3\nimport subprocess, sys\nsubprocess.run([{program:?}] + sys.argv[1:], check=True)\nsubprocess.run([{replacement:?}], check=True)\n",
+        ),
+    );
+    let record = cwd.join("record.json");
+    let pane = standalone_herdr_launch(&core, &cwd, &wrapper, &home, id, &record);
+    let address = pane["terminal"]["address"].as_str().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let seen = loop {
+        let reply = core.cli(&["inspect"], &record);
+        if reply["result"]["state"]["state"] == "idle" {
+            break reply["result"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{reply}\n{}",
+            core.engine(&["get", "--json", address])
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_ne!(seen["harness_process"], pane["original"], "{seen}");
+    let old_foreground = serde_json::from_value(seen["harness_process"].clone()).unwrap();
+    let line = "foreign foreground sentinel";
+
+    let refused = std::thread::scope(|scope| {
+        let delivery = scope.spawn(|| {
+            standalone_reply(
+                &mut relay.command(&core, "foreground"),
+                &["deliver", "--line", line, "--bound-secs", "0"],
+                &record,
+            )
+        });
+        let held = relay.paused_reply();
+        assert_eq!(held["result"]["pid"], pane["original"]["pid"], "{held}");
+        std::fs::write(&switch, "").unwrap();
+        let new_pid: u32 = standalone_wait("a replacement foreground took over", || {
+            std::fs::read_to_string(&ready).ok()?.trim().parse().ok()
+        });
+        assert!(matches!(
+            agent_runtime::process::still_runs(&old_foreground),
+            agent_runtime::reading::Reading::Gone
+        ));
+        let current = core.engine(&["get", "--json", address]);
+        assert_eq!(current["pid"], pane["original"]["pid"], "{current}");
+        let original =
+            serde_json::from_value::<agent_runtime::process::Identity>(pane["original"].clone())
+                .unwrap();
+        let group = agent_runtime::process::foreground_group(original.pid);
+        let groups = agent_runtime::process::table().unwrap();
+        let replacement_group = groups.iter().find(|row| row.pid == new_pid).unwrap().pgrp;
+        assert_eq!(
+            group,
+            agent_runtime::reading::Reading::Live(Some(replacement_group))
+        );
+        relay.release();
+        delivery.join().unwrap()
+    });
+    assert!(
+        !relay.sent.exists(),
+        "the replacement foreground received a send RPC: {:?}",
+        std::fs::read_to_string(&relay.sent)
+    );
+    assert_eq!(refused["refusal"]["key"], "paste-unsent", "{refused}");
+    assert_eq!(
+        refused["refusal"]["fields"],
+        json!([["cause", "hc-foreground-mismatch"]]),
+        "{refused}"
+    );
+    assert!(!captured.exists(), "the replacement read input");
+    assert!(!std::fs::read_to_string(&transcript).unwrap().contains(line));
+}
+
+#[test]
+#[cfg(unix)]
+fn standalone_herdr_keeps_engine_acceptance_separate_from_the_transcript_after_loss() {
+    use agent_runtime::launch::shell_quote;
+    use serde_json::json;
+
+    if !herdr_available() {
+        return;
+    }
+    let core = PrivateHerdr::start();
+    let cwd = core.root.path().canonicalize().unwrap();
+    let relay = HerdrRelay::new(&cwd).unwrap();
+    let home = cwd.join("home");
+    let seen_input = cwd.join("original-input");
+    let terminate = cwd.join("terminate-original");
+    let recovered = cwd.join("guard-input");
+    core.guard_with_recovery(&format!(
+        "printf 'guard recovered without a shell\\n'\nIFS= read -r line && printf '%s\\n' \"$line\" > {}\nread -r _",
+        shell_quote(&recovered.display().to_string()),
+    ));
+    let id = "accepted-before-loss";
+    let (program, transcript) = standalone_claude_program(
+        &cwd,
+        &home,
+        id,
+        &format!(
+            "IFS= read -r line && printf '%s\\n' \"$line\" > {}\nwhile [ ! -f {} ]; do sleep 0.02; done\nkill -KILL \"$$\"",
+            shell_quote(&seen_input.display().to_string()),
+            shell_quote(&terminate.display().to_string()),
+        ),
+    );
+    let record = cwd.join("record.json");
+    let pane = standalone_herdr_launch(&core, &cwd, &program, &home, id, &record);
+    let address = pane["terminal"]["address"].as_str().unwrap();
+    let cursor = standalone_wait("the original turn cursor is available", || {
+        let reply = core.cli(&["deliver", "--no-paste"], &record);
+        reply["result"]["turns"].as_u64()
+    });
+    assert_eq!(cursor, 0);
+    let cursor = cursor.to_string();
+    let line = "engine accepted before loss";
+    let (answer, replacement_pid) = std::thread::scope(|scope| {
+        let delivery = scope.spawn(|| {
+            standalone_reply(
+                &mut relay.command(&core, "accepted"),
+                &[
+                    "deliver",
+                    "--line",
+                    line,
+                    "--turns-before",
+                    &cursor,
+                    "--bound-secs",
+                    "0",
+                ],
+                &record,
+            )
+        });
+        let receipt = relay.paused_reply();
+        assert!(receipt["result"]["turn"].as_u64().is_some(), "{receipt}");
+        standalone_wait("the original program read the accepted input", || {
+            (std::fs::read_to_string(&seen_input).ok()?.trim() == line).then_some(())
+        });
+        std::fs::write(&terminate, "").unwrap();
+        let replacement_pid =
+            standalone_wait("the configured guard recovered on the same address", || {
+                let detail = core.engine(&["get", "--json", address]);
+                if detail["pid"].is_number() && detail["pid"] != pane["original"]["pid"] {
+                    let screen = core.command("hc").args(["read", address]).output().unwrap();
+                    if String::from_utf8_lossy(&screen.stdout)
+                        .contains("guard recovered without a shell")
+                    {
+                        return Some(detail["pid"].clone());
+                    }
+                }
+                None
+            });
+        relay.release();
+        (delivery.join().unwrap(), replacement_pid)
+    });
+    assert_eq!(answer["result"]["delivery"], "unconfirmed", "{answer}");
+    assert_eq!(answer["result"]["cause"], "pane-gone", "{answer}");
+    assert_eq!(answer["result"]["turns_before"], 0, "{answer}");
+    let lost = core.cli(&["inspect"], &record);
+    assert_eq!(lost["result"]["herdr_program"]["program"], "lost", "{lost}");
+    let replay = core.cli(
+        &[
+            "deliver",
+            "--no-paste",
+            "--line",
+            line,
+            "--turns-before",
+            &cursor,
+        ],
+        &record,
+    );
+    assert_eq!(replay["refusal"]["key"], "pane-gone", "{replay}");
+    let stopped = core.cli(&["stop"], &record);
+    assert_eq!(
+        stopped["result"]["stop"]["outcome"], "already-gone",
+        "{stopped}"
+    );
+    assert_eq!(
+        stopped["result"]["window"]["cause"], "hc-program-mismatch",
+        "{stopped}"
+    );
+    assert!(!recovered.exists(), "the recovered guard read input");
+    assert!(!std::fs::read_to_string(&transcript).unwrap().contains(line));
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(saved["pane"]["original"], pane["original"]);
+    let detail = core.engine(&["get", "--json", address]);
+    assert_eq!(detail["address"], json!(address));
+    assert_eq!(detail["pid"], replacement_pid, "{detail}");
+    let screen = core.command("hc").args(["read", address]).output().unwrap();
+    assert!(screen.status.success(), "{}", isolation::stderr(&screen));
+    assert!(!String::from_utf8_lossy(&screen.stdout).contains(line));
+}
+
+#[test]
+#[cfg(unix)]
+fn standalone_herdr_distinguishes_unreadable_detail_from_a_normal_exit() {
+    use agent_runtime::launch::shell_quote;
+
+    if !herdr_available() {
+        return;
+    }
+    let core = PrivateHerdr::start();
+    core.guard();
+    let cwd = core.root.path().canonicalize().unwrap();
+    let home = cwd.join("home");
+    let leave = cwd.join("normal-exit");
+    let id = "normal-exit";
+    let (program, _) = standalone_claude_program(
+        &cwd,
+        &home,
+        id,
+        &format!(
+            "while [ ! -f {} ]; do sleep 0.02; done\nexit 7",
+            shell_quote(&leave.display().to_string()),
+        ),
+    );
+    let record = cwd.join("record.json");
+    let pane = standalone_herdr_launch(&core, &cwd, &program, &home, id, &record);
+    let unreadable = standalone_reply(
+        core.command(binary())
+            .env("HC_SOCKET", cwd.join("unavailable.sock")),
+        &["inspect"],
+        &record,
+    );
+    assert_eq!(
+        unreadable["result"]["herdr_program"]["program"], "unreadable",
+        "{unreadable}"
+    );
+    assert_eq!(
+        unreadable["result"]["pane"]["reading"], "unreadable",
+        "{unreadable}"
+    );
+    let live = core.cli(&["inspect"], &record);
+    assert_eq!(live["result"]["herdr_program"]["program"], "live", "{live}");
+    std::fs::write(leave, "").unwrap();
+    let exited = standalone_wait("the real core reports the program exited", || {
+        let reply = core.cli(&["inspect"], &record);
+        (reply["result"]["herdr_program"]["program"] == "exited").then_some(reply)
+    });
+    assert_eq!(exited["result"]["herdr_program"]["code"], 7, "{exited}");
+    assert_eq!(exited["result"]["pane"]["reading"], "gone", "{exited}");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(saved["pane"]["original"], pane["original"]);
+}
+
 #[test]
 #[cfg(unix)]
 fn standalone_herdr_checks_the_guard_core_and_original_process() {
@@ -1774,53 +2457,14 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
 #[test]
 #[cfg(unix)]
 fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
-    let Some(hc) = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("hc"))
-            .find(|path| path.is_file())
-    }) else {
+    if !herdr_available() {
         return;
-    };
+    }
     let core = PrivateHerdr::start();
     core.guard();
     let root = core.root.path();
-    let relay_dir = root.join("relay");
-    std::fs::create_dir(&relay_dir).unwrap();
-    // Relay the real connection and consume its successful run reply
-    // before returning EOF to the caller. Repeated opens append a row.
-    write_executable(
-        &relay_dir.join("hc"),
-        r#"#!/usr/bin/env python3
-import json, os, subprocess, sys
-from pathlib import Path
-with subprocess.Popen([os.environ['FIXTURE_HC'], 'connect'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
-    try:
-        for line in sys.stdin.buffer:
-            req = json.loads(line)
-            if req['method'] == 'terminal.run' and os.environ['FIXTURE_REPLY'] == 'refuse':
-                sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':req['id'],
-                    'error':{'code':-32000,'message':'fixture pre-spawn config refusal','data':{'kind':'config'}}}) + '\n')
-                sys.stdout.flush()
-                break
-            core.stdin.write(line)
-            core.stdin.flush()
-            reply = core.stdout.readline()
-            if req['method'] == 'terminal.run':
-                result = json.loads(reply)['result']
-                with Path(os.environ['FIXTURE_OPENED']).open('a') as opened:
-                    opened.write(json.dumps(result) + '\n')
-                break
-            sys.stdout.buffer.write(reply)
-            sys.stdout.buffer.flush()
-    finally:
-        core.terminate()
-"#,
-    );
-    let path = std::env::join_paths(
-        std::iter::once(relay_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let opened = root.join("opened.jsonl");
+    let fixture_relay = HerdrRelay::new(root).unwrap();
+    let opened = &fixture_relay.seen;
     let home = root.join("home");
     std::fs::create_dir(&home).unwrap();
     plant_login(&home);
@@ -1843,27 +2487,13 @@ with subprocess.Popen([os.environ['FIXTURE_HC'], 'connect'], stdin=subprocess.PI
         "--window-name",
         "fixture",
     ];
-    let relay = |mode| {
-        let output = core
-            .command(binary())
-            .env("PATH", &path)
-            .env("FIXTURE_HC", &hc)
-            .env("FIXTURE_OPENED", &opened)
-            .env("FIXTURE_REPLY", mode)
-            .args(launch)
-            .arg("--record")
-            .arg(&record)
-            .output()
-            .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&output.stdout)
-            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)))
-    };
+    let relay = |mode| standalone_reply(&mut fixture_relay.command(&core, mode), &launch, &record);
     let refusal = relay("refuse");
     assert_eq!(refusal["refusal"]["key"], "hc-launch-refused", "{refusal}");
     assert!(!record.exists());
     let lost = relay("drop");
     assert_eq!(lost["refusal"]["key"], "hc-launch-unconfirmed", "{lost}");
-    let opened_once = std::fs::read_to_string(&opened).unwrap();
+    let opened_once = std::fs::read_to_string(opened).unwrap();
     let observed: serde_json::Value = serde_json::from_str(&opened_once).unwrap();
     let pending = std::fs::read(&record).unwrap();
     let mut saved: serde_json::Value = serde_json::from_slice(&pending).unwrap();
@@ -1899,7 +2529,7 @@ with subprocess.Popen([os.environ['FIXTURE_HC'], 'connect'], stdin=subprocess.PI
         );
     }
     assert_eq!(std::fs::read(&record).unwrap(), pending);
-    assert_eq!(std::fs::read_to_string(&opened).unwrap(), opened_once);
+    assert_eq!(std::fs::read_to_string(opened).unwrap(), opened_once);
 
     std::fs::write(&receipt, b"{broken").unwrap();
     let malformed = core.cli(&["inspect"], &record);
@@ -1977,7 +2607,7 @@ with subprocess.Popen([os.environ['FIXTURE_HC'], 'connect'], stdin=subprocess.PI
         recovered["result"]["pane"]["original"]["pid"],
         observed["pid"]
     );
-    assert_eq!(std::fs::read_to_string(&opened).unwrap(), opened_once);
+    assert_eq!(std::fs::read_to_string(opened).unwrap(), opened_once);
     assert!(!receipt.exists());
     let inspected = core.cli(&["inspect"], &record);
     assert_eq!(
