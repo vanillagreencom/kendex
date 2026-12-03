@@ -58,6 +58,7 @@ review-gate now requires github-repository-settings. In an installation containi
 | This package is selected and review files are configured | Renders in the committed `GITHUB_STANDARD_BOT_REVIEW` mode. An unset mode follows the [render fallback rules](../schemas/renders.md#local-output) or stops with `refresh-error=bot-instructions-render` if the repository needs a mode. |
 | A retained bot-instructions installation is selected and review files are configured | Renders the predecessor's full output. Choose `on` when migrating to this package to keep that output. |
 | No `[bot-instructions]` table and no marked review files | Logs `refresh-render=skipped package=bot-instructions cause=unconfigured` and continues, including a dependency-only installation with no mode set. |
+| Mode unset, no `[bot-instructions]` table, and marked review files remain | Stops the render with an orphan finding. |
 
 To migrate review files in a consumer refresh, declare `[skills.github-repository-settings]` in the effective manifest and set `GITHUB_STANDARD_BOT_REVIEW` under `[env]` in `kendex.settings.toml` in the same change. Once refresh renders the selected mode, run the installed wrapper's `check`. For a new repository, follow the [add-repository workflow](../workflows/add-repository.md).
 

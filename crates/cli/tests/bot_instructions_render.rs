@@ -39,16 +39,22 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[allow(clippy::expect_used)]
 fn kendex(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_kendex"))
+    kendex_command(home, cwd, args)
+        .output()
+        .expect("kendex binary runs")
+}
+
+fn kendex_command(home: &Path, cwd: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kendex"));
+    command
         .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(test_util::fixture_env(home))
         .env("KENDEX_BACKGROUND_REFRESH", "off")
         .env("KENDEX_UI", "plain")
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .output()
-        .expect("kendex binary runs")
+        .env("PATH", std::env::var("PATH").unwrap_or_default());
+    command
 }
 
 /// A repository that installs the fixture package from a catalog inside it,
@@ -153,87 +159,109 @@ fn copy_tree(source: &Path, target: &Path) {
     }
 }
 
+const SUCCESSOR: &str = "github-repository-settings";
+const PREDECESSOR: &str = "bot-instructions";
+
+#[allow(clippy::unwrap_used)]
+fn project_with_renderers(
+    home: &Path,
+    sources: &Path,
+    mode: &str,
+    direct: bool,
+    predecessor_effects: bool,
+) -> PathBuf {
+    let project = home.join("dev/app");
+    let catalog = project.join("catalog/skills");
+    for name in [SUCCESSOR, PREDECESSOR] {
+        let from = sources.join(name);
+        let to = catalog.join(name);
+        let mut skill = fs::read_to_string(from.join("SKILL.md")).unwrap();
+        if name == PREDECESSOR && !predecessor_effects {
+            let (before, effects) = skill.split_once("\nrepo-effects:\n").unwrap();
+            let (_, body) = effects.split_once("\n---\n").unwrap();
+            skill = format!("{before}\n---\n{body}");
+        }
+        write(&to.join("SKILL.md"), &skill);
+        for directory in ["scripts", "schemas"] {
+            copy_tree(&from.join(directory), &to.join(directory));
+        }
+    }
+    for name in ["reviewer", "review-gate", "consumer"] {
+        let requires = if name == "consumer" {
+            "dependencies:\n  required: [github-repository-settings]\n"
+        } else {
+            ""
+        };
+        write(
+            &catalog.join(name).join("SKILL.md"),
+            &format!("---\nname: {name}\ndescription: fixture\n{requires}---\nFixture.\n"),
+        );
+    }
+    let selected = if direct { SUCCESSOR } else { "consumer" };
+    write(
+        &project.join("kendex.toml"),
+        &format!(
+            "schema = 8\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\
+         [sources.cat]\npath = \"catalog\"\n[skills.bot-instructions]\nsource = \"cat\"\n\
+         [skills.{selected}]\nsource = \"cat\"\n[bot-instructions]\nschema = 1\n\
+         [bot-instructions.repo]\nname = \"Fixture\"\nsummary = \"Review file fixture.\"\n\
+         [bot-instructions.bots]\ncodex = true\ncopilot = true\n",
+        ),
+    );
+    write(
+        &project.join("kendex.settings.toml"),
+        &format!("[env]\nGITHUB_STANDARD_BOT_REVIEW = \"{mode}\"\n"),
+    );
+    write(
+        &project.join("AGENTS.md"),
+        "# Fixture\n\n## Code Review Rules\n\n## Project Notes\n\nKeep these notes.\n",
+    );
+    git(&project, &["init", "-q", "-b", "main"]);
+    let applied = kendex(&home, &project, &["apply", "--yes", "--leave"]);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    project
+}
+
+#[allow(clippy::unwrap_used)]
+fn render_library(project: &Path, package: &str, verb: &str, mode: &str) -> Output {
+    let program = project
+        .join(".claude/skills")
+        .join(package)
+        .join("scripts/bot-instructions");
+    Hardened::package_script(
+        &program,
+        vec![verb.into(), "--output".into(), mode.into()],
+        project,
+        kendex_core::process::ScriptEnvironment::Installed,
+    )
+    .unwrap()
+    .run()
+    .unwrap()
+}
+
 #[test]
 #[allow(clippy::unwrap_used)]
 fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
-    const SUCCESSOR: &str = "github-repository-settings";
-    const PREDECESSOR: &str = "bot-instructions";
     for (mode, direct, owner, output) in [
         ("on", true, SUCCESSOR, "full"),
         ("off", true, SUCCESSOR, "local"),
+        ("", true, PREDECESSOR, "full"),
         ("off", false, PREDECESSOR, "full"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp).join("home");
-        let project = home.join("dev/app");
-        let catalog = project.join("catalog/skills");
         let sources = test_util::checkout_root().join("skills");
-        for name in [SUCCESSOR, PREDECESSOR] {
-            let from = sources.join(name);
-            let to = catalog.join(name);
-            write(
-                &to.join("SKILL.md"),
-                &fs::read_to_string(from.join("SKILL.md")).unwrap(),
-            );
-            for directory in ["scripts", "schemas"] {
-                copy_tree(&from.join(directory), &to.join(directory));
-            }
-        }
-        for name in ["reviewer", "review-gate", "consumer"] {
-            let requires = if name == "consumer" {
-                "dependencies:\n  required: [github-repository-settings]\n"
-            } else {
-                ""
-            };
-            write(
-                &catalog.join(name).join("SKILL.md"),
-                &format!("---\nname: {name}\ndescription: fixture\n{requires}---\nFixture.\n"),
-            );
-        }
-        let selected = if direct { SUCCESSOR } else { "consumer" };
-        write(
-            &project.join("kendex.toml"),
-            &format!(
-                "schema = 8\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\
-             [sources.cat]\npath = \"catalog\"\n[skills.bot-instructions]\nsource = \"cat\"\n\
-             [skills.{selected}]\nsource = \"cat\"\n[bot-instructions]\nschema = 1\n\
-             [bot-instructions.repo]\nname = \"Fixture\"\nsummary = \"Review file fixture.\"\n\
-             [bot-instructions.bots]\ncodex = true\ncopilot = true\n",
-            ),
-        );
-        write(
-            &project.join("kendex.settings.toml"),
-            &format!("[env]\nGITHUB_STANDARD_BOT_REVIEW = \"{mode}\"\n"),
-        );
-        write(
-            &project.join("AGENTS.md"),
-            "# Fixture\n\n## Code Review Rules\n\n## Project Notes\n\nKeep these notes.\n",
-        );
-        git(&project, &["init", "-q", "-b", "main"]);
-        let applied = kendex(&home, &project, &["apply", "--yes", "--leave"]);
-        assert!(
-            applied.status.success(),
-            "{}",
-            String::from_utf8_lossy(&applied.stderr)
-        );
+        let project = project_with_renderers(&home, &sources, mode, direct, true);
         let install = project.join(".claude/skills");
         for name in [SUCCESSOR, PREDECESSOR] {
             assert!(install.join(name).join("SKILL.md").is_file());
             assert!(!recorded(&project, name));
         }
-        let checker = install.join(owner).join("scripts/bot-instructions");
-        let run_library = |verb: &str| {
-            Hardened::package_script(
-                &checker,
-                vec![verb.into(), "--output".into(), output.into()],
-                &project,
-                kendex_core::process::ScriptEnvironment::Installed,
-            )
-            .unwrap()
-            .run()
-            .unwrap()
-        };
-        let adopted = run_library("adopt");
+        let adopted = render_library(&project, owner, "adopt", output);
         assert!(
             adopted.status.success(),
             "{}",
@@ -251,7 +279,7 @@ fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
             String::from_utf8_lossy(&ran.stderr)
         );
         assert_ne!(fs::read(project.join("AGENTS.md")).unwrap(), before);
-        let checked = run_library("check");
+        let checked = render_library(&project, owner, "check", output);
         assert!(
             checked.status.success(),
             "{}",
@@ -279,20 +307,20 @@ fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
         );
         let trusted_successor = sources.join(SUCCESSOR);
         let trusted_predecessor = sources.join(PREDECESSOR);
-        let verified = kendex(
-            &home,
-            &project,
-            &[
-                "verify",
-                "--scope",
-                "project",
-                "--json",
-                "--github-repository-settings-from",
-                trusted_successor.to_str().unwrap(),
-                "--bot-instructions-from",
-                trusted_predecessor.to_str().unwrap(),
-            ],
-        );
+        let mut args = vec![
+            "verify",
+            "--scope",
+            "project",
+            "--json",
+            "--github-repository-settings-from",
+            trusted_successor.to_str().unwrap(),
+            "--bot-instructions-from",
+            trusted_predecessor.to_str().unwrap(),
+        ];
+        if mode.is_empty() {
+            args.push(SUCCESSOR);
+        }
+        let verified = kendex(&home, &project, &args);
         assert!(
             verified.status.success(),
             "{}",
@@ -321,6 +349,77 @@ fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
         );
         assert!(!recorded(&project, SUCCESSOR));
         assert!(!recorded(&project, PREDECESSOR));
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn removal_uses_the_planned_predecessor_install_and_protects_local_pointers() {
+    for (mode, output, remove_both) in [
+        ("on", "full", false),
+        ("on", "full", true),
+        ("off", "local", false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rooted(&tmp).join("home");
+        let sources = test_util::checkout_root().join("skills");
+        let project = project_with_renderers(&home, &sources, mode, true, false);
+        let adopted = render_library(&project, SUCCESSOR, "adopt", output);
+        assert!(
+            adopted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&adopted.stderr)
+        );
+        let rendered = kendex(&home, &project, &["bot-instructions-render"]);
+        assert!(
+            rendered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rendered.stderr)
+        );
+        let agents = project.join("AGENTS.md");
+        let before = fs::read(&agents).unwrap();
+        let copilot = project.join(".github/copilot-instructions.md");
+        let doctrine = project.join(".github/instructions/code-review.md");
+        let full_files = if output == "full" {
+            Some([fs::read(&copilot).unwrap(), fs::read(&doctrine).unwrap()])
+        } else {
+            None
+        };
+        let mut args = vec!["remove", "--kind", "skill", "--leave", "--sweep", SUCCESSOR];
+        if remove_both {
+            args.push(PREDECESSOR);
+        }
+
+        let removed = kendex_command(&home, &project, &args)
+            .env("KENDEX_BOT_INSTRUCTIONS_INSTALLED", "off")
+            .env("KENDEX_BOT_INSTRUCTIONS_RECOVERY", "on")
+            .output()
+            .unwrap();
+
+        let skills = project.join(".claude/skills");
+        let diagnostics = String::from_utf8_lossy(&removed.stderr);
+        assert_eq!(removed.status.success(), output == "full", "{diagnostics}");
+        assert_eq!(skills.join(PREDECESSOR).is_dir(), !remove_both);
+        assert_eq!(skills.join(SUCCESSOR).is_dir(), output == "local");
+        if remove_both {
+            assert!(!copilot.exists());
+            assert!(!doctrine.exists());
+            let text = fs::read_to_string(&agents).unwrap();
+            let region = text
+                .strip_prefix("# Fixture\n\n## Code Review Rules\n")
+                .unwrap()
+                .strip_suffix("## Project Notes\n\nKeep these notes.\n")
+                .unwrap();
+            assert!(region.trim().is_empty());
+        } else {
+            assert_eq!(fs::read(&agents).unwrap(), before);
+            if let Some([copilot_before, doctrine_before]) = full_files {
+                assert_eq!(fs::read(&copilot).unwrap(), copilot_before);
+                assert_eq!(fs::read(&doctrine).unwrap(), doctrine_before);
+            } else {
+                assert!(diagnostics.contains("github-repository-settings: core-retire-failed="));
+            }
+        }
     }
 }
 

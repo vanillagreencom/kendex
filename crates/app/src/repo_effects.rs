@@ -240,9 +240,9 @@ impl std::fmt::Display for ExecuteError {
 pub fn execute(env: &Env, report: &EngineReport) -> Result<Vec<String>, ExecuteError> {
     let mut said = Vec::new();
     if let Err(error) = kendex_core::repo_effects::undo(
-        env,
         &report.plan.scope,
         &report.repo_effects_leaving,
+        &report.record,
         // The package's own two streams go out escaped, the way the
         // terminal escapes them. This is a departing third party's output
         // landing in a toast that carries no attribution, so a line of

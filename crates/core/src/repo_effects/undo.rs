@@ -5,8 +5,8 @@
 //! account — a second spelling of this would be a second answer to "was
 //! that repository disarmed".
 
-use crate::env::Env;
-use crate::model::Scope;
+use crate::lock::Lock;
+use crate::model::{ItemKind, Scope};
 use crate::process::{Hardened, ScriptEnvironment};
 
 use super::{
@@ -108,10 +108,12 @@ impl From<crate::error::CoreError> for UndoError {
 /// there is nothing armed to undo and the uninstaller — which exits 2
 /// outside a repository — is not run. Otherwise removing a package from a
 /// plain directory failed every time, over hooks it could never have had.
+/// The planned install record identifies packages that will still be present
+/// after the removal, including skills with no repository-effect declaration.
 pub fn undo(
-    env: &Env,
     scope: &Scope,
     leaving: &[DeclaredEffects],
+    planned: &Lock,
     spoke: &mut dyn FnMut(Spoken),
 ) -> std::result::Result<(), UndoError> {
     use crate::names::shown;
@@ -150,19 +152,23 @@ pub fn undo(
             )));
             continue;
         };
-        let predecessor_installed =
-            match crate::bot_instructions::standalone_predecessor(&declared.name) {
-                Some(previous) => Some(
-                    !leaving.iter().any(|package| package.name == previous)
-                        && crate::engine::installed_declaration(env, scope, previous)?.is_some(),
-                ),
-                None => None,
-            };
+        let predecessor =
+            crate::bot_instructions::standalone_predecessor(&declared.name).map(|previous| {
+                if planned
+                    .entries
+                    .values()
+                    .any(|entry| entry.kind == ItemKind::Skill && entry.name == previous)
+                {
+                    Predecessor::Installed
+                } else {
+                    Predecessor::Absent
+                }
+            });
         spoke(Spoken::Note(format!(
             "{name}: running {}",
             shown(uninstaller)
         )));
-        let report = run_uninstaller(scope, declared, uninstaller, predecessor_installed)?;
+        let report = run_uninstaller(scope, declared, uninstaller, predecessor)?;
         for line in report.stderr {
             spoke(Spoken::Stderr(line));
         }
@@ -194,20 +200,32 @@ pub fn undo(
     Ok(())
 }
 
+pub(super) enum Predecessor {
+    Absent,
+    Installed,
+    Recovering,
+}
+
 pub(super) fn run_uninstaller(
     scope: &Scope,
     declared: &DeclaredEffects,
     uninstaller: &str,
-    predecessor_installed: Option<bool>,
+    predecessor: Option<Predecessor>,
 ) -> crate::error::Result<crate::guard::GuardReport> {
-    let Some(installed) = predecessor_installed else {
+    let Some(predecessor) = predecessor else {
         return run_script(scope, &declared.root, uninstaller);
     };
     let (repo, program, argv) = resolve_script(scope, &declared.root, uninstaller)?;
     let script = Hardened::package_script(&program, argv, repo, ScriptEnvironment::Installed)?;
     // The package knows its markers. The host knows where installed skills land.
-    script_report(script.env(
-        "KENDEX_BOT_INSTRUCTIONS_INSTALLED",
-        if installed { "on" } else { "off" },
-    ))
+    let (installed, recovery) = match predecessor {
+        Predecessor::Absent => ("off", "off"),
+        Predecessor::Installed => ("on", "off"),
+        Predecessor::Recovering => ("on", "on"),
+    };
+    script_report(
+        script
+            .env("KENDEX_BOT_INSTRUCTIONS_INSTALLED", installed)
+            .env("KENDEX_BOT_INSTRUCTIONS_RECOVERY", recovery),
+    )
 }

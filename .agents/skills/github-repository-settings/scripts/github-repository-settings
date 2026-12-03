@@ -10,7 +10,7 @@ fail() {
 }
 
 effects() {
-  python3 -B - "$@" <<'PY_EFFECTS'
+  python3 -IB - "$@" <<'PY_EFFECTS'
 """Read repository state and retire outputs. Core alone changes arming."""
 
 import os
@@ -56,13 +56,11 @@ def armed(root, name):
     return True
 
 
-def retire(root, scripts):
+def retire(root, findings):
     # Keep marker discovery, ownership and region parsing in the shared library.
-    sys.path.insert(0, scripts)
-    from lib import marker, render, tree, validators_repo, writer
+    from lib import marker, render, writer
     from lib.errors import RenderError
 
-    findings = validators_repo.unconfigured_orphans(tree.Worktree(root), "retire")
     for finding in findings:
         path = finding.path
         if os.path.islink(os.path.join(root, path)):
@@ -112,30 +110,43 @@ def main():
             print("github-repository-settings: not-set-up=github-repository-settings", file=sys.stderr)
             print("Use Set up on the github-repository-settings package page before writing.", file=sys.stderr)
             return 2
+        sys.path.insert(0, scripts)
+        from lib import manifest, tree, validators_repo
         if operation == "adoption":
-            sys.path.insert(0, scripts)
-            from lib import manifest, tree, validators_repo
             work = tree.open_tree(root, args == ["true"])
             resolved = manifest.resolve(work)
-            skills = resolved.data.get("skills", {})
-            if not isinstance(skills, dict):
-                raise ValueError(f"{resolved.chosen}: [skills] must be a table")
-            if "github-repository-settings" in skills:
-                print("declared")
-            elif "bot-instructions" in resolved.data and validators_repo.has_full_output(work):
-                print("full")
+            if "bot-instructions" in resolved.data:
+                adopted = validators_repo.existing_mode(work) == "full"
+                if not adopted:
+                    for before in tree.recent_revisions(root):
+                        mode = validators_repo.existing_mode(before)
+                        if mode is not None:
+                            adopted = mode == "full"
+                            break
             else:
-                print("undeclared")
+                adopted = bool(validators_repo.unconfigured_orphans(work, resolved.chosen))
+            print("full" if adopted else "unadopted")
             return 0
-        # Both packages use the same marker. Preserve shared output as long
-        # as the predecessor is installed, including before setup.
+        work = tree.Worktree(root)
+        findings = validators_repo.unconfigured_orphans(work, "retire")
         if operation == "core-retire":
             installed = predecessor_installed(root, scripts)
-            if installed is not False:
-                reason = "bot-instructions" if installed else "predecessor-installation-unknown"
-                print(f"github-repository-settings: cleanup-preserved={reason}")
+            if installed is None and findings:
+                raise OSError("Could not confirm whether bot-instructions remains installed. "
+                              "Update kendex before removing this package. Use Set up on the "
+                              "package that should supply this repository's review files.")
+            if installed:
+                # A transfer rollback immediately rerenders with the predecessor.
+                # Preserve the marker that its renderer needs to take over.
+                recovery = os.environ.get("KENDEX_BOT_INSTRUCTIONS_RECOVERY") == "on"
+                if not recovery and any(path.endswith("SKILL.md#doctrine")
+                                        for path in validators_repo.review_pointers(work)):
+                    raise OSError("AGENTS.md still points to installed review doctrine. "
+                                  "Use Set up on bot-instructions to redirect the review region, "
+                                  "then remove github-repository-settings.")
+                print("github-repository-settings: cleanup-preserved=bot-instructions")
                 return 0
-        retire(root, scripts)
+        retire(root, findings)
         return 0
     except Exception as error:
         print(f"github-repository-settings: {operation}-failed={root}", file=sys.stderr)
@@ -159,9 +170,10 @@ The bot-instructions library owns render, preview and check semantics.
 Exit codes: 0 clean, 1 findings, 2 could not complete.
 When review mode is unset and an installed bot-instructions package stands
 beside this one, render, setup-install and check run its full output.
-Without the standalone package, a configured dependency keeps full output
-where existing full renders carry the marker. A configured direct install
-needs a mode. An unset mode with neither form reports not-adopted=unset.
+A trusted check in that case asks kendex to use a trusted standalone checker.
+Without the standalone package, an established full render keeps full mode.
+When no output has been adopted and the mode is unset, check reports
+not-adopted=unset. A configured render in that state needs a mode.
 A completed check --json emits a report even when it verifies zero whole files.
 EOF
 }
@@ -262,20 +274,24 @@ fi
 # A consumer that has not chosen a mode keeps the standalone package's full
 # output while that package stands beside this one. Its retirement (KEN-2362
 # proposal c28ea5bc) removes this route together with the package.
-standalone="$script_dir/../../bot-instructions/scripts/bot-instructions"
+package_dir="${spec:-${script_dir%/*}}"
+standalone="$package_dir/../bot-instructions"
 case "$verb:$review" in
   *:off) mode=(--output local) ;;
   *:on) mode=(--output full) ;;
   render:|setup-install:|check:)
-    if [ -z "$spec" ] && [ -x "$standalone" ]; then
-      library=$standalone
+    if [ -f "$standalone/SKILL.md" ] && [ -x "$standalone/scripts/bot-instructions" ]; then
+      if [ -n "$spec" ]; then
+        fail legacy-checker-required bot-instructions 'Supply a trusted standalone checker for the installed sibling.'
+      fi
+      library="$standalone/scripts/bot-instructions"
       mode=()
     else
       adoption="$(effects adoption "$repo" "$script_dir" "$staged")" || exit 2
       case "$adoption" in
         full) mode=(--output full) ;;
         *)
-          if [ "$verb:$adoption" = check:undeclared ]; then
+          if [ "$verb:$adoption" = check:unadopted ]; then
             printf '%s\n' 'github-repository-settings: not-adopted=unset' \
               'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
             exit 0

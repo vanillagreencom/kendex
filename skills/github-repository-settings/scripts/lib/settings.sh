@@ -58,13 +58,16 @@ rg_settings_git_sources() { # DIR REPO index|committed: snapshots for rg_setting
   for file in .kendex/settings.toml kendex.settings.toml; do
     case "$file" in .kendex/*) snapshot=$nested ;; *) snapshot=$root ;; esac
     if [ "$source" = committed ]; then
-      ref="$head:$file"
-      entries="$(git -C "$repo" ls-tree --full-tree "$head" -- "$file")" || return 1
-    elif ! entries="$(git -C "$repo" ls-files --stage -- ":(top)$file")"; then
+      ref="$head:./$file"
+      if ! entries="$(git -C "$repo" ls-tree "$head" -- "$file")"; then
+        rg_message error settings-index "$file" 'Could not read the committed settings entry.' >&2
+        return 1
+      fi
+    elif ! entries="$(git -C "$repo" ls-files --stage -- "$file")"; then
       rg_message error settings-index "$file" 'Could not read the settings index entry.' >&2
       return 1
     else
-      ref=":$file"
+      ref=":./$file"
     fi
     if [ -n "$entries" ]; then
       # Git records a tracked symlink's target path as its blob, not TOML.

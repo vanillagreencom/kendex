@@ -347,12 +347,43 @@ fn trusted_verification_compares_whole_bot_files_without_running_installed_code(
 #[test]
 #[allow(clippy::unwrap_used)]
 fn trusted_successor_verifies_its_committed_mode_without_running_installed_code() {
-    for (mode, other_mode, tampered) in [
-        ("on", "off", ".github/copilot-instructions.md"),
-        ("off", "on", "AGENTS.md"),
+    for (mode, other_mode, standalone_sibling, tampered) in [
+        ("on", "off", false, ".github/copilot-instructions.md"),
+        ("off", "on", false, "AGENTS.md"),
+        ("", "off", false, ".github/copilot-instructions.md"),
+        ("", "off", true, ".github/copilot-instructions.md"),
     ] {
         let fixture = enabled_fixture_at(false, HarnessId::Claude, CLAUDE_PACKAGE);
         let root = &fixture.root;
+        let sibling = root.join(".claude/skills/bot-instructions");
+        let mut launchers = vec![
+            root.join(CLAUDE_PACKAGE)
+                .join("scripts/github-repository-settings"),
+            root.join(CLAUDE_PACKAGE).join("scripts/bot-instructions"),
+        ];
+        if standalone_sibling {
+            copy_tree(
+                &test_util::checkout_root().join("skills/bot-instructions"),
+                &sibling,
+            );
+            record_named_install(
+                &fixture.env,
+                root,
+                HarnessId::Claude,
+                "bot-instructions",
+                sibling.clone(),
+            );
+            launchers.push(sibling.join("scripts/bot-instructions"));
+        } else if mode.is_empty() {
+            record_install_for(
+                &fixture.env,
+                root,
+                HarnessId::Claude,
+                PACKAGE,
+                root.join(CLAUDE_PACKAGE),
+                required_by(HarnessId::Claude),
+            );
+        }
         let settings = root.join("kendex.settings.toml");
         let setting = |mode| format!("[env]\nGITHUB_STANDARD_BOT_REVIEW = \"{mode}\"\n");
         fs::write(&settings, setting(mode)).unwrap();
@@ -361,9 +392,9 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
         commit_fixture(root);
         fs::write(&settings, setting(other_mode)).unwrap();
 
-        for program in ["github-repository-settings", "bot-instructions"] {
+        for program in launchers {
             fs::write(
-                root.join(CLAUDE_PACKAGE).join("scripts").join(program),
+                program,
                 format!(
                     "#!/bin/sh\ntouch '{}/judged-code-ran'\nexit 1\n",
                     root.display()
@@ -372,13 +403,25 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
             .unwrap();
         }
         let trusted = test_util::checkout_root().join("skills/github-repository-settings");
-        let verify =
-            || bot_instructions::verify_selected(&fixture.env, &fixture.scope, None, &trusted);
+        let standalone = test_util::checkout_root().join("skills/bot-instructions");
+        let verify = || {
+            bot_instructions::verify_selected(
+                &fixture.env,
+                &fixture.scope,
+                standalone_sibling.then_some(standalone.as_path()),
+                &trusted,
+            )
+        };
         let index = fs::read(root.join(".git/index")).unwrap();
 
         let verified = verify().unwrap().unwrap();
-        assert_eq!(verified.package, PACKAGE);
-        if mode == "on" {
+        let checked = if standalone_sibling {
+            "bot-instructions"
+        } else {
+            PACKAGE
+        };
+        assert_eq!(verified.package, checked);
+        if mode != "off" {
             assert!(verified.positions.iter().any(|position| {
                 position.path == root.join(tampered)
                     && position.owns == kendex_core::engine::Owns::File
@@ -395,7 +438,7 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
 
         let file = root.join(tampered);
         let text = fs::read_to_string(&file).unwrap();
-        let altered = if mode == "on" {
+        let altered = if mode != "off" {
             format!("{text}\nEdited instruction.\n")
         } else {
             text.replace(
@@ -407,7 +450,7 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
         fs::write(&file, &altered).unwrap();
         assert!(matches!(
             verify(),
-            Err(kendex_core::error::CoreError::Guard { check, .. }) if check == PACKAGE
+            Err(kendex_core::error::CoreError::Guard { check, .. }) if check == checked
         ));
         assert_eq!(fs::read_to_string(file).unwrap(), altered);
         assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
@@ -417,6 +460,23 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
                 .unwrap()
                 .unwrap();
         assert!(!kendex_core::repo_effects::armed_here(&fixture.scope, &declared).unwrap());
+        if standalone_sibling {
+            fs::write(root.join(tampered), &text).unwrap();
+            assert!(matches!(
+                bot_instructions::verify_selected(&fixture.env, &fixture.scope, None, &trusted),
+                Err(kendex_core::error::CoreError::Guard { check, .. }) if check == PACKAGE
+            ));
+            let lock_path = kendex_core::lock::lock_path(&fixture.env, &fixture.scope);
+            let mut lock = kendex_core::lock::load(&lock_path).unwrap();
+            lock.entries
+                .retain(|_, entry| entry.name != "bot-instructions");
+            kendex_core::lock::save(&lock_path, &lock).unwrap();
+            assert!(matches!(
+                verify(),
+                Err(kendex_core::error::CoreError::Guard { check, .. }) if check == PACKAGE
+            ));
+            assert!(!root.join("judged-code-ran").exists());
+        }
     }
 }
 
@@ -1084,7 +1144,10 @@ fn removing_the_successor_preserves_output_with_a_predecessor_in_another_harness
             kendex_core::engine::installed_declaration(&fixture.env, &fixture.scope, PACKAGE)
                 .unwrap()
                 .unwrap();
-        kendex_core::repo_effects::undo(&fixture.env, &fixture.scope, &[declared], &mut |_| {})
+        let planned =
+            kendex_core::lock::load(&kendex_core::lock::lock_path(&fixture.env, &fixture.scope))
+                .unwrap();
+        kendex_core::repo_effects::undo(&fixture.scope, &[declared], &planned, &mut |_| {})
             .unwrap();
         for (path, before) in files {
             assert_eq!(fs::read(&path).unwrap(), before, "{}", path.display());
@@ -1108,9 +1171,9 @@ fn removal_revokes_automatic_rendering_before_a_declined_reinstall() {
     let mut said = Vec::new();
 
     kendex_core::repo_effects::undo(
-        &fixture.env,
         &fixture.scope,
         std::slice::from_ref(&declared),
+        &Lock::default(),
         &mut |line| said.push(line.into_line()),
     )
     .expect("removal retires the effect");

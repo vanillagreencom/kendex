@@ -85,17 +85,29 @@ def _marked_region(tree):
         marker.owns("AGENTS.md", body) for body in render.section_bodies(text))
 
 
-def has_full_output(tree):
-    """Recognize a legacy full render after its package dependency leaves."""
-    if _marked_files(tree, ()):
-        return True
+def review_pointers(tree):
+    """Paths named by directives in marked regions, including duplicate headings."""
     text = tree.read("AGENTS.md")
-    body = render.region_of(text) if text is not None else None
-    if not marker.owns("AGENTS.md", body):
-        return False
+    if text is None:
+        return
     prefix, suffix = AGENTS_DIRECTIVE.split("{path}")
-    return any(line.startswith(f"{prefix}{CODE_REVIEW_TREE}/") and line.endswith(f".md{suffix}")
-               for line in body.splitlines())
+    for body in render.section_bodies(text):
+        if marker.owns("AGENTS.md", body):
+            for line in body.splitlines():
+                if line.startswith(prefix) and line.endswith(suffix):
+                    yield line[len(prefix):-len(suffix)]
+
+
+def existing_mode(tree):
+    """Recognize an established render. Local mode leaves old whole files."""
+    pointers = tuple(review_pointers(tree))
+    if any(path.startswith(f"{CODE_REVIEW_TREE}/") and path.endswith(".md") for path in pointers):
+        return "full"
+    if any(path.endswith("SKILL.md#doctrine") for path in pointers):
+        return "local"
+    if _marked_files(tree, ()):
+        return "full"
+    return None
 
 
 def orphan_files(ctx):

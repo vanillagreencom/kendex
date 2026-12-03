@@ -73,9 +73,9 @@ Render and check review files using the shared doctrine below and the repository
 - Armed `adopt` takes unmanaged content over and reports divergence. Run `render` after it.
 - `retire` removes the shared library's marked review files and the owned region body. It keeps the region's heading and surroundings.
 - Core runs the separate declared `setup-retire` operation for package removal and for failed-install cleanup.
-  - While bot-instructions remains installed, that cleanup keeps every shared-marker output. Core can recover an armed predecessor by rendering its current inputs.
-  - Otherwise it removes only the shared library's marked outputs and region, partial writes made before arming included.
-  - The recovery render regenerates the old owner's full output from current inputs. It does not keep earlier edits to marked content.
+  - If bot-instructions remains installed, keep the shared marked outputs. If the review region still points to installed doctrine, use Set up on bot-instructions to redirect it before removing this package.
+  - If an older kendex cannot confirm whether bot-instructions remains and marked output still exists, update kendex and use Set up on the package that should own review files before retrying.
+  - If no predecessor remains, cleanup removes the marked outputs and region, including partial writes made before arming. During a failed transfer, core can keep the markers and re-render through an armed predecessor using current inputs.
 - A direct `retire` does not change the arming record.
 
 ## Read when

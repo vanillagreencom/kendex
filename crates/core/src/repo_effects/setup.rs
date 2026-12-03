@@ -37,6 +37,7 @@ use specta::Type;
 use crate::model::Scope;
 
 use super::DeclaredEffects;
+use super::undo::Predecessor;
 
 /// The operation that failed while moving a configuration effect's licence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +105,9 @@ pub fn apply(
         // arm keeps no pre-image. The packages own their file grammar, so
         // their declared uninstaller and installer are the compensation.
         if step != TransferStep::Retire {
-            if let Err(error) = checked_uninstaller(scope, declared, cleanup, Some(true)) {
+            if let Err(error) =
+                checked_uninstaller(scope, declared, cleanup, Some(Predecessor::Recovering))
+            {
                 recovery.push(error.to_string());
             }
             if let Err(error) = super::armed::disarm(&selected_dir, &declared.name) {
@@ -143,9 +146,9 @@ fn checked_uninstaller(
     scope: &Scope,
     declared: &DeclaredEffects,
     script: &str,
-    predecessor_installed: Option<bool>,
+    predecessor: Option<Predecessor>,
 ) -> Result<crate::guard::GuardReport, super::ArmError> {
-    let report = super::undo::run_uninstaller(scope, declared, script, predecessor_installed)?;
+    let report = super::undo::run_uninstaller(scope, declared, script, predecessor)?;
     if report.code != 0 {
         return Err(super::ArmError::Failed {
             name: declared.name.clone(),

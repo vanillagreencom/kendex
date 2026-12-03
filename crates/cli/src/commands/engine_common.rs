@@ -517,7 +517,7 @@ pub(super) fn write_report(
     if report.plan.is_empty() {
         return Ok(0);
     }
-    super::repo_effects::undo(env, report)?;
+    super::repo_effects::undo(report)?;
     // The wait covers the write and nothing after it: the offer asks a
     // question, and a spinner still ticking under it would draw over the
     // answer.

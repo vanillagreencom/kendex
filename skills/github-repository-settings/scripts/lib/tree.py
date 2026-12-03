@@ -94,7 +94,7 @@ class Index:
     def read(self, rel):
         self._ensure_repo()
         done = subprocess.run(
-            ["git", "-C", self.root, "cat-file", "blob", f":{rel}"],
+            ["git", "-C", self.root, "cat-file", "blob", f":./{rel}"],
             capture_output=True, check=False,
         )
         if done.returncode != 0:
@@ -127,6 +127,34 @@ class Index:
         if self._paths is None:
             self._paths = _git(self.root, ["ls-files", "-z"])
         return self._paths
+
+
+class Revision:
+    """Committed blobs at the project prefix, for prior render evidence."""
+
+    def __init__(self, root, commit):
+        self.root = root
+        self.commit = commit
+        self.paths = set(_git(root, ["ls-tree", "-rz", "--name-only", commit]))
+
+    def read(self, rel):
+        if rel not in self.paths:
+            return None
+        contents = _run(self.root, ["cat-file", "blob", f"{self.commit}:./{rel}"]).stdout
+        return fsutil.decode_text(contents, rel)
+
+    def walk(self, prefix):
+        return [p for p in self.paths if p.startswith(prefix + "/")]
+
+
+def recent_revisions(root):
+    # HEAD is the baseline for a staged or uncommitted change. Its parent
+    # covers a verifier's detached checkout where the candidate is HEAD.
+    for ref in ("HEAD", "HEAD^1"):
+        result = _run(root, ["rev-parse", "--quiet", "--verify", ref], optional_ref=True)
+        if result.returncode:
+            return
+        yield Revision(root, result.stdout.decode("ascii").strip())
 
 
 def _subdirs(tracked, rel):
@@ -166,7 +194,7 @@ def _subdirs(tracked, rel):
     return sorted(out)
 
 
-def _run(root, args):
+def _run(root, args, *, optional_ref=False):
     """Run git, or raise. A nonzero exit is never an empty answer.
 
     Returning `[]` when git could not answer is indistinguishable from a repo
@@ -174,9 +202,13 @@ def _run(root, args):
     case then silently absorbs the first.
     """
     try:
-        done = subprocess.run(["git", "-C", root] + args, capture_output=True, check=False)
+        env = dict(os.environ, LC_ALL="C") if optional_ref else None
+        done = subprocess.run(["git", "-C", root] + args, capture_output=True, check=False, env=env)
     except OSError as exc:
         raise SourceUnavailable(f"git {' '.join(args)}", f"cannot run git ({exc.strerror})") from exc
+    if optional_ref and (done.returncode == 1 or
+                         b"not a git repository (or any " in done.stderr):
+        return done
     if done.returncode != 0:
         detail = done.stderr.decode("utf-8", "replace").strip().split("\n")[0] or "no diagnostic"
         raise SourceUnavailable(f"git {' '.join(args)}", f"exited {done.returncode}: {detail}")

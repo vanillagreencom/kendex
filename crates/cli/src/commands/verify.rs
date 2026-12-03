@@ -62,7 +62,7 @@ pub struct Output {
     /// Run this trusted bot-instructions package's checker once to compare whole bot files. DIR must be outside the checked project. The installed package supplies doctrine data only; no installed checker runs under this licence
     #[arg(long, value_name = "DIR")]
     pub bot_instructions_from: Option<PathBuf>,
-    /// Run this trusted github-repository-settings package's checker once to compare review files when it owns them. DIR must be outside the checked project. The installed package supplies doctrine data only
+    /// Run this trusted github-repository-settings checker against the installed doctrine and committed review mode. DIR must be outside the checked project. Also supply --bot-instructions-from when the successor uses its installed standalone sibling
     #[arg(long, value_name = "DIR")]
     pub github_repository_settings_from: Option<PathBuf>,
 }
@@ -488,10 +488,7 @@ fn bot_instruction_rows(
     tally: &mut Tally,
     style: &Style,
 ) {
-    let standalone = output
-        .bot_instructions_from
-        .as_deref()
-        .filter(|_| named("bot-instructions"));
+    let standalone = output.bot_instructions_from.as_deref();
     let successor = output
         .github_repository_settings_from
         .as_deref()
@@ -499,13 +496,14 @@ fn bot_instruction_rows(
     use kendex_core::bot_instructions::{Verified, verify, verify_selected};
     let verified = match (standalone, successor) {
         (_, Some(successor)) => verify_selected(env, scope, standalone, successor),
-        (Some(standalone), None) => verify(env, scope, standalone).map(|result| {
-            result.map(|positions| Verified {
-                package: "bot-instructions".to_owned(),
-                positions,
-            })
-        }),
-        (None, None) => return,
+        (Some(standalone), None) if named("bot-instructions") => verify(env, scope, standalone)
+            .map(|result| {
+                result.map(|positions| Verified {
+                    package: "bot-instructions".to_owned(),
+                    positions,
+                })
+            }),
+        (Some(_) | None, None) => return,
     };
     let (package, positions, problem) = match verified {
         Ok(Some(Verified { package, positions })) => (package, positions, None),
