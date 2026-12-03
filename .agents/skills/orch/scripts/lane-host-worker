@@ -19,10 +19,25 @@ import time
 
 TASK_LIMIT = 1024 * 1024
 TASK_START_WAIT = 10
+STARTUP_REPLY_LIMIT = 8192
+RUNTIME_REFUSALS = {
+    "confinement-unavailable", "exec-failed", "group-live", "group-shared", "group-unmade",
+    "group-unread", "io-failed", "json-invalid", "process-failed", "record-shape",
+    "worker-checkout-path", "worker-image-path", "worker-record-path", "worker-view-arguments",
+}
 
 
 class Refusal(Exception):
     """A keyed refusal with no tool output or credential values."""
+
+    def __init__(self, key, cause=None, *, exit_code=None):
+        self.key = key
+        self.cause = cause if isinstance(cause, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", cause) else None
+        detail = f" cause={self.cause}" if self.cause else f" exit={exit_code}" if exit_code is not None else ""
+        super().__init__(key + detail)
+
+    def reply(self):
+        return {"key": self.key, "cause": self.cause}
 
 
 def metadata(path):
@@ -55,10 +70,31 @@ def run(program, args, cwd, lease, failure):
                                 pass_fds=(lease,), stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise Refusal(f"{failure} cause={type(error).__name__}") from None
-    if answer.returncode:
-        raise Refusal(f"{failure} exit={answer.returncode}")
-    return answer.stdout
+        raise Refusal(failure, type(error).__name__) from None
+    return answer
+
+
+def runtime_reply(output):
+    try:
+        reply = json.loads(output)
+    except ValueError:
+        return {}
+    if isinstance(reply, dict) and reply.get("protocol") == "agent-runtime-v1":
+        return reply
+    return {}
+
+
+def runtime_refusal(reply, fallback):
+    refusal = reply.get("refusal")
+    if reply.get("ok") is False and isinstance(refusal, dict):
+        key = refusal.get("key")
+        if isinstance(key, str) and key in RUNTIME_REFUSALS:
+            try:
+                cause = dict(refusal.get("fields", [])).get("cause")
+            except (TypeError, ValueError):
+                cause = None
+            return Refusal(key, cause)
+    return Refusal(fallback)
 
 
 class Assignment:
@@ -123,19 +159,37 @@ class Assignment:
             finally:
                 staged.unlink(missing_ok=True)
 
-    def checkout_exists(self):
+    def checkout_exists(self, *, private=True):
         entry = metadata(self.checkout)
         if entry is None:
             return False
         if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid
-                or stat.S_IMODE(entry.st_mode) != 0o700):
+                or private and stat.S_IMODE(entry.st_mode) != 0o700):
             raise Refusal("checkout-untrusted")
         return True
 
-    def discard_checkout(self):
-        if self.checkout_exists():
-            shutil.rmtree(self.checkout)
-            os.fsync(self.root_fd)
+    def allow_directory_removal(self, name, parent_fd):
+        entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(entry.st_mode):
+            return
+        if entry.st_uid != self.uid:
+            raise Refusal("checkout-untrusted")
+        if entry.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+            os.chmod(name, stat.S_IMODE(entry.st_mode) | stat.S_IRWXU,
+                     dir_fd=parent_fd, follow_symlinks=False)
+
+    def discard_checkout(self, *, stopped=False):
+        if not self.checkout_exists(private=not stopped):
+            return
+        if stopped:
+            # The recorded group has ended. Restore traversal only on owned
+            # directories, relative to open parents. Links are only unlinked.
+            self.allow_directory_removal(self.checkout.name, self.root_fd)
+            for _, directories, _, parent_fd in os.fwalk(self.checkout.name, dir_fd=self.root_fd):
+                for name in directories:
+                    self.allow_directory_removal(name, parent_fd)
+        shutil.rmtree(self.checkout)
+        os.fsync(self.root_fd)
 
     def create(self, phase):
         if phase == "prepared":
@@ -154,27 +208,26 @@ class Assignment:
             raise Refusal("assignment-process-unexpected")
         self.discard_checkout()
         self.checkout.mkdir(mode=0o700)
-        run(self.git, ["init", "--quiet", "--template=", "--", self.checkout], self.root, self.root_fd,
-            "bootstrap-init-failed")
-        run(self.git, ["remote", "add", "origin", f"https://github.com/{self.repo}.git"],
-            self.checkout, self.root_fd, "bootstrap-origin-failed")
+        for cwd, key, words in (
+            (self.root, "bootstrap-init-failed", ["init", "--quiet", "--template=", "--", self.checkout]),
+            (self.checkout, "bootstrap-origin-failed", ["remote", "add", "origin", f"https://github.com/{self.repo}.git"]),
+        ):
+            answer = run(self.git, words, cwd, self.root_fd, key)
+            if answer.returncode:
+                raise Refusal(key, exit_code=answer.returncode)
         self.write_phase("prepared")
         return "prepared"
 
     def process_result(self, verb):
         failure = f"process-{verb}-unconfirmed"
         self.private_file(self.process)
-        output = run(self.runtime, ["process", verb, "--file", self.process],
+        answer = run(self.runtime, ["process", verb, "--file", self.process],
                      self.root, self.root_fd, failure)
-        try:
-            reply = json.loads(output)
-            if reply["protocol"] == "agent-runtime-v1" and reply["ok"] is True:
-                result = reply["result"]
-                if isinstance(result, dict):
-                    return result
-        except (KeyError, TypeError, ValueError):
-            pass
-        raise Refusal(failure)
+        reply = runtime_reply(answer.stdout)
+        result = reply.get("result")
+        if not answer.returncode and reply.get("ok") is True and isinstance(result, dict):
+            return result
+        raise runtime_refusal(reply, failure)
 
     def status(self, phase):
         if phase == "task-succeeded":
@@ -187,12 +240,13 @@ class Assignment:
             if phase == "task":
                 raise Refusal("task-start-unconfirmed")
             return "prepared" if self.checkout_exists() else "checkout-missing"
-        reading = self.process_result("group").get("reading")
+        result = self.process_result("group")
+        reading = result.get("reading")
         if reading == "live":
             return "running"
         if reading == "gone":
             return "stopped"
-        raise Refusal("process-group-unconfirmed")
+        raise Refusal("process-group-unconfirmed", result.get("cause") if reading == "unreadable" else None)
 
     def workload(self, bwrap, image, command):
         if not self.checkout_exists():
@@ -238,29 +292,54 @@ class Assignment:
             incoming.rename(stage)
         self.write_phase("task")
         argv = self.workload(args.bwrap, args.image, [args.task_program, "/workspace/task"])
+        with tempfile.TemporaryFile(dir=self.root) as refusal:
+            self.start_task(argv, refusal.fileno())
+            deadline = time.monotonic() + TASK_START_WAIT
+            while not self.private_file(self.process):
+                failure = os.pread(refusal.fileno(), STARTUP_REPLY_LIMIT, 0)
+                if failure:
+                    reply = json.loads(failure)
+                    raise Refusal(reply["key"], reply["cause"])
+                if time.monotonic() >= deadline:
+                    raise Refusal("task-start-unconfirmed")
+                time.sleep(0.02)
+        return self.status("task")
+
+    def start_task(self, argv, refusal_fd):
         # The supervisor remains Bubblewrap's parent after this request
         # returns. Only agent-runtime records and stops the workload group.
-        supervisor = os.fork()
-        if supervisor == 0:
+        if os.fork():
+            return
+        try:
+            exit_code = self.supervise_task(argv, refusal_fd)
+            os.close(refusal_fd)
+            self.record_task_exit(exit_code)
+        finally:
+            os._exit(0)
+
+    def supervise_task(self, argv, refusal_fd):
+        try:
             try:
                 os.setsid()
                 with open(os.devnull, "r+b") as null:
                     for fd in (0, 1, 2):
                         os.dup2(null.fileno(), fd)
-                child = subprocess.Popen(argv, cwd=self.root, env=installed_environment(),
+                child = subprocess.Popen(argv, cwd=self.root, env=installed_environment(), stdout=subprocess.PIPE,
                                          pass_fds=(self.root_fd,))
-                os.close(self.root_fd)
-                self.record_task_exit(child.wait())
             finally:
-                os._exit(0)
-        deadline = time.monotonic() + TASK_START_WAIT
-        while not self.private_file(self.process):
-            if os.waitpid(supervisor, os.WNOHANG)[0]:
-                raise Refusal("task-start-failed")
-            if time.monotonic() >= deadline:
-                raise Refusal("task-start-unconfirmed")
-            time.sleep(0.02)
-        return self.status("task")
+                os.close(self.root_fd)
+        except OSError as error:
+            failure = Refusal("task-start-failed", type(error).__name__)
+            os.pwrite(refusal_fd, json.dumps(failure.reply()).encode(), 0)
+            return 1
+        with child, child.stdout as output, open(os.devnull, "wb") as discard:
+            startup = output.read(STARTUP_REPLY_LIMIT)
+            shutil.copyfileobj(output, discard)
+        if not self.private_file(self.process):
+            failure = runtime_refusal(runtime_reply(startup), "task-start-failed")
+            os.pwrite(refusal_fd, json.dumps(failure.reply()).encode(), 0)
+            return child.returncode or 1
+        return child.returncode
 
     def record_task_exit(self, exit_code):
         self.root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -302,7 +381,8 @@ class Assignment:
         result = self.process_result("stop")
         stopped = result.get("stop")
         if not isinstance(stopped, dict) or stopped.get("outcome") not in ("stopped", "already-gone"):
-            raise Refusal("process-stop-unconfirmed")
+            cause = stopped.get("cause") or stopped.get("outcome") if isinstance(stopped, dict) else None
+            raise Refusal("process-stop-unconfirmed", cause)
         self.write_phase("stopped")
         return "stopped"
 
@@ -314,7 +394,7 @@ class Assignment:
             # Only this durable transition permits finishing a release
             # after the process record has been removed.
             self.write_phase("closing")
-        self.discard_checkout()
+        self.discard_checkout(stopped=True)
         self.process.unlink(missing_ok=True)
         self.record.unlink()
         os.fsync(self.root_fd)
@@ -369,16 +449,32 @@ def main():
     words = sys.argv[1:]
     boundary = words.index("--") if "--" in words else len(words)
     args = parser.parse_args(words[:boundary])
-    command = words[boundary + 1:]
+    try:
+        operate(args, words[boundary + 1:], boundary != len(words))
+    except OSError as error:
+        report_refusal(args, Refusal("operation-failed", type(error).__name__))
+    except Refusal as error:
+        report_refusal(args, error)
+
+
+def report_refusal(args, error):
+    if args.verb.startswith("task-"):
+        print(json.dumps({"protocol": "worker-task-v1", "refusal": error.reply()}))
+    else:
+        print(f"lane-host-worker: {error}", file=sys.stderr)
+    sys.exit(1)
+
+
+def operate(args, command, has_boundary):
     if args.verb == "exec":
         if not command or args.bwrap is None or args.image is None:
             raise Refusal("worker-exec-arguments")
     elif args.verb == "task-launch":
-        if (boundary != len(words) or args.bwrap is None or args.image is None
+        if (has_boundary or args.bwrap is None or args.image is None
                 or args.task_program is None or not args.task_program.is_absolute()
                 or ".." in args.task_program.parts):
             raise Refusal("worker-task-arguments")
-    elif boundary != len(words) or args.bwrap is not None or args.image is not None:
+    elif has_boundary or args.bwrap is not None or args.image is not None:
         raise Refusal("worker-exec-arguments")
     if args.task_program is not None and args.verb != "task-launch":
         raise Refusal("worker-task-arguments")
@@ -440,11 +536,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Refusal as error:
-        print(f"lane-host-worker: {error}", file=sys.stderr)
-        sys.exit(1)
-    except OSError as error:
-        print(f"lane-host-worker: operation-failed cause={type(error).__name__}", file=sys.stderr)
-        sys.exit(1)
+    main()

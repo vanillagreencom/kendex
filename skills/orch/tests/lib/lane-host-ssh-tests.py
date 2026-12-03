@@ -4509,12 +4509,33 @@ exec {shlex.quote(self.env["REAL_GIT"])} "$@"
         child = self.worker_process(first)
         other_child = self.worker_process(sibling)
         self.assertEqual(self.worker_answer("status")["state"], "running")
+        process = Path(first["process"])
+        recorded = process.read_bytes()
+        try:
+            process.write_text("invalid process record fixture")
+            malformed = self.worker_call("status")
+            self.assertEqual(malformed.returncode, 1)
+            self.assertIn(b"record-shape", malformed.stderr)
+            self.assertNotIn(b"invalid process record fixture", malformed.stderr)
+        finally:
+            process.write_bytes(recorded)
         shutil.rmtree(first["checkout"])
         bad_runtime = self.bin / "bad-runtime"
-        self.executable(bad_runtime, "#!/bin/sh\nprintf '{}\\n'\n")
+        self.executable(bad_runtime, """#!/bin/sh
+case $2 in
+  group) echo '{"protocol":"agent-runtime-v1","ok":true,"result":{"reading":"unreadable","cause":"stat-read"}}';;
+  stop) echo '{"protocol":"agent-runtime-v1","ok":true,"result":{"stop":{"outcome":"unreadable","cause":"proc-unreadable"}}}';;
+esac
+echo 'fixture raw diagnostic' >&2
+""")
+        status = self.worker_call("status", runtime=bad_runtime)
+        self.assertEqual(status.returncode, 1)
+        self.assertIn(b"process-group-unconfirmed cause=stat-read", status.stderr)
+        self.assertNotIn(b"fixture raw diagnostic", status.stderr)
         refused = self.worker_call("close", runtime=bad_runtime)
         self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertEqual(recorded_cause(refused.stderr).split()[1], b"process-stop-unconfirmed")
+        self.assertIn(b"process-stop-unconfirmed cause=proc-unreadable", refused.stderr)
+        self.assertNotIn(b"fixture raw diagnostic", refused.stderr)
         self.assertEqual(self.worker_answer("status")["state"], "stopping")
         self.assertTrue(Path(first["process"]).exists())
         self.assertIsNone(child.poll())
@@ -4655,6 +4676,41 @@ echo git-hook >> passed
         self.assertTrue(select.select([child.stdout], [], [], 10)[0], "worker descendant retained stdout")
         self.assertEqual(child.stdout.read(1), b"")
         self.assertTrue(visible.exists())
+
+    def test_worker_close_recovers_only_its_stopped_checkout_permissions(self):
+        tools = {name: shutil.which(name) for name in ("bwrap", "ldd", "readlink", "chmod")}
+        if sys.platform != "linux" or not all(tools.values()):
+            self.skipTest("worker checkout mode proof needs Linux, Bubblewrap, ldd, readlink and chmod")
+        image = self.worker_image(extra=(Path(tools["chmod"]),))
+        assignment = self.worker_answer("create")
+        sibling = self.worker_answer("create", item="TEST-2", assignment="second")
+        checkout = Path(assignment["checkout"])
+        restricted = checkout / "restricted"
+        restricted.mkdir()
+        (restricted / "owned").write_text("assignment fixture")
+        outside = Path(sibling["checkout"]) / "unchanged"
+        outside.mkdir()
+        (outside / "fixture").write_text("sibling fixture")
+        outside.chmod(0o555)
+        self.addCleanup(outside.chmod, 0o700)
+        (restricted / "outside").symlink_to(outside, target_is_directory=True)
+        called = self.worker_command("exec", image=image, bwrap=Path(tools["bwrap"]).resolve())
+        changed = subprocess.run([*called, "--", "/bin/sh", "-ec",
+                                  "/bin/chmod 555 restricted; /bin/chmod 755 /workspace"],
+                                 env=self.env, cwd=self.root, capture_output=True, timeout=15)
+        if changed.stderr.startswith(b"bwrap: Creating new namespace failed: Operation not permitted"):
+            self.skipTest(changed.stderr.decode().strip())
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertEqual((checkout.stat().st_mode & 0o777, restricted.stat().st_mode & 0o777), (0o755, 0o555))
+        bad_runtime = self.bin / "bad-runtime"
+        self.executable(bad_runtime, "#!/bin/sh\nexit 1\n")
+        refused = self.worker_call("close", runtime=bad_runtime)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertEqual((checkout.stat().st_mode & 0o777, restricted.stat().st_mode & 0o777), (0o755, 0o555))
+        self.assertEqual(self.worker_answer("close")["state"], "closed")
+        self.assertFalse(checkout.exists())
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o555)
+        self.assertEqual((outside / "fixture").read_text(), "sibling fixture")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -24,6 +25,25 @@ SERVER_ENDED = {"server-gone", "server-replaced"}
 # owner's screen, so it keeps the ones its caller holds.
 DESKTOP_DISPLAY = ("WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")
 WORKER_PROVIDER = SKILLS / "orch/scripts/lane-host-ssh"
+WORKER_PROCESS_STATES = {"running", "stopped", "failed"}
+WORKER_LAUNCH_STATES = WORKER_PROCESS_STATES | {"preparing", "prepared"}
+WORKER_CANCEL_STATES = WORKER_LAUNCH_STATES | {"stopping", "closing", "absent"}
+
+
+def worker_refusal(answer, action):
+    if answer.stderr.startswith("lane-host-ssh: worker-mode-disabled "):
+        return Refusal("worker-mode-disabled")
+    try:
+        reply = json.loads(answer.stdout)
+        if reply["protocol"] == "worker-task-v1":
+            key, cause = reply["refusal"]["key"], reply["refusal"]["cause"]
+            if isinstance(key, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", key):
+                detail = ("cause=" + cause if isinstance(cause, str)
+                          and re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", cause) else "")
+                return Refusal(key, detail)
+    except (ValueError, TypeError, KeyError):
+        pass
+    return Refusal("worker-" + action + "-refused")
 
 
 def worker_payload(args, limit):
@@ -85,11 +105,7 @@ class Task(Session):
         if record["v"] == 2:
             self.worker_binding(record)
             if inspect_worker and record["completion"] is None:
-                result = self.worker_call(record, "status")
-                if result["state"] in ("running", "stopped", "failed"):
-                    record["state"] = result["state"]
-                elif result["state"] not in ("preparing", "prepared"):
-                    raise Refusal("worker-identity-unread")
+                self.observe_worker(record)
             return record
         if record["v"] != 1 or "worker" in record:
             raise Refusal("record-unreadable")
@@ -107,6 +123,27 @@ class Task(Session):
                               failure={"reason": "controller-ended", "detail": ""})
                 self.write(record)
         return record
+
+    def observe_worker(self, record):
+        pending = record["state"] == "cancelling"
+        try:
+            state = self.worker_call(record, "status")["state"]
+            states = WORKER_CANCEL_STATES if pending else WORKER_LAUNCH_STATES
+            if state not in states:
+                raise Refusal("worker-identity-unread")
+        except (Refusal, OSError, subprocess.TimeoutExpired) as error:
+            if not pending:
+                raise
+            key = error.reason if isinstance(error, Refusal) else type(error).__name__
+            observation = {"state": "unreadable", "reason": key}
+            if isinstance(error, Refusal) and error.detail.startswith("cause="):
+                observation["cause"] = error.detail.removeprefix("cause=")
+            record["worker_observation"] = observation
+            return
+        if pending:
+            record["worker_observation"] = {"state": state}
+        elif state in WORKER_PROCESS_STATES:
+            record["state"] = state
 
     def worker_binding(self, record, *, unbound=False):
         binding = record.get("worker")
@@ -130,9 +167,7 @@ class Task(Session):
             command.extend(("--provider", worker["provider"]))
         answer = self.run(command, input=payload, check=False, env=env)
         if answer.returncode:
-            if answer.stderr.startswith("lane-host-ssh: worker-mode-disabled "):
-                raise Refusal("worker-mode-disabled")
-            raise Refusal("worker-" + action + "-refused")
+            raise worker_refusal(answer, action)
         try:
             reply = json.loads(answer.stdout)
             provider = reply["provider"]
