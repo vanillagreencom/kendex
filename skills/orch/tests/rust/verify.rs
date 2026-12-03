@@ -4626,6 +4626,18 @@ impl Github {
         gh
     }
 
+    fn off_draft() -> Self {
+        let mut gh = Self::review_world();
+        gh.policy("[env]\nREVIEW_GATE_MODE = \"off\"\n");
+        gh.answer(&format!("pr view {PR}"), review_view("", &[], true))
+            .answer(
+                &pull_path(),
+                rest_pull(true, "feat", "lane-app[bot]", "Bot"),
+            )
+            .answer(&format!("pr ready {PR}"), json!({}));
+        gh
+    }
+
     fn base(&self) -> PathBuf {
         self.dir.path().join("base")
     }
@@ -4802,6 +4814,16 @@ esac
 
     fn head_record(&self) -> Value {
         self.review_record()["heads"][HEAD].clone()
+    }
+
+    /// End the fake GitHub timeline's latest request without a submitted review.
+    fn remove_copilot_request(&self) {
+        let path = self.dir.path().join("replies.acts.json");
+        let mut acts: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let events = acts["events"][PR.to_string()].as_array_mut().unwrap();
+        let created_at = events.last().unwrap()["created_at"].clone();
+        events.push(json!({"event": "review_request_removed", "id": events.len(), "created_at": created_at, "requested_reviewer": {"login": COPILOT_REST}}));
+        fs::write(path, acts.to_string()).unwrap();
     }
 
     /// A call to `path` killed by a signal: gh ended with no exit status,
@@ -6019,6 +6041,93 @@ fn fallback_line(cause: &str) -> String {
 }
 
 #[test]
+fn a_refused_post_survives_an_unreadable_work_check() {
+    for (off, in_flight, verdict, notices) in [
+        (false, false, "approved", 1),
+        (true, false, "off", 0),
+        (true, true, "", 0),
+    ] {
+        let mut gh = if off {
+            Github::off_draft()
+        } else {
+            Github::review_world()
+        };
+        if !off {
+            gh.answer(
+                &format!("pr view {PR}"),
+                review_view(
+                    "APPROVED",
+                    &[("colleague", "APPROVED"), (COPILOT, "COMMENTED")],
+                    false,
+                ),
+            )
+            .answer(
+                &reviews_path(),
+                json!([copilot_review(
+                    11,
+                    "COMMENTED",
+                    COPILOT_ERROR,
+                    "2026-01-01T00:00:00Z"
+                )]),
+            );
+        }
+        let post = format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers");
+        gh.refused(&post, 422, "Validation Failed");
+        gh.replies.get_mut(&post).unwrap()["landed"] = json!(in_flight);
+
+        let bin = gh.dir.path().join("fail-after-post");
+        fs::create_dir_all(&bin).unwrap();
+        support::write_executable(
+            &bin.join("gh"),
+            format!(
+                r#"#!/bin/sh
+marker="$GH_FAKE_REPLIES.fail-checks"
+case "$*" in
+  '{REQUEST_LINE}') : > "$marker" ;;
+  'api {checks}')
+    if [ -f "$marker" ]; then
+      rm -- "$marker"
+      printf '%s\n' 'gh: Bad Gateway (HTTP 502)' >&2
+      exit 1
+    fi ;;
+esac
+exec '{fixture}' "$@"
+"#,
+                checks = check_runs(HEAD, 1),
+                fixture = fixtures().join("gh").display(),
+            ),
+        );
+        let lane = LaneWorld::new(&gh, true);
+        let cli = lane.cli.display().to_string();
+        let path = support::tool_path(&[&bin, fixtures().as_path()]);
+        let env = [("PATH", path.as_str()), ("LANE_MAIL_CLI", cli.as_str())];
+        let unreadable = ok_result(&gh.review_in(&lane.root, off, &env));
+        assert_eq!(unreadable["status"], "unreadable", "{unreadable}");
+        assert_eq!(key(&unreadable), "check-runs-read-failed", "{unreadable}");
+        assert_eq!(gh.head_record()["request"]["outcome"], "requested");
+        assert_eq!(gh.head_record()["request"]["exit"], 1);
+        assert_eq!(lane.calls(), 0);
+
+        let recovered = lane.review(&gh, &lane.root, &[]);
+        if in_flight {
+            assert_eq!(recovered["status"], "pending", "{recovered}");
+            assert_eq!(key(&recovered), "copilot-pending", "{recovered}");
+            assert_eq!(
+                recovered["request"]["reason"], "existing-run",
+                "{recovered}"
+            );
+        } else {
+            assert_eq!(recovered["status"], "complete", "{recovered}");
+            assert_eq!(recovered["verdict"], verdict, "{recovered}");
+            assert_eq!(recovered["request"]["cause"], "refused", "{recovered}");
+            assert_eq!(recovered["request"]["exit"], 1, "{recovered}");
+        }
+        assert_eq!(lane.box_notices(&lane.root).len(), notices);
+        assert_eq!(gh.requests(), 1, "{:?}", gh.log());
+    }
+}
+
+#[test]
 fn a_refused_request_falls_back_only_without_work_in_flight() {
     let rows = [
         (
@@ -6100,25 +6209,66 @@ fn existing_runs_preserve_the_two_post_budget() {
     gh.answer(&check_runs(HEAD, 1), check_runs_page(0, vec![]))
         .refused(&post, 422, "Validation Failed");
     gh.replies.get_mut(&post).unwrap()["landed"] = json!(true);
-    let acts_path = gh.dir.path().join("replies.acts.json");
     for sent in 1..=2 {
         let held = ok_result(&gh.review(false, &[]));
         assert_eq!(held["request"]["reason"], "existing-run", "{held}");
         assert_eq!(key(&held), "copilot-pending", "{held}");
         assert_eq!(gh.requests(), sent, "{:?}", gh.log());
 
-        // The active request vanished without a review of the head.
-        let mut acts: Value = serde_json::from_slice(&fs::read(&acts_path).unwrap()).unwrap();
-        let events = acts["events"][PR.to_string()].as_array_mut().unwrap();
-        let created_at = events.last().unwrap()["created_at"].clone();
-        events.push(json!({"event": "review_request_removed", "id": sent, "created_at": created_at, "requested_reviewer": {"login": COPILOT_REST}}));
-        fs::write(&acts_path, acts.to_string()).unwrap();
+        gh.remove_copilot_request();
     }
 
     let exhausted = ok_result(&gh.review(false, &[]));
     assert_eq!(exhausted["request"]["outcome"], "fallback", "{exhausted}");
     assert_eq!(exhausted["request"]["cause"], "unconfirmed", "{exhausted}");
     assert_eq!(gh.requests(), 2, "{:?}", gh.log());
+}
+
+#[test]
+fn a_recovered_retry_uses_the_remaining_post_when_work_ends() {
+    for refused_again in [false, true] {
+        let mut gh = Github::review_world();
+        let post = format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers");
+        gh.answer(
+            &format!("pr view {PR}"),
+            review_view("", &[(COPILOT, "COMMENTED")], false),
+        )
+        .answer(
+            &reviews_path(),
+            json!([copilot_review(
+                11,
+                "COMMENTED",
+                COPILOT_ERROR,
+                "2026-01-01T00:00:00Z"
+            )]),
+        )
+        .refused(&post, 422, "Validation Failed");
+        gh.replies.get_mut(&post).unwrap()["landed"] = json!(true);
+
+        let lane = LaneWorld::new(&gh, true);
+        let first = lane.review(&gh, &lane.root, &[]);
+        assert_eq!(first["request"]["reason"], "existing-run", "{first}");
+        assert_eq!(gh.head_record()["retry"]["outcome"], "existing");
+        gh.remove_copilot_request();
+
+        if !refused_again {
+            gh.answer(&post, json!({}));
+        }
+        let resent = lane.review(&gh, &lane.root, &[]);
+        assert_eq!(key(&resent), "copilot-pending", "{resent}");
+        assert_eq!(gh.requests(), 2, "{:?}", gh.log());
+        assert_eq!(lane.calls(), 0);
+        gh.remove_copilot_request();
+
+        let exhausted = lane.review(&gh, &lane.root, &[]);
+        assert_eq!(exhausted["request"]["cause"], "unconfirmed", "{exhausted}");
+        let retry = gh.head_record()["retry"].clone();
+        assert_eq!(retry["review_id"], 11, "{retry}");
+        assert_eq!(retry["outcome"], "fallback", "{retry}");
+        assert_eq!(retry["cause"], "unconfirmed", "{retry}");
+        assert_eq!(gh.requests(), 2, "{:?}", gh.log());
+        assert_eq!(lane.calls(), 1);
+    }
 }
 
 const REQUESTS_OFF: &[(&str, &str)] = &[("PR_COPILOT_REQUESTS", "off")];
@@ -8440,24 +8590,13 @@ fn a_refused_ready_mark_is_sent_again_and_its_request_follows() {
 #[test]
 fn under_the_off_gate_the_calls_own_ready_mark_requests_copilot_once() {
     let ready = format!("pr ready {PR} --repo {REPO}");
-    let off_draft = || {
-        let mut gh = Github::review_world();
-        gh.policy("[env]\nREVIEW_GATE_MODE = \"off\"\n");
-        gh.answer(&format!("pr view {PR}"), review_view("", &[], true))
-            .answer(
-                &pull_path(),
-                rest_pull(true, "feat", "lane-app[bot]", "Bot"),
-            )
-            .answer(&format!("pr ready {PR}"), json!({}));
-        gh
-    };
     let off = |reply: &Value| {
         assert_eq!(reply["status"], "complete", "{reply}");
         assert_eq!(reply["verdict"], "off", "{reply}");
     };
 
     // (a) The mark, then the one request, answered at once.
-    let mut gh = off_draft();
+    let mut gh = Github::off_draft();
     let marked = ok_result(&gh.review(true, &[]));
     off(&marked);
     assert_eq!(marked["request"]["outcome"], "requested", "{marked}");
@@ -8493,7 +8632,7 @@ fn under_the_off_gate_the_calls_own_ready_mark_requests_copilot_once() {
 
     // (c) With requests off, the mark is made and nothing is sent or
     // recorded.
-    let gh = off_draft();
+    let gh = Github::off_draft();
     let quiet = ok_result(&gh.review(true, REQUESTS_OFF));
     off(&quiet);
     assert_eq!(gh.head_record()["ready"], "done");
@@ -8512,7 +8651,7 @@ fn under_the_off_gate_the_calls_own_ready_mark_requests_copilot_once() {
     assert_eq!(gh.requests(), 0, "{:?}", gh.log());
 
     for in_flight in [false, true] {
-        let mut gh = off_draft();
+        let mut gh = Github::off_draft();
         let post = format!("POST repos/{REPO}/pulls/{PR}/requested_reviewers");
         gh.refused(&post, 422, "Validation Failed");
         gh.replies.get_mut(&post).unwrap()["landed"] = json!(in_flight);
