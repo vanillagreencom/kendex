@@ -2111,7 +2111,7 @@ scan_load() { # DIR
     case "$rel" in
       # An external runtime change can seed its binary names in this tree.
       ../skills/*/runtime/* | ../.agents/skills/*/runtime/*) scan_links=1 ;;
-      ../*) scan_parts+=("P ${rel#../}$nl") ;;
+      ../*) scan_parts+=("P"$'\t'"${rel#../}$nl") ;;
       *)
         # An own-tree change can seed a name without a document reader.
         scan_links=1
@@ -2196,6 +2196,7 @@ scan_load() { # DIR
     # A runtime or a Rust target runs a program by a quoted name, as
     # `sibling("pr-order")` does: the name inside the quotes counts as one.
     function scan_quoted(reader, text, rest) {
+      if (!index(text, "\"")) return
       rest = text
       while (match(rest, /"[[:alnum:]._-]*[[:alnum:]_-]"/)) {
         add_name("N", reader, "/" substr(rest, RSTART + 1, RLENGTH - 2))
@@ -2242,20 +2243,21 @@ scan_load() { # DIR
       if (count) source_texts[reader] = join_lines(lines, 1, count)
       return 1
     }
-    function prepare_readers(reader, role, text, lines, count, keep, read_names, assignment_names, assignment_lines, assignments, rest, name, i) {
+    function prepare_readers(reader, role, text, lines, line_count, keep, read_names, assignment_names, assignment_lines, assignments, rest, name, i, count, sources) {
       role = scan_roles[reader]
-      count = split(source_texts[reader], lines, "\n")
+      line_count = split(source_texts[reader], lines, "\n")
       if (role != "script" && role != "lib") {
-        for (i = 1; i <= count; i++)
+        for (i = 1; i <= line_count; i++)
           reader_lines[reader, ++reader_counts[reader]] = lines[i]
         return
       }
-      for (i = 1; i <= count; i++) {
-        text = lines[i]
+      for (count = 1; count <= line_count; count++) {
+        text = lines[count]
         # A file a script sources is one it reads, in any tree.
-        if (text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/) keep[i] = 1
+        sources = text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/
+        if (sources) keep[count] = 1
         if (text ~ /(^|[;&|({[:space:]])(cat|grep|sed|awk|head|tail|read|find)[[:space:]]|\/[^[:space:]]*["}]*[[:space:]]*\/?\*/) {
-          keep[i] = 1
+          keep[count] = 1
           rest = text
           while (match(rest, /\$\{?[[:alpha:]_][[:alnum:]_]*/)) {
             name = substr(rest, RSTART, RLENGTH)
@@ -2271,18 +2273,17 @@ scan_load() { # DIR
           sub(/^[;&|({[:space:]]*/, "", name)
           sub(/=.*/, "", name)
           assignment_names[++assignments] = name
-          assignment_lines[assignments] = i
+          assignment_lines[assignments] = count
           rest = substr(rest, RSTART + RLENGTH)
         }
       }
       for (i = 1; i <= assignments; i++)
         if (read_names[assignment_names[i]]) keep[assignment_lines[i]] = 1
-      for (i = 1; i <= count; i++)
+      for (i = 1; i <= line_count; i++)
         if (keep[i]) reader_lines[reader, ++reader_counts[reader]] = lines[i]
     }
-    function scan_file_names(reader, role, rust, lines, count, i, text) {
+    function scan_file_names(reader, role, lines, count, i, text) {
       role = scan_roles[reader]
-      rust = role ~ /^(runtime|rust-)/
       file_name_count = file_sourced_count = 0
       count = split(source_texts[reader], lines, "\n")
       for (i = 1; i <= count; i++) {
@@ -2290,7 +2291,7 @@ scan_load() { # DIR
         if (index(text, "/"))
           scan_names(reader, text, text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/)
         if (role == "test-program") scan_imports(reader, text)
-        if (rust && index(text, "\"")) scan_quoted(reader, text)
+        if (role == "runtime" || role == "rust-target" || role == "rust-input") scan_quoted(reader, text)
       }
       print_names("N", reader, file_names, file_name_count)
       print_names("S", reader, file_sourced, file_sourced_count)
