@@ -182,8 +182,13 @@ class TaskContract(unittest.TestCase):
         crc = subprocess.run(["cksum"], input=text.encode(), capture_output=True, check=True).stdout.split()[0].decode()
         record = self.account_state / "usage" / (harness + "-" + crc + "-" + str(len(text.encode())) + ".json")
         record.parent.mkdir(parents=True, exist_ok=True)
-        record.write_text(json.dumps({"harness": harness, "config_dir": text, "fetched_at": now,
-                                      "sample_claims": 1, "prior": None, "usage": usage}))
+        figure = {"harness": harness, "config_dir": text, "fetched_at": now,
+                  "sample_claims": 1, "prior": None, "usage": usage}
+        if harness == "codex":
+            # agent-runtime recorded this digest for the synthetic bearer "token"
+            # and routing account "account" in the auth.json above.
+            figure["credential"] = list(bytes.fromhex("0b943939d60542eee295e69ffb6d332a94a4d29f74920f2811b2a4646b8f71e3"))
+        record.write_text(json.dumps(figure))
         return account
 
     def configure(self, listed=("claude", "codex"), burn=0):

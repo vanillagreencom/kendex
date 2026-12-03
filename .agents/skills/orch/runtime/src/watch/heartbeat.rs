@@ -58,7 +58,7 @@ use crate::settings::Settings;
 use crate::watch::tracker::{OwedItem, Shared};
 use crate::watch::verifying::Lines;
 use crate::watch::{Baseline, Body, Change, Event, Produced, Runner, Tick, ended, github};
-use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, Roster, text_or_dash};
+use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime, Roster, text_or_dash};
 use agent_runtime::harness::Harness;
 use agent_runtime::journal::Env;
 
@@ -371,13 +371,13 @@ fn wall_verdict(
     host: &Host,
     listings: &mut BTreeMap<String, Option<Roster>>,
     owed: &OwedItem,
-    now: u64,
+    time: ReadTime<'_>,
 ) -> String {
     let unjudged = format!("verdict=unjudged harness={}", owed.harness);
     // The item's host as recorded, `local` included: the judge reads a
     // local item on this machine's listing whatever provider is set.
     let listing = listings.entry(owed.host.clone()).or_insert_with(|| {
-        accounts::roster(&ctx.settings, Some(&owed.host), now)
+        accounts::roster(&ctx.settings, Some(&owed.host), time)
             .map_err(|cause| note("accounts", &cause))
             .ok()
     });
@@ -409,7 +409,7 @@ fn wall_verdict(
         None,
         &request,
         Naming::Judge,
-        now,
+        time,
     ) {
         PickAnswer::Lane(_) => "verdict=queue".to_owned(),
         PickAnswer::None {
@@ -450,12 +450,12 @@ fn owed_line(
     host: &Host,
     listings: &mut BTreeMap<String, Option<Roster>>,
     owed: &OwedItem,
-    now: u64,
+    time: ReadTime<'_>,
 ) -> String {
     let verdict = match &owed.delivery {
         Some(delivery) => format!("verdict=merged {delivery}"),
         None if owed.harness == "-" => "verdict=queue".to_owned(),
-        None => wall_verdict(ctx, host, listings, owed, now),
+        None => wall_verdict(ctx, host, listings, owed, time),
     };
     format!(
         "owed {} state={} priority={} lane={} {verdict}",
@@ -648,7 +648,11 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
     // the roster lines under it; the owed verdicts of records on that same
     // host reuse it. A roster that could not be read is the pass's partial
     // failure with the `account-unread` fields, said by the runner.
-    let roster = accounts::roster(&ctx.settings, None, tick.wall);
+    let time = ReadTime {
+        snapshot: tick.wall,
+        clock: tick.clock,
+    };
+    let roster = accounts::roster(&ctx.settings, None, time);
     let (mut events, mut changes, mut failed) = match &roster {
         Ok(listing) => {
             let (events, changes) = check_accounts(listing, tick);
@@ -777,7 +781,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         None => body("owed unread".to_owned()),
         Some(items) => {
             for item in items {
-                body(owed_line(ctx, &host, &mut listings, item, tick.wall));
+                body(owed_line(ctx, &host, &mut listings, item, time));
             }
         }
     }

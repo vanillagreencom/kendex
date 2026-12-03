@@ -29,7 +29,7 @@ use super::usage::{
     self, CopilotLogin, Credential, FIVE_HOURS_S, ROUNDING_STEP, Rounding, same_reset,
 };
 use super::{AccountRow, LocalUsage, PLAN_ENDED, Reads, TAG, WINDOWS, grant};
-use super::{Env, wall};
+use super::{Env, ReadTime, wall};
 use crate::settings::{AccountSettings, CopilotPool};
 
 const COPILOT_CREDITS_URL: &str = "https://api.github.com/copilot_internal/user";
@@ -78,6 +78,7 @@ pub struct Ctx<'a> {
     /// figure.
     pub serve_max_age: u64,
     pub now: u64,
+    clock: &'a dyn clock::Clock,
     started: Instant,
     codex_started_at: Duration,
     today: String,
@@ -94,6 +95,14 @@ impl<'a> Ctx<'a> {
         accounts: &'a AccountSettings,
         now: u64,
     ) -> Result<Ctx<'a>, String> {
+        Self::with_time(settings, accounts, now.into())
+    }
+
+    fn with_time(
+        settings: &'a Env<'a>,
+        accounts: &'a AccountSettings,
+        time: ReadTime<'a>,
+    ) -> Result<Ctx<'a>, String> {
         let account_state = settings.account_state.get().map_err(|e| e.to_string())?;
         let usage_dir = account_state.join("usage");
         let serve_max_age = if accounts.usage_ttl == 0 {
@@ -107,13 +116,16 @@ impl<'a> Ctx<'a> {
             account_state,
             usage_dir,
             serve_max_age,
-            now,
-            started: clock::Clock::now(&clock::SystemClock),
+            now: time.snapshot,
+            clock: time.clock,
+            started: time.clock.now(),
             // The caller may have sampled `now` before reading lane charges or a provider.
-            codex_started_at: clock::Clock::wall(&clock::SystemClock)
+            codex_started_at: time
+                .clock
+                .wall()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default(),
-            today: super::today(now),
+            today: super::today(time.snapshot),
             notes: Vec::new(),
             retry_spent: false,
             view: View::Roster,
@@ -121,8 +133,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn usage_now(&self, harness: Harness) -> u64 {
-        let elapsed =
-            clock::Clock::now(&clock::SystemClock).saturating_duration_since(self.started);
+        let elapsed = self.clock.now().saturating_duration_since(self.started);
         if harness == Harness::Codex {
             self.codex_started_at.saturating_add(elapsed).as_secs()
         } else {
@@ -159,7 +170,14 @@ pub fn list(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> Result<Listing, String> {
-    list_with(settings, accounts, provider, named, View::Roster, now)
+    list_with(
+        settings,
+        accounts,
+        provider,
+        named,
+        View::Roster,
+        now.into(),
+    )
 }
 
 pub(super) fn list_with(
@@ -168,9 +186,9 @@ pub(super) fn list_with(
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
     view: View,
-    now: u64,
+    time: ReadTime<'_>,
 ) -> Result<Listing, String> {
-    let mut ctx = Ctx::new(settings, accounts, now)?;
+    let mut ctx = Ctx::with_time(settings, accounts, time)?;
     ctx.view = view;
     let (local_usage, use_declared_tokens) = match view {
         View::Roster | View::Inventory => (LocalUsage::All, false),
