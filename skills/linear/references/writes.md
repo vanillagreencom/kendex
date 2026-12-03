@@ -54,6 +54,8 @@ Call `linear.sh owner-ask --help` for the adapter operations. `comments owner-qu
 
 What each option accepts: `issues --help`.
 
+A fleet-approved mirror checklist is supplied with `issues get ID --approved-triage-file FILE` or `issues complete ID --approved-triage-file FILE`. The file comes from the fleet's verified decision. The adapter checks its Linear UUID, GitHub link and exact body digest. It replays numbered Verification comments from the bound actor, confirms new evidence before completion, and changes state without writing the synced description. The approved file is incompatible with the description replacement flags.
+
 - Resolve literal names using the destination team’s [workflow roles](../SKILL.md#workflow-roles). Use `statuses list --team TEAM` to read its states.
 - `issues activate` and post-merge verification require the Active and Verifying roles to resolve to the Linear state type `started`. Completion requires `completed` for the Done role. Supersession requires `canceled` for the Canceled role on the superseded issue's team.
 

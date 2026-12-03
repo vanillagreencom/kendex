@@ -1009,6 +1009,40 @@ impl Close<'_> {
     fn landing(&self, ground: &Ground, host_absent: bool, legacy_running: bool) -> Result<Landing> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
+        let completed = matches!(
+            ground,
+            Ground::Terminal(Terminal {
+                verdict: state::TerminalVerdict::Completed,
+                ..
+            })
+        );
+        let recorded_pr = self
+            .lane
+            .extra
+            .get("cycle")
+            .and_then(|cycle| cycle["pr"].as_u64());
+        let direct_or_no_pr = match &self.r.delivery {
+            Some(ops::Delivery::Pr { .. }) => false,
+            Some(ops::Delivery::Commit { .. }) => !matches!(ground, Ground::Keep(_)),
+            None => recorded_pr.is_none() && completed,
+        };
+        let implicit_pr = self.r.delivery.is_none()
+            && recorded_pr.is_some()
+            && (completed || matches!(ground, Ground::Ended("merged")));
+        let approved_close = if self.who.tracker == "linear" && (direct_or_no_pr || implicit_pr) {
+            let item = self.item();
+            let unread =
+                |cause: String| refused("boxes-unsettled", &[("item", item), ("cause", &cause)]);
+            let approval = boxes::approved_checklist(self.settings, item).map_err(unread)?;
+            if direct_or_no_pr && let Some(scope) = &approval {
+                scope
+                    .require_complete(self.settings, item)
+                    .map_err(unread)?;
+            }
+            approval.is_some()
+        } else {
+            false
+        };
         let (mut record, mut open) = (false, false);
         if let Some(delivery) = &self.r.delivery
             && !matches!(ground, Ground::Keep(_))
@@ -1041,12 +1075,16 @@ impl Close<'_> {
         }
         let mut refresh_primary = false;
         let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
-        if let Some((cause, done)) = boxes_cause(ground, named_pr, legacy_running, host_absent)
-            && let Some(BoxCompletion {
-                item: key,
-                delivery,
-                result: completion,
-            }) = self.boxes(cause, done, &mut landing.notes)?
+        if let Some((cause, done)) = boxes_cause(
+            ground,
+            named_pr,
+            legacy_running || approved_close,
+            host_absent,
+        ) && let Some(BoxCompletion {
+            item: key,
+            delivery,
+            result: completion,
+        }) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();
             let checked = match completion {

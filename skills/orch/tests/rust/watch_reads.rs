@@ -4090,15 +4090,23 @@ fn queue_pass(
 /// executable over the world's fixtures: its refusal key and fields, with
 /// nothing written.
 fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(String, String)>) {
+    real_launch_refusal_with_brief(world, item, cap, None)
+}
+
+fn real_launch_refusal_with_brief(
+    world: &World,
+    item: &str,
+    cap: &str,
+    brief: Option<&Path>,
+) -> (String, Vec<(String, String)>) {
     let request = world.dir.path().join("launch-request.json");
-    std::fs::write(
-        &request,
-        json!({"op": "launch-lane", "item": item, "tracker": "linear", "repo": "owner/repo",
+    let mut body = json!({"op": "launch-lane", "item": item, "tracker": "linear", "repo": "owner/repo",
             "harness": "claude", "mail_root": world.dir.path().display().to_string(),
-            "model": "claude-fable-5-1", "class": CLASS, "class_reason": CLASS_REASON})
-        .to_string(),
-    )
-    .unwrap();
+            "model": "claude-fable-5-1", "class": CLASS, "class_reason": CLASS_REASON});
+    if let Some(brief) = brief {
+        body["brief_file"] = json!(brief);
+    }
+    std::fs::write(&request, body.to_string()).unwrap();
     let before = held_bytes(world);
     let out = isolated()
         .arg("--state-dir")
@@ -6011,6 +6019,18 @@ fn a_queued_join_checks_the_holders_tier_without_writing() {
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1480),
         ["launch-queue KEN-Q verdict=ready"]
+    );
+    let brief = world.dir.path().join("edited-launch-brief.md");
+    let unapproved = json!({"uuid": "uuid-KEN-Q", "ask": "ask-1", "answer": "answer-1",
+        "body": "**Location**: `src/a.sh`"});
+    std::fs::write(&brief, format!("Approved Triage scope: {unapproved}\n")).unwrap();
+    let (key, fields) = real_launch_refusal_with_brief(&world, "KEN-Q", "4", Some(&brief));
+    assert_eq!(key, "touched-unreadable", "{fields:?}");
+    assert!(
+        fields
+            .iter()
+            .any(|(name, value)| name == "read" && value == "brief"),
+        "{fields:?}"
     );
 }
 

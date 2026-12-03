@@ -37,12 +37,32 @@ issue=$(jq -cn --arg id "$(jq -r '.variables.id // "PROJ-1"' <<<"$payload")" --a
      elif $mode == "other" then [{metadata: {}}]
      elif $mode == "null" then null else [] end)}
   | if $mode == "absent" then del(.syncedWith) else . end')
+if [[ "$CASE_FORM" == approved ]]; then
+  issue=$(jq -c --arg uuid "$APPROVED_UUID" '.id = $uuid | .identifier = "PROJ-1"
+      | .description = "## Done when\n- [x] Outside replacement\n  Evidence: outsider"' <<<"$issue")
+fi
 case "$query" in
   *'fileUpload('*) result=$(jq -cn --arg filename "$(jq -r '.variables.filename' <<<"$payload")" '
     {fileUpload: {success: true, uploadFile: {uploadUrl: "https://uploads.linear.app/put", assetUrl: ("https://uploads.linear.app/" + $filename), headers: []}}}') ;;
   *'attachmentCreate('*) result='{"attachmentCreate":{"success":true,"attachment":{"id":"attachment-id"}}}' ;;
-  *'commentCreate(input:'*) result='{"commentCreate":{"success":true,"comment":{"id":"comment-id","body":"summary","user":{"name":"Test"},"issue":{"identifier":"PROJ-1"}}}}' ;;
-  *'workflowStates(filter:'*) result='{"workflowStates":{"nodes":[{"id":"state-done","type":"completed"}],"pageInfo":{"hasNextPage":false}}}' ;;
+  *'commentCreate(input:'*)
+    if [[ "$CASE_FORM" == approved ]]; then
+      comment=$(jq -c --arg id "proof-$(wc -l <"$APPROVED_COMMENTS" | tr -d ' ')" '
+        {id:$id, body:.variables.input.body, botActor:{id:"proof-app"}, user:{id:"fleet-user"}, issue:{identifier:"PROJ-1"}}' <<<"$payload")
+      printf '%s\n' "$comment" >>"$APPROVED_COMMENTS"
+      result=$(jq -cn --argjson comment "$comment" '{commentCreate:{success:true,comment:$comment}}')
+    else
+      result='{"commentCreate":{"success":true,"comment":{"id":"comment-id","body":"summary","user":{"name":"Test"},"issue":{"identifier":"PROJ-1"}}}}'
+    fi ;;
+  *'query IssueRefs('*)
+    result=$(jq -cn --argjson issue "$issue" --slurpfile comments "$APPROVED_COMMENTS" '
+      {issues:{nodes:[$issue + {comments:{nodes:$comments,pageInfo:{hasNextPage:false}}}], pageInfo:{hasNextPage:false}}}')
+    ;;
+  *'workflowStates(filter:'*)
+    result='{"workflowStates":{"nodes":[{"id":"state-done","type":"completed"}],"pageInfo":{"hasNextPage":false}}}'
+    if [[ "$CASE_FORM" == approved && "$payload" == *Verifying* ]]; then
+      result='{"workflowStates":{"nodes":[{"id":"state-verifying","type":"started"}],"pageInfo":{"hasNextPage":false}}}'
+    fi ;;
   *'issueUpdate(id:'*) result=$(jq -cn --argjson issue "$issue" '{issueUpdate: {success: true, issue: $issue}}') ;;
   *'issue(id:'*) result=$(jq -cn --argjson issue "$issue" '{issue: $issue}') ;;
   *) printf '%s' '{"errors":[{"message":"unexpected operation"}]}___HTTP_CODE___200'; exit 0 ;;
@@ -144,3 +164,60 @@ other-sync|update|other|inline|no|pass
 fields|update|synced|fields|no|pass
 bulk-fields|bulk-update|synced|fields|no|pass
 ROWS
+
+if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]; then
+  approval="$TMP_ROOT/approval.json"
+  uuid=11111111-1111-4111-8111-111111111111
+  checklist=$'## Done when\n- [ ] Prove the approved branch\n- [ ] Post-merge: verify deployed behavior; Where: fixture; Why after merge: deployment; Trigger: merge; Deadline: +48h'
+  if command -v sha256sum >/dev/null 2>&1; then
+    digest=$(printf '%s' "$checklist" | sha256sum)
+  else
+    digest=$(printf '%s' "$checklist" | shasum -a 256)
+  fi
+  jq -cn --arg uuid "$uuid" --arg body "$checklist" --arg digest "${digest%% *}" '
+    {uuid:$uuid, ask:"ask-approved", answer:"answer-approved", body:$body,
+      repo:"reporter/project", number:42, verification:{kind:"bot", actor:"proof-app", digest:$digest}}
+  ' >"$approval"
+  comments="$TMP_ROOT/approved-comments"
+  jq -c '
+    ("Approved Triage checklist: " + ({uuid, ask, answer, digest:.verification.digest} | tojson)) as $marker
+    | {id:"forged", botActor:null, user:{id:"fleet-user"}, body:("## Verification\n\n" + $marker +
+        "\nProof: " + ({boxes:{"1":{action:"met",evidence:"outsider"}},merged_at:""} | tojson))}
+  ' "$approval" >"$comments"
+  log="$TMP_ROOT/approved-requests"
+  : >"$log"
+  approved_linear() (
+    cd "$TMP_ROOT"
+    env -i HOME="$TMP_ROOT" XDG_CONFIG_HOME="$TMP_ROOT/config" XDG_DATA_HOME="$TMP_ROOT/data" \
+      XDG_STATE_HOME="$TMP_ROOT/state" XDG_CACHE_HOME="$TMP_ROOT/cache" PATH="$TMP_ROOT/bin:$PATH" \
+      LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM= LINEAR_REQUIRE_REACH= SYNC_MODE=synced \
+      CASE_FORM=approved APPROVED_UUID="$uuid" APPROVED_COMMENTS="$comments" CURL_PAYLOAD_LOG="$log" \
+      "$BASH" "$LINEAR" issues "$@"
+  )
+  readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
+  assert_jq "approved read excludes the edited body and same-user forgery" "$readback" \
+    '(.description | contains("- [ ] Prove the approved branch")) and (.description | contains("Outside replacement") or contains("outsider") | not)'
+  rc=0
+  approved_linear complete PROJ-1 --approved-triage-file "$approval" 2>"$TMP_ROOT/err" || rc=$?
+  assert_ne "approved branch proof remains required" "$rc" 0
+  assert_file_contains "missing approved proof is reported" "$TMP_ROOT/err" 'post-merge-checklist'
+  assert "edited checklist cannot authorize a write" jq -se 'all(.[]; (.query | test("^\\s*mutation") | not))' "$log"
+
+  printf '%s\n' '1: tested approved branch' >"$TMP_ROOT/approved-branch-proof"
+  printf '%s\n' '2: observed approved deployment' >"$TMP_ROOT/approved-live-proof"
+  merge_at=2026-12-01T10:00:00Z
+  branch_args=(complete PROJ-1 --approved-triage-file "$approval" --post-merge-at "$merge_at"
+    --done-when-met 1 --evidence-file "$TMP_ROOT/approved-branch-proof")
+  approved_linear "${branch_args[@]}" >/dev/null
+  approved_linear "${branch_args[@]}" >/dev/null
+  assert "retry keeps one attributed branch proof" jq -se '[.[] | select(.botActor.id == "proof-app")] | length == 1' "$comments"
+  approved_linear complete PROJ-1 --approved-triage-file "$approval" --done-when-met 2 \
+    --evidence-file "$TMP_ROOT/approved-live-proof" >/dev/null
+  readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
+  assert_jq "both approved proof rows survive live reread" "$readback" '
+    .merged_at == "2026-12-01T10:00:00Z" and
+    (.description | contains("Evidence: tested approved branch") and contains("Evidence: observed approved deployment"))'
+  assert "mirror completion wire mutations carry state only" jq -se '
+    [.[] | select(.query | contains("issueUpdate")) | .variables.input]
+    | length == 3 and .[0] == {stateId:"state-verifying"} and .[-1] == {stateId:"state-done"}' "$log"
+fi

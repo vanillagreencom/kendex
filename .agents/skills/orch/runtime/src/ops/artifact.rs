@@ -1439,8 +1439,35 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
         super::admission::read_item(&clis, "linear", issue, None)
     }
     .map_err(|cause| refuse("item-unread", format!("cause={cause}")))?;
+    let approved = if linear {
+        super::boxes::approved_checklist(settings, issue)
+            .map_err(|cause| refuse("no-change-unverifiable", cause))?
+    } else {
+        None
+    };
+    let body = match approved.as_ref() {
+        Some(approved) if item.uuid.as_deref() == Some(approved.uuid.as_str()) => &approved.body,
+        Some(_) => {
+            return Err(refuse(
+                "no-change-unverifiable",
+                "approved Triage UUID changed",
+            ));
+        }
+        None if linear => {
+            match fs::metadata(worktree.join(format!("tmp/approved-triage-scope-{issue}.json"))) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => &item.body,
+                _ => {
+                    return Err(refuse(
+                        "no-change-unverifiable",
+                        "approved Triage fleet binding unread",
+                    ));
+                }
+            }
+        }
+        None => &item.body,
+    };
     let folded = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !folded(&item.body).contains(&folded(clause)) {
+    if !folded(body).contains(&folded(clause)) {
         return Err(refuse("no-change-unpermitted", format!("item={issue}")));
     }
     Ok(Some(clause))

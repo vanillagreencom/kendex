@@ -937,7 +937,7 @@ Before judging launch holds, run [§ Reconcile answered owner asks](#reconcile-a
    - `launch-queue unread` reports a failed queue or capacity read.
 5. Run each of these:
    - Run § Lane proposals over every fleet issue in its tracker and repository group.
-   - Resume authorized Triage effects under [§ `triage`](#triage) that still await execution or verification, including items already out of Triage. Retire launch contracts after verified terminal close, when no lane or launch depends on them.
+   - Resume authorized Triage effects under [§ `triage`](#triage) that still await execution or verification, including items already out of Triage. Retire launch contracts after verified terminal close, when no lane or launch depends on them. For an approved mirror require its approved checklist's completion proof as well as the state.
    - Apply [§ GitHub sync notice](#github-sync-notice) and [heartbeat-audit.md](heartbeat-audit.md).
    - Apply [design-review.md](design-review.md)'s `heartbeat` entry to every `running` lane.
 
@@ -971,7 +971,7 @@ Leave a Linear mirror of a reported GitHub issue untouched.
 - When the outside-contribution watch is enabled and a first-repository issue has no ruling yet, use the [watch's author and permission rule](../runtime/src/watch/outside.rs) to determine whether it is outside. Route an outside report to its contribution ask before executing acceptance. An unread GitHub decision leaves the item unverified for retry.
 - Include the mirror in the Triage analysis before asking about take-over. Put its UUID, GitHub identity, the original TPM row and its fleet-authored work brief in the ask body and the fleet Triage decision. The work brief states the reviewed outcome, Location, Expected delta, Requirements and Done-when criteria. Confirm the ask body and binding before recording the hold. An earlier pending ask that lacks the brief can be replaced through the same mailbox route before it can authorize take-over.
 - If the sync covers this issue and its mirror is absent or unreadable at decision time, leave the decision open for reconciliation. A separate follow-up would duplicate the mirror when sync catches up.
-- On explicit `take-over`, verify the exact ask and answer, the still-linked mirror UUID and the GitHub identity. Record the ask's exact approved body and answer ID in the fleet decision before applying the original row's acceptance fields through audit-issues § 7.2. After § 7.5 verifies acceptance, carry the approved body through [lane-launch.md § Item Tier](lane-launch.md#item-tier). The existing mirror is the work item. Its editable synced body and comments are evidence. A material scope change requires a new owner ruling.
+- On explicit `take-over`, verify the exact ask and answer, the still-linked mirror UUID and the GitHub identity. Record the ask's exact approved body and answer ID in the fleet decision before applying the original row's acceptance fields through audit-issues § 7.2. Bind the approved body's SHA-256 and the fleet credential that records verification as `launch.verification` under the [fleet schema](../schemas/workflow-state.md#oversee-state). Use all approved bytes, including a trailing newline, for the digest. Confirm the credential's actor ID with the actor-aware comment read in audit-issues § 7.5. After § 7.5 verifies acceptance, carry the approved body through [lane-launch.md § Item Tier](lane-launch.md#item-tier). The existing mirror is the work item. Its synced text and outside comments are evidence. Review and completion follow [start.md § Approved Triage checklist](../workflows/start.md#approved-triage-checklist). A material scope change requires a new owner ruling.
 - On `close`, close the GitHub issue through step 3 and let GitHub sync cancel the mirror. Confirm the live mirror reaches Canceled. If sync is pending or unreadable, keep the outcome open for reconciliation. Remove the hold through [§ `triage`](#triage) after the answer and its outcome are confirmed.
 
 A SKILL.md frontmatter `source:` names the repository that owns the asset, never its install path.
@@ -1156,6 +1156,7 @@ For each proved box:
    2. Then run `.agents/skills/linear/scripts/linear.sh issues complete [ITEM] --post-merge-at [MERGED_AT] --done-when-met [N] --evidence-file [EVIDENCE_FILE]`.
    3. A merged item's `verifying [ITEM] boxes=0` line completes the same way, with the same pull request's time.
    4. Leave both evidence flags out only where every checked box already carries its Evidence line.
+   5. For a takeover mirror, use [start.md § Approved Triage checklist](../workflows/start.md#approved-triage-checklist) before reading criteria or completing the item. Write proof with that approval so the synced description stays intact.
 4. A container is due once every child is Done or Canceled.
    1. Its `boxes=0` line runs `env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime container-close [MAIN_REPO_ROOT] [ITEM]`. A container uses no `--post-merge-at`.
    2. Hold a `held [ITEM] [RESET]` answer per the linear skill's `patterns/workflow-actions.md` § Quota Holds.
