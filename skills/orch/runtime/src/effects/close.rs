@@ -29,7 +29,7 @@ use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
 use crate::watch::hosted::{
     self, Answer as HostAnswer, Asked, Capabilities, CloseOutProof, HostOwnership, HostStopped,
-    PaneKind, ParkKind, SandboxProof, Status, StopKind, WorktreeHead,
+    PaneKind, ParkKind, ParkWorktree, SandboxProof, Status, StopKind, WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
 use crate::watch::tracker::{self, CloseRead, TerminalState, VerdictUnread};
@@ -2079,7 +2079,7 @@ impl Close<'_> {
     /// signalled: the provider's check, the ask it names the lane's oldest
     /// open one, the pull request open on the lane's own head and branch (a
     /// queue park) or the dependency open in a watched repository, a head
-    /// read from the worktree pushed to its sandbox's `origin`, the lane's
+    /// read from the worktree pushed to its sandbox's `origin`, no stash, the lane's
     /// clean-status record bound to that head, and for a queue park the
     /// merge queue holding it, or auto-merge armed with GitHub reading it
     /// CLEAN, and the github skill's reducer silent on it. A park the record
@@ -2203,15 +2203,17 @@ impl Close<'_> {
     /// The lane's head and branch for a park judged in full, and where they
     /// were read: a head read from the worktree is the sandbox's alone until
     /// its remote-tracking ref names it, since the park would strand it with
-    /// the agent that can push it stopped; the pull request's head, taken
-    /// where the worktree is unread, is the remote's.
+    /// the agent that can push it stopped. Once stash absence is known, a
+    /// queue park can take an unread head from the pull request.
     fn worktree_head(&self, queue: Option<&ParkPull>) -> Result<(String, String, &'static str)> {
         let root = self.lane.mail_root.as_deref().unwrap_or("");
-        match (
-            hosted::worktree_head(self.scripts, self.host, self.item(), root),
-            queue,
-        ) {
-            (Ok(read), _) => {
+        let evidence = hosted::park_worktree(self.scripts, self.host, self.item(), root)
+            .map_err(|cause| self.park_refused("worktree-unread", &[("cause", &cause)]))?;
+        match (evidence, queue) {
+            (ParkWorktree::Stash(stash), _) => {
+                Err(self.park_refused("unpushed", &[("stash", &stash)]))
+            }
+            (ParkWorktree::Head(Some(read)), _) => {
                 let pushed = read.pushed();
                 let WorktreeHead {
                     head,
@@ -2229,8 +2231,8 @@ impl Close<'_> {
                 }
                 Ok((head, branch, "worktree"))
             }
-            (Err(()), None) => Err(self.park_refused("worktree-unread", &[])),
-            (Err(()), Some(pull)) => {
+            (ParkWorktree::Head(None), None) => Err(self.park_refused("worktree-unread", &[])),
+            (ParkWorktree::Head(None), Some(pull)) => {
                 match self.recorded_branch() {
                     Some(branch) => Ok((pull.head_ref_oid.clone(), branch, "workflow-state")),
                     None => Err(self

@@ -739,21 +739,92 @@ pub(crate) fn worktree_head_evidence_bounded(
     read_origin: bool,
     remaining: impl Fn() -> Option<Duration>,
 ) -> Result<Option<WorktreeHead>, String> {
-    let cat = |path: &str| match fetch_bounded(scripts, host, item, path, &remaining) {
+    let cat = |path: &str| git_file(scripts, host, item, path, &remaining);
+    let (git_dir, common) = worktree_git_dirs(&cat, root)?;
+    read_worktree_head(&cat, &git_dir, &common, read_origin)
+}
+
+pub(crate) enum ParkWorktree {
+    Stash(String),
+    Head(Option<WorktreeHead>),
+}
+
+/// In a files-format Git repository, `git rev-parse --verify --quiet
+/// refs/stash` resolves the stash tip. The hosted provider exposes bounded
+/// `cat` reads and no Git command, so read the loose or packed ref here.
+pub(crate) fn park_worktree(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    root: &str,
+) -> Result<ParkWorktree, String> {
+    let cat = |path: &str| git_file(scripts, host, item, path, || Some(READ_BOUND));
+    let (git_dir, common) = worktree_git_dirs(&cat, root)?;
+    if let Some(stash) = read_ref(&cat, &common, "refs/stash")? {
+        return Ok(ParkWorktree::Stash(stash));
+    }
+    // Only the HEAD read may fall back to the pull request. It cannot
+    // establish whether the sandbox holds a stash.
+    Ok(ParkWorktree::Head(
+        read_worktree_head(&cat, &git_dir, &common, true)
+            .ok()
+            .flatten(),
+    ))
+}
+
+fn git_file(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    path: &str,
+    remaining: impl Fn() -> Option<Duration>,
+) -> Result<Option<String>, String> {
+    match fetch_bounded(scripts, host, item, path, remaining) {
         Answer::Live(text) => Ok(Some(text)),
         Answer::Gone => Ok(None),
         Answer::Unreadable { cause } => Err(format!("path={path} {cause}")),
-    };
-    let required = |path: &str| cat(path)?.ok_or_else(|| format!("path={path} missing"));
-    let gitfile_path = format!("{root}/.git");
-    let gitfile = required(&gitfile_path)?;
-    let (git_dir, common) = gitfile
+    }
+}
+
+fn worktree_git_dirs(
+    cat: &impl Fn(&str) -> Result<Option<String>, String>,
+    root: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let path = format!("{root}/.git");
+    let gitfile = cat(&path)?.ok_or_else(|| format!("path={path} missing"))?;
+    gitfile
         .lines()
         .next()
         .and_then(marker::git_dirs_of)
-        .ok_or_else(|| format!("path={gitfile_path} invalid gitdir"))?;
+        .ok_or_else(|| format!("path={path} invalid gitdir"))
+}
+
+fn read_ref(
+    cat: &impl Fn(&str) -> Result<Option<String>, String>,
+    common: &Path,
+    name: &str,
+) -> Result<Option<String>, String> {
+    if let Some(text) = cat(&format!("{}/{name}", common.display()))? {
+        return Ok(Some(text.trim().to_owned()));
+    }
+    Ok(
+        cat(&format!("{}/packed-refs", common.display()))?.and_then(|packed| {
+            packed.lines().find_map(|line| {
+                let (sha, ref_name) = line.split_once(' ')?;
+                (ref_name == name).then(|| sha.to_owned())
+            })
+        }),
+    )
+}
+
+fn read_worktree_head(
+    cat: &impl Fn(&str) -> Result<Option<String>, String>,
+    git_dir: &Path,
+    common: &Path,
+    read_origin: bool,
+) -> Result<Option<WorktreeHead>, String> {
     let head_path = format!("{}/HEAD", git_dir.display());
-    let head = required(&head_path)?;
+    let head = cat(&head_path)?.ok_or_else(|| format!("path={head_path} missing"))?;
     let head = head.trim();
     if matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok(None);
@@ -767,16 +838,7 @@ pub(crate) fn worktree_head_evidence_bounded(
         .ok_or_else(|| format!("path={head_path} invalid branch ref"))?
         .to_owned();
     let commit_of = |name: &str| -> Result<Option<String>, String> {
-        let sha = match cat(&format!("{}/{name}", common.display()))? {
-            Some(text) => Some(text.trim().to_owned()),
-            None => cat(&format!("{}/packed-refs", common.display()))?.and_then(|packed| {
-                packed.lines().find_map(|l| {
-                    let (sha, ref_name) = l.split_once(' ')?;
-                    (ref_name == name).then(|| sha.to_owned())
-                })
-            }),
-        };
-        Ok(sha.filter(|s| !s.is_empty()))
+        Ok(read_ref(cat, common, name)?.filter(|s| !s.is_empty()))
     };
     let head = commit_of(reference)?
         .ok_or_else(|| format!("path={}/{} missing ref", common.display(), reference))?;

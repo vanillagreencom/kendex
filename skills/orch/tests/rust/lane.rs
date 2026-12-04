@@ -5755,7 +5755,8 @@ fn a_park_is_judged_before_anything_is_signalled() {
             "recorded branch",
             park(json!({"pr": 7})),
             |f| {
-                f.undisk("/w/ken-1/.git");
+                f.answer("CAT_PATH", "/w/main/.git/worktrees/ken-1/HEAD");
+                f.answer("CAT_STATUS", "1");
                 std::fs::write(
                     support::item_record(f.state_dir(), "KEN-1"),
                     r#"{"version":1,"issue_id":"KEN-1","branch":"ken-1"}"#,
@@ -6270,6 +6271,84 @@ fn a_park_stops_the_sandbox_and_records_parked() {
         if let Some((position, _)) = harness_stop {
             assert!(position < sandbox_stop, "{case}: {calls:?}");
         }
+    }
+}
+
+#[test]
+fn a_queue_park_refuses_a_stash_until_it_is_gone() {
+    const STASH: &str = "0123456789abcdef0123456789abcdef01234567";
+    for (path, contents) in [
+        ("/w/main/.git/refs/stash", format!("{STASH}\n")),
+        (
+            "/w/main/.git/packed-refs",
+            format!("# pack-refs with: peeled fully-peeled sorted\n{STASH} refs/stash\n"),
+        ),
+    ] {
+        let fleet = Fleet::park_world();
+        fleet.write_lanes(vec![with("repo", json!("o/r"))]);
+        fleet.plant_tracker("KEN-1", "started");
+        fleet.disk(path, &contents);
+        let park = json!({"op": "close-lane", "item": "KEN-1", "mode": {"park": {"pr": 7}}});
+
+        let before = fleet.lane("KEN-1");
+        let refused = fleet.close(park.clone());
+        assert_eq!(
+            refused["refusal"]["key"], "park-refused",
+            "{path}: {refused}"
+        );
+        let fields = refusal_fields(&refused);
+        assert_eq!(fields["reason"], "unpushed", "{path}: {refused}");
+        assert_eq!(fields["stash"], STASH, "{path}: {refused}");
+        assert_eq!(fleet.lane("KEN-1"), before);
+        assert!(
+            !fleet
+                .provider_calls()
+                .iter()
+                .any(|c| c.starts_with("stop ") || c == "stop-sandbox --item KEN-1")
+        );
+
+        fleet.undisk(path);
+        let parked = fleet.close(park);
+        assert_eq!(parked["result"]["word"], "parked", "{path}: {parked}");
+        assert_eq!(fleet.lane("KEN-1")["status"], "parked");
+    }
+}
+
+#[test]
+fn a_queue_park_refuses_unread_stash_evidence_with_a_recorded_branch() {
+    for (path, cat_status, touch_status) in [
+        ("/w/ken-1/.git", "1", "0"),
+        ("/w/main/.git/refs/stash", "1", "0"),
+        ("/w/main/.git/refs/stash", "2", "1"),
+        ("/w/main/.git/packed-refs", "1", "0"),
+    ] {
+        let mut fleet = Fleet::park_world();
+        fleet.write_lanes(vec![with("repo", json!("o/r"))]);
+        fleet.plant_tracker("KEN-1", "started");
+        std::fs::write(
+            support::item_record(fleet.state_dir(), "KEN-1"),
+            r#"{"version":1,"issue_id":"KEN-1","branch":"ken-1"}"#,
+        )
+        .unwrap();
+        fleet.answer("CAT_PATH", path);
+        fleet.answer("CAT_STATUS", cat_status);
+        fleet.answer("TOUCH_STATUS", touch_status);
+        let before = fleet.lane("KEN-1");
+        let answer =
+            fleet.close(json!({"op": "close-lane", "item": "KEN-1", "mode": {"park": {"pr": 7}}}));
+        assert_eq!(answer["refusal"]["key"], "park-refused", "{path}: {answer}");
+        assert_eq!(
+            refusal_fields(&answer)["reason"],
+            "worktree-unread",
+            "{path}: {answer}"
+        );
+        assert_eq!(fleet.lane("KEN-1"), before);
+        assert!(
+            !fleet
+                .provider_calls()
+                .iter()
+                .any(|c| c.starts_with("stop ") || c == "stop-sandbox --item KEN-1")
+        );
     }
 }
 
