@@ -88,7 +88,6 @@
   - The pull request that caused the defect, as `#N`, several comma-separated.
   - Only when that pull request is known. Drop the line otherwise.
   - A review-born item that names its source PR in `[ORIGIN_CONTEXT]` leaves it empty.
-  - `orch-runtime report render`'s Escapes count reads this line and no other `#N`.
 - `[RESEARCH_REF]` / `[DXXX]` / `[DECISION_PATH]`: input `research_ref` / `decision_ref`, else inherited from the parent's description.
   - Filing record lines. Omit the line when absent.
   - Decision references use decider's `schemas/decision-format.md` § Cross-references.
