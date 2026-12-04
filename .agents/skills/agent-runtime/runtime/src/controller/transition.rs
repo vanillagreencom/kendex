@@ -541,7 +541,7 @@ pub fn request_transfer(
     r: &RequestTransfer,
     env: &Env,
 ) -> Result<TransferRequested> {
-    request_transfer_prepared(path, doc, r, env, || {
+    request_transfer_prepared(path, doc, r, env, |_| {
         Ok((std::borrow::Cow::Borrowed(r), None))
     })
 }
@@ -553,7 +553,9 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
     doc: &mut Document,
     r: &'a RequestTransfer,
     env: &Env,
-    prepare: impl FnOnce() -> std::result::Result<
+    prepare: impl FnOnce(
+        &Overseer,
+    ) -> std::result::Result<
         (std::borrow::Cow<'a, RequestTransfer>, Option<PathBuf>),
         E,
     >,
@@ -571,7 +573,7 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
     }
     // An open operation on an earlier generation still owns its effects.
     no_other_controller_intent(&intents, EffectOp::RequestTransfer, &target)?;
-    let (ready, resolved_socket) = prepare()?;
+    let (ready, resolved_socket) = prepare(&current)?;
     let r = ready.as_ref();
     pending_harness(&r.successor)?;
     current.require_tmux_actions()?;
@@ -1168,7 +1170,7 @@ fn transition_at(
 ) -> Result<Report> {
     Ok(match request {
         Request::RequestTransfer(r) => Report::RequestTransfer(Box::new(
-            request_transfer_prepared(path, doc, r, env, || {
+            request_transfer_prepared(path, doc, r, env, |_| {
                 Ok::<_, Error>((std::borrow::Cow::Borrowed(r), socket.map(Path::to_path_buf)))
             })?,
         )),

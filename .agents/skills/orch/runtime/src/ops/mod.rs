@@ -800,7 +800,7 @@ pub fn fleet_transition(
             path, doc, r,
         )?))),
         Request::RequestTransfer(r) => Ok(Report::RequestTransfer(Box::new(
-            controller::request_transfer_prepared(path, doc, r, env, || {
+            controller::request_transfer_prepared(path, doc, r, env, |current| {
                 let Some(settings) = host().ok().and_then(|host| host.accounts) else {
                     return Ok::<_, Error>((std::borrow::Cow::Borrowed(r), None));
                 };
@@ -814,11 +814,11 @@ pub fn fleet_transition(
                     &mut launch.successor,
                     &settings.launch,
                 )?;
-                // A controller record can already name its exact socket when
-                // the current process has no ambient reach.
-                let socket = crate::effects::fleet_reach(settings)
-                    .ok()
-                    .and_then(|reach| reach.socket);
+                let socket = agent_runtime::effects::overseer_socket(current).or_else(|| {
+                    crate::effects::fleet_reach(settings)
+                        .ok()
+                        .and_then(|reach| reach.socket)
+                });
                 Ok((std::borrow::Cow::Owned(*launch), socket))
             })?,
         ))),

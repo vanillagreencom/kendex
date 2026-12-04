@@ -4619,6 +4619,51 @@ fn an_old_open_transfer_remains_visible_but_requires_hand_finish() {
 }
 
 #[test]
+fn a_fresh_orch_transfer_uses_the_recorded_fleet_socket_over_ambient_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let ambient_dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let ambient = Server::start(ambient_dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-confirm");
+    runner.server_socket = ambient.socket.clone();
+    runner.init_fleet();
+
+    let predecessor = Owned::sleep();
+    let predecessor_pane = server.open_idle("predecessor", runner.state_dir());
+    let record = record_on(
+        &server,
+        runner.state_dir(),
+        &predecessor_pane,
+        Some((predecessor.pid(), &predecessor.start())),
+    );
+    plant(&runner, record.clone());
+    let ambient_panes = ambient.panes();
+
+    let started = runner.transfer_started(&request_for(&record, runner.state_dir(), "live"));
+    let settled = runner.wait_intent_settled(started["intent"].as_str().unwrap(), SETTLE);
+    assert_eq!(settled["outcome"], "confirmed", "{settled}");
+    assert_eq!(
+        settled["phase"]["socket"],
+        json!(server.socket),
+        "{settled}"
+    );
+    let fleet = runner.fleet();
+    let controller = &fleet["controller"];
+    assert_eq!(controller["generation"], 4, "{controller}");
+    assert_eq!(
+        controller["server_socket"],
+        json!(server.socket),
+        "{controller}"
+    );
+    let pane = controller["pane"].as_str().unwrap();
+    assert_eq!(settled["phase"]["pane"], pane, "{settled}");
+    assert!(server.panes().iter().any(|candidate| candidate == pane));
+    assert!(!server.panes().contains(&predecessor_pane));
+    assert!(!live(predecessor.pid()));
+    assert_eq!(ambient.panes(), ambient_panes);
+}
+
+#[test]
 fn a_fresh_orch_transfer_saves_reach_before_launch_and_replays_before_new_policy() {
     let dir = tempfile::tempdir().unwrap();
     let other_dir = tempfile::tempdir().unwrap();
