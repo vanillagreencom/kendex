@@ -87,8 +87,8 @@ lost builds keep their Cargo output and diagnostic records for retry.
 Older setup versions can still use the build folder directly, so cleanup
 leaves their output alone. Cleanup errors do not fail setup.
 
-Foreground setup prunes before running Cargo or returning an existing
-binary. Detached setup prunes after publishing a local build, so readers
+Setup prunes before returning an existing binary or running foreground
+Cargo. A detached build prunes after publishing a local build, so readers
 can use an older compatible binary while the build runs. Pruning removes
 every other key of <name> that nothing uses: its
 <cache>/bin/<name>-<key> binary, its <cache>/build/<name>/<key> folder and
@@ -596,7 +596,11 @@ if [ "$detach" -eq 1 ]; then
     exit 0
   }
   unbuilt() { answer runtime-unbuilt "cause=$1" "key=$key" "log=$log"; }
-  [ ! -x "$binary" ] || answer "key=$key" "binary=$binary"
+  answer_cached() {
+    prune || :
+    answer "key=$key" "binary=$binary"
+  }
+  [ ! -x "$binary" ] || answer_cached
   mkdir -p -- "$builds" "$cache/bin" || refuse cache-unwritable "path=$cache"
   # The mkdir guard protects the private owner record and its legacy status
   # link. Both start as "<start> <cap>" and gain the worker PID on handoff.
@@ -718,7 +722,7 @@ if [ "$detach" -eq 1 ]; then
     exec 3>&-
     answer runtime-building "key=$key" "log=$log"
   fi
-  [ ! -x "$binary" ] || answer "key=$key" "binary=$binary"
+  [ ! -x "$binary" ] || answer_cached
   case "$claim_status" in
     2)
       if [ "$fetch" -eq 0 ] && [ -f "$failed" ]; then unbuilt "$(cat -- "$failed")"; fi
