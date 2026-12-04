@@ -217,7 +217,7 @@ The brief opens the lane's workflow, `/orch start [ITEM]` or the tier's verb, in
 
 The launch closes a local or hosted lane's brief with these, in order:
 
-1. The `Admitted paths:` line carries the writing lane's physical checkout paths as JSON. The presence of `touched_excluded` selects an object with `include` and `exclude` arrays, even when either is empty. The exclusion array covers both spellings of a skill path. Otherwise the line gives an array of the admitted checkout paths. A record marked `unbounded` ([§ A joined launch](#a-joined-launch)) or `read_only` ([lane-launch.md § Shared files](lane-launch.md#shared-files)) omits the line.
+1. The `Admitted paths:` line carries the writing lane's physical checkout paths as JSON. The presence of `touched_excluded` selects an object with `include` and `exclude` arrays, even when either is empty. Without `touched_excluded`, the line gives an array of admitted checkout paths. A release starts by excluding both spellings of a skill path. Granting one spelling again lifts its physical exclusion. A record marked `unbounded` ([§ A joined launch](#a-joined-launch)) or `read_only` ([lane-launch.md § Shared files](lane-launch.md#shared-files)) omits the line.
 2. The unattended words.
 3. The lane mailbox monitor's arm line, for Claude Code and Copilot CLI ([watch-delivery.md § Lane mailbox monitor](watch-delivery.md#lane-mailbox-monitor)).
 4. The output-mode sentence of [skill-rules.md § Lane Output](skill-rules.md#lane-output).

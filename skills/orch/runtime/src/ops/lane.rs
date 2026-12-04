@@ -2656,7 +2656,6 @@ pub(super) fn park_lane(
         }),
         LaneStatus::Stopped if r.owed => {
             let row = lane_doc_mut(path, doc, index)?;
-            lane.migrate_paths(row)?;
             record::set(row, state::SANDBOX, state::STANDING);
             record::set(row, state::PARK_OWED, serde_json::to_value(r.owed_mark())?);
             Ok(LaneParked {
@@ -2688,7 +2687,6 @@ pub(super) fn park_lane(
                 parked.insert("ask".to_owned(), Value::from(ask.as_str()));
             }
             let row = lane_doc_mut(path, doc, index)?;
-            lane.migrate_paths(row)?;
             record::set(row, "status", LaneStatus::Parked.word());
             record::set(row, "parked", Value::Object(parked));
             sandbox_ended(row);
