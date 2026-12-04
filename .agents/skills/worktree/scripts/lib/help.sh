@@ -1167,8 +1167,9 @@ for the checkout's branch that merged into that default branch with the exact
 tip as its head. It writes the checkout tip and exits 0 when either check
 proves the merge. With neither proof it exits 1, including when the PR lookup
 cannot answer or the detached checkout has no branch to look up. An unread
-or unowned checkout exits 2. The SSH provider runs this check under its
-ownership lock before removing the checkout.
+or unowned checkout or a failure to resolve the default branch exits 2.
+The SSH provider runs this check under its ownership lock before removing
+the checkout.
 
 create --reuse asks the same question before its rebase and skips the rebase
 on a merged branch; create --restack and create --replay refuse there
