@@ -3,15 +3,20 @@
 // snapshot runs is read-only and hook-free.
 
 import assert from "node:assert/strict";
+import { spyOn } from "bun:test";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
+import * as watchdog from "../extensions/subagent/agent-end-watchdog.js";
 import { setGitExecFileForTests } from "../extensions/subagent/cwd-snapshot.js";
+import { inboxDir, processingDir } from "../extensions/subagent/paths.js";
 import { formatTaskRecordResult } from "../extensions/subagent/renderers.js";
-import { markTaskNeedsCompletion, pollPaneCompletions, readTaskRegistry, recordTaskDispatchFailure, refreshTaskDiagnostics } from "../extensions/subagent/tasks.js";
-import type { PaneTaskRecord } from "../extensions/subagent/types.js";
-import { ABSENT, cleanupNeedsCompletionWorlds, type Emitted, eventNames, fakePi, git, seedPaneTask, tempGitRepo, tempRuntimeRoot, waitForTaskRecord, writeOutbox } from "./needs-completion-fixture.js";
+import { runtimeDirForContext } from "../extensions/subagent/settings.js";
+import { markTaskNeedsCompletion, pollPaneCompletions, readTaskRegistry, recordTaskDispatchFailure, refreshTaskDiagnostics, settledRecoveryOutboxPath } from "../extensions/subagent/tasks.js";
+import type { PaneCompletionMessageDetails, PaneTaskRecord } from "../extensions/subagent/types.js";
+import { createHarness, fakeCtx, installExtension, teardown, withoutRealIntervals } from "./extension-fixture.js";
+import { ABSENT, cleanupNeedsCompletionWorlds, type Emitted, eventNames, fakePi, git, outboxPath, seedPaneTask, tempGitRepo, tempRuntimeRoot, waitForTaskRecord, writeOutbox } from "./needs-completion-fixture.js";
 
 after(cleanupNeedsCompletionWorlds);
 
@@ -143,6 +148,96 @@ test("entering needs_completion", async () => {
 		const { own, persisted } = await entry(root, repo);
 		assert.equal(`${own} | ${snapshot(persisted, repo)}`, `${expectOwn} | ${expectSnapshot}`, label);
 	}
+});
+
+test("an inbox task that settles without completion wakes its parent", { timeout: 5000 }, async () => {
+	const harness = createHarness({ childAgent: "rust", childPane: "1" });
+	const ctx = fakeCtx(harness);
+	const root = runtimeDirForContext(ctx);
+	const taskId = "restack";
+	const handlers: NonNullable<Parameters<typeof installExtension>[1]>["handlers"] = new Map();
+	const checks: Array<() => void> = [];
+	const schedule = spyOn(watchdog, "defaultScheduleAfter").mockImplementation((_delay, check) => {
+		checks.push(check);
+		return { cancel() {} };
+	});
+	const delivery = Promise.withResolvers<void>();
+	try {
+		await seedPaneTask(root, undefined, taskId, { status: "queued" });
+		const inbox = inboxDir(root, "rust");
+		mkdirSync(inbox, { recursive: true });
+		writeFileSync(join(inbox, `${taskId}.md`), "Resolve the restack conflicts.");
+		await withoutRealIntervals(async () => {
+			const start = await installExtension(harness, { handlers, sendUserMessage: async () => delivery.resolve() });
+			await start({}, ctx);
+		});
+		await delivery.promise;
+		for (const handler of handlers.get("agent_settled") ?? []) await handler({}, ctx);
+		assert.equal((await readTaskRegistry(root))[taskId]?.status, "needs_completion");
+		assert.equal(checks.length, 1);
+		checks[0]();
+		await waitForTaskRecord(root, taskId, (record) => record?.diagnostics?.some((entry) => entry.includes(watchdog.WATCHDOG_REASON)) === true);
+
+		const emitted: Emitted = [];
+		const wakeups: Array<{ taskId: string; status: string; triggerTurn: boolean }> = [];
+		const parent = {
+			...fakePi(emitted),
+			sendMessage(message: { details: PaneCompletionMessageDetails }, options: { triggerTurn: boolean }) {
+				for (const detail of message.details.completions) wakeups.push({ taskId: detail.taskId, status: detail.status, triggerTurn: options.triggerTurn });
+			},
+		};
+		assert.equal(await pollPaneCompletions(root, parent, true), 1);
+		assert.equal(await pollPaneCompletions(root, parent, true), 0);
+		assert.deepEqual(wakeups, [{ taskId, status: "needs_completion", triggerTurn: true }]);
+		assert.ok(existsSync(join(processingDir(root, "rust"), `${taskId}.md`)));
+		assert.equal((await readTaskRegistry(root))[taskId]?.outboxFile, outboxPath(root, taskId));
+	} finally {
+		for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+		schedule.mockRestore();
+		teardown(harness);
+	}
+});
+
+for (const order of ["recovery collected first", "real completion already present"] as const) {
+	test(`real completion is collected when ${order}`, async () => {
+		const root = tempRuntimeRoot();
+		const taskId = "resolved-restack";
+		const record = await seedPaneTask(root, tempGitRepo(), taskId);
+		const real = { agent: "rust", taskId, status: "completed", summary: "Restack completed" };
+		const recoveryFile = settledRecoveryOutboxPath(outboxPath(root, taskId));
+		const emitted: Emitted = [];
+		const parent = fakePi(emitted);
+		await watchdog.defaultWriteSyntheticOutbox(recoveryFile, watchdog.buildSyntheticOutbox("rust", taskId));
+		if (order === "recovery collected first") {
+			assert.equal(await pollPaneCompletions(root, parent, true), 1);
+			assert.equal((await readTaskRegistry(root))[taskId]?.status, "needs_completion");
+		}
+		writeOutbox(root, taskId, real);
+		assert.equal(await pollPaneCompletions(root, parent, true), 1);
+		assert.equal(await pollPaneCompletions(root, parent, true), 0);
+		const persisted = (await readTaskRegistry(root))[taskId];
+		assert.equal(persisted.status, "completed");
+		assert.equal(persisted.outboxFile, record.outboxFile);
+		assert.equal(existsSync(recoveryFile), false);
+		assert.deepEqual(JSON.parse(readFileSync(persisted.completionArchivePath!, "utf8")), real);
+	});
+}
+
+test("malformed recovery uses the existing task and preserves its real outbox path", async () => {
+	const root = tempRuntimeRoot();
+	const taskId = "malformed-recovery";
+	const realOutbox = outboxPath(root, taskId);
+	await seedPaneTask(root, tempGitRepo(), taskId);
+	const recoveryFile = settledRecoveryOutboxPath(realOutbox);
+	mkdirSync(dirname(recoveryFile), { recursive: true });
+	writeFileSync(recoveryFile, "{");
+	utimesSync(recoveryFile, new Date(0), new Date(0));
+	assert.equal(await pollPaneCompletions(root, fakePi([])), 0);
+	const records = await readTaskRegistry(root);
+	assert.deepEqual(Object.keys(records), [taskId]);
+	assert.equal(records[taskId].outboxFile, realOutbox);
+	assert.equal(records[taskId].status, "needs_completion");
+	await waitForTaskRecord(root, taskId, hasSnapshot);
 });
 
 test("markTaskNeedsCompletion returns before the snapshot patch completes", async () => {

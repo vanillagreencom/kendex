@@ -37,7 +37,7 @@ import {
 	cycleAgentDashboard,
 	normalizeAgentDashboardVisibility,
 } from "./dashboard-visibility.js";
-import { isFileLockTimeoutError } from "./file-lock.js";
+import { atomicWriteFile, isFileLockTimeoutError } from "./file-lock.js";
 import { registerSettledHandler } from "./settled-handler.js";
 import {
 	addArtifactPathSection,
@@ -191,6 +191,7 @@ import {
 	refreshTaskDiagnostics,
 	taskNeedsSummaryBackfill,
 	resetPaneCompletionDedup,
+	settledRecoveryOutboxPath,
 	updateTaskRegistry,
 	upsertTaskRecord,
 	writePaneRegistry,
@@ -540,10 +541,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	// Missing-completion watchdog: rides on `pi.on("agent_settled")`
-	// for tasks delivered without an inbox file (bridge follow-ups). The handler
-	// above already covers the childCurrentTaskFile path; this watchdog covers
-	// active task records for the same agent that lack a processing file.
+	// Only a collected outbox wakes the parent. The local needs_completion mark
+	// keeps the inbox task recoverable while the watchdog waits out the grace.
 	let lastChildLifecycleCtx: ExtensionContext | undefined;
 	const agentEndWatchdog = createAgentEndWatchdog({
 		graceMs: watchdogGraceMsFromEnv(),
@@ -556,18 +555,11 @@ export default function (pi: ExtensionAPI) {
 			return records[taskId];
 		},
 		outboxExists: defaultOutboxExists,
-		isPaneIdle: async () => {
-			try {
-				return lastChildLifecycleCtx?.isIdle?.() ?? true;
-			} catch {
-				return true;
-			}
-		},
-		writeSyntheticOutbox: defaultWriteSyntheticOutbox,
+		isPaneIdle: async (_root, agentName) => !rateLimitWatchdog.isAwaitingRetry(agentName) && lastChildLifecycleCtx?.isIdle() === true,
+		writeSyntheticOutbox: (outboxFile, payload) => defaultWriteSyntheticOutbox(settledRecoveryOutboxPath(outboxFile), payload),
 		markFired: async (runtimeRoot, agentName, taskId, payload) => {
 			await markTaskNeedsCompletion(runtimeRoot, agentName, taskId, {
 				diagnostic: `${payload.summary} (reason: ${WATCHDOG_REASON})`,
-				outboxFile: completionPath(runtimeRoot, agentName, taskId),
 			});
 		},
 		logWarn: (msg) => {
@@ -606,8 +598,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// The idle-stall watchdog polls active tasks for
-	// pi-core post-compaction stalls where no terminal lifecycle event fires. Reuses
-	// the W5 O_EXCL writer so a racing real complete_subagent always wins.
+	// pi-core post-compaction stalls where no terminal lifecycle event fires. Its
+	// outbox writer leaves an existing completion in place.
 
 	const idleStallWatchdog = createIdleStallWatchdog({
 		intervalMs: stallWatchdogIntervalMsFromEnv(),
@@ -1318,8 +1310,7 @@ export default function (pi: ExtensionAPI) {
 				validation: params.validation ?? [],
 				...(params.notes ? { notes: params.notes } : {}),
 			};
-			await fs.promises.mkdir(path.dirname(outboxFile), { recursive: true, mode: 0o700 });
-			await fs.promises.writeFile(outboxFile, JSON.stringify(completion, null, 2), { encoding: "utf-8", mode: 0o600 });
+			await atomicWriteFile(outboxFile, JSON.stringify(completion, null, 2));
 			rateLimitWatchdog.cancel(childAgentName);
 			pendingChildCompletion = { agent: childAgentName, taskId, status: params.status, outboxFile };
 			return {
@@ -1561,7 +1552,7 @@ export default function (pi: ExtensionAPI) {
 			let missingDiagnostic = `Task fully settled but ${childAgentName} did not call complete_subagent. Expected completion outbox: ${outboxFile}`;
 			if (!pendingMatches) {
 				const parsed = await readPaneCompletionFile(outboxFile);
-				if (parsed.completion) manualCompletionOk = true;
+				if (parsed.completion) manualCompletionOk = parsed.completion.status !== "needs_completion";
 				else if (parsed.exists && parsed.error) missingDiagnostic = completionParseErrorMessage(outboxFile, parsed.error);
 				else {
 					// Parent's pollPaneCompletions may have already archived the outbox file via
@@ -1579,6 +1570,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (!pendingMatches && !manualCompletionOk) {
+				agentEndWatchdog.onAgentEnd({ runtimeRoot, agentName: childAgentName, taskId });
 				const updatedNeedsCompletion = await markTaskNeedsCompletion(runtimeRoot, childAgentName, taskId, {
 					diagnostic: missingDiagnostic,
 					outboxFile,
@@ -1657,6 +1649,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		resetModelWarning();
+		lastChildLifecycleCtx = undefined;
 		// Every poller stops before the first await: a tick during a stalled
 		// drain could otherwise claim and deliver work after shutdown began.
 		childTitleCancellation.abort();
