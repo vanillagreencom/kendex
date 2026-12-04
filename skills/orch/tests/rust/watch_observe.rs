@@ -7795,7 +7795,9 @@ exec '{original}' "$@"
     lanes[2]["touched"] = json!(["elsewhere.rs"]);
     lanes[3]["touched"] = json!(["deadline.rs"]);
     lanes[3]["in_scope"] = json!(["deadline.rs"]);
-    fleet.set_lanes(lanes.into());
+    // The deadline probe must signal before the other asks do their reads.
+    let [publisher_lane, holder_lane, unscoped_lane, slow_lane] = lanes;
+    fleet.set_lanes(vec![slow_lane, publisher_lane, holder_lane, unscoped_lane]);
     let mut record = fleet.runner.fleet();
     record["intents"] = json!(intents);
     fleet.runner.write_fleet(&record);
@@ -7834,6 +7836,8 @@ exec '{original}' "$@"
         ),
     );
     let clock = FakeClock::new();
+    let lookup_overrun = Duration::from_secs(121);
+    let wall_after_probe = clock.wall_secs() + lookup_overrun.as_secs();
     let body = json!({
         "kind": "shared-publication", "item": "KEN-1", "repo": "o/r",
         "ref": "refs/heads/release", "head": head,
@@ -7853,17 +7857,17 @@ exec '{original}' "$@"
         mailbox.join("to-overseer.jsonl"),
         format!(
             "{}\n{}\n{}\n",
-            ask("publication-ask", "KEN-1", clock.wall_secs() - 180, &body),
+            ask("publication-ask", "KEN-1", wall_after_probe - 180, &body),
             ask(
                 "expired-publication",
                 "KEN-1",
-                clock.wall_secs() - 1000,
+                wall_after_probe - 1000,
                 &body
             ),
             ask(
                 "wrong-head-publication",
                 "KEN-1",
-                clock.wall_secs() + 1,
+                wall_after_probe + 1,
                 &wrong_head
             ),
         ),
@@ -7901,12 +7905,7 @@ exec '{original}' "$@"
         ordinary_mailbox.join("to-overseer.jsonl"),
         format!(
             "{}\n",
-            ask(
-                "ordinary-publication",
-                "KEN-3",
-                clock.wall_secs(),
-                &ordinary
-            )
+            ask("ordinary-publication", "KEN-3", wall_after_probe, &ordinary)
         ),
     )
     .unwrap();
@@ -7998,7 +7997,7 @@ exec '{}' "$@"
     mail::register(&mut runner, &fleet.path(), &settings).unwrap();
     run_driven(runner, &clock, &paths, &identity, || {
         await_ready(&ready);
-        clock.release(Duration::from_secs(121));
+        clock.release(lookup_overrun);
         std::fs::write(&release, "").unwrap();
         clock.await_sleepers(1)
     })

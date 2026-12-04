@@ -638,6 +638,16 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn overlap_fields(item: &str, file: &str, holder: &str) -> Vec<(String, String)> {
+    let overlaps = json!([{"file": file, "holder": holder}]).to_string();
+    pairs(&[
+        ("item", item),
+        ("file", file),
+        ("holder", holder),
+        ("overlaps", &overlaps),
+    ])
+}
+
 /// At the holder: a holder in its review whose recorded harness is a live
 /// process blocks the launch with its id and nothing is written; the same
 /// holder ended, its record still reading `running`, yields: the launch is
@@ -662,10 +672,7 @@ fn a_live_holder_in_review_blocks_the_launch_and_a_gone_one_yields() {
     let out = fleet.op(&launch("KEN-L", fleet.state_dir().as_path()));
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap");
-    assert_eq!(
-        fields,
-        pairs(&[("item", "KEN-L"), ("file", "src/a.sh"), ("holder", "KEN-H")])
-    );
+    assert_eq!(fields, overlap_fields("KEN-L", "src/a.sh", "KEN-H"));
     assert!(
         stderr(&out)
             .starts_with("orch-runtime: launch-overlap item=KEN-L file=src/a.sh holder=KEN-H"),
@@ -753,10 +760,7 @@ fn a_launch_over_a_done_record_is_judged_as_a_first_launch() {
     let out = fleet.op(&request);
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap", "{}", stderr(&out));
-    assert_eq!(
-        fields,
-        pairs(&[("item", "KEN-L"), ("file", "src/a.sh"), ("holder", "KEN-H")])
-    );
+    assert_eq!(fields, overlap_fields("KEN-L", "src/a.sh", "KEN-H"));
     assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
 
     end(&mut harness);
@@ -843,7 +847,7 @@ fn a_relaunch_meets_a_live_holder_of_its_recorded_path_and_is_never_joined() {
             assert_eq!(key, "launch-overlap", "{row}, {stage}: {}", stderr(&out));
             assert_eq!(
                 fields,
-                pairs(&[("item", "KEN-R"), ("file", "src/a.sh"), ("holder", "KEN-H")]),
+                overlap_fields("KEN-R", "src/a.sh", "KEN-H"),
                 "{row}, {stage}: the record's scope leaves docs/x.md out"
             );
             assert_eq!(
@@ -966,11 +970,7 @@ fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
     );
     assert_eq!(
         refusal(&relaunch).1,
-        pairs(&[
-            ("item", "KEN-R"),
-            ("file", "src/new.sh"),
-            ("holder", "KEN-H")
-        ])
+        overlap_fields("KEN-R", "src/new.sh", "KEN-H")
     );
     assert_eq!(addition["result"]["recorded"], true, "{addition}");
     assert_eq!(
@@ -1014,7 +1014,7 @@ fn pre_relaunch_additions_keep_a_stopped_owners_open_pr_hold() {
     let ask = json!({"item": "KEN-C", "paths": [file]});
     let pr_refusal = (
         "launch-overlap".to_owned(),
-        pairs(&[("item", "KEN-C"), ("file", file), ("holder", "#7")]),
+        overlap_fields("KEN-C", file, "#7"),
     );
     fleet.write_lanes(vec![owner.clone(), asking.clone()]);
     assert_eq!(refusal(&fleet.admit(&ask)), pr_refusal);
@@ -1099,7 +1099,7 @@ fn an_open_pull_with_a_deleted_head_repo_blocks_widening_for_its_recorded_owner(
         refusal(&fleet.admit(&ask)),
         (
             "launch-overlap".to_owned(),
-            pairs(&[("item", "KEN-B"), ("file", file), ("holder", "#7")])
+            overlap_fields("KEN-B", file, "#7")
         )
     );
     assert_eq!(fleet.fleet(), before);
@@ -1154,11 +1154,7 @@ fn a_stopped_record_with_an_unconfirmed_pane_or_live_wake_cannot_stage_paths() {
             refusal(&addition),
             (
                 "launch-overlap".to_owned(),
-                pairs(&[
-                    ("item", "KEN-R"),
-                    ("file", "src/new.sh"),
-                    ("holder", "KEN-H")
-                ])
+                overlap_fields("KEN-R", "src/new.sh", "KEN-H")
             )
         );
         assert_eq!(fleet.fleet(), before, "{source}");
@@ -1442,6 +1438,7 @@ fn a_path_only_one_source_names_overlaps_the_holder() {
     fleet.item("KEN-1", "`src/a.sh`", 0, &[]);
     fleet.item("KEN-2", "`docs/only.md`", 0, &[]);
     fleet.item("KEN-3", "`docs/only.md`", 0, &[]);
+    fleet.gh_api(&gh_map(&[]));
     let rows = [
         ("KEN-1", json!({}), "src/a.sh"),
         (
@@ -1466,16 +1463,11 @@ fn a_path_only_one_source_names_overlaps_the_holder() {
         let out = fleet.op(&request);
         let (key, fields) = refusal(&out);
         assert_eq!(key, "launch-overlap", "{item}: {}", stderr(&out));
-        assert_eq!(
-            fields,
-            pairs(&[("item", item), ("file", file), ("holder", "KEN-H")]),
-            "{item}"
-        );
+        assert_eq!(fields, overlap_fields(item, file, "KEN-H"), "{item}");
     }
     assert_eq!(fleet.lane_count(), 1, "nothing was launched");
     // The same brief and range with no live holder: the record carries the
     // whole union, sorted, the brief's non-path tokens left out.
-    fleet.gh_api(&gh_map(&[]));
     end(&mut harness);
     let mut request = launch("KEN-3", fleet.state_dir().as_path());
     request["brief_file"] = json!(brief.display().to_string());
@@ -1538,11 +1530,7 @@ fn items_naming_their_renders_hold_each_files_render_and_disjoint_ones_both_laun
     assert_eq!(key, "launch-overlap");
     assert_eq!(
         fields,
-        pairs(&[
-            ("item", "KEN-C"),
-            ("file", "skills/a/SKILL.md"),
-            ("holder", "KEN-A")
-        ])
+        overlap_fields("KEN-C", "skills/a/SKILL.md", "KEN-A")
     );
     end(&mut harness);
 }
@@ -2207,10 +2195,7 @@ fn a_running_lanes_added_path_widens_its_record_or_is_refused_by_a_live_holder()
     let out = fleet.admit(&json!({"item": "KEN-L", "paths": ["src/c.sh"]}));
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap");
-    assert_eq!(
-        fields,
-        pairs(&[("item", "KEN-L"), ("file", "src/c.sh"), ("holder", "KEN-H")])
-    );
+    assert_eq!(fields, overlap_fields("KEN-L", "src/c.sh", "KEN-H"));
     assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
 
     // A launcher's judgement before its record stands: answered, nothing
@@ -2269,10 +2254,7 @@ fn an_admitted_folder_entry_without_its_slash_holds_the_files_under_it() {
         let out = fleet.admit(&json!({"item": "KEN-O", "paths": [file]}));
         let (key, fields) = refusal(&out);
         assert_eq!(key, "launch-overlap", "{holder}: {}", stderr(&out));
-        assert_eq!(
-            fields,
-            pairs(&[("item", "KEN-O"), ("file", file), ("holder", holder)])
-        );
+        assert_eq!(fields, overlap_fields("KEN-O", file, holder));
         assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
     };
     let refused_under = |holder: &str| refused_at(holder, "src/sub/a.rs");
@@ -2350,14 +2332,7 @@ fn an_admitted_folder_entry_without_its_slash_holds_the_files_under_it() {
     let out = fleet.op_with(&launch("KEN-RS", &root), &[("ORCH_DELIVERY", "pr")]);
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap", "relaunch: {}", stderr(&out));
-    assert_eq!(
-        fields,
-        pairs(&[
-            ("item", "KEN-RS"),
-            ("file", "src/sub/a.rs"),
-            ("holder", "KEN-H")
-        ])
-    );
+    assert_eq!(fields, overlap_fields("KEN-RS", "src/sub/a.rs", "KEN-H"));
     assert_eq!(fleet.fleet(), before, "a refused relaunch writes nothing");
 }
 
@@ -2385,10 +2360,7 @@ fn a_running_lanes_added_path_is_judged_in_its_lanes_repository() {
     let out = fleet.admit(&json!({"item": "KEN-B", "paths": ["src/a.sh"]}));
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap", "{}", stderr(&out));
-    assert_eq!(
-        fields,
-        pairs(&[("item", "KEN-B"), ("file", "src/a.sh"), ("holder", "KEN-A")])
-    );
+    assert_eq!(fields, overlap_fields("KEN-B", "src/a.sh", "KEN-A"));
     assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
 
     let out = fleet.admit(&json!({"item": "KEN-B", "repo": "o/other", "paths": ["src/n.sh"]}));
@@ -2605,10 +2577,7 @@ fn an_unowned_open_pull_request_holds_paths_against_a_first_launch() {
     let out = fleet.op(&request);
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap");
-    assert_eq!(
-        fields,
-        pairs(&[("item", "KEN-N"), ("file", "docs/x.md"), ("holder", "#8")])
-    );
+    assert_eq!(fields, overlap_fields("KEN-N", "docs/x.md", "#8"));
     assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before);
 
     // A body line `Closes KEN-N` names the candidate's own pull request on a
@@ -2778,11 +2747,7 @@ fn a_recorded_security_fix_admits_only_its_own_dependabot_pull() {
             assert_eq!(key, "launch-overlap", "{name}: {}", stderr(&out));
             assert_eq!(
                 fields,
-                pairs(&[
-                    ("item", FIX),
-                    ("file", "package-lock.json"),
-                    ("holder", expected_holder)
-                ]),
+                overlap_fields(FIX, "package-lock.json", expected_holder),
                 "{name}",
             );
             assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before, "{name}");
@@ -2985,10 +2950,7 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     let before = fleet.fleet();
     let (key, fields) = refusal(&fleet.op_with(&request, &cap));
     assert_eq!(key, "launch-overlap");
-    assert_eq!(
-        fields,
-        pairs(&[("item", "KEN-L"), ("file", "src/a.sh"), ("holder", "KEN-H")])
-    );
+    assert_eq!(fields, overlap_fields("KEN-L", "src/a.sh", "KEN-H"));
     assert_eq!(fleet.fleet(), before);
     assert!(inbox(&root, "KEN-H").is_empty());
 
@@ -3703,14 +3665,7 @@ fn a_preparing_lane_holds_its_directory_against_a_first_launch() {
     let out = runner.op_fleet(&candidate("KEN-2210", "src/new.sh"));
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap");
-    assert_eq!(
-        fields,
-        pairs(&[
-            ("item", "KEN-2210"),
-            ("file", "src/new.sh"),
-            ("holder", "KEN-2209"),
-        ])
-    );
+    assert_eq!(fields, overlap_fields("KEN-2210", "src/new.sh", "KEN-2209"));
     let fleet = runner.fleet();
     let lanes = fleet["lanes"].as_array().unwrap();
     assert_eq!(lanes.len(), 1, "no record is the second's: {fleet}");
