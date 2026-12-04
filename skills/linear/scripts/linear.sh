@@ -33,7 +33,7 @@ Resources:
   attachments    Files an issue references, read live (list), and one download (fetch)
   session-status  Aggregated session status for /start workflow
   auth-check      Credential, actor and team preflight (--strict fails with no team)
-  auth-mint       Mint app token JSON from the client pair without writing files
+  auth-mint       Mint app token JSON with its granted scope (see auth-mint --help)
   done-when       Parse a description's Done-when checklist (parse); reads nothing
   workflow-roles  Read local state and label role names (no credential needed)
   journal         Opt-in bounded attempt metadata (start, stop, read)
@@ -74,13 +74,15 @@ Environment:
                   Never renewed or cached; replace an expired or revoked token.
   LINEAR_CLIENT_ID / LINEAR_CLIENT_SECRET
                   App credentials in .env.local. Together they win over the key
-                  when no app token is set. Tokens use the default scope
+                  when no app token is set. The default scope is
                   read,write,issues:create,comments:create,timeSchedule:write,
                   initiative:read,initiative:write,customer:read,customer:write.
                   Set LINEAR_APP_ASSIGNABLE_CLIENT_ID to the delegation app's
-                  client ID to add app:assignable to that app's mints.
-                  auth-mint prints access_token and expires_at and writes no
-                  file; the pair's API path keeps its token until it expires in
+                  client ID to add app:assignable to that app's default scope.
+                  auth-mint --read-and-comment requests read,comments:create
+                  for a dedicated app. auth-mint prints access_token,
+                  expires_at and scope and never stores the minted token.
+                  The pair's API path keeps its token until it expires in
                   kendex/linear-oauth/ under XDG_CACHE_HOME, else ~/.cache,
                   or, when neither is set or this user cannot write there, in
                   kendex-linear-oauth-<uid>/ under TMPDIR or /tmp.

@@ -19,8 +19,10 @@ Read when selecting, checking or renewing the credential a Linear command uses, 
 
 ## Explicit mint
 
-- Run `linear.sh auth-mint` from a checkout with the client pair to request the default scope. Use `linear.sh auth-mint --read-and-comment` to request exactly `read,comments:create`.
-- Both modes write no files and print JSON with `access_token`, `expires_at` in epoch seconds, and `scope`. Compare the granted `scope` with the scopes you intend to publish. Linear returns the grant as a space-separated string. See [client credentials tokens](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens).
+- Run `linear.sh auth-mint` from a checkout with the client pair to request the default scope.
+- Use `linear.sh auth-mint --read-and-comment` with a dedicated application that always requests exactly `read,comments:create`. Changing the scope set replaces the app's existing workspace credentials. See [when credentials become invalid](https://linear.app/developers/oauth-2-0-authentication#when-credentials-become-invalid).
+- Both modes print JSON with `access_token`, `expires_at` in epoch seconds, and `scope`. The command returns the grant as a space-separated string, including when an older app receives an array. Compare the grant with the scopes you intend to publish. See [client credentials tokens](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens).
+- The command never stores the minted token. Opt-in [request journaling](request-journal.md) and rate-limit holds still apply.
 - A reply without a usable grant fails with `linear-auth: token=missing-scope`.
 
 ## Delegation scope

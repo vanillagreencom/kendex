@@ -184,12 +184,12 @@ linear_mint_token() (
     fi
     local LINEAR_AUTH_KIND="app"
     linear_resolve_credentials || return 1
-    local mode="${1:-}" scope="$_LINEAR_APP_SCOPE"
-    [[ "$mode" != read-and-comment ]] || scope='read,comments:create'
+    local mode="${1:-}"
+    [[ "$mode" != read-and-comment ]] || _LINEAR_APP_SCOPE='read,comments:create'
     local now reply http_code response payload payload_quote cached
     now=$(date +%s) || return 1
     # Environment values cannot contain NUL; it separates credentials on stdin.
-    payload=$(printf '%s\0%s' "$LINEAR_CLIENT_ID" "$LINEAR_CLIENT_SECRET" | jq -Rsr --arg scope "$scope" '
+    payload=$(printf '%s\0%s' "$LINEAR_CLIENT_ID" "$LINEAR_CLIENT_SECRET" | jq -Rsr --arg scope "$_LINEAR_APP_SCOPE" '
         split("\u0000") |
         "grant_type=client_credentials&scope=" + ($scope | @uri) + "&client_id=" + (.[0] | @uri) +
         "&client_secret=" + (.[1] | @uri)') || return 1
@@ -212,14 +212,23 @@ linear_mint_token() (
         jq -cn --arg code "$http_code" '{error: ("linear-auth: token-http=" + $code)}' >&2
         return 1
     fi
+    # Older Linear apps return an array. Validate each token before joining so
+    # malformed entries cannot appear as several grants (RFC 6749 § 3.3).
     if ! cached=$(jq -ce --argjson now "$now" --arg mode "$mode" '
+        def normalized_scope:
+            if type == "string" then split(" ")
+            elif type == "array" then .
+            else [] end |
+            if length > 0 and all(.[]; type == "string" and test("\\A[\\x21\\x23-\\x5B\\x5D-\\x7E]+\\z"))
+            then join(" ") else null end;
         select(.token_type == "Bearer") |
         select(.access_token | type == "string" and length > 0) |
         select(.expires_in | type == "number" and . > 60 and . <= 2592000 and . == floor) |
-        {access_token, expires_at: ($now + .expires_in), scope} |
-        if $mode == "" then del(.scope)
-        elif (.scope | type == "string" and test("\\S")) then .
-        else "missing-scope" end' <<<"$response"); then
+        {access_token, expires_at: ($now + .expires_in)} as $token |
+        if $mode == "" then $token
+        else (.scope | normalized_scope) as $scope |
+            if $scope == null then "missing-scope" else $token + {scope: $scope} end
+        end' <<<"$response"); then
         echo '{"error": "linear-auth: token=invalid-response"}' >&2
         return 1
     fi

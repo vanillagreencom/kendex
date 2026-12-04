@@ -10,13 +10,16 @@ Usage: auth-mint [--read-and-comment]
 
 Requires LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET (op:// supported).
 Prints {"access_token": ..., "expires_at": ..., "scope": ...}.
-The expiry is in epoch seconds. The scope is Linear's space-separated grant.
---read-and-comment requests exactly read,comments:create.
+The expiry is in epoch seconds. The scope is Linear's grant as a space-separated string.
+--read-and-comment requests exactly read,comments:create. Use a dedicated app
+that always mints with these scopes. Changing scopes replaces that app's
+existing workspace credentials.
 Without the flag, requests read,write,issues:create,comments:create,
 timeSchedule:write,initiative:read,initiative:write,customer:read,
 customer:write. Set LINEAR_APP_ASSIGNABLE_CLIENT_ID to the delegation app's
-client ID to add app:assignable to that app's default mints. Writes no files
-and ignores other credentials.
+client ID to add app:assignable to that app's default mints.
+Ignores other credentials and never stores the minted token.
+Request journaling and rate-limit holds still apply.
 EOF
         exit 0 ;;
     --read-and-comment) mode=read-and-comment; shift ;;
