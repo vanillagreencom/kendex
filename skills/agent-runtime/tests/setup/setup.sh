@@ -209,8 +209,67 @@ concurrent_placement() {
   assert_eq "$(calls)" "$((before + 1))" 'concurrent setup: the claim prevents a second Cargo call before trim'
 }
 
+prune_before_cargo() {
+  local cache="$TMP_ROOT/cache-prune-order" project="$TMP_ROOT/prune-project"
+  local registry="$TMP_ROOT/prune-registry.json" hold="$TMP_ROOT/prune-cargo"
+  local builds="$cache/build/agent-runtime" unused key pid status=0 before
+  local FAKE_CARGO_LOG="$TMP_ROOT/prune-cargo.log"
+  export FAKE_CARGO_LOG
+  : >"$FAKE_CARGO_LOG"
+  unused="$(printf '%064d' 1)"
+  mkdir -p "$project/skills/agent-runtime" "$builds/$unused/.cargo" "$builds/$unused/release" "$cache/bin"
+  ln -s "$PKG/runtime" "$project/skills/agent-runtime/runtime"
+  printf '[{"state":"ok","folder":"%s"}]\n' "$project" >"$registry"
+  printf '#!/bin/sh\n' >"$TMP_ROOT/unused-binary"
+  chmod -- 755 "$TMP_ROOT/unused-binary"
+  cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$unused"
+  printf 'agent-runtime: %s/src/main.rs\n' "$TMP_ROOT/gone" >"$TMP_ROOT/unused-dep-info"
+  cp "$TMP_ROOT/unused-dep-info" "$builds/$unused/release/agent-runtime.d"
+  : >"$builds/$unused/.cargo/old-output"
+
+  : >"$hold"
+  FAKE_KENDEX_REGISTRY="$registry" FAKE_CARGO_HOLD="$hold" FAKE_CARGO_EXIT=1 AGENT_RUNTIME_CACHE="$cache" \
+    "$SETUP" >"$TMP_ROOT/prune-out" 2>"$TMP_ROOT/prune-err" &
+  pid=$!
+  await_marker "$hold.pid" || fail 'prune order: setup reaches fixture Cargo'
+  if [ ! -e "$builds/$unused" ]; then
+    pass 'prune order: the unused build folder is gone when Cargo starts'
+  else
+    fail 'prune order: the unused build folder is gone when Cargo starts'
+  fi
+  if [ -x "$cache/bin/agent-runtime-$unused" ] && cmp -s "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$unused"; then
+    pass 'prune order: the unused binary is still executable with the same contents'
+  else
+    fail 'prune order: the unused binary is still executable with the same contents'
+  fi
+  rm -- "$hold"
+  wait "$pid" || status=$?
+  assert_eq "$status|$(cat "$TMP_ROOT/prune-out")" '1|' 'prune order: Cargo fails without publishing a new binary'
+
+  # Fleet can install the desired binary ahead of setup. The next foreground
+  # call still has unused build output to remove.
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
+  cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$key"
+  mkdir -p "$builds/$unused/release"
+  cp "$TMP_ROOT/unused-dep-info" "$builds/$unused/release/agent-runtime.d"
+  before="$(calls)"
+  FAKE_KENDEX_REGISTRY="$registry" run "$cache" "$SETUP"
+  assert_eq "$RC|$OUT|$(calls)" "0|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key|$before" \
+    'prune order: a cached foreground setup returns the binary without Cargo'
+  if [ ! -e "$builds/$unused" ] && [ -x "$cache/bin/agent-runtime-$unused" ] &&
+    [ -f "$builds/$key/.cargo/release/deps/object.rlib" ]; then
+    pass 'prune order: cached foreground setup removes unused output and keeps current output and the old binary'
+  else
+    fail 'prune order: cached foreground setup removes unused output and keeps current output and the old binary'
+  fi
+}
+
 if [ "${1:-}" = placement-race ]; then
   concurrent_placement
+  exit "$((FAIL != 0))"
+fi
+prune_before_cargo
+if [ "${1:-}" = prune-order ]; then
   exit "$((FAIL != 0))"
 fi
 
@@ -468,7 +527,7 @@ env -u AGENT_RUNTIME_CACHE XDG_CACHE_HOME="$TMP_ROOT/xdg" "$SETUP" >"$TMP_ROOT/o
 assert_eq "$RC" 0 'setup under XDG_CACHE_HOME exits 0' "$TMP_ROOT/err"
 assert_eq "$(cat "$TMP_ROOT/out")" "agent-runtime-setup: key=$KEY binary=$TMP_ROOT/xdg/kendex/agent-runtime/bin/agent-runtime-$KEY" 'the default cache is kendex/agent-runtime under XDG_CACHE_HOME'
 
-# --- after a build, setup removes the keys nothing uses ---------------------
+# --- before Cargo, setup removes build output no key uses -------------------
 # One cache holding a key of each kind setup tells apart, then a build of the
 # package's key from a registered copy of the package, since a build from a
 # checkout no record names removes nothing. The registered checkouts beside
@@ -606,11 +665,11 @@ mkdir -p "$PB/$FLIGHT/release"
 COLUMNS=40 run "$PC" "$SETUP" --runtime "$PACKAGE"
 assert_eq "$RC|$OUT|$ERR" "0|agent-runtime-setup: key=$KEY binary=$PC/bin/agent-runtime-$KEY|" 'prune: the build passes with its one line and no diagnostic'
 expected_bin=""
-for k in "$KEY" $CHECKOUT_KEYS "$UNRECORDED" "$LOCKED" "$RUNNING" "$FLEET"; do
+for k in "$KEY" $CHECKOUT_KEYS "$UNRECORDED" "$LOCKED" "$RUNNING" "$FLEET" "$UNUSED" "$STALE"; do
   [ "$k" = "$BUILDING_KEY" ] || expected_bin="$expected_bin
 agent-runtime-$k"
 done
-assert_eq "$(ls -A "$PC/bin" | sort)" "$(printf '%s\n' "$expected_bin" | sed '/^$/d' | sort)" 'prune: bin/ keeps the built, checkout, unrecorded, claimed, running and installed keys alone'
+assert_eq "$(ls -A "$PC/bin" | sort)" "$(printf '%s\n' "$expected_bin" | sed '/^$/d' | sort)" 'prune: bin/ keeps every binary'
 expected_build="$KEY
 $BUILDING_KEY
 $BUILDING_KEY.failed

@@ -28,7 +28,7 @@ Usage: setup [--runtime DIR] [--name NAME] [--offline]
                    caller while PATH exists
   --cap SECONDS    with --detach: the preparation bound (default 1200);
                    a fetch or Cargo build past it is ended as unbuilt.
-                   Setup finishes placement and cleanup after preparation.
+                   Setup places the binary and trims its build after preparation.
 
 Computes the crate's build key (lib/key.sh: one sha256 over Cargo.toml,
 Cargo.lock, every file under src/, and the same inputs of every path
@@ -87,17 +87,18 @@ lost builds keep their Cargo output and diagnostic records for retry.
 Older setup versions can still use the build folder directly, so cleanup
 leaves their output alone. Cleanup errors do not fail setup.
 
-After cleanup, setup removes every other key of <name> that nothing uses:
-its <cache>/bin/<name>-<key>, its <cache>/build/<name>/<key> folder and the
-key's .lock, .log, .failed and .told-* files. A key is in use while a
+Before running Cargo or returning an existing binary in the foreground,
+setup prunes the build output of every other key of <name> that nothing uses:
+its <cache>/build/<name>/<key> folder and the key's .lock, .log, .failed and
+.told-* files. Setup keeps every binary in <cache>/bin. A key is in use while a
 running process's arguments name it, while a running cargo builds a runtime
 whose sources key to it, or while a recorded checkout resolves to it: the
 home directory, and each folder `kendex project list --json` names with
 every worktree of its repository, each read through its skills/*/runtime,
 .<dir>/skills/*/runtime and .<dir>/<dir>/skills/*/runtime sources. Setup
-also keeps a key whose build holds its claim, a binary whose dep-info names
-no source it was built from, and a binary with no build folder (installed
-from elsewhere). An unused, unclaimed folder with neither a binary nor a
+also keeps the records of a key whose build holds its claim, a binary whose
+dep-info names no source it was built from, and a binary with no build folder
+(installed from elsewhere). An unused, unclaimed folder with neither a binary nor a
 .failed record loses only its private .cargo target. If the build's own
 runtime, or a checkout a binary's dep-info (cargo's record of its sources) names
 that still stands, lies outside the recorded ones, such as a hosted lane's
@@ -164,20 +165,17 @@ with_claim_update() (
   exit "$status"
 )
 
-# prune: usage()'s removal after a build, run in a subshell so no read in it
+# prune: usage()'s removal before Cargo or foreground reuse. A subshell means no read
 # can end the setup. It removes only what it proved unused; every read it
 # cannot finish removes nothing.
 prune() (
   skip() { printf '%s-setup: prune-skipped cause=%s\n' "$name" "$*" >&2; exit 0; }
   is_key() { [ "${#1}" -eq 64 ] && case "$1" in *[!0-9a-f]*) return 1 ;; esac; }
   candidates=""
-  for path in "$cache/bin/$name-"* "$builds/"*; do
+  for path in "$builds/"*; do
     [ -e "$path" ] || [ -L "$path" ] || continue
     base="${path##*/}"
-    case "$path" in
-      "$cache/bin/"*) base="${base#"$name-"}" ;;
-      *) base="${base%%.*}" ;;
-    esac
+    base="${base%%.*}"
     is_key "$base" && [ "$base" != "$key" ] || continue
     case " $candidates " in *" $base "*) ;; *) candidates="$candidates $base" ;; esac
   done
@@ -272,8 +270,8 @@ EOF
 $roots
 EOF
   recorded="$sources"
-  # A build from a checkout outside the recorded ones, as a hosted lane's
-  # clone is, shows the same: checkouts the record misses use this cache.
+  # A runtime outside the recorded checkouts, such as a hosted lane's clone,
+  # shows that checkouts the record misses use this cache.
   in_list "$recorded" "$runtime" || skip checkout-unrecorded "runtime=$runtime"
 
   # Older foreground setups build without a claim. Their Cargo processes
@@ -346,11 +344,9 @@ EOF
       # no build: a host without cargo writes them for its installed keys.
       [ ! -e "$program" ] || return 0
     fi
-    # The build folder goes first: one left over would hold its gigabytes,
-    # a binary left over is kept as an installed one.
     rm -rf -- "${builds:?}/$candidate" || return 0
     rm -f -- "$builds/$candidate".lock "$builds/$candidate".log "$builds/$candidate".failed \
-      "$builds/$candidate".told-* "$program" || :
+      "$builds/$candidate".told-* || :
   }
 
   for candidate in $candidates; do
@@ -455,6 +451,7 @@ compile_runtime() (
     [ -n "$toolchain" ] || [ "$answered" -eq 0 ] || refuse toolchain-missing "rust-version=$need key=$key fix=rustup toolchain install $need"
     [ -z "$toolchain" ] || export RUSTUP_TOOLCHAIN="$toolchain"
   fi
+  prune || :
   check_sources || return $?
   [ ! -L "$target" ] || refuse cache-unwritable "path=$target"
   mkdir -p -- "$target" || refuse cache-unwritable "path=$target"
@@ -501,7 +498,6 @@ publish_runtime() {
     fi
   fi
   rm -rf -- "${target:?}" || :
-  prune || :
 }
 
 offline=0
@@ -716,6 +712,7 @@ if [ "$detach" -eq 1 ]; then
 fi
 
 if [ -x "$binary" ]; then
+  prune || :
   placed
   exit 0
 fi
@@ -738,7 +735,7 @@ while :; do
       [ "$(($(date +%s) - start))" -lt "$BUILD_CAP" ] ||
         refuse claim-wait-timeout "key=$key path=$lock"
       ;;
-    4) placed; exit 0 ;;
+    4) prune || :; placed; exit 0 ;;
     *) exit "$claim_status" ;;
   esac
   sleep 0.2
