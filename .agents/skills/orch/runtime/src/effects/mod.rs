@@ -89,11 +89,13 @@ use crate::settings::Settings;
 use crate::state::{self, Lane, LaneMembers};
 use agent_runtime::clock::Clock;
 use agent_runtime::controller::effect as controller;
+use agent_runtime::effects::FleetView;
 use agent_runtime::intent::EffectOp;
 use agent_runtime::intent::Intent;
 use agent_runtime::journal::Effect;
 use agent_runtime::journal::Env;
 use agent_runtime::record::Locking;
+use agent_runtime::settings::LaunchHost;
 
 use agent_runtime::effects::prepare::OpenerEnv;
 use agent_runtime::effects::{Claimant, EffectOutcome, Identity, Target, job, read_intent};
@@ -224,6 +226,69 @@ pub fn fleet_reach(settings: &Settings) -> Result<agent_runtime::effects::Reach>
         socket,
         ..fleet_mailbox(settings)
     })
+}
+
+/// The named mailbox and any already named tmux socket. Choosing Herdr
+/// does not probe an ambient tmux server for its opening.
+fn controller_mailbox(settings: &Settings) -> agent_runtime::effects::Reach {
+    settings
+        .reach
+        .clone()
+        .unwrap_or_else(|| fleet_mailbox(settings))
+}
+
+fn controller_fleet(path: &Path) -> Result<Option<FleetView>> {
+    match agent_runtime::effects::fleet_view(path) {
+        Ok(view) => Ok(Some(view)),
+        Err(agent_runtime::Error::RecordMissing { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn recorded_controller_reach(path: &Path) -> Result<agent_runtime::effects::ControllerReach> {
+    Ok(match controller_fleet(path)? {
+        Some(view) => view.controller_reach()?,
+        None => agent_runtime::effects::ControllerReach::default(),
+    })
+}
+
+fn controller_reach(
+    settings: &Settings,
+    socket: Option<&Path>,
+    host: LaunchHost,
+) -> Result<agent_runtime::effects::Reach> {
+    let mut reach = controller_mailbox(settings);
+    reach.socket = socket.map(Path::to_path_buf).or(reach.socket);
+    if reach.socket.is_none() && host == LaunchHost::Tmux {
+        return fleet_reach(settings);
+    }
+    Ok(reach)
+}
+
+/// The watch can follow a new or recorded Herdr controller without a
+/// tmux socket. A tmux watch still needs the socket its start names.
+pub fn watch_reach(path: &Path, settings: &Settings) -> Result<agent_runtime::effects::Reach> {
+    let recorded = recorded_controller_reach(path)?;
+    let host = match recorded.current_host() {
+        Some(host) => host,
+        None => settings.engine.launch_host.get()?,
+    };
+    watch_controller_reach(settings, &recorded, host)
+}
+
+fn watch_controller_reach(
+    settings: &Settings,
+    recorded: &agent_runtime::effects::ControllerReach,
+    host: LaunchHost,
+) -> Result<agent_runtime::effects::Reach> {
+    let socket = recorded
+        .fleet_socket()
+        .or_else(|| recorded.current_socket());
+    let reach = controller_reach(settings, socket, host)?;
+    if host == LaunchHost::Tmux {
+        reach.socket()?;
+    }
+    Ok(reach)
 }
 
 /// orch's own `job` command for an intent's detached job, after the
@@ -391,28 +456,39 @@ pub fn run(
     } else {
         request
     };
-    run_configured(request, report, || {
-        if let Some(socket) = live_effect(report).and_then(effect_socket) {
-            let mut reach = fleet_mailbox(settings);
-            reach.socket = Some(socket.to_path_buf());
-            Ok(Run::with_reach(path, settings, reach, env, locking, clock))
-        } else if matches!(request, Request::StopController(_))
-            && agent_runtime::effects::read_overseer(path)?
-                .herdr()?
-                .is_some()
-        {
-            Ok(Run::with_reach(
-                path,
-                settings,
-                fleet_mailbox(settings),
-                env,
-                locking,
-                clock,
-            ))
-        } else {
+    let opening = matches!(
+        request,
+        Request::StartController(_) | Request::RequestTransfer(_)
+    );
+    if !opening && !matches!(request, Request::StopController(_)) {
+        return run_configured(request, report, || {
             Run::new(path, settings, env, locking, clock)
-        }
-    })
+        });
+    }
+    let Some(effect) = live_effect(report) else {
+        return Ok(None);
+    };
+    let recorded = recorded_controller_reach(path)?;
+    let (host, socket) = if !opening
+        || matches!(request, Request::RequestTransfer(_))
+        || matches!(effect, Effect::Reconciled { .. })
+    {
+        (
+            recorded.current_host().unwrap_or(LaunchHost::Tmux),
+            recorded.current_socket(),
+        )
+    } else {
+        (settings.engine.launch_host.get()?, recorded.fleet_socket())
+    };
+    let run = Run::with_reach(
+        path,
+        settings,
+        controller_reach(settings, socket, host)?,
+        env,
+        locking,
+        clock,
+    );
+    run_effect(&run, request, effect).map(Some)
 }
 
 fn run_configured<'a>(
@@ -480,14 +556,6 @@ pub fn persisted_intent(report: &Report) -> Option<&str> {
 }
 
 /// The live effect a report names, `None` for an operation with none.
-fn effect_socket(effect: &Effect) -> Option<&Path> {
-    match effect {
-        Effect::Persisted { intent }
-        | Effect::Reconciled { intent }
-        | Effect::Supersedes { intent } => intent.transfer_socket(),
-    }
-}
-
 fn live_effect(report: &Report) -> Option<&Effect> {
     Some(match report {
         Report::LaunchLane(l) => &l.effect,
@@ -887,7 +955,7 @@ pub fn watch_argv(
     program: &[String],
     flags: &[String],
 ) -> Result<Vec<String>> {
-    let reach = fleet_reach(settings)?;
+    let reach = watch_reach(path, settings)?;
     Ok(watch_words(path, program, flags)
         .into_iter()
         .chain(agent_runtime::controller::run::reach_words(&reach))
@@ -931,13 +999,14 @@ pub fn start_watch(
 /// and its watch is told so with `--fresh`: the effect launches it only
 /// once the controller stands and only where no watch lives, so the log an
 /// earlier fleet left is emptied there and never under a live reader.
-pub fn companion_reach(request: &mut Request, settings: &Settings) -> Result<()> {
+pub fn companion_reach(path: &Path, request: &mut Request, settings: &Settings) -> Result<()> {
     if let Request::StartController(r) = request
         && let Some(words) = &mut r.watch
     {
-        words.extend(agent_runtime::controller::run::reach_words(&fleet_reach(
-            settings,
-        )?));
+        let recorded = recorded_controller_reach(path)?;
+        let host = recorded.launch_host(EffectOp::StartController, &settings.engine.launch_host)?;
+        let reach = watch_controller_reach(settings, &recorded, host)?;
+        words.extend(agent_runtime::controller::run::reach_words(&reach));
         if r.controller.resume.is_none() {
             words.push("--fresh".to_owned());
         }
@@ -1106,33 +1175,44 @@ pub fn reconcile(
     clock: &dyn Clock,
 ) -> Result<ReconcileRun> {
     let fleet = load(path)?.into_fleet_matching(path, |_| true)?;
-    let controller = fleet.overseer.as_ref();
-    let herdr = controller
-        .map(agent_runtime::controller::Overseer::herdr)
-        .transpose()?
-        .flatten()
-        .is_some();
+    let recorded =
+        agent_runtime::effects::ControllerReach::recorded(fleet.overseer.as_ref(), &fleet.intents)?;
+    let controller_without_socket = recorded.current_host() == Some(LaunchHost::Herdr);
     let mut reconciled = Vec::new();
     let mut refused = Vec::new();
     let mut listings = stop::HostListings::new();
     let mailbox = Run::with_reach(path, settings, fleet_mailbox(settings), env, locking, clock);
-    let tmux = Run::new(path, settings, env, locking, clock);
+    let controller = controller_reach(
+        settings,
+        recorded.current_socket(),
+        recorded.current_host().unwrap_or(LaunchHost::Tmux),
+    )
+    .map(|reach| Run::with_reach(path, settings, reach, env, locking, clock));
+    let tmux = if !controller_without_socket
+        || fleet
+            .intents
+            .iter()
+            .any(|intent| intent.open() && !intent.op.on_controller())
+    {
+        Some(Run::new(path, settings, env, locking, clock))
+    } else {
+        None
+    };
     for intent in fleet.intents {
         let outcome = if intent.open() {
-            let saved = intent.transfer_socket().map(|socket| {
-                let mut reach = fleet_mailbox(settings);
-                reach.socket = Some(socket.to_path_buf());
-                Run::with_reach(path, settings, reach, env, locking, clock)
-            });
-            let run = if let Some(saved) = &saved {
-                Ok(saved)
-            } else if herdr && intent.op == EffectOp::StopController {
-                Ok(&mailbox)
-            } else {
-                tmux.as_ref().map_err(|error| Error::Artifact {
-                    key: "tmux-reach",
+            let run = if intent.op.on_controller() {
+                controller.as_ref().map_err(|error| Error::Artifact {
+                    key: "controller-reach",
                     cause: error.to_string(),
                 })
+            } else {
+                tmux.as_ref()
+                    .expect("an open tmux intent resolves its reach")
+                    .as_ref()
+                    .map_err(|error| Error::Artifact {
+                        key: "tmux-reach",
+                        cause: error.to_string(),
+                    })
             };
             run.and_then(|run| reconcile_intent(run, &intent.id, Some(&mut listings)))
                 .map(|outcome| Some(outcome.applied))
@@ -1161,7 +1241,8 @@ pub fn reconcile(
     let controller = match agent_runtime::effects::heal_controller(
         path,
         &settings.engine,
-        tmux.as_ref()
+        controller
+            .as_ref()
             .ok()
             .and_then(|run| run.engine.reach.socket.as_deref()),
         locking,

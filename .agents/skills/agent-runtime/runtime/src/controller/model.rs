@@ -36,7 +36,7 @@ impl Place {
 
 /// A check as its reader saw it: the outcome `switched` or `unavailable`,
 /// with why, the model the launch named and the one read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Check {
     pub session: String,
     pub outcome: String,
@@ -76,8 +76,11 @@ pub fn launch_of(place: &Place, record: &Value) -> Value {
         Place::Controller => MODEL_LAUNCH_KEYS,
         Place::Item | Place::Lane(_) => &["launch", "launched_at"],
     };
-    Value::Object(
+    let mut identity = Value::Object(
         keys.iter()
+            .filter(|key| {
+                **key != super::HERDR_BINDING || record.get(super::HERDR_BINDING).is_some()
+            })
             .map(|key| {
                 (
                     (*key).to_owned(),
@@ -85,7 +88,11 @@ pub fn launch_of(place: &Place, record: &Value) -> Value {
                 )
             })
             .collect(),
-    )
+    );
+    if matches!(place, Place::Controller) && record.get(super::HERDR_BINDING).is_some() {
+        identity["runtime"] = record.get("runtime").cloned().unwrap_or(Value::Null);
+    }
+    identity
 }
 
 /// A check standing for the same session and launch answers `duplicate`:
@@ -105,6 +112,17 @@ fn stands(current: &Value, session: &str, identity: &Value, outcome: &str) -> bo
         Some("unavailable") => outcome == "unavailable",
         _ => false,
     }
+}
+
+pub fn controller_check_stands(record: &Value, check: &Check) -> bool {
+    record.get("model_check").is_some_and(|current| {
+        stands(
+            current,
+            &check.session,
+            &launch_of(&Place::Controller, record),
+            &check.outcome,
+        )
+    })
 }
 
 fn written(check: &Check, identity: &Value, at: &str) -> Value {

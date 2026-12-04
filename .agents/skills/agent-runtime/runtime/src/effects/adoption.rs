@@ -104,16 +104,21 @@ fn adopt_controller(
         let record = record::object_mut(path, doc, MEMBER)?;
         let generation = prior_generation.max(1);
         record::set(record, "generation", generation);
-        if let AdoptionHostRead::Tmux {
-            server_start,
-            socket,
-            ..
-        } = &read.host
-        {
-            record::set(record, "server_start", *server_start);
-            record::set(record, "server_socket", socket.as_str());
-            record::set(record, "harness_pid", read.identity.pid);
-            record::set(record, "harness_start", read.identity.start.as_str());
+        match &read.host {
+            AdoptionHostRead::Tmux {
+                server_start,
+                socket,
+                ..
+            } => {
+                record::set(record, "server_start", *server_start);
+                record::set(record, "server_socket", socket.as_str());
+                record::set(record, "harness_pid", read.identity.pid);
+                record::set(record, "harness_start", read.identity.start.as_str());
+            }
+            AdoptionHostRead::Herdr(binding) => {
+                record::set(record, "runtime", "herdr");
+                record::set(record, HERDR_BINDING, json!(binding));
+            }
         }
         record::set(record, "harness", r.harness.as_str());
         for (key, value) in [

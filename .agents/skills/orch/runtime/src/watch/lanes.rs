@@ -3919,7 +3919,8 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
                 | Phase::Delivered { opened, .. }
                 | Phase::IdentityRead { opened, .. },
             ) => Some(opened.pane.clone()),
-            Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) | None => None,
+            Some(Phase::CloudCreate { .. } | Phase::Preparing { .. } | Phase::Herdr { .. })
+            | None => None,
         };
         known.extend(pane);
         // A window an effect opened with nothing typed stands in its set
@@ -3938,6 +3939,9 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::MixedTransfer { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }

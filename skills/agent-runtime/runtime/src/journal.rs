@@ -258,19 +258,27 @@ fn attempt<T, E>(
     path: &Path,
     locking: Locking,
     between: &dyn Fn(),
-    transition: impl Fn(&mut Document) -> std::result::Result<T, E>,
+    transition: impl Fn(
+        &mut Document,
+    )
+        -> std::result::Result<(T, Option<crate::controller::handoff::Prepared>), E>,
 ) -> Result<std::result::Result<T, E>> {
     let Some((mut doc, read)) = record::DocumentRead::load(path)? else {
         return Err(Error::RecordMissing {
             path: path.to_path_buf(),
         });
     };
-    let report = match transition(&mut doc) {
+    let (report, handoff) = match transition(&mut doc) {
         Ok(report) => report,
         Err(refused) => return Ok(Err(refused)),
     };
     between();
-    read.store(path, &doc, locking)?;
+    read.store(path, &doc, locking, || {
+        if let Some(handoff) = handoff {
+            handoff.install()?;
+        }
+        Ok(())
+    })?;
     Ok(Ok(report))
 }
 
@@ -285,7 +293,82 @@ pub fn commit<T, E: From<Error>>(
     between: &dyn Fn(),
     transition: impl Fn(&mut Document) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
+    attempt(path, locking, between, |doc| {
+        transition(doc).map(|report| (report, None))
+    })?
+}
+
+/// The orch fleet transition can stage the prepared model-recovery
+/// handoff alongside its in-memory reservation. Install it only after
+/// the locked comparison has accepted that reservation's input.
+pub fn commit_with_handoff<T, E: From<Error>>(
+    path: &Path,
+    locking: Locking,
+    between: &dyn Fn(),
+    transition: impl Fn(
+        &mut Document,
+    )
+        -> std::result::Result<(T, Option<crate::controller::handoff::Prepared>), E>,
+) -> std::result::Result<T, E> {
     attempt(path, locking, between, transition)?
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the journal fixture commits two competing updates to its private fleet record"
+)]
+mod handoff_tests {
+    use super::*;
+    use crate::controller::handoff::{self, Opener};
+
+    #[test]
+    fn a_recovery_snapshot_cannot_install_past_a_lost_fleet_compare() {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = dir.path().join("fleet.json");
+        let body = dir.path().join("body.md");
+        let handoff = dir.path().join("handoff.md");
+        let old = "Start here: standing generation=1\n\nPrevious state.\n";
+        std::fs::write(&fleet, br#"{"controller":{"generation":1}}"#).unwrap();
+        std::fs::write(&body, "Recovery body.\n").unwrap();
+        std::fs::write(&handoff, old).unwrap();
+        let env = Env::system().unwrap();
+        let opener = Opener {
+            misplaced: &|_| None,
+            amend: &|body| Ok(body.to_owned()),
+        };
+        let prepare = |doc: &mut Document| -> Result<_> {
+            doc["controller"]["pending"] = Value::Bool(true);
+            Ok((
+                (),
+                Some(handoff::prepare_recovery(
+                    &body,
+                    &handoff,
+                    1,
+                    &Value::Null,
+                    &opener,
+                    &env,
+                )?),
+            ))
+        };
+        let refused = commit_with_handoff(
+            &fleet,
+            Locking::FLOCK,
+            &|| {
+                commit::<_, Error>(&fleet, Locking::FLOCK, &|| {}, |doc| {
+                    doc["controller"]["generation"] = Value::from(2);
+                    Ok(())
+                })
+                .unwrap();
+            },
+            prepare,
+        )
+        .unwrap_err();
+        assert_eq!(refused.key(), "record-changed");
+        assert_eq!(std::fs::read_to_string(&handoff).unwrap(), old);
+        let record = record::read_document(&fleet).unwrap().unwrap();
+        assert_eq!(record["controller"], serde_json::json!({"generation":2}));
+    }
 }
 
 /// The fleet journal a library write acts on: any other file refuses
@@ -354,7 +437,7 @@ pub(crate) fn write_outcome<E: From<Error>>(
     journal_kind(path, "record-outcome")?;
     let once = || {
         attempt(path, locking, &|| {}, |doc| {
-            record_outcome(path, doc, r, env, arm)
+            record_outcome(path, doc, r, env, arm).map(|report| (report, None))
         })
     };
     if r.while_owner.is_some() {

@@ -87,6 +87,7 @@ const DEFAULT_CLAIM_SECS: u64 = 15;
 /// The engine's keys, read from the private env file.
 pub const ENGINE_KEYS: &[&str] = &[
     TMUX_SESSION_KEY,
+    LAUNCH_HOST_KEY,
     VERIFY_SECS_KEY,
     JOB_CLAIM_SECS_KEY,
     QUESTION_TOOL_KEY,
@@ -268,6 +269,7 @@ impl Succession {
 /// under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSettings {
+    pub launch_host: Judged<LaunchHost>,
     pub tmux_session: Option<String>,
     pub verify: Judged<Duration>,
     pub claim: Judged<Duration>,
@@ -278,6 +280,7 @@ pub struct EngineSettings {
 impl EngineSettings {
     pub fn read(values: &Layered) -> EngineSettings {
         EngineSettings {
+            launch_host: LaunchHost::judged(values),
             tmux_session: values.get(TMUX_SESSION_KEY).map(str::to_owned),
             verify: values.secs(VERIFY_SECS_KEY, DEFAULT_VERIFY_SECS),
             claim: values.secs(JOB_CLAIM_SECS_KEY, DEFAULT_CLAIM_SECS),
@@ -309,12 +312,15 @@ pub enum LaunchHost {
 
 impl LaunchHost {
     pub fn read(values: &Layered) -> Result<Self> {
+        Self::judged(values).get()
+    }
+
+    fn judged(values: &Layered) -> Judged<Self> {
         Judged::word(
             LAUNCH_HOST_KEY,
             values.get(LAUNCH_HOST_KEY),
             &[("tmux", Self::Tmux), ("hc", Self::Herdr)],
         )
-        .get()
     }
 }
 

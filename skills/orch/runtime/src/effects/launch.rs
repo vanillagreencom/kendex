@@ -2837,6 +2837,7 @@ fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
                 return Ok(outcome);
             }
         },
+        Phase::Herdr { .. } => return Err(refused("controller-phase-on-item", &[])),
         Phase::WindowOpened { opened }
         | Phase::Delivering { opened, .. }
         | Phase::Delivered { opened, .. }
