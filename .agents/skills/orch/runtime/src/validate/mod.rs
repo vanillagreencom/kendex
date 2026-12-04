@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host::{self, Place};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::ops::validate::{
@@ -45,6 +45,8 @@ const SELECTION_TIMEOUT: Duration = Duration::from_secs(600);
 const RUN_DIR_PREFIX: &str = "dev-validate-";
 /// The run inventory the lane facts and the report read.
 const RUN_INDEX: &str = "validation-runs";
+pub(super) const MERGE_GROUP_CONTEXT_FILE: &str = "merge-group-context.json";
+pub(super) const MERGE_GROUP_CONTEXT_ENV: &str = "DEV_VALIDATE_MERGE_GROUP_CONTEXT";
 
 /// The directory of run `id` in `worktree`: the start that runs it and a
 /// wait that follows it from before it starts read the one path.
@@ -257,13 +259,95 @@ struct Classified {
     class: String,
     docs_only: bool,
     paths: Vec<String>,
+    paths_read: bool,
+    empty_diff: bool,
     fallback: Option<String>,
     tree: String,
+    base: Option<String>,
     measured: bool,
     /// The word of the classifier's last `queue-only:` line: `None` where
     /// it printed none or another word. Only `false` proves pull-request CI
     /// covers the work.
     queue_only: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MergeGroupContext {
+    version: u8,
+    pub(super) base: String,
+    pub(super) tree: String,
+    pub(super) paths: Vec<String>,
+    pub(super) change_class: String,
+}
+
+fn full_object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl MergeGroupContext {
+    fn from_class(class: &Classified) -> std::result::Result<Self, String> {
+        if let Some(cause) = &class.fallback {
+            return Err(format!("classification {cause}"));
+        }
+        let base = class
+            .base
+            .as_ref()
+            .filter(|base| full_object_id(base))
+            .ok_or("comparison base missing")?;
+        if !class.paths_read || (class.paths.is_empty() && !class.empty_diff) {
+            return Err("changed paths unreadable".to_owned());
+        }
+        let context = Self {
+            version: 1,
+            base: base.clone(),
+            tree: class.tree.clone(),
+            paths: class.paths.clone(),
+            change_class: class.class.clone(),
+        };
+        context.check()?;
+        Ok(context)
+    }
+
+    fn check(&self) -> std::result::Result<(), &'static str> {
+        if self.version != 1
+            || !full_object_id(&self.base)
+            || !full_object_id(&self.tree)
+            || !matches!(
+                self.change_class.as_str(),
+                "render" | "trivial" | "micro" | "small" | "standard"
+            )
+        {
+            return Err("invalid version, object ID or change class");
+        }
+        let mut paths = std::collections::HashSet::new();
+        if self.paths.iter().any(|path| {
+            path.starts_with('"')
+                || path.contains(['\0', '\r', '\n'])
+                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || !paths.insert(path)
+        }) {
+            return Err("changed paths are quoted, duplicate or not repository-relative");
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(path: &Path) -> std::result::Result<Self, String> {
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let context: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        context.check()?;
+        Ok(context)
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the selector preview reads the captured context from the classification's private scratch directory"
+    )]
+    fn prepare_preview(self, path: &Path) -> std::result::Result<Self, String> {
+        let bytes = serde_json::to_vec(&self).map_err(|e| e.to_string())?;
+        fs::write(path, bytes).map_err(|e| e.to_string())?;
+        Ok(self)
+    }
 }
 
 /// The scratch directory a classification writes its objects, index and
@@ -277,7 +361,9 @@ impl Scratch {
     )]
     pub(crate) fn new(env: &Env) -> Result<Scratch> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let parent = std::path::absolute(std::env::temp_dir())
+            .map_err(|e| files::unreadable("scratch", e))?;
+        let dir = parent.join(format!(
             "orch-validate-{}-{}-{}",
             std::process::id(),
             env.nonce,
@@ -371,6 +457,20 @@ fn classify(
                 return Ok(out);
             }
         },
+    };
+    // A fetch in another worktree can move a symbolic endpoint between
+    // the class and path reads. Keep the trusted settings endpoint fixed.
+    let base = if full_object_id(&base) {
+        base
+    } else {
+        git(
+            worktree,
+            "rev-parse-class-base",
+            &["rev-parse", "--verify", "-q", &format!("{base}^{{commit}}")],
+            log,
+        )?
+        .map(|resolved| resolved.trim().to_owned())
+        .unwrap_or(base)
     };
     let unrecorded = |mut out: Classified| {
         out.fallback = Some("worktree-unrecorded".to_owned());
@@ -527,6 +627,11 @@ fn classify(
     };
     // The docs verdict and the paths for the same range.
     let paths_file = scratch.0.join("paths");
+    match fs::remove_file(&paths_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(files::unreadable("paths-scratch", error)),
+    }
     let paths_text = paths_file.display().to_string();
     let range = [
         "--event",
@@ -538,6 +643,7 @@ fn classify(
         "--paths-output",
         &paths_text,
     ];
+    let docs_log_at = log.len();
     let docs_only = match docs_verdict(settings, worktree, &store, &range, log) {
         Ok(docs_only) => docs_only,
         Err(cause) => {
@@ -547,9 +653,35 @@ fn classify(
     };
     out.class = class.to_owned();
     out.docs_only = docs_only;
-    out.paths = fs::read_to_string(&paths_file)
-        .map(|t| t.lines().map(str::to_owned).collect())
-        .unwrap_or_default();
+    if let Ok(paths) = fs::read_to_string(&paths_file) {
+        out.paths = paths.lines().map(str::to_owned).collect();
+        out.paths_read = true;
+    }
+    out.base = class_log
+        .lines()
+        .filter_map(|line| line.strip_prefix("base-rev: "))
+        .next_back()
+        .map(str::to_owned);
+    out.empty_diff = class_log
+        .lines()
+        .any(|line| line.starts_with("harness-note: cause=empty-diff "))
+        && log[docs_log_at..]
+            .lines()
+            .any(|line| line.starts_with("fallback: cause=empty-diff "));
+    if out.base.is_none() && out.empty_diff && out.paths_read && out.paths.is_empty() {
+        // The classifier prints no base revision for an empty diff.
+        // Read only the range's comparison base against the same snapshot.
+        out.base = run_in(
+            "git",
+            Path::new("git"),
+            "merge-base-empty-diff",
+            &["merge-base", &base, &head],
+            at(worktree, &store),
+            READ_TIMEOUT,
+            log,
+        )?
+        .map(|sha| sha.trim().to_owned());
+    }
     out.measured = class_log
         .lines()
         .filter_map(|l| l.strip_prefix("class: class="))
@@ -656,6 +788,7 @@ fn preview_selection(
     worktree: &Path,
     class: &Classified,
     paths_file: &Path,
+    merge_group_context: Option<&Path>,
     base: &str,
     requested: ValidateMode,
     ci: [(&'static str, &str); 2],
@@ -669,6 +802,10 @@ fn preview_selection(
         ("DEV_VALIDATE_CLASS", OsStr::new(&class.class)),
         ("DEV_VALIDATE_DOCS_ONLY", OsStr::new(docs)),
         ("DEV_VALIDATE_PATHS", paths_file.as_os_str()),
+        (
+            MERGE_GROUP_CONTEXT_ENV,
+            merge_group_context.map_or(OsStr::new(""), Path::as_os_str),
+        ),
         ("DEV_VALIDATE_BASE", OsStr::new(base)),
         ("DEV_VALIDATE_MODE", OsStr::new(requested.word())),
         ("DEV_VALIDATE_SCOPED", OsStr::new("false")),
@@ -999,6 +1136,7 @@ struct Resolved {
     conflict_base: Option<String>,
     class_log: String,
     paths: Vec<String>,
+    merge_group: Option<MergeGroupContext>,
     /// The sentinel and log a run that runs nothing records at once.
     ran_nothing: Option<RanNothing>,
 }
@@ -1038,6 +1176,7 @@ struct Settled {
     scoped: bool,
     cmd: String,
     preview: Preview,
+    merge_group: Option<std::result::Result<MergeGroupContext, String>>,
     log: String,
 }
 
@@ -1048,6 +1187,7 @@ fn settle(
     scratch: &Scratch,
     worktree: &Path,
     req: &StartRequest,
+    checkpoint: bool,
 ) -> Result<Settled> {
     let mut log = String::new();
     let fix_round = req.base.is_some();
@@ -1152,10 +1292,11 @@ fn settle(
     let mut ci_event = String::new();
     let mut previewed = false;
     let mut preview = Preview::default();
+    let mut merge_group = None;
     let paths_file = scratch.0.join("paths");
-    // Every request but a docs snapshot or a reproduction asks whether CI
-    // covers the change, whatever the publication order, so a worker runs
-    // locally only what required CI does not; a fallback names its cause.
+    let preview_context = scratch.0.join(MERGE_GROUP_CONTEXT_FILE);
+    // CI admission decides where the published head's required checks run.
+    // The selector decides which worker checks this tree needs.
     if !docs_mode && !req.reproduce {
         let branch = if req.restack_conflict {
             branch_docs
@@ -1180,24 +1321,34 @@ fn settle(
                     ci_fallback = Some("selection-unread".to_owned());
                     class_base = round_class_base.clone();
                     class = read(&class_base, &mut log)?;
-                    if class.fallback.is_none() {
+                    if ci_event == "merge_group" {
+                        merge_group = Some(
+                            MergeGroupContext::from_class(&class)
+                                .and_then(|context| context.prepare_preview(&preview_context)),
+                        );
+                    }
+                    let context_failed = matches!(merge_group, Some(Err(_)));
+                    if class.fallback.is_none() && !context_failed {
                         preview = preview_selection(
                             settings,
                             worktree,
                             &class,
                             &paths_file,
+                            merge_group.as_ref().map(|_| preview_context.as_path()),
                             &base_sha,
                             requested,
                             ci_env(&ci_event, ""),
                             &mut log,
                         )?;
-                        if matches!(
+                    }
+                    if context_failed
+                        || matches!(
                             preview.selection.as_deref(),
                             Some("selection=all" | "selection=subset")
-                        ) {
-                            mode = ValidateMode::Ci;
-                            ci_fallback = None;
-                        }
+                        )
+                    {
+                        mode = ValidateMode::Ci;
+                        ci_fallback = None;
                     }
                 }
             }
@@ -1233,10 +1384,14 @@ fn settle(
         ValidateMode::Ci => String::new(),
         ValidateMode::Docs => text_cmd(&settings.validate).unwrap_or_default(),
     };
-    // A conflict resolution may edit code after the worker last checked it.
-    // Keep the admitted CI event and execute the selector's worker checks.
+    if mode != ValidateMode::Ci {
+        merge_group = None;
+    }
+    let context_failed = matches!(merge_group, Some(Err(_)));
+    // Intermediate review checkpoints preview the selection. An ordinary
+    // worker round runs it, as does the existing conflict restack route.
     let mut scoped = mode == ValidateMode::Ci
-        && req.restack_conflict
+        && (req.restack_conflict || (!req.restack && (!checkpoint || context_failed)))
         && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
     // where CI cannot see the head yet.
@@ -1252,6 +1407,7 @@ fn settle(
             worktree,
             &class,
             &paths_file,
+            None,
             &base_sha,
             requested,
             ci_env(&ci_event, ci_fallback.as_deref().unwrap_or_default()),
@@ -1271,7 +1427,16 @@ fn settle(
     }
     if scoped {
         cmd = settings.validate.selection_cmd.clone().unwrap_or_default();
-        if class_base.is_empty() {
+        if mode == ValidateMode::Ci && !req.restack {
+            // Keep the comparison that the captured paths actually used.
+            // A second merge-base read can observe a moved remote ref.
+            class_base = class
+                .base
+                .as_deref()
+                .filter(|base| class.paths_read && full_object_id(base))
+                .unwrap_or_default()
+                .to_owned();
+        } else if class_base.is_empty() && !context_failed {
             let Some(branch) = base_branch(settings, worktree, &mut log)? else {
                 return Err(Error::ValidateUnreadable {
                     read: "scoped-base",
@@ -1310,6 +1475,7 @@ fn settle(
                 worktree,
                 &class,
                 &paths_file,
+                None,
                 &base_sha,
                 ValidateMode::Docs,
                 ci_env("", ""),
@@ -1332,8 +1498,75 @@ fn settle(
         scoped,
         cmd,
         preview,
+        merge_group,
         log,
     })
+}
+
+/// A scoped CI pass answers only the same selector invocation on the
+/// exact tree. Required CI still owes its own result after publication.
+fn scoped_pass(
+    stages: &[Stage],
+    proof: &Proof,
+    paths: &[String],
+    merge_group: Option<&MergeGroupContext>,
+    source: RunSource,
+) -> Option<String> {
+    crate::ops::proof::scoped_pass(stages, &proof.tree, |stage| {
+        let Some(prior) = stage.proof.as_ref() else {
+            return false;
+        };
+        if matches!(source, RunSource::Admitted { .. })
+            && (stage.round_id.is_none()
+                || !stage.job.as_ref().is_some_and(|job| {
+                    matches!(
+                        job.runner.as_deref(),
+                        Some("attached" | "setsid" | "systemd")
+                    )
+                })
+                || prior.ci_event != proof.ci_event
+                || prior.paths_hash != proof.paths_hash)
+        {
+            return false;
+        }
+        let Some(run) = stage
+            .run_dir
+            .as_deref()
+            .and_then(|dir| files::RunFile::read(Path::new(dir)).ok())
+        else {
+            return false;
+        };
+        prior.base == proof.base
+            && prior.class_base == proof.class_base
+            && run.get("ci-event") == proof.ci_event.as_deref().unwrap_or_default()
+            && prior.class == proof.class
+            && prior.docs_only == proof.docs_only
+            && prior.finding_prefix == proof.finding_prefix
+            && (proof.selection == "unreported"
+                || run.get("selection").is_empty()
+                || run.get("selection") == proof.selection)
+            && prior.cmd == proof.cmd
+            && fs::read_to_string(run.dir.join("paths"))
+                .is_ok_and(|text| text.lines().eq(paths.iter().map(String::as_str)))
+            && merge_group.is_none_or(|context| {
+                MergeGroupContext::read(&run.dir.join(MERGE_GROUP_CONTEXT_FILE))
+                    .is_ok_and(|prior| prior == *context)
+            })
+            && scoped_executed(&run)
+    })
+}
+
+/// A host returns the executor's sentinel and timing. Its execution
+/// marker stays in the host's copy of the run.
+fn scoped_executed(run: &files::RunFile) -> bool {
+    !run.get("host").is_empty()
+        || fs::read_to_string(run.dir.join("execution")).is_ok_and(|mark| mark == "attempted\n")
+}
+
+#[derive(Clone, Copy)]
+enum RunSource {
+    Standalone,
+    Admitted { checkpoint: bool },
 }
 
 /// Resolve the run from the declaration and the worktree, reading
@@ -1344,6 +1577,7 @@ fn resolve(
     worktree: &Path,
     stages: &[Stage],
     req: &StartRequest,
+    source: RunSource,
     env: &Env,
 ) -> Result<Resolved> {
     let Settled {
@@ -1358,8 +1592,15 @@ fn resolve(
         scoped,
         cmd,
         preview,
+        merge_group,
         mut log,
-    } = settle(settings, scratch, worktree, req)?;
+    } = settle(
+        settings,
+        scratch,
+        worktree,
+        req,
+        matches!(source, RunSource::Admitted { checkpoint: true }),
+    )?;
     let finding_prefix = settings.validate.finding_prefix.clone().unwrap_or_default();
     let head = git(
         worktree,
@@ -1369,66 +1610,13 @@ fn resolve(
     )?
     .map(|s| s.trim().to_owned())
     .unwrap_or_default();
-    // A start reuses the item's earlier pass over this tree; a ci start, a
-    // fresh run, a reproduction and a change left unclassified run anew.
-    let mut reused = None;
-    if mode != ValidateMode::Ci
-        && !req.fresh
-        && !req.reproduce
-        && !req.restack_conflict
-        && class.fallback.is_none()
-    {
-        let declaration = crate::ops::proof::Declaration::of(&settings.validate);
-        reused = crate::ops::validate::reuse(stages, &class.tree, &base_sha, &declaration)
-            .map(|run_dir| Reused::PassRun { run_dir });
-    }
-    let at = env.iso();
-    let ran_nothing = match &reused {
-        None if mode == ValidateMode::Ci && !scoped => Some(RanNothing {
-            log: format!(
-                "runner=none class={} ci-event={ci_event}: required CI validates this change\n",
-                class.class
-            ),
-            sentinel: format!("guard-exit=0 at={at}\n"),
-        }),
-        Some(Reused::PassRun { run_dir }) => {
-            let last = fs::read_to_string(Path::new(run_dir).join("log"))
-                .ok()
-                .and_then(|log| files::selection_line(&log).map(str::to_owned));
-            let mut text = format!(
-                "runner=none pass-run={run_dir}: that run passed this command over the same tree\n"
-            );
-            if let Some(last) = last {
-                text.push_str(&last);
-                text.push('\n');
-            }
-            Some(RanNothing {
-                log: text,
-                sentinel: format!("guard-exit=0 at={at}\n"),
-            })
-        }
-        None => None,
-    };
-    // A foreground command forks through the github skill's group-leader
-    // prefix, which runs perl; a detached one needs neither.
-    if ran_nothing.is_none() && req.foreground {
-        if !fs::metadata(group_leader(settings)).is_ok_and(|m| m.is_file()) {
-            return Err(files::unreadable(
-                "group-leader-missing",
-                group_leader(settings).display(),
-            ));
-        }
-        if crate::ready::on_path("perl").is_none() {
-            return Err(files::unread_value("missing-command", "commands", "perl"));
-        }
-    }
     let selection = match preview.selection.as_deref() {
         Some("selection=all") => "all",
         Some("selection=subset") => "subset",
         _ => "unreported",
     }
     .to_owned();
-    let proof = Proof {
+    let mut proof = Proof {
         tree: class.tree.clone(),
         head,
         base: base_sha,
@@ -1448,13 +1636,83 @@ fn resolve(
         ci_fallback: ci_fallback.filter(|_| mode != ValidateMode::Ci),
         ci_event: (mode == ValidateMode::Ci).then_some(ci_event),
         class_fallback: class.fallback.clone(),
-        reused,
+        reused: None,
     };
+    let (merge_group, context_failure) = match merge_group {
+        Some(Ok(context)) => (Some(context), None),
+        Some(Err(reason)) => (None, Some(reason)),
+        None => (None, None),
+    };
+    if !req.fresh
+        && !req.reproduce
+        && context_failure.is_none()
+        && class.fallback.is_none()
+        && !proof.tree.is_empty()
+    {
+        let pass = match mode {
+            ValidateMode::Ci if scoped && !req.restack => {
+                scoped_pass(stages, &proof, &class.paths, merge_group.as_ref(), source)
+            }
+            ValidateMode::Ci => None,
+            _ if req.restack_conflict => None,
+            _ => {
+                let declaration = crate::ops::proof::Declaration::of(&settings.validate);
+                crate::ops::validate::reuse(stages, &proof.tree, &proof.base, &declaration)
+            }
+        };
+        proof.reused = pass.map(|run_dir| Reused::PassRun { run_dir });
+    }
+    let at = env.iso();
+    let ran_nothing = match (&proof.reused, context_failure) {
+        (_, Some(reason)) => Some(RanNothing {
+            log: format!("runner=none merge-group-context: cause={reason}\n"),
+            sentinel: format!("guard-exit=1 at={at}\n"),
+        }),
+        (None, None) if mode == ValidateMode::Ci && !scoped => Some(RanNothing {
+            log: format!(
+                "runner=none class={} ci-event={ci_event}: required CI validates this change\n",
+                class.class,
+                ci_event = proof.ci_event.as_deref().unwrap_or_default(),
+            ),
+            sentinel: format!("guard-exit=0 at={at}\n"),
+        }),
+        (Some(Reused::PassRun { run_dir }), None) => {
+            let last = fs::read_to_string(Path::new(run_dir).join("log"))
+                .ok()
+                .and_then(|log| files::selection_line(&log).map(str::to_owned));
+            let mut text = format!(
+                "runner=none pass-run={run_dir}: that run passed this command over the same tree\n"
+            );
+            if let Some(last) = last {
+                text.push_str(&last);
+                text.push('\n');
+            }
+            Some(RanNothing {
+                log: text,
+                sentinel: format!("guard-exit=0 at={at}\n"),
+            })
+        }
+        (None, None) => None,
+    };
+    // A foreground command forks through the github skill's group-leader
+    // prefix, which runs perl; a detached one needs neither.
+    if ran_nothing.is_none() && req.foreground {
+        if !fs::metadata(group_leader(settings)).is_ok_and(|m| m.is_file()) {
+            return Err(files::unreadable(
+                "group-leader-missing",
+                group_leader(settings).display(),
+            ));
+        }
+        if crate::ready::on_path("perl").is_none() {
+            return Err(files::unread_value("missing-command", "commands", "perl"));
+        }
+    }
     Ok(Resolved {
         proof,
         conflict_base,
         class_log: log,
         paths: class.paths,
+        merge_group,
         ran_nothing,
     })
 }
@@ -1586,6 +1844,12 @@ fn write_run_dir(
     }
     write("paths", &paths)?;
     write("cmd", &resolved.proof.cmd)?;
+    if let Some(context) = &resolved.merge_group {
+        let json = serde_json::to_string(context).map_err(|error| {
+            format!("run-dir-unwritable file={MERGE_GROUP_CONTEXT_FILE} cause={error}")
+        })?;
+        write(MERGE_GROUP_CONTEXT_FILE, &json)?;
+    }
     // A wait on a queued run reads the run as started once `start` exists,
     // so the record lands whole by a rename, never seen half written.
     let mut start_text = start_record(worktree, &resolved.proof, start, memory, host);
@@ -2167,7 +2431,20 @@ fn start_admitted(
             .map(|host| run::host_ready(&worktree, host))
             .transpose()?;
         let scratch = Scratch::new(env)?;
-        let resolved = resolve(settings, &scratch, &worktree, &stages, req, env)?;
+        let checkpoint = stages.iter().any(|stage| {
+            stage.kind == StageKind::Dev
+                && stage.round_id.as_deref() == Some(round.as_str())
+                && stage.checkpoint_base.is_some()
+        });
+        let resolved = resolve(
+            settings,
+            &scratch,
+            &worktree,
+            &stages,
+            req,
+            RunSource::Admitted { checkpoint },
+            env,
+        )?;
         let run_dir_given = req.run_dir.clone().or_else(|| {
             stages
                 .iter()

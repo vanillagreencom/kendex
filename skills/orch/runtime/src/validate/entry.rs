@@ -24,15 +24,15 @@ A run has no time limit: its executor ends it as stalled only after the start's 
 
 An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict after a conflict pause to run scoped worker checks when CI admits the change and the selector has a readable classification. Otherwise run the configured local validation command.
 
-A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. A declared selector can supply the admission preview. Required CI runs the suites.
+A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. The entry runs the declared selector on the publication tree and reuses an earlier pass of the same selector and inputs on that tree. Intermediate review checkpoints preview the selection. A successful run leaves required CI pending.
 
 A docs-only snapshot runs the declared selector scoped, else DEV_VALIDATE_TEXT_CMD. Without either declaration it uses the range/full command and records that mode. A scoped docs pass proves that snapshot. Required CI records pending, never a local CI pass.
 
 --record reads mode, selection, verdict, identity, scope, fallback, wall time and the host of a --host run. A run whose executor and command are gone with no sentinel reads verdict=FAILING state=lost there, as --wait reads it state=lost validate=FAILING; one a stop ended reads verdict=no-verdict, as --wait reads it state=done stopped validate=no-verdict. The last valid command line of the form 'validate: lanes=NAME[,NAME...] selection=all|subset|battery' supplies selection; a malformed last candidate supplies no lanes. --last-pass refuses a later red or unordered run.
 
-A live or unreadable start obligation refuses a second run. A started run whose job is gone closes at the next start as the round's reconcile closes it, and its end notice is sent, before that start judges its own admission, so the close stands whatever the start answers; a start under the gone run's own admission then refuses run-ended. --stop ends only the recorded unit or command identities. A command exit 3 records no-verdict; a command's own 124 or 137 is a failure.
+A live or unreadable start obligation refuses a second run. A started run whose job is gone closes at the next start as the round's reconcile closes it, and its end notice is sent, before that start judges its own admission, so the close stands whatever the start answers; a start under the gone run's own admission then refuses run-ended. --stop ends only the recorded unit or command identities. A command exit 3 without a separate failure cause fails ordinary worker scoped CI validation and records no-verdict for other runs. A command's own 124 or 137 is a failure.
 
---host runs an admitted --run-id's executor on a second host at the lane's commit, through the provider ORCH_VALIDATE_HOST names (a path, as ORCH_LANE_HOST names one). With ORCH_VALIDATE_HOST unset, host runs are off: a --host start takes the local route a start without it takes, and no host step runs. The start is the admitted start: it resolves the proof here, records it on the admitted stage and writes the run directory, with host=KIND, the kind the host's capability line declares, and item=ITEM in its start record; --record prints the host. A worktree that holds anything its HEAD lacks, the commit the host runs (a change to a tracked file, or an untracked file the project does not ignore), refuses host-tree-uncommitted; a host whose capability line does not declare validate=verb refuses host-validate-undeclared, and an unreadable line host-capabilities-unreadable. The executor then asks the provider's validate verb, one long-pool call per step of the unit, waiting --poll seconds (default 30) outside any slot after a call that read the run running, found its tree's runtime still building or found the pool full, and hands the host's log, warning, timing and sentinel back into the run directory; the stage then closes and the end notice is sent as for a local run. The call holds the caller's process tree for the run's length, as --foreground does, and takes no --budget, --foreground, --fresh, --reproduce or --restack. A host the executor cannot read ends the run no-verdict with validate-host: host-call-failed in its log; a host run that ended with no sentinel fails with validate-host: host-run-lost. A stop of a host run (validate stop by its run directory, closed stage included, or a lane close's or a round recovery's stop of its worktree) asks the provider the stopping process's ORCH_VALIDATE_HOST names for validate --stop, whether or not the run's caller still runs, and refuses stop-failed with host-stop-failed until the host answers stopped. --stop reads its settings from the worktree, which the lane writes, so it asks no provider and refuses stop-failed with host-stop-failed for a host run its host may still hold. --stop --release-host first releases each ended such run of the worktree: host-released released=operator with the cause, which its log also names; a run with no sentinel keeps the refusal."
+--host runs an admitted --run-id's executor on a second host at the lane's commit, through the provider ORCH_VALIDATE_HOST names (a path, as ORCH_LANE_HOST names one). With ORCH_VALIDATE_HOST unset, host runs are off: a --host start takes the local route a start without it takes, and no host step runs. The start is the admitted start: it resolves the proof here, records it on the admitted stage and writes the run directory, with host=KIND, the kind the host's capability line declares, and item=ITEM in its start record; --record prints the host. A worktree that holds anything its HEAD lacks, the commit the host runs (a change to a tracked file, or an untracked file the project does not ignore), refuses host-tree-uncommitted; a host whose capability line does not declare validate=verb refuses host-validate-undeclared, and an unreadable line host-capabilities-unreadable. The executor then asks the provider's validate verb, one long-pool call per step of the unit, waiting --poll seconds (default 30) outside any slot after a call that read the run running, found its tree's runtime still building or found the pool full, and hands the host's log, warning, timing and sentinel back into the run directory; the stage then closes and the end notice is sent as for a local run. The call holds the caller's process tree for the run's length, as --foreground does, and takes no --budget, --foreground, --fresh, --reproduce or --restack. When the executor cannot read the host, the log records validate-host: host-call-failed. Ordinary worker scoped CI fails validation and other runs record no-verdict. A host run that ended with no sentinel fails with validate-host: host-run-lost. A stop of a host run (validate stop by its run directory, closed stage included, or a lane close's or a round recovery's stop of its worktree) asks the provider the stopping process's ORCH_VALIDATE_HOST names for validate --stop, whether or not the run's caller still runs, and refuses stop-failed with host-stop-failed until the host answers stopped. --stop reads its settings from the worktree, which the lane writes, so it asks no provider and refuses stop-failed with host-stop-failed for a host run its host may still hold. --stop --release-host first releases each ended such run of the worktree: host-released released=operator with the cause, which its log also names; a run with no sentinel keeps the refusal."
 )]
 pub struct Args {
     #[arg(long)]
@@ -141,7 +141,7 @@ pub fn mode(
         });
     }
     let scratch = super::Scratch::new(env)?;
-    Ok(super::settle(settings, &scratch, worktree, &request(base))?.mode)
+    Ok(super::settle(settings, &scratch, worktree, &request(base), false)?.mode)
 }
 
 fn arguments(args: &Args) -> Result<()> {
@@ -285,7 +285,7 @@ fn unanswered_refusal(error: Error) -> Failure {
 fn write_started(line: &str, mode: ValidateMode, restack: bool) -> Result<()> {
     let advice = if mode == ValidateMode::Ci && !restack {
         "\nvalidate-mode=ci local-checks=targeted-only \
-         Run only targeted rows (fixtures and must-fail controls). Required CI validates this change."
+         Outside this entry, run only targeted rows (fixtures and must-fail controls). Required CI stays pending."
     } else {
         ""
     };
@@ -521,7 +521,15 @@ fn entry(
             }
             let scratch = super::Scratch::new(env)?;
             let stages = files::stages(&worktree)?;
-            let resolved = super::resolve(&settings, &scratch, &worktree, &stages, &req, env)?;
+            let resolved = super::resolve(
+                &settings,
+                &scratch,
+                &worktree,
+                &stages,
+                &req,
+                super::RunSource::Standalone,
+                env,
+            )?;
             let id = format!(
                 "{}-{}-{}",
                 env.iso().replace(['-', ':'], ""),
@@ -542,7 +550,10 @@ fn entry(
             if resolved.ran_nothing.is_none() && !req.foreground {
                 launch_child(&run_dir, &id, &memory, None)?;
             }
-            if req.foreground {
+            if resolved.ran_nothing.is_some() {
+                fs::write(run_dir.join("runner"), "runner=none\nline=runner=none\n")
+                    .map_err(|e| files::unreadable("runner", e))?;
+            } else if req.foreground {
                 fs::write(
                     run_dir.join("runner"),
                     format!(

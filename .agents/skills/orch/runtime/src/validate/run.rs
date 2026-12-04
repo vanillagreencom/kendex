@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use super::files::StopRecord;
 use super::{KILL_GRACE, apply, ci_env, item_of_run_dir, load};
+use super::{MERGE_GROUP_CONTEXT_ENV, MERGE_GROUP_CONTEXT_FILE, MergeGroupContext};
 use crate::error::{Error, Result};
 use crate::ops::validate::{self, MarkNotice, RecordEnd, RecordStop, Validate, Validated};
 use crate::ops::{self, ReconcileRound, Request, job_ended};
@@ -191,6 +192,37 @@ fn execute_reading_tree(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let merge_group_path = if worker_scoped_ci(&start) && field("ci-event") == "merge_group" {
+        let path = std::path::absolute(run_dir.join(MERGE_GROUP_CONTEXT_FILE))
+            .map_err(|e| fail("merge-group-context", e.to_string()))?;
+        let verified = MergeGroupContext::read(&path).and_then(|context| {
+            let recorded_paths = fs::read_to_string(&paths).map_err(|e| e.to_string())?;
+            if context.tree != field("tree")
+                || context.base != field("class-base")
+                || context.change_class != field("class")
+                || !recorded_paths
+                    .lines()
+                    .eq(context.paths.iter().map(String::as_str))
+            {
+                return Err("context disagrees with the run record".to_owned());
+            }
+            Ok(())
+        });
+        if let Err(reason) = verified {
+            writeln!(log, "merge-group-context: cause={reason}")
+                .map_err(|e| fail("log", e.to_string()))?;
+            let at = clock::iso_utc(started);
+            atomic(
+                run_dir,
+                "timing",
+                &format!("started-at={at}\nended-at={at}\nseconds=0\n"),
+            )?;
+            return atomic(run_dir, "exit", &format!("guard-exit=1 at={at}\n"));
+        }
+        Some(path)
+    } else {
+        None
+    };
     // A validation command inherits the caller's environment, with the recorded
     // classification and base replacing any inherited validation context.
     let stdout = log.try_clone().map_err(|e| fail("log", e.to_string()))?;
@@ -238,6 +270,8 @@ fn execute_reading_tree(
         )
         .env("DEV_VALIDATE_MODE", field("validate-mode"))
         .env("DEV_VALIDATE_PATHS", &paths)
+        .env_remove(MERGE_GROUP_CONTEXT_ENV)
+        .envs(merge_group_path.map(|path| (MERGE_GROUP_CONTEXT_ENV, path)))
         .envs(ci_env(field("ci-event"), field("ci-fallback")))
         .stdin(Stdio::null())
         .stdout(stdout)
@@ -341,7 +375,14 @@ fn execute_reading_tree(
     atomic(
         run_dir,
         "exit",
-        &sentinel(status, &ended_at, &end, memory.as_ref(), host_kill),
+        &sentinel(
+            status,
+            &ended_at,
+            &end,
+            memory.as_ref(),
+            host_kill,
+            worker_scoped_ci(&start),
+        ),
     )?;
     if !matches!(end, End::Exited)
         && let Ok(members) = read_tree(pid)
@@ -378,6 +419,13 @@ fn stop_tree(members: Vec<Member>) -> Result<()> {
     }
 }
 
+fn worker_scoped_ci(start: &std::collections::BTreeMap<String, String>) -> bool {
+    let field = |key: &str| start.get(key).map(String::as_str).unwrap_or("");
+    field("validate-mode") == "ci"
+        && field("scoped") == "true"
+        && field("restack-conflict-base").is_empty()
+}
+
 /// The run's sentinel line: its exit and end, then what the memory cap
 /// says where the launcher set one, then the verdict's own suffix. A kill
 /// at the unit's cap, or the executor's end at its own bound, is the run's
@@ -385,12 +433,14 @@ fn stop_tree(members: Vec<Member>) -> Result<()> {
 /// (`ops::validate::sentinel_outcome`). A failed run whose group lost a
 /// process to an OOM killer that was not its own cap names the host's. A
 /// stall's last line is the line's last field, since it is the log's text.
+/// Exit 3 fails an ordinary worker's scoped CI run because its selected checks must pass.
 fn sentinel(
     status: i32,
     ended_at: &str,
     end: &End,
     memory: Option<&MemoryEnd>,
     host_kill: bool,
+    scoped_ci: bool,
 ) -> String {
     let suffix = match (memory, end) {
         (Some(MemoryEnd::Killed { limit, peak }), _) => {
@@ -405,6 +455,7 @@ fn sentinel(
             stalled.quiet_secs, stalled.step, stalled.last_line
         ),
         (_, End::Exited) if host_kill && status != 0 => " cause=memory-host".to_owned(),
+        (_, End::Exited) if status == 3 && scoped_ci => " cause=scoped-no-verdict".to_owned(),
         (_, End::Exited) if status == 3 => " verdict=no-verdict cause=host".to_owned(),
         (_, End::Exited) => String::new(),
     };
@@ -1338,7 +1389,7 @@ const HOST_TAG: &str = "validate";
 const HOST_CALL_BOUND: Duration = Duration::from_secs(2 * super::READ_TIMEOUT.as_secs());
 
 /// The run files the executor reads, which a host's copy of a run keeps.
-const EXECUTOR_INPUTS: [&str; 3] = ["start", "cmd", "paths"];
+const EXECUTOR_INPUTS: [&str; 4] = ["start", "cmd", "paths", MERGE_GROUP_CONTEXT_FILE];
 
 /// The run files the executor writes and the record reads, which a host's
 /// run hands back: `exit` last, since a reader takes its sentinel as the
@@ -1574,11 +1625,10 @@ fn unit_kept(stderr: &[u8]) -> Option<String> {
 /// leaves the unit where it was, a build still running, a run still going or
 /// a full pool, is followed after the start's poll, with no slot held. A
 /// failed call is asked again after the poll, since the host's run outlives
-/// a dropped connection; a host that answers no call for the start's quiet
-/// time ends the run no-verdict, as a command that shows no work for that
-/// time ends a local run. A launch the host's runtime refused ends the run
-/// no-verdict with its cause. Each of these ends, and a recorded stop, asks
-/// the host stop first (`host_stop`), its failure named in the log. A
+/// a dropped connection. If the host stays silent for the start's quiet
+/// time or refuses the launch, the executor records its cause. Ordinary worker scoped CI fails and other runs end no-verdict. Either end and a
+/// recorded stop ask the host to stop first (`host_stop`). The log names
+/// any stop failure. A
 /// folder a call staged for this run's commit and no hand-back took is
 /// taken before the next call, and the host stop asked after it; a unit
 /// the host kept after a hand-back is named in the log. A host run that
@@ -1829,7 +1879,14 @@ fn host_end(
     atomic(
         run_dir,
         "exit",
-        &sentinel(status, &ended_at, &End::Exited, None, false),
+        &sentinel(
+            status,
+            &ended_at,
+            &End::Exited,
+            None,
+            false,
+            worker_scoped_ci(start),
+        ),
     )
 }
 
@@ -2522,7 +2579,7 @@ mod tests {
                 step: "run".into(),
                 last_line: log.into(),
             });
-            let line = sentinel(124, "2026-01-01T00:00:00Z", &end, None, false);
+            let line = sentinel(124, "2026-01-01T00:00:00Z", &end, None, false, false);
             let line = line.trim_end();
             assert_eq!(sentinel_outcome(line), Some(StageOutcome::Fail), "{line}");
             assert_eq!(
@@ -2757,6 +2814,7 @@ mod tests {
                 &end,
                 cap.as_ref().map(MemoryEnd::of).as_ref(),
                 kills.as_ref().is_some_and(Kills::rose),
+                false,
             );
             let line = line.trim_end();
             assert_eq!(sentinel_outcome(line), Some(outcome), "{case}: {line}");

@@ -281,6 +281,34 @@ fn voided(stages: &[Stage], tree: &str, pass: &ProofRow, excused_rounds: &[&Stag
         .any(|s| unpassed_at(tree, s, excused_rounds) && starts_at_or_after(s.start, pass.start))
 }
 
+/// Find the worker's previous exact-tree selector pass for matching inputs.
+pub(crate) fn scoped_pass(
+    stages: &[Stage],
+    tree: &str,
+    eligible: impl Fn(&Stage) -> bool,
+) -> Option<String> {
+    stages
+        .iter()
+        .enumerate()
+        .filter(|(_, stage)| {
+            stage.kind == StageKind::Validate
+                && stage.end.is_some()
+                && stage.outcome == Some(StageOutcome::Pass)
+                && stage.run_dir.is_some()
+                && stage.proof.as_ref().is_some_and(|proof| {
+                    proof.mode == ValidateMode::Ci
+                        && proof.scoped
+                        && proof.tree == tree
+                        && proof.reused.is_none()
+                })
+                && eligible(stage)
+        })
+        .filter_map(row_of)
+        .filter(|row| !voided(stages, tree, row, &[]))
+        .max_by_key(|row| (row.start, row.index))
+        .map(|row| row.run_dir)
+}
+
 pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
 }

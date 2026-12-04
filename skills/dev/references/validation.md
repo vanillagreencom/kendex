@@ -39,9 +39,10 @@ Start `.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKT
 
 Run the delegation's required verification commands and follow the Visual QA rule in [dev-implement.md § 5](../workflows/dev-implement.md#5-validate). Before choosing local verification commands, read the entry's startup output.
 
-- `validate-mode=ci local-checks=targeted-only` limits local suite execution to the fixture rows and must-fail controls the change needs, including delegated verification within that scope. These checks prove the round's changes and show that its regression tests catch the original defect. Required CI runs the declared suites on the published head. The other gates in this list still apply.
+- `validate-mode=ci local-checks=targeted-only` limits verification outside the entry to the fixture rows and must-fail controls the change needs, including delegated verification within that scope. These checks prove the round's changes and show that its regression tests catch the original defect. The other gates in this list still apply.
 - When resuming this round's own run without its startup output, read `.agents/skills/orch/scripts/orch-runtime validate entry --record --run-dir [RUN_DIR]`. Use the same targeted scope if the record says `validate-mode=ci`. If the read fails or the mode is missing or unrecognized, record a validation failure with its cause and stop before choosing verification commands.
-- Where the project sets `DEV_VALIDATE_SELECTION_CMD`, the entry can preview selection for admission. After CI admission the entry completes without running local suites.
+- Where the project sets `DEV_VALIDATE_SELECTION_CMD`, the entry previews selection for admission and runs the selected suites on the publication tree. A failed selector fails validation. The entry reuses an earlier pass for the same selector inputs on that tree.
+- Intermediate review checkpoints preview the selection and run the round's targeted checks.
 - For `validate-mode=ci`, prove formatting, compilation and lint for the changed code before handing it to review. Credit each check the commit hook runs. The project names its existing commands for any checks the hook omits alongside its validation declaration. Run those commands once for the round. If a required command is missing or fails, record a validation failure and stop before handing the round to review.
 - A successful CI run records required CI as pending. The [accepted CI receipt route](../../orch/workflows/submit-pr.md#11-preflight) assigns downstream proof.
 
@@ -64,16 +65,17 @@ A run cut off before its exit status is known is `FAILING: [ENTRY_POINT]`. Prese
 
 ## No-verdict
 
-A command's exit 3 or an unavailable host check prints `validate=no-verdict`: neither a pass nor a failure. A stop that ended the run before its sentinel prints it too, and `--wait` reads that run `state=done stopped validate=no-verdict`.
+A command's exit 3 or an unavailable host check prints `validate=no-verdict` outside an ordinary worker's scoped CI run. An ordinary worker's scoped CI run prints `validate=FAILING` because the selected checks did not pass. When a stop ends a run before its sentinel, `--wait` reads `state=done stopped validate=no-verdict`.
 
 - A run a stop ended before its sentinel is a failed validation on every attempt, the `ci` start below included, and takes no further start under this section. It left no timing, and the writer refuses a `no-verdict` receipt with none as `timing-unreadable`. Its receipt is `--validate "FAILING: validation entry"` with its `run-dir=` as `--validate-run-dir` and a `--validate-note` naming the stop.
 - Read the run's record with `.agents/skills/orch/scripts/orch-runtime validate entry --record --run-dir [RUN_DIR]`.
-- A record carrying `validate-mode=ci` takes no further run: required CI, the merge group for queue-only work, holds the full proof.
+- A worker record carrying both `validate-mode=ci` and `scoped=true` fails validation and takes no further start. Write a `FAILING` receipt with its run directory and name the missing scoped verdict in the note.
+- An unscoped record carrying `validate-mode=ci` takes no further run. Required CI, the merge group for queue-only work, holds the full proof.
 - A scoped record whose `validate-mode` is not `ci` takes no further start.
 - A record that is not scoped and whose `validate-mode` is not `ci` takes at most one further runner start, `.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH] --validate-mode ci --base [ROUND_BASE] [--run-id [RUN_ID]]`. `--run-id` carries the rerun's own id from the admission step exactly when the delegation carries an admission. The round's verdict is that run's.
 - Run no suite list by hand in place of either.
 - A final `no-verdict` that no stop ended before its sentinel is `--validate no-verdict` with its run's `run-dir=` as `--validate-run-dir` and a `--validate-note` naming the host cause, the command's exit 3 or a stop, and the return reads `Validate: no-verdict: [CAUSE]`.
-- Only a final record with `validate-mode=ci` leaves the proof to required CI. Any other final `no-verdict` is unproved: its `--validate-note` says so, and the round never presents it as covered by CI.
+- Only an unscoped final record with `validate-mode=ci` leaves the proof to required CI. For any other final `no-verdict`, the `--validate-note` says which proof is missing.
 
 ## Apple gate
 

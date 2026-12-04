@@ -26,36 +26,20 @@ git -C "$R" commit -qm launch
 BASE="$(git -C "$R" rev-parse HEAD)"
 SUITE_LOG="$TMP/suites"
 
-# CI-CHECKS-ROW
-ci_checks_only() { # GUARD
+ci_runs_checks_and_suites() { # GUARD
   printf '# changed\n' >> "$R/skills/orch/scripts/launcher"
   printf 'fn ci_defect() {\n let tmp = tempfile::tempdir().unwrap();\n drop(tmp);\n}\n' >> "$R/crates/core/tests/existing_temp.rs"
   : > "$SUITE_LOG"
   RC=0
   OUT="$(cd "$R" && DEV_VALIDATE_SCOPED=true DEV_VALIDATE_MODE=ci SUITE_LOG="$SUITE_LOG" "$1" --selection --range "$BASE" 2>&1)" || RC=$?
   git -C "$R" checkout -q -- skills/orch/scripts/launcher crates/core/tests/existing_temp.rs
-  [ "$RC" -ne 0 ] && [ ! -s "$SUITE_LOG" ] \
-    && ! grep -q '^guard-note: selected-suite=' <<<"$OUT" \
-    && [ "$(grep -c '^guard-note: suites=merge-group' <<<"$OUT")" -eq 1 ] \
-    && grep -q '^guard-note: suites=merge-group .*skills/orch/tests/direct.sh' <<<"$OUT" \
+  [ "$RC" -eq 1 ] && [ "$(sort "$SUITE_LOG" | tr '\n' ' ')" = 'direct helper named ' ] \
     && grep -qx 'guard: unrooted-fixture=1' <<<"$OUT" \
-    && [ "${OUT##*$'\n'}" = 'validate: lanes=scoped-checks selection=subset' ]
+    && grep -qx 'validate: lanes=scoped-suites selection=subset' <<<"$OUT"
 }
-ci_checks_only "$GUARD" \
-  && ok 'ci scoped validation keeps scan failures and defers its suites to the merge group' \
-  || bad 'ci scoped validation keeps scan failures and defers its suites to the merge group' "rc=$RC out=$OUT"
-if mutant_guard 's/\[ "${DEV_VALIDATE_MODE:-}" = ci \]/[ "${DEV_VALIDATE_MODE:-}" = never ]/'; then
-  if ci_checks_only "$MUTANT_TOOLS/guard"; then
-    bad 'control: disabling the ci gate breaks the checks-only row' "$OUT"
-  elif [ -s "$SUITE_LOG" ] && grep -q '^guard-note: selected-suite=' <<<"$OUT"; then
-    ok 'control: disabling the ci gate breaks the checks-only row'
-  else
-    bad 'control: the ci gate mutation must execute the selected suites' "$OUT"
-  fi
-else
-  bad 'control changes the ci gate'
-fi
-# CI-CHECKS-END
+ci_runs_checks_and_suites "$GUARD" \
+  && ok 'ci scoped validation runs the selected suites and preserves scan failures' \
+  || bad 'ci scoped validation runs the selected suites and preserves scan failures' "rc=$RC out=$OUT"
 
 launch_selection() { # SCOPED STATUS GUARD
   printf '#!/usr/bin/env bash\nlaunch_status=%s\n# changed\n' "$2" > "$R/skills/orch/scripts/launcher"
@@ -539,5 +523,41 @@ PY
 then ok 'guard cancellation reports queued suites during loading, npm and execution'
 else bad 'guard cancellation reports queued suites during loading, npm and execution'
 fi
+
+reset_world
+runtime_dir=skills/demo/runtime
+mkdir -p "$R/$runtime_dir/src" "$R/.agents/$runtime_dir/src" "$TMP/ci-runtime-bin"
+printf '[package]\nname = "demo-runtime"\nversion = "0.1.0"\n[workspace]\n' >"$R/$runtime_dir/Cargo.toml"
+printf 'fn main() {}\n' >"$R/$runtime_dir/src/main.rs"
+cp "$R/$runtime_dir/Cargo.toml" "$R/.agents/$runtime_dir/Cargo.toml"
+cp "$R/$runtime_dir/src/main.rs" "$R/.agents/$runtime_dir/src/main.rs"
+git -C "$R" add -- "$runtime_dir" ".agents/$runtime_dir"
+git -C "$R" commit -qm 'standalone runtime fixture'
+runtime_base="$(git -C "$R" rev-parse HEAD)"
+printf '\n' >>"$R/$runtime_dir/src/main.rs"
+printf '\n' >>"$R/.agents/$runtime_dir/src/main.rs"
+cat >"$TMP/ci-runtime-bin/cargo" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "${1:-}" = clippy ] && [ "${2:-}" != --version ] || exit 0
+while [ "$#" -gt 0 ] && [ "$1" != --manifest-path ]; do shift; done
+manifest="$2"
+target="${CARGO_TARGET_DIR:-${manifest%/*}/target}"
+build="${CARGO_BUILD_BUILD_DIR:-$target}"
+mkdir -p -- "$target" "$build"
+printf 'compiled\n' >"$target/target-marker"
+printf 'compiled\n' >"$build/build-marker"
+SH
+chmod +x "$TMP/ci-runtime-bin/cargo"
+RC=0
+OUT="$(cd "$R" && env -u CARGO_TARGET_DIR -u CARGO_BUILD_BUILD_DIR \
+  PATH="$TMP/ci-runtime-bin:$PATH" DEV_VALIDATE_SCOPED=true DEV_VALIDATE_MODE=ci \
+  "$GUARD" --selection --range "$runtime_base" 2>&1)" || RC=$?
+[ "$RC" -eq 0 ] && [ -f "$R/target/skill-runtimes/$runtime_dir/target-marker" ] \
+  && [ -f "$R/target/skill-runtimes/$runtime_dir/build-marker" ] \
+  && [ ! -e "$R/$runtime_dir/target" ] \
+  && ok 'scoped CI compiles a standalone runtime outside the scanned skill tree' \
+  || bad 'scoped CI compiles a standalone runtime outside the scanned skill tree' "rc=$RC out=$OUT"
+
 printf '\npass: %s   fail: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
