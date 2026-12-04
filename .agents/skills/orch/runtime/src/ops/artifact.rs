@@ -15,12 +15,15 @@ use std::time::Duration;
 use agent_runtime::clock;
 use agent_runtime::host::{self, Place};
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::proof;
 use crate::error::{Error, Result};
 use crate::settings::Settings;
-use crate::state::{self, Exception, ItemState, Stage, StageKind, StageOutcome, ValidateMode};
+use crate::state::{
+    self, Exception, ItemState, Record, Stage, StageKind, StageOutcome, ValidateMode,
+};
 use crate::validate::files::{self, RunFile};
 use agent_runtime::clock::Clock;
 use agent_runtime::journal::Env;
@@ -409,6 +412,84 @@ fn identity(id: &Identity) -> Result<()> {
     token(&id.round_id)?;
     let _ = fs::read_dir(&id.worktree).map_err(|e| refuse("not-directory", e))?;
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedNoChangeProof {
+    pub issue: String,
+    pub round_id: String,
+    pub commit: String,
+    pub branch: String,
+    pub start: u64,
+    pub clause: String,
+    pub summary: String,
+}
+
+pub(super) fn hosted_no_change_proof(
+    path: &Path,
+    doc: &record::Document,
+    id: &Identity,
+) -> Result<HostedNoChangeProof> {
+    identity(id)?;
+    if doc.get("dev_round_id").and_then(Value::as_str) != Some(&id.round_id)
+        || doc.get("worktree").and_then(Value::as_str).map(Path::new) != Some(&id.worktree)
+    {
+        return Err(refuse("hosted-no-change-round-mismatch", &id.round_id));
+    }
+    let state = ItemState::view(path, doc)?;
+    let mut rows = state
+        .stages
+        .iter()
+        .filter(|stage| stage.round_id.as_deref() == Some(&id.round_id));
+    let stage = rows
+        .next()
+        .filter(|stage| {
+            matches!(stage.kind, StageKind::Dev | StageKind::Implement)
+                && stage.superseded != Some(true)
+                && stage.group.is_none()
+                && stage.run_dir.is_none()
+                && stage.checkpoint_base.is_none()
+                && stage.exception.is_none()
+                && matches!(
+                    (stage.end, stage.outcome),
+                    (None, None) | (Some(_), Some(StageOutcome::NoChange))
+                )
+        })
+        .filter(|_| rows.next().is_none())
+        .ok_or_else(|| refuse("hosted-no-change-stage-mismatch", &id.round_id))?;
+    let file = bare_path(id);
+    let receipt: Value = serde_json::from_str(&text(&file, "hosted-no-change-receipt-unread")?)
+        .map_err(|error| refuse("hosted-no-change-receipt-invalid", error))?;
+    if !scalars(&receipt)
+        || receipt["schema_version"] != 1
+        || receipt["issue"] != id.issue
+        || receipt["round_id"] != id.round_id
+        || receipt["validate"] != "not-run"
+        || !receipt["validate_time"].is_null()
+        || receipt["bundled"] != false
+        || !receipt["items"].as_array().is_some_and(Vec::is_empty)
+        || !receipt["exception"].is_null()
+        || !receipt["screenshots"].is_null()
+    {
+        return Err(refuse("hosted-no-change-receipt-invalid", file.display()));
+    }
+    let text = |field: &str| receipt[field].as_str().expect("checked receipt").to_owned();
+    let commit = text("commit");
+    let branch = git(&id.worktree, &["symbolic-ref", "--short", "HEAD"])?;
+    if branch != text("branch") {
+        return Err(refuse("hosted-no-change-branch-mismatch", branch));
+    }
+    no_change_checkout(&id.worktree, &id.issue, doc, &commit)?;
+    Ok(HostedNoChangeProof {
+        issue: id.issue.clone(),
+        round_id: id.round_id.clone(),
+        commit,
+        branch,
+        start: stage.start,
+        clause: text("no_change"),
+        summary: text("summary"),
+    })
 }
 
 fn relative(path: &str) -> bool {
@@ -1506,32 +1587,116 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
     // The item key is the tracker's own: a Linear identifier, or `issue-N`
     // for a GitHub issue, which the acceptance closes.
     let github = super::accept::issue_number(issue).is_some();
-    let linear = issue.split_once('-').is_some_and(|(team, n)| {
+    let linear = linear_id(issue);
+    if !github && !linear {
+        return Err(refuse("no-change-unverifiable", format!("item={issue}")));
+    }
+    let worktree = &r.id.worktree;
+    let path = state::item_path(&settings.state_dir, issue);
+    let doc = crate::validate::load(&path)?
+        .map(|snapshot| snapshot.doc)
+        .unwrap_or_default();
+    no_change_checkout(worktree, issue, &doc, commit)?;
+    let item = no_change_item(settings, issue, github.then_some(worktree))?;
+    let approved = if linear {
+        super::boxes::approved_checklist(settings, issue)
+            .map_err(|cause| refuse("no-change-unverifiable", cause))?
+    } else {
+        None
+    };
+    let mut body = item.body;
+    if let Some(approved) = approved {
+        if item.uuid.as_deref() != Some(&approved.uuid) {
+            return Err(refuse(
+                "no-change-unverifiable",
+                "approved Triage UUID changed",
+            ));
+        }
+        body = approved.body;
+    } else if linear && let Some(scope) = triage_scope(worktree, issue)? {
+        if !hosted_checkout(worktree, issue)? {
+            return Err(refuse(
+                "no-change-unverifiable",
+                "approved Triage fleet binding unread",
+            ));
+        }
+        // The lane only produces a candidate. The controller compares its
+        // quote with the fleet approval independently of this file.
+        let scope: Value = serde_json::from_str(&text(&scope, "no-change-unverifiable")?)
+            .map_err(|error| refuse("no-change-unverifiable", error))?;
+        if item
+            .uuid
+            .as_deref()
+            .is_none_or(|uuid| scope["uuid"] != uuid)
+        {
+            return Err(refuse(
+                "no-change-unverifiable",
+                "approved Triage UUID changed",
+            ));
+        }
+        body = scope["body"]
+            .as_str()
+            .filter(|body| nonempty(body))
+            .ok_or_else(|| {
+                refuse(
+                    "no-change-unverifiable",
+                    "approved Triage scope body unread",
+                )
+            })?
+            .to_owned();
+    }
+    quote_no_change(issue, &body, clause)?;
+    Ok(Some(clause))
+}
+
+pub(super) fn linear_id(issue: &str) -> bool {
+    issue.split_once('-').is_some_and(|(team, n)| {
         team.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
             && team
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             && !n.is_empty()
             && n.bytes().all(|b| b.is_ascii_digit())
-    });
-    if !github && !linear {
-        return Err(refuse("no-change-unverifiable", format!("item={issue}")));
+    })
+}
+
+pub(super) fn triage_scope(worktree: &Path, issue: &str) -> Result<Option<PathBuf>> {
+    let path = worktree.join(format!("tmp/approved-triage-scope-{issue}.json"));
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(Some(path)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(refuse("no-change-unverifiable", error)),
     }
-    let worktree = &r.id.worktree;
+}
+
+/// The static provider's clone marker routes the worker to the controller.
+/// It is a local routing hint and confers no authority.
+pub(super) fn hosted_checkout(worktree: &Path, issue: &str) -> Result<bool> {
+    let common = git(worktree, &["rev-parse", "--git-common-dir"])?;
+    let marker = worktree.join(common).join("lane-host-item");
+    match fs::read_to_string(&marker) {
+        Ok(owner) => Ok(owner.trim_end() == issue),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(refuse("hosted-no-change-owner-unread", error)),
+    }
+}
+
+fn no_change_checkout(
+    worktree: &Path,
+    issue: &str,
+    doc: &record::Document,
+    commit: &str,
+) -> Result<()> {
     let head = git(worktree, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let path = state::item_path(&settings.state_dir, issue);
-    let delegated = crate::validate::load(&path)?.and_then(|s| {
-        s.doc
-            .get("pre_delegate_sha")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    let Some(delegated) = delegated else {
-        return Err(refuse(
-            "no-change-unverifiable",
-            format!("item={issue} pre_delegate_sha=unrecorded"),
-        ));
-    };
+    let delegated = doc
+        .get("pre_delegate_sha")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            refuse(
+                "no-change-unverifiable",
+                format!("item={issue} pre_delegate_sha=unrecorded"),
+            )
+        })?;
     if commit != head || head != delegated {
         return Err(refuse(
             "no-change-moved",
@@ -1545,6 +1710,14 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
             status.lines().next().unwrap_or_default(),
         ));
     }
+    Ok(())
+}
+
+pub(super) fn no_change_item(
+    settings: &Settings,
+    issue: &str,
+    github_worktree: Option<&Path>,
+) -> Result<super::admission::ItemRead> {
     let clis = super::Clis {
         tracker: settings.reads.tracker_cli.clone(),
         gh: PathBuf::from("gh"),
@@ -1552,7 +1725,7 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
         resolver: crate::repo::resolver(&settings.roots.project),
         scripts: crate::watch::overseer::scripts_dir(&settings.roots.project),
     };
-    let item = if github {
+    if let Some(worktree) = github_worktree {
         // The issue's repository, which the item key does not carry, is the
         // checkout's own: the one repository identity.
         let repo = crate::repo::of(&clis.resolver, worktree)
@@ -1561,39 +1734,15 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
     } else {
         super::admission::read_item(&clis, "linear", issue, None)
     }
-    .map_err(|cause| refuse("item-unread", format!("cause={cause}")))?;
-    let approved = if linear {
-        super::boxes::approved_checklist(settings, issue)
-            .map_err(|cause| refuse("no-change-unverifiable", cause))?
-    } else {
-        None
-    };
-    let body = match approved.as_ref() {
-        Some(approved) if item.uuid.as_deref() == Some(approved.uuid.as_str()) => &approved.body,
-        Some(_) => {
-            return Err(refuse(
-                "no-change-unverifiable",
-                "approved Triage UUID changed",
-            ));
-        }
-        None if linear => {
-            match fs::metadata(worktree.join(format!("tmp/approved-triage-scope-{issue}.json"))) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => &item.body,
-                _ => {
-                    return Err(refuse(
-                        "no-change-unverifiable",
-                        "approved Triage fleet binding unread",
-                    ));
-                }
-            }
-        }
-        None => &item.body,
-    };
+    .map_err(|cause| refuse("item-unread", format!("cause={cause}")))
+}
+
+pub(super) fn quote_no_change(issue: &str, body: &str, clause: &str) -> Result<()> {
     let folded = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !folded(body).contains(&folded(clause)) {
+    if !nonempty(clause) || !folded(body).contains(&folded(clause)) {
         return Err(refuse("no-change-unpermitted", format!("item={issue}")));
     }
-    Ok(Some(clause))
+    Ok(())
 }
 
 /// A group that is not the last passes its committed work and its item

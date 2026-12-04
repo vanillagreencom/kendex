@@ -37,13 +37,17 @@ use agent_runtime::host;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::item::{AcceptResult, ResultAccepted};
+use super::artifact::{self, HostedNoChangeProof, Identity};
+use super::item::{AcceptResult, EndSource, ResultAccepted};
 use super::{Applied, Report, Request, apply};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::state::{self, Attachment, PendingAttachments, StageOutcome, SummaryComment};
+use crate::state::{
+    self, Attachment, Kind, PendingAttachments, StageKind, StageOutcome, SummaryComment,
+};
 use crate::verify::wire::{Issue as WireIssue, IssueComment, Nullable};
 use crate::verify::{Answer as GhAnswer, Gh};
+use crate::watch::hosted;
 use crate::watch::tracker::{WORKFLOW_ROLES, WorkflowRoles, dropped, finished};
 use agent_runtime::journal::Env;
 
@@ -89,7 +93,17 @@ pub fn accept(
     settings: &Settings,
     env: &Env,
     locking: Locking,
-) -> Result<Applied> {
+) -> Result<AcceptReply> {
+    if let Some(EndSource::Hosted { hosted_no_change }) = &r.end {
+        return hosted_no_change_acceptance(path, r, hosted_no_change, settings, env, locking)
+            .map(AcceptReply::Hosted);
+    }
+    if r.outcome == StageOutcome::NoChange
+        && r.run_dir.is_none()
+        && let Some(item) = state::item_of(path).filter(|item| artifact::linear_id(item))
+    {
+        hold_hosted_no_change(path, settings, item)?;
+    }
     let issue = completed_issue(path, r, settings)?;
     let mut applied = super::apply_request(
         path,
@@ -115,14 +129,14 @@ pub fn accept(
         },
     )?;
     let Report::AcceptResult(accepted) = &mut applied.report else {
-        return Ok(applied);
+        return Ok(AcceptReply::Conventional(applied));
     };
     if let Some(issue) = &issue {
         end_issue(path, r, issue, accepted, env, locking);
-        return Ok(applied);
+        return Ok(AcceptReply::Conventional(applied));
     }
     let Some(file) = &r.summary_file else {
-        return Ok(applied);
+        return Ok(AcceptReply::Conventional(applied));
     };
     let recorded = accepted.summary_comment.as_deref().cloned();
     let pending = accepted.pending_summary_attachments.take();
@@ -143,7 +157,330 @@ pub fn accept(
         Ok(posted) => record_comment(path, r, accepted, posted, env, locking),
     };
     accepted.summary = Some(summary);
-    Ok(applied)
+    Ok(AcceptReply::Conventional(applied))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum AcceptReply {
+    Conventional(Applied),
+    Hosted(HostedApplied),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HostedApplied {
+    pub kind: Kind,
+    pub report: HostedNoChangeReport,
+}
+
+/// The hosted record owner reads and changes its local stage. Only the
+/// controller's route reads the fleet decision and records acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum HostedNoChangeRequest {
+    Verify,
+    Accept {
+        proof: HostedNoChangeProof,
+    },
+    InspectLocal {
+        worktree: PathBuf,
+    },
+    CloseLocal {
+        worktree: PathBuf,
+        proof: HostedNoChangeProof,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum HostedNoChangeReport {
+    Verified {
+        proof: HostedNoChangeProof,
+        body: String,
+    },
+    Inspected {
+        proof: HostedNoChangeProof,
+    },
+    Closed {
+        proof: HostedNoChangeProof,
+        stage: ResultAccepted,
+    },
+    Accepted {
+        completion: HostedCompletion,
+        summary: SummaryPost,
+    },
+}
+
+/// The controller's confirmation of the stage the provider closed, returned
+/// to the controller's tracker completion workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedCompletion {
+    issue: String,
+    round_id: String,
+    host: String,
+    worktree: String,
+    commit: String,
+    start: u64,
+    end: u64,
+}
+
+fn hosted_refused(key: &'static str, cause: impl ToString) -> crate::error::Error {
+    agent_runtime::Error::refused(key, &[("cause", &cause.to_string())]).into()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "use the item's recorded checkout to route a conventional Linear no-change request"
+)]
+fn hold_hosted_no_change(path: &Path, settings: &Settings, item: &str) -> Result<()> {
+    let approved = super::boxes::approved_checklist(settings, item)
+        .map_err(|cause| hosted_refused("hosted-no-change-authority-unread", cause))?;
+    if approved.is_some()
+        && crate::send::lane_record(settings, item)?
+            .is_some_and(|lane| hosted::host_of(&lane) != "local")
+    {
+        return Err(hosted_refused("hosted-no-change-controller-required", item));
+    }
+    if let Some(snapshot) = state::load(path)?
+        && let Some(worktree) = snapshot
+            .doc
+            .get("worktree")
+            .and_then(Value::as_str)
+            .map(Path::new)
+        && artifact::triage_scope(worktree, item)?.is_some()
+        && (approved.is_none() || artifact::hosted_checkout(worktree, item)?)
+    {
+        return Err(hosted_refused("hosted-no-change-controller-required", item));
+    }
+    Ok(())
+}
+
+fn hosted_no_change_acceptance(
+    path: &Path,
+    r: &AcceptResult,
+    source: &HostedNoChangeRequest,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+) -> Result<HostedApplied> {
+    let item = state::item_of(path)
+        .filter(|item| artifact::linear_id(item))
+        .ok_or_else(|| hosted_refused("hosted-no-change-item-invalid", path.display()))?;
+    artifact::token(&r.round_id)?;
+    if path != state::item_path(&settings.state_dir, item) {
+        return Err(hosted_refused(
+            "hosted-no-change-state-mismatch",
+            path.display(),
+        ));
+    }
+    if r.outcome != StageOutcome::NoChange
+        || r.run_dir.is_some()
+        || r.authorization.is_some()
+        || r.summary_file.is_some()
+        || r.summary_comment.is_some()
+        || !r.attachments.is_empty()
+    {
+        return Err(hosted_refused("hosted-no-change-request-invalid", item));
+    }
+    let context = HostedAcceptance {
+        path,
+        item,
+        r,
+        settings,
+        env,
+        locking,
+    };
+    match source {
+        HostedNoChangeRequest::Verify => context.controller(None),
+        HostedNoChangeRequest::Accept { proof } => context.controller(Some(proof)),
+        HostedNoChangeRequest::InspectLocal { worktree } => context.local(worktree, None),
+        HostedNoChangeRequest::CloseLocal { worktree, proof } => {
+            context.local(worktree, Some(proof))
+        }
+    }
+}
+
+struct HostedAcceptance<'a> {
+    path: &'a Path,
+    item: &'a str,
+    r: &'a AcceptResult,
+    settings: &'a Settings,
+    env: &'a Env,
+    locking: Locking,
+}
+
+fn hosted_report(report: HostedNoChangeReport) -> HostedApplied {
+    HostedApplied {
+        kind: Kind::Item,
+        report,
+    }
+}
+
+impl HostedAcceptance<'_> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "read the hosted item's own workflow state for an inspection"
+    )]
+    fn local(
+        &self,
+        worktree: &Path,
+        expected: Option<&HostedNoChangeProof>,
+    ) -> Result<HostedApplied> {
+        if !artifact::hosted_checkout(worktree, self.item)? {
+            return Err(hosted_refused("hosted-no-change-owner-mismatch", self.item));
+        }
+        let id = Identity {
+            worktree: worktree.to_owned(),
+            issue: self.item.to_owned(),
+            round_id: self.r.round_id.clone(),
+        };
+        let Some(expected) = expected else {
+            let state = state::load(self.path)?
+                .ok_or_else(|| hosted_refused("hosted-no-change-state-missing", self.item))?;
+            let proof = artifact::hosted_no_change_proof(self.path, &state.doc, &id)?;
+            return Ok(hosted_report(HostedNoChangeReport::Inspected { proof }));
+        };
+        let close = AcceptResult {
+            end: None,
+            ..self.r.clone()
+        };
+        let applied = super::apply_request(
+            self.path,
+            &Request::AcceptResult(close.clone()),
+            self.env,
+            self.locking,
+            None,
+            &|| {},
+            |doc| {
+                let proof = artifact::hosted_no_change_proof(self.path, doc, &id)?;
+                if &proof != expected {
+                    return Err(hosted_refused(
+                        "hosted-no-change-proof-changed",
+                        &id.round_id,
+                    ));
+                }
+                let stage = super::item::accept_result(self.path, doc, &close, self.env, None)?;
+                Ok(Report::AcceptResult(stage))
+            },
+        )?;
+        let Report::AcceptResult(stage) = applied.report else {
+            unreachable!("the hosted stage transition returns its close report");
+        };
+        Ok(hosted_report(HostedNoChangeReport::Closed {
+            proof: expected.clone(),
+            stage,
+        }))
+    }
+
+    fn controller(&self, expected: Option<&HostedNoChangeProof>) -> Result<HostedApplied> {
+        let settings = self.settings;
+        let item = self.item;
+        let lane = crate::send::lane_record(settings, item)?
+            .filter(|lane| hosted::host_of(lane) != "local")
+            .ok_or_else(|| hosted_refused("hosted-no-change-lane-unread", item))?;
+        let host = hosted::host_of(&lane);
+        let root = hosted::mail_root(&lane)
+            .map_err(|cause| hosted_refused("hosted-no-change-root-unread", cause))?;
+        let repo = crate::repo::of_lane(lane.repo.as_deref(), &settings.roots.project)
+            .map_err(|cause| hosted_refused("hosted-no-change-repo-unread", cause))?;
+        let round = &self.r.round_id;
+        let approved = super::boxes::approved_checklist(settings, item)
+            .map_err(|cause| hosted_refused("hosted-no-change-authority-unread", cause))?
+            .ok_or_else(|| {
+                hosted_refused(
+                    "hosted-no-change-authority-unread",
+                    "fleet approval missing",
+                )
+            })?;
+        let HostedNoChangeReport::Inspected { proof } =
+            hosted::no_change_round(host, &repo, item, root, round, None)?
+        else {
+            return Err(hosted_refused(
+                "hosted-no-change-inspection-unconfirmed",
+                round,
+            ));
+        };
+        if proof.issue != item || proof.round_id != *round {
+            return Err(hosted_refused("hosted-no-change-identity-mismatch", round));
+        }
+        let live = artifact::no_change_item(settings, item, None)?;
+        if live.uuid.as_deref() != Some(&approved.uuid) {
+            return Err(hosted_refused(
+                "hosted-no-change-identity-mismatch",
+                "approved Triage UUID changed",
+            ));
+        }
+        // The existing adapter verifies the mirror link and body digest.
+        approved
+            .description(settings, item)
+            .map_err(|cause| hosted_refused("hosted-no-change-authority-unread", cause))?;
+        let body = approved.body;
+        artifact::quote_no_change(item, &body, &proof.clause)?;
+        let Some(expected) = expected else {
+            return Ok(hosted_report(HostedNoChangeReport::Verified {
+                proof,
+                body,
+            }));
+        };
+        if expected != &proof {
+            return Err(hosted_refused("hosted-no-change-proof-changed", round));
+        }
+        let HostedNoChangeReport::Closed {
+            proof: closed,
+            stage,
+        } = hosted::no_change_round(host, &repo, item, root, round, Some(&proof))?
+        else {
+            return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
+        };
+        if closed != proof
+            || stage.round_id != *round
+            || stage.start != proof.start
+            || stage.end < stage.start
+            || stage.outcome != Some(StageOutcome::NoChange)
+            || !matches!(stage.kind, StageKind::Dev | StageKind::Implement)
+            || stage.run_dir.is_some()
+            || stage.authorization.is_some()
+        {
+            return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
+        }
+        let completion = HostedCompletion {
+            issue: item.into(),
+            round_id: round.clone(),
+            host: host.into(),
+            worktree: root.into(),
+            commit: proof.commit,
+            start: stage.start,
+            end: stage.end,
+        };
+        let summary = self.post_summary(&proof.summary);
+        Ok(hosted_report(HostedNoChangeReport::Accepted {
+            completion,
+            summary,
+        }))
+    }
+
+    fn post_summary(&self, summary: &str) -> SummaryPost {
+        use std::io::Write;
+        let post = || {
+            let mut file = tempfile::NamedTempFile::new_in(&self.settings.state_dir)
+                .map_err(|error| error.to_string())?;
+            file.write_all(summary.as_bytes())
+                .map_err(|error| error.to_string())?;
+            post(
+                &self.settings.reads.tracker_cli,
+                self.item,
+                None,
+                None,
+                file.path(),
+                self.r,
+                |_, _| Ok(()),
+            )
+        };
+        match post() {
+            Ok(posted) => posted.reply(self.env.iso()),
+            Err(cause) => SummaryPost::Failed { cause },
+        }
+    }
 }
 
 /// Record the comment `posted` earned as the item's `summary_comment`, by

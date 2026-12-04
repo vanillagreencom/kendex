@@ -370,7 +370,8 @@ Each row's steps:
   2. If B still fails, re-delegate only the missing commit, or the commit or revert of the leftover files.
   3. Do not proceed.
 - **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise.
-  - For an approved Triage item in a [static SSH or confined local lane](start-worktree.md#controller-tracker-writes), report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
+  - For a hosted Linear mirror whose launch names an approved checklist, send the item and round to the fleet controller through [Lane mail](../references/skill-rules.md#lane-mail) and wait for its settlement. The controller follows [Hosted approved no-change](#hosted-approved-no-change) and completes the tracker item from its own result. The lane ends when the controller confirms completion or reports a refusal.
+  - For an approved Triage item in a confined local lane, report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
   - Where it permits ending this round with no change → Close The Round's Stages with `no-change`, then Store Proposed Rules, then end the workflow and return `no-change` to the caller.
   - Where it does not, the round is final → Close The Round's Stages with `fail`, then Store Proposed Rules, then end the workflow and report.
 - **`no-change`, fail.**
@@ -436,6 +437,19 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
    - [Workflow state § Field Definitions](../schemas/workflow-state.md#field-definitions) describes recovery and how a repeat keeps existing links.
    - A failed post, which the reply's `summary.posted` names, leaves the acceptance standing.
    - A repeated close closes nothing again and reports the recorded end and word; it takes no other authorization.
+
+### Hosted approved no-change
+
+On the fleet controller, write this request to scratch and run `orch-runtime op --item [ISSUE_ID] --request [FILE]` from the controller checkout:
+
+```json
+{"op":"accept-result","round_id":"[DEV_ROUND_ID]","outcome":"no-change","end":{"hosted_no_change":{"mode":"verify"}}}
+```
+
+1. Require `.result.report.state == "verified"`. Read `.result.report.proof` and the approved `.result.report.body`. Continue only when the clause permits the round to end and the summary supplies the comparison it requires.
+2. Change `mode` to `accept` and add the unchanged `proof` object beside it. Run the same command. The runtime rechecks the fleet approval and proof before asking the hosted record owner to close.
+3. Require `.result.report.state == "accepted"` and match `completion.issue`, `completion.round_id` and `completion.commit` to the verified result. If the reply is unconfirmed or the summary post failed, retry the same request. Any other refusal holds completion with its cause.
+4. Complete the tracker item through [start-worktree.md § 2](start-worktree.md#2-implement) from the controller checkout. Reply to the lane's handoff with the tracker outcome or the refusal.
 
 ### The exception file
 

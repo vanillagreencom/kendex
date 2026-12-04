@@ -136,7 +136,7 @@ fn accept(
         round_id: round.into(),
         run_dir: run_dir.map(str::to_owned),
         outcome,
-        end: end.map(|from_artifact| EndSource {
+        end: end.map(|from_artifact| EndSource::Artifact {
             from_artifact: from_artifact.to_path_buf(),
         }),
         authorization: None,
@@ -4997,6 +4997,9 @@ mod dev_artifacts {
                 "Compare the two.\n\nIf no change is needed, record the comparison on the item\nand make no commit, test or pull request.\n",
             ),
         );
+        // The static provider marker alone leaves a mirror on the usual
+        // route when there is no approved checklist.
+        fs::write(w.wt.join(".git/lane-host-item"), "KEN-9").unwrap();
         let head = w.head();
         let out = w.no_change("KEN-9", "implement", "not-run", PERMIT, &[]);
         assert!(out.status.success(), "{}", stderr(&out));
@@ -5157,6 +5160,224 @@ mod dev_artifacts {
                 .collect();
             assert!(receipts.is_empty(), "{want}: {receipts:?}");
         }
+    }
+
+    #[test]
+    fn hosted_approved_no_change_requires_fleet_proof_and_reconciles_a_lost_close_reply() {
+        const KEY: &str = "KEN-9";
+        let controller = World::new();
+        let mut hosted = World::new();
+        hosted.state = hosted.wt.join("tmp");
+        let body = format!("**Location**: `app.txt`\n\n{PERMIT}\n");
+        hosted.linear_item(KEY, Some("Use the synced description for tracker state."));
+        fs::write(hosted.wt.join(".git/lane-host-item"), KEY).unwrap();
+        let scope = hosted
+            .wt
+            .join(format!("tmp/approved-triage-scope-{KEY}.json"));
+        fs::write(
+            &scope,
+            json!({"uuid": "uuid-KEN-9", "body": body}).to_string(),
+        )
+        .unwrap();
+        let written = hosted.no_change(KEY, "implement", "not-run", PERMIT, &[]);
+        assert!(written.status.success(), "{}", stderr(&written));
+
+        let host_path = support::item_record(&hosted.state, KEY);
+        let controller_path = support::item_record(&controller.state, KEY);
+        let accepts = |mode: Value, round: &str| {
+            json!({"op":"accept-result","round_id":round,"outcome":"no-change",
+                   "end":{"hosted_no_change": mode}})
+        };
+        let worker_op = |request: &Value| {
+            let request = write(&hosted.root, "accept-request.json", &request.to_string());
+            hosted
+                .tracked()
+                .args(["op", "--item", KEY, "--request"])
+                .arg(request)
+                .output()
+                .unwrap()
+        };
+        let raw = worker_op(&json!({"op":"accept-result","round_id":"r1","outcome":"no-change"}));
+        refused(&raw, "hosted-no-change-controller-required");
+        let fabricated = worker_op(&accepts(
+            json!({"mode": "inspect-local", "worktree": hosted.wt,
+            "controller_approved": true}),
+            "r1",
+        ));
+        assert!(!fabricated.status.success());
+        assert!(object(&host_path)["stages"][0]["end"].is_null());
+        // Removing the candidate file cannot turn an unread fleet approval
+        // into a controller-approved result.
+        fs::remove_file(scope).unwrap();
+
+        let ssh = controller.root.join("ssh");
+        support::write_executable(
+            &ssh,
+            r#"#!/bin/bash
+while [[ "$1" != -- ]]; do shift; done
+shift 2
+exec bash -c "$1"
+"#,
+        );
+        let hosted_scripts = hosted.wt.join(".agents/skills");
+        for package in ["orch", "worktree"] {
+            let dir = hosted_scripts.join(package);
+            fs::remove_file(&dir).unwrap();
+            fs::create_dir_all(dir.join("scripts")).unwrap();
+        }
+        support::write_executable(
+            &hosted_scripts.join("worktree/scripts/worktree"),
+            r#"#!/bin/bash
+test "$1" = path || exit 1
+pwd -P
+"#,
+        );
+        // Drop one reply after the actual hosted runtime commits it.
+        support::write_executable(
+            &hosted_scripts.join("orch/scripts/orch-runtime"),
+            r#"#!/bin/bash
+set -euo pipefail
+request=$(cat)
+reply=$(printf '%s' "$request" | "$HOST_BINARY" --no-private-env "$@") || exit $?
+if [[ -f "$LOSE_REPLY" ]] && jq -e '.end.hosted_no_change.mode == "close-local"' <<< "$request" >/dev/null; then
+    rm -- "$LOSE_REPLY"
+    exit 255
+fi
+printf '%s\n' "$reply"
+"#,
+        );
+        let inventory = write(&controller.root, "inventory.json", &json!([{
+            "repo": "o/r", "item": KEY, "target": "fixture", "clone": hosted.wt, "account": "/fixture",
+        }]).to_string());
+        let provider = scripts().join("lane-host-ssh");
+        let fleet =
+            orch_runtime::state::item_path(&controller.state, orch_runtime::state::FLEET_KEY);
+        let mut state = json!({"lanes": [{
+            "item": KEY, "tracker": "linear", "status": "running", "repo": "o/r",
+            "host": provider, "mail_root": hosted.wt, "mail_root_confirmed": true
+        }]});
+        fs::write(&fleet, state.to_string()).unwrap();
+
+        let tracker = controller.root.join("linear");
+        support::write_executable(
+            &tracker,
+            r#"#!/bin/bash
+set -euo pipefail
+if [[ "$1" == issues && "$2" == get && "$3" == KEN-9 ]]; then
+    if [[ "${4:-}" == --approved-triage-file ]]; then
+        jq -e '.uuid == "uuid-KEN-9" and .ask == "ask-1" and .answer == "answer-1"' "$5" >/dev/null
+    fi
+    printf '%s\n' '{"uuid":"uuid-KEN-9","description":"If no change is needed, record the comparison on the item and make no commit, test or pull request."}'
+elif [[ "$1 $2" == 'comments list' && -f "$TRACKER_COMMENT" ]]; then
+    cat -- "$TRACKER_COMMENT"
+elif [[ "$1 $2" == 'comments create' ]]; then
+    reply=$("$COMMENTS" "$@")
+    jq '[.data.comment + {created_at: "2026-12-04T00:00:00Z"}]' <<< "$reply" > "$TRACKER_COMMENT"
+    printf '%s\n' "$reply"
+else
+    exec "$COMMENTS" "$@"
+fi
+"#,
+        );
+        let transport_loss = controller.root.join("lose-reply");
+        let log = controller.root.join("tracker.log");
+        let control = |request: Value| {
+            let request = write(
+                &controller.root,
+                "accept-request.json",
+                &request.to_string(),
+            );
+            controller
+                .command()
+                .args(["op", "--item", KEY, "--request"])
+                .arg(request)
+                .env("PATH", support::tool_path(&[&controller.root]))
+                .env("OVERSEE_WATCH_TRACKER", &tracker)
+                .env("LANE_HOST_SSH_INVENTORY", &inventory)
+                .env("HOST_BINARY", support::binary())
+                .env("LOSE_REPLY", &transport_loss)
+                .env("COMMENTS", fixtures().join("linear-comments/linear.sh"))
+                .env("LINEAR_LOG", &log)
+                .env(
+                    "TRACKER_COMMENT",
+                    controller.root.join("posted-comment.json"),
+                )
+                .output()
+                .unwrap()
+        };
+        let verify = accepts(json!({"mode": "verify"}), "r1");
+        refused(
+            &control(verify.clone()),
+            "hosted-no-change-authority-unread",
+        );
+        assert!(object(&host_path)["stages"][0]["end"].is_null());
+        assert!(!controller_path.exists());
+
+        state["triage_decisions"][KEY] = json!({
+            "phase": "verified", "uuid": "wrong-uuid", "launch": {
+                "kind": "approved", "body": body, "ask": "ask-1", "answer": "answer-1",
+                "repo": "o/r", "number": 8,
+                "verification": {"actor": "verifier", "kind": "bot", "digest": "a".repeat(64)}
+            }
+        });
+        fs::write(&fleet, state.to_string()).unwrap();
+        refused(
+            &control(verify.clone()),
+            "hosted-no-change-identity-mismatch",
+        );
+        state["triage_decisions"][KEY]["uuid"] = json!("uuid-KEN-9");
+        fs::write(&fleet, state.to_string()).unwrap();
+        refused(
+            &control(accepts(json!({"mode":"verify"}), "foreign-round")),
+            "hosted-no-change-provider-refused",
+        );
+        assert!(object(&host_path)["stages"][0]["end"].is_null());
+        assert!(!controller_path.exists());
+
+        let verified = result(&control(verify));
+        assert_eq!(verified["report"]["state"], "verified");
+        assert_eq!(verified["report"]["proof"]["commit"], hosted.head());
+        let request = accepts(
+            json!({"mode":"accept", "proof": verified["report"]["proof"]}),
+            "r1",
+        );
+        let mut wrong_head = request.clone();
+        wrong_head["end"]["hosted_no_change"]["proof"]["commit"] = json!("0".repeat(40));
+        refused(&control(wrong_head), "hosted-no-change-proof-changed");
+        assert!(object(&host_path)["stages"][0]["end"].is_null());
+        assert!(!controller_path.exists());
+        fs::write(&transport_loss, "").unwrap();
+        refused(&control(request.clone()), "hosted-no-change-unconfirmed");
+        let closed = object(&host_path);
+        assert_eq!(closed["stages"][0]["outcome"], "no-change");
+        assert!(!controller_path.exists());
+
+        let accepted = result(&control(request.clone()));
+        let completion = &accepted["report"]["completion"];
+        assert_eq!(accepted["report"]["state"], "accepted");
+        assert_eq!(
+            accepted["report"]["summary"]["posted"], "created",
+            "{accepted}"
+        );
+        assert_eq!(completion["end"], closed["stages"][0]["end"]);
+        assert_eq!(completion["commit"], hosted.head());
+        assert_eq!(accepted["report"]["summary"]["id"], "cmt-1");
+        let repeated = result(&control(request));
+        assert_eq!(repeated["report"]["completion"], *completion);
+        assert_eq!(
+            repeated["report"]["summary"]["posted"], "updated",
+            "{repeated}"
+        );
+        assert_eq!(repeated["report"]["summary"]["id"], "cmt-1");
+        assert!(!controller_path.exists());
+        assert_eq!(object(&host_path), closed);
+        assert_eq!(
+            fs::read_to_string(log)
+                .unwrap()
+                .matches("comments create ")
+                .count(),
+            1
+        );
     }
 
     /// An unchanged result on a GitHub issue completes through the issue:
