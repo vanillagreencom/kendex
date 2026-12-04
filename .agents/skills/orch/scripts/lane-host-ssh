@@ -1947,9 +1947,10 @@ the item's standing worktree refuses stop, status and close with exit 75
 before worktree path lookup. close ends the item worktree's validation runs
 through the clone's orch runtime (validate entry --stop) before it stops the
 recorded group and removes the worktree. It refuses close-validations-failed
-or close-stop-failed with nothing removed, and removes the item marker after
-the group's record. close preserves render-only drift as a binary patch under
-clone/tmp, restores the generated paths, refreshes the clone, and then closes. An untracked render,
+or close-stop-failed with nothing removed. After worktree removal, close removes
+the item marker and the process-group record. close preserves render-only drift
+as a binary patch under clone/tmp, restores the generated paths, refreshes the
+clone, and then closes. An untracked render,
 a skill symlink a post-launch kendex apply added among them, enters the patch
 through a temporary index rather than a working-tree comparison, so a link to a
 directory is recorded as a link instead of being dropped. close reads the patch
