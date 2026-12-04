@@ -379,6 +379,10 @@ for worker in before-red red green; do
 done
 
 echo '=== guarded restack reports the exact base across a conflict and retry ==='
+assert_contains "$(command_at "$RESTACK_DOC" 'worktree create [ISSUE] --restack')" \
+  '--report-disposition' 'the workflow requests the base on create'
+assert_contains "$(command_at "$RESTACK_DOC" 'worktree restack continue')" \
+  '--report-disposition' 'the workflow requests the base on continue'
 BASE_MAIN="$TMP_ROOT/base-main"
 BASE_WT="$TMP_ROOT/base-wt"
 BASE_ORIGIN="$TMP_ROOT/base-origin"
@@ -408,12 +412,12 @@ git -C "$BASE_MAIN" commit -qm upstream
 git -C "$BASE_MAIN" push -q origin develop
 git -C "$BASE_MAIN" checkout -q main
 base_rc=0
-(cd "$BASE_MAIN" && WORKTREE_DEFAULT_BRANCH=develop "$WORKTREE" create KEN-1 --restack) \
+(cd "$BASE_MAIN" && WORKTREE_DEFAULT_BRANCH=develop "$WORKTREE" create KEN-1 --restack --report-disposition) \
   >"$TMP_ROOT/base-pause.out" 2>"$TMP_ROOT/base-pause.err" || base_rc=$?
 assert_eq "$base_rc $(git -C "$BASE_WT" diff --name-only --diff-filter=U)" '1 conflict.rs' 'the restack pauses on develop although origin/HEAD names main'
 printf 'resolved\n' > "$BASE_WT/conflict.rs"
 git -C "$BASE_WT" add conflict.rs
-(cd "$BASE_MAIN" && "$WORKTREE" restack continue "$BASE_WT") \
+(cd "$BASE_MAIN" && "$WORKTREE" restack continue "$BASE_WT" --report-disposition) \
   >"$TMP_ROOT/base-continue.out" 2>"$TMP_ROOT/base-continue.err" || fixture_failed base-continue
 assert_eq "$(sed -n 's/^restack-base: //p' "$TMP_ROOT/base-continue.err")" \
   "$(git -C "$BASE_MAIN" rev-parse develop)" 'continue reports the original pinned default commit'
@@ -421,7 +425,7 @@ git -C "$BASE_MAIN" checkout -q develop
 git -C "$BASE_MAIN" commit -q --allow-empty -m advanced
 git -C "$BASE_MAIN" push -q origin develop
 git -C "$BASE_MAIN" checkout -q main
-(cd "$BASE_MAIN" && WORKTREE_DEFAULT_BRANCH=develop "$WORKTREE" create KEN-1 --restack) \
+(cd "$BASE_MAIN" && WORKTREE_DEFAULT_BRANCH=develop "$WORKTREE" create KEN-1 --restack --report-disposition) \
   >"$TMP_ROOT/base-retry.out" 2>"$TMP_ROOT/base-retry.err" || fixture_failed base-retry
 assert_eq "$(sed -n 's/^restack-base: //p' "$TMP_ROOT/base-retry.err")" \
   "$(git -C "$BASE_MAIN" rev-parse develop)" 'a clean retry reports the advanced base commit'

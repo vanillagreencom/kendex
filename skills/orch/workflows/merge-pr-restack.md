@@ -43,11 +43,16 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    The restack takes the rules reload after a rebase of [SKILL.md § The Cycle](../SKILL.md#the-cycle). Start the guarded restack:
 
    ```bash
-   [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree create [ISSUE] --restack
+   [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree create [ISSUE] --restack --report-disposition
    ```
 
    - On the first conflict pause for PR delivery, write `conflict` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep the file through restack and publication retries. An abort may remove it only when the abort restores the branch to its head from before the first conflict. An unreadable file hands back before publication.
-   - Follow [Paused restacks](../references/lane-launch.md#paused-restacks) at each conflict pause.
+   - Follow [Paused restacks](../references/lane-launch.md#paused-restacks) at each conflict pause. Use this command to continue:
+
+   ```bash
+   [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree restack continue "[WT_PATH]" --report-disposition
+   ```
+
    - Never force-push over an unresolved base.
 
    **Conflict resolution.** When the conflict file stands, bind `[RESTACK_BASE]` to the single `restack-base: <commit>` line on stderr of the successful guarded create or continue command. This includes a clean restack on a retry. A missing or ambiguous receipt hands back before validation. If the completion output was lost, run the guarded create again to obtain its receipt. Read `[RESTACK_HEAD]`:

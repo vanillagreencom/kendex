@@ -2191,6 +2191,9 @@ report_reused_worktree() {
     fi
   fi
   report_created_worktree
+  if [[ "$REPORT_DISPOSITION" == true && -n "$REUSE_BASE_OID" ]]; then
+    printf 'restack-base: %s\n' "$REUSE_BASE_OID" >&2
+  fi
   exit 0
 }
 
@@ -4194,8 +4197,13 @@ guard_new_target_path() {
 case "${1:-}" in
   restack)
     ACTION="${2:-}"
+    REPORT_DISPOSITION=false
+    if [[ "$ACTION" == continue && "${!#}" == --report-disposition ]]; then
+      REPORT_DISPOSITION=true
+      set -- "${@:1:$#-1}"
+    fi
     ARG="${3:-}"
-    if [[ $# -gt 3 ]]; then
+    if [[ $# -gt 3 || "$ARG" == --report-disposition ]]; then
       worktree_message restack-action-invalid "${ACTION:-}" "Usage: $0 restack continue|skip|abort [ID|/path]" >&2
       exit 1
     fi
@@ -4347,7 +4355,9 @@ case "${1:-}" in
     fi
     release_issue_claim_lock
     setup_app_worktree "$WT_PATH"
-    printf 'restack-base: %s\n' "$RESTACK_BASE_OID" >&2
+    if [[ "$REPORT_DISPOSITION" == true ]]; then
+      printf 'restack-base: %s\n' "$RESTACK_BASE_OID" >&2
+    fi
     worktree_message restack-complete "$WT_PATH" "Completed guarded restack for $RESTACK_BRANCH: $WT_PATH"
     ;;
 
@@ -4369,6 +4379,7 @@ case "${1:-}" in
     TRANSFER=""
     REUSE=false
     RESTACK=false
+    REPORT_DISPOSITION=false
     REPLAY=false
     KEEP_ON_CONFLICT=false
     HOST_KIND=local
@@ -4384,6 +4395,7 @@ case "${1:-}" in
         --transfer) TRANSFER="${2:-}"; [[ -n "$TRANSFER" ]] || { worktree_message transfer-branch-missing "--transfer" "Error: --transfer requires the local branch checked out in the main checkout." >&2; exit 1; }; shift 2 ;;
         --reuse) REUSE=true; shift ;;
         --restack) RESTACK=true; shift ;;
+        --report-disposition) REPORT_DISPOSITION=true; shift ;;
         --replay) REPLAY=true; shift ;;
         --keep-on-conflict) KEEP_ON_CONFLICT=true; shift ;;
         # An unknown --flag must fail rather than be silently captured as a
@@ -4397,6 +4409,10 @@ case "${1:-}" in
         *) BRANCH="$1"; shift ;;
       esac
     done
+    if [[ "$REPORT_DISPOSITION" == true && "$RESTACK" != true ]]; then
+      worktree_message report-disposition-mode-required "--report-disposition" "Error: --report-disposition requires --restack." >&2
+      exit 1
+    fi
     if [[ "$CHECKOUT" == false && ( "$REUSE" == true || "$RESTACK" == true || -n "$TRANSFER" || -n "$BASE" || -n "$PR" ) ]]; then
       worktree_message checkout-mode-invalid "--no-checkout" "Error: --no-checkout creates a fresh claim; it cannot reuse, restack, transfer, or inspect existing work." >&2
       exit 1
@@ -4479,7 +4495,7 @@ case "${1:-}" in
           require_clean_restack "$WT_PATH" || exit 1
         fi
       fi
-      REUSE_STATUS="" REUSE_MERGED_COMMIT=""
+      REUSE_STATUS="" REUSE_MERGED_COMMIT="" REUSE_BASE_OID=""
       REUSE_STATUS="$(GIT_OPTIONAL_LOCKS=0 git -C "$WT_PATH" status --porcelain 2>/dev/null)" || { worktree_message reuse-status-failed "$WT_PATH" "Error: could not read the worktree state before reusing $WT_PATH." >&2; exit 1; }
       if [[ "$REUSE" == true && "$RESTACK" != true && "$REPLAY" != true && -n "$REUSE_STATUS" ]]; then
         if [[ "$REUSE_CHECKOUT_MODE" == claim || -n "${WORKTREE_SETUP_CMD:-}" ]]; then
@@ -4751,9 +4767,6 @@ case "${1:-}" in
       # Refresh setup (rebase may have replaced symlinks with tracked content)
       release_issue_claim_lock
       setup_app_worktree "$WT_PATH" true true
-      if [[ "$RESTACK" == true && -n "$CURRENT_BRANCH" ]]; then
-        printf 'restack-base: %s\n' "$REUSE_BASE_OID" >&2
-      fi
       report_reused_worktree
     fi
 
