@@ -212,7 +212,6 @@ A cloud launch held as `cloud-create-unknown`, `worktree-create-unknown` or `wor
 - Write the brief with the harness's file tool under the checkout's `tmp/`, and name its absolute path as the request's `brief_file`.
 - Keep the file until the launch settles.
 - A launch with no `brief_file` starts the lane on the start workflow for its item, which continues from the item's handoff record.
-- Name a new top-level file with a name like `app.settings.toml` in the item's Location line. A dotted name like this in brief prose counts only when the file already exists in the checkout.
 
 The brief opens the lane's workflow, `/orch start [ITEM]` or the tier's verb, in the form its harness takes ([lane-launch.md § Lane directive](lane-launch.md#lane-directive)). A first launch reads the tier the brief states, by its verb or its one `item-tier` line; a relaunch keeps the record's.
 

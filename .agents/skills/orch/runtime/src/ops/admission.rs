@@ -1076,10 +1076,9 @@ pub(super) fn is_location_line(line: &str) -> bool {
         .starts_with(':')
 }
 
-#[derive(Clone, Copy)]
-enum PathSource<'a> {
+enum PathSource {
     Location,
-    Brief(Option<&'a Path>),
+    Brief,
 }
 
 /// A brief can name a path for reference. Read the direct instruction
@@ -1105,7 +1104,7 @@ fn do_not_edit(before: &str, after: &str) -> bool {
 
 /// The backticked tokens of `text` holding no whitespace, each less a
 /// `:N` or `:N-M` line suffix. In a brief, omit a do-not-edit mention.
-fn ticks(text: &str, source: PathSource<'_>) -> Vec<String> {
+fn ticks(text: &str, source: PathSource) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('`') {
@@ -1118,7 +1117,7 @@ fn ticks(text: &str, source: PathSource<'_>) -> Vec<String> {
         rest = &after[close + 1..];
         if token.is_empty()
             || token.chars().any(char::is_whitespace)
-            || (matches!(source, PathSource::Brief(_)) && do_not_edit(before, rest))
+            || (matches!(source, PathSource::Brief) && do_not_edit(before, rest))
         {
             continue;
         }
@@ -1171,10 +1170,10 @@ const SKILLS_RENDER: &str = ".agents/skills/";
 /// ([`is_path`]). Item text names files in prose beside flags and function
 /// names, so the form is the rule; the touched set reaches change-scope
 /// as `--path` values, which refuses one that reads as an option.
-fn named_paths(text: &str, source: PathSource<'_>) -> Vec<String> {
+fn named_paths(text: &str, source: PathSource) -> Vec<String> {
     let mut paths: Vec<String> = ticks(text, source)
         .into_iter()
-        .filter(|t| is_path(t, source))
+        .filter(|t| is_path(t))
         .map(|t| {
             // Match the raw token so `.agents/**` still reserves its folder.
             if matches!(t.as_str(), ".agents" | ".agents/") {
@@ -1203,10 +1202,8 @@ fn named_paths(text: &str, source: PathSource<'_>) -> Vec<String> {
 /// Whether a backticked token reads as a path: one holding a `/`, less a
 /// URL, or a file name with an extension (`Cargo.lock`, `.gitignore`), and
 /// never an option word or a pattern wild from its first part, which has
-/// no folder to reserve ([`reserved`]). In brief prose a bare name with
-/// multiple dots also reads as a setting key. Require a checkout entry
-/// for that spelling. A Location can explicitly name a new file.
-fn is_path(token: &str, source: PathSource<'_>) -> bool {
+/// no folder to reserve ([`reserved`]).
+fn is_path(token: &str) -> bool {
     if token.starts_with('-') || token.contains("://") {
         return false;
     }
@@ -1223,15 +1220,7 @@ fn is_path(token: &str, source: PathSource<'_>) -> bool {
         ext.starts_with(|c: char| c.is_ascii_alphabetic())
             && ext.chars().all(|c| c.is_ascii_alphanumeric())
     });
-    if !name_chars || !extension {
-        return false;
-    }
-    match source {
-        PathSource::Brief(root) if token.trim_start_matches('.').split('.').nth(2).is_some() => {
-            root.is_some_and(|root| std::fs::symlink_metadata(root.join(token)).is_ok())
-        }
-        PathSource::Location | PathSource::Brief(_) => true,
-    }
+    name_chars && extension
 }
 
 /// A reservation names files and folders, and overlap is judged on the
@@ -1271,7 +1260,7 @@ pub(super) fn touched(
         touched.extend(location_paths(body)?);
     }
     if let Some(brief) = brief {
-        touched.extend(named_paths(brief, PathSource::Brief(root)));
+        touched.extend(named_paths(brief, PathSource::Brief));
     }
     touched.extend(range.iter().chain(added).cloned());
     touched.retain(|p| !p.is_empty() && !covers(UNCOUNTED_PREFIX, p));
@@ -6176,28 +6165,6 @@ mod tests {
                 "{brief}"
             );
         }
-    }
-
-    #[test]
-    fn dotted_brief_words_need_a_checkout_entry_to_name_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("kendex.settings.toml.example"), "").unwrap();
-        let paths = touched(
-            Some(dir.path()),
-            Some("**Location**: `new.settings.toml`"),
-            Some("Set `hl.dsp.global` in `kendex.settings.toml.example` and update `src/new.test.rs`."),
-            &[],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            paths,
-            [
-                "kendex.settings.toml.example",
-                "new.settings.toml",
-                "src/new.test.rs"
-            ],
-        );
     }
 
     /// A container is refused from its body with nothing
