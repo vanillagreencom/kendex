@@ -65,6 +65,10 @@ def root_dir(root: Path) -> Path:
     return root / DIR
 
 
+def ask_issue_id(ask_id: str) -> str:
+    return f"{ask_id}:issue"
+
+
 @dataclass
 class Binding:
     """The channel/journal lifetime. `bound_at` stays until its journal resets;
@@ -481,6 +485,11 @@ def compact(root: Path, cutoff_ts: float) -> int:
     last_hold = max((i for i, line in enumerate(lines) if line.get("t") in ("hold", "resume")), default=-1)
     live = {ts for ts, thread in state.threads.items()
             if thread.presenter or thread.presentations or thread.open or max(float(ts), float(thread.seen), thread.active) >= cutoff_ts}
+    # Keep synthetic issue receipts with the current ask binding. A fallback
+    # still records the Slack thread where it actually landed.
+    live_issue_receipts = {ask_issue_id(thread.envelope) for ts in live
+                           for thread in (state.threads[ts],)
+                           if thread.kind == "ask" and state.by_envelope.get(thread.envelope) == ts}
     # Live replies have no age limit. Keep only the context marks and the
     # answers beyond them, with their receipt marks, after history expires.
     received = {ts for thread in state.threads.values() for ts in thread.reads.values()}
@@ -519,7 +528,9 @@ def compact(root: Path, cutoff_ts: float) -> int:
         elif aged and line["state"] == "file":
             drop = True
         elif aged and line["state"] in ("open", "resolved"):
-            drop = str(line["thread"]) not in live
+            issue_receipt = (line["kind"] == "notice" and line["state"] == "resolved"
+                             and str(line["id"]) in live_issue_receipts)
+            drop = str(line["thread"]) not in live and not issue_receipt
         elif kind == "resolved":
             thread_ts = state.by_envelope.get(str(line["id"]))
             # Drop consumption with the thread it closes. Without its
