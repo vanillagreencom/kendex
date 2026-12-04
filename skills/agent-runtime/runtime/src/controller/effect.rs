@@ -213,6 +213,22 @@ fn runner_wire(opened: &OpenedPane, identity: Option<&Identity>) -> LaunchIdenti
     }
 }
 
+fn held_runner_wire(operation: &Operation, opened: &OpenedPane, runner: Option<&Identity>) -> Wire {
+    let phase = operation.phase();
+    let opened = phase.and_then(Phase::opened).unwrap_or(opened);
+    let identity = phase.and_then(recorded_runner);
+    Wire {
+        launch: Some(runner_wire(opened, identity.as_ref().or(runner))),
+        session_id: phase
+            .and_then(Phase::bound_session_id)
+            .map(str::to_owned)
+            .or_else(|| opened.session_id.clone()),
+        server_start: Some(opened.server_start),
+        server_socket: Some(opened.socket.clone()),
+        ..Wire::default()
+    }
+}
+
 /// The outcome of abandoning the waiting runner before retirement with the
 /// predecessor in control: the runner stopped exactly and its window closed
 /// through the handle, then `failed` once every obligation is discharged
@@ -220,28 +236,49 @@ fn runner_wire(opened: &OpenedPane, identity: Option<&Identity>) -> LaunchIdenti
 /// any stands, the runner's pane and identity kept on the intent for a later
 /// reconcile.
 fn abandoned_before_retirement(
-    mut operation: Operation,
+    operation: Operation,
     opened: &OpenedPane,
     identity: Option<&Identity>,
     pane: &Pane,
     target: Option<&Target>,
     note: &str,
 ) -> Result<EffectOutcome> {
-    remember_transfer_abort(&mut operation, note, note)?;
+    abandon_runner(
+        operation,
+        opened,
+        identity,
+        pane,
+        target,
+        TransferAbort::new(note, note),
+    )
+}
+
+fn abandon_runner(
+    mut operation: Operation,
+    opened: &OpenedPane,
+    identity: Option<&Identity>,
+    pane: &Pane,
+    target: Option<&Target>,
+    abort: TransferAbort,
+) -> Result<EffectOutcome> {
+    let abort = record_transfer_abort(&mut operation, abort)?;
+    let wire = held_runner_wire(&operation, opened, identity);
     let stop = stop_runner(&mut operation, pane, target, identity)?;
     let cleanup = operation.cleanup_cause().map(str::to_owned);
     operation.read_receipt()?;
-    let mut observation = json!({"retired": false, "note": note, "runner": stop});
+    let mut observation = abort_fields(&abort);
+    observation["retired"] = json!(false);
+    observation["runner"] = json!(stop);
+    if let Some(progress) = operation.transfer() {
+        observation["predecessor_stop"] = json!(progress.stop);
+    }
     if let Some(cause) = cleanup {
         observation["cleanup"] = json!({"cause": cause});
     }
     let mut outcome = operation.settle(Word::Failed, observation);
     if !outcome.ended() {
         outcome.annotate("runner", json!("unsettled"));
-        outcome = outcome.with_wire(Wire {
-            launch: Some(runner_wire(opened, identity)),
-            ..Wire::default()
-        });
+        outcome = outcome.with_wire(wire);
     }
     Ok(outcome)
 }
@@ -249,7 +286,7 @@ fn abandoned_before_retirement(
 /// The abandon before retirement with the fields of `observation` beside
 /// its note.
 fn abandoned_noting(
-    mut operation: Operation,
+    operation: Operation,
     opened: &OpenedPane,
     runner: &Identity,
     pane: &Pane,
@@ -257,15 +294,14 @@ fn abandoned_noting(
     note: &str,
     observation: Value,
 ) -> Result<EffectOutcome> {
-    record_transfer_abort(&mut operation, abort_with_observation(note, &observation))?;
-    let mut outcome =
-        abandoned_before_retirement(operation, opened, Some(runner), pane, Some(target), note)?;
-    if let Value::Object(fields) = observation {
-        for (key, value) in fields {
-            outcome.annotate(&key, value);
-        }
-    }
-    Ok(outcome)
+    abandon_runner(
+        operation,
+        opened,
+        Some(runner),
+        pane,
+        Some(target),
+        abort_with_observation(note, observation),
+    )
 }
 
 /// The runner's pane read gone before retirement: `failed` once the runner's
@@ -334,6 +370,8 @@ fn failed_after_retirement(
     mut observation: Value,
     keep_recovery: bool,
 ) -> Result<EffectOutcome> {
+    let mut wire = held_runner_wire(&operation, opened, runner);
+    wire.session_id = wire.session_id.or(session_id);
     operation.read_receipt()?;
     operation.read_standing_processes()?;
     if let Some(prior) = crate::effects::predecessor_identity(retired.overseer) {
@@ -348,13 +386,7 @@ fn failed_after_retirement(
     observation["retired_by"] = json!(retired.by);
     let mut outcome = operation.settle(Word::Failed, observation);
     if !outcome.ended() {
-        outcome = outcome.with_wire(Wire {
-            launch: Some(runner_wire(opened, runner)),
-            session_id,
-            server_start: Some(opened.server_start),
-            server_socket: Some(opened.socket.clone()),
-            ..Wire::default()
-        });
+        outcome = outcome.with_wire(wire);
     }
     Ok(outcome)
 }
@@ -375,13 +407,9 @@ fn unconfirmed_after_retirement(
     observation["retired"] = json!(true);
     observation["retired_by"] = json!(by);
     observation["note"] = json!(note);
-    operation.hold(observation).with_wire(Wire {
-        launch: Some(runner_wire(opened, identity)),
-        session_id,
-        server_start: Some(opened.server_start),
-        server_socket: Some(opened.socket.clone()),
-        ..Wire::default()
-    })
+    let mut wire = held_runner_wire(&operation, opened, identity);
+    wire.session_id = wire.session_id.or(session_id);
+    operation.hold(observation).with_wire(wire)
 }
 
 fn successor_turn_refusal(
@@ -415,17 +443,29 @@ fn successor_turn_refusal(
     }
 }
 
-fn abort_with_observation(note: &str, observation: &Value) -> TransferAbort {
-    let cause = observation["cause"].as_str().unwrap_or(note);
+fn abort_with_observation(note: &str, observation: Value) -> TransferAbort {
+    let Value::Object(mut diagnostics) = observation else {
+        return TransferAbort::new(note, note);
+    };
+    diagnostics.remove("note");
+    let cause = diagnostics.remove("cause");
+    let cause = cause.as_ref().and_then(Value::as_str).unwrap_or(note);
     TransferAbort {
-        account: observation["account"].as_str().map(str::to_owned),
-        stop_kind: serde_json::from_value(observation["stop_kind"].clone()).ok(),
+        account: diagnostics
+            .remove("account")
+            .and_then(|v| v.as_str().map(str::to_owned)),
+        stop_kind: diagnostics
+            .remove("stop_kind")
+            .and_then(|v| serde_json::from_value(v).ok()),
+        diagnostics,
         ..TransferAbort::new(note, cause)
     }
 }
 
 fn abort_fields(abort: &TransferAbort) -> Value {
-    let mut fields = json!({"note": abort.note, "cause": abort.cause});
+    let mut fields = Value::Object(abort.diagnostics.clone());
+    fields["note"] = json!(abort.note);
+    fields["cause"] = json!(abort.cause);
     if let Some(account) = &abort.account {
         fields["account"] = json!(account);
     }
@@ -1110,6 +1150,7 @@ fn succeed(
             json!({"retired": false, "note": "target-moved", "cause": "target-moved"}),
         ));
     }
+    operation.bind_transfer(&intent, || legacy_transfer_abort(&intent))?;
     // The opener's own session, else the one the predecessor's recorded pane
     // stands in, read only where neither the request nor the setting names
     // one.
@@ -1459,95 +1500,135 @@ fn succeed(
             }
         };
     let file = PathBuf::from(&session.file);
-    let unconfirmed = match operation.await_delivered_turn(
+    let turn = operation.await_delivered_turn(
         successor.harness,
         &pane,
         &file,
         turns_before,
         &read_brief(held)?,
         mode.answer_wait(run.settings.engine)?,
-    )? {
-        TurnConfirm::Recorded => None,
-        TurnConfirm::TurnFailed { kind, reason } => {
-            let abort = successor_turn_refusal(&successor, kind, reason);
-            return waiting.refused(operation, &abort.note, abort_fields(&abort));
+    )?;
+    let pane = if mode == Mode::Transfer {
+        let retired = match &predecessor {
+            Predecessor::Absent { by } => Some(*by),
+            Predecessor::Identity(_) => None,
+        };
+        match transfer_turn(
+            &mut operation,
+            turn,
+            &opened,
+            Some(runner_id),
+            &successor,
+            &pane,
+        )? {
+            TransferDecision::Ready(pane) => pane,
+            TransferDecision::Wait(observation) => {
+                return Ok(hold_transfer(
+                    operation,
+                    &opened,
+                    Some(runner_id),
+                    retired,
+                    observation,
+                ));
+            }
+            TransferDecision::Abort(abort) => {
+                record_transfer_abort(&mut operation, abort)?;
+                return finish_transfer_abort(
+                    operation,
+                    run,
+                    &overseer,
+                    &opened,
+                    Some(runner_id),
+                    Some(&successor.target),
+                    retired,
+                    false,
+                );
+            }
         }
-        TurnConfirm::PaneGone => {
-            return runner_gone_before_retirement(
-                operation,
-                &opened,
-                Some(runner_id),
-                "successor-exited",
-                "pane-gone",
-            );
+    } else {
+        let unconfirmed = match turn {
+            TurnConfirm::Recorded => None,
+            TurnConfirm::TurnFailed { kind, reason } => {
+                let abort = successor_turn_refusal(&successor, kind, reason);
+                return waiting.refused(operation, &abort.note, abort_fields(&abort));
+            }
+            TurnConfirm::PaneGone => {
+                return runner_gone_before_retirement(
+                    operation,
+                    &opened,
+                    Some(runner_id),
+                    "successor-exited",
+                    "pane-gone",
+                );
+            }
+            TurnConfirm::PaneUnobservable { cause } => {
+                Some(("pane-unobservable", json!({"cause": cause})))
+            }
+            TurnConfirm::Unconfirmed { observation } => Some(("brief-unconfirmed", observation)),
+            TurnConfirm::Pending { .. } => unreachable!("the detached transfer owns the wait"),
+        };
+        if let Some((note, observation)) = unconfirmed {
+            return waiting.unready(operation, Some(session.session_id), note, observation);
         }
-        TurnConfirm::PaneUnobservable { cause } => {
-            Some(("pane-unobservable", json!({"cause": cause})))
+        // After the recorded turn the harness still holds its pane; a screen the
+        // judge recognises as holding the runner waits for the bound, and a
+        // login wall below that turn refuses at once, since no wait signs the
+        // account in.
+        let wall = std::cell::Cell::new(false);
+        let holds = |state: &State| match state {
+            State::Walled {
+                kind: WallKind::Auth,
+                ..
+            } => {
+                wall.set(true);
+                false
+            }
+            State::Idle
+            | State::Working
+            | State::Asking { .. }
+            | State::RateLimitSwitch
+            | State::Walled {
+                kind: WallKind::Usage,
+                ..
+            }
+            | State::Exited
+            | State::Unjudged { .. } => blocks(state),
+        };
+        let deadline = operation.verify_deadline()?;
+        let unready = match operation.await_held(
+            &pane,
+            successor.harness,
+            &owns,
+            Some(runner_id),
+            Some(&holds),
+            deadline,
+        )? {
+            Polled::Ready { .. } if wall.get() => {
+                let abort =
+                    successor_turn_refusal(&successor, Some(Kind::Auth), "first-turn-failed");
+                return waiting.refused(operation, &abort.note, abort_fields(&abort));
+            }
+            Polled::Ready { .. } => None,
+            Polled::Gone => {
+                return runner_gone_before_retirement(
+                    operation,
+                    &opened,
+                    Some(runner_id),
+                    "successor-exited",
+                    "pane-gone",
+                );
+            }
+            Polled::Pending { reading, state, .. } => {
+                Some(("successor-not-up", pending_observation(&reading, &state)))
+            }
+            Polled::Unobservable { cause } => Some(("pane-unobservable", json!({"cause": cause}))),
+        };
+        if let Some((note, observation)) = unready {
+            return waiting.unready(operation, Some(session.session_id), note, observation);
         }
-        TurnConfirm::Unconfirmed { observation } if mode == Mode::Transfer => {
-            return waiting.refused(operation, "brief-unconfirmed", observation);
-        }
-        TurnConfirm::Unconfirmed { observation } => Some(("brief-unconfirmed", observation)),
-        TurnConfirm::Pending { .. } => unreachable!("the detached transfer owns the wait"),
+
+        pane
     };
-    if let Some((note, observation)) = unconfirmed {
-        return waiting.unready(operation, Some(session.session_id), note, observation);
-    }
-    // After the recorded turn the harness still holds its pane; a screen the
-    // judge recognises as holding the runner waits for the bound, and a
-    // login wall below that turn refuses at once, since no wait signs the
-    // account in.
-    let wall = std::cell::Cell::new(false);
-    let holds = |state: &State| match state {
-        State::Walled {
-            kind: WallKind::Auth,
-            ..
-        } => {
-            wall.set(true);
-            false
-        }
-        State::Idle
-        | State::Working
-        | State::Asking { .. }
-        | State::RateLimitSwitch
-        | State::Walled {
-            kind: WallKind::Usage,
-            ..
-        }
-        | State::Exited
-        | State::Unjudged { .. } => blocks(state),
-    };
-    let deadline = operation.verify_deadline()?;
-    let unready = match operation.await_held(
-        &pane,
-        successor.harness,
-        &owns,
-        Some(runner_id),
-        Some(&holds),
-        deadline,
-    )? {
-        Polled::Ready { .. } if wall.get() => {
-            let abort = successor_turn_refusal(&successor, Some(Kind::Auth), "first-turn-failed");
-            return waiting.refused(operation, &abort.note, abort_fields(&abort));
-        }
-        Polled::Ready { .. } => None,
-        Polled::Gone => {
-            return runner_gone_before_retirement(
-                operation,
-                &opened,
-                Some(runner_id),
-                "successor-exited",
-                "pane-gone",
-            );
-        }
-        Polled::Pending { reading, state, .. } => {
-            Some(("successor-not-up", pending_observation(&reading, &state)))
-        }
-        Polled::Unobservable { cause } => Some(("pane-unobservable", json!({"cause": cause}))),
-    };
-    if let Some((note, observation)) = unready {
-        return waiting.unready(operation, Some(session.session_id), note, observation);
-    }
 
     // --- Retire the predecessor and confirm its exact terminal state.
     // A signalled stop must resolve before either controller takes over. ---
@@ -1586,7 +1667,7 @@ fn succeed(
                 overseer_target_of(&run.settings.engine.harness_binaries, &overseer)?;
             let owns = |name: &str| predecessor_target.as_ref().is_some_and(|t| t.owns(name));
             let stop = match transfer_foreground(&mut operation, &opened, runner_id, &successor)? {
-                TransferForeground::Ready(_) => {
+                TransferDecision::Ready(_) => {
                     if !transfer_binding_current(run, &overseer, &identity)? {
                         return Ok(operation.hold(json!({
                             "retired": false,
@@ -1612,7 +1693,7 @@ fn succeed(
                     }
                     answer
                 }
-                TransferForeground::Abort(abort) => {
+                TransferDecision::Abort(abort) => {
                     record_transfer_abort(&mut operation, abort)?;
                     return finish_transfer_abort(
                         operation,
@@ -1625,10 +1706,14 @@ fn succeed(
                         false,
                     );
                 }
-                TransferForeground::Unread(cause) => {
-                    return Ok(operation.hold(json!({
-                        "retired": false, "note": "successor-unreadable", "cause": cause,
-                    })));
+                TransferDecision::Wait(observation) => {
+                    return Ok(hold_transfer(
+                        operation,
+                        &opened,
+                        Some(runner_id),
+                        None,
+                        observation,
+                    ));
                 }
             };
             if let Some(cause) = pending_transfer_stop(&operation, &intent) {
@@ -1743,6 +1828,7 @@ fn succeed(
 #[allow(clippy::too_many_arguments)]
 fn complete_transfer(
     mut operation: Operation,
+    run: &Run,
     successor: &Successor,
     pane: &Pane,
     runner: Option<&Identity>,
@@ -1802,8 +1888,21 @@ fn complete_transfer(
                     mut observation,
                 } => {
                     let id = identity.identity();
-                    let abort = abort_with_observation("successor-wrong-account", &observation);
-                    record_transfer_abort(&mut operation, abort)?;
+                    if answer_wait.is_some() {
+                        operation.record_identity(gated, &identity)?;
+                        let abort = abort_with_observation("successor-wrong-account", observation);
+                        record_transfer_abort(&mut operation, abort)?;
+                        return finish_transfer_abort(
+                            operation,
+                            run,
+                            retired.overseer,
+                            gated,
+                            Some(id),
+                            Some(&successor.target),
+                            Some(by),
+                            false,
+                        );
+                    }
                     let stop =
                         stop_runner(&mut operation, pane, Some(&successor.target), Some(id))?;
                     observation["note"] = json!("successor-wrong-account");
@@ -1978,37 +2077,39 @@ fn complete_transfer(
             None,
         )?,
     };
-    let rejection = match &confirmed {
-        TurnConfirm::TurnFailed { kind, reason } => {
-            let abort = successor_turn_refusal(successor, *kind, reason);
-            Some(abort_fields(&abort))
-        }
-        TurnConfirm::Unconfirmed { observation } if answer_wait.is_some() => {
-            let mut observation = observation.clone();
-            observation["note"] = json!("brief-unconfirmed");
-            Some(observation)
-        }
-        _ => None,
-    };
-    if let Some(mut observation) = rejection {
-        let note = observation["note"]
-            .as_str()
-            .expect("a rejection names its cause");
-        record_transfer_abort(&mut operation, abort_with_observation(note, &observation))?;
-        let stop = stop_runner(&mut operation, pane, Some(&successor.target), runner)?;
-        if let Some(cause) = operation.cleanup_cause() {
-            observation["cleanup"] = json!({"cause": cause});
-        }
-        observation["runner"] = json!(stop);
-        return failed_after_retirement(
-            operation,
-            opened,
-            runner,
-            Some(session.session_id),
-            &retired,
-            observation,
-            true,
-        );
+    if answer_wait.is_some() {
+        return match transfer_turn(&mut operation, confirmed, opened, runner, successor, pane)? {
+            TransferDecision::Ready(pane) => publish(
+                operation,
+                successor,
+                &pane,
+                runner,
+                opened,
+                Some(session.session_id),
+                retired,
+                watch,
+            ),
+            TransferDecision::Wait(observation) => Ok(hold_transfer(
+                operation,
+                opened,
+                runner,
+                Some(by),
+                observation,
+            )),
+            TransferDecision::Abort(abort) => {
+                record_transfer_abort(&mut operation, abort)?;
+                finish_transfer_abort(
+                    operation,
+                    run,
+                    retired.overseer,
+                    opened,
+                    runner,
+                    Some(&successor.target),
+                    Some(by),
+                    false,
+                )
+            }
+        };
     }
     match confirmed {
         TurnConfirm::Recorded => publish(
@@ -2021,7 +2122,7 @@ fn complete_transfer(
             retired,
             watch,
         ),
-        TurnConfirm::TurnFailed { .. } => unreachable!("a terminal first turn was rejected above"),
+        TurnConfirm::TurnFailed { .. } => unreachable!("a cold start does not wait for an answer"),
         TurnConfirm::PaneGone => successor_exited(
             operation,
             opened,
@@ -2976,6 +3077,7 @@ fn reconcile_transfer_with_deadline(
     let generation = overseer.generation.unwrap_or(0);
     let mode = Mode::of(intent.op);
     let mut operation = open(run, intent)?;
+    operation.bind_transfer(intent, || legacy_transfer_abort(intent))?;
     // Every standing handle is read by its own key first.
     operation.read_standing(Some(&overseer))?;
     // The record moved past the generation the intent named, an
@@ -3495,6 +3597,7 @@ fn judge_resolved(
     noted_outcome(|noted| {
         complete_transfer(
             operation,
+            run,
             &successor,
             &pane,
             runner.as_ref(),
@@ -3607,13 +3710,9 @@ fn resume_live_transfer(
                     )? {
                         Ok(bound) => bound,
                         Err(undelivered) => {
-                            remember_transfer_abort(
-                                &mut operation,
-                                &undelivered.note,
-                                undelivered.observation["cause"]
-                                    .as_str()
-                                    .unwrap_or(&undelivered.note),
-                            )?;
+                            let abort =
+                                abort_with_observation(&undelivered.note, undelivered.observation);
+                            record_transfer_abort(&mut operation, abort)?;
                             return finish_transfer_abort(
                                 operation,
                                 run,
@@ -3677,7 +3776,8 @@ fn resume_live_transfer(
                         "session": undelivered.observation,
                     })));
                 }
-                remember_transfer_abort(&mut operation, &undelivered.note, &undelivered.note)?;
+                let abort = abort_with_observation(&undelivered.note, undelivered.observation);
+                record_transfer_abort(&mut operation, abort)?;
                 return finish_transfer_abort(
                     operation,
                     run,
@@ -3724,57 +3824,25 @@ fn resume_live_transfer(
         previous_wait,
         Some((runner, &successor.target)),
     )?;
-    let refusal = match turn {
-        TurnConfirm::Recorded => None,
-        TurnConfirm::Pending { mut observation } => {
-            observation["retired"] = json!(false);
-            observation["note"] = json!("brief-unconfirmed");
-            return Ok(operation.hold(observation));
+    let pane = match transfer_turn(
+        &mut operation,
+        turn,
+        &opened,
+        Some(runner),
+        &successor,
+        &pane,
+    )? {
+        TransferDecision::Ready(pane) => pane,
+        TransferDecision::Wait(observation) => {
+            return Ok(hold_transfer(
+                operation,
+                &opened,
+                Some(runner),
+                None,
+                observation,
+            ));
         }
-        TurnConfirm::PaneUnobservable { cause } if cause != host::PANE_DEAD => {
-            return Ok(operation.hold(json!({
-                "retired": false, "note": "successor-unreadable", "cause": cause,
-            })));
-        }
-        TurnConfirm::PaneUnobservable { .. } | TurnConfirm::PaneGone => {
-            match transfer_foreground(&mut operation, &opened, runner, &successor)? {
-                TransferForeground::Abort(abort) => Some(abort),
-                TransferForeground::Unread(cause) => return Ok(awaiting(operation, cause)),
-                _ => return Ok(awaiting(operation, "successor-terminal-changed")),
-            }
-        }
-        TurnConfirm::TurnFailed { kind, reason } => {
-            Some(successor_turn_refusal(&successor, kind, reason))
-        }
-        TurnConfirm::Unconfirmed { observation } => {
-            Some(abort_with_observation("brief-unconfirmed", &observation))
-        }
-    };
-    if let Some(abort) = refusal {
-        record_transfer_abort(&mut operation, abort)?;
-        return finish_transfer_abort(
-            operation,
-            run,
-            overseer,
-            &opened,
-            Some(runner),
-            Some(&successor.target),
-            None,
-            false,
-        );
-    }
-    let Some(predecessor) = crate::effects::predecessor_identity(overseer) else {
-        return Ok(awaiting(operation, "predecessor-identity-missing"));
-    };
-    if !transfer_binding_current(run, overseer, &predecessor)?
-        || !operation.transfer_stop_binding_matches(overseer)?
-    {
-        return Ok(awaiting(operation, "predecessor-binding-changed"));
-    }
-    let pane = match transfer_foreground(&mut operation, &opened, runner, &successor)? {
-        TransferForeground::Ready(pane) => pane,
-        TransferForeground::Unread(cause) => return Ok(awaiting(operation, cause)),
-        TransferForeground::Abort(abort) => {
+        TransferDecision::Abort(abort) => {
             record_transfer_abort(&mut operation, abort)?;
             return finish_transfer_abort(
                 operation,
@@ -3788,6 +3856,14 @@ fn resume_live_transfer(
             );
         }
     };
+    let Some(predecessor) = crate::effects::predecessor_identity(overseer) else {
+        return Ok(awaiting(operation, "predecessor-identity-missing"));
+    };
+    if !transfer_binding_current(run, overseer, &predecessor)?
+        || !operation.transfer_stop_binding_matches(overseer)?
+    {
+        return Ok(awaiting(operation, "predecessor-binding-changed"));
+    }
     let predecessor_target = overseer_target_of(&run.settings.engine.harness_binaries, overseer)?;
     let owns = |name: &str| {
         predecessor_target
@@ -3863,10 +3939,78 @@ fn transfer_successor_end(
     }
 }
 
-enum TransferForeground {
+fn hold_transfer(
+    operation: Operation,
+    opened: &OpenedPane,
+    runner: Option<&Identity>,
+    retired: Option<&str>,
+    mut observation: Value,
+) -> EffectOutcome {
+    let wire = held_runner_wire(&operation, opened, runner);
+    observation["retired"] = json!(retired.is_some());
+    if let Some(by) = retired {
+        observation["retired_by"] = json!(by);
+    }
+    operation.hold(observation).with_wire(wire)
+}
+
+enum TransferDecision {
     Ready(Pane),
     Abort(TransferAbort),
-    Unread(&'static str),
+    Wait(Value),
+}
+
+impl TransferDecision {
+    fn unread(cause: &str) -> Self {
+        Self::Wait(json!({"note": "successor-unreadable", "cause": cause}))
+    }
+}
+
+fn transfer_turn(
+    operation: &mut Operation,
+    turn: TurnConfirm,
+    opened: &OpenedPane,
+    runner: Option<&Identity>,
+    successor: &Successor,
+    pane: &Pane,
+) -> Result<TransferDecision> {
+    Ok(match turn {
+        TurnConfirm::Recorded => match runner {
+            Some(runner) => return transfer_foreground(operation, opened, runner, successor),
+            // A legacy retired record can reach publication before it bound
+            // its runner. Publication must still prove the foreground there.
+            None => TransferDecision::Ready(pane.clone()),
+        },
+        TurnConfirm::Pending { mut observation } => {
+            observation["note"] = json!("brief-unconfirmed");
+            TransferDecision::Wait(observation)
+        }
+        TurnConfirm::TurnFailed { kind, reason } => {
+            TransferDecision::Abort(successor_turn_refusal(successor, kind, reason))
+        }
+        TurnConfirm::Unconfirmed { observation } => {
+            let note = if observation["cause"] == "delivery-screen-unreadable" {
+                "brief-screen-unreadable"
+            } else {
+                "brief-unconfirmed"
+            };
+            TransferDecision::Abort(abort_with_observation(note, observation))
+        }
+        TurnConfirm::PaneUnobservable { cause } if cause != host::PANE_DEAD => {
+            TransferDecision::unread(&cause)
+        }
+        TurnConfirm::PaneGone | TurnConfirm::PaneUnobservable { .. } => {
+            let Some(runner) = runner else {
+                return Ok(TransferDecision::unread("successor-identity-missing"));
+            };
+            match transfer_foreground(operation, opened, runner, successor)? {
+                TransferDecision::Ready(_) => {
+                    TransferDecision::unread("successor-terminal-changed")
+                }
+                decision => decision,
+            }
+        }
+    })
 }
 
 fn transfer_foreground(
@@ -3874,22 +4018,22 @@ fn transfer_foreground(
     opened: &OpenedPane,
     runner: &Identity,
     successor: &Successor,
-) -> Result<TransferForeground> {
+) -> Result<TransferDecision> {
     let observed = operation.observe_pane(opened)?;
-    let ended = |operation: &mut Operation, cause| -> Result<TransferForeground> {
+    let ended = |operation: &mut Operation, cause| -> Result<TransferDecision> {
         Ok(match operation.read_transfer_runner(runner)? {
             ProcessRead::Gone => {
-                TransferForeground::Abort(TransferAbort::new("successor-exited", cause))
+                TransferDecision::Abort(TransferAbort::new("successor-exited", cause))
             }
-            ProcessRead::Live => TransferForeground::Unread("successor-identity-still-live"),
-            ProcessRead::Stale { .. } => TransferForeground::Unread("successor-identity-stale"),
-            ProcessRead::Unreadable { cause } => TransferForeground::Unread(cause),
+            ProcessRead::Live => TransferDecision::unread("successor-identity-still-live"),
+            ProcessRead::Stale { .. } => TransferDecision::unread("successor-identity-stale"),
+            ProcessRead::Unreadable { cause } => TransferDecision::unread(cause),
         })
     };
     let pane = match observed {
         Observed::Present(pane) => pane,
         Observed::Gone { cause } => return ended(operation, cause),
-        Observed::Unobservable { cause } => return Ok(TransferForeground::Unread(cause)),
+        Observed::Unobservable { cause } => return Ok(TransferDecision::unread(cause)),
     };
     let owns = |name: &str| successor.target.owns(name);
     Ok(
@@ -3898,33 +4042,31 @@ fn transfer_foreground(
             Reading::Unreadable {
                 cause: host::PANE_DEAD,
             } => return ended(operation, host::PANE_DEAD),
-            Reading::Unreadable { cause } => TransferForeground::Unread(cause),
+            Reading::Unreadable { cause } => TransferDecision::unread(cause),
             Reading::Live((foreground, state, _)) => match foreground.harness {
                 Some(identity) if identity.identity() == runner => {
                     match (successor.read_back(runner.pid), state) {
-                        (AccountRead::Other(_), _) => {
-                            TransferForeground::Abort(TransferAbort::new(
-                                "successor-wrong-account",
-                                "successor-wrong-account",
-                            ))
-                        }
+                        (AccountRead::Other(_), _) => TransferDecision::Abort(TransferAbort::new(
+                            "successor-wrong-account",
+                            "successor-wrong-account",
+                        )),
                         (_, State::Asking { .. } | State::RateLimitSwitch) => {
-                            TransferForeground::Unread("successor-dialog-open")
+                            TransferDecision::unread("successor-dialog-open")
                         }
                         (_, State::Walled { kind, .. }) => {
-                            TransferForeground::Abort(successor_turn_refusal(
+                            TransferDecision::Abort(successor_turn_refusal(
                                 successor,
                                 Some(kind.into()),
                                 "first-turn-failed",
                             ))
                         }
                         (AccountRead::Unread { cause }, state) if !idle(&state) => {
-                            TransferForeground::Unread(cause)
+                            TransferDecision::unread(cause)
                         }
-                        _ => TransferForeground::Ready(pane),
+                        _ => TransferDecision::Ready(pane),
                     }
                 }
-                _ => TransferForeground::Unread("successor-foreground-mismatch"),
+                _ => TransferDecision::unread("successor-foreground-mismatch"),
             },
         },
     )
@@ -3951,18 +4093,45 @@ fn pending_transfer_stop(operation: &Operation, intent: &Intent) -> Option<&'sta
 }
 
 fn remember_transfer_abort(operation: &mut Operation, note: &str, cause: &str) -> Result<()> {
-    record_transfer_abort(operation, TransferAbort::new(note, cause))
+    record_transfer_abort(operation, TransferAbort::new(note, cause)).map(|_| ())
 }
 
-fn record_transfer_abort(operation: &mut Operation, abort: TransferAbort) -> Result<()> {
-    let Some(mut transfer) = operation.transfer() else {
-        return Ok(());
+fn legacy_transfer_abort(intent: &Intent) -> Option<TransferAbort> {
+    let mut observation = intent.observation.clone()?;
+    // This is the old abandon path's recorded cleanup result. A delivery
+    // outcome can also spend the signal bit but does not name a cleanup.
+    let cleaned = match observation["retired"].as_bool() {
+        Some(false) => observation["runner"] == "unsettled",
+        Some(true) => matches!(
+            observation["runner"].as_str(),
+            Some(
+                "gone" | "stopped" | "stale" | "timeout" | "unreadable" | "pane-foreground-changed"
+            )
+        ),
+        None => false,
     };
-    if transfer.abort.is_none() {
-        transfer.abort = Some(abort);
-        operation.record_transfer(transfer)?;
+    if !cleaned {
+        return None;
     }
-    Ok(())
+    let note = observation["note"].as_str()?.to_owned();
+    if let Some(fields) = observation.as_object_mut() {
+        for field in ["retired", "runner", "cleanup", "remaining", "discharged"] {
+            fields.remove(field);
+        }
+    }
+    Some(abort_with_observation(&note, observation))
+}
+
+fn record_transfer_abort(operation: &mut Operation, abort: TransferAbort) -> Result<TransferAbort> {
+    let Some(mut transfer) = operation.transfer() else {
+        return Ok(abort);
+    };
+    if let Some(saved) = transfer.abort {
+        return Ok(saved);
+    }
+    transfer.abort = Some(abort.clone());
+    operation.record_transfer(transfer)?;
+    Ok(abort)
 }
 
 /// The abort decision survives changes to the successor and predecessor.
@@ -3985,6 +4154,7 @@ fn finish_transfer_abort(
         .abort
         .clone()
         .expect("abort is saved before cleanup");
+    let wire = held_runner_wire(&operation, opened, runner);
     if !moved
         && matches!(
             transfer.stop,
@@ -4080,10 +4250,11 @@ fn finish_transfer_abort(
     } else {
         operation.settle(Word::Failed, observation)
     };
-    Ok(outcome.with_wire(Wire {
-        launch: Some(runner_wire(opened, runner)),
-        ..Wire::default()
-    }))
+    Ok(if outcome.ended() {
+        outcome
+    } else {
+        outcome.with_wire(wire)
+    })
 }
 
 /// The runner identity the intent's phase recorded, where it has one.

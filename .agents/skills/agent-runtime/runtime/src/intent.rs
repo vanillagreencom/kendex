@@ -407,6 +407,17 @@ impl Phase {
             Phase::Opening { .. } | Phase::CloudCreate { .. } | Phase::Preparing { .. } => None,
         }
     }
+
+    pub(crate) fn bound_session_id(&self) -> Option<&str> {
+        match self {
+            Phase::Delivered { session, .. }
+            | Phase::Delivering {
+                session: Some(session),
+                ..
+            } => Some(&session.session_id),
+            _ => self.opened()?.session_id.as_deref(),
+        }
+    }
 }
 
 /// The stop evidence for this transfer only. Other effects can set the
@@ -430,6 +441,8 @@ pub struct TransferAbort {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_kind: Option<crate::stop::Kind>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub diagnostics: Map<String, Value>,
 }
 
 impl TransferAbort {
@@ -439,6 +452,7 @@ impl TransferAbort {
             cause: cause.to_owned(),
             account: None,
             stop_kind: None,
+            diagnostics: Map::new(),
         }
     }
 }

@@ -828,9 +828,10 @@ impl Obligations {
     }
 
     pub(super) fn transfer(&self) -> TmuxTransfer {
-        if let Some(progress) = self.record.tmux_transfer() {
-            return progress.clone();
-        }
+        self.record.tmux_transfer().cloned().unwrap_or_default()
+    }
+
+    pub(super) fn legacy_transfer(&self) -> TmuxTransfer {
         let mut progress = TmuxTransfer::default();
         if self
             .record
@@ -843,8 +844,8 @@ impl Obligations {
                 "predecessor-unreadable",
                 "predecessor-stop-proved-unsent",
             ));
-        } else if self.record.signalled {
-            let staged = self
+        } else if self.record.signalled
+            && (self
                 .record
                 .standing
                 .iter()
@@ -853,18 +854,9 @@ impl Obligations {
                     .record
                     .discharged
                     .iter()
-                    .any(|held| held.role == Some(Role::Predecessor));
-            if staged {
-                progress.stop = TransferStop::Uncertain;
-            } else {
-                // The global signal bit covers delivery and cleanup too.
-                // A legacy record without predecessor handles cannot use
-                // that bit to authorize its first retirement stop.
-                progress.abort = Some(TransferAbort::new(
-                    "abandoned-before-retirement",
-                    "legacy-successor-cleanup",
-                ));
-            }
+                    .any(|held| held.role == Some(Role::Predecessor)))
+        {
+            progress.stop = TransferStop::Uncertain;
         }
         progress
     }

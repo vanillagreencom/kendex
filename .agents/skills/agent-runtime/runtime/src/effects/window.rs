@@ -965,7 +965,12 @@ impl Operation<'_> {
                 // The caller can stop the runner as soon as the wait returns.
                 match screen.expect("the verification bound reads the pane") {
                     Ok(screen) => observation["screen_tail"] = json!(observe::screen_tail(&screen)),
-                    Err(error) => observation["screen_cause"] = json!(error.to_string()),
+                    Err(error) => {
+                        if answer_wait.is_some() && observation.get("cause").is_none() {
+                            observation["cause"] = json!("delivery-screen-unreadable");
+                        }
+                        observation["screen_cause"] = json!(error.to_string());
+                    }
                 }
                 return Ok(TurnConfirm::Unconfirmed { observation });
             }

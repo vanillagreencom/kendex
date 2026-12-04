@@ -540,6 +540,30 @@ impl<'a> Operation<'a> {
         (self.op == EffectOp::RequestTransfer).then(|| self.obligations.transfer())
     }
 
+    /// Freeze the legacy interpretation before a delivery or cleanup can
+    /// change the shared signal bit.
+    pub(crate) fn bind_transfer(
+        &mut self,
+        intent: &Intent,
+        legacy_abort: impl FnOnce() -> Option<crate::intent::TransferAbort>,
+    ) -> Result<()> {
+        if self.op == EffectOp::RequestTransfer
+            && self.obligations.record().tmux_transfer().is_none()
+        {
+            let mut progress = self.obligations.legacy_transfer();
+            progress.socket = intent.transfer_socket().map(Path::to_owned);
+            if progress.abort.is_none() {
+                progress.abort = legacy_abort();
+            }
+            self.record_transfer(progress)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn phase(&self) -> Option<&Phase> {
+        self.phase.as_ref()
+    }
+
     pub(crate) fn record_transfer(&mut self, progress: TmuxTransfer) -> Result<()> {
         self.obligations.update_transfer(progress);
         self.write()
