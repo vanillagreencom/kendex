@@ -387,12 +387,19 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Keep its reply as that step says.
    - A nonzero exit records `validation-proof-missing` by [merge-contracts.md § Stop routes](../references/merge-contracts.md#stop-routes).
 
+   **Consumer notice.** Before a direct attempt, queue arm or re-arm, apply [publication.md § PR body](../references/publication.md#pr-body) to the prepared diff and the live PR body. Where it requires a notice, confirm delivery for the union of named consumer projects and unread repositories. If the notice, recipient list or receipts are incomplete or unreadable, keep the PR unarmed through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) while resolving them. The main push can trigger refresh as soon as the PR lands.
+
+   - The overseer sends the notice once for each consumer through [peer mail](../references/peer-mail.md#addressing), with the PR link and item ID. A lane asks its own overseer through [Lane mail](../references/skill-rules.md#lane-mail) and waits for the recorded receipts. A lane with the `session` channel hands the pending notice back under that same section.
+   - Use Jarvis's registered mailbox through the same peer send when `overseer-absent` confirms absence or `no-reader` confirms the recorded overseer is offline. Keep the consumer name in the notice to Jarvis. Record any receipt from the consumer mailbox as well. A receipt with `reader-unjudged` confirms the append. An unreadable record or other failed send leaves delivery unresolved.
+   - Record each confirmed sent ID on the item with the PR, consumer, recipient and notice it covers. Use a PR comment when there is no tracker item. On retry, reuse receipts for the same PR, consumer and notice. Resolve an uncertain send or comment write from its existing record before retrying it.
+   - Continue only when the live head and notice still match and every recipient has a confirmed receipt recorded. A moved head returns to § 3. A changed notice or recipient list repeats this check. An unresolved delivery hands back through [Stop routes](../references/merge-contracts.md#stop-routes).
+
    **Merge route.** `pr-merge` picks the route, and no step here judges it.
 
    - It either merges past the queue with `--admin`, bound to the prepared head, and exits `0`, or takes the queue and exits `75`.
    - Its `merge-route:` line names the cause (`pr-merge --help` § Merge route).
    - Take the direct attempt below first.
-   - [submit-pr.md](submit-pr.md) § 2 step 5 arms at creation only a PR that this route takes through the queue. Where GitHub has already queued a PR, the attempt exits `75`.
+   - [publication.md § Arm auto-merge](../references/publication.md#arm-auto-merge) governs the early arm. Where GitHub has already queued a PR, the attempt exits `75`.
    - Two cases take the explicit `--auto --queue` arm below instead, which never passes `--admin`: an item whose state carries `pr_approval.forced`, and a PR on the `unknown:` route of § 3.2.
 
    **Who acts.** The lane merges its own PR under the token the `github.sh` router selects (`github.sh --help` names the order).
@@ -605,6 +612,8 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - This read happens once: nothing reads a merged PR's threads after it.
 
 6. **Verify the project and close the item out.**
+
+   For a merged PR that required a consumer notice, including an already-merged entry or resumed close-out, check the recorded receipts against the PR's merge time. Report missing, unreadable or late receipts in § 6 and carry them to the overseer. Receipts sent before merge prove delivery before the merge-triggered refresh.
 
    If verification, a required record read or copy, or close-out fails, keep the worktree and present the diagnostic in § 6. Then take § 7's unfinished close-out route.
 
