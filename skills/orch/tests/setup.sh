@@ -45,6 +45,10 @@ cat >"$TMP_ROOT/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
 set -eu
 printf '%s\n' "$*" >>"$FAKE_CARGO_LOG"
+if [ -n "${FAKE_CARGO_GATE:-}" ]; then
+  : >"$FAKE_CARGO_GATE/started"
+  while [ -d "$FAKE_CARGO_GATE" ] && [ ! -e "$FAKE_CARGO_GATE/release" ]; do sleep 0.1; done
+fi
 if [ "${FAKE_CARGO_EXIT:-0}" -ne 0 ]; then
   echo 'fake cargo: build failed' >&2
   exit "$FAKE_CARGO_EXIT"
@@ -80,6 +84,24 @@ key_of() { # OUT — the key the last success line, orch-runtime's, names
   local line="${1##*$'\n'}"
   line="${line#*key=}"
   printf '%s' "${line%% *}"
+}
+
+bounded() { # SECONDS CMD ARGS...
+  python3 -B -c '
+import subprocess
+import sys
+
+try:
+    result = subprocess.run(sys.argv[2:], capture_output=True, timeout=float(sys.argv[1]))
+except subprocess.TimeoutExpired as error:
+    # Setup can outlive its caller and write while later cases use their logs.
+    sys.stdout.buffer.write(error.stdout or b"")
+    sys.stderr.buffer.write(error.stderr or b"")
+    sys.exit(124)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+sys.exit(result.returncode)
+' "$@"
 }
 
 RC=0
@@ -229,6 +251,67 @@ MC="$TMP_ROOT/cache-moved"
 run "$MC" "$MOVED/skills/orch/scripts/setup"
 assert_eq "$RC|$(key_of "$OUT")" "0|$KEY" 'premise: the checkout before the move holds the program for its key' "$TMP_ROOT/err"
 git -C "$MOVED" merge -q --ff-only topic
+
+# Keep Cargo in the new key's detached build until the wrapper calls finish.
+# The same deadline distinguishes an installed read from a call that waits.
+READ_CACHE="$TMP_ROOT/cache-held-reader"
+READ_GATE="$TMP_ROOT/held-reader"
+MOVED_WRAPPER="$MOVED/skills/orch/scripts/orch-runtime"
+mkdir -p "$READ_GATE/bin"
+cp -R "$MC" "$READ_CACHE"
+cat >"$READ_CACHE/bin/orch-runtime-$KEY" <<'READER'
+#!/bin/sh
+if [ "$1" = version ]; then
+  printf '{"ok":true,"protocol":"orch-runtime-v1","result":{"protocol":"orch-runtime-v1","read_compatibility":"%s"}}\n' "$FIXTURE_READ_GENERATION"
+else
+  printf 'installed-reader argv=%s\n' "$*"
+fi
+READER
+cat >"$READ_GATE/bin/gh" <<'GH'
+#!/bin/sh
+printf '{"artifacts":[]}\n'
+GH
+chmod 755 "$READ_GATE/bin/gh"
+FIXTURE_READ_GENERATION="$(. "$AGENT/scripts/lib/key.sh"; agent_runtime_read_generation "$ORCH/runtime")"
+FAKE_CARGO_GATE="$READ_GATE" run "$READ_CACHE" "$MOVED/skills/agent-runtime/scripts/setup" \
+  --runtime "$MOVED/skills/orch/runtime" --name orch-runtime --detach --hold "$READ_GATE"
+assert_eq "$RC" 3 'the moved key starts a detached setup' "$TMP_ROOT/err"
+READ_KEY="$(key_of "$OUT")"
+for _ in $(seq 200); do [ ! -f "$READ_GATE/started" ] || break; sleep 0.1; done
+if [ -f "$READ_GATE/started" ] && [ -L "$READ_CACHE/build/orch-runtime/$READ_KEY.lock" ]; then
+  pass 'the moved key owns the build while Cargo is held'
+else
+  fail 'the moved key owns the build while Cargo is held' "$OUT"
+fi
+while IFS=' ' read -r -a words; do
+  FIXTURE_READ_GENERATION="$FIXTURE_READ_GENERATION" PATH="$READ_GATE/bin:$PATH" \
+    run "$READ_CACHE" bounded 4 "$MOVED_WRAPPER" "${words[@]}"
+  assert_eq "$RC|$OUT|$ERR" "0|installed-reader argv=${words[*]}|orch-runtime-read: using-installed key=$KEY" \
+    "the installed runtime answers ${words[*]} while the moved key builds" "$TMP_ROOT/err"
+done <<'READS'
+report due --session-start 1700000000
+report quiet --at 1700000000
+watch wall --file rows.jsonl --harness codex
+state path --fleet
+READS
+FIXTURE_READ_GENERATION="$FIXTURE_READ_GENERATION" PATH="$READ_GATE/bin:$PATH" \
+  run "$READ_CACHE" bounded 4 "$MOVED_WRAPPER" state init --fleet
+assert_eq "$RC|$OUT|${ERR%%$'\n'*}" "124||orch-runtime: setup-building key=$READ_KEY run=${MOVED_WRAPPER%/*}/setup" \
+  'a state write waits on the moved key despite the installed reader'
+mv "$READ_CACHE/bin/orch-runtime-$KEY" "$READ_GATE/installed-reader"
+PATH="$READ_GATE/bin:$PATH" run "$READ_CACHE" bounded 4 "$MOVED_WRAPPER" report due --session-start 1700000000
+assert_eq "$RC|$OUT" '124|' 'without the installed reader the report call times out' "$TMP_ROOT/err"
+: >"$READ_GATE/release"
+for _ in $(seq 200); do [ -L "$READ_CACHE/build/orch-runtime/$READ_KEY.lock" ] || break; sleep 0.1; done
+if [ -x "$READ_CACHE/bin/orch-runtime-$READ_KEY" ]; then
+  pass 'releasing Cargo installs the moved key'
+else
+  fail 'releasing Cargo installs the moved key' "$READ_KEY"
+fi
+if [ "${1:-}" = held-reader ]; then
+  exit "$((FAIL != 0))"
+fi
+
 before="$(calls)"
 run "$MC" "$MOVED/skills/orch/scripts/orch-runtime" version
 MOVED_KEY="$(key_of "$(grep '^orch-runtime-setup: key=' "$TMP_ROOT/err")")"
