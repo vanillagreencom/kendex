@@ -514,35 +514,81 @@ fn preserve_close_held(intent: &Intent) -> bool {
     if intent.outcome != Outcome::Unconfirmed || observation.get("mail_power_restore").is_some() {
         return false;
     }
-    let provider_preserve = |cause: &Value| {
-        let Some(cause) = cause.as_str() else {
-            return false;
-        };
-        let mut fields = cause
-            .strip_prefix("lane-host-ssh: ")
-            .unwrap_or(cause)
-            .split_whitespace();
-        matches!(
-            fields.next(),
-            Some("close-preserve-failed" | "close-preserve-branch-failed")
-        ) && fields.next().and_then(|field| field.strip_prefix("item=")) == Some(&intent.target)
-    };
     match observation.get("close_failures") {
         Some(Value::Object(failures)) if failures.len() == 1 => {
             failures.contains_key("preserve")
                 || failures
                     .get("provider-close")
-                    .is_some_and(|refusal| provider_preserve(&refusal["cause"]))
+                    .is_some_and(|refusal| provider_preserve(&intent.target, &refusal["cause"]))
         }
         // Older provider refusals recorded the cause directly.
-        None => observation["host_close"] == "refused" && provider_preserve(&observation["cause"]),
+        None => {
+            observation["host_close"] == "refused"
+                && provider_preserve(&intent.target, &observation["cause"])
+        }
         Some(_) => false,
     }
 }
 
-/// A foreground retry can still tear down the sandbox after the prior
-/// caller has gone. Record the retry's owner before its effect, so a keep
-/// can only retire the old intent before or after that retry.
+fn provider_preserve(item: &str, cause: &Value) -> bool {
+    let Some(cause) = cause.as_str() else {
+        return false;
+    };
+    let mut fields = cause
+        .strip_prefix("lane-host-ssh: ")
+        .unwrap_or(cause)
+        .split_whitespace();
+    matches!(
+        fields.next(),
+        Some("close-preserve-failed" | "close-preserve-branch-failed")
+    ) && fields.next().and_then(|field| field.strip_prefix("item=")) == Some(item)
+}
+
+/// Drop the previous preservation failure and its flat projection, which
+/// reconcile could otherwise carry forward while the retry has no answer.
+fn retire_preserve_refusal(item: &str, observation: &mut Map<String, Value>) -> bool {
+    let Some(failures) = observation
+        .get_mut("close_failures")
+        .and_then(Value::as_object_mut)
+    else {
+        // Legacy `failed` teardown observations can be read as preserve
+        // failures by the reconciler. A successful close receipt is progress.
+        if observation.get("host_close").and_then(Value::as_str) == Some("failed")
+            || (observation.get("host_close").and_then(Value::as_str) == Some("refused")
+                && observation
+                    .get("cause")
+                    .is_some_and(|cause| provider_preserve(item, cause)))
+        {
+            for field in ["host_close", "path", "cause"] {
+                observation.remove(field);
+            }
+            return true;
+        }
+        return false;
+    };
+    let preserve = failures.remove("preserve");
+    let provider = failures
+        .get("provider-close")
+        .is_some_and(|refusal| provider_preserve(item, &refusal["cause"]));
+    let provider = provider
+        .then(|| failures.remove("provider-close"))
+        .flatten();
+    let retired = preserve.is_some() || provider.is_some();
+    for failure in [preserve, provider].into_iter().flatten() {
+        if let Value::Object(fields) = failure {
+            for (field, value) in fields {
+                if observation.get(&field) == Some(&value) {
+                    observation.remove(&field);
+                }
+            }
+        }
+    }
+    retired
+}
+
+/// Retire the old preservation reply in the same write that claims the
+/// retry. The dispatched close can outlive its caller, so only a fresh
+/// refusal can prove the provider stopped before tearing down the sandbox.
 fn own_close_retry(path: &Path, doc: &mut Document, intent: &mut Intent, env: &Env) -> Result<()> {
     let owner = env
         .owner
@@ -550,10 +596,8 @@ fn own_close_retry(path: &Path, doc: &mut Document, intent: &mut Intent, env: &E
         .ok_or(agent_runtime::Error::OwnerUnreadable {
             op: EffectOp::CloseResources.word(),
         })?;
-    if intent.owner.as_ref() == Some(owner) {
-        return Ok(());
-    }
-    if !matches!(agent_runtime::effects::owner(intent), Reading::Gone) {
+    let new_owner = intent.owner.as_ref() != Some(owner);
+    if new_owner && !matches!(agent_runtime::effects::owner(intent), Reading::Gone) {
         return Err(agent_runtime::Error::IntentOpen {
             intent: intent.id.clone(),
             op: intent.op.word(),
@@ -561,14 +605,24 @@ fn own_close_retry(path: &Path, doc: &mut Document, intent: &mut Intent, env: &E
         }
         .into());
     }
+    let changed = intent
+        .observation
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .is_some_and(|observation| retire_preserve_refusal(&intent.target, observation));
+    if !new_owner && !changed {
+        return Ok(());
+    }
     let (index, _) = journal::find_intent(path, doc, &intent.id)?;
     let rows = record::array_mut(path, doc, "intents")?;
-    record::set(
-        record::element_mut(path, rows, index, "intents")?,
-        "owner",
-        serde_json::to_value(owner)?,
-    );
-    intent.owner = Some(owner.clone());
+    let row = record::element_mut(path, rows, index, "intents")?;
+    if new_owner {
+        record::set(row, "owner", serde_json::to_value(owner)?);
+        intent.owner = Some(owner.clone());
+    }
+    if changed && let Some(observation) = intent.observation.as_ref() {
+        record::set(row, "observation", observation.clone());
+    }
     Ok(())
 }
 

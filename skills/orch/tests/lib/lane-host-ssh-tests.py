@@ -4806,6 +4806,22 @@ fi
         self.assert_preservation_refused(path, head, b"worktree-push-ref-rejected:")
         self.assertEqual(self.git(self.source, "rev-parse", "--verify", "refs/heads/test-1").strip(), diverged.encode())
 
+    def preservation_fleet(self, path, host, *, viewer=True):
+        fleet = self.root / "workflow-state-oversee.json"
+        lane = dict(item="TEST-1", status="stopped", sandbox="standing", harness="claude", kind="ssh",
+                    host=str(host), mail_root=str(path), session_since="2026-01-29T15:00:00Z",
+                    touched=[], viewer=viewer)
+        fleet.write_text(json.dumps(dict(lanes=[lane], intents=[], fleet_log=[])))
+        clone = Path(self.row["clone"])
+        env = {**self.env, "LANE_MAIL_CLI": str(clone / ".agents/skills/mailbox/scripts/lane-mail"),
+               "TMUX": str(self.root / "tmux.sock")}
+        return fleet, env
+
+    def preservation_op(self, **fields):
+        request = dict(op="close-owned-resources", item="TEST-1", **fields)
+        return [str(self.runtime_binary()), "op", "--fleet", "--state-dir", str(self.root),
+                "--effect-exit", "--request-json", json.dumps(request)]
+
     def test_a_guard_refusal_keeps_the_disk_and_can_give_way_to_a_keep_close(self):
         path, _ = self.preservation_host()
         clone = Path(self.row["clone"])
@@ -4830,23 +4846,19 @@ fi
         self.assertNotIn(b"byte-ceiling: oversized=large-00.bin", cause)
         self.assertLessEqual(len(cause), 2048)
 
-        fleet = self.root / "workflow-state-oversee.json"
-        lane = dict(item="TEST-1", status="stopped", sandbox="standing", harness="claude", kind="ssh",
-                    host=str(self.script), mail_root=str(path), session_since="2026-01-29T15:00:00Z",
-                    touched=[], viewer=True)
-        fleet.write_text(json.dumps(dict(lanes=[lane], intents=[], fleet_log=[])))
-        env = {**self.env, "LANE_MAIL_CLI": str(clone / ".agents/skills/mailbox/scripts/lane-mail"),
-               "TMUX": str(self.root / "tmux.sock")}
+        fleet, env = self.preservation_fleet(path, self.script)
 
         def close(**fields):
-            request = dict(op="close-owned-resources", item="TEST-1", **fields)
-            result = subprocess.run([str(self.runtime_binary()), "op", "--fleet", "--state-dir", str(self.root),
-                                     "--effect-exit", "--request-json", json.dumps(request)],
+            result = subprocess.run(self.preservation_op(**fields),
                                     cwd=self.root, env=env, capture_output=True, timeout=60)
             return result, json.loads(fleet.read_text())
 
         held, state = close()
         self.assertEqual(held.returncode, 75, (held.stdout, held.stderr))
+        full = state["intents"][0]
+        retried, state = close()
+        self.assertEqual(retried.returncode, 75, (retried.stdout, retried.stderr))
+        self.assertEqual(state["intents"][0]["id"], full["id"])
         full = state["intents"][0]
         self.assertIn(guard_error.decode(), full["observation"]["cause"])
         kept, state = close(no_landing=dict(reason="restart-recovery", source="overseer", interrupt=False))
@@ -4861,6 +4873,75 @@ fi
         self.assertEqual(self.git(path, "status", "--porcelain"), b"")
         self.assertEqual((clone / ".git/lane-host-item").read_text(), "TEST-1\n")
         self.assertEqual(self.git(self.source, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1"), b"")
+
+    def test_an_interrupted_preservation_retry_cannot_give_way_to_a_keep_close(self):
+        path, head = self.preservation_host()
+        clone = Path(self.row["clone"])
+        entered = self.root / "guard-entered"
+        release = self.root / "guard-release"
+        finished = self.root / "provider-finished"
+        os.mkfifo(release)
+        self.executable(clone / ".git/hooks/pre-push", f'''#!/bin/bash
+if [[ "${{SSH_TEST_INTERRUPT_PRESERVE:-}}" == yes ]]; then
+  printf ready > {shlex.quote(str(entered))}
+  read -r -t 45 decision < {shlex.quote(str(release))}
+  [[ "$decision" == allow ]] && exit 0
+fi
+printf 'pre-push: result=2\\n' >&2
+exit 2
+''')
+        # Keep the fixture provider's output open after the runtime dies, so
+        # it can finish the real SSH close and acknowledge when it has exited.
+        provider = self.root / "observed-provider"
+        script = shlex.quote(str(self.script))
+        self.executable(provider, f'''#!/bin/sh
+if [ "${{SSH_TEST_INTERRUPT_PRESERVE:-}}" = yes ] && [ "$1" = close ]; then
+  {script} "$@" > {shlex.quote(str(self.root / "retry-provider.log"))} 2>&1
+  status=$?
+  printf '%s\\n' "$status" > {shlex.quote(str(finished))}
+  exit "$status"
+fi
+exec {script} "$@"
+''')
+        fleet, env = self.preservation_fleet(path, provider, viewer=False)
+        held = subprocess.run(self.preservation_op(), cwd=self.root, env=env, capture_output=True, timeout=60)
+        self.assertEqual(held.returncode, 75, (held.stdout, held.stderr))
+
+        descriptor = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+        retry = subprocess.Popen(self.preservation_op(), cwd=self.root,
+                                 env={**env, "SSH_TEST_INTERRUPT_PRESERVE": "yes"},
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = monotonic() + 25
+            while not entered.exists():
+                self.assertIsNone(retry.poll(), "the full retry exited before invoking pre-push")
+                self.assertLess(monotonic(), deadline, "the pre-push hook did not acknowledge entry")
+                time.sleep(0.01)
+            retry.kill()
+            retry.wait(timeout=10)
+            reconciled = subprocess.run([str(self.runtime_binary()), "reconcile", "--fleet", "--state-dir", str(self.root)],
+                                        cwd=self.root, env=env, capture_output=True, timeout=20)
+            self.assertEqual(reconciled.returncode, 0, (reconciled.stdout, reconciled.stderr))
+            kept = subprocess.run(self.preservation_op(no_landing=dict(reason="restart-recovery", source="overseer")),
+                                  cwd=self.root, env=env, capture_output=True, timeout=20)
+            self.assertFalse(finished.exists(), "the provider exited before the keep was judged")
+            self.assertEqual(self.git(path, "rev-parse", "HEAD").strip(), head.encode())
+        finally:
+            os.write(descriptor, b"allow\n")
+            deadline = monotonic() + 20
+            while entered.exists() and monotonic() < deadline:
+                if finished.exists() and finished.stat().st_size:
+                    break
+                time.sleep(0.01)
+            os.close(descriptor)
+            if retry.poll() is None:
+                retry.kill()
+                retry.wait(timeout=10)
+        self.assertEqual(finished.read_text().strip(), "0", (self.root / "retry-provider.log").read_text())
+        self.assertFalse(path.exists(), "the released provider still had the power to tear down")
+        self.assertEqual(kept.returncode, 1, (kept.stdout, kept.stderr))
+        self.assertEqual(json.loads(kept.stdout)["refusal"]["key"], "close-kind-differs")
+        self.assertEqual(len(json.loads(fleet.read_text())["intents"]), 1)
 
     def archive_root_contract(self, expected, **env):
         self.assertEqual(self.create().returncode, 0)
