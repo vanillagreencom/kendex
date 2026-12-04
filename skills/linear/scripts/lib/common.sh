@@ -4,6 +4,9 @@
 
 set -euo pipefail
 
+# The static SSH provider reads this marker before provisioning a checkout.
+# lane-host-linear: provisioned-worker-token
+
 # Configuration
 LINEAR_API="https://api.linear.app/graphql"
 
@@ -40,6 +43,21 @@ if ! PROJECT_ROOT_RAW="$(git rev-parse --show-toplevel 2>/dev/null)" \
     exit 1
 fi
 unset PROJECT_ROOT_RAW
+
+# The static SSH provider marks its sanitized clone .env.local before
+# worktree setup. An older ownership marker still selects hosted mode, but
+# its settings may predate credential isolation.
+if ! _LINEAR_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+    printf '%s\n' '{"error":"linear-auth: common-git-directory=unavailable"}' >&2
+    exit 1
+fi
+_LINEAR_HOSTED=0
+if [[ -e "$_LINEAR_COMMON_DIR/lane-host-linear" || -L "$_LINEAR_COMMON_DIR/lane-host-linear" ||
+      -e "$_LINEAR_COMMON_DIR/lane-host-item" || -L "$_LINEAR_COMMON_DIR/lane-host-item" ]]; then
+    _LINEAR_HOSTED=1
+    unset LINEAR_API_KEY LINEAR_API_KEY_OVERRIDE LINEAR_APP_ASSIGNABLE_CLIENT_ID
+    unset LINEAR_APP_TOKEN LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET LINEAR_WORKER_APP_TOKEN
+fi
 
 # First 12 hex chars of sha256 — enough to tell two keys apart in a diagnostic
 # without exposing key material. macOS ships shasum, not sha256sum.
@@ -79,9 +97,8 @@ source "$_LIB_DIR/kendex-env.sh"
 # reported, and KENDEX_ENV_FILE, which auth-check reads to name the private
 # file. A name not here is never assigned from a project file.
 linear_settings_names=(
-    KENDEX_ENV_FILE KENDEX_USER_EMAIL LINEAR_AGENT_LABELS LINEAR_API_KEY
-    LINEAR_APP_ASSIGNABLE_CLIENT_ID LINEAR_APP_TOKEN LINEAR_CACHE_ROOT
-    LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET LINEAR_FORMAT LINEAR_JOURNAL_DIR
+    KENDEX_ENV_FILE KENDEX_USER_EMAIL LINEAR_AGENT_LABELS LINEAR_CACHE_ROOT
+    LINEAR_FORMAT LINEAR_JOURNAL_DIR
     LINEAR_OWNER_ASK_TEAM LINEAR_OWNER_ASK_PROJECT ORCH_OWNER_EMAIL
     LINEAR_REQUIRE_REACH LINEAR_RETRY_BASE_DELAY
     LINEAR_STATE_BACKLOG LINEAR_STATE_TODO LINEAR_STATE_ACTIVE LINEAR_STATE_REVIEW
@@ -90,7 +107,18 @@ linear_settings_names=(
     LINEAR_ISSUE_TEAM_POLICY LINEAR_BLOCKING_POLICY
     LINEAR_TAXONOMY_FILE LINEAR_TEAM LINEAR_TEAM_PREFIX
 )
+if [[ "$_LINEAR_HOSTED" == 0 ]]; then
+    linear_settings_names+=(LINEAR_API_KEY LINEAR_APP_ASSIGNABLE_CLIENT_ID LINEAR_APP_TOKEN
+                           LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET)
+fi
 kendex_load_project_env "$PROJECT_ROOT" -- "${linear_settings_names[@]}"
+if [[ "$_LINEAR_HOSTED" == 1 && -f "$_LINEAR_COMMON_DIR/lane-host-linear" && ! -L "$_LINEAR_COMMON_DIR/lane-host-linear" ]]; then
+    kendex_source_env_file "${_LINEAR_COMMON_DIR%/*}/.env.local" -- LINEAR_APP_TOKEN
+    if [[ "${LINEAR_APP_TOKEN:-}" == op://* ]]; then
+        unset LINEAR_APP_TOKEN
+    fi
+fi
+unset _LINEAR_COMMON_DIR
 
 # The local store is gone, and a root setting left in the environment or a
 # project file would otherwise read as if it still redirected something.
@@ -197,6 +225,10 @@ _LINEAR_JOURNAL_ENTRY="${_LINEAR_JOURNAL_ENTRY##*/}"
 # references resolve at startup and an authentication failure surfaces before
 # any read or write. auth-mint resolves the client pair on its own.
 if [[ "${LINEAR_SKIP_API_KEY_RESOLUTION:-}" != "1" ]]; then
+    if [[ "$_LINEAR_HOSTED" == 1 && "$LINEAR_AUTH_KIND" != app-token ]]; then
+        printf '%s\n' '{"error":"linear-auth: credential=hosted-worker-token-missing. Reprovision the lane through its controller."}' >&2
+        exit 1
+    fi
     linear_resolve_credentials || exit 1
 fi
 

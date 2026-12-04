@@ -148,7 +148,7 @@ Run [merge-pr.md § 5 step 2](merge-pr.md#5-execute-the-merge) alone, with these
 - Its merge summary runs [post-summary.md § 1](post-summary.md#1-post-the-summary) with no `pr_number`. The summary goes to the Linear item alone.
 - Skip both of its `gh pr view` reads, the timestamp and the body: this delivery has no pull request.
 - Write `[EVIDENCE_FILE]` and select `[MET_BOXES]` as that step states for a direct delivery. For an approved mirror, map the numbered lines against the same approval used to classify the delivery. Bind the proof to `[PUSHED_SHA]` and to the exact UUID, ask, answer and checklist digest. Verify the current approval against that binding before completing.
-- Use its `issues complete --post-merge-at` command.
+- Follow its completion route with the direct-delivery receipt and the approval evidence above.
 - For the in-PR bundle, repeat the completion for each non-canceled child the pushed commit implements.
 - Follow that step's container close.
 

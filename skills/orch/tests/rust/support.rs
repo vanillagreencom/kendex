@@ -2916,6 +2916,11 @@ impl SshHost {
         )
         .unwrap();
         std::fs::write(source.join(".gitignore"), ".env.local\ntmp/\n").unwrap();
+        std::fs::write(
+            source.join(".env.local"),
+            "LINEAR_WORKER_APP_TOKEN=worker-token-fixture\n",
+        )
+        .unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["config", "gc.auto", "0"],

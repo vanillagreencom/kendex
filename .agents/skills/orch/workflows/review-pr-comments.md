@@ -514,7 +514,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
 
 1. Put what clears the bar in an audit-input file at `[WORKTREE_PATH]/tmp/audit-pr-comments-YYYYMMDD-HHMMSS.json`, per `.agents/skills/project-management/schemas/audit-issues-input.md`: the blocked items, the skipped items, the `category: "issue"` suggestions and each `freeze` row's class issue.
    - Set `source: "pr-comments"`, `tracker.type` to `TRACKER`, and `tracker.repository` for GitHub items.
-2. Apply [skill-rules.md § Coordination](../references/skill-rules.md#coordination), then `⤵ .agents/skills/project-management/workflows/audit-issues.md --issues [FILE_PATH] § 1-9 → § 6.3`.
+2. Apply [skill-rules.md § Coordination](../references/skill-rules.md#coordination). For Linear on a static SSH lane, use the controller handoff in [review-pr.md § 8](review-pr.md#8-summary-and-issue-audit), then carry its created issue IDs and dispositions into § 6.3. Other routes run `⤵ .agents/skills/project-management/workflows/audit-issues.md --issues [FILE_PATH] § 1-9 → § 6.3`.
 
 ### 6.3 Re-Triage Or Exit
 

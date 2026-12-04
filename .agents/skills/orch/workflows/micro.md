@@ -76,6 +76,8 @@ Read a tracker item. **Linear only**:
 .agents/skills/linear/scripts/linear.sh issues get [ISSUE_ID]
 ```
 
+A static SSH lane requests activation through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes), with the live item's state and the micro route. A local lane runs:
+
 ```bash
 .agents/skills/linear/scripts/linear.sh issues activate [ISSUE_ID]
 ```
@@ -172,7 +174,7 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
 6. **Post the completion summary**. **Skip if** `TRACKER` is GitHub or the item is keyed `directive-[ID]`. This comment is the item's one Completion Summary.
    - Write `[WT_PATH]/tmp/completion-summary-[ISSUE_ID].md` with the harness file tool, under a `## Completion Summary` heading.
    - The summary holds the commit `git -C [WT_PATH] log -1 --oneline` prints, one line per committed path saying what changed, and what checked it, which is step 1's answer.
-   - Post it at once, before any lane lands the change:
+   - A static SSH lane requests the controller's summary through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) with the committed head and summary path. A local lane posts it at once, before any lane lands the change:
 
    ```bash
    .agents/skills/linear/scripts/linear.sh comments create [ISSUE_ID] --body-file [WT_PATH]/tmp/completion-summary-[ISSUE_ID].md

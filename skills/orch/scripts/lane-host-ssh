@@ -32,6 +32,22 @@ CAPABILITIES = "\t".join(("kind=ssh", "launch=ssh", "channel=mailbox", "files=ve
                           "peer-mail=verb", "validate=verb", "session-rows=verb", "worktree-status=verb",
                           "preserve-branch=verb"))
 
+LINEAR_CREDENTIALS = (
+    "LINEAR_API_KEY", "LINEAR_API_KEY_OVERRIDE", "LINEAR_APP_TOKEN",
+    "LINEAR_APP_ASSIGNABLE_CLIENT_ID", "LINEAR_CLIENT_ID", "LINEAR_CLIENT_SECRET",
+    "LINEAR_WORKER_APP_TOKEN",
+)
+LINEAR_ASSIGNMENT = re.compile(
+    rb"^[ \t\r\v\f]*(?:export[ \t\r\v\f]+)?(?:"
+    + b"|".join(name.encode("ascii") for name in LINEAR_CREDENTIALS)
+    + rb")[ \t]*=[^\n]*(?:\n|$)", re.M,
+)
+
+
+def ssh_environment():
+    # OpenSSH can forward client environment variables selected by its config.
+    return {name: value for name, value in os.environ.items() if name not in LINEAR_CREDENTIALS}
+
 
 def notice(key, **values):
     """Print a stable diagnostic without file contents or credentials."""
@@ -111,7 +127,7 @@ def remote(row, script, *args, data=None, accept=(), capture_error=False):
     else:
         result = subprocess.run(remote_command(row, script, *args),
                                 input=data if data is not None else b"", stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+                                stderr=subprocess.PIPE, env=ssh_environment())
     if not capture_error:
         relay(result.stderr)
     if accept is not None and result.returncode != 0 and result.returncode not in accept:
@@ -172,7 +188,7 @@ done
         self.report = b""
         self.process = subprocess.Popen(remote_command(row, script, row["clone"] + ".lane-host.lock"),
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors,
-                                        env=dict(os.environ))
+                                        env=ssh_environment())
 
     def request(self, script, args, data):
         command = shlex.join(["bash", "-c", "set -euo pipefail\n" + script, "lane-host-ssh", *args]).encode()
@@ -805,7 +821,7 @@ def require_render(row):
 done''', row["clone"])
 
 
-def install_dependencies(row, item):
+def install_dependencies(row, item, *, discover_linear_copies=False):
     """Install each node_modules a WORKTREE_SYMLINKS entry links, in the clone.
 
     The clone is the main checkout, the one place worktree --help lets an
@@ -823,8 +839,10 @@ def install_dependencies(row, item):
     at its head, so the dependencies its own work added are installed. An entry
     climbing out of the clone is the worktree command's to refuse, never a
     directory to install in.
+    The discovery route returns only configured copies whose clone source
+    is .env.local, before the installer hides or mutates any paths.
     """
-    remote(row, '''loader="$1/.agents/skills/worktree/scripts/lib/kendex-env.sh"
+    result = remote(row, '''loader="$1/.agents/skills/worktree/scripts/lib/kendex-env.sh"
 load_copy_support() {
   local support="${loader%/*}" library helper
   unset -f worktree_message strip_trailing_slashes normalize_worktree_config_path split_worktree_config_words || return 1
@@ -885,6 +903,12 @@ for copies in "${copy_settings[@]}"; do
     private_copies+=("$copy")
   done
 done
+if test "$3" = linear-copies; then
+  for copy in ${private_copies[@]+"${private_copies[@]}"}; do
+    if test "$1/$copy" -ef "$1/.env.local"; then printf '%s\\0' "$copy"; fi
+  done
+  exit 0
+fi
 for ((index = 0; index < ${#roots[@]}; index++)); do
   roots[$index]=$(cd -P -- "${roots[$index]}" && pwd -P) || exit 1
 done
@@ -1023,7 +1047,9 @@ for entry in ${entries[@]+"${entries[@]}"}; do
   (cd -- "$1/${entry%node_modules}" && npm ci --no-audit --no-fund) >&2
   restore_placed
   printf '%s\\n' "$blob" >"$marker"
-done''', row["clone"], item)
+done''', row["clone"], item, "linear-copies" if discover_linear_copies else "install")
+    if discover_linear_copies:
+        return result.stdout.decode().split("\0")[:-1]
 
 
 def built(row, package, refusal):
@@ -1052,7 +1078,131 @@ def runtimes(row):
     return built(row, "orch", "runtime"), built(row, "agent-runtime", "agent-runtime")
 
 
-def create(row, args, source):
+def hosted_worker_token(source):
+    """Read the Fleet-published worker token on the controller."""
+    bash = shutil.which("bash")
+    if bash is None:
+        raise FileNotFoundError(2, "Bash is required to read worker settings", "bash")
+    loader = Path(__file__).resolve().parent / "lib/kendex-env.sh"
+    credential = subprocess.run([bash, "+x", "-c", r'''
+set -euo pipefail
+unset LINEAR_WORKER_APP_TOKEN
+source "$1"
+# Project settings select the publication file. Only the file supplies the token.
+kendex_load_project_env "$2" private_file --
+kendex_source_env_file "$2/$private_file" -- LINEAR_WORKER_APP_TOKEN
+token=${LINEAR_WORKER_APP_TOKEN-}
+if [[ "$token" == op://* ]]; then
+  token=$(op read "$token") && [[ -n "$token" ]] || exit 2
+fi
+printf '%s' "$token"
+''', "lane-host-ssh", str(loader), str(source)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if credential.returncode:
+        notice("linear-worker-credential-unreadable",
+               cause="secret" if credential.returncode == 2 else "settings",
+               fix="check Fleet publication of LINEAR_WORKER_APP_TOKEN in the controller's private settings")
+        raise SystemExit(1)
+    token = credential.stdout
+    if not token:
+        notice("linear-worker-credential-missing",
+               fix="publish LINEAR_WORKER_APP_TOKEN in the controller's private settings")
+        raise SystemExit(1)
+    if token.startswith(b"op://") or any(byte in token for byte in (b"'", b"\r", b"\n", b"\0")):
+        notice("linear-worker-credential-invalid", fix="publish a pre-minted worker token as LINEAR_WORKER_APP_TOKEN")
+        raise SystemExit(1)
+    return token
+
+
+def project_hosted_settings(data, env_file, token):
+    if data.startswith(b"\xef\xbb\xbf") or b"\0" in data:
+        notice("private-settings-invalid", file=env_file, fix="remove the byte order mark or NUL bytes before provisioning")
+        raise SystemExit(1)
+    data = LINEAR_ASSIGNMENT.sub(b"", data)
+    if token is None:
+        return data
+    if data and not data.endswith(b"\n"):
+        data += b"\n"
+    return data + b"LINEAR_APP_TOKEN='" + token + b"'\n"
+
+
+def remember_retained_linear_copies(row, item, checkout):
+    """Keep pre-rebase alias paths with their worktree until cleanup succeeds."""
+    result = remote(row, '''clone_git=$(git -C "$1" rev-parse --absolute-git-dir) || exit 1
+common=$(git -C "$2" rev-parse --path-format=absolute --git-common-dir) || exit 1
+admin=$(git -C "$2" rev-parse --absolute-git-dir) || exit 1
+clone_git=$(cd -P -- "$clone_git" && pwd -P) || exit 1
+common=$(cd -P -- "$common" && pwd -P) || exit 1
+admin=$(cd -P -- "$admin" && pwd -P) || exit 1
+path="$admin/lane-host-linear-copies.json"
+if test "$common" != "$clone_git" || test "${admin%/*}" != "$common/worktrees" ||
+   test -L "$path" || { test -e "$path" && ! test -f "$path"; }; then
+  printf 'lane-host-ssh: linear-copy-record-unsafe path=%s fix=repair the linked worktree Git directory before retrying\\n' "$path" >&2
+  exit 1
+fi
+printf '%s\\n' "$path"
+test -f "$path" || exit 2
+cat -- "$path"''', row["clone"], checkout, accept=(2,))
+    path, _, data = result.stdout.partition(b"\n")
+    record = path.decode()
+    try:
+        prior = {"item": item, "paths": []} if result.returncode == 2 else json.loads(data)
+        if not isinstance(prior, dict) or prior.get("item") != item or not isinstance(prior.get("paths"), list):
+            raise ValueError
+        paths = prior["paths"] + install_dependencies(row, item, discover_linear_copies=True)
+        if any(not isinstance(path, str) or not path or path.startswith("/")
+               or any(part.casefold() in (".", "..", ".git") for part in path.split("/"))
+               or any(char in path for char in "\0\t\r\n") for path in paths):
+            raise ValueError
+    except ValueError:
+        notice("linear-copy-record-invalid", path=record, fix="repair the retained private-copy path record before retrying")
+        raise SystemExit(1) from None
+    copies = list(dict.fromkeys(paths))
+    if copies != prior["paths"]:
+        put(row, record, json.dumps({"item": item, "paths": copies}).encode() + b"\n")
+    return (record if copies or result.returncode == 0 else None), copies
+
+
+def refresh_retained_linear_settings(row, item, checkout, token, retained_copies):
+    # A former copy can leave a regular .env.local behind. The install
+    # planner also finds copies through declared aliases of that clone file.
+    copies = dict.fromkeys([".env.local", *install_dependencies(row, item, discover_linear_copies=True)])
+    for relative in dict.fromkeys([*copies, *retained_copies]):
+        env_file = checkout + "/" + relative
+        result = remote(row, '''if test -L "$1" || ! test -f "$1"; then exit 2; fi
+root=$(cd -P -- "$2" && pwd -P) || exit 1
+physical=$(cd -P -- "${1%/*}" && pwd -P) || exit 1
+expected="$root/$3"
+if test "$physical" != "${expected%/*}"; then exit 2; fi
+tracked=$(git -C "$2" --literal-pathspecs ls-files -- "$3") || exit 1
+if test -n "$tracked"; then exit 2; fi
+cat -- "$1"''', env_file, checkout, relative, accept=(2,))
+        if result.returncode == 0:
+            # The install guard protects current copies. A retired alias
+            # may remain visible to npm and gets no new credential.
+            data = project_hosted_settings(result.stdout, env_file, token if relative in copies else None)
+            if data != result.stdout:
+                put(row, env_file, data)
+
+
+def require_hosted_linear(row, checkout):
+    # A retained worktree can keep renders older than the clone's synced base.
+    remote(row, r'''scripts="$1/.agents/skills/linear/scripts"
+common="$scripts/lib/common.sh"
+if [[ ! -e "$scripts/linear.sh" && ! -L "$scripts/linear.sh" && ! -e "$common" && ! -L "$common" ]]; then
+  exit 0
+fi
+if test -f "$common" && grep -Fxq -- '# lane-host-linear: provisioned-worker-token' "$common"; then
+  exit 0
+fi
+printf 'lane-host-ssh: linear-host-render-outdated path=%s fix=update the worktree Linear render to a build with hosted worker authentication before launching\n' "$common" >&2
+exit 1''', checkout)
+
+
+def mark_item_owner(row, item):
+    put(row, row["clone"] + "/.git/lane-host-item", item.encode() + b"\n")
+
+
+def create(row, args, settings, token):
     """Prepare the clone and account, then acquire the worktree through its owner."""
     result = remote(row, '''if test -f "$1/.git/lane-host-item"; then
   owner=$(cat -- "$1/.git/lane-host-item") || exit 1
@@ -1071,9 +1221,18 @@ else
   printf new
 fi''', row["clone"], args.repo, args.item)
     require_render(row)
+    retained_copies = []
+    retained_checkout = None
+    copy_record = None
     if result.stdout == b"existing":
+        # Sync and reuse can drop a declaration or its clone alias while
+        # leaving the worktree's regular copy in place.
+        if (args.relaunch or args.reuse) and worktree_exists(row, args.item):
+            retained_checkout = worktree_path(row, args.item)
+            copy_record, retained_copies = remember_retained_linear_copies(row, args.item, retained_checkout)
         remote(row, '''test -x "$1/.agents/skills/worktree/scripts/worktree"
 exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"])
+    require_hosted_linear(row, row["clone"])
     # A reuse asks the clone's orch runtime whether the tree's activity holds
     # it. The orch runtime is the one the lane's own workflow runs on this
     # host, its path in the launch record for the launcher to read before it
@@ -1086,11 +1245,23 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"])
     runtime, lead = runtimes(row)
     # Claim ownership first; the consumer setup command needs private-file
     # delivery. A relaunch's tree stands before the install reads its lockfile.
-    prepared = result.stdout == b"existing" or args.relaunch
+    prepared = result.stdout == b"existing" or args.relaunch or args.reuse
     if prepared:
         create_worktree(row, args.item, create_flags(row, args.item, args.relaunch or args.reuse), preliminary=True)
-    env_file = source / ".env.local"
-    put(row, row["clone"] + "/.env.local", env_file.read_bytes() if env_file.exists() else b"")
+        mark_item_owner(row, args.item)
+        checkout = worktree_path(row, args.item)
+        require_hosted_linear(row, checkout)
+        if copy_record is not None and checkout != retained_checkout:
+            notice("linear-copy-worktree-changed", path=retained_checkout, checkout=checkout,
+                   fix="clean the retained checkout's private copies before retrying at the new path")
+            raise SystemExit(1)
+        refresh_retained_linear_settings(row, args.item, checkout, token, retained_copies)
+        if copy_record is not None:
+            remote(row, 'rm -f -- "$1"', copy_record)
+    put(row, row["clone"] + "/.env.local", settings)
+    # The Linear CLI can trust this provisioned file before the consumer's
+    # setup runs. The lane's ownership marker also exists on older clones.
+    put(row, row["clone"] + "/.git/lane-host-linear", b"\n")
     account = Path(args.account)
     remote_account = row["account"]
     # The command the prefix's group leader becomes, with the launcher's line
@@ -1130,15 +1301,13 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"])
     flags = REUSE_KEEPING if prepared else create_flags(row, args.item, args.relaunch or args.reuse)
     install_dependencies(row, args.item)
     unrebased = create_worktree(row, args.item, flags)
-    path = worktree(row, "path", args.item).stdout.decode().strip()
-    if not path or "\n" in path or "\t" in path:
-        notice("worktree-path-invalid", item=args.item, fix=PATH_FIX)
-        raise SystemExit(1)
+    if not prepared:
+        mark_item_owner(row, args.item)
+    path = worktree_path(row, args.item)
+    require_hosted_linear(row, path)
     account_env = ["ORCH_STATE_DIR=" + path + "/tmp", *names]
     prefix = "exec env " + shlex.join([*account_env, lead, "process", "lead",
                                        "--file", row["clone"] + IDENTITY_FILE, "--", *command])
-    # The item marker is local to this clone; it is not part of the install record.
-    remote(row, 'printf "%s\\n" "$2" > "$1/.git/lane-host-item"', row["clone"], args.item)
     # The launch record lane-mail-check reads, written by its one owner out of
     # the tree that was just made, the way the sync-base call above reaches the
     # clone's own scripts. That script states the containment and the marker
@@ -1677,7 +1846,9 @@ The optional mode is static by default. A worker row supplies repo, item and
 target. Worker mode refuses every operation before SSH. list omits worker rows,
 and read-many returns a failed read for each requested worker row.
 LANE_HOST_SSH_SOURCE names the local source clone (default: current directory).
-create copies its .env.local.
+create removes Linear credentials from the copied .env.local. For Linear
+items, it writes Fleet's LINEAR_WORKER_APP_TOKEN as LINEAR_APP_TOKEN,
+resolving any worker secret reference locally.
 Dependency installation temporarily removes .env.local and the loader-selected
 private files from the clone and the current item's standing worktree after resolving settings.
 It restores each file or link on success or failure.
@@ -1960,20 +2131,28 @@ capabilities prints the static ssh host kind's one capability line
         notice("worker-mode-required", item=args.item)
         raise SystemExit(1)
     require_static(row)
+    if args.verb == "create":
+        if row["repo"] != args.repo:
+            notice("repo-mismatch", item=args.item, repo=args.repo)
+            raise SystemExit(2)
+        source = Path(os.environ.get("LANE_HOST_SSH_SOURCE", os.getcwd()))
+        # Tracker Resolution and verify.md assign these keys no Linear work.
+        token = None if args.item.startswith(("issue-", "verify-gh-", "directive-")) else hosted_worker_token(source)
+        env_file = source / ".env.local"
+        data = env_file.read_bytes() if env_file.exists() else b""
+        settings = project_hosted_settings(data, env_file, token)
     if args.verb in ("create", "status", "stop", "close"):
         with ownership_lock(row) as locked:
-            dispatch(locked, args)
+            if args.verb == "create":
+                create(locked, args, settings, token)
+            else:
+                dispatch(locked, args)
     else:
         dispatch(row, args)
 
 
 def dispatch(row, args):
-    if args.verb == "create":
-        if row["repo"] != args.repo:
-            notice("repo-mismatch", item=args.item, repo=args.repo)
-            raise SystemExit(2)
-        create(row, args, Path(os.environ.get("LANE_HOST_SSH_SOURCE", os.getcwd())))
-    elif args.verb == "cat":
+    if args.verb == "cat":
         if not peer_read_allowed(row, args.path):
             notice("peer-read-outside-inbox", path=args.path)
             raise SystemExit(1)
