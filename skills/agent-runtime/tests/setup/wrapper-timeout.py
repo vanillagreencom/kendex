@@ -14,10 +14,7 @@ import time
 # the fetch's six-second budget.
 CALLER_SECONDS = 2
 # How long the case waits for the fake build's start signal, and again for
-# its end. A setup that exits closes the pipe and ends the wait at once, so
-# the bound only ends a setup that hangs holding it. macos-latest runners
-# have taken more than ten seconds from the caller's deadline to the build's
-# start; this leaves several times that.
+# its end. A setup that exits closes the pipe and ends the wait at once.
 BUILD_SECONDS = 60
 
 
@@ -30,8 +27,7 @@ def setup_log_lines(log):
 
 def read_builder(fd, signal_name, setup_log):
     if not select.select([fd], [], [], BUILD_SECONDS)[0]:
-        # The suite captures stderr for the failure assertion. A later
-        # passing attempt must still leave this trace in the suite output.
+        # The suite captures the exception on stderr and streams the trace.
         print(f"setup log at fake build {signal_name} timeout: {setup_log}")
         print("\n".join(setup_log_lines(setup_log)), flush=True)
         raise TimeoutError(f"no fake build {signal_name} within {BUILD_SECONDS}s")
@@ -49,6 +45,10 @@ name = wrapper.name
 setup_log = cache / "build" / name / f"{key}.log"
 gate_bin = scratch / "gate-bin"
 gate_bin.mkdir()
+# The compiler probes must see a fixture toolchain even on a cold runner.
+rustup = Path(__file__).resolve().with_name("rustup")
+for tool in ("rustup", "rustc"):
+    (gate_bin / tool).symlink_to(rustup)
 cargo = gate_bin / "cargo"
 cargo.write_text("""#!/usr/bin/env bash
 set -eu
@@ -71,7 +71,7 @@ ready, started = os.pipe()
 released, release = os.pipe()
 os.environ.update(
     AGENT_RUNTIME_CACHE=str(cache), SUITE_CARGO=shutil.which("cargo"),
-    AGENT_RUNTIME_TRACE_SETUP="1",
+    AGENT_RUNTIME_TRACE_SETUP="1", FAKE_TOOLCHAINS="1.96.1",
     PATH=f"{gate_bin}{os.pathsep}{os.environ['PATH']}",
     BUILD_STARTED=str(started), BUILD_RELEASE=str(released),
     LISTING_STARTED=str(listing_started),
