@@ -164,4 +164,4 @@ Close by the resolve-and-notice route in [oversee-events.md § Outside contribut
 
 ## Use 1 rows
 
-Each head approved through a notice above (by the overseer or by Copilot), through § Fallback approval or through § Consumer refresh approval is one `use1` append to the fleet log. Write it as [oversee-events.md § Judgement rules](oversee-events.md#judgement-rules) directs, with `text` `PR #[N] head [SHA]`. Its `outcome` is `declined-unchanged`, `fallback`, or `approved-on-rerequest` for Copilot's approval. The owner report, `orch-runtime report render`, counts these rows in its Use 1 line.
+Each head approved through a notice above (by the overseer or by Copilot), through § Fallback approval or through § Consumer refresh approval is one `use1` append to the fleet log. Write it as [oversee-events.md § Judgement rules](oversee-events.md#judgement-rules) directs, with `text` `PR #[N] head [SHA]`. Its `outcome` is `declined-unchanged`, `fallback`, or `approved-on-rerequest` for Copilot's approval. Read these rows from the fleet log and check approval on GitHub.

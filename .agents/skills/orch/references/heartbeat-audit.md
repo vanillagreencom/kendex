@@ -76,11 +76,4 @@ Record the audit once its payload validates, the authorized actions are applied 
 
 ## Progress report
 
-Every `report-due` owner summary follows the communication skill's [summary template](../../communication/references/reports.md#summary-template):
-
-- Report `created N, closed M since the last report` with the outcome readings.
-  - Count distinct issue IDs from verified audit-issues § 8 execution results and from lane creation and closure receipts.
-  - Count since the last report sent to the owner, or since fleet start for the first.
-  - Proposals and pending rows do not count.
-  - Missing receipts read `counts unread`, never zero.
-- For the Blocked line, read the team's Triage items fresh with `linear.sh issues list --team "[TEAM]" --state Triage --select triage --max --format=safe`. Name each item whose `created_at` is older than 24 hours. Use `triaged` to give its held reason and ask ID. When no hold stands, report that acceptance is still pending. If either read fails, report the cause.
+- For a Linear team, read the team's Triage items fresh with `linear.sh issues list --team "[TEAM]" --state Triage --select triage --max --format=safe`. Check each item whose `created_at` is older than 24 hours. Use `triaged` to read its hold reason and ask ID. If no hold stands, acceptance is still pending. Summarize material Triage delays in the report file. If either read fails, give the cause.

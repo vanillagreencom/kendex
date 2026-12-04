@@ -449,8 +449,8 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 
 | Record | Readers | Retention |
 |---|---|---|
-| Fleet log rows, `fleet_log[]` | The successor overseer, audits and `orch-runtime report render`. | A row whose `at` is past the retention moves into the prune archive. |
-| Standing instructions, `standing[]` | The [successor overseer](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) and `orch-runtime report render`. | A row leaves when the overseer lifts it or expires its date. |
+| Fleet log rows, `fleet_log[]` | The successor overseer, audits and cycle reports. | A row whose `at` is past the retention moves into the prune archive. |
+| Standing instructions, `standing[]` | The [successor overseer](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) and [status report](../references/communication-modes.md#status-report) preparation. | A row leaves when the overseer lifts it or expires its date. |
 | Overseer handoff file, `handoffs/OVERSEER-HANDOFF.md` | The successor overseer, at [oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff). | None. |
 | Lane records, `lanes[]` | The watch, the close, the overseer, and every rollup of a lane's times. | Judged by the record's recorded end. |
 | Operation intents, `intents[]` | The watch, the effect journal and detached jobs. | [§ Prune](#prune). |
@@ -467,9 +467,9 @@ The records' rules, in the table's order:
 
 - Fleet log rows: the successor overseer reads the last `ORCH_TAKEOVER_ROWS` rows through `orch-runtime state log takeover --fleet`. This read omits `cycle` and `token` rows and the `standing_lifted` audit field. With no fleet record it answers `rows: []`.
 - Fleet log rows: audits read the `proposal` and `ruling` rows through `state log audit --fleet`.
-- Fleet log rows: `orch-runtime report render` reads the `use1` and `cycle` rows.
+- Fleet log rows: use `use1` rows for recorded review actions and `orch-runtime cycle report` or `cycle rollup` for cycle readings.
 - Fleet log rows: a row with no ISO 8601 UTC `at` stays.
-- Standing instructions: `orch-runtime report render` reads the rows whose `holds_launches` is set ([communication-modes.md § Recording](../references/communication-modes.md#recording)).
+- Standing instructions: the overseer reads the rows whose `holds_launches` is set ([communication-modes.md § Recording](../references/communication-modes.md#recording)).
 - Overseer handoff file: its shape is [communication-modes.md § Handoff](../references/communication-modes.md#handoff).
 - Overseer handoff file: a file under `handoffs/` named for an item leaves at the item's close-out.
 - Lane records: the recorded end is the latest confirmed close of the record's session, else its item's latest `close` row, else its `launched_at`.
