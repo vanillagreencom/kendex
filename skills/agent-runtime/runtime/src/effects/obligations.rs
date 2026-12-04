@@ -44,7 +44,7 @@ pub(super) struct PaneRef {
 }
 
 impl PaneRef {
-    pub(super) fn of_opened(opened: &OpenedPane) -> PaneRef {
+    pub(super) fn of_opened(opened: &crate::intent::TmuxOpened) -> PaneRef {
         PaneRef {
             pane: opened.pane.clone(),
             server: opened.server,
@@ -58,6 +58,15 @@ impl PaneRef {
             server: self.server,
             server_start: self.server_start,
         }
+    }
+}
+
+pub(super) fn opened_obligation(opened: &OpenedPane) -> Obligation {
+    match &opened.host {
+        crate::intent::TerminalHost::Tmux(tmux) => PaneRef::of_opened(tmux).obligation(),
+        crate::intent::TerminalHost::Herdr { herdr } => Obligation::HerdrProgram {
+            opened: herdr.clone(),
+        },
     }
 }
 
@@ -192,6 +201,15 @@ pub(super) enum Discharge {
         binding: crate::host::HerdrController,
         disposition: &'static str,
     },
+    HerdrOpenRefused {
+        core: crate::host::HerdrCore,
+        attempt: String,
+        cause: &'static str,
+    },
+    HerdrProgram {
+        opened: crate::intent::HerdrOpened,
+        disposition: &'static str,
+    },
     /// The window possibly opened on the server is gone with the server.
     Window {
         server: u64,
@@ -217,6 +235,13 @@ impl Discharge {
             Discharge::Process { identity, .. } => Obligation::Process(identity.clone()),
             Discharge::Pid { pid, .. } => Obligation::Pid { pid: *pid },
             Discharge::Pane { pane, .. } => pane.obligation(),
+            Discharge::HerdrOpenRefused { core, attempt, .. } => Obligation::HerdrOpen {
+                core: core.clone(),
+                attempt: attempt.clone(),
+            },
+            Discharge::HerdrProgram { opened, .. } => Obligation::HerdrProgram {
+                opened: opened.clone(),
+            },
             Discharge::HerdrTerminal { binding, .. } => Obligation::HerdrTerminal {
                 binding: binding.clone(),
             },
@@ -319,32 +344,50 @@ impl Obligations {
     ) -> Obligations {
         match phase {
             None | Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) => Obligations::none(),
-            Some(Phase::Opening { opening }) => match (&opening.pane, opening.asked) {
-                (None, false) => Obligations::none(),
-                (None, true) => Obligations::of(
-                    vec![
-                        Obligation::Receipt,
-                        Obligation::Window {
-                            server: opening.server,
-                            server_start: opening.server_start,
-                        },
-                    ],
-                    role,
-                    harness,
-                ),
-                (Some(pane), _) => Obligations::of(
-                    vec![
-                        Obligation::Receipt,
-                        PaneRef {
-                            pane: pane.clone(),
-                            server: opening.server,
-                            server_start: Some(opening.server_start),
-                        }
-                        .obligation(),
-                    ],
-                    role,
-                    harness,
-                ),
+            Some(Phase::Opening { opening }) => match &opening.host {
+                crate::intent::TerminalHost::Herdr { herdr } => {
+                    let Some(attempt) = &herdr.asked else {
+                        return Obligations::none();
+                    };
+                    Obligations::of(
+                        vec![
+                            Obligation::Receipt,
+                            Obligation::HerdrOpen {
+                                core: herdr.core.clone(),
+                                attempt: attempt.token.clone(),
+                            },
+                        ],
+                        role,
+                        harness,
+                    )
+                }
+                crate::intent::TerminalHost::Tmux(tmux) => match (&tmux.pane, tmux.asked) {
+                    (None, false) => Obligations::none(),
+                    (None, true) => Obligations::of(
+                        vec![
+                            Obligation::Receipt,
+                            Obligation::Window {
+                                server: tmux.server,
+                                server_start: tmux.server_start,
+                            },
+                        ],
+                        role,
+                        harness,
+                    ),
+                    (Some(pane), _) => Obligations::of(
+                        vec![
+                            Obligation::Receipt,
+                            PaneRef {
+                                pane: pane.clone(),
+                                server: tmux.server,
+                                server_start: Some(tmux.server_start),
+                            }
+                            .obligation(),
+                        ],
+                        role,
+                        harness,
+                    ),
+                },
             },
             Some(Phase::IdentityRead { opened, pid, start }) => {
                 // Written by this runtime from the reader's own `u32`.
@@ -379,7 +422,7 @@ impl Obligations {
         role: Role,
         harness: Option<Harness>,
     ) -> Obligations {
-        let mut standing = vec![PaneRef::of_opened(opened).obligation()];
+        let mut standing = vec![opened_obligation(opened)];
         if let Some(identity) = &opened.identity {
             standing.push(Obligation::Process(identity.clone()));
         }
@@ -549,6 +592,8 @@ impl Obligations {
             | Obligation::PaneUnaddressed { .. }
             | Obligation::TmuxTransfer { .. }
             | Obligation::Window { .. }
+            | Obligation::HerdrOpen { .. }
+            | Obligation::HerdrProgram { .. }
             | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
             | Obligation::JobSidecar { .. }
@@ -590,6 +635,8 @@ impl Obligations {
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -610,6 +657,8 @@ impl Obligations {
             | Obligation::PaneUnaddressed { .. }
             | Obligation::TmuxTransfer { .. }
             | Obligation::Window { .. }
+            | Obligation::HerdrOpen { .. }
+            | Obligation::HerdrProgram { .. }
             | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
             | Obligation::JobSidecar { .. }
@@ -651,6 +700,8 @@ impl Obligations {
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -672,6 +723,8 @@ impl Obligations {
             | Obligation::PaneUnaddressed { .. }
             | Obligation::TmuxTransfer { .. }
             | Obligation::Window { .. }
+            | Obligation::HerdrOpen { .. }
+            | Obligation::HerdrProgram { .. }
             | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
             | Obligation::JobSidecar { .. }
@@ -706,6 +759,8 @@ impl Obligations {
             | Obligation::PaneUnaddressed { .. }
             | Obligation::TmuxTransfer { .. }
             | Obligation::Window { .. }
+            | Obligation::HerdrOpen { .. }
+            | Obligation::HerdrProgram { .. }
             | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
             | Obligation::JobSidecar { .. }
@@ -745,6 +800,8 @@ impl Obligations {
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -793,7 +850,9 @@ impl Obligations {
                 PaneEnd::NotSignalled => Ok("not-signalled".to_owned()),
                 PaneEnd::ReturnedForRecovery => Ok("returned-for-recovery".to_owned()),
             },
-            Discharge::HerdrTerminal { disposition, .. } => Ok(disposition.to_owned()),
+            Discharge::HerdrTerminal { disposition, .. }
+            | Discharge::HerdrProgram { disposition, .. } => Ok(disposition.to_owned()),
+            Discharge::HerdrOpenRefused { cause, .. } => Ok(cause.to_owned()),
             Discharge::Window { .. } => Ok("server-gone".to_owned()),
             Discharge::Receipt(end) => match end {
                 ReceiptEnd::Absent => Ok("receipt-absent".to_owned()),
@@ -926,6 +985,19 @@ impl Obligations {
         )
     }
 
+    pub(super) fn herdr_programs(&self) -> Vec<crate::intent::HerdrOpened> {
+        self.record
+            .standing_obligations()
+            .filter_map(|obligation| {
+                if let Obligation::HerdrProgram { opened } = obligation {
+                    Some(opened.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn herdr_terminals(&self) -> Vec<crate::host::HerdrController> {
         self.record
             .standing_obligations()
@@ -986,6 +1058,12 @@ fn observation_value(obligation: &Obligation) -> Value {
             server,
             server_start,
         } => json!({"kind": "window", "server": server, "server_start": server_start}),
+        Obligation::HerdrOpen { core, attempt } => json!({
+            "kind": "herdr-open", "core": core, "attempt": attempt,
+        }),
+        Obligation::HerdrProgram { opened } => json!({
+            "kind": "herdr-program", "opened": opened,
+        }),
         Obligation::HerdrTerminal { binding } => json!({
             "kind": "herdr-terminal",
             "binding": binding,
@@ -1326,9 +1404,11 @@ mod tests {
         start: Option<&str>,
     ) -> LaunchIdentity {
         LaunchIdentity {
-            pane: pane.map(str::to_owned),
-            server,
-            server_start: None,
+            host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
+                pane: pane.map(str::to_owned),
+                server,
+                server_start: None,
+            }),
             pid,
             start: start.map(str::to_owned),
         }
@@ -1625,19 +1705,21 @@ mod tests {
     fn opening(asked: bool, pane: Option<&str>) -> Phase {
         Phase::Opening {
             opening: crate::intent::Opening {
-                server: 4242,
-                server_start: 1,
-                server_process_start: None,
-                socket: String::new(),
+                host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpening {
+                    server: 4242,
+                    server_start: 1,
+                    server_process_start: None,
+                    socket: String::new(),
+                    pane: pane.map(str::to_owned),
+                    adopted: false,
+                    idle_shell: None,
+                    asked,
+                }),
                 since_ms: 0,
                 session_rows_at_launch: None,
                 brief: None,
                 session_id: None,
                 baseline: Vec::new(),
-                pane: pane.map(str::to_owned),
-                adopted: false,
-                idle_shell: None,
-                asked,
                 home: None,
                 home_implicit: false,
                 hosted_mail_root: None,

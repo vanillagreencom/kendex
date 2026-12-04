@@ -992,7 +992,8 @@ impl Close<'_> {
                 .lane
                 .launch
                 .as_ref()
-                .is_some_and(|launch| launch.pane.is_some());
+                .and_then(|launch| launch.host.tmux())
+                .is_some_and(|tmux| tmux.pane.is_some());
         stop_host_harness(
             operation,
             self.lane,

@@ -27,9 +27,9 @@ use super::{Arm, Flow, Turn, Vars};
 pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
     let key = match (&role.key, &role.herdr, role.managed_herdr.as_deref()) {
-        (_, _, Some(address)) => SessionKey::ManagedHerdr(address),
-        (Some(key), _, None) => SessionKey::Tmux(key),
-        (None, Some(binding), None) => SessionKey::Herdr(binding),
+        (_, Some(binding), _) => SessionKey::Herdr(binding),
+        (_, None, Some(address)) => SessionKey::ManagedHerdr(address),
+        (Some(key), None, None) => SessionKey::Tmux(key),
         (None, None, None) => {
             if let Some(cause) = &role.unkeyed {
                 turn.note(&Said::RowsUnwritten(lane.root.clone()), cause);

@@ -1316,6 +1316,8 @@ impl Operation<'_> {
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt => continue,
             };
@@ -1383,6 +1385,8 @@ impl Operation<'_> {
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt => {}
             }
@@ -1443,6 +1447,8 @@ fn watch_job_of(job: &Obligation) -> WatchJob {
         | Obligation::PaneUnaddressed { .. }
         | Obligation::TmuxTransfer { .. }
         | Obligation::Window { .. }
+        | Obligation::HerdrOpen { .. }
+        | Obligation::HerdrProgram { .. }
         | Obligation::HerdrTerminal { .. }
         | Obligation::Receipt => WatchJob {
             runner: "unread".to_owned(),

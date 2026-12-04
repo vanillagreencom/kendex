@@ -160,9 +160,11 @@ pub(super) fn settings(dir: &Path, pairs: &[(&str, &str)]) -> ControllerSettings
 
 pub(super) fn identity(pane: &str, pid: u64) -> LaunchIdentity {
     LaunchIdentity {
-        pane: Some(pane.into()),
-        server: Some(41020),
-        server_start: None,
+        host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
+            pane: Some(pane.into()),
+            server: Some(41020),
+            server_start: None,
+        }),
         pid: Some(pid),
         start: Some(format!("ticks:{pid}")),
     }
@@ -266,6 +268,7 @@ pub(super) fn successor() -> Pending {
 /// `launch.server` is a number.
 pub(super) fn expected() -> OverseerExpected {
     OverseerExpected {
+        herdr: serde_json::Value::Null,
         server: json!("41020"),
         server_start: json!(1769590000),
         pane: json!("%7"),
