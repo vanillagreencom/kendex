@@ -2715,8 +2715,23 @@ fn an_unconfirmed_copilot_start_whose_caller_removed_its_brief_reconciles_and_st
         "brief_file": brief.display().to_string(),
     })));
     assert_eq!(report["intent"]["outcome"], "unconfirmed", "{report}");
+    let phase = &report["intent"]["phase"];
+    assert_eq!(phase["phase"], "delivered", "{report}");
+    let pane = phase["pane"].as_str().unwrap();
+    let workspace = Path::new(phase["session"]["file"].as_str().unwrap());
     std::fs::remove_file(&brief).unwrap();
     std::fs::write(&refusals, "0").unwrap();
+    // Let Copilot accept the held draft and record its turn before reconcile
+    // checks it against the intent's copy of the brief.
+    let enter = tmux(&server.socket, &["send-keys", "-t", pane, "Enter"]);
+    assert!(
+        enter.status.success(),
+        "send-keys Enter: {}",
+        stderr(&enter)
+    );
+    wait_until("Copilot to record the submitted turn", SETTLE, || {
+        agent_runtime::session::user_turns(agent_runtime::Harness::Copilot, workspace).unwrap() > 0
+    });
     let reconciled = runner.reconcile_one();
     assert_eq!(reconciled["intent"]["outcome"], "confirmed", "{reconciled}");
     let pid = runner.fleet()["controller"]["harness_pid"]
