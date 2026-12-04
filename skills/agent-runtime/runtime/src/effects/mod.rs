@@ -102,7 +102,7 @@ use crate::controller::Overseer;
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::LaunchIdentity;
-use crate::intent::{EffectOp, Obligation, OpenedPane, Phase, Role};
+use crate::intent::{ControllerPhaseHost, EffectOp, Obligation, OpenedPane, Phase, Role};
 use crate::journal::{Env, OutcomeArm, OutcomeWritten, Progress, RecordOutcome, RecordProgress};
 use crate::record::Locking;
 use crate::settings::{EngineSettings, Judged};
@@ -216,9 +216,9 @@ pub struct FleetView {
 /// may retain for the fleet. A new launch chooses only when no effect is open.
 #[derive(Default)]
 pub struct ControllerReach {
-    pub socket: Option<PathBuf>,
+    fleet_socket: Option<PathBuf>,
     bound: Option<crate::settings::LaunchHost>,
-    open: Option<(crate::intent::EffectOp, Option<crate::settings::LaunchHost>)>,
+    open: Option<(EffectOp, Option<ControllerPhaseHost>)>,
 }
 
 impl ControllerReach {
@@ -237,11 +237,11 @@ impl ControllerReach {
             .map(|intent| {
                 (
                     intent.op,
-                    intent.phase.as_ref().and_then(Phase::launch_host),
+                    intent.phase.as_ref().and_then(Phase::controller_host),
                 )
             });
         Ok(Self {
-            socket: overseer.and_then(overseer_socket),
+            fleet_socket: overseer.and_then(overseer_socket),
             bound,
             open,
         })
@@ -252,11 +252,39 @@ impl ControllerReach {
     }
 
     pub fn current_host(&self) -> Option<crate::settings::LaunchHost> {
-        self.open.and_then(|(_, host)| host).or(self.bound)
+        use crate::settings::LaunchHost;
+        match self.open_host() {
+            Some(ControllerPhaseHost::Tmux(_)) => Some(LaunchHost::Tmux),
+            Some(ControllerPhaseHost::Herdr) => Some(LaunchHost::Herdr),
+            None => self.bound,
+        }
+    }
+
+    fn open_host(&self) -> Option<&ControllerPhaseHost> {
+        self.open.as_ref().and_then(|(_, host)| host.as_ref())
+    }
+
+    pub fn fleet_socket(&self) -> Option<&Path> {
+        self.fleet_socket.as_deref()
+    }
+
+    pub fn current_socket(&self) -> Option<&Path> {
+        match self.open_host() {
+            Some(ControllerPhaseHost::Tmux(socket)) => Some(socket),
+            Some(ControllerPhaseHost::Herdr) | None => self.fleet_socket(),
+        }
+    }
+
+    pub fn request_socket(&self, op: EffectOp) -> Option<&Path> {
+        if self.needs_launch_host(op) {
+            self.fleet_socket()
+        } else {
+            self.current_socket()
+        }
     }
 
     fn needs_launch_host(&self, op: EffectOp) -> bool {
-        !self.open.is_some_and(|(open, _)| open == op)
+        !self.open.as_ref().is_some_and(|(open, _)| *open == op)
     }
 
     pub fn launch_host(
@@ -611,15 +639,8 @@ impl<'a> Operation<'a> {
         self.obligations.record().signalled
     }
 
-    pub(crate) fn herdr_retirement_authorized(
-        &self,
-        binding: &crate::host::HerdrController,
-    ) -> bool {
-        let record = self.obligations.record();
-        record.herdr_retirement
-            && record.holds(&Obligation::HerdrTerminal {
-                binding: binding.clone(),
-            })
+    pub(crate) fn predecessor_may_have_signalled(&self) -> bool {
+        self.obligations.record().predecessor_may_have_signalled
     }
 
     /// Whether the record never acquired a handle at all: nothing stands and

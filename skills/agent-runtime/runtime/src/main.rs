@@ -720,14 +720,17 @@ impl ReachArgs {
                     Err(Error::RecordMissing { .. }) => ControllerReach::default(),
                     Err(error) => return Err(error),
                 };
-                let host = match opening {
-                    Some((op, preference)) => Some(reach.launch_host(op, preference)?),
-                    None => reach.current_host(),
+                let (host, socket) = match opening {
+                    Some((op, preference)) => (
+                        Some(reach.launch_host(op, preference)?),
+                        reach.request_socket(op),
+                    ),
+                    None => (reach.current_host(), reach.current_socket()),
                 };
-                if reach.socket.is_none() && host != Some(LaunchHost::Herdr) {
+                if socket.is_none() && host != Some(LaunchHost::Herdr) {
                     return Err(Error::refused("tmux-server-unnamed", &[]));
                 }
-                reach.socket
+                socket.map(Path::to_path_buf)
             }
         };
         Ok(agent_runtime::effects::Reach {

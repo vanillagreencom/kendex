@@ -1613,6 +1613,27 @@ fn succeed(
     {
         let _ = host::select_window(pane);
     }
+    match prove_successor(
+        &mut operation,
+        &Observed::Present(pane.clone()),
+        Some(runner_id),
+        Ok(&successor.target),
+    )? {
+        SuccessorProof::Standing => {}
+        SuccessorProof::Ended { cause, retained } => {
+            return settle_ended_successor(operation, &opened, Some(runner_id), retained, cause);
+        }
+        SuccessorProof::Unread { cause } => {
+            return Ok(operation
+                .hold(json!({
+                    "retired": false, "note": "predecessor-retirement-refused", "cause": cause,
+                }))
+                .with_wire(Wire {
+                    launch: Some(runner_wire(&opened, Some(runner_id))),
+                    ..Wire::default()
+                }));
+        }
+    }
     // The predecessor's recorded handles become obligations of the intent at
     // the start of its retirement, written before the first signal; the
     // publication or a failure after retirement consumes them.
@@ -1634,7 +1655,7 @@ fn succeed(
                     "predecessor-unrecorded",
                 );
             };
-            let stop = operation.stop_process(token, &owns)?;
+            let stop = operation.stop_predecessor(token, &owns)?;
             let note = match stop.answer() {
                 Stop::Stopped { .. } | Stop::AlreadyGone => None,
                 Stop::IdentityStale | Stop::Timeout { .. } => Some("predecessor-not-retired"),
@@ -1695,7 +1716,7 @@ fn succeed(
                         Ok(disposition) => disposition.word().to_owned(),
                         Err(cause) => cause,
                     };
-                    let note = if operation.herdr_retirement_authorized(&binding) {
+                    let note = if operation.predecessor_may_have_signalled() {
                         "predecessor-retiring"
                     } else {
                         "predecessor-retirement-refused"
@@ -3283,33 +3304,28 @@ fn judge_resolved(
             // must have been authorized, or the recorded successor must
             // still be ready to take over before a first signal is sent.
             if operation.retirement_begun(overseer)? && unproven.is_none() {
-                let predecessor_target =
-                    overseer_target_of(&run.settings.engine.harness_binaries, overseer)?;
-                let owns = |name: &str| predecessor_target.as_ref().is_some_and(|t| t.owns(name));
-                let stopped = match overseer.herdr()? {
-                    Some(binding) => {
-                        let authorized = operation.herdr_retirement_authorized(&binding);
-                        if !authorized && let Observed::Gone { cause } = observed {
-                            operation.return_herdr_predecessor(&binding)?;
-                            return runner_gone_before_retirement(
+                if !operation.predecessor_may_have_signalled() {
+                    match prove_successor(
+                        &mut operation,
+                        &observed,
+                        runner.as_ref(),
+                        successor
+                            .as_ref()
+                            .map(|successor| &successor.target)
+                            .map_err(|cause| *cause),
+                    )? {
+                        SuccessorProof::Standing => {}
+                        SuccessorProof::Ended { cause, retained } => {
+                            operation.return_unstopped_predecessor(overseer)?;
+                            return settle_ended_successor(
                                 operation,
                                 opened,
                                 runner.as_ref(),
-                                "successor-exited",
+                                retained,
                                 cause,
                             );
                         }
-                        let successor_refusal = if authorized {
-                            None
-                        } else {
-                            reconcile_successor_proof(
-                                &mut operation,
-                                &observed,
-                                runner.as_ref(),
-                                successor.as_ref(),
-                            )?
-                        };
-                        if let Some(cause) = successor_refusal {
+                        SuccessorProof::Unread { cause } => {
                             return Ok(operation.hold(json!({
                                 "reconcile": "transfer",
                                 "generation": generation,
@@ -3318,11 +3334,18 @@ fn judge_resolved(
                                 "cause": cause,
                             })));
                         }
+                    }
+                }
+                let predecessor_target =
+                    overseer_target_of(&run.settings.engine.harness_binaries, overseer)?;
+                let owns = |name: &str| predecessor_target.as_ref().is_some_and(|t| t.owns(name));
+                let stopped = match overseer.herdr()? {
+                    Some(binding) => {
                         match retire_herdr_binding(&mut operation, &binding, Some(&owns))? {
                             Ok(host::HerdrRetirement::Standing) => false,
                             Ok(_) => true,
                             Err(cause) => {
-                                let note = if operation.herdr_retirement_authorized(&binding) {
+                                let note = if operation.predecessor_may_have_signalled() {
                                     "predecessor-retiring"
                                 } else {
                                     "predecessor-retirement-refused"
@@ -3342,7 +3365,7 @@ fn judge_resolved(
                             .and_then(|id| operation.standing_process(&id));
                         match token {
                             Some(token) => matches!(
-                                operation.stop_process(token, &owns)?.answer(),
+                                operation.stop_predecessor(token, &owns)?.answer(),
                                 Stop::Stopped { .. } | Stop::AlreadyGone
                             ),
                             None => false,
@@ -3521,50 +3544,98 @@ fn judge_resolved(
     })
 }
 
-fn reconcile_successor_proof(
+enum SuccessorProof {
+    Standing,
+    Ended {
+        cause: &'static str,
+        retained: Option<crate::host::Pane>,
+    },
+    Unread {
+        cause: &'static str,
+    },
+}
+
+/// A first predecessor stop is allowed only while the recorded successor
+/// still holds its terminal and any Herdr guard remains effective.
+fn prove_successor(
     operation: &mut Operation,
     observed: &Observed<Runner>,
     runner: Option<&Identity>,
-    successor: std::result::Result<&Successor, &&'static str>,
-) -> Result<Option<&'static str>> {
+    target: std::result::Result<&Target, &'static str>,
+) -> Result<SuccessorProof> {
+    let unread = |cause| SuccessorProof::Unread { cause };
+    let ended =
+        |cause, retained: Option<crate::host::Pane>| match runner.map(crate::process::still_runs) {
+            None if retained.is_some() => unread("successor-identity-missing"),
+            None | Some(Reading::Gone) => SuccessorProof::Ended { cause, retained },
+            Some(Reading::Live(_)) => unread("successor-identity-still-live"),
+            Some(Reading::Unreadable { cause }) => unread(cause),
+        };
     let terminal = match observed {
         Observed::Present(terminal) => terminal,
-        Observed::Gone { cause } | Observed::Unobservable { cause } => return Ok(Some(cause)),
+        Observed::Gone { cause } => return Ok(ended(cause, None)),
+        Observed::Unobservable { cause } => return Ok(unread(cause)),
     };
-    let Some(runner) = runner else {
-        return Ok(Some("successor-identity-missing"));
-    };
-    let successor = match successor {
-        Ok(successor) => successor,
-        Err(cause) => return Ok(Some(*cause)),
-    };
-    match terminal {
+    Ok(match terminal {
         Runner::Herdr(herdr) => {
+            let Some(runner) = runner else {
+                return Ok(unread("successor-identity-missing"));
+            };
+            if let Err(cause) = target {
+                return Ok(unread(cause));
+            }
             let binding = host::HerdrController {
                 terminal: herdr.terminal.clone(),
                 original: herdr.original.clone(),
                 foreground: runner.clone(),
             };
-            Ok(operation
-                .verify_adopted_foreground(&binding)
-                .err()
-                .map(|error| error.key()))
+            match operation.verify_adopted_foreground(&binding) {
+                Ok(()) => SuccessorProof::Standing,
+                Err(error) => unread(error.key()),
+            }
         }
         Runner::Tmux(pane) => {
             let pid = match operation.pane_pid(pane)? {
                 Reading::Live(pid) => pid,
-                Reading::Gone => return Ok(Some("pane-gone")),
-                Reading::Unreadable { cause } => return Ok(Some(cause)),
+                Reading::Gone => return Ok(ended("pane-gone", None)),
+                Reading::Unreadable { cause: "pane-dead" } => {
+                    return Ok(ended("pane-dead", Some(pane.clone())));
+                }
+                Reading::Unreadable { cause } => return Ok(unread(cause)),
             };
-            let owns = |name: &str| successor.target.owns(name);
-            let foreground = observe::foreground(pid, &owns, Some(runner));
-            Ok(match foreground {
-                observe::ProcessReading::Harness { identity } if identity == *runner => None,
-                observe::ProcessReading::Unread { cause } => Some(cause),
-                _ => Some("successor-foreground-mismatch"),
-            })
+            let Some(runner) = runner else {
+                return Ok(unread("successor-identity-missing"));
+            };
+            let target = match target {
+                Ok(target) => target,
+                Err(cause) => return Ok(unread(cause)),
+            };
+            let owns = |name: &str| target.owns(name);
+            match observe::foreground(pid, &owns, Some(runner)) {
+                observe::ProcessReading::Harness { identity } if identity == *runner => {
+                    SuccessorProof::Standing
+                }
+                observe::ProcessReading::Unread { cause } => unread(cause),
+                _ => unread("successor-foreground-mismatch"),
+            }
         }
+    })
+}
+
+fn settle_ended_successor(
+    mut operation: Operation,
+    opened: &OpenedPane,
+    runner: Option<&Identity>,
+    retained: Option<crate::host::Pane>,
+    cause: &'static str,
+) -> Result<EffectOutcome> {
+    if let Some(pane) = retained {
+        let token = operation
+            .standing_pane(pane)
+            .map_err(|_| Error::refused("pane-not-standing", &[]))?;
+        let _ = operation.close_window(token)?;
     }
+    runner_gone_before_retirement(operation, opened, runner, "successor-exited", cause)
 }
 
 /// The runner identity the intent's phase recorded, where it has one.
