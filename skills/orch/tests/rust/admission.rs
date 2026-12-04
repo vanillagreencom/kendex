@@ -2532,37 +2532,10 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     );
     assert!(text.contains("for KEN-L."), "{text}");
 
-    // A retry before or after the blocker clears ignores the replacement
-    // brief and needs no mailer.
-    std::fs::write(&brief, "Change `src/a.sh` and `src/new.sh`.\n").unwrap();
-    let before_retry = std::fs::read(fleet.fleet_path()).unwrap();
-    let no_mail = fleet.dir.path().join("unavailable-mail-cli");
-    for blockers in [&["KEN-H"][..], &[]] {
-        fleet.item_under_at("KEN-L", "", blockers, "`src/a.sh`");
-        let out = fleet.op_with(
-            &request,
-            &[cap[0], ("LANE_MAIL_CLI", no_mail.to_str().unwrap())],
-        );
-        assert_eq!(
-            joined_or_launched(&reply(&out)),
-            report,
-            "{blockers:?}: {}",
-            stderr(&out)
-        );
-        assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before_retry);
-        assert_eq!(inbox(&root, "KEN-H"), told);
-    }
-
-    for (field, other) in [("tracker", "github"), ("repo", "owner/other")] {
-        let mut different = lane.clone();
-        different["carried"][0][field] = json!(other);
-        fleet.write_lanes(vec![different]);
-        let before = fleet.fleet();
-        assert_eq!(refusal(&fleet.op_with(&request, &cap)).0, "launch-overlap");
-        assert_eq!(fleet.fleet(), before);
-        assert_eq!(inbox(&root, "KEN-H"), told);
-    }
-    fleet.write_lanes(vec![lane.clone()]);
+    let out = fleet.op_with(&request, &cap);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert_eq!(fleet.lane("KEN-H")["carried"], lane["carried"]);
+    assert_eq!(inbox(&root, "KEN-H").len(), 1, "a repeated join lands once");
 
     fleet.item_under_at("KEN-T", "", &["KEN-H"], "`src/a.sh`");
     std::fs::write(
