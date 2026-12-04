@@ -118,6 +118,8 @@ Run the steps below for every delegation: once for a single issue, once per grou
      - Write the same JSON to `[WORKTREE_PATH]/tmp/round-exception-[ISSUE_ID].json` with the harness file tool, for the brief's `Exception:` line.
      - The exception needs a non-empty `id` and at least one check.
 
+   For a single hosted approved Linear mirror whose round carries no exception, send `Hosted approved no-change: bind [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail). Wait for the fleet controller to confirm the binding before continuing. The controller follows [Hosted approved no-change](#hosted-approved-no-change).
+
 5. **Prune.** Apply [Round Closure](../references/skill-rules.md#round-closure)'s cleanup condition to the round's prune. Where it applies, write `[WORKTREE_PATH]/tmp/prune-round-[ISSUE_ID].json` with the harness file tool as `{"op": "prune-round", "field": "dev"}`, then run it:
 
    ```bash
@@ -370,7 +372,7 @@ Each row's steps:
   2. If B still fails, re-delegate only the missing commit, or the commit or revert of the leftover files.
   3. Do not proceed.
 - **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise.
-  - For a hosted Linear mirror whose launch names an approved checklist, send the item and round to the fleet controller through [Lane mail](../references/skill-rules.md#lane-mail) and wait for its settlement. The controller follows [Hosted approved no-change](#hosted-approved-no-change) and completes the tracker item from its own result. The lane ends when the controller confirms completion or reports a refusal.
+  - For a hosted Linear mirror whose launch names an approved checklist, send `Hosted approved no-change: settle [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail) and wait for settlement. The controller follows [Hosted approved no-change](#hosted-approved-no-change). The lane ends when the controller confirms the tracker outcome or reports a refusal.
   - For an approved Triage item in a confined local lane, report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
   - Where it permits ending this round with no change → Close The Round's Stages with `no-change`, then Store Proposed Rules, then end the workflow and return `no-change` to the caller.
   - Where it does not, the round is final → Close The Round's Stages with `fail`, then Store Proposed Rules, then end the workflow and report.
@@ -443,13 +445,14 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
 On the fleet controller, write this request to scratch and run `orch-runtime op --item [ISSUE_ID] --request [FILE]` from the controller checkout:
 
 ```json
-{"op":"accept-result","round_id":"[DEV_ROUND_ID]","outcome":"no-change","end":{"hosted_no_change":{"mode":"verify"}}}
+{"op":"accept-result","round_id":"[DEV_ROUND_ID]","outcome":"no-change","end":{"hosted_no_change":{"mode":"bind"}}}
 ```
 
-1. Require `.result.report.state == "verified"`. Read `.result.report.proof` and the approved `.result.report.body`. Continue only when the clause permits the round to end and the summary supplies the comparison it requires.
-2. Change `mode` to `accept` and add the unchanged `proof` object beside it. Run the same command. The runtime rechecks the fleet approval and proof before asking the hosted record owner to close.
-3. Require `.result.report.state == "accepted"` and match `completion.issue`, `completion.round_id` and `completion.commit` to the verified result. If the reply is unconfirmed or the summary post failed, retry the same request. Any other refusal holds completion with its cause.
-4. Complete the tracker item through [start-worktree.md § 2](start-worktree.md#2-implement) from the controller checkout. Reply to the lane's handoff with the tracker outcome or the refusal.
+1. On a `bind` ask, require `.result.report.state == "bound"` and reply with that result. The controller reads the owning host's open round and live HEAD before delegation. It keeps the first binding for the item and round in its fleet record.
+2. On a `settle` ask, use `mode: "verify"`. Require `.result.report.state == "verified"`. Read `.result.report.proof` and the approved `.result.report.body`. Continue only when the clause permits the end and the summary supplies the comparison it requires.
+3. Change `mode` to `accept` and add the unchanged `proof` object beside it. Run the same command. The controller checks the approval and delegated HEAD before asking the host to close. The host's stage is provisional until the controller records the confirmed result.
+4. Require `.result.report.state == "accepted"`, a confirmed summary and matching `completion.issue`, `completion.round_id` and `completion.commit`. Retry the same request after an unconfirmed host reply or a failed summary post. Any other refusal holds completion with its cause.
+5. Complete the tracker item through [start-worktree.md § 2](start-worktree.md#2-implement) from the controller checkout. Reply to the lane with the tracker outcome or refusal.
 
 ### The exception file
 

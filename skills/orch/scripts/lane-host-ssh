@@ -849,6 +849,8 @@ ORCH_STATE_DIR="$2/tmp" exec "$1$4" op --item "$3" --request /dev/stdin''',
                     row["clone"], path, args.item, ORCH_RUNTIME,
                     data=json.dumps(request).encode(), accept=None)
     if answer.returncode:
+        if answer.returncode == 1:
+            sys.stdout.buffer.write(answer.stdout)
         raise SystemExit(answer.returncode if answer.returncode > 0 else 255)
     lifecycle_output(row, answer.stdout)
 
@@ -2169,7 +2171,7 @@ capabilities prints the static ssh host kind's one capability line
         if verb == "status":
             stopping.add_argument("--worktree", action="store_true")
     no_change = sub.add_parser("no-change-round", help="Inspect or close an exact hosted dev stage")
-    no_change.add_argument("action", choices=("inspect", "close"))
+    no_change.add_argument("action", choices=("read-open", "inspect", "close"))
     for field in ("item", "repo", "worktree", "round-id"):
         no_change.add_argument("--" + field, required=True)
     unit = sub.add_parser("validate")
