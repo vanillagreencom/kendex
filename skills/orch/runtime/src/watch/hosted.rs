@@ -591,7 +591,17 @@ fn parse_ownership(text: &str, item: &str, repo: &str) -> Option<HostOwnership> 
 /// as well; a `touch` that fails, a call the dispatch refused and any other
 /// status are unreadable with their cause.
 pub fn fetch(scripts: &Path, host: &str, item: &str, path: &str) -> Answer<String> {
-    match fetch_bytes(scripts, host, item, path, false) {
+    fetch_bounded(scripts, host, item, path, || Some(READ_BOUND))
+}
+
+fn fetch_bounded(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    path: &str,
+    remaining: impl Fn() -> Option<Duration>,
+) -> Answer<String> {
+    match fetch_bytes(scripts, host, item, path, false, remaining) {
         Answer::Live(bytes) => Answer::Live(String::from_utf8_lossy(&bytes).into_owned()),
         Answer::Gone => Answer::Gone,
         Answer::Unreadable { cause } => Answer::Unreadable { cause },
@@ -599,18 +609,24 @@ pub fn fetch(scripts: &Path, host: &str, item: &str, path: &str) -> Answer<Strin
 }
 
 fn fetch_bytes(
-    scripts: &Path,
+    _scripts: &Path,
     host: &str,
     item: &str,
     path: &str,
     window: bool,
+    remaining: impl Fn() -> Option<Duration>,
 ) -> Answer<Vec<u8>> {
+    let read = |args: &[&str]| {
+        let bound = remaining().ok_or_else(|| "read-deadline-passed".to_owned())?;
+        crate::provider::call(host, args, None, bound.min(READ_BOUND), TAG)
+            .map_err(|failure| failure.to_string())
+    };
     let args: &[&str] = if window {
         &["cat", "--item", item, "--session-rows", path]
     } else {
         &["cat", "--item", item, path]
     };
-    let out = match lane_host(scripts, host, args) {
+    let out = match read(args) {
         Ok(out) => out,
         Err(cause) => {
             return Answer::Unreadable {
@@ -620,7 +636,7 @@ fn fetch_bytes(
     };
     match out.status.code() {
         Some(0) => Answer::Live(out.stdout),
-        Some(2) => match lane_host(scripts, host, &["touch", "--item", item]) {
+        Some(2) => match read(&["touch", "--item", item]) {
             Ok(touched) if touched.status.success() => Answer::Gone,
             Ok(touched) => Answer::Unreadable {
                 cause: cause_of("touch", &touched),
@@ -699,6 +715,9 @@ pub(crate) fn worktree_head(
 /// Read the worktree's attached HEAD. A detached checkout supplies no
 /// branch, while an unread file keeps the path and provider refusal.
 /// Only callers that use origin's tracking ref ask to read it.
+/// `git symbolic-ref HEAD` and `git rev-parse --verify HEAD` provide these
+/// answers in a local checkout. The hosted provider exposes bounded `cat`
+/// reads and no general Git command, so resolve the recorded files here.
 pub(crate) fn worktree_head_evidence(
     scripts: &Path,
     host: &str,
@@ -706,7 +725,18 @@ pub(crate) fn worktree_head_evidence(
     root: &str,
     read_origin: bool,
 ) -> Result<Option<WorktreeHead>, String> {
-    let cat = |path: &str| match fetch(scripts, host, item, path) {
+    worktree_head_evidence_bounded(scripts, host, item, root, read_origin, || Some(READ_BOUND))
+}
+
+pub(crate) fn worktree_head_evidence_bounded(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    root: &str,
+    read_origin: bool,
+    remaining: impl Fn() -> Option<Duration>,
+) -> Result<Option<WorktreeHead>, String> {
+    let cat = |path: &str| match fetch_bounded(scripts, host, item, path, &remaining) {
         Answer::Live(text) => Ok(Some(text)),
         Answer::Gone => Ok(None),
         Answer::Unreadable { cause } => Err(format!("path={path} {cause}")),
@@ -3511,6 +3541,7 @@ pub(crate) fn session_rows_at(
         item,
         &file.to_string_lossy(),
         caps.session_rows,
+        || Some(READ_BOUND),
     ) {
         Answer::Live(bytes) if caps.session_rows => match SessionRows::from_window(bytes) {
             Some(rows) => Answer::Live(rows),

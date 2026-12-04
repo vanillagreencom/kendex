@@ -50,6 +50,10 @@
 //! Between full turns the body asks to run each second and reads the
 //! overseer box alone when its inbound or outbound byte size moved. Owner
 //! notes and overseer replies take effect on the next poll.
+//!
+//! A verified hosted publication ask is answered in its lane's box on the
+//! full turn that drains it. A failed reply leaves the watch's position so
+//! the next drain can retry, and the turn still announces ordinary mail.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -57,14 +61,21 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agent_runtime::intent::{EffectOp, Intent};
+use agent_runtime::journal::Env;
 use agent_runtime::protocol::Outcome;
+use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::mailbox::{BoxEvents, Cursor, Drain, Drained, Envelope, Mailbox, Refusal, Resolved};
+use crate::mailbox::{
+    BoxEvents, Cursor, Drain, Drained, Envelope, Mailbox, PUBLICATION_WAIT, PublicationRequest,
+    PublicationTransport, Receipts, Refusal, Resolved, publication_branch, publication_oid,
+};
+use crate::ops::admission::{holder_branch, shared_publication_evidence};
 use crate::ops::mail::MailCursor;
 use crate::schedule::Duty;
 use crate::settings::Settings;
 use crate::state::{self, FleetState, Lane, LaneStatus};
+use crate::verify::{Budget, Gh, segment};
 use crate::watch::ended;
 use crate::watch::hosted::Unread;
 use crate::watch::wake::{OVERSEER_TARGET, UNREAD_KIND};
@@ -153,10 +164,11 @@ pub fn overseer_dir(common_root: &Path) -> PathBuf {
 /// Register the mail duty on `runner` for the fleet state at `fleet`, with
 /// the mailbox program the fleet's reach names.
 pub fn register(runner: &mut Runner<'_>, fleet: &Path, settings: &Settings) -> Result<()> {
-    let duty = MailDuty::new(
+    let mut duty = MailDuty::new(
         Mailbox::new(crate::effects::fleet_reach(settings)?.mail_program),
         Config::of(settings, &Paths::of(fleet)?)?,
     );
+    duty.publication_gh = settings.reconcile_gh_cli.clone();
     register_duty(runner, duty);
     Ok(())
 }
@@ -170,6 +182,7 @@ pub fn register_duty(runner: &mut Runner<'_>, mut duty: MailDuty) {
 pub struct MailDuty {
     mailbox: Mailbox,
     config: Config,
+    publication_gh: PathBuf,
     /// The start of the last full turn; the next is due an interval after.
     last_full: Option<Instant>,
     /// The overseer box's inbound and outbound byte sizes at the last read.
@@ -222,6 +235,26 @@ impl Turn {
         });
     }
 
+    /// Keep ordinary mail and leave the lane's baseline eligible for another
+    /// drain when any technical reply failed to land.
+    fn route_publications(
+        &mut self,
+        item: &str,
+        envelopes: &mut Vec<Envelope>,
+        mut answer: impl FnMut(&Envelope) -> Result<bool>,
+    ) -> bool {
+        let mut retry = false;
+        envelopes.retain(|envelope| match answer(envelope) {
+            Ok(answered) => !answered,
+            Err(error) => {
+                retry = true;
+                self.refuse(item, format!("ask={} {error}", envelope.id()));
+                true
+            }
+        });
+        retry
+    }
+
     /// One read of a lane's box said, each envelope as its line with its
     /// payload, and the lane's cursor moved to the read's count.
     fn say_lane(&mut self, baseline: &Baseline, item: &str, read: &Read<'_>) {
@@ -235,7 +268,7 @@ impl Turn {
         }
         // A read shorter than what was drained moves no position: lowering
         // it would report the lines between again once the file reads whole.
-        if read.replaced || read.count >= read.prior {
+        if !read.publication_retry && (read.replaced || read.count >= read.prior) {
             self.set(
                 baseline,
                 LANE_MAIL,
@@ -258,6 +291,7 @@ struct Read<'a> {
     count: u64,
     first: &'a str,
     envelopes: &'a [Envelope],
+    publication_retry: bool,
 }
 
 /// Each physical line of text and options must render as payload so it
@@ -489,6 +523,7 @@ pub fn closing_mail(
             count: mail.count,
             first: &mail.first,
             envelopes: &mail.envelopes,
+            publication_retry: false,
         },
     );
     events.append(&mut turn.events);
@@ -547,6 +582,121 @@ fn readable(lane: &Lane) -> Result<Option<(Option<String>, Drain)>> {
             root: PathBuf::from(root),
         },
     )))
+}
+
+fn unread_publication(cause: impl Display) -> Error {
+    Error::Artifact {
+        key: "publication-read-unavailable",
+        cause: cause.to_string(),
+    }
+}
+
+/// Checkpoint publications recover an active round on a lane-owned ref. The
+/// publishing boundary checks the actual round ID and its bound head.
+fn publication_recovery(request: &PublicationRequest) -> bool {
+    let prefix = format!(
+        "refs/heads/recovery/{}-review-",
+        request.item.to_ascii_lowercase()
+    );
+    request
+        .reference
+        .strip_prefix(&prefix)
+        .and_then(|round| round.split_once('-'))
+        .is_some_and(|(time, nonce)| time.parse::<u128>().is_ok() && nonce.parse::<u32>().is_ok())
+}
+
+fn publication_destination(request: &PublicationRequest, attached_branch: &str) -> bool {
+    match &request.transport {
+        PublicationTransport::Branch => {
+            request.reference == format!("refs/heads/{attached_branch}")
+                || publication_recovery(request)
+        }
+        // Worktree binds this mode to the validated commit, its prepared
+        // base OID and resolved base ref before the evidence request.
+        PublicationTransport::PreparedBase { .. } => true,
+    }
+}
+
+fn publication_time_left(stamp: Option<&str>, wall: u64) -> Option<Duration> {
+    let asked = agent_runtime::clock::epoch_secs(stamp?)?;
+    if asked.saturating_sub(wall) > PUBLICATION_WAIT.as_secs() {
+        return None;
+    }
+    // A host slightly ahead of the controller may still be waiting.
+    // Treat that ask as age zero, with the sender's monotonic cutoff intact.
+    let age = Duration::from_secs(wall.saturating_sub(asked));
+    PUBLICATION_WAIT
+        .checked_sub(age)
+        .filter(|left| !left.is_zero())
+}
+
+fn publication_mailbox_matches(
+    publisher: &Lane,
+    drain: &Drain,
+    host: &str,
+    request: &PublicationRequest,
+) -> bool {
+    publisher.status == LaneStatus::Running
+        && !publisher.read_only
+        && publisher.mail_host() == Some(host)
+        && super::hosted::mail_root(publisher).is_ok_and(|root| Path::new(root) == drain.root)
+        && publisher
+            .repo
+            .as_deref()
+            .is_some_and(|repo| repo.eq_ignore_ascii_case(&request.repo))
+}
+
+fn pushed_holder_tip(
+    scripts: &Path,
+    gh: &Gh<'_>,
+    repo: &str,
+    lane: &Lane,
+    recorded_ref: &str,
+    remaining: impl Fn() -> Option<Duration>,
+) -> std::result::Result<Option<(String, String)>, String> {
+    let reference = if let Some(host) = lane.mail_host() {
+        let root = super::hosted::mail_root(lane)?;
+        let attached = super::hosted::worktree_head_evidence_bounded(
+            scripts, host, &lane.item, root, false, remaining,
+        )?
+        .ok_or_else(|| "holder worktree detached".to_owned())?;
+        format!("refs/heads/{}", attached.branch)
+    } else {
+        recorded_ref.to_owned()
+    };
+    let branch =
+        publication_branch(&reference).ok_or_else(|| "invalid holder branch".to_owned())?;
+    #[derive(Deserialize)]
+    struct Reference {
+        #[serde(rename = "ref")]
+        name: String,
+        object: Object,
+    }
+    #[derive(Deserialize)]
+    struct Object {
+        #[serde(rename = "type")]
+        kind: String,
+        sha: String,
+    }
+    // GitHub's list-matching endpoint returns an array of prefix matches.
+    // Only a successful read with no exact match proves absence. A 404 can
+    // also mean the credential could not read the repository.
+    // https://docs.github.com/en/rest/git/refs#list-matching-references
+    let path = format!("repos/{repo}/git/matching-refs/heads/{}", segment(branch));
+    let refs: Vec<Reference> = gh
+        .object("shared-publication-tip", &path)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("publication refs unavailable repo={repo} ref={reference}"))?;
+    let mut matching = refs.into_iter().filter(|row| row.name == reference);
+    match (matching.next(), matching.next()) {
+        (None, _) => Ok(None),
+        (Some(row), None) if row.object.kind == "commit" && publication_oid(&row.object.sha) => {
+            Ok(Some((reference, row.object.sha)))
+        }
+        _ => Err(format!(
+            "invalid publication ref repo={repo} ref={reference}"
+        )),
+    }
 }
 
 /// The fleet record's running lanes, read once per full turn.
@@ -611,6 +761,7 @@ impl MailDuty {
         MailDuty {
             mailbox,
             config,
+            publication_gh: PathBuf::from("gh"),
             last_full: None,
             box_sizes: None,
         }
@@ -923,21 +1074,165 @@ impl MailDuty {
                 .into_iter()
                 .map(|(lane, _, drained)| (lane.item.clone(), drained)),
         );
-        for (lane, drained, _) in &read {
+        for (lane, mut drained, host) in read {
             // The row read before this turn's read, and `prior` 0 for a
             // replaced box read from its start.
             let cursor = MailCursor::parse(tick.baseline.get(LANE_MAIL, &lane.item));
             let was_replaced = replaced_items.contains(lane.item.as_str());
-            let (prior, drained) = if was_replaced {
+            let prior = if was_replaced {
                 // Refused on the re-read: named above, nothing delivered.
-                let Some(whole) = reread.get(&lane.item) else {
+                let Some(whole) = reread.remove(&lane.item) else {
                     continue;
                 };
-                (0, whole)
+                drained = whole;
+                0
             } else {
-                (cursor.announced, drained)
+                cursor.announced
             };
-            self.lane_turn(tick, turn, &lane.item, prior, was_replaced, drained);
+            // A missed inbox read cannot settle which asks were answered.
+            let Cursor::Read(lane_read) = drained.receipts.cursor else {
+                continue;
+            };
+            let publication_retry = host.is_some_and(|host| {
+                turn.route_publications(&lane.item, &mut drained.envelopes, |envelope| {
+                    self.answer_publication(tick, &scripts, &lane, &host, envelope)
+                })
+            });
+            self.lane_turn(
+                tick,
+                turn,
+                &lane.item,
+                &Read {
+                    prior,
+                    replaced: was_replaced,
+                    count: drained.count,
+                    first: &drained.first,
+                    envelopes: &drained.envelopes,
+                    publication_retry,
+                },
+                &drained.receipts,
+                lane_read,
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the publication ask's one deadline bounds the whole same-pass response"
+    )]
+    fn answer_publication(
+        &self,
+        tick: &Tick,
+        scripts: &Path,
+        drain: &Drain,
+        host: &str,
+        envelope: &Envelope,
+    ) -> Result<bool> {
+        let Some(request) = PublicationRequest::of(&drain.item, envelope) else {
+            return Ok(false);
+        };
+        let wall = tick
+            .clock
+            .wall()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(unread_publication)?
+            .as_secs();
+        let Some(left) = publication_time_left(envelope.at.as_deref(), wall) else {
+            // No publisher is still waiting on an expired technical ask.
+            return Ok(true);
+        };
+        let deadline = tick.clock.now() + left;
+        let remaining = || {
+            let left = deadline.saturating_duration_since(tick.clock.now());
+            (!left.is_zero()).then_some(left)
+        };
+        if remaining().is_none() {
+            return Ok(true);
+        }
+        let gh = Gh::within(&self.publication_gh, Budget::until(tick.clock, deadline))
+            .tagged("mail")
+            .adding_env(vec![("GH_HOST".into(), "github.com".into())]);
+        let mut mailbox_verified = false;
+        let evidence = shared_publication_evidence(
+            &self.config.fleet,
+            &drain.item,
+            &Env::system()?,
+            |publisher, scoped| {
+                mailbox_verified = publication_mailbox_matches(publisher, drain, host, &request);
+                if !mailbox_verified {
+                    return Err(unread_publication("publisher-mailbox-mismatch"));
+                }
+                if scoped {
+                    self.verify_publication(scripts, host, publisher, &request, remaining)?;
+                }
+                Ok(())
+            },
+            |holder, reference| {
+                pushed_holder_tip(scripts, &gh, &request.repo, holder, reference, remaining)
+            },
+        );
+        // Sender registration is the authority for a bound negative answer.
+        if !mailbox_verified {
+            return match evidence {
+                Err(Error::Artifact {
+                    key: "publication-read-unavailable",
+                    ..
+                })
+                | Ok(None) => Ok(false),
+                Err(error) => Err(error),
+                Ok(Some(_)) => Err(unread_publication("publisher-mailbox-unverified")),
+            };
+        }
+        let evidence = match evidence {
+            Ok(Some(evidence)) => Ok(evidence),
+            Ok(None) => Err(unread_publication("publisher-record-unavailable")),
+            Err(error) => Err(error),
+        };
+        let Some(left) = remaining() else {
+            return Ok(true);
+        };
+        self.mailbox
+            .clone()
+            .bounded(left.min(crate::mailbox::BOUND))
+            .answer_shared_publication(
+                &self.config.common_root,
+                drain,
+                host,
+                envelope.id(),
+                request,
+                evidence,
+            )?;
+        Ok(true)
+    }
+
+    fn verify_publication(
+        &self,
+        scripts: &Path,
+        host: &str,
+        publisher: &Lane,
+        request: &PublicationRequest,
+        remaining: impl Fn() -> Option<Duration>,
+    ) -> Result<()> {
+        let root = super::hosted::mail_root(publisher).map_err(unread_publication)?;
+        let attached = super::hosted::worktree_head_evidence_bounded(
+            scripts,
+            host,
+            &publisher.item,
+            root,
+            false,
+            remaining,
+        )
+        .map_err(unread_publication)?
+        .ok_or_else(|| unread_publication("publisher-head-detached"))?;
+        if attached.head != request.head
+            || holder_branch(&self.config.fleet, &publisher.item)?
+                .is_some_and(|branch| branch != attached.branch)
+        {
+            return Err(unread_publication("publisher-head-mismatch"));
+        }
+        if !publication_destination(request, &attached.branch) {
+            return Err(unread_publication("publisher-ref-mismatch"));
         }
         Ok(())
     }
@@ -985,20 +1280,11 @@ impl MailDuty {
         tick: &Tick,
         turn: &mut Turn,
         item: &str,
-        prior: u64,
-        was_replaced: bool,
-        drained: &Drained,
+        read: &Read<'_>,
+        receipts: &Receipts,
+        lane_read: u64,
     ) {
-        let receipts = &drained.receipts;
         let stored = DirectiveRow::parse(tick.baseline.get(DIRECTIVE, item));
-        // `hold`: the whole item on a read that missed, since the drain
-        // dropped answered asks by a `to-lane.jsonl` it did not read; the
-        // directive lines alone while the lane's cursor reads behind the
-        // last `directive-read` reported.
-        let lane_read = match receipts.cursor {
-            Cursor::Missed => return,
-            Cursor::Read(n) => n,
-        };
         // The wake's slot: the lane's box past its own cursor.
         if receipts.count > lane_read {
             let newest = receipts
@@ -1033,17 +1319,7 @@ impl MailDuty {
         } else if lane_read < row.read_at {
             hold_directives = true;
         }
-        turn.say_lane(
-            tick.baseline,
-            item,
-            &Read {
-                prior,
-                replaced: was_replaced,
-                count: drained.count,
-                first: &drained.first,
-                envelopes: &drained.envelopes,
-            },
-        );
+        turn.say_lane(tick.baseline, item, read);
         if hold_directives {
             return;
         }
@@ -1206,6 +1482,112 @@ impl MailDuty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_replies_keep_ordinary_questions_visible_and_retry_failed_sends() {
+        let item = "KEN-1";
+        let ask = |id: &str, from: &str, text: String| Envelope {
+            id: Some(id.to_owned()),
+            kind: Some("ask".to_owned()),
+            from: Some(from.to_owned()),
+            text: Some(text),
+            ..Envelope::default()
+        };
+        let request = serde_json::json!({
+            "kind": "shared-publication",
+            "item": item,
+            "repo": "owner/repo",
+            "ref": "refs/heads/ken-1",
+            "head": "a".repeat(40),
+            "transport": {"kind": "branch"},
+        });
+        let mut ordinary_with_extra = request.clone();
+        ordinary_with_extra["question"] = "Proceed with this publication?".into();
+        for fails in [false, true] {
+            let baseline = Baseline::default();
+            let mut turn = Turn::default();
+            let mut envelopes = vec![
+                ask("ordinary-before", item, "Review the change?".to_owned()),
+                ask("technical", item, request.to_string()),
+                ask("other-sender", "KEN-2", request.to_string()),
+                ask("extra-field", item, ordinary_with_extra.to_string()),
+            ];
+            let mut attempted = Vec::new();
+            let publication_retry = turn.route_publications(item, &mut envelopes, |envelope| {
+                if PublicationRequest::of(item, envelope).is_none() {
+                    return Ok(false);
+                }
+                attempted.push(envelope.id().to_owned());
+                if fails {
+                    Err(unread_publication("fixture"))
+                } else {
+                    Ok(true)
+                }
+            });
+            turn.say_lane(
+                &baseline,
+                item,
+                &Read {
+                    prior: 0,
+                    replaced: false,
+                    count: 4,
+                    first: "ordinary-before",
+                    envelopes: &envelopes,
+                    publication_retry,
+                },
+            );
+            let questions: Vec<&str> = turn
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::LaneQuestion { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(attempted, ["technical"]);
+            assert!(questions.contains(&"ordinary-before"));
+            assert!(questions.contains(&"other-sender"));
+            assert!(questions.contains(&"extra-field"));
+            assert_eq!(questions.contains(&"technical"), fails);
+            assert_eq!(turn.refused.is_empty(), !fails);
+            assert_eq!(turn.changes.is_empty(), fails);
+        }
+    }
+
+    #[test]
+    fn prepared_publication_keeps_its_configured_base_ref() {
+        let mut request = serde_json::json!({
+            "kind": "shared-publication", "item": "KEN-1", "repo": "owner/repo",
+            "ref": "refs/heads/release", "head": "a".repeat(40),
+            "transport": {"kind": "prepared-base", "base": "b".repeat(40)},
+        });
+        assert!(publication_destination(
+            &serde_json::from_value(request.clone()).unwrap(),
+            "ken-1"
+        ));
+        request["transport"] = serde_json::json!({"kind": "branch"});
+        assert!(!publication_destination(
+            &serde_json::from_value(request).unwrap(),
+            "ken-1"
+        ));
+    }
+
+    #[test]
+    fn publication_evidence_budget_expires_with_the_publisher_wait() {
+        let now = 1_769_700_000;
+        let stamp = |at| agent_runtime::clock::iso_utc(at);
+        let limit = PUBLICATION_WAIT.as_secs();
+        for (at, remaining) in [
+            (Some(stamp(now)), Some(PUBLICATION_WAIT)),
+            (Some(stamp(now - limit + 1)), Some(Duration::from_secs(1))),
+            (Some(stamp(now - limit)), None),
+            (Some(stamp(now + 1)), Some(PUBLICATION_WAIT)),
+            (Some(stamp(now + limit + 1)), None),
+            (None, None),
+        ] {
+            assert_eq!(publication_time_left(at.as_deref(), now), remaining);
+        }
+    }
 
     /// The class table on real envelopes: each class and kind to its line,
     /// a stray answer to none, a class the rule does not define refused.

@@ -473,7 +473,11 @@ fn queued_line(item: &str, verdict: crate::error::Result<()>) -> String {
         for (field, value) in error
             .fields()
             .into_iter()
-            .filter(|(field, _)| field != "item")
+            // Fleet and hyprtrade read this heartbeat line. The complete
+            // overlap list is available in the operation refusal.
+            .filter(|(field, _)| {
+                field != "item" && !(key == "launch-overlap" && field == "overlaps")
+            })
         {
             let _ = write!(line, " {field}={}", value.escape_debug());
         }
