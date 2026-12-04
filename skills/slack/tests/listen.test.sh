@@ -188,49 +188,6 @@ assert_eq "$(jq -r --arg id "$REFUSED_ASK:issue" 'select(.t == "out" and .id == 
   "slack-api-failed|cant_update_message" "the relay journals Slack's edit refusal before sending the link reply"
 sk_lm "$ROOT" resolve --item overseer --id "$REFUSED_ASK" >/dev/null || exit 1
 
-# --- a delegated replacement keeps the issue link on its own Slack message ----
-declare_issue_presentation() { # ID QUESTION [PREDECESSOR]
-  jq -cn --arg root "$ROOT" --arg id "$1" --arg text "$2" --arg ref "${3:-}" \
-    '{route:{destination:"local", root:$root, ask:$id},
-      question:{id:$id, from:"overseer", text:$text}} + (if $ref == "" then {} else {ref:$ref} end)' >"$SK_TMP/issue-presentation" &&
-    sk_lm "$ROOT" present --item overseer --id "$1" --presenter "$1" --file "$SK_TMP/issue-presentation" >/dev/null
-}
-confirm_delegated_issue() { # PRESENTER EVENT_NUMBER URL
-  jq -cn --arg event "$(printf '%064d' "$2")" --arg text "[Ask issue]($3)" \
-    '{event:{id:$event,kind:"issue",text:$text}}' >"$SK_TMP/delegated-issue" &&
-    sk_lm "$ROOT" present --item overseer --id "$1" --presenter "$1" --file "$SK_TMP/delegated-issue" >/dev/null
-}
-DELEGATED="jarvis-$(printf '%064d' 1)"
-REPLACEMENT="jarvis-$(printf '%064d' 2)"
-declare_issue_presentation "$DELEGATED" 'First delegated question?' || exit 1
-sk_poll "$ROOT"
-DELEGATED_TS="$(sk_state '.messages.C001[] | select(.text | contains("First delegated question?")) | .ts')"
-declare_issue_presentation "$REPLACEMENT" 'Revised delegated question?' "$DELEGATED" || exit 1
-sk_poll "$ROOT"
-REPLACEMENT_TS="$(sk_state ".messages.C001[] | select(.thread_ts == \"$DELEGATED_TS\" and (.text | contains(\"Revised delegated question?\"))) | .ts")"
-[ -n "$REPLACEMENT_TS" ] || { bad "the replacement lands under its predecessor"; exit 1; }
-DELEGATED_URL=https://linear.app/fixture/issue/BRAD-3
-confirm_delegated_issue "$REPLACEMENT" 3 "$DELEGATED_URL" || exit 1
-sk_ctl /_test/calls-reset >/dev/null || exit 1
-sk_poll "$ROOT"
-assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.C001[] | select(.text | contains(\"$DELEGATED_URL\")) | [.ts, .text] | join(\"|\")")" \
-  "0|1|0|$REPLACEMENT_TS|<@U001> <@U002> Question from overseer:
-
-Revised delegated question?
-
-[Ask issue]($DELEGATED_URL)" "a delegated issue link edits the replacement message in place"
-
-# The fake applies the edit and cuts the response before the relay can confirm it.
-REBOUND_URL=https://linear.app/fixture/issue/BRAD-4
-sk_ctl /_test/fault "{\"method\":\"chat.update\",\"ts\":\"$REPLACEMENT_TS\",\"cut\":\"length\"}" >/dev/null || exit 1
-confirm_delegated_issue "$REPLACEMENT" 4 "$REBOUND_URL" || exit 1
-sk_ctl /_test/calls-reset >/dev/null || exit 1
-sk_poll "$ROOT"
-assert_eq "$RC|${ERR1%%=*}" "0|slack: slack-response-lost" "the relay recognizes an edit whose response was lost"
-sk_poll "$ROOT"
-assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.C001[] | select(.text | contains(\"$REBOUND_URL\")) | .ts")|$(asks C001 "$DELEGATED_URL")" \
-  "0|1|0|$REPLACEMENT_TS|0" "restart neither repeats an uncertain edit nor replies with a duplicate issue link"
-
 # --- a chat answer and a deadline default appear in the thread ------------------
 sk_lm "$ROOT" ask --item overseer --to owner --file "$(sk_text q2 'Merge now?')" --options yes,no --recommend no --effect none >"$SK_TMP/ask2.out"
 ASK2="$(sed 's/^id=//' "$SK_TMP/ask2.out")"
@@ -1278,6 +1235,119 @@ sk_poll "$OLDMAIL"
 assert_eq "$RC=$(answers "$OLDMAIL")" "0=$OLDMAIL_ASK text  $OLDMAIL_CH:$OLDMAIL_R keep" \
   "the reply lands once under its delivery id, with no sender, where the root's lane-mail refuses --sender"
 
+# --- a delegated replacement keeps the issue link on its own Slack message ----
+ISSUE_ROOT="$(sk_new_root issue-links)" || exit 1
+sk_bind "$ISSUE_ROOT"
+[ "$RC" -eq 0 ] || exit 1
+ISSUE_CH="$(sk_channel "$ISSUE_ROOT")"
+
+declare_issue_presentation() { # ID QUESTION [PREDECESSOR]
+  jq -cn --arg root "$ISSUE_ROOT" --arg id "$1" --arg text "$2" --arg ref "${3:-}" \
+    '{route:{destination:"local", root:$root, ask:$id},
+      question:{id:$id, from:"overseer", text:$text}} + (if $ref == "" then {} else {ref:$ref} end)' >"$SK_TMP/issue-presentation" &&
+    sk_lm "$ISSUE_ROOT" present --item overseer --id "$1" --presenter "$1" --file "$SK_TMP/issue-presentation" >/dev/null
+}
+confirm_delegated_issue() { # PRESENTER EVENT_NUMBER URL
+  jq -cn --arg event "$(printf '%064d' "$2")" --arg text "[Ask issue]($3)" \
+    '{event:{id:$event,kind:"issue",text:$text}}' >"$SK_TMP/delegated-issue" &&
+    sk_lm "$ISSUE_ROOT" present --item overseer --id "$1" --presenter "$1" --file "$SK_TMP/delegated-issue" >/dev/null
+}
+DELEGATED="jarvis-$(printf '%064d' 1)"
+REPLACEMENT="jarvis-$(printf '%064d' 2)"
+declare_issue_presentation "$DELEGATED" 'First delegated question?' || exit 1
+sk_poll "$ISSUE_ROOT"
+DELEGATED_TS="$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"First delegated question?\")) | .ts")"
+declare_issue_presentation "$REPLACEMENT" 'Revised delegated question?' "$DELEGATED" || exit 1
+sk_poll "$ISSUE_ROOT"
+REPLACEMENT_TS="$(sk_state ".messages.${ISSUE_CH}[] | select(.thread_ts == \"$DELEGATED_TS\" and (.text | contains(\"Revised delegated question?\"))) | .ts")"
+[ -n "$REPLACEMENT_TS" ] || { bad "the replacement lands under its predecessor"; exit 1; }
+DELEGATED_URL=https://linear.app/fixture/issue/BRAD-3
+confirm_delegated_issue "$REPLACEMENT" 3 "$DELEGATED_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$DELEGATED_URL\")) | [.ts, .text] | join(\"|\")")" \
+  "0|1|0|$REPLACEMENT_TS|<@U001> <@U002> Question from overseer:
+
+Revised delegated question?
+
+[Ask issue]($DELEGATED_URL)" "a delegated issue link edits the replacement message in place"
+
+# The fake applies the edit and cuts the response before the relay can confirm it.
+REBOUND_URL=https://linear.app/fixture/issue/BRAD-4
+sk_ctl /_test/fault "{\"method\":\"chat.update\",\"ts\":\"$REPLACEMENT_TS\",\"cut\":\"length\"}" >/dev/null || exit 1
+confirm_delegated_issue "$REPLACEMENT" 4 "$REBOUND_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|${ERR1%%=*}" "0|slack: slack-response-lost" "the relay recognizes an edit whose response was lost"
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$REBOUND_URL\")) | .ts")|$(asks "$ISSUE_CH" "$DELEGATED_URL")" \
+  "0|1|0|$REPLACEMENT_TS|0" "restart neither repeats an uncertain edit nor replies with a duplicate issue link"
+
+# A channel-level fallback can age out while its original presentation is retained.
+DELETED_ASK="$(sk_lm "$ISSUE_ROOT" ask --item overseer --to owner --reserved --wait 900 \
+  --file "$(sk_text deleted-ask 'Keep the old plan?')" --options keep,drop)" || exit 1
+DELETED_ASK="${DELETED_ASK#id=}"
+sk_poll "$ISSUE_ROOT"
+DELETED_TS="$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"Keep the old plan?\")) | .ts")"
+[ -n "$DELETED_TS" ] || exit 1
+sk_ctl /_test/delete "{\"channel\":\"$ISSUE_CH\",\"ts\":\"$DELETED_TS\"}" >/dev/null || exit 1
+DELETED_URL=https://linear.app/fixture/issue/BRAD-5
+confirm_ask_issue "$ISSUE_ROOT" "$DELETED_ASK" "$DELETED_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$DELETED_URL\")) | (.thread_ts // \"channel\")")" \
+  "0|1|1|channel" "a deleted ask falls back to one issue link in the channel"
+PYTHONPATH="${SK_BIN%/*}/lib" python3 -c 'import pathlib, sys, time; from store import compact; compact(pathlib.Path(sys.argv[1]), time.time() + 86400)' \
+  "$ISSUE_ROOT" || exit 1
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(asks "$ISSUE_CH" "$DELETED_URL")" \
+  "0|1|1|1" "compaction keeps the fallback receipt with its retained ask"
+sk_lm "$ISSUE_ROOT" resolve --item overseer --id "$DELETED_ASK" >/dev/null || exit 1
+
+# A temporary permalink failure waits. A definite deletion leaves an editable ask.
+REF_TS="$(sk_inject "$ISSUE_CH" U001 'Start from this conversation.')" || exit 1
+sk_poll "$ISSUE_ROOT"
+REF_ID="$(jq -er --arg delivery "$ISSUE_CH:$REF_TS" 'select(.delivery_id == $delivery) | .id' "$(sk_box "$ISSUE_ROOT")/to-lane.jsonl")" || exit 1
+REF_ASK="$(sk_lm "$ISSUE_ROOT" ask --item overseer --to owner --ref "$REF_ID" --reserved --wait 900 \
+  --file "$(sk_text referenced-ask 'Continue the old plan?')" --options continue,drop)" || exit 1
+REF_ASK="${REF_ASK#id=}"
+sk_poll "$ISSUE_ROOT"
+REF_ASK_TS="$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"Continue the old plan?\")) | .ts")"
+[ -n "$REF_ASK_TS" ] || exit 1
+REF_URL=https://linear.app/fixture/issue/BRAD-6
+confirm_ask_issue "$ISSUE_ROOT" "$REF_ASK" "$REF_URL" || exit 1
+sk_ctl /_test/fault '{"method":"chat.getPermalink","error":"service_unavailable"}' >/dev/null || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ISSUE_ROOT"
+assert_eq "${ERR1%%=*}|$(calls_of chat.update)|$(calls_of chat.postMessage)" \
+  "slack: slack-api-failed|0|0" "a transient reference read failure defers the edit and sends no reply"
+sk_ctl /_test/delete "{\"channel\":\"$ISSUE_CH\",\"ts\":\"$REF_TS\"}" >/dev/null || exit 1
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$REF_URL\")) | [.ts, (.text | contains(\"Referenced conversation\"))] | join(\"|\")")" \
+  "0|1|0|$REF_ASK_TS|false" "a deleted reference does not prevent editing the surviving ask without a reply"
+sk_lm "$ISSUE_ROOT" resolve --item overseer --id "$REF_ASK" >/dev/null || exit 1
+
+# The reserved ask's replacement is a full overdue question when its first thread is gone.
+OVERDUE_ASK="$(sk_lm "$ISSUE_ROOT" ask --item overseer --to owner --reserved --wait 900 \
+  --file "$(sk_text overdue-issue-ask 'Approve the overdue plan?')" --options approve,drop)" || exit 1
+OVERDUE_ASK="${OVERDUE_ASK#id=}"
+sk_poll "$ISSUE_ROOT"
+OVERDUE_FIRST="$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"Approve the overdue plan?\")) | .ts")"
+[ -n "$OVERDUE_FIRST" ] || exit 1
+sk_ctl /_test/delete "{\"channel\":\"$ISSUE_CH\",\"ts\":\"$OVERDUE_FIRST\"}" >/dev/null || exit 1
+ISSUE_BOX="$(sk_box "$ISSUE_ROOT")/to-overseer.jsonl"
+jq -c --arg id "$OVERDUE_ASK" 'if .id == $id then .deadline = "2000-01-01T00:00:00Z" else . end' "$ISSUE_BOX" >"$SK_TMP/issue-overdue.jsonl" &&
+  mv -- "$SK_TMP/issue-overdue.jsonl" "$ISSUE_BOX" || exit 1
+sk_poll "$ISSUE_ROOT"
+OVERDUE_TS="$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"Approve the overdue plan?\")) | .ts")"
+[ -n "$OVERDUE_TS" ] && [ "$OVERDUE_TS" != "$OVERDUE_FIRST" ] || exit 1
+OVERDUE_URL=https://linear.app/fixture/issue/BRAD-7
+confirm_ask_issue "$ISSUE_ROOT" "$OVERDUE_ASK" "$OVERDUE_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$OVERDUE_URL\")) | [.ts, (.text | split(\"\\n\")[0])] | join(\"|\")")" \
+  "0|1|0|$OVERDUE_TS|<@U001> <@U002> Overdue, no default. Question from overseer:" "an issue edit preserves the surviving overdue question's header"
+
 # --- controls, one mutant per rule ------------------------------------------------------------
 sk_mutant answer-origin relay.py 'envelope\.get\("re"\) in slack_answered' 'envelope.get("re") in slack_answered and False'
 ORIGIN_CONTROL="$(sk_new_root origin-control)"
@@ -1555,7 +1625,7 @@ assert_eq "$(text_of "$ZETA" "$ZETA_CH:$MK2")" "typed <" "control: &amp; unescap
 sk_bin_reset
 
 sk_mutant text-check relay.py \
-  '(text, body_arg = outbound\(self\.path, text, file_comment=bool\(attach\)\)\n            )secret_check\(text\.encode\(\), f"id=\{env_id\}"\)' \
+  '(text, body_arg = outbound\(self\.path, text, file_comment=bool\(attach\)\)\n[ \t]+)secret_check\(text\.encode\(\), f"id=\{env_id\}"\)' \
   '\1secret_check(b"", f"id={env_id}")'
 sk_lm "$ZETA" notice --item overseer --to owner --file "$(sk_text s2 'leak xoxb-0123456789-abcdefghij')" >/dev/null
 sk_poll "$ZETA"

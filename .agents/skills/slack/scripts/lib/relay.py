@@ -221,6 +221,7 @@ TRIGGER = re.compile(r"[0-9A-Za-z._-]{1,255}")
 # The orch watch's report notice names no directive: an ordinary notice.
 COMMAND_KEY = "command:"
 OVERDUE_HISTORY_UNKNOWN = "overdue-history-unknown"
+OVERDUE_ASK_TITLE = "Overdue, no default. Question from "
 # A forwarded owner directive: a satellite Jarvis's `jarvis-session forward`
 # sends the request under this delivery key, its text ending in one
 # provenance line of these fields in this order. The relay reads this shape,
@@ -1819,21 +1820,30 @@ class RootRelay:
             self._out(dict(envelope, id=overdue_id(str(envelope["id"]))), "overdue", "resolved", thread=ts)
         return True
 
-    def ask_header(self, envelope: Dict) -> str:
+    def ask_header(self, envelope: Dict, *, overdue: bool = False) -> str:
         label = "Task" if envelope.get("ask_type") == "task" else "Question"
-        return f"{mention(self.binding)} {label} from {envelope.get('from', 'overseer')}:"
+        title = OVERDUE_ASK_TITLE if overdue else f"{label} from "
+        return f"{mention(self.binding)} {title}{envelope.get('from', 'overseer')}:"
 
-    def ask_post_content(self, envelope: Dict, issue_link: Optional[str] = None) -> Tuple[List[Union[str, Verbatim]], str, str]:
-        header = self.ask_header(envelope)
+    def ask_post_content(
+        self, envelope: Dict, issue_link: Optional[str] = None, *, overdue: bool = False,
+    ) -> Tuple[List[Union[str, Verbatim]], str, str]:
+        header = self.ask_header(envelope, overdue=overdue)
         pieces = self.ask_pieces(envelope, header, issue_link)
         ref = envelope.get("ref")
-        thread_ts = self.state.post_thread(str(ref)) if ref else None
+        thread_ts = self.state.post_thread(str(ref)) if ref and not overdue else None
         conversation_link = ""
         if thread_ts is not None:
-            permalink = self.api.get("chat.getPermalink", channel=self.channel, message_ts=thread_ts)["permalink"]
-            # The ask needs its own thread so an owner reply answers this ask.
-            conversation_link = f"\n\n[Referenced conversation]({permalink})"
-            pieces.append(conversation_link)
+            try:
+                permalink = self.api.get("chat.getPermalink", channel=self.channel, message_ts=thread_ts)["permalink"]
+            except Refusal as err:
+                # A deleted reference must not keep the issue off an existing ask.
+                if issue_link is None or err.key != "slack-api-failed" or err.error != "message_not_found":
+                    raise
+            else:
+                # The ask needs its own thread so an owner reply answers this ask.
+                conversation_link = f"\n\n[Referenced conversation]({permalink})"
+                pieces.append(conversation_link)
         return pieces, header, conversation_link
 
     def post_ask_issue(self, followup: Dict, question: Dict) -> None:
@@ -1841,8 +1851,11 @@ class RootRelay:
         thread = self.state.threads[self.state.by_envelope[ref]]
         post = thread.presentations.get(ref, thread)
         link = followup["text"]
+        excerpt = (thread.parent or {}).get("excerpt", "")
+        overdue = (question.get("reserved") is True and post is thread
+                   and re.sub(r"^(?:<@[^>]+> )*", "", excerpt).startswith(OVERDUE_ASK_TITLE))
         try:
-            pieces, header, conversation_link = self.ask_post_content(question, link)
+            pieces, header, conversation_link = self.ask_post_content(question, link, overdue=overdue)
         except Refusal as err:
             self.post_refused(err, followup, "notice", read=True)
             return
@@ -1866,7 +1879,7 @@ class RootRelay:
                     return
                 if err.error not in ("request_timeout", "service_unavailable", "ratelimited"):
                     self._out(followup, "notice", "retry", reason=err.key, error=err.error)
-                    self.post_notice(followup)
+                    self.post_notice(followup, receipt_thread=thread.ts)
                     return
             self.post_refused(err, followup, "notice")
             return
@@ -1939,8 +1952,7 @@ class RootRelay:
             if self._send(reminder, "overdue", text, thread_ts) is not None:
                 self._out(reminder, "overdue", "resolved", thread=thread_ts)
             return
-        header = f"{mention(self.binding)} Overdue, no default"
-        header = f"{header}. Question from {envelope.get('from', 'overseer')}:"
+        header = self.ask_header(envelope, overdue=True)
         # A new thread may be the owner's first sight of the question, so it
         # gets the full presentation when it fits.
         binding = self.state.threads.get(self.state.by_envelope.get(ask_id, ""))
@@ -1960,7 +1972,7 @@ class RootRelay:
             self.confirm_presentation(envelope)
         self._out(reminder, "overdue", "resolved", thread=landed)
 
-    def post_notice(self, envelope: Dict, record: Optional[Dict] = None) -> None:
+    def post_notice(self, envelope: Dict, record: Optional[Dict] = None, *, receipt_thread: Optional[str] = None) -> None:
         """A notice, in its reference's thread when it has one. A forwarded
         directive's root is posted first: a root Slack refused leaves both for
         the next poll, and one refused before sending or whose response was
@@ -1988,9 +2000,11 @@ class RootRelay:
         if attach:
             self._out(envelope, "notice", "file", file=landed)
         else:
-            fields = {} if thread_ts else {"parent": self.parent_of(
+            # An issue link receipt follows the retained ask through compaction.
+            bound = receipt_thread or thread_ts
+            fields = {} if bound else {"parent": self.parent_of(
                 {"ts": landed, "text": envelope.get("text", "")}, "bot", str(envelope["id"]))}
-            self._out(envelope, "notice", "resolved", thread=thread_ts or landed, **fields)
+            self._out(envelope, "notice", "resolved", thread=bound or landed, **fields)
 
     def post_root(self, directive: Dict) -> bool:
         """Post a forwarded directive's root top-level and journal it under
