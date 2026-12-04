@@ -143,6 +143,7 @@ candidate=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --record-attempt) [[ $# -ge 2 && -z "$receipt" ]] || exit 2; receipt="$2"; shift 2 ;;
+    --set-upstream) shift ;;
     --publish-candidate)
       [[ $# -ge 3 && -z "$candidate" ]] || exit 2
       [[ "$2" == "$(git -C "$wt" rev-parse HEAD)" && "$3" == "$(git -C "$wt" rev-parse origin/main)" ]] || exit 2
@@ -315,12 +316,21 @@ TOML
 # Bind the arguments from the conflict command and request in the workflow.
 # The needle omits the last flag so the row still executes if that flag drops.
 CONFLICT_COMMAND='orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack'
-for worker in red green; do
-  if [[ "$worker" == green ]]; then touch "$CONFLICT_WT/tmp/worker-clean"; fi
+for worker in before-red red green; do
+  if [[ "$worker" == red ]]; then
+    rm -- "$CONFLICT_WT/tmp/worker-clean"
+  else
+    touch "$CONFLICT_WT/tmp/worker-clean"
+  fi
   run_rc=0
   CONFLICT_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$CONFLICT_WT" main -)" || run_rc=$?
   CONFLICT_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$CONFLICT_OUT")"
   CONFLICT_RECORD="$(live "$RESTACK_DOC" "$RECORD" "$CONFLICT_WT" main "$CONFLICT_DIR")" || fixture_failed conflict-record
+  if [[ "$worker" == before-red ]]; then
+    assert_eq "$run_rc" 0 'the candidate has an earlier passing worker run'
+    assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=pending' 'the earlier run leaves CI pending'
+    continue
+  fi
   ordinary="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CONFLICT_WT" main -)" || fixture_failed conflict-ordinary
   ordinary_dir="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$ordinary")"
   ordinary_record="$(live "$RESTACK_DOC" "$RECORD" "$CONFLICT_WT" main "$ordinary_dir")" || fixture_failed conflict-ordinary-record
@@ -334,11 +344,20 @@ for worker in red green; do
   pinned_rc=0
   PINNED_OUT="$(RESTACK_HEAD_PIN="$CI_HEAD" RESTACK_BASE_PIN="$CI_BASE" op_live "$RESTACK_DOC" restack-conflict-push "$CONFLICT_WT" "$CONFLICT_DIR")" || pinned_rc=$?
   if [[ "$worker" == red ]]; then
+    assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=FAILING' 'the later worker failure supersedes the earlier pass on the same candidate'
     ordinary_rc=0
     ordinary_push="$(op_live "$RESTACK_DOC" restack-push "$CONFLICT_WT" -)" || ordinary_rc=$?
     assert_eq "$run_rc $pinned_rc $ordinary_rc $(jq -r '.refusal.key' <<<"$PINNED_OUT") $(jq -r '.refusal.key' <<<"$ordinary_push")" \
       '1 1 1 restack-conflict-validation restack-conflict-validation' 'the failed worker run blocks both candidate publication and ordinary resubmission'
-    assert_eq "$([[ -e "$CONFLICT_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'neither refused branch request reaches transport'
+    # review-cycle.md's ordinary handoff uses a checkpoint with no round.
+    checkpoint_rc=0
+    checkpoint_push="$(jq -cn --arg worktree "$CONFLICT_WT" \
+      '{op:"record-push",mode:"checkpoint",worktree:$worktree,args:["--set-upstream"]}')" || fixture_failed conflict-checkpoint-request
+    checkpoint_out="$(cd "$CONFLICT_WT" && WORKTREE_CLI="$NETWORK_PUSH" "$RUNTIME" \
+      op --item KEN-1 --request-json "$checkpoint_push")" || checkpoint_rc=$?
+    assert_eq "$checkpoint_rc $(jq -r '.refusal.key' <<<"$checkpoint_out")" \
+      '1 restack-conflict-validation' 'the ordinary handoff checkpoint also blocks the failed worker run'
+    assert_eq "$([[ -e "$CONFLICT_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'the refused requests never reach transport'
   else
     assert_eq "$run_rc $pinned_rc" '0 0' 'the worker pass permits candidate publication'
     assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=pending' 'worker execution leaves required CI pending'

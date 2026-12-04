@@ -1143,10 +1143,8 @@ fn settle(
         && branch_docs.docs_only
         && branch_docs.fallback.is_none()
         && (settings.validate.selection_cmd.is_some() || text_cmd(&settings.validate).is_some());
-    if docs_mode {
-        if !req.restack_conflict {
-            class = read("", &mut log)?;
-        }
+    if docs_mode && !req.restack_conflict {
+        class = read("", &mut log)?;
         class_base.clear();
         base_sha.clear();
     }
@@ -1222,7 +1220,6 @@ fn settle(
     }
     if docs_mode {
         mode = ValidateMode::Docs;
-        base_sha.clear();
     }
     let mut cmd = match mode {
         ValidateMode::Full => settings
@@ -1313,7 +1310,7 @@ fn settle(
                 worktree,
                 &class,
                 &paths_file,
-                "",
+                &base_sha,
                 ValidateMode::Docs,
                 ci_env("", ""),
                 &mut log,
@@ -1321,8 +1318,6 @@ fn settle(
         } else {
             Preview::default()
         };
-        class_base.clear();
-        base_sha.clear();
         ci_fallback = None;
     }
     Ok(Settled {

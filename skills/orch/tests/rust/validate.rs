@@ -4766,6 +4766,60 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
 }
 
 #[test]
+fn conflict_docs_selection_keeps_the_guarded_base_in_preview_and_execution() {
+    let w = World::new();
+    let original = w.commit_files(&[("note.md", "original\n")]);
+    git(
+        &w.worktree,
+        &["update-ref", "refs/remotes/origin/main", &original],
+    );
+    let base = w.restack_onto(
+        &original,
+        &[("note.md", "upstream\n")],
+        &[("note.md", "original\n"), ("resolution.md", "note\n")],
+    );
+    let selector = r#"
+        if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+            printf 'executed-base=%s\n' "$DEV_VALIDATE_BASE"
+            cat "$DEV_VALIDATE_PATHS"
+        else
+            printf '%s' "$DEV_VALIDATE_BASE" > tmp/docs-preview-base
+            echo selection=subset
+        fi
+    "#;
+    for (conflict, expected_base) in [(false, ""), (true, base.as_str())] {
+        let mut args = vec![];
+        if conflict {
+            args.extend([
+                "--validate-mode",
+                "ci",
+                "--base",
+                &base,
+                "--restack",
+                "--restack-conflict",
+            ]);
+        }
+        let out = w.local(&args, &[("DEV_VALIDATE_SELECTION_CMD", selector)]);
+        assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+        let dir = directory(&out);
+        let record = read_record(&w, &dir);
+        assert_eq!(field(&record, "validate-mode"), "docs");
+        assert_eq!(field(&record, "verdict"), "pass");
+        assert_eq!(
+            fs::read_to_string(w.worktree.join("tmp/docs-preview-base")).unwrap(),
+            expected_base
+        );
+        let log = run_file(&dir, "log");
+        assert_eq!(
+            log.lines()
+                .find_map(|line| line.strip_prefix("executed-base=")),
+            Some(expected_base)
+        );
+        assert_eq!(log.lines().any(|line| line == "note.md"), conflict);
+    }
+}
+
+#[test]
 fn conflict_restacks_use_local_validation_when_no_worker_selection_can_run() {
     let local_check = "test -f source.rs && printf 'validate: lanes=local-check selection=all\n'";
     for (context, range, mode, fallback) in [
