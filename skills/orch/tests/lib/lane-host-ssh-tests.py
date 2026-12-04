@@ -3690,7 +3690,7 @@ exit 9
         original = self.script.read_text()
         for control in (False, True):
             if control:
-                guarded = 'stop_lane(row, args.item, path, "close", "close-stop-failed")'
+                guarded = 'stop_lane(row, args.item, "close-stop-failed")'
                 self.assertEqual(original.count(guarded), 1)
                 self.script.write_text(original.replace(guarded, "try:\n            " + guarded
                                                         + "\n        except SystemExit:\n            pass"))
@@ -3713,7 +3713,7 @@ exit 9
                 case.setUp()
                 if control:
                     original = case.script.read_text()
-                    stop = '        stop_lane(row, args.item, path, "close", "close-stop-failed")\n'
+                    stop = '        stop_lane(row, args.item, "close-stop-failed")\n'
                     self.assertEqual(original.count(stop), 1)
                     case.script.write_text(original.replace(stop, ""))
                 lane = case.launch_lane()
@@ -3727,46 +3727,57 @@ exit 9
                 self.assertEqual(lane.poll() is None, control)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the job's start is read in procfs")
-    def test_stop_ends_the_worktrees_validation_runs_through_the_clone_runtime(self):
-        # A validation run leads a group of its own, which the lane's group
-        # stop does not reach: the clone's runtime stops it first, as it does
-        # a local lane's at its close. The planted run names a job this row
-        # started in a group of its own.
-        self.assertEqual(self.create().returncode, 0)
-        run = Path(self.row["clone"] + "-worktree") / "tmp/dev-validate-planted"
-        run.mkdir(parents=True)
-        (run / "start").write_text("start=1\n")
-        for control in (True, False):
-            job = subprocess.Popen(["sleep", "600"], process_group=0)
-            self.addCleanup(job.wait, 5)
-            self.addCleanup(lambda job=job: job.poll() is None and job.kill())
-            start = json.loads(subprocess.run([str(self.agent_runtime_binary()), "process", "identity", str(job.pid)],
-                                              check=True, capture_output=True).stdout)["result"]["start"]
-            (run / "command").write_text(json.dumps({"pid": job.pid, "start": start}))
-            (run / "stop").unlink(missing_ok=True)
-            original = self.script.read_text()
-            step = 'ORCH_STATE_DIR="$2/tmp" exec "$1$3" validate entry --stop --worktree "$2"'
-            self.assertEqual(original.count(step), 1)
-            if control:
-                self.script.write_text(original.replace(step, "exit 0"))
-            stopped = self.call("stop", "--item", "TEST-1", "--harness", "claude")
-            self.script.write_text(original)
-            self.assertEqual((stopped.returncode, stopped.stdout), (0, b"stopped item=TEST-1 processes=0\n"), stopped.stderr)
-            try:
-                job.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
-            self.assertEqual(job.poll() is None, control)
-        self.assertEqual((run / "stop").read_text(), "stop-requested\n")
-        job = subprocess.Popen(["sleep", "600"], process_group=0)
-        self.addCleanup(job.wait, 5)
-        self.addCleanup(lambda job=job: job.poll() is None and job.kill())
-        (run / "command").write_text(json.dumps({"pid": job.pid}))
-        (run / "stop").unlink()
-        refused = self.call("stop", "--item", "TEST-1", "--harness", "claude")
-        self.assertEqual((refused.returncode, refused.stdout, job.poll(),
-                          b"lane-host-ssh: stop-validations-failed item=TEST-1" in refused.stderr),
-                         (1, b"", None, True), refused.stderr)
+    def test_worktree_validation_runs_end_only_at_close(self):
+        cases = (
+            ("stop", ("--harness", "codex"), None, True, False),
+            ("close", (), None, True, True),
+            ("close", (), b"close-validations-failed", False, False),
+        )
+        for verb, options, refusal, lane_ends, tree_removed in cases:
+            with self.subTest(verb=verb, refusal=refusal), ExitStack() as fixture:
+                case = type(self)()
+                fixture.callback(case.doCleanups)
+                case.setUp()
+                lane = case.launch_lane()
+                clone = Path(case.row["clone"])
+                worktree = Path(case.row["clone"] + "-worktree")
+                run = worktree / "tmp/dev-validate-planted"
+                run.mkdir(parents=True)
+                (run / "start").write_text("start=1\n")
+                # Detached validation uses its own group, separate from the harness.
+                job = subprocess.Popen(["sleep", "600"], process_group=0)
+                case.addCleanup(job.wait, 5)
+                case.addCleanup(lambda: job.poll() is None and job.kill())
+                command = {"pid": job.pid}
+                if refusal is None:
+                    identity = subprocess.run([str(case.agent_runtime_binary()), "process", "identity", str(job.pid)],
+                                              check=True, capture_output=True)
+                    command["start"] = json.loads(identity.stdout)["result"]["start"]
+                (run / "command").write_text(json.dumps(command))
+
+                answer = case.call(verb, "--item", "TEST-1", *options)
+                self.assertEqual(answer.returncode, 0 if refusal is None else 1, answer.stderr)
+                if lane_ends:
+                    self.assertEqual(lane.wait(timeout=5), 0)
+                else:
+                    self.assertIsNone(lane.poll())
+                self.assertEqual(worktree.exists(), not tree_removed)
+                self.assertEqual((clone / ".git/lane-host-item").exists(), not tree_removed)
+                self.assertEqual((clone / ".git/lane-host-pid").exists(), not tree_removed)
+                if tree_removed:
+                    job.wait(timeout=5)
+                    archive = Path(answer.stdout.decode().strip().removeprefix("kept="))
+                    with tarfile.open(archive) as saved:
+                        member = str(run / "stop").lstrip("/")
+                        self.assertEqual(saved.extractfile(member).read(), b"stop-requested\n")
+                else:
+                    self.assertIsNone(job.poll())
+                    if refusal is None:
+                        self.assertEqual(answer.stdout, b"stopped item=TEST-1 processes=1\n")
+                        self.assertFalse((run / "stop").exists())
+                    else:
+                        self.assertEqual(answer.stdout, b"")
+                        self.assertEqual(recorded_cause(answer.stderr).split()[1:2], [refusal], answer.stderr)
 
     def test_close_preserves_and_restores_only_traced_render_drift(self):
         self.assertEqual(self.create().returncode, 0)
