@@ -28,6 +28,7 @@ import unittest
 from unittest import mock
 
 PACKAGE = Path(__file__).resolve().parents[2]
+WORKER_TOKEN = "worker-token-fixture"
 
 
 class WorkerNetworkTests(unittest.TestCase):
@@ -439,7 +440,7 @@ class SshHostTests(unittest.TestCase):
         self._source_ready = False
         self._provider_support = set()
         self.bin = self.root / "bin"
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("LANE_HOST_", "SSH_TEST_", "WORKTREE_", "BOT_", "KENDEX_")) and k != "ORCH_ARCHIVE_ROOT"}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("LANE_HOST_", "SSH_TEST_", "WORKTREE_", "BOT_", "KENDEX_", "LINEAR_")) and k != "ORCH_ARCHIVE_ROOT"}
         self.env.update(REAL_GIT=shutil.which("git"), REAL_CHMOD=shutil.which("chmod"),
                         REAL_PYTHON=sys.executable, SSH_TEST_SOURCE=str(self._source),
                         SSH_TEST_LOG=str(self.root / "calls"), ORCH_ARCHIVE_ROOT=str(self.root / "fleet/archive"),
@@ -459,7 +460,14 @@ class SshHostTests(unittest.TestCase):
                         clone=str(self.root / "remote clone's"), account=str(self.root / "remote account's"))
         self.inventory = self.root / "inventory.json"
         self.inventory.write_text(json.dumps([self.row]))
-        self.env.update(LANE_HOST_SSH_INVENTORY=str(self.inventory), LANE_HOST_SSH_SOURCE=str(self._source))
+        self.controller = self.root / "controller-source"
+        self.controller.mkdir()
+        (self.controller / ".env.local").symlink_to(self._source / ".env.local")
+        self.publication = self.controller / "worker.env"
+        self.publication.write_text(f"LINEAR_WORKER_APP_TOKEN={WORKER_TOKEN}\n")
+        self.controller_settings = self.controller / "kendex.settings.toml"
+        self.controller_settings.write_text('[env]\nKENDEX_ENV_FILE = "worker.env"\n')
+        self.env.update(LANE_HOST_SSH_INVENTORY=str(self.inventory), LANE_HOST_SSH_SOURCE=str(self.controller))
 
     def prepare_transport(self):
         self.bin.mkdir()
@@ -498,6 +506,9 @@ if [[ "${SSH_TEST_REQUEST_TTY:-}" == force && "$tty_off" == false ]]; then
 fi
 if [[ -n "${SSH_TEST_REMOTE_BIN:-}" ]]; then
   export PATH="$SSH_TEST_REMOTE_BIN:$PATH"
+fi
+if [[ -n "${SSH_TEST_REMOTE_KENDEX_ENV_FILE:-}" ]]; then
+  export KENDEX_ENV_FILE="$SSH_TEST_REMOTE_KENDEX_ENV_FILE"
 fi
 exec bash -c "${!#}"
 ''')
@@ -749,6 +760,9 @@ exec git "$@"
         return self.call("create", "--item", "TEST-1", "--repo", "owner/repo", "--harness", harness,
                          "--account", str(self.account), *args, **env)
 
+    def expected_private_file(self):
+        return (self.source / ".env.local").read_bytes() + f"LINEAR_APP_TOKEN='{WORKER_TOKEN}'\n".encode()
+
     def seed_source(self, relative, text):
         """Track one more render in the fixture origin, before any clone of it."""
         path = self.source / relative
@@ -905,7 +919,7 @@ sys.exit(subprocess.run([os.environ["SSH_TEST_BASH"], "-c", words[-1]], env=chil
         first = self.create()
         self.assertEqual(first.returncode, 0, first.stderr)
         clone = Path(self.row["clone"])
-        self.assertEqual((clone / ".env.local").read_bytes(), (self.source / ".env.local").read_bytes())
+        self.assertEqual((clone / ".env.local").read_bytes(), self.expected_private_file())
         self.assertFalse((clone / ".cache/linear").exists())
         self.assertFalse((clone / ".cache/kendex/lock-local.json").exists())
         calls = (self.root / "calls").read_text()
@@ -940,6 +954,234 @@ sys.exit(subprocess.run([os.environ["SSH_TEST_BASH"], "-c", words[-1]], env=chil
         verbs = {line.split()[1] for line in (self.root / "calls").read_text().splitlines()
                  if line.startswith("kendex ")}
         self.assertEqual(verbs & {"refresh", "update-pi"}, set())
+
+    def test_static_worker_linear_credentials(self):
+        """Follow a controller-side secret read through fresh setup and reuse."""
+        self.real_worktree_source("")
+        self.copy_tree(PACKAGE.parent / "linear", self.source / ".agents/skills/linear")
+        self.copy_tree(PACKAGE.parent / "github", self.source / ".agents/skills/github", dirs_exist_ok=True)
+        self.git(self.source, "add", "--", ".agents")
+        self.seed_source(".gitignore", (self.source / ".gitignore").read_text() + "controller.env\n")
+        settings = (self.source / "kendex.settings.toml").read_text()
+        self.seed_source("kendex.settings.toml", settings + '''WORKTREE_COPIES = ".env.local"
+KENDEX_ENV_FILE = "controller.env"
+LINEAR_APP_TOKEN = "settings-controller-fixture"
+LINEAR_ISSUE_TEAM_POLICY = "workspace"
+WORKTREE_SETUP_CMD = 'mkdir -p tmp && .agents/skills/linear/scripts/linear.sh issues get TEST-1 --format raw > tmp/setup-read'
+''')
+        self.publication.write_text("LINEAR_WORKER_APP_TOKEN='op://fixture/worker/token'\n")
+        self.executable(self.bin / "op", '''#!/usr/bin/env bash
+set -eu
+[[ "$*" == "read op://fixture/worker/token" ]]
+cat -- "$SSH_TEST_PUBLISHED_TOKEN"
+''')
+        published = self.root / "published"
+        published.write_text(WORKER_TOKEN + "\n")
+        self.env["SSH_TEST_PUBLISHED_TOKEN"] = str(published)
+        original = self.bin / "ssh"
+        transport = original.read_text()
+        anchor = 'exec bash -c "${!#}"'
+        self.assertEqual(transport.count(anchor), 1)
+        original.write_text(transport.replace(anchor, '''if compgen -e | grep -E '^LINEAR_(API_KEY(_OVERRIDE)?|APP_TOKEN|APP_ASSIGNABLE_CLIENT_ID|CLIENT_(ID|SECRET)|WORKER_APP_TOKEN)$'; then
+  exit 97
+fi
+''' + anchor))
+        controller = b"".join((
+            b"\tLINEAR_APP_TOKEN='controller-app-fixture'\r\n",
+            b" export\t\v\fLINEAR_API_KEY=controller-key-fixture # private\n",
+            b"LINEAR_API_KEY_OVERRIDE=controller-override-fixture\n",
+            b"LINEAR_CLIENT_ID=controller-id-fixture\n",
+            b"LINEAR_CLIENT_SECRET=controller-secret-fixture\n",
+            b"LINEAR_APP_ASSIGNABLE_CLIENT_ID=assignable-fixture\n",
+            b"LINEAR_WORKER_APP_TOKEN=stale-publication-fixture",
+        ))
+        unrelated = b"# private settings\r\n  LINEAR_TEAM_PREFIX=TEST\r\nEXAMPLE='keep bytes'\n"
+        (self.source / ".env.local").write_bytes(unrelated + controller)
+        self.executable(self.bin / "curl", "#!/usr/bin/env python3\n" + r'''
+import json
+import os
+from pathlib import Path
+import sys
+
+fields = [line.split(" = ", 1) for line in sys.stdin.read().splitlines()]
+authorization, = [json.loads(value) for key, value in fields
+                  if key == "header" and value.startswith('"Authorization: ')]
+data, = [json.loads(json.loads(value)) for key, value in fields if key == "data"]
+query = data["query"]
+with Path(os.environ["SSH_TEST_LINEAR_CALLS"]).open("a") as calls:
+    print(json.dumps(data), file=calls)
+expected = Path(os.environ["SSH_TEST_PUBLISHED_TOKEN"]).read_text().strip()
+issue = {"id": "issue-1", "identifier": "TEST-1", "title": "Fixture",
+         "description": "", "team": {"id": "1d2c3b4a-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                                     "key": "TEST", "name": "Fixture team"},
+         "state": {"name": "Todo", "type": "unstarted"},
+         "children": {"nodes": [], "pageInfo": {"hasNextPage": False}}}
+if authorization != "Authorization: Bearer " + expected:
+    reply, status = {"errors": [{"message": "unexpected actor"}]}, 401
+elif "query GetIssue" in query or "query IssueTeam" in query:
+    reply, status = {"data": {"issue": issue}}, 200
+elif "query GetState" in query:
+    reply, status = {"data": {"workflowStates": {"nodes": [{"id": "state-review", "type": "started"}],
+                                                "pageInfo": {"hasNextPage": False}}}}, 200
+elif "commentCreate(input:" in query:
+    comment = {"id": "comment-1", "body": data["variables"]["input"]["body"],
+               "user": {"name": "Fixture worker app"}, "issue": {"identifier": "TEST-1"}}
+    reply, status = {"data": {"commentCreate": {"success": True, "comment": comment}}}, 200
+elif "issueUpdate(id:" in query:
+    reply, status = {"errors": [{"message": "forbidden", "extensions": {"code": "FORBIDDEN"}}]}, 200
+else:
+    reply, status = {"errors": [{"message": "unexpected operation"}]}, 400
+print(json.dumps(reply) + "___HTTP_CODE___" + str(status), end="")
+''')
+        calls = self.root / "linear-calls"
+        self.env["SSH_TEST_LINEAR_CALLS"] = str(calls)
+        hostile_environment = dict(LINEAR_APP_TOKEN="inherited-controller-app",
+                                   LINEAR_WORKER_APP_TOKEN="inherited-stale-worker-app",
+                                   LINEAR_CLIENT_ID="inherited-controller-id",
+                                   LINEAR_CLIENT_SECRET="inherited-controller-secret",
+                                   LINEAR_API_KEY="inherited-controller-key",
+                                   LINEAR_API_KEY_OVERRIDE="inherited-controller-override")
+        clone = Path(self.row["clone"])
+        retained = unrelated + b"WORKER_LOCAL='keep this setting'\n"
+        tree = None
+        for flags, token in (((), WORKER_TOKEN), (("--reuse",), "worker-token-rotated")):
+            with self.subTest(flags=flags):
+                published.write_text(token + "\n")
+                if tree is not None:
+                    settings = (self.source / "kendex.settings.toml").read_text()
+                    self.seed_source("kendex.settings.toml", settings.replace('WORKTREE_COPIES = ".env.local"', 'WORKTREE_COPIES = ""', 1))
+                    (tree / ".env.local").write_bytes(retained + controller)
+                made = self.create(*flags, **hostile_environment)
+                self.assertEqual(made.returncode, 0, made.stderr)
+                tree = Path(self.fields(made.stdout)["path"])
+                for checkout in (clone, tree):
+                    private = checkout / ".env.local"
+                    other_settings = retained if flags and checkout == tree else unrelated
+                    self.assertTrue(private.read_bytes() == other_settings + f"LINEAR_APP_TOKEN='{token}'\n".encode(),
+                                    f"credential projection differs at {private}")
+                    self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+                for record in (made.stdout, made.stderr, (self.root / "calls").read_bytes(),
+                               (clone / ".git/lane-launch/test-1.json").read_bytes()):
+                    self.assertNotIn(token.encode(), record)
+                    self.assertNotIn(b"controller-app-fixture", record)
+                self.assertEqual(json.loads((tree / "tmp/setup-read").read_text())["issue"]["identifier"], "TEST-1")
+        self.assertEqual((self.source / ".env.local").read_bytes(), unrelated + controller)
+        (tree / "controller.env").write_bytes(controller + b"\n")
+        linear = tree / ".agents/skills/linear/scripts/linear.sh"
+
+        def request(*args):
+            return subprocess.run([str(linear), *args], cwd=tree,
+                                  env={**self.env, **hostile_environment}, capture_output=True, timeout=30)
+
+        read = request("issues", "get", "TEST-1", "--format", "raw")
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(json.loads(read.stdout)["issue"]["identifier"], "TEST-1")
+        comment = request("comments", "create", "TEST-1", "--body", "Fixture update", "--no-attribution")
+        self.assertEqual(comment.returncode, 0, comment.stderr)
+        self.assertEqual(json.loads(comment.stdout)["data"]["comment"]["user"]["name"], "Fixture worker app")
+        denied = request("issues", "update", "TEST-1", "--state", "In Review", "--format", "raw")
+        self.assertNotEqual(denied.returncode, 0, denied.stderr)
+        attempted = [json.loads(line) for line in calls.read_text().splitlines()
+                     if "issueUpdate(id:" in line]
+        self.assertEqual([call["variables"]["input"]["stateId"] for call in attempted], ["state-review"], denied.stderr)
+        self.assertEqual(json.loads(denied.stderr)["error"], "forbidden")
+
+        # A legacy clone and a provisioned file with its token removed must
+        # refuse before any API call, even with usable-looking broader auth.
+        count = calls.stat().st_size
+        marker = clone / ".git/lane-host-linear"
+        for legacy in (False, True):
+            (clone / ".env.local").write_bytes(controller if legacy else unrelated)
+            if legacy:
+                marker.unlink()
+            missing = request("issues", "get", "TEST-1", "--format", "raw")
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn(b"credential=hosted-worker-token-missing", missing.stderr)
+            self.assertEqual(calls.stat().st_size, count)
+
+        # The synced clone has the new Linear renderer, but the dirty
+        # worktree can retain an older copy during an unrebased relaunch.
+        common = tree / ".agents/skills/linear/scripts/lib/common.sh"
+        executed = self.root / "old-render-executed"
+        common.write_text(f"printf executed > {shlex.quote(str(executed))}\nprintf '%s\\n' hosted-worker-auth\n")
+        settings_before = (clone / ".env.local").read_bytes()
+        stale = self.create("--relaunch", **hostile_environment)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn(b"cause=lane-host-ssh: linear-host-render-outdated ", stale.stderr)
+        self.assertFalse(executed.exists())
+        self.assertEqual((clone / ".env.local").read_bytes(), settings_before)
+        self.assertEqual(calls.stat().st_size, count)
+
+    def test_static_create_refuses_missing_worker_credential_before_ssh(self):
+        self.controller_settings.write_text(self.controller_settings.read_text()
+                                            + 'LINEAR_WORKER_APP_TOKEN = "tracked-stale-worker"\n')
+        self.publication.unlink()
+        for options in ((), ("--reuse",)):
+            with self.subTest(options=options):
+                log = self.root / "calls"
+                offset = log.stat().st_size if log.exists() else 0
+                refused = self.create(*options, LINEAR_WORKER_APP_TOKEN="inherited-stale-worker",
+                                      LINEAR_APP_TOKEN="controller-only-fixture")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertTrue(refusals(refused.stderr, "linear-worker-credential-missing"))
+                self.assertEqual(log.stat().st_size if log.exists() else 0, offset)
+                if not options:
+                    default_env = self.controller / ".env.local"
+                    default_env.unlink()
+                    default_env.write_text(f"LINEAR_WORKER_APP_TOKEN={WORKER_TOKEN}\n")
+                    selected = self.controller_settings.read_text()
+                    self.controller_settings.unlink()
+                    created = self.create()
+                    self.assertEqual(created.returncode, 0, created.stderr)
+                    self.controller_settings.write_text(selected)
+
+    def test_static_github_create_needs_no_linear_publication(self):
+        self.publication.unlink()
+        (self.source / ".env.local").write_text("SECRET=private-fixture\nLINEAR_APP_TOKEN=controller-only-fixture\n")
+        repo_hash = subprocess.run([self.env["REAL_GIT"], "hash-object", "--stdin"], input=b"owner/repo",
+                                   env=self.git_env, check=True, capture_output=True).stdout.decode().strip()
+        for item in ("issue-1", f"verify-gh-{repo_hash}-1-box-3"):
+            with self.subTest(item=item):
+                self.row.update(item=item, clone=str(self.root / item))
+                self.inventory.write_text(json.dumps([self.row]))
+                made = self.call("create", "--item", item, "--repo", "owner/repo",
+                                 "--harness", "claude", "--account", str(self.account))
+                self.assertEqual(made.returncode, 0, made.stderr)
+                private = Path(self.row["clone"]) / ".env.local"
+                self.assertEqual(private.read_bytes(), b"SECRET=private-fixture\n")
+
+    def test_static_reuse_refreshes_legacy_linear_copy_through_directory_alias(self):
+        self.real_worktree_source("ui/node_modules")
+        self.fake_npm()
+        settings = (self.source / "kendex.settings.toml").read_text()
+        self.seed_source("kendex.settings.toml", settings + 'WORKTREE_COPIES = "alias/.env.local"\n')
+        ignored = (self.source / ".gitignore").read_text()
+        self.seed_source(".gitignore", ignored + "alias\nui/node_modules/\n")
+        self.seed_source("ui/package-lock.json", '{"lockfileVersion": 3}\n')
+        made = self.create()
+        self.assertEqual(made.returncode, 0, made.stderr)
+        clone = Path(self.row["clone"])
+        tree = Path(self.fields(made.stdout)["path"])
+        alias = clone / "alias"
+        alias.symlink_to(".", target_is_directory=True)
+        other = b"SECRET=retained-private-fixture\n"
+        legacy = other + b"LINEAR_APP_TOKEN='old-controller-fixture'\n"
+        (clone / ".env.local").write_bytes(legacy)
+        copied = subprocess.run([str(clone / ".agents/skills/worktree/scripts/worktree"),
+                                 "fix-links", str(tree)], cwd=clone, env=self.env, capture_output=True)
+        self.assertEqual(copied.returncode, 0, copied.stderr)
+        private = tree / "alias/.env.local"
+        self.assertFalse(private.is_symlink())
+        self.assertEqual(private.read_bytes(), legacy)
+
+        # The install failure stops final setup from hiding a stale copy by
+        # recreating it. The migration has already replaced its credential.
+        self.seed_source("ui/package-lock.json", '{"lockfileVersion": 3, "changed": 1}\n')
+        refused = self.create("--reuse", SSH_TEST_NPM_FAIL="7")
+        self.assertEqual(refused.returncode, 7, refused.stderr)
+        self.assertEqual(private.read_bytes(), other + f"LINEAR_APP_TOKEN='{WORKER_TOKEN}'\n".encode())
+        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(os.readlink(alias), ".")
 
     def test_create_places_per_harness_pre_approval(self):
         """The overseer's trust file lands where each harness reads it; Claude's merges."""
@@ -2202,7 +2444,7 @@ touch node_modules/dep
             result = self.create(*flags, **env)
             self.assertEqual(result.returncode, code, (name, result.stderr))
             clone = Path(self.row["clone"])
-            self.assertEqual((clone / ".env.local").read_bytes(), (self.source / ".env.local").read_bytes())
+            self.assertEqual((clone / ".env.local").read_bytes(), self.expected_private_file())
             if name == "fresh clone":
                 (Path(str(clone) + "-worktree") / ".env.local").symlink_to(clone / ".env.local")
             yield name, code, installs, self.log_since(mark)
@@ -2349,7 +2591,7 @@ touch node_modules/dep
             if selector == "divergent":
                 env["SSH_TEST_SECOND_PRIVATE_RELATIVE"] = second_relative
             if selector == "parent":
-                env["KENDEX_ENV_FILE"] = relative
+                env["SSH_TEST_REMOTE_KENDEX_ENV_FILE"] = relative
             made = self.create(**env)
             self.assertEqual(made.returncode, 0, (name, made.stderr))
             clone = Path(self.row["clone"])
@@ -2358,7 +2600,7 @@ touch node_modules/dep
             chosen.parent.mkdir(exist_ok=True)
             contents = b"SECRET=named-private-fixture\n"
             if provision == "relative":
-                contents = (self.source / ".env.local").read_bytes()
+                contents = self.expected_private_file()
             if changes_selector:
                 contents += b"KENDEX_ENV_FILE=config/changed.env\n"
             if provision in ("relative", "target-link", "alias-copy"):
@@ -2567,7 +2809,7 @@ touch node_modules/dep
             self.assertEqual(fields, [f"worktree-config-path-invalid: WORKTREE_COPIES={declaration}".encode()])
             self.assertEqual([line for line in self.log_since(mark) if line.startswith("npm ")], [])
             clone_private = Path(self.row["clone"]) / ".env.local"
-            self.assertEqual(clone_private.read_bytes(), (self.source / ".env.local").read_bytes())
+            self.assertEqual(clone_private.read_bytes(), self.expected_private_file())
 
     def test_control_raw_copy_paths_bypass_the_worktree_path_refusal(self):
         original = self.script.read_text()
@@ -4225,11 +4467,14 @@ fi'''))
 
     def test_control_unlocked_create_returns_absent_while_install_is_unfinished(self):
         original = self.script.read_text()
-        rule = 'if args.verb in ("create", "status", "stop", "close"):'
+        rule = "with ownership_lock(row) as locked:"
+        imports = "from contextlib import contextmanager"
         self.assertEqual(original.count(rule), 1)
+        self.assertEqual(original.count(imports), 1)
         with tempfile.TemporaryDirectory() as control:
             self.script = Path(control) / "orch/scripts/lane-host-ssh"
-            self.executable(self.script, original.replace(rule, "if False:"))
+            self.executable(self.script, original.replace(imports, imports + ", nullcontext")
+                            .replace(rule, "with nullcontext(row) as locked:"))
             self.assertNotEqual(self.script.read_text(), original)
             results = self.creation_overlap(expect_busy=False)
             with self.assertRaises(AssertionError):
