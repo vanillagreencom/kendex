@@ -90,6 +90,7 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `item-foreign`: file it in its own tracker and follow `route` and [peer-mail.md](peer-mail.md#addressing).
 - `item-ineligible`: leave an issue bound to an owner ask for the owner (`cause=owner-ask`). For a container, select its eligible children.
 - `launch-overlap`: launch once that lane stops. A first launch may instead name the file in `in_scope` where the brief adds to it append-only; a relaunch, and the recovery close before it, keep the record's scope (§ Recovery relaunch).
+- `fleet-watch-version-mismatch`, `fleet-watch-version-unreadable`, or `watch-claim-unreadable`: the fleet cannot confirm that the live watch uses this command's runtime. Finish replacing the watch or stop it before retrying launch or path admission. Drain old operator commands before deploying the new writer.
 - `join-unreachable`: the holder is hosted or a cloud session, which no join reaches.
   - A hosted lane that carries the launch's blockers refuses with no branch read, naming them as `blockers`. Retry a standalone launch once Linear clears those blockers.
   - A hosted lane that holds a shared path always refuses, naming the held path as `file`. The refusal says whether its head commit, read on its host and compared by GitHub with the repository's default branch, changes a shared path.

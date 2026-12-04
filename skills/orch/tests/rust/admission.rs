@@ -1596,12 +1596,13 @@ fn a_bare_agents_render_mention_launches_beside_an_unrelated_render_holder() {
 
 #[test]
 fn path_identities_survive_launch_readmit_release_and_unjoin() {
-    for (location, admitted, claimed, removal, expected) in [
+    for (location, admitted, claimed, removal, expected, checkout) in [
         (
             "`./src/entry.sh`",
             vec!["./src/entry.sh"],
             "src/entry.sh",
             vec!["./src/entry.sh"],
+            vec!["src/entry.sh"],
             vec!["src/entry.sh"],
         ),
         (
@@ -1610,6 +1611,7 @@ fn path_identities_survive_launch_readmit_release_and_unjoin() {
             "tools/spec.md/run.sh",
             vec!["tools/spec.md//"],
             vec!["tools/spec.md/"],
+            vec!["tools/spec.md/"],
         ),
         (
             "`.agents/skills/a/entry.sh`",
@@ -1617,6 +1619,7 @@ fn path_identities_survive_launch_readmit_release_and_unjoin() {
             "skills/a/entry.sh",
             vec!["./.agents//skills/a/entry.sh"],
             vec!["skills/a/entry.sh"],
+            vec![".agents/skills/a/entry.sh"],
         ),
         (
             "`.agents/skills/` and `skills/a/entry.sh`",
@@ -1624,12 +1627,14 @@ fn path_identities_survive_launch_readmit_release_and_unjoin() {
             "skills/b/entry.sh",
             vec!["skills/"],
             vec!["skills/", "skills/a/entry.sh"],
+            vec![".agents/skills/", "skills/a/entry.sh"],
         ),
         (
             "`watch/{github,tracker}.sh`",
             vec!["watch/{github,tracker}.sh"],
             "watch/tracker.sh",
             vec!["watch/{github,tracker}.sh"],
+            vec!["watch/github.sh", "watch/tracker.sh"],
             vec!["watch/github.sh", "watch/tracker.sh"],
         ),
     ] {
@@ -1681,23 +1686,6 @@ fn path_identities_survive_launch_readmit_release_and_unjoin() {
             "launch-overlap",
             "{location}"
         );
-        let before = fleet.fleet();
-        let added = fleet.admit(&json!({"item": "KEN-H", "paths": admitted}));
-        let added = if location == "`watch/{github,tracker}.sh`" {
-            let (key, fields) = refusal(&added);
-            assert_eq!(key, "touched-unreadable");
-            assert!(fields.contains(&("read".to_owned(), "location".to_owned())));
-            assert!(stderr(&added).contains("path-brace-ambiguous"));
-            assert_eq!(fleet.fleet(), before);
-            fleet.admit(&json!({"item": "KEN-H", "paths": expected}))
-        } else {
-            added
-        };
-        assert_eq!(
-            reply(&added)["result"]["lane"]["touched"],
-            json!(expected),
-            "{location}"
-        );
         let released = fleet.admit(&json!({"item": "KEN-H", "remove_paths": removal}));
         assert_eq!(
             reply(&released)["result"]["admitted_paths"],
@@ -1729,6 +1717,34 @@ fn path_identities_survive_launch_readmit_release_and_unjoin() {
             "{location}"
         );
         assert_eq!(reply(&fleet.admit(&claim))["ok"], true, "{location}");
+
+        let before = fleet.fleet();
+        let added = fleet.admit(&json!({"item": "KEN-H", "paths": admitted}));
+        let added = if location == "`watch/{github,tracker}.sh`" {
+            let (key, fields) = refusal(&added);
+            assert_eq!(key, "touched-unreadable");
+            assert!(fields.contains(&("read".to_owned(), "location".to_owned())));
+            assert!(stderr(&added).contains("path-brace-ambiguous"));
+            assert_eq!(fleet.fleet(), before);
+            fleet.admit(&json!({"item": "KEN-H", "paths": expected}))
+        } else {
+            added
+        };
+        assert_eq!(
+            fleet.lane("KEN-H")["touched"],
+            json!(expected),
+            "{location}"
+        );
+        assert_eq!(
+            reply(&added)["result"]["admitted_paths"],
+            json!({"include": checkout, "exclude": []}),
+            "{location}"
+        );
+        assert_eq!(
+            refusal(&fleet.admit(&claim)).0,
+            "launch-overlap",
+            "{location}"
+        );
     }
 }
 
@@ -1791,6 +1807,73 @@ fn legacy_alias_owners_keep_their_hold_scope_and_checkout_bound() {
     assert_eq!(
         fleet.lane("KEN-H")["touched"],
         json!(["other.sh", canonical])
+    );
+}
+
+#[test]
+fn legacy_source_only_release_leaves_the_unreleased_render_held() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let harness = Owned::sleep();
+    let source = "skills/a/entry.sh";
+    let render = ".agents/skills/a/entry.sh";
+    let mut lane = holder(
+        "KEN-H",
+        "running",
+        Some(&harness),
+        Some(&["skills/a/", ".agents/skills/a/"]),
+    );
+    lane["touched_excluded"] = json!([source]);
+    fleet.write_lanes(vec![lane]);
+
+    // The raw old release must leave the other checkout variant holding
+    // the identity even before the first new writer migrates the row.
+    let claim = json!({"item": "KEN-C", "paths": [render]});
+    let before = fleet.fleet();
+    assert_eq!(refusal(&fleet.admit(&claim)).0, "launch-overlap");
+    assert_eq!(fleet.fleet(), before);
+    let widened = reply(&fleet.admit(&json!({"item": "KEN-H", "paths": ["other.sh"]})));
+    assert_eq!(
+        widened["result"]["admitted_paths"],
+        json!({
+            "include": [".agents/skills/a/", "other.sh", "skills/a/"], "exclude": [source],
+        })
+    );
+    assert_eq!(fleet.lane("KEN-H")["touched_excluded"], json!([]));
+    assert_eq!(refusal(&fleet.admit(&claim)).0, "launch-overlap");
+}
+
+#[test]
+fn unjoin_restores_only_the_lifted_legacy_source_release() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let root = fleet.checkout("holder", None);
+    let harness = Owned::sleep();
+    let source = "skills/a/entry.sh";
+    let render = ".agents/skills/a/entry.sh";
+    let mut lane = holder(
+        "KEN-H",
+        "running",
+        Some(&harness),
+        Some(&["skills/a/", ".agents/skills/a/"]),
+    );
+    lane["mail_root"] = json!(root);
+    lane["tracker"] = Value::Null;
+    lane["touched_excluded"] = json!([]);
+    lane["carried"] = json!([{"item": "KEN-J", "at": "2026-01-29T15:01:00Z", "paths": [], "exclusions": [source]}]);
+    fleet.write_lanes(vec![lane]);
+
+    let unjoined = reply(&fleet.admit(&json!({"item": "KEN-H", "unjoin": "KEN-J"})));
+    assert_eq!(
+        unjoined["result"]["admitted_paths"],
+        json!({
+            "include": [".agents/skills/a/", "skills/a/"], "exclude": [source],
+        })
+    );
+    assert_eq!(fleet.lane("KEN-H")["touched_excluded"], json!([]));
+    assert_eq!(
+        refusal(&fleet.admit(&json!({"item": "KEN-C", "paths": [render]}))).0,
+        "launch-overlap"
     );
 }
 
@@ -1911,6 +1994,89 @@ fn legacy_braces_hold_possible_paths_without_granting_or_releasing_them() {
     assert_eq!(refusal(&competing("src/a.sh")).0, "launch-overlap");
     assert_eq!(reply(&competing("src/b.sh"))["ok"], true);
     assert_eq!(fleet.lane("KEN-D"), invalid);
+
+    // A release beneath a carried directory leaves the distinct carrier
+    // literal and its possible overlaps standing.
+    let mut running = holder("KEN-H", "running", Some(&harness), Some(&["src/", literal]));
+    running["mail_root"] = json!(root);
+    running["tracker"] = Value::Null;
+    running["tier"] = json!("standard");
+    running["surface"] = json!("tmux");
+    running["carried"] =
+        json!([{"item": "KEN-J", "at": "2026-01-29T15:01:00Z", "paths": ["src/"]}]);
+    fleet.write_lanes(vec![running]);
+    let child = "src/a.sh";
+    let released = reply(&fleet.admit(&json!({"item": "KEN-H", "remove_paths": [child]})));
+    assert_eq!(
+        released["result"]["lane"]["touched_excluded"],
+        json!([child])
+    );
+    assert_eq!(refusal(&competing(child)).0, "launch-overlap");
+}
+
+#[test]
+fn a_live_watch_with_a_different_key_refuses_path_writes_before_mutation() {
+    use agent_runtime::process::Identity;
+    use orch_runtime::watch::claim;
+
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let root = fleet.checkout("holder", None);
+    fleet.write_lanes(vec![holder("KEN-H", "running", None, Some(&["own.sh"]))]);
+    let mut watch = Owned::sleep();
+    let old = "a".repeat(64);
+    let writer = "b".repeat(64);
+    let writer_program = fleet.dir.path().join(format!("orch-runtime-{writer}"));
+    if std::fs::hard_link(binary(), &writer_program).is_err() {
+        std::fs::copy(binary(), &writer_program).unwrap();
+    }
+    let paths = claim::Paths::of(&fleet.fleet_path()).unwrap();
+    assert_eq!(
+        claim::write(
+            &paths,
+            &claim::Record {
+                identity: &Identity {
+                    pid: watch.pid(),
+                    start: watch.start()
+                },
+                pane: "none",
+                origin: "hand",
+                script: &format!("/cache/orch-runtime-{old}"),
+                cwd: root.to_str().unwrap(),
+                cleanup: None,
+            }
+        )
+        .unwrap(),
+        claim::Written::Claimed
+    );
+    let run = |command: &str, request: &Value| {
+        let path = fleet.request_file(command, request);
+        let template = fleet.command(&[command, "--fleet", "--request", path.to_str().unwrap()]);
+        Command::new(&writer_program)
+            .args(template.get_args())
+            .env_clear()
+            .envs(
+                template
+                    .get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            )
+            .current_dir(fleet.state_dir())
+            .output()
+            .unwrap()
+    };
+    let before = fleet.fleet();
+    let addition = json!({"item": "KEN-H", "paths": ["new.sh"]});
+    for (command, request) in [("op", launch("KEN-N", &root)), ("admit", addition.clone())] {
+        let (key, fields) = refusal(&run(command, &request));
+        assert_eq!(key, "fleet-watch-version-mismatch");
+        assert!(fields.contains(&("watch".to_owned(), old.clone())));
+        assert!(fields.contains(&("writer".to_owned(), writer.clone())));
+        assert_eq!(fleet.fleet(), before);
+    }
+    end(&mut watch);
+    let out = run("admit", &addition);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert_eq!(fleet.lane("KEN-H")["touched"], json!(["new.sh", "own.sh"]));
 }
 
 #[test]

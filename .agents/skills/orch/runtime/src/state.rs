@@ -821,15 +821,15 @@ impl CheckoutProjection {
         }
     }
 
-    fn exclusions(projection: Option<&Self>, canonical: &[String]) -> Vec<String> {
+    fn exclusions(projection: Option<&Self>, recorded: &[String]) -> Vec<String> {
         match projection {
             Some(Self::Bound(paths)) => paths.exclude.clone(),
-            Some(Self::Include(_)) | None => LanePaths::checkout_exclusions(canonical),
+            Some(Self::Include(_)) | None => recorded.to_vec(),
         }
     }
 
     fn of(include: &[String], exclude: &[String], checkout: NarrowedPaths) -> Option<Self> {
-        if LanePaths::checkout_exclusions(exclude) != checkout.exclude {
+        if exclude != checkout.exclude {
             Some(Self::Bound(checkout))
         } else if include != checkout.include {
             Some(Self::Include(checkout.include))
@@ -862,7 +862,7 @@ pub struct LanePaths {
     /// The possible paths of an unresolved legacy Location list. They
     /// prevent a conflicting grant and supply no edit permission.
     #[serde(skip)]
-    overlap_include: Option<Vec<String>>,
+    unresolved: Vec<String>,
 }
 
 /// Carrier ownership that cannot be inferred once a carried row names
@@ -991,6 +991,21 @@ impl LanePaths {
                     Self::physical_covers(scope, name)
                         && !Self::excluded(scope, name, excluded, Self::physical_covers)
                 })
+            })
+            .collect()
+    }
+
+    /// A checkout release removes the shared hold only when neither
+    /// physical spelling is still granted.
+    pub(crate) fn canonical_exclusions(
+        include: &[String],
+        checkout: &NarrowedPaths,
+    ) -> Vec<String> {
+        Self::identities(&checkout.exclude)
+            .into_iter()
+            .filter(|path| {
+                include.iter().any(|entry| Self::covers(entry, path))
+                    && Self::project(path, &checkout.include, &checkout.exclude).is_empty()
             })
             .collect()
     }
@@ -1332,34 +1347,30 @@ impl Lane {
                     .or(touched.include.as_deref())
                     .unwrap_or_default(),
             )?;
-            let explicit_exclusions = match touched.checkout.as_ref() {
-                Some(CheckoutProjection::Bound(paths)) => Some(normalize_checkout(&paths.exclude)?),
-                Some(CheckoutProjection::Include(_)) | None => None,
+            let checkout = NarrowedPaths {
+                include: checkout,
+                exclude: normalize_checkout(&CheckoutProjection::exclusions(
+                    touched.checkout.as_ref(),
+                    touched.exclude.as_deref().unwrap_or_default(),
+                ))?,
             };
             touched.include = touched.include.as_deref().map(normalize).transpose()?;
-            touched.exclude = touched.exclude.as_deref().map(normalize).transpose()?;
             let include = touched.include.as_deref().unwrap_or_default();
+            if touched.exclude.is_some() {
+                touched.exclude = Some(LanePaths::canonical_exclusions(include, &checkout));
+            }
             let exclude = touched.exclude.as_deref().unwrap_or_default();
-            touched.checkout = CheckoutProjection::of(
-                include,
-                exclude,
-                NarrowedPaths {
-                    include: checkout,
-                    exclude: explicit_exclusions
-                        .unwrap_or_else(|| LanePaths::checkout_exclusions(exclude)),
-                },
+            touched.checkout = CheckoutProjection::of(include, exclude, checkout);
+            touched.unresolved = LanePaths::combine(
+                include
+                    .iter()
+                    .filter(|path| {
+                        LanePaths::is_legacy_list(path)
+                            && !LanePaths::excluded(path, path, exclude, LanePaths::covers)
+                    })
+                    .filter_map(|path| LanePaths::read_one(path, None, PathInput::Release).ok())
+                    .flatten(),
             );
-            let possible: Vec<_> = include
-                .iter()
-                .filter(|path| {
-                    LanePaths::is_legacy_list(path)
-                        && !LanePaths::excluded(path, path, exclude, LanePaths::covers)
-                })
-                .filter_map(|path| LanePaths::read_one(path, None, PathInput::Release).ok())
-                .flatten()
-                .collect();
-            touched.overlap_include = (!possible.is_empty())
-                .then(|| LanePaths::combine(include.iter().cloned().chain(possible)));
         }
         self.set_shared_paths(shared);
         self.in_scope = self.in_scope.as_deref().map(normalize).transpose()?;
@@ -1370,10 +1381,7 @@ impl Lane {
             .unwrap_or_default();
         for row in &mut self.carried {
             let checkout = normalize_checkout(row.checkout_paths())?;
-            let explicit_exclusions = match row.checkout_paths.as_ref() {
-                Some(CheckoutProjection::Bound(paths)) => Some(normalize_checkout(&paths.exclude)?),
-                Some(CheckoutProjection::Include(_)) | None => None,
-            };
+            let checkout_exclude = normalize_checkout(&row.checkout_exclusions())?;
             row.paths = row.paths.as_deref().map(normalize).transpose()?;
             row.exclusions = normalize(&row.exclusions)?;
             row.in_scope = normalize(&row.in_scope)?;
@@ -1382,8 +1390,7 @@ impl Lane {
                 self.in_scope.as_deref().unwrap_or_default(),
                 NarrowedPaths {
                     include: checkout,
-                    exclude: explicit_exclusions
-                        .unwrap_or_else(|| LanePaths::checkout_exclusions(&row.exclusions)),
+                    exclude: checkout_exclude,
                 },
             );
         }
@@ -1433,7 +1440,7 @@ impl Lane {
                 exclude: None,
                 checkout: None,
                 carrier_shared: shared,
-                overlap_include: None,
+                unresolved: Vec::new(),
             });
         }
     }
@@ -1544,12 +1551,10 @@ impl Lane {
         }
     }
 
-    pub(crate) fn overlap_paths(&self) -> Option<&[String]> {
+    pub(crate) fn unresolved_paths(&self) -> &[String] {
         self.touched
-            .as_ref()?
-            .overlap_include
-            .as_deref()
-            .or(self.touched_paths())
+            .as_ref()
+            .map_or(&[], |paths| paths.unresolved.as_slice())
     }
 
     /// The decoded exclusions. An empty array still marks a narrowed set.

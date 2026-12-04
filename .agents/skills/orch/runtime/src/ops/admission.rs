@@ -648,7 +648,7 @@ pub(super) enum Launch<'r> {
     First(&'r Path),
     /// A recorded lane's relaunch, bound on its own ([`bound`]): it carries
     /// its own record's work, so it never joins another lane.
-    Relaunch(&'r [String]),
+    Relaunch(PathSet<'r>),
     /// Paths a running lane adds, bound when it was admitted.
     Added,
     /// Paths recorded for a stopped or parked lane while it yields.
@@ -1322,10 +1322,11 @@ fn covers(scope: &str, file: &str) -> bool {
     LanePaths::covers(scope, file)
 }
 
-#[derive(Clone, Copy)]
-struct PathSet<'a> {
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PathSet<'a> {
     include: &'a [String],
     exclude: &'a [String],
+    unresolved: &'a [String],
 }
 
 impl<'a> PathSet<'a> {
@@ -1333,6 +1334,7 @@ impl<'a> PathSet<'a> {
         Self {
             include,
             exclude: &[],
+            unresolved: &[],
         }
     }
 
@@ -1346,9 +1348,16 @@ impl<'a> PathSet<'a> {
     }
 
     fn covers(self, file: &str) -> bool {
+        self.entries().any(|(entry, unresolved)| {
+            covers(entry, file) && (unresolved || !self.excludes(entry, file))
+        })
+    }
+
+    fn entries(self) -> impl Iterator<Item = (&'a str, bool)> {
         self.include
             .iter()
-            .any(|entry| covers(entry, file) && !self.excludes(entry, file))
+            .map(|entry| (entry.as_str(), false))
+            .chain(self.unresolved.iter().map(|entry| (entry.as_str(), true)))
     }
 }
 
@@ -1357,6 +1366,7 @@ impl<'a> From<&'a Lane> for PathSet<'a> {
         Self {
             include: lane.touched_paths().unwrap_or_default(),
             exclude: lane.touched_excluded().unwrap_or_default(),
+            unresolved: &[],
         }
     }
 }
@@ -1364,7 +1374,7 @@ impl<'a> From<&'a Lane> for PathSet<'a> {
 impl<'a> PathSet<'a> {
     fn overlap(lane: &'a Lane) -> Self {
         Self {
-            include: lane.overlap_paths().unwrap_or_default(),
+            unresolved: lane.unresolved_paths(),
             ..Self::from(lane)
         }
     }
@@ -1385,12 +1395,12 @@ fn shared_name<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
 /// descendants should the name later become a directory.
 fn shared(a: PathSet, b: PathSet, scope: &[String], prior: Option<PathSet>) -> Vec<String> {
     let mut files = BTreeSet::new();
-    for x in a.include {
-        for y in b.include {
+    for (x, unresolved_x) in a.entries() {
+        for (y, unresolved_y) in b.entries() {
             if !covers(UNCOUNTED_PREFIX, y)
                 && let Some(file) = shared_name(x, y)
-                && !a.excludes(x, file)
-                && !b.excludes(y, file)
+                && (unresolved_x || !a.excludes(x, file))
+                && (unresolved_y || !b.excludes(y, file))
                 && !scope.iter().any(|s| covers(s, file))
                 && !prior.is_some_and(|held| held.covers(file))
             {
@@ -1898,7 +1908,7 @@ pub(super) fn relaunch_held(
         scope_range: None,
         in_scope: record.in_scope.as_deref().unwrap_or_default(),
         paths: paths.include,
-        launch: Launch::Relaunch(paths.exclude),
+        launch: Launch::Relaunch(paths),
         read_only: record.read_only,
         heartbeat,
         alert_verdicts: &[],
@@ -2082,10 +2092,7 @@ pub(super) fn judge(
         a.in_scope.to_vec()
     };
     let candidate = match a.launch {
-        Launch::Relaunch(exclude) => PathSet {
-            include: &touched,
-            exclude,
-        },
+        Launch::Relaunch(paths) => paths,
         Launch::First(_) | Launch::Added => PathSet::included(&touched),
         Launch::BeforeRelaunch => {
             return Ok(Judged {
@@ -2980,20 +2987,6 @@ fn unjoin(
         .filter(|entry| row.holds(entry) != Some(true) || keeps(entry))
         .cloned()
         .collect();
-    let restored = row.exclusions.iter().filter(|file| {
-        !rest
-            .iter()
-            .any(|c| LanePaths::contains(&c.exclusions, file))
-    });
-    let exclude = lane.touched_excluded().map(|excluded| {
-        LanePaths::combine(
-            excluded
-                .iter()
-                .chain(restored)
-                .filter(|file| include.iter().any(|entry| covers(entry, file)))
-                .cloned(),
-        )
-    });
     let in_scope: Vec<String> = lane
         .in_scope
         .iter()
@@ -3012,11 +3005,12 @@ fn unjoin(
             .checkout_paths()
             .iter()
             .filter(|entry| {
-                !LanePaths::contains(row.checkout_paths(), entry)
-                    || LanePaths::contains(&lane.shared_paths().checkout, entry)
-                    || rest
-                        .iter()
-                        .any(|c| LanePaths::contains(c.checkout_paths(), entry))
+                LanePaths::contains(&include, &LanePaths::canonical(entry))
+                    && (!LanePaths::contains(row.checkout_paths(), entry)
+                        || LanePaths::contains(&lane.shared_paths().checkout, entry)
+                        || rest
+                            .iter()
+                            .any(|c| LanePaths::contains(c.checkout_paths(), entry)))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -3037,15 +3031,14 @@ fn unjoin(
                         .any(|entry| LanePaths::physical_covers(entry, file))
                 }),
         );
-        set_paths(
-            lane_doc,
-            &include,
-            exclude.as_deref(),
-            NarrowedPaths {
-                include: checkout_include,
-                exclude: checkout_exclude,
-            },
-        )?;
+        let checkout = NarrowedPaths {
+            include: checkout_include,
+            exclude: checkout_exclude,
+        };
+        let exclude = lane
+            .touched_excluded()
+            .map(|_| LanePaths::canonical_exclusions(&include, &checkout));
+        set_paths(lane_doc, &include, exclude.as_deref(), checkout)?;
     }
     if lane.in_scope.is_some() {
         record::set(lane_doc, "in_scope", serde_json::to_value(&in_scope)?);
@@ -3605,16 +3598,16 @@ fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<
         if let Some(first) = covering.next() {
             // Materializing the lane's own folder must preserve its claim
             // if a joined item happened to hold the exact file as well.
-            // An already recorded ambiguous literal stays as it was.
-            if LanePaths::is_legacy_list(&file) && LanePaths::contains(set.include, &file) {
-                continue;
+            // An already recorded literal is safe to attribute without
+            // interpreting the braces or introducing a new spelling.
+            if !LanePaths::contains(set.include, &file) {
+                LanePaths::read_one(&file, None, PathInput::Request).map_err(|cause| {
+                    Error::from(agent_runtime::Error::refused(
+                        "publication-path",
+                        &[("cause", &cause)],
+                    ))
+                })?;
             }
-            LanePaths::read_one(&file, None, PathInput::Request).map_err(|cause| {
-                Error::from(agent_runtime::Error::refused(
-                    "publication-path",
-                    &[("cause", &cause)],
-                ))
-            })?;
             if std::iter::once(first)
                 .chain(covering)
                 .any(|entry| lane.own_path(entry))
@@ -3957,19 +3950,29 @@ fn narrow(
             None,
         ),
     };
-    let exclude = LanePaths::combine(
-        set.exclusions()
-            .chain(removed.iter().map(String::as_str))
-            .filter(|file| include.iter().any(|entry| covers(entry, file)))
-            .map(str::to_owned),
-    );
     let lane_doc = lane_doc_mut(path, doc, index)?;
     lane.migrate_paths(lane_doc)?;
     let previous_checkout = lane.checkout_bound();
     let checkout = NarrowedPaths {
-        include: LanePaths::combine(include.iter().flat_map(|path| {
-            LanePaths::project(path, &previous_checkout.include, &previous_checkout.exclude)
-        })),
+        include: LanePaths::combine(
+            previous_checkout
+                .include
+                .iter()
+                .filter(|path| LanePaths::contains(&include, &LanePaths::canonical(path)))
+                .cloned()
+                .chain(
+                    published
+                        .into_iter()
+                        .flat_map(|paths| &paths.materialized)
+                        .flat_map(|path| {
+                            LanePaths::project(
+                                path,
+                                &previous_checkout.include,
+                                &previous_checkout.exclude,
+                            )
+                        }),
+                ),
+        ),
         exclude: LanePaths::combine(
             previous_checkout
                 .exclude
@@ -3983,6 +3986,7 @@ fn narrow(
                 }),
         ),
     };
+    let exclude = LanePaths::canonical_exclusions(&include, &checkout);
     set_paths(lane_doc, &include, Some(&exclude), checkout.clone())?;
     retain_admission_stamps(lane_doc, &include);
     // A released entry leaves its row, and a release the narrowing makes
@@ -4014,6 +4018,10 @@ fn narrow(
             let mut row_exclude = row.checkout_exclusions();
             row_exclude.retain(|file| {
                 !LanePaths::contains(&checkout.exclude, file)
+                    && !published.is_some_and(|paths| {
+                        LanePaths::contains(&paths.materialized, &LanePaths::canonical(file))
+                            && LanePaths::contains(&paths.own_checkout, file)
+                    })
                     && include
                         .iter()
                         .any(|entry| covers(entry, &LanePaths::canonical(file)))
@@ -4028,6 +4036,10 @@ fn narrow(
             }
             row.exclusions.retain(|file| {
                 !LanePaths::contains(&exclude, file)
+                    && !published.is_some_and(|paths| {
+                        LanePaths::contains(&paths.materialized, file)
+                            && LanePaths::contains(&paths.own, file)
+                    })
                     && include.iter().any(|entry| covers(entry, file))
             });
         }
@@ -5568,6 +5580,109 @@ mod tests {
             &narrowed.shared_paths().checkout,
             ".agents/skills/a/changed.sh"
         ));
+    }
+
+    #[test]
+    fn publication_and_unjoin_keep_only_the_surviving_checkout_owners() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mail = dir.path().join("lane-mail");
+        std::fs::write(
+            &mail,
+            "#!/bin/sh\nprintf '%s\\n' 'lane-mail: sent item=KEN-H id=test monitor=none'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mail, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: dir.path().to_path_buf(),
+                common: dir.path().to_path_buf(),
+            },
+            &[("LANE_MAIL_CLI".into(), mail.into_os_string())],
+            &crate::settings::Flags {
+                state_dir: Some(dir.path().to_path_buf()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let host = Host {
+            accounts: Some(&settings),
+            ..host()
+        };
+        let request: AdmitPaths =
+            serde_json::from_value(json!({"item": "KEN-H", "unjoin": "KEN-J"})).unwrap();
+        let mut row = json!({"item": "KEN-J", "at": "2026-01-29T15:01:00Z"});
+        for (name, held, checkout, carried, lifted, changed, narrowed, surviving) in [
+            (
+                "retained",
+                vec!["skills/a/", "skills/a/entry.sh"],
+                vec![".agents/skills/a/", "skills/a/entry.sh"],
+                "skills/a/entry.sh",
+                vec![],
+                vec![],
+                vec!["skills/a/entry.sh"],
+                vec![],
+            ),
+            (
+                "legacy literal",
+                vec!["src/", "src/{a,b}.sh"],
+                vec!["src/", "src/{a,b}.sh"],
+                "src/{a,b}.sh",
+                vec![],
+                vec!["src/{a,b}.sh"],
+                vec!["src/{a,b}.sh"],
+                vec!["src/{a,b}.sh"],
+            ),
+            (
+                "published lift",
+                vec!["skills/", "skills/a/"],
+                vec!["skills/", "skills/a/"],
+                "skills/a/",
+                vec!["skills/a/x.sh"],
+                vec!["skills/a/x.sh"],
+                vec!["skills/a/", "skills/a/x.sh"],
+                vec!["skills/a/x.sh"],
+            ),
+        ] {
+            row["paths"] = json!([carried]);
+            row["exclusions"] = json!(lifted);
+            let mut doc = json!({"lanes": [{
+                "item": "KEN-H", "status": "running", "surface": "tmux", "tier": "standard",
+                "mail_root": dir.path(), "touched": held, "touched_checkout": checkout,
+                "touched_excluded": [], "carried": [row],
+            }]})
+            .as_object()
+            .unwrap()
+            .clone();
+            let lane = lane_at(&path, &doc, 0).unwrap();
+            let published =
+                publication_paths(&lane, 15, changed.into_iter().map(str::to_owned).collect())
+                    .unwrap()
+                    .unwrap();
+            let result = narrow(
+                &path,
+                &mut doc,
+                Some((0, &lane)),
+                "KEN-H",
+                Narrowing::Published(&published),
+            )
+            .unwrap();
+            assert_eq!(result.include, narrowed, "{name}");
+            let result = admit_paths(&path, &mut doc, &request, &env(), &host).unwrap();
+            let lane = result.lane.unwrap();
+            assert_eq!(lane.touched_paths().unwrap(), surviving, "{name}");
+            assert_eq!(lane.touched_excluded().unwrap(), [] as [&str; 0], "{name}");
+            assert_eq!(
+                result.admitted_paths.unwrap(),
+                NarrowedPaths {
+                    include: surviving.into_iter().map(str::to_owned).collect(),
+                    exclude: Vec::new(),
+                },
+                "{name}"
+            );
+        }
     }
 
     #[test]
