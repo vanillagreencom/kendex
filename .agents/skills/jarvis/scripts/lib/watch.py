@@ -3,7 +3,7 @@ import argparse
 import base64
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import datetime
 import fcntl
 import hashlib
@@ -42,6 +42,13 @@ OWNER_WAIT_SECS = 600
 UNANSWERED_EVERY_SECS = 300
 FORWARD_EVERY_SECS = 60
 LOCAL_MAIL_EVERY_SECS = 10
+# macOS sun_path also holds the slash, the 40-byte expanded %C, OpenSSH's
+# 17-byte temporary socket suffix and the terminating NUL.
+SSH_CONTROL_DIR_MAX_BYTES = 104 - (1 + 40 + 17 + 1)
+# Jarvis must start its own master to apply its server-alive settings.
+SSH_CONTROL_CACHE = ".cache/jarvis-ssh"
+# ControlPath parses a quoted configuration value, then expands ${...}.
+SSH_CONTROL_DIR_UNSAFE = re.compile(r'["\\\x00-\x1f\x7f]|\$\{')
 # A controller is live while its heartbeat is this recent. A restarted
 # controller that exits inside this window of its restart has not outlived
 # it, so that exit fails the restart rather than opening another.
@@ -91,7 +98,19 @@ def host_args(destination, command):
         # expands there (sudo 1.9.15p5); bash -l is that login, from that
         # user's home, with every argument kept verbatim.
         command = "sudo -n -H -u %s -- bash -l -c %s" % (shlex.quote(destination.user), shlex.quote("cd && " + command))
-    return ["ssh", destination.host, command]
+    control_dir = Path.home() / SSH_CONTROL_CACHE
+    if (not control_dir.is_absolute() or len(os.fsencode(control_dir)) > SSH_CONTROL_DIR_MAX_BYTES
+            or SSH_CONTROL_DIR_UNSAFE.search(str(control_dir))):
+        return ["ssh", destination.host, command]
+    try:
+        control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        control_dir.chmod(0o700)
+    except OSError as error:
+        raise failure("host-ssh", error) from error
+    control_path = str(control_dir).replace("%", "%%")
+    return ["ssh", "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+            "-o", f'ControlPath="{control_path}/%C"',
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", destination.host, command]
 
 
 # One `kendex project list --json` entry; linked is whether the folder is a
@@ -306,15 +325,33 @@ def watch_child(args, *, timeout=60, **options):
 
 def run(args, cwd=None, data=None, operation=None, timeout=60, *, env=None):
     try:
-        with watch_child(list(map(str, args)), cwd=cwd, stdin=None if data is None else subprocess.PIPE,
-                         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         timeout=timeout, env=env) as process:
+        argv = list(map(str, args))
+        with ExitStack() as stack:
+            # OpenSSH's ControlPersist master detaches stdout, but can keep
+            # stderr for debug logging after this command's client exits.
+            stderr = stack.enter_context(tempfile.TemporaryFile()) if argv[0] == "ssh" else None
+            process = stack.enter_context(watch_child(argv, cwd=cwd, stdin=None if data is None else subprocess.PIPE,
+                                                     text=True, stdout=subprocess.PIPE,
+                                                     stderr=stderr if stderr is not None else subprocess.PIPE,
+                                                     timeout=timeout, env=env))
+            expired = None
             try:
                 output, errors = process.communicate(data, timeout=timeout)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as error:
                 process.kill()
                 process.wait()
-                raise
+                expired = error
+            if stderr is not None:
+                # The master can still write. Read just the current bytes
+                # without moving the file offset it shares with the client.
+                fd = stderr.fileno()
+                captured = os.pread(fd, os.fstat(fd).st_size, 0)
+                if expired is not None:
+                    expired.stderr = captured
+                else:
+                    errors = captured.decode(process.stdout.encoding).replace("\r\n", "\n").replace("\r", "\n")
+            if expired is not None:
+                raise expired
             return subprocess.CompletedProcess(process.args, process.returncode, output, errors)
     except (OSError, subprocess.SubprocessError) as error:
         raise failure(operation or Path(args[0]).name, error) from error
@@ -1265,6 +1302,7 @@ class Watch:
         self.next_send = 0
         self.outcomes = {}
         self.mail_pending = {}
+        self.next_host_mail = {}
         self.local_mail_checks = {}
         self.local_mail_scan = None
         self.next_local_mail = 0
@@ -2644,7 +2682,8 @@ class Watch:
                 if work is not None and work.done():
                     self.accept(work.result())
                     del self.mail_pending[side]
-                if not closing and side not in self.mail_pending:
+                    self.next_host_mail[side] = time.monotonic() + LOCAL_MAIL_EVERY_SECS
+                if not closing and side not in self.mail_pending and time.monotonic() >= self.next_host_mail.get(side, 0):
                     self.mail_pending[side] = passes.submit(self.acquire, now, side)
         for side in sides:
             work = self.presence_pending.get(side)

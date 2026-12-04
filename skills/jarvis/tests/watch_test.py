@@ -388,24 +388,60 @@ class Producer(unittest.TestCase):
         remote_registry = self.root / "remote-registry"
         remote_registry.write_text(listing(clones["ssh-user"]))
         control_account(self.executable, self.bin, self.root / "overseer-account", [clones["account"]])
-        self.executable("ssh", '#!/bin/sh\nshift\ncd "$REMOTE_HOME" || exit 1\n'
+        options_log = self.root / "ssh-options"
+        self.executable("ssh", '#!/bin/sh\n'
+                        'while [ "$1" = -o ]; do printf "%s\\n" "$2" >> "$SSH_OPTIONS"; shift 2; done\n'
+                        'printf "%s\\n" "$1" >> "$SSH_OPTIONS"\n'
+                        'shift\ncd "$REMOTE_HOME" || exit 1\n'
                         'HOME="$REMOTE_HOME" REGISTRY="$REMOTE_REGISTRY" exec sh -c "$*"\n')
         self.env.update(REMOTE_HOME=str(self.root / "remote-home"), REMOTE_REGISTRY=str(remote_registry),
-                        ACCOUNT=str(self.root / "overseer-account"), JARVIS_CONTROL_HOST="alpha",
+                        ACCOUNT=str(self.root / "overseer-account"), JARVIS_CONTROL_HOST="alpha", SSH_OPTIONS=str(options_log),
                         JARVIS_CONTROL_USER="overseer")
         self.settings.update(JARVIS_CONTROL_HOST="alpha", JARVIS_CONTROL_USER="overseer")
+        control_dir = Path(self.env["HOME"]) / ".cache" / "jarvis-ssh"
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(self.module, "SSH_CONTROL_DIR_MAX_BYTES", len(os.fsencode(control_dir))), \
                 patch.object(self.module.Watch, "live", lambda watch, now=None: True):
             watch = self.watch()
             [(side, output, error, _)] = watch.acquire(0, "ssh:alpha")
             presence = watch.presence("ssh:alpha")
         self.assertIsNone(error)
+        control_path = str(control_dir).replace("%", "%%")
+        options = ["ControlMaster=auto", "ControlPersist=60", f'ControlPath="{control_path}/%C"',
+                   "ServerAliveInterval=15", "ServerAliveCountMax=3", "alpha"]
+        self.assertEqual(options_log.read_text().splitlines(), options * 2)
+        self.assertEqual(control_dir.stat().st_mode & 0o777, 0o700)
         self.assertEqual(re.findall(r"^EVENT mail repo=app file=to-overseer destination=ssh:alpha root=(\S+)$",
                                     output, re.M), [str(clones["account"])])
         self.assertIn("reply in the account clone", output)
         self.assertEqual(self.initial_pass("ssh:alpha", clones["account"]).read_text(), output)
         self.assertEqual([tuple(row) for row in presence], [(str(clones["account"]), "ok", None)])
         self.assertEqual([clone.joinpath("hold").exists() for clone in clones.values()], [False, True])
+
+    def test_host_ssh_options_fit_the_socket_path(self):
+        target = self.module.Destination("ssh:alpha", "alpha", None)
+        boundary_home = "/Users/" + "a" * 20
+        percent_prefix = "/Users/" + "a" * 18
+        rows = ((boundary_home, boundary_home), ("/Users/" + "a" * 19 + "é", None),
+                (percent_prefix + "%v", percent_prefix + "%%v"),
+                ('/Users/quote"', None), (r"/Users/back\slash", None), ("/Users/${ROOT}", None),
+                ("relative", None))
+        for account_home, config_home in rows:
+            home = Path(account_home)
+            control_dir = home / ".cache" / "jarvis-ssh"
+            options = ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+                       "-o", f'ControlPath="{config_home}/.cache/jarvis-ssh/%C"',
+                       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"] if config_home else []
+            with self.subTest(home=home), patch.object(Path, "home", return_value=home), \
+                    patch.object(Path, "mkdir", autospec=True) as mkdir, patch.object(Path, "chmod", autospec=True) as chmod:
+                for command in ("bash -s", "kendex project list --json"):
+                    self.assertEqual(self.module.host_args(target, command), ["ssh", *options, "alpha", command])
+                if config_home:
+                    mkdir.assert_called_with(control_dir, mode=0o700, parents=True, exist_ok=True)
+                    chmod.assert_called_with(control_dir, 0o700)
+                else:
+                    mkdir.assert_not_called()
+                    chmod.assert_not_called()
 
     def test_initial_pass_refusals_leave_state_unchanged(self):
         self.mail(self.peer, "notice", "retained through refusal", "--to", "owner")
@@ -2869,7 +2905,8 @@ with open(sys.argv[1], "ab") as out:
             inside = self.home / "nested"
             inside.mkdir()
             self.assertEqual(self.module.home_root(inside), self.home)
-        self.executable("ssh", '#!/bin/sh\nprintf "%s\\n" "$1" >> "$SSH_LOG"\ncd "$REMOTE_ROOT" || exit\nexec '+BASH+' -s\n')
+        self.executable("ssh", '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\n'
+                        'printf "%s\\n" "$1" >> "$SSH_LOG"\ncd "$REMOTE_ROOT" || exit\nexec '+BASH+' -s\n')
         self.env.update(SSH_LOG=str(self.root / "ssh.log"), REMOTE_ROOT=str(self.peer))
         self.mail(self.peer, "notice", "remote owner", "--to", "owner")
         shutil.rmtree(self.peer / ".agents")
@@ -4480,7 +4517,7 @@ with open(sys.argv[1], "ab") as out:
         ready, release = threading.Event(), threading.Event()
         original = self.module.run
         def transport(args, *positional, **keywords):
-            if list(map(str, args[:2])) == ["ssh", "slow"]:
+            if str(args[0]) == "ssh" and args[-2] == "slow":
                 ready.set()
                 if not release.wait(30):
                     raise AssertionError("transport barrier not released")
@@ -4507,6 +4544,45 @@ with open(sys.argv[1], "ab") as out:
             watch.mail_pending["ssh:slow"].result(timeout=30)
             watch._poll(passes, pending, 2)
             self.assertIn("ssh:slow_failure", watch.state)
+
+    def test_host_mail_waits_after_a_pass_finishes(self):
+        self.settings["JARVIS_CONTROL_HOST"] = "alpha"
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            passes = Mock()
+            passes.submit.side_effect = lambda *args, **kwargs: Future()
+            local = Future()
+            side = "ssh:alpha"
+            with patch.object(self.module.time, "monotonic", return_value=0) as clock:
+                watch._poll(passes, local, 0)
+                first = watch.mail_pending[side]
+                clock.return_value = 12
+                watch._poll(passes, local, 12)
+                self.assertIs(watch.mail_pending[side], first)
+                first.set_result([])
+                watch._poll(passes, local, 13)
+                self.assertNotIn(side, watch.mail_pending)
+                clock.return_value = 21
+                watch._poll(passes, local, 22)
+                self.assertNotIn(side, watch.mail_pending)
+                clock.return_value = 22
+                watch._poll(passes, local, 23)
+                self.assertIn(side, watch.mail_pending)
+
+    def test_kept_ssh_stderr_does_not_block_watch_child(self):
+        # OpenSSH's background master can hold its debug stderr after the
+        # client has exited. Keep that fd past the client's deadline.
+        self.executable("ssh", '#!/bin/sh\nsleep 5 </dev/null >/dev/null &\n'
+                        'printf "mail receipt\\n"\nprintf "ssh diagnostic\\n" >&2\n')
+        self.settings["JARVIS_CONTROL_HOST"] = "alpha"
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            argv = self.module.host_args(watch.destination("ssh:alpha"), "bash -s")
+            with self.module.WatchPasses(watch, ()) as passes:
+                job = passes.submit(self.module.run, argv, data="", timeout=2)
+                result = job.result(timeout=4)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "mail receipt\n", "ssh diagnostic\n"))
+                self.assertEqual(passes.children, {})
 
     def test_instrument_control(self):
         # Each planted defect, in a disposable producer copy, turns its row red.
