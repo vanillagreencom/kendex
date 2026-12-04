@@ -466,6 +466,56 @@ build_tree() (
   cd -- "$1" && find . -mindepth 1 -print | LC_ALL=C sort
 )
 
+until_group_exits() { # PGID
+  local group="$1" active n=0
+  [ -n "$group" ] || return 1
+  while :; do
+    active="$(ps -A -o pgid= -o stat= | awk -v group="$group" '$1 == group && $2 !~ /^Z/ { print $1 }')" || return 1
+    [ -n "$active" ] || return 0
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || return 1
+    sleep 0.1
+  done
+}
+
+source_drift() {
+  local cache="$TMP_ROOT/cache-changing-detach" project="$TMP_ROOT/drift-checkout"
+  local registry="$TMP_ROOT/drift-registry.json" hold="$TMP_ROOT/change-hold"
+  local runtime="$project/skills/agent-runtime/runtime" key old_target cargo_group
+  mkdir -p "${runtime%/*}"
+  cp -R "$PKG/runtime" "$runtime"
+  printf '[{"folder":"%s","state":"ok","worktree":null}]\n' "$project" >"$registry"
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$runtime")"
+  old_target="$cache/build/agent-runtime/$key"
+  : >"$hold"
+  FAKE_KENDEX_REGISTRY="$registry" FAKE_CARGO_HOLD="$hold" run "$cache" "$SETUP" --detach --runtime "$runtime"
+  await_marker "$hold.pid" || fail 'detach: the changing checkout reaches Cargo'
+  read -r _ cargo_group <"$hold.pid"
+  printf '// changed during Cargo\n' >>"$runtime/src/lib.rs"
+  rm -- "$hold"
+  # The worker removes .lock before its keyed cleanup commands exit. They
+  # still count as users until the detached process group has stopped.
+  until_group_exits "$cargo_group" || { fail 'detach: the changing checkout finished claim cleanup'; return; }
+  if [ ! -e "$cache/bin/agent-runtime-$key" ] && [ ! -e "$old_target.failed" ]; then
+    pass 'detach: a source change leaves the old key unpublished and available for retry'
+  else
+    fail 'detach: a source change leaves the old key unpublished and available for retry'
+  fi
+  assert_contains "$(cat "$old_target.log")" "agent-runtime-setup: sources-changed key=$key" \
+    'detach: a source change records the mismatch in the build log'
+  mkdir -p "$old_target/release"
+  printf 'legacy executable\n' >"$old_target/release/agent-runtime"
+  FAKE_KENDEX_REGISTRY="$registry" run "$cache" "$SETUP" --runtime "$runtime"
+  assert_eq "$RC" 0 'prune: the updated checkout builds successfully' "$TMP_ROOT/err"
+  assert_eq "$(build_tree "$old_target")" "$(printf './release\n./release/agent-runtime\n')" \
+    'prune: source drift retires the abandoned private target and preserves legacy output'
+}
+
+if [ "${1:-}" = source-drift ]; then
+  source_drift
+  exit "$((FAIL != 0))"
+fi
+
 bounded_setup() { # SETUP ARGS...
   python3 - "$@" <<'PY'
 import subprocess
@@ -988,31 +1038,7 @@ assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY")" "$(printf './release\n.
 
 # A mutable checkout may change after setup selects a key, even while Cargo
 # is running. The completed executable must stay unpublished for that key.
-DC="$TMP_ROOT/cache-changing-detach"
-CHANGE_HOLD="$TMP_ROOT/change-hold"
-printf '[{"folder":"%s","state":"ok","worktree":null}]\n' "$TMP_ROOT/checkouts/package" >"$FAKE_KENDEX_REGISTRY"
-: >"$CHANGE_HOLD"
-FAKE_CARGO_HOLD="$CHANGE_HOLD" run "$DC" "$SETUP" --detach --runtime "$PACKAGE"
-await_marker "$CHANGE_HOLD.pid" || fail 'detach: the changing checkout reaches Cargo'
-printf '// changed during Cargo\n' >>"$PACKAGE/src/lib.rs"
-rm -- "$CHANGE_HOLD"
-until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the changing checkout released its claim'
-if [ ! -e "$DC/bin/agent-runtime-$KEY" ] && [ ! -e "$DC/build/agent-runtime/$KEY.failed" ]; then
-  pass 'detach: a source change leaves the old key unpublished and available for retry'
-else
-  fail 'detach: a source change leaves the old key unpublished and available for retry'
-fi
-assert_contains "$(cat "$DC/build/agent-runtime/$KEY.log")" "agent-runtime-setup: sources-changed key=$KEY" \
-  'detach: a source change records the mismatch in the build log'
-OLD_TARGET="$DC/build/agent-runtime/$KEY"
-mkdir -p "$OLD_TARGET/release"
-printf 'legacy executable\n' >"$OLD_TARGET/release/agent-runtime"
-run "$DC" "$SETUP" --runtime "$PACKAGE"
-assert_eq "$RC" 0 'prune: the updated checkout builds successfully' "$TMP_ROOT/err"
-assert_eq "$(build_tree "$OLD_TARGET")" "$(printf './release\n./release/agent-runtime\n')" \
-  'prune: source drift retires the abandoned private target and preserves legacy output'
-cp -p "$SRC/runtime/src/lib.rs" "$PACKAGE/src/lib.rs"
-printf '[]\n' >"$FAKE_KENDEX_REGISTRY"
+source_drift
 
 if [ "$(id -u)" -ne 0 ]; then
   DC="$TMP_ROOT/cache-start-read-only-log"
