@@ -3494,6 +3494,96 @@ fn reuse_of_the_real_pass_ends_after_a_later_failed_or_unfinished_attempt_on_tha
     assert!(!run_file(&directory(&next), "start").contains("pass-run="));
 }
 
+#[test]
+fn conflict_worker_failures_veto_reuse_and_restack_skip() {
+    for (case, scoped, later, ending, veto) in [
+        ("tied worker failure", true, false, "guard-exit=1", true),
+        ("unfinished worker", true, true, "", true),
+        (
+            "worker without a verdict",
+            true,
+            true,
+            "guard-exit=124 verdict=no-verdict",
+            true,
+        ),
+        ("passing worker", true, true, "guard-exit=0", false),
+        ("CI pending", false, true, "guard-exit=0", false),
+        ("unfinished CI-only start", false, true, "", false),
+    ] {
+        let w = World::new();
+        let base = w.head();
+        w.commit("source.rs");
+        let declaration = [("DEV_VALIDATE_FINDING_PREFIX", "FINDING:")];
+        let first = w.local(&[], &declaration);
+        assert!(first.status.success(), "{case}: {}", stderr(&first));
+        let pass = directory(&first);
+        let start = run_file(&pass, "start");
+        let pass_start = start
+            .lines()
+            .find_map(|line| line.strip_prefix("start="))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let attempted = w.worktree.join("tmp/dev-validate-0");
+        fs::create_dir(&attempted).unwrap();
+        let mut record = start.replace("validate-mode=full\n", "validate-mode=ci\n");
+        record = record.replace(
+            &format!("start={pass_start}\n"),
+            &format!("start={}\n", pass_start + u64::from(later)),
+        );
+        if scoped {
+            record.push_str(&format!("scoped=true\nrestack-conflict-base={base}\n"));
+        }
+        fs::write(attempted.join("start"), record).unwrap();
+        fs::copy(Path::new(&pass).join("paths"), attempted.join("paths")).unwrap();
+        fs::write(
+            attempted.join("cmd"),
+            if scoped { "echo worker" } else { "" },
+        )
+        .unwrap();
+        fs::write(attempted.join("log"), "fixture run\n").unwrap();
+        if !ending.is_empty() {
+            fs::write(
+                attempted.join("exit"),
+                format!("{ending} at=2026-01-01T00:00:00Z\n"),
+            )
+            .unwrap();
+        }
+
+        let restack = w.entry(
+            &[
+                "--restack-check",
+                "--worktree",
+                w.worktree.to_str().unwrap(),
+                "--base",
+                &base,
+            ],
+            &[],
+        );
+        let answer = text(&restack);
+        if veto {
+            assert_eq!(restack.status.code(), Some(1), "{case}: {answer}");
+            assert_eq!(field(&answer, "cause"), "newer-red", "{case}: {answer}");
+            assert_eq!(
+                field(&answer, "run-dir"),
+                attempted.to_str().unwrap(),
+                "{case}"
+            );
+        } else {
+            assert!(restack.status.success(), "{case}: {answer}");
+            assert_eq!(field(&answer, "restack"), "skip", "{case}: {answer}");
+            assert_eq!(field(&answer, "run-dir"), pass, "{case}");
+        }
+        let next = w.local(&[], &declaration);
+        assert!(next.status.success(), "{case}: {}", stderr(&next));
+        assert_eq!(
+            !run_file(&directory(&next), "start").contains(&format!("pass-run={pass}\n")),
+            veto,
+            "{case}"
+        );
+    }
+}
+
 /// A round's base, then its fix, restacked by hand onto an origin base
 /// branch that changed the line the base's own commit changed: the conflict
 /// is resolved in `conflict.txt` of the rewritten base commit, before the

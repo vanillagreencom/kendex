@@ -56,6 +56,10 @@ pub fn mode(word: &str) -> Result<ValidateMode> {
     }
 }
 
+pub(crate) fn is_ci_only(mode: ValidateMode, scoped: bool) -> bool {
+    mode == ValidateMode::Ci && !scoped
+}
+
 pub struct Timing {
     pub seconds: u64,
     pub started_at: String,
@@ -484,7 +488,10 @@ pub fn last_pass(worktree: &Path) -> Result<LastPass> {
     let mut red = None;
     let mut unknown = None;
     for run in runs(worktree)? {
-        if !matches!(run.get("validate-mode"), "full" | "range" | "docs") {
+        let Ok(mode) = mode(run.get("validate-mode")) else {
+            continue;
+        };
+        if is_ci_only(mode, run.get("scoped") == "true") {
             continue;
         }
         let no_finding = || {
@@ -493,15 +500,19 @@ pub fn last_pass(worktree: &Path) -> Result<LastPass> {
                 && fs::read_to_string(run.dir.join("log"))
                     .is_ok_and(|s| !s.lines().skip(1).any(|l| l.starts_with(prefix)))
         };
-        let passed = run.outcome() == Some(StageOutcome::Pass)
-            || (run.outcome() == Some(StageOutcome::NoVerdict) && no_finding());
+        let outcome = run.outcome();
+        let passed = outcome == Some(StageOutcome::Pass)
+            || (mode != ValidateMode::Ci
+                && outcome == Some(StageOutcome::NoVerdict)
+                && no_finding());
         let start = run.get("start").parse::<u64>();
         if !passed {
             match start {
                 Ok(start) => red = Some((start, run.dir)),
                 Err(_) => unknown = Some(run.dir),
             }
-        } else if !run.get("tree").is_empty()
+        } else if mode != ValidateMode::Ci
+            && !run.get("tree").is_empty()
             && !run.get("head").is_empty()
             && let Ok(start) = start
             && found.as_ref().is_none_or(|(old, _)| start > *old)
