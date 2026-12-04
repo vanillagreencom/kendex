@@ -238,6 +238,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
 - The watch observes lanes in flight. Reconciliation of a held Done close also reads `list` to check provider presence.
   - Each pass reads each host's `capabilities` once and makes one `read-many` per host for the hosted lanes' mailbox files under `<lane root>/tmp/lane-mail/<item>/`.
   - Its lane duty asks `cat`, `touch`, `status` on a `status=verb` host and `capture` on a `pane=verb` host.
+  - Its lane duty asks `read-many` for each hosted lane's checkout settings and handoff files on each pass.
   - Before a hosted relaunch it asks `stop`.
   - Each heartbeat asks `capabilities` of each provider host of an item's latest `running` or `stopped` record whose item no tracker read answered ended, and `list --json` of each such host that declares `park=verb`.
 - The wake:

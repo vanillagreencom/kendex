@@ -7519,7 +7519,7 @@ fn a_hosted_handoff_read_is_skipped_after_a_same_pass_close() {
             &provider,
             format!(
                 r#"#!/bin/sh
-if [ "$1" = cat ] && [ "${{4-}}" = '{gitfile}' ]; then
+if [ "$1" = read-many ]; then
   if [ '{close}' = false ] || jq -e '.lanes[] | select(.item == "issue-1" and .status == "done")' '{fleet}' >/dev/null; then
     : > '{refused}'
     echo 'lane-host-daytona: item-unknown item=issue-1' >&2
@@ -7532,7 +7532,6 @@ if [ "$1" = list ]; then
 fi
 exec '{ssh}' "$@"
 "#,
-                gitfile = root.join(".git").display(),
                 fleet = fleet.path().display(),
                 refused = refused.display(),
                 ssh = ssh.display()
@@ -13860,6 +13859,221 @@ fn a_hosted_lanes_handoff_is_read_through_its_provider() {
     }
 }
 
+#[test]
+fn hosted_handoff_reads_are_batched_and_fresh_each_pass() {
+    if !isolated_row("hosted_handoff_reads_are_batched_and_fresh_each_pass") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let world = HostedWorld::new(dir.path(), &server, &fleet);
+    let cases = [
+        ("KEN-4", "/remote/tree", "/remote/clone"),
+        ("KEN-5", "/remote/own", "/remote/own"),
+    ];
+    fleet.set_lanes(
+        cases
+            .iter()
+            .map(|(item, root, _)| hosted_lane(dir.path(), item, item, root))
+            .collect(),
+    );
+    let state = fleet.read();
+    world.plant_host(&[
+        ("capabilities", ok(VERB_LINE)),
+        ("capture --item KEN-4", ok("working\n")),
+        ("capture --item KEN-5", ok("working\n")),
+        (
+            "cat --item KEN-4 /remote/tree/.git",
+            ok("gitdir: /remote/clone/.git/worktrees/tree\n"),
+        ),
+        (
+            "cat --item KEN-5 /remote/own/.git/HEAD",
+            ok("ref: refs/heads/main\n"),
+        ),
+        (
+            "cat --item KEN-5 /remote/own/kendex.settings.toml",
+            ok("[env]\nORCH_STATE_DIR = 'ignored'\n"),
+        ),
+        (
+            "cat --item KEN-5 /remote/own/.kendex/settings.toml",
+            ok("[env]\nORCH_STATE_DIR = 'state'\n"),
+        ),
+    ]);
+    let disk = world.scripts.join("disk");
+    let first_state = "/remote/clone/tmp/items/KEN-4/workflow-state-KEN-4.json";
+    let second_state = "/remote/own/records/items/KEN-5/workflow-state-KEN-5.json";
+    // The default private env outranks both settings files on the clone.
+    on_disk(&disk, "/remote/own/.env.local", "ORCH_STATE_DIR=records\n");
+    on_disk(&disk, second_state, r#"{"handoff":{"branch":"main"}}"#);
+    lane_driver!(server, fleet, readers, driver);
+    driver.scripts = world.scripts.clone();
+    let mut previous = None;
+    let (mut starts, mut batches) = (0, 0);
+    for turn in 0..2 {
+        let produced = driver.pass(&state);
+        assert!(produced.failed.is_none(), "{:?}", produced.failed);
+        assert_eq!(
+            event_lines(&produced).contains(&"EVENT handoff KEN-5".to_owned()),
+            turn == 0
+        );
+        assert_eq!(
+            driver.baseline.get("clone-root", "KEN-5"),
+            Some("/remote/own")
+        );
+
+        let log = world.host_log();
+        let requests = world.log("requests.jsonl");
+        let current: Vec<Vec<Value>> = requests[batches..]
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for (item, root, clone) in cases {
+            let old_calls = log[starts..]
+                .iter()
+                .filter(|line| {
+                    let args = line.split_once(' ').unwrap().1;
+                    args == format!("touch --item {item}")
+                        || args
+                            .strip_prefix(&format!("cat --item {item} "))
+                            .is_some_and(|path| {
+                                [root, clone].iter().any(|prefix| {
+                                    path.strip_prefix(prefix).is_some_and(|tail| {
+                                        matches!(
+                                            tail,
+                                            "/.git"
+                                                | "/.git/HEAD"
+                                                | "/.env.local"
+                                                | "/kendex.settings.toml"
+                                                | "/.kendex/settings.toml"
+                                        ) || tail.ends_with(&format!("/workflow-state-{item}.json"))
+                                    })
+                                })
+                            })
+                })
+                .count();
+            let batch_calls = current
+                .iter()
+                .filter(|batch| batch.iter().any(|row| row["item"] == item))
+                .count();
+            let calls = old_calls + batch_calls;
+            assert!(
+                (1..=2).contains(&calls),
+                "pass {turn}, {item} spent {calls} provider calls: {:?}",
+                &log[starts..]
+            );
+        }
+        assert_eq!(
+            log[starts..]
+                .iter()
+                .filter(|line| line.ends_with(" read-many"))
+                .count(),
+            current.len()
+        );
+        if let Some(old) = previous.replace(current) {
+            assert_eq!(previous.as_ref(), Some(&old));
+        }
+        starts = log.len();
+        batches = requests.len();
+    }
+    on_disk(&disk, first_state, r#"{"handoff":{"branch":"new"}}"#);
+    let fresh = driver.pass(&state);
+    assert!(
+        event_lines(&fresh).contains(&"EVENT handoff KEN-4".to_owned()),
+        "{fresh:?}"
+    );
+}
+
+#[test]
+fn hosted_handoff_resolves_a_named_env_and_keeps_batch_refusals() {
+    if !isolated_row("hosted_handoff_resolves_a_named_env_and_keeps_batch_refusals") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let world = HostedWorld::new(dir.path(), &server, &fleet);
+    fleet.set_lanes(vec![hosted_lane(
+        dir.path(),
+        "KEN-4",
+        "KEN-4",
+        "/remote/tree",
+    )]);
+    let state = fleet.read();
+    lane_driver!(server, fleet, readers, driver);
+    driver.scripts = world.scripts.clone();
+    for (case, listing, keeps_handoff) in [
+        ("custom env", None, true),
+        ("sandbox missing", Some(ok("")), false),
+        (
+            "sandbox listed",
+            Some(ok("o/r/KEN-4\trunning\t1m\tbox\n")),
+            true,
+        ),
+        ("list refused", Some(answer(1, "")), true),
+    ] {
+        let mut answers = vec![
+            ("capabilities", ok(VERB_LINE)),
+            ("capture --item KEN-4", ok("working\n")),
+        ];
+        let refused = listing.is_some();
+        if let Some(listing) = listing {
+            answers.extend([
+                (
+                    "read-many",
+                    json!({"exit": 1, "stderr": "lane-host: item-unknown item=KEN-4\n"}),
+                ),
+                ("list", listing),
+            ]);
+        } else {
+            answers.extend([
+                (
+                    "cat --item KEN-4 /remote/tree/.git",
+                    ok("gitdir: /remote/clone/.git/worktrees/tree\n"),
+                ),
+                (
+                    "cat --item KEN-4 /remote/tree/kendex.settings.toml",
+                    ok("[env]\nKENDEX_ENV_FILE = '.private'\n"),
+                ),
+                (
+                    "cat --item KEN-4 /remote/tree/.env.local",
+                    ok("ORCH_STATE_DIR=ignored\n"),
+                ),
+                (
+                    "cat --item KEN-4 /remote/tree/.private",
+                    ok("ORCH_STATE_DIR=custom\n"),
+                ),
+                (
+                    "cat --item KEN-4 /remote/clone/custom/items/KEN-4/workflow-state-KEN-4.json",
+                    ok(r#"{"handoff":{"branch":"custom"}}"#),
+                ),
+            ]);
+        }
+        world.plant_host(&answers);
+        driver.baseline.apply(Change::Set {
+            kind: "handoff".into(),
+            identity: "KEN-4".into(),
+            value: "previous".into(),
+        });
+        let produced = driver.pass(&state);
+        let event = event_lines(&produced).contains(&"EVENT handoff KEN-4".to_owned());
+        assert_eq!(event, !refused, "{case}: {produced:?}");
+        let handoff = driver.baseline.get("handoff", "KEN-4");
+        assert_eq!(handoff.is_some(), keeps_handoff, "{case}: {produced:?}");
+        if refused && keeps_handoff {
+            assert_eq!(handoff, Some("previous"), "{case}");
+            let failure = produced.failed.as_deref().unwrap();
+            assert!(
+                failure.starts_with("handoff-read-failed item=KEN-4 ")
+                    && failure.contains("item-unknown item=KEN-4"),
+                "{case}: {failure}"
+            );
+        } else {
+            assert!(produced.failed.is_none(), "{case}: {produced:?}");
+        }
+    }
+}
+
 /// A hosted lane's handoff read its host refused is judged by the
 /// provider's list. A sandbox the provider no longer lists, as after the
 /// lane's own close-out, holds no handoff, so the item's handoff row is
@@ -14000,17 +14214,18 @@ fn a_hosted_lanes_files_are_asked_only_under_its_host_root() {
                 format!("{{\"handoff\":{handoff}}}\n"),
             ),
         ] {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
+            on_disk(&dir.path().join("disk"), path.to_str().unwrap(), &text);
         }
         let log = dir.path().join("provider.log");
         let provider = dir.path().join("provider");
         write_executable(
             &provider,
             format!(
-                "#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{log}'\nroot='{root}'\ncase \"$1\" in\n  capabilities) printf '{SSH_LINE}\\n' ;;\n  cat) case \"$4\" in \"$root\"/*) [ -f \"$4\" ] || exit 2; exec cat -- \"$4\" ;; esac\n       echo \"lane-host-fake: cat-path-outside-root item=$3 path=$4 root=$root\" >&2; exit 1 ;;\n  touch) exit 0 ;;\n  status) echo running ;;\n  *) exit 64 ;;\nesac\n",
+                "#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{log}'\nroot='{root}'\nworld='{world}'\ncase \"$1\" in\n  capabilities) printf '{SSH_LINE}\\n' ;;\n  cat) case \"$4\" in \"$root\"/*) [ -f \"$world/disk$4\" ] || exit 2; exec cat -- \"$world/disk$4\" ;; esac\n       echo \"lane-host-fake: cat-path-outside-root item=$3 path=$4 root=$root\" >&2; exit 1 ;;\n  read-many) LANE_HOST_WORLD=\"$world\" exec '{fixture}' read-many ;;\n  touch) exit 0 ;;\n  status) echo running ;;\n  *) exit 64 ;;\nesac\n",
                 log = log.display(),
                 root = host_root.display(),
+                world = dir.path().display(),
+                fixture = fixtures().join("lane-host/provider").display(),
             ),
         );
         let mut launched = lane_record(
@@ -14052,6 +14267,14 @@ fn a_hosted_lanes_files_are_asked_only_under_its_host_root() {
                 .filter(|l| l.starts_with("cat ") && !l.contains(&host_root.display().to_string()))
                 .collect();
             assert_eq!(outside, Vec::<&str>::new(), "{at}");
+            let requests =
+                std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap_or_default();
+            for batch in requests.lines() {
+                for row in serde_json::from_str::<Vec<Value>>(batch).unwrap() {
+                    let path = Path::new(row["path"].as_str().unwrap());
+                    assert!(path.starts_with(&host_root), "{at}: {path:?}");
+                }
+            }
             let handed = event_lines(&produced).contains(&"EVENT handoff KEN-4".to_owned());
             assert_eq!(handed, said, "{at}");
         }

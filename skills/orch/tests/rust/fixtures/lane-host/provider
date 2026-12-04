@@ -2,8 +2,9 @@
 # A provider standing for a remote host: the hosted rows name a link to it
 # as a record's host. Its world is the directory `LANE_HOST_WORLD` names,
 # which the rows' link wrapper sets. `cat --item I PATH` serves `disk/PATH` there, exit 2 for a
-# file the host has not; `touch` answers 0; `status` reads the harness
-# running; `capabilities` the SSH kind with a local pane. Every other verb, and any argv that answers otherwise, is
+# file the host has not; `read-many` serves the same files with per-path
+# replies; `touch` answers 0; `status` reads the harness running;
+# `capabilities` is the SSH kind with a local pane. Every other verb, and any argv that answers otherwise, is
 # answered from the JSON map `provider.json` there, keyed by the argv joined
 # with one space, or by `<ORCH_LANE_HOST> <argv>`, or by either with `#N`
 # appended for the Nth call of that argv: `{exit?, stdout?, stderr?,
@@ -22,7 +23,7 @@ host="${ORCH_LANE_HOST-unset}"
 line="ORCH_LANE_HOST=$host $*"
 prior=0
 [ ! -f "$world/provider.log" ] || prior="$(grep -cxF -- "$line" "$world/provider.log")" || prior=0
-printf '%s\n' "$line" >> "$world/provider.log"
+[ "${LANE_HOST_BATCH_ROW:-}" = 1 ] || printf '%s\n' "$line" >> "$world/provider.log"
 key="$*"
 nth="#$((prior + 1))"
 reply=""
@@ -35,8 +36,30 @@ if [ -z "$reply" ]; then
       printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=local\n'
       exit 0 ;;
     cat)
-      [ -f "$world/disk${4:-}" ] || exit 2
+      [ -e "$world/disk${4:-}" ] || exit 2
       exec cat -- "$world/disk${4:-}" ;;
+    read-many)
+      python3 - "$0" "$world/requests.jsonl" 3<&0 <<'READ_MANY'
+import base64
+import json
+import os
+import subprocess
+import sys
+
+requests = json.load(os.fdopen(3))
+with open(sys.argv[2], "a") as log:
+    print(json.dumps(requests), file=log)
+environment = dict(os.environ, LANE_HOST_BATCH_ROW="1")
+rows = []
+for row in requests:
+    result = subprocess.run([sys.argv[1], "cat", "--item", row["item"], row["path"]],
+                            env=environment, capture_output=True)
+    rows.append(dict(row, status=result.returncode,
+                     data=base64.b64encode(result.stdout if result.returncode == 0 else b"").decode(),
+                     error=result.stderr.decode(errors="replace")))
+print(json.dumps(rows))
+READ_MANY
+      exit $? ;;
     touch) exit 0 ;;
     status) printf 'running\n'; exit 0 ;;
   esac
