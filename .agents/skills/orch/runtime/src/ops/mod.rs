@@ -1857,6 +1857,80 @@ mod tests {
     }
 
     #[test]
+    fn a_hosted_launch_never_repeats_a_join_send_after_a_moved_record() {
+        use agent_runtime::reading::Reading;
+        use records::Record;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = fleet_file(root);
+        let mut doc = object(&path);
+        doc["lanes"][0]["status"] = LaneStatus::Running.word().into();
+        doc["lanes"][0]["mail_root"] = serde_json::json!(root);
+        doc["lanes"][0]["repo"] = "owner/repo".into();
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let mail = root.join("lane-mail");
+        // Count invocations at the mailbox program boundary. Its real
+        // delivery key can hide duplicate sends from an inbox row count.
+        crate::write_executable(
+            &mail,
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> mail.calls || exit 1\nprintf 'lane-mail: sent item=KEN-4437 id=join-1 monitor=none\\n'\n",
+        );
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.to_path_buf(),
+                common: root.to_path_buf(),
+            },
+            &[(
+                crate::settings::LANE_MAIL_CLI_KEY.into(),
+                mail.into_os_string(),
+            )],
+            &crate::settings::Flags {
+                state_dir: Some(root.to_path_buf()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let host = Host {
+            still_runs: &|id| Reading::Live(id.clone()),
+            admission: Some(admission::AdmissionReads {
+                item: Box::new(|_: &Clis, _: &str, _: &str, _: Option<&str>| {
+                    Ok(ItemRead {
+                        blocked_by_launch: Some(vec!["KEN-4437".into()]),
+                        ..ItemRead::default()
+                    })
+                }),
+                ..no_reads()
+            }),
+            accounts: Some(&settings),
+            ..host()
+        };
+        let launch = Request::LaunchLane(Box::new(LaunchLane {
+            host: Some("/opt/provider".into()),
+            tracker: Some("linear".into()),
+            repo: Some("owner/repo".into()),
+            account: Some("/accounts/claude".into()),
+            effort: Some("high".into()),
+            mail_root: root.display().to_string(),
+            ..launch_fields("KEN-4468")
+        }));
+        let write = std::cell::Cell::new(Some(Record::RecordOverseerLedger(
+            ledger::RecordOverseerLedger::BacklogAudit { backlog: 17 },
+        )));
+        let result = apply_interleaved(&path, &launch, &env(), LOCK, Some(&host), &|| {
+            if let Some(record) = write.take() {
+                records::apply_record(&path, &record, &settings, &env(), LOCK).unwrap();
+            }
+        });
+        let calls = fs::read_to_string(root.join("mail.calls")).unwrap();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), ["send"]);
+        assert_eq!(result.unwrap_err().key(), "record-changed");
+        assert_eq!(object(&path)["last_backlog_audit"]["backlog"], 17);
+        assert!(fleet(&path).lanes[0].carried.is_empty());
+    }
+
+    #[test]
     fn a_directive_settlement_cannot_follow_a_replaced_owed_record() {
         use mail::{Credit, DirectiveSend, DirectiveWrite, RecordDirectiveSend, SendResult, Word};
 
