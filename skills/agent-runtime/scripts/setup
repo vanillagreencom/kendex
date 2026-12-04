@@ -301,13 +301,23 @@ EOF
   # cover. One of them may share a key the dep-info names for another.
   unrecorded=" "
   for candidate in $candidates; do
-    [ -d "$builds/$candidate" ] && [ -e "$cache/bin/$name-$candidate" ] || continue
-    dep_info="$builds/$candidate/release/$name.d"
+    [ -e "$cache/bin/$name-$candidate" ] || continue
+    directory="$builds/$candidate"
+    [ -e "$directory" ] || [ -L "$directory" ] || continue
+    release="$directory/release"
+    dep_info="$release/$name.d"
+    # Only a searchable parent lets setup treat a child as missing.
+    [ -d "$directory" ] && [ -x "$directory" ] || skip dep-info-unread "path=$dep_info"
+    if [ -e "$release" ] || [ -L "$release" ]; then
+      [ -d "$release" ] && [ -x "$release" ] || skip dep-info-unread "path=$dep_info"
+    fi
     builders=""
-    [ ! -f "$dep_info" ] ||
+    if [ -e "$dep_info" ] || [ -L "$dep_info" ]; then
+      [ -f "$dep_info" ] || skip dep-info-unread "path=$dep_info"
       builders="$(awk '{ gsub(/\\ /, "\001"); for (i = 1; i <= NF; i++) { f = $i; gsub(/\001/, " ", f)
         if (f ~ /^\/.*\/src\/main\.rs$/) { sub(/\/src\/main\.rs$/, "", f); print f } } }' \
         "$dep_info" 2>/dev/null)" || skip dep-info-unread "path=$dep_info"
+    fi
     if [ -z "$builders" ]; then
       unrecorded="$unrecorded$candidate "
       continue

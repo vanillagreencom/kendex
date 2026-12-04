@@ -335,6 +335,7 @@ hosted_prune() {
   local source="$TMP_ROOT/hosted-source" clone="$TMP_ROOT/hosted clone" lane="$TMP_ROOT/hosted-worktree"
   local cache="$TMP_ROOT/cache-hosted-prune" name package runtime old old_key key lane_key output before fixture_key
   local running_key running_binary running_build runner foreign_key foreign_binary foreign_build dep_info
+  local unread_path denied_cache denied_path denied_dep_info
   local agent_setup="$clone/.agents/skills/agent-runtime/scripts/setup"
   local orch_setup="$clone/.agents/skills/orch/scripts/setup"
   local -a protected_bins=() protected_builds=()
@@ -390,19 +391,22 @@ hosted_prune() {
   assert_contains "$ERR" "prune-skipped cause=checkout-unrecorded runtime=$source" \
     "hosted prune: another clone's dep-info still vetoes cleanup"
   if [ "$(id -u)" -ne 0 ]; then
-    chmod -- 000 "$dep_info"
-    DAYTONA_SANDBOX_ID=fixture run "$cache" "$agent_setup"
-    chmod -- 644 "$dep_info"
-    assert_eq "$RC|$ERR" "0|agent-runtime-setup: prune-skipped cause=dep-info-unread path=$dep_info" \
-      'hosted prune: a failed dep-info read identifies the file and skips cleanup'
-    if [ -x "$cache/bin/agent-runtime-$old_key" ] && [ -d "$old" ]; then
-      pass 'hosted prune: an unread dep-info keeps an otherwise unused binary and build'
-    else
-      fail 'hosted prune: an unread dep-info keeps an otherwise unused binary and build'
-    fi
-    # Keep the control's failed assertions visible if the prior setup retired
-    # the old key. The later rows need that key as input.
-    if [ ! -x "$cache/bin/agent-runtime-$old_key" ] || [ ! -d "$old" ]; then return; fi
+    for unread_path in "$dep_info" "$foreign_build/release" "$foreign_build"; do
+      denied_cache="$cache-denied-${unread_path##*/}"
+      cp -R "$cache" "$denied_cache"
+      denied_path="$denied_cache/${unread_path#"$cache"/}"
+      denied_dep_info="$denied_cache/${dep_info#"$cache"/}"
+      chmod -- 000 "$denied_path"
+      DAYTONA_SANDBOX_ID=fixture run "$denied_cache" "$agent_setup"
+      chmod -- u+rwX "$denied_path"
+      assert_eq "$RC|$ERR" "0|agent-runtime-setup: prune-skipped cause=dep-info-unread path=$denied_dep_info" \
+        "hosted prune: access denied at ${unread_path#"$foreign_build"/} identifies the dep-info path"
+      if [ -x "$denied_cache/bin/agent-runtime-$old_key" ] && [ -d "$denied_cache/${old#"$cache"/}" ]; then
+        pass "hosted prune: access denied at ${unread_path#"$foreign_build"/} preserves the other binary and build"
+      else
+        fail "hosted prune: access denied at ${unread_path#"$foreign_build"/} preserves the other binary and build"
+      fi
+    done
   fi
   rm -- "$dep_info"
   protected_bins+=("$foreign_binary")
