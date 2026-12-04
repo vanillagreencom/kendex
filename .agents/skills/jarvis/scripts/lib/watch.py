@@ -42,6 +42,9 @@ OWNER_WAIT_SECS = 600
 UNANSWERED_EVERY_SECS = 300
 FORWARD_EVERY_SECS = 60
 LOCAL_MAIL_EVERY_SECS = 10
+# macOS sun_path also holds the slash, the 40-byte expanded %C, OpenSSH's
+# 17-byte temporary socket suffix and the terminating NUL.
+SSH_CONTROL_DIR_MAX_BYTES = 104 - (1 + 40 + 17 + 1)
 # A controller is live while its heartbeat is this recent. A restarted
 # controller that exits inside this window of its restart has not outlived
 # it, so that exit fails the restart rather than opening another.
@@ -92,13 +95,16 @@ def host_args(destination, command):
         # user's home, with every argument kept verbatim.
         command = "sudo -n -H -u %s -- bash -l -c %s" % (shlex.quote(destination.user), shlex.quote("cd && " + command))
     control_dir = Path.home() / ".cache" / "kendex-ssh"
+    if len(os.fsencode(control_dir)) > SSH_CONTROL_DIR_MAX_BYTES:
+        return ["ssh", destination.host, command]
     try:
         control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         control_dir.chmod(0o700)
     except OSError as error:
         raise failure("host-ssh", error) from error
     return ["ssh", "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
-            "-o", f'ControlPath="{control_dir}/%C"', destination.host, command]
+            "-o", f'ControlPath="{control_dir}/%C"',
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", destination.host, command]
 
 
 # One `kendex project list --json` entry; linked is whether the folder is a

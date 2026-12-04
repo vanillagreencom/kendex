@@ -3157,6 +3157,35 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         self.assertEqual((remote["homeId"], remote["revision"]), (main["homeId"], main["revision"]))
         self.assertEqual(len(list((self.root / "runtime").rglob("owner-asks.json"))), 1)
 
+    def test_satellite_forward_ssh_options_fit_the_socket_path(self):
+        log = self.root / "forward-ssh-argv"
+        self.executable("ssh", '#!/bin/sh\nprintf "%s\\n" "$@" > "$SSH_ARGV"\n'
+                        'while [ "$1" = -o ]; do shift 2; done\n'
+                        '[ "$1" = main ] || exit 96\nexec ' + shlex.quote(BASH) + ' -c "$2"\n')
+        role = owner_asks.watch.Role("satellite", "main", "/srv/Jarvis home")
+        script = 'printf "%s\\n" "$1" "$2"; cat'
+        argument = "owner request"
+        for home, keep in ((Path("/Users/" + "a" * 20), True), (Path("/Users/" + "a" * 19 + "é"), False)):
+            control_dir = home / ".cache" / "kendex-ssh"
+            options = ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+                       "-o", f'ControlPath="{control_dir}/%C"',
+                       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"] if keep else []
+            with self.subTest(home=home), patch.dict(os.environ, dict(self.env, SSH_ARGV=str(log)), clear=True), \
+                    patch.object(Path, "home", return_value=home), patch.object(Path, "mkdir", autospec=True) as mkdir, \
+                    patch.object(Path, "chmod", autospec=True) as chmod:
+                cause, result = owner_asks.forward.host_call(role, time.monotonic() + 10, script, [argument], "request data\n")
+                self.assertEqual(cause, "ok")
+                self.assertEqual((result.returncode, result.stdout), (0, role.home + "\n" + argument + "\nrequest data\n"))
+                *connection, command = log.read_text().splitlines()
+                self.assertEqual(connection, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *options, "main"])
+                self.assertEqual(shlex.split(command), ["bash", "-c", script, "forward", role.home, argument])
+                if keep:
+                    mkdir.assert_called_once_with(control_dir, mode=0o700, parents=True, exist_ok=True)
+                    chmod.assert_called_once_with(control_dir, 0o700)
+                else:
+                    mkdir.assert_not_called()
+                    chmod.assert_not_called()
+
     def test_satellite_lists_remote_owner_reserved_asks_and_refuses_unread_origin(self):
         satellite = make_project(self.root / "satellite", overseer=False)
         (satellite / "kendex.settings.toml").write_text('[env]\nJARVIS_MAIN_HOST="main:' + str(self.home) + '"\n')

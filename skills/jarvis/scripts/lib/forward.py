@@ -354,13 +354,16 @@ def host_call(role, deadline, script, args, data=None, reached=None):
     if remaining < 1:
         return UNREACHABLE, "budget-spent"
     try:
+        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % CONNECT_SECONDS]
         control_dir = Path.home() / ".cache" / "kendex-ssh"
-        control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        control_dir.chmod(0o700)
-        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % CONNECT_SECONDS,
-                   "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
-                   "-o", f'ControlPath="{control_dir}/%C"', role.dest,
-                   "bash -c " + shlex.quote(script) + " forward " + " ".join(map(shlex.quote, [role.home, *args]))]
+        if len(os.fsencode(control_dir)) <= watch.SSH_CONTROL_DIR_MAX_BYTES:
+            control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            control_dir.chmod(0o700)
+            command.extend(["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+                            "-o", f'ControlPath="{control_dir}/%C"',
+                            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"])
+        command.extend([role.dest, "bash -c " + shlex.quote(script) + " forward " +
+                        " ".join(map(shlex.quote, [role.home, *args]))])
         result = watch.run(command, data=data, operation="forward-host", timeout=remaining)
     except OSError as error:
         return "send-failed", str(error)
