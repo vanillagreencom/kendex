@@ -465,7 +465,9 @@ fn abort_with_observation(note: &str, observation: Value) -> TransferAbort {
 fn abort_fields(abort: &TransferAbort) -> Value {
     let mut fields = Value::Object(abort.diagnostics.clone());
     fields["note"] = json!(abort.note);
-    fields["cause"] = json!(abort.cause);
+    if abort.note != "successor-not-ready" || abort.cause != abort.note {
+        fields["cause"] = json!(abort.cause);
+    }
     if let Some(account) = &abort.account {
         fields["account"] = json!(account);
     }

@@ -1250,12 +1250,7 @@ impl Operation<'_> {
                         Ok(token) => match self.close_pane(token)? {
                             Close::Closed => "pane-closed",
                             Close::AlreadyGone => "pane-gone",
-                            Close::Unreadable { cause } => {
-                                return Ok(Recovered::Pending {
-                                    note: "harness-exited",
-                                    cause: Some(cause),
-                                });
-                            }
+                            Close::Unreadable { .. } => "pane-close-unreadable",
                         },
                         Err(_) => "pane-unrecorded",
                     };
