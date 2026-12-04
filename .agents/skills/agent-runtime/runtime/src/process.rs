@@ -1206,21 +1206,25 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Send `SIG<name>` to `pid` through the one runner, counted under
 /// `signal`. `true` when `kill` delivered it; `false` when it refused,
 /// as for a pid no process holds.
-fn signal(pid: u32, name: &str) -> Result<bool> {
+fn signal(pid: u32, name: &str, group: Option<&host::GroupGuard>) -> Result<bool> {
     let caller = host::Caller {
         program: "kill",
         operation: "kill",
         tag: Some("signal"),
     };
-    let output = host::start(
-        caller,
-        OsStr::new("kill"),
-        &[&format!("-{name}"), &pid.to_string()],
-        host::Place::default(),
-        None,
-        false,
-        KILL_TIMEOUT,
-    )
+    let args: &[&str] = &[&format!("-{name}"), &pid.to_string()];
+    let output = match group {
+        Some(group) => group.run(caller, OsStr::new("kill"), args, KILL_TIMEOUT),
+        None => host::start(
+            caller,
+            OsStr::new("kill"),
+            args,
+            host::Place::default(),
+            None,
+            false,
+            KILL_TIMEOUT,
+        ),
+    }
     .map_err(|failed| failed.into_error(caller))?;
     if output.status.code().is_none() {
         return Err(Error::External {
@@ -1238,6 +1242,14 @@ fn signal(pid: u32, name: &str) -> Result<bool> {
 /// as `Unreadable`, since a process that cannot be read cannot be confirmed
 /// ended.
 pub fn stop_identities(targets: &[Identity], grace: Duration) -> Result<Stop> {
+    stop_identities_in(targets, grace, None)
+}
+
+fn stop_identities_in(
+    targets: &[Identity],
+    grace: Duration,
+    group: Option<&host::GroupGuard>,
+) -> Result<Stop> {
     let mut live: Vec<Identity> = Vec::new();
     for t in targets {
         match still_runs(t) {
@@ -1261,7 +1273,7 @@ pub fn stop_identities(targets: &[Identity], grace: Duration) -> Result<Stop> {
                 Reading::Gone => continue,
                 Reading::Unreadable { cause } => return Ok(unreadable(id.pid, cause, sent)),
             }
-            let delivered = match signal(id.pid, sig) {
+            let delivered = match signal(id.pid, sig, group) {
                 Ok(delivered) => delivered,
                 Err(error) => {
                     return Ok(Stop::Unreadable {
@@ -1330,6 +1342,15 @@ pub fn stop_identities(targets: &[Identity], grace: Duration) -> Result<Stop> {
 /// something else now; `Unreadable` when a read the stop depends on failed,
 /// nothing signalled past it.
 pub fn stop_tree(root: &Identity, matches: &dyn Fn(&str) -> bool, grace: Duration) -> Result<Stop> {
+    stop_tree_in(root, matches, grace, None)
+}
+
+pub(crate) fn stop_tree_in(
+    root: &Identity,
+    matches: &dyn Fn(&str) -> bool,
+    grace: Duration,
+    group: Option<&host::GroupGuard>,
+) -> Result<Stop> {
     match still_runs(root) {
         Reading::Live(_) => {}
         Reading::Gone => {
@@ -1356,7 +1377,7 @@ pub fn stop_tree(root: &Identity, matches: &dyn Fn(&str) -> bool, grace: Duratio
             Reading::Unreadable { cause } => return Ok(unreadable(pid, cause, false)),
         }
     }
-    stop_identities(&targets, grace)
+    stop_identities_in(&targets, grace, group)
 }
 
 /// The members of the process group `leader` leads, read in one table: every
@@ -2420,7 +2441,7 @@ mod tests {
         let _signalling = SIGNALLING.lock().unwrap_or_else(PoisonError::into_inner);
         let mut child = Held::sleep();
         let before = host::counts().of("kill", Some("signal"));
-        assert!(signal(child.pid(), "TERM").unwrap());
+        assert!(signal(child.pid(), "TERM", None).unwrap());
         let status = child.0.wait().unwrap();
         assert_eq!(status.signal(), Some(15));
         assert_eq!(host::counts().of("kill", Some("signal")), before + 1);
@@ -2441,7 +2462,7 @@ mod tests {
             .unwrap();
         let gone = pid_max.checked_add(1).unwrap();
         let before = host::counts().of("kill", Some("signal"));
-        assert!(!signal(gone, "TERM").unwrap());
+        assert!(!signal(gone, "TERM", None).unwrap());
         assert_eq!(host::counts().of("kill", Some("signal")), before + 1);
     }
 }

@@ -1390,9 +1390,28 @@ impl Operation<'_> {
         Ok(())
     }
 
+    pub(crate) fn transfer_stop_end(
+        &self,
+        intent: &Intent,
+        progress: &crate::intent::TmuxTransfer,
+    ) -> Reading<()> {
+        match &progress.execution {
+            Some(crate::intent::TransferExecution::Ended) => Reading::Gone,
+            Some(crate::intent::TransferExecution::Guarded { group }) => group_reading(group),
+            None => match progress.stop_owner.as_ref().or(intent.owner.as_ref()) {
+                Some(owner) if Some(owner) == intent.owner.as_ref() => {
+                    self.transfer_stop_job_end(owner)
+                }
+                _ => Reading::Unreadable {
+                    cause: "stop-job-unbound",
+                },
+            },
+        }
+    }
+
     /// The claimed job's sidecar still names the unit or process group
     /// whose exit has to be proved before returning a surviving predecessor.
-    pub(crate) fn transfer_stop_job_end(&self, owner: &Owner) -> Reading<()> {
+    fn transfer_stop_job_end(&self, owner: &Owner) -> Reading<()> {
         let Ok(pid) = u32::try_from(owner.pid) else {
             return Reading::Unreadable {
                 cause: "stop-owner-unreadable",

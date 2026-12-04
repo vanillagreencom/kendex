@@ -426,6 +426,30 @@ pub enum TransferStop {
 pub struct TransferAbort {
     pub note: String,
     pub cause: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_kind: Option<crate::stop::Kind>,
+}
+
+impl TransferAbort {
+    pub(crate) fn new(note: &str, cause: &str) -> Self {
+        Self {
+            note: note.to_owned(),
+            cause: cause.to_owned(),
+            account: None,
+            stop_kind: None,
+        }
+    }
+}
+
+/// How to prove that the last possibly signalled stop cannot send another
+/// command. An unanswered command can outlive the Rust call that timed out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum TransferExecution {
+    Guarded { group: Identity },
+    Ended,
 }
 
 /// A versioned member of the obligation set. An older runtime rejects this
@@ -438,12 +462,14 @@ pub struct TmuxTransfer {
     pub predecessor: Option<Identity>,
     pub stop: TransferStop,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<TransferExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_owner: Option<Owner>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_in_progress: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort: Option<TransferAbort>,
-    /// First exact observation of the stop job ended, before its grace.
+    /// First exact observation that the stop execution ended, before grace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_ended_ms: Option<u64>,
 }

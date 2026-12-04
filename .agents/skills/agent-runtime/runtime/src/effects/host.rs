@@ -30,7 +30,8 @@ use crate::controller::{AdoptController, AdoptionHostRead, AdoptionRead, Control
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{
-    BoundSession, Obligation, OpenedPane, Phase, Role, TmuxTransfer, TransferAbort, TransferStop,
+    BoundSession, Obligation, OpenedPane, Phase, Role, TmuxTransfer, TransferAbort,
+    TransferExecution, TransferStop,
 };
 
 /// The job record of the tmux server a fleet start made, beside the fleet
@@ -836,6 +837,17 @@ impl Operation<'_> {
         Ok(read)
     }
 
+    /// A transfer can settle an ended runner after the same two independent
+    /// stale reads that settle its recorded process obligation.
+    pub(crate) fn read_transfer_runner(&mut self, id: &Identity) -> Result<ProcessRead> {
+        Ok(match self.read_process(id)? {
+            ProcessRead::Stale { .. } if self.obligations.stale_readings(id) >= 2 => {
+                ProcessRead::Gone
+            }
+            read => read,
+        })
+    }
+
     /// This run read `id` stale: counted once per run as one independent
     /// reading, written; the second reading settles the identity, never a
     /// signal to the reused pid.
@@ -1558,11 +1570,36 @@ impl Operation<'_> {
         }
         let grace = self.run.close_grace.get()?;
         let mut progress = self.obligations.transfer();
+        let guard = host::GroupGuard::start()
+            .map_err(|error| error.to_string())
+            .and_then(|guard| match process::identity(guard.process_id()) {
+                Reading::Live(group) => Ok((guard, group)),
+                Reading::Gone => Err("stop-guard-ended".to_owned()),
+                Reading::Unreadable { cause } => Err(cause.to_owned()),
+            });
+        let (guard, group) = match guard {
+            Ok(guard) => guard,
+            Err(cause) => {
+                if progress.stop == TransferStop::Unsent {
+                    progress.stop = TransferStop::ProvedUnsent;
+                    progress.abort = Some(TransferAbort::new("predecessor-unreadable", &cause));
+                    self.return_transfer_predecessor(progress, "not-signalled")?;
+                }
+                return Ok(Stop::Unreadable {
+                    pid: identity.pid,
+                    cause,
+                    signalled: false,
+                });
+            }
+        };
         progress.predecessor = Some(identity.clone());
         let previous = progress.clone();
         debug_assert!(progress.abort.is_none());
         progress.stop_in_progress = true;
-        progress.stop_owner = self.run.env.owner.clone();
+        progress.stop_owner = None;
+        progress.execution = Some(TransferExecution::Guarded {
+            group: group.clone(),
+        });
         progress.job_ended_ms = None;
         if progress.stop == TransferStop::Unsent {
             progress.stop = TransferStop::Uncertain;
@@ -1575,8 +1612,22 @@ impl Operation<'_> {
         self.obligations.update_transfer(progress.clone());
         self.write_signal()?;
 
-        let answer = process::stop_tree(token.key(), owns, grace)?;
-        progress.stop_in_progress = false;
+        let answer = process::stop_tree_in(token.key(), owns, grace, Some(&guard))?;
+        // Keep the pipe armed on the normal path too. An unanswered helper
+        // can leave another process in the group even after its call ends.
+        drop(guard);
+        let deadline = self.verify_deadline()?;
+        loop {
+            match super::job::group_reading(&group) {
+                Reading::Gone => {
+                    progress.execution = Some(TransferExecution::Ended);
+                    progress.stop_in_progress = false;
+                    break;
+                }
+                Reading::Live(()) if self.now() < deadline => self.pause(),
+                Reading::Live(()) | Reading::Unreadable { .. } => break,
+            }
+        }
         match &answer {
             Stop::Unreadable {
                 cause,
@@ -1584,10 +1635,7 @@ impl Operation<'_> {
                 ..
             } if previous.stop == TransferStop::Unsent => {
                 progress.stop = TransferStop::ProvedUnsent;
-                progress.abort = Some(TransferAbort {
-                    note: "predecessor-unreadable".to_owned(),
-                    cause: cause.clone(),
-                });
+                progress.abort = Some(TransferAbort::new("predecessor-unreadable", cause));
                 self.return_transfer_predecessor(progress, "not-signalled")?;
                 return Ok(answer);
             }

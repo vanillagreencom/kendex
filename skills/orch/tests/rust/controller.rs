@@ -634,7 +634,7 @@ fn a_successor_meeting_a_login_wall_at_its_first_turn_is_refused_before_retireme
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
-        let runner = suite_runner(&server, "stub-unsigned");
+        let mut runner = suite_runner(&server, "stub-unsigned");
         std::fs::write(
             runner.state_dir().join(".stub-auth-banner"),
             format!("{banner}\n"),
@@ -644,8 +644,25 @@ fn a_successor_meeting_a_login_wall_at_its_first_turn_is_refused_before_retireme
         let predecessor = Owned::sleep();
         plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
         let before = runner.fleet()["controller"].clone();
+        let refuse_cleanup = banner == "Not logged in · Please run /login";
+        if refuse_cleanup {
+            let tools = dir.path().join("refuse-cleanup-tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            std::os::unix::fs::symlink("kill", tools.join("kill")).unwrap();
+            runner.tools = Some(tools);
+        }
         runner.transfer_started(&transfer_request(&server, runner.state_dir()));
-        let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
+        let mut intent = runner.wait_intent_settled("request-transfer:", SETTLE);
+        if refuse_cleanup {
+            assert_eq!(intent["outcome"], "unconfirmed", "{intent}");
+            assert_eq!(intent["observation"]["cause"], "auth-wall", "{intent}");
+            assert!(
+                intent["observation"]["cleanup"]["cause"].is_string(),
+                "{intent}"
+            );
+            runner.tools = None;
+            intent = runner.reconcile_one()["intent"].clone();
+        }
         assert_eq!(intent["outcome"], "failed", "{intent}");
         let observation = &intent["observation"];
         assert_eq!(
@@ -1188,10 +1205,7 @@ fn a_reconcile_at_delivered_with_the_predecessor_live_abandons_the_runner() {
     runner.write_fleet(&fleet);
     let report = runner.reconcile_one();
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(
-        report["intent"]["observation"]["note"],
-        "abandoned-before-retirement"
-    );
+    assert_eq!(report["intent"]["observation"]["note"], "brief-unconfirmed");
     assert_eq!(report["intent"]["observation"]["retired"], false);
     assert!(live(predecessor.pid()), "the predecessor keeps running");
     let runner_pane = report["intent"]["phase"]["pane"]
@@ -1349,7 +1363,10 @@ fn a_succession_that_cannot_retire_the_predecessor_holds_it_and_signals_nothing(
     // succession fails after retirement, the live process still untouched.
     let report = runner.reconcile_one();
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(report["intent"]["observation"]["note"], "successor-exited");
+    assert_eq!(
+        report["intent"]["observation"]["note"],
+        "predecessor-not-retired"
+    );
     assert_eq!(report["intent"]["observation"]["retired"], true);
     assert_eq!(runner.fleet()["controller"]["generation"], 3);
     assert!(live(predecessor.pid()), "still never signalled");
@@ -3901,7 +3918,7 @@ fn an_abandonment_whose_runner_cannot_be_read_or_closed_holds_the_intent_open() 
         Row {
             name: "the window close is refused",
             tools: "tmux-fail",
-            fail_verb: Some("kill-window"),
+            fail_verb: Some("kill-pane"),
             runner: "unsettled",
             cause_prefix: "pane-close:",
             pane_stands: false,
@@ -4296,6 +4313,26 @@ fn a_publication_waits_for_the_predecessors_window_to_read() {
     // with the held child as its identity: the identity stops, the pane
     // stands for the window close.
     let idle = server.open_idle("overseer", runner.state_dir());
+    let split = tmux(
+        &server.socket,
+        &[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id} #{pane_pid}",
+            "-t",
+            &idle,
+            "exec /bin/sleep 90",
+        ],
+    );
+    assert!(split.status.success(), "{}", stderr(&split));
+    let sibling = String::from_utf8(split.stdout).unwrap();
+    let (sibling, pid) = sibling.trim().split_once(' ').unwrap();
+    let sibling_identity = agent_runtime::process::Identity {
+        pid: pid.parse().unwrap(),
+        start: start_of(pid.parse().unwrap()),
+    };
     let record = record_on(
         &server,
         runner.state_dir(),
@@ -4309,7 +4346,7 @@ fn a_publication_waits_for_the_predecessors_window_to_read() {
     runner.env.push(("TMUX_REAL".to_owned(), which_tmux()));
     runner
         .env
-        .push(("TMUX_FAIL_VERB".to_owned(), "kill-window".to_owned()));
+        .push(("TMUX_FAIL_VERB".to_owned(), "kill-pane".to_owned()));
     let mut request = request_for(&record, runner.state_dir(), "live");
     request["brief_file"] = json!(brief.display().to_string());
     runner.transfer_started(&request);
@@ -4366,7 +4403,15 @@ fn a_publication_waits_for_the_predecessors_window_to_read() {
         report["intent"]["observation"]["predecessor_window"],
         "closed"
     );
-    assert!(!server.panes().contains(&idle), "the window is closed");
+    assert!(
+        !server.panes().contains(&idle),
+        "the recorded pane is closed"
+    );
+    assert!(server.panes().iter().any(|id| id == sibling));
+    assert_eq!(
+        agent_runtime::process::still_runs(&sibling_identity),
+        agent_runtime::reading::Reading::Live(sibling_identity),
+    );
     let overseer = runner.fleet()["controller"].clone();
     assert_eq!(overseer["generation"], 4);
     let successor = overseer["pane"].as_str().unwrap().to_owned();
@@ -5241,7 +5286,7 @@ fn a_retired_transfer_preserves_the_only_recovery_pane_when_its_runner_never_ans
             fleet["controller"]["permission"] = json!("bypass");
             world
         });
-        let choose = |world: &MarksWorld, account: &Value| {
+        let choose = |runner: &Runner, world: &MarksWorld, account: &Value| {
             std::fs::write(
                 world.path().join(agent_runtime::record::FLEET_FILE_NAME),
                 serde_json::to_vec(&runner.fleet()).unwrap(),
@@ -5298,7 +5343,7 @@ fn a_retired_transfer_preserves_the_only_recovery_pane_when_its_runner_never_ans
         fleet["intents"] = json!([intent]);
         runner.write_fleet(&fleet);
         if let Some(world) = &walk_world {
-            choose(world, &attempted);
+            choose(&runner, world, &attempted);
         }
         if cause == "answer-unrecorded" {
             let pending = runner.reconcile_one();
@@ -5320,6 +5365,28 @@ fn a_retired_transfer_preserves_the_only_recovery_pane_when_its_runner_never_ans
             let mut fleet = runner.fleet();
             fleet["intents"][0]["observation"]["brief_wait"]["until_ms"] = json!(1);
             runner.write_fleet(&fleet);
+            let tools = dir.path().join("refuse-cleanup-tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            std::os::unix::fs::symlink("kill", tools.join("kill")).unwrap();
+            runner.tools = Some(tools);
+            let refused = runner.reconcile_one();
+            assert_eq!(refused["intent"]["outcome"], "unconfirmed", "{refused}");
+            assert_eq!(
+                refused["intent"]["observation"]["cause"],
+                "answer-unrecorded"
+            );
+            assert!(
+                refused["intent"]["observation"]["cleanup"]["cause"].is_string(),
+                "{refused}"
+            );
+            assert!(live(identity.pid));
+            let late =
+                include_str!("../../../agent-runtime/tests/rust/fixtures/load/pi-uncounted.jsonl")
+                    .lines()
+                    .last()
+                    .unwrap();
+            std::fs::write(&transcript, format!("{prompt}\n{late}\n")).unwrap();
+            runner.tools = None;
         }
         let report = runner.reconcile_one();
         assert_eq!(report["intent"]["outcome"], "failed", "{report}");
@@ -5333,7 +5400,7 @@ fn a_retired_transfer_preserves_the_only_recovery_pane_when_its_runner_never_ans
         let account = runner.fleet()["controller"]["unproved"][0]["account"].clone();
         assert_eq!(account, if held { attempted } else { Value::Null });
         if let Some(world) = &walk_world {
-            choose(world, &json!(world.dir("eclaude")));
+            choose(&runner, world, &json!(world.dir("eclaude")));
         }
 
         let replacement = root.join("replacement");
@@ -5373,15 +5440,6 @@ fn the_predecessors_close_never_discharges_the_runners_pane() {
     let since = now_ms();
     let pane = server.open_idle("overseer", runner.state_dir());
     let idle = server.open_idle("predecessor", runner.state_dir());
-    let window = String::from_utf8_lossy(
-        &tmux(
-            &server.socket,
-            &["display-message", "-p", "-t", &pane, "#{window_id}"],
-        )
-        .stdout,
-    )
-    .trim()
-    .to_owned();
     let mut ph = phase("identity-read", &server, &pane, since, None);
     ph["pid"] = json!(GONE_PID - 7);
     ph["start"] = json!("ticks:7");
@@ -5404,14 +5462,14 @@ fn the_predecessors_close_never_discharges_the_runners_pane() {
     });
     fleet["intents"] = json!([intent]);
     runner.write_fleet(&fleet);
-    // A shim that refuses only the runner's own window close.
+    // A shim that refuses only the runner's own pane close.
     let tools = dir.path().join("tools");
     std::fs::create_dir_all(&tools).unwrap();
     let shim = tools.join("tmux");
     write_executable(
         &shim,
         format!(
-            "#!/bin/bash\nfor a in \"$@\"; do [ \"$a\" = kill-window ] && k=1; [ \"$a\" = '{window}' ] && w=1; done\n[ -n \"$k\" ] && [ -n \"$w\" ] && {{ echo refused >&2; exit 1; }}\nexec {} \"$@\"\n",
+            "#!/bin/bash\nfor a in \"$@\"; do [ \"$a\" = kill-pane ] && k=1; [ \"$a\" = '{pane}' ] && w=1; done\n[ -n \"$k\" ] && [ -n \"$w\" ] && {{ echo refused >&2; exit 1; }}\nexec {} \"$@\"\n",
             which_tmux()
         ),
     );
@@ -5539,10 +5597,18 @@ fn pending_missing_after_retirement_consumes_the_predecessor() {
     runner.verify = Some(1);
     runner.init_fleet();
     let since = now_ms();
-    let pane = server.open_idle("overseer", runner.state_dir());
+    let pane = server.open_stub(
+        "overseer",
+        "stub-confirm",
+        runner.state_dir(),
+        runner.state_dir(),
+    );
+    server.await_composer(&pane);
+    let runner_pid = server.pane_pid(&pane);
+    let runner_start = start_of(runner_pid);
     let idle = server.open_idle("predecessor", runner.state_dir());
     let mut ph = phase("delivered", &server, &pane, since, None);
-    ph["identity"] = json!({"pid": GONE_PID - 7, "start": "ticks:7"});
+    ph["identity"] = json!({"pid": runner_pid, "start": runner_start});
     ph["turns_before"] = json!(0);
     ph["session"] = json!({"session_id": "s", "file": runner.state_dir().join("s.jsonl")});
     let mut fleet = runner.fleet();
@@ -5557,7 +5623,7 @@ fn pending_missing_after_retirement_consumes_the_predecessor() {
     intent["obligations"] = json!({
         "standing": [
             {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
-            {"kind": "process", "pid": GONE_PID - 7, "start": "ticks:7", "role": "runner"},
+            {"kind": "process", "pid": runner_pid, "start": runner_start, "role": "runner"},
             {"kind": "pane", "pane": idle, "server": server.pid, "server_start": server.start, "role": "predecessor"},
             {"kind": "process", "pid": GONE_PID, "start": "ticks:1", "role": "predecessor"},
         ],
@@ -7145,10 +7211,30 @@ read -r unused < '{}'
         assert!(live(successor.pid));
 
         if successor_ends {
-            runner.tools = None;
+            let tools = dir.path().join("timed-reconcile-tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            write_executable(
+                &tools.join("kill"),
+                format!(
+                    "#!/bin/sh
+[ \"$2\" = '{}' ] && exit 0
+exec /bin/kill \"$@\"
+",
+                    predecessor.pid(),
+                ),
+            );
+            runner.tools = Some(tools);
             runner
                 .env
                 .push(("ORCH_LANE_CLOSE_SECS".to_owned(), "1".to_owned()));
+            let retried = runner.reconcile_one();
+            assert_eq!(retried["intent"]["outcome"], "unconfirmed", "{retried}");
+            assert_eq!(
+                remaining(&retried["intent"]["observation"], "tmux-transfer")["stop"]["state"],
+                "sent",
+                "{retried}",
+            );
+            runner.tools = None;
             assert!(matches!(
                 agent_runtime::process::stop_identities(&[successor], secs(3)).unwrap(),
                 agent_runtime::process::Stop::Stopped { .. },
@@ -7171,9 +7257,8 @@ read -r unused < '{}'
                 .find(|row| row["kind"] == "tmux-transfer")
                 .unwrap();
             let ended_ms = progress["progress"]["job_ended_ms"].as_u64().unwrap();
-            wait_until("the proved stop job's grace expires", SETTLE, || {
-                now_ms() >= ended_ms + 1_000
-            });
+            progress["progress"]["job_ended_ms"] = json!(ended_ms - 1_000);
+            runner.write_fleet(&fleet);
             let settled = runner.reconcile_one();
             assert_eq!(settled["intent"]["outcome"], "failed", "{settled}");
             assert_eq!(
@@ -7186,6 +7271,41 @@ read -r unused < '{}'
         }
 
         if !sent {
+            runner.tools = None;
+            let transcript = Path::new(intent["phase"]["session"]["file"].as_str().unwrap());
+            let parked = transcript.with_extension("unread");
+            std::fs::rename(transcript, &parked).unwrap();
+            let unproved = runner.reconcile_one();
+            assert_eq!(unproved["intent"]["outcome"], "unconfirmed", "{unproved}");
+            assert_eq!(runner.fleet()["controller"]["generation"], 3, "{unproved}");
+            assert!(live(predecessor.pid()), "{unproved}");
+            assert!(live(successor.pid));
+            std::fs::rename(&parked, transcript).unwrap();
+
+            let tools = dir.path().join("dialog-tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            write_executable(
+                &tools.join("tmux"),
+                format!(
+                    "#!/bin/sh
+for arg; do
+  if [ \"$arg\" = capture-pane ]; then printf 'Do you want to proceed?\n'; exit 0; fi
+done
+exec '{}' \"$@\"
+",
+                    which_tmux(),
+                ),
+            );
+            runner.tools = Some(tools);
+            let dialog = runner.reconcile_one();
+            assert_eq!(dialog["intent"]["outcome"], "unconfirmed", "{dialog}");
+            assert_eq!(
+                dialog["intent"]["observation"]["cause"], "successor-dialog-open",
+                "{dialog}"
+            );
+            assert!(live(predecessor.pid()));
+            assert!(live(successor.pid));
+
             let tools = dir.path().join("unsent-tools");
             std::fs::create_dir_all(&tools).unwrap();
             std::os::unix::fs::symlink("kill", tools.join("kill")).unwrap();
@@ -7258,6 +7378,173 @@ fn a_live_predecessor_after_a_timed_out_stop_is_re_signalled_by_the_reconcile() 
     // idle shell closed at the publication.
     assert_eq!(server.panes(), vec![pane.to_owned()], "the successor alone");
     assert_eq!(server.pane_pid(pane), pid);
+}
+
+#[test]
+fn an_interrupted_inline_stop_can_be_read_by_its_guarded_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    runner.tools = Some(fixtures().join("kill-noop"));
+    runner
+        .env
+        .push(("ORCH_LANE_CLOSE_SECS".to_owned(), "1".to_owned()));
+    let request = transfer_request(&server, runner.state_dir());
+    let started = runner.transfer_started(&request);
+    let initial = runner.wait_intent_settled(started["intent"].as_str().unwrap(), SETTLE);
+    assert_eq!(initial["outcome"], "unconfirmed", "{initial}");
+
+    let tools = dir.path().join("hold-kill-tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let fifo = dir.path().join("stop-reply");
+    mkfifo(&fifo);
+    let reached = dir.path().join("kill-pid");
+    write_executable(
+        &tools.join("kill"),
+        format!(
+            "#!/bin/sh
+[ \"$2\" = '{}' ] || exec /bin/kill \"$@\"
+printf '%s\n' \"$$\" > '{}'
+read -r unused < '{}'
+",
+            predecessor.pid(),
+            reached.display(),
+            fifo.display(),
+        ),
+    );
+    runner.tools = Some(tools);
+    let mut command = isolated();
+    command
+        .args([
+            "--state-dir",
+            runner.state_dir().to_str().unwrap(),
+            "reconcile",
+            "--fleet",
+        ])
+        .current_dir(runner.state_dir())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    runner.apply_env(&mut command);
+    let mut caller = Owned(command.spawn().unwrap());
+    let read_helper_pid = || {
+        std::fs::read_to_string(&reached)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+    };
+    wait_until("the inline kill helper is held", SETTLE, || {
+        read_helper_pid().is_some()
+    });
+    let helper_pid = read_helper_pid().unwrap();
+    assert!(live(helper_pid));
+    let fleet = runner.fleet();
+    let recorded = fleet["intents"][0]["obligations"]["standing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "tmux-transfer")
+        .unwrap();
+    let execution = &recorded["progress"]["execution"];
+    assert_eq!(execution["state"], "guarded", "{recorded}");
+    let group: agent_runtime::process::Identity =
+        serde_json::from_value(execution["group"].clone()).unwrap();
+    assert_ne!(group.pid, caller.pid());
+    // Interrupt only the owner. A group signal from the fixture would hide
+    // a missing lifeline in the actual stop implementation.
+    caller.0.kill().unwrap();
+    caller.0.wait().unwrap();
+    wait_until("the caller's guard ends its helper", SETTLE, || {
+        !live(helper_pid)
+    });
+    assert!(live(predecessor.pid()));
+    runner.tools = None;
+    let replayed = runner.reconcile_one();
+    assert_eq!(replayed["intent"]["outcome"], "confirmed", "{replayed}");
+    assert!(!live(predecessor.pid()));
+    assert_eq!(runner.fleet()["controller"]["generation"], 4);
+}
+
+#[test]
+fn legacy_successor_cleanup_does_not_infer_a_predecessor_stop_from_the_signal_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let pane = server.open_stub(
+        "successor",
+        "stub-confirm",
+        runner.state_dir(),
+        runner.state_dir(),
+    );
+    server.await_composer(&pane);
+    let runner_pid = server.pane_pid(&pane);
+    let identity = json!({"pid": runner_pid, "start": start_of(runner_pid)});
+    let mut opened = phase("window-opened", &server, &pane, now_ms(), None);
+    opened["identity"] = identity.clone();
+    let mut intent = transfer_intent(Some(opened), None);
+    intent["obligations"] = json!({
+        "signalled": true,
+        "standing": [
+            {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
+            {"kind": "process", "pid": identity["pid"], "start": identity["start"], "role": "runner"},
+        ],
+    });
+    let mut fleet = runner.fleet();
+    fleet["intents"] = json!([intent]);
+    runner.write_fleet(&fleet);
+    let outcome = runner.reconcile_one();
+    assert_eq!(outcome["intent"]["outcome"], "failed", "{outcome}");
+    assert_eq!(outcome["intent"]["observation"]["retired"], false);
+    assert!(!server.panes().contains(&pane));
+    assert!(live(predecessor.pid()));
+    assert_eq!(runner.fleet()["controller"]["generation"], 3);
+}
+
+#[test]
+fn two_stale_successor_readings_settle_cleanup_without_signalling_the_reused_pid() {
+    for retained in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let runner = suite_runner(&server, "stub-confirm");
+        runner.init_fleet();
+        let predecessor = Owned::sleep();
+        let reused = Owned::sleep();
+        plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+        let pane = server.open_kept_dead("successor", runner.state_dir());
+        if !retained {
+            let response = tmux(&server.socket, &["kill-pane", "-t", &pane]);
+            assert!(response.status.success(), "{}", stderr(&response));
+        }
+        let brief = runner.state_dir().join("brief");
+        std::fs::write(
+            &brief, "HANDOFF
+",
+        )
+        .unwrap();
+        let mut opened = phase("window-opened", &server, &pane, now_ms(), Some(&brief));
+        opened["identity"] = json!({"pid": reused.pid(), "start": "lstart:other-start"});
+        let mut fleet = runner.fleet();
+        fleet["intents"] = json!([transfer_intent(Some(opened), None)]);
+        runner.write_fleet(&fleet);
+        let first = runner.reconcile_one();
+        assert_eq!(first["intent"]["outcome"], "unconfirmed", "{first}");
+        assert_eq!(server.panes().contains(&pane), retained);
+        assert!(live(reused.pid()));
+        let second = runner.reconcile_one();
+        assert_eq!(second["intent"]["outcome"], "failed", "{second}");
+        assert_eq!(
+            second["intent"]["observation"]["note"], "successor-exited",
+            "{second}"
+        );
+        assert!(!server.panes().contains(&pane));
+        assert!(live(reused.pid()));
+        assert!(live(predecessor.pid()));
+        assert_eq!(runner.fleet()["controller"]["generation"], 3);
+    }
 }
 
 /// A `native` posture with a narrower permission word launches with exactly
