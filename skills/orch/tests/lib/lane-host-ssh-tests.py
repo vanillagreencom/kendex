@@ -6,6 +6,7 @@ close, and list, which reads the inventory every verb reads first.
 import json
 import base64
 from contextlib import ExitStack
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -33,6 +34,50 @@ class WorkerNetworkTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.entry = runpy.run_path(str(PACKAGE / "scripts/lane-host-worker"))
+
+    def test_failed_unit_admits_retry_only_after_its_old_work_is_gone(self):
+        idle_unit = self.entry["idle_unit"]
+        idle = {"Id": "test.service", "ActiveState": "failed", "SubState": "failed",
+                "InvocationID": "a" * 32, "MainPID": "0", "ControlPID": "0",
+                "ControlGroup": "/test.service", "Job": "", "Restart": "no", "Type": "exec"}
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            root = Path(directory)
+            group = root / "test.service"
+            group.mkdir()
+            events, plan = group / "cgroup.events", root / "launch.env"
+            for changed, populated, old_plan, refused in [
+                ({}, "populated 0\n", False, None),
+                ({"ActiveState": "inactive"}, "populated 0\n", False, None),
+                ({"ControlGroup": ""}, None, False, None),
+                ({"ControlGroup": "/pruned.service"}, None, False, None),
+                ({"ActiveState": "active"}, "populated 0\n", False, "unit-busy"),
+                ({"MainPID": "17"}, "populated 0\n", False, "unit-busy"),
+                ({"ControlPID": "18"}, "populated 0\n", False, "unit-busy"),
+                ({"Job": "19"}, "populated 0\n", False, "unit-busy"),
+                ({}, "populated 0\n", True, "unit-busy"),
+                ({}, "populated 1\n", False, "unit-busy"),
+                ({}, None, False, "unit-cgroup"),
+                ({}, "frozen 0\n", False, "unit-cgroup"),
+            ]:
+                with self.subTest(changed=changed, populated=populated, old_plan=old_plan):
+                    events.unlink(missing_ok=True)
+                    plan.unlink(missing_ok=True)
+                    if populated is not None:
+                        events.write_text(populated)
+                    if old_plan:
+                        plan.symlink_to(root / "old-plan")
+                    status = {**idle, **changed}
+                    output = "".join(f"{key}={value}\n" for key, value in status.items()).encode("ascii")
+                    with mock.patch.dict(idle_unit.__globals__, CGROUP_ROOT=root,
+                                         startup_tool=mock.Mock(return_value=output)):
+                        if refused is None:
+                            self.assertEqual(idle_unit("test.service", plan)["InvocationID"], "a" * 32)
+                        else:
+                            with self.assertRaises(self.entry["Refusal"]) as error:
+                                idle_unit("test.service", plan)
+                            self.assertEqual(error.exception.cause, refused)
 
     def test_fleet_readiness_is_complete_and_from_the_claimed_invocation(self):
         invocation = "a" * 32
@@ -231,6 +276,36 @@ class WorkerNetworkTests(unittest.TestCase):
                 launcher.gate_proof(read.fileno(), -1, {}, time.monotonic_ns() + 4_000_000_000)
             self.assertEqual(error.exception.key, "checkout-missing")
 
+    def test_worker_handoff_reports_the_failing_operation_and_errno(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        launcher.binding = {"worker_uid": 11, "worker_gid": 12}
+        call_error = OSError(errno.EPERM, "sensitive details")
+        for failed, expected in [
+            ("setns", "worker-setns"), ("setgroups", "worker-setgroups"),
+            ("setresgid", "worker-setresgid"), ("setresuid", "worker-setresuid"),
+            ("prctl", "worker-parent-death"),
+        ]:
+            with self.subTest(failed=failed):
+                def kernel_call(name, *_arguments):
+                    if name == failed:
+                        raise call_error
+
+                child_os = SimpleNamespace(
+                    **{name: mock.Mock(side_effect=call_error if name == failed else None)
+                       for name in ("setgroups", "setresgid", "setresuid")},
+                    write=mock.Mock(), _exit=mock.Mock(side_effect=SystemExit(1)),
+                )
+                with mock.patch.dict(launcher.start_worker.__globals__, os=child_os,
+                                     close_other_fds=mock.Mock(), kernel_call=kernel_call):
+                    with self.assertRaises(SystemExit):
+                        launcher.start_worker(None, [], {"net_fd": 3, "proof_fd": 4}, 5, 6)
+                fd, wire = child_os.write.call_args.args
+                self.assertEqual(fd, 4)
+                self.assertEqual(json.loads(wire), {
+                    "protocol": "worker-view-refusal-v1",
+                    "refusal": {"key": "worker-network-unavailable", "cause": f"{expected}-errno-{errno.EPERM}"},
+                })
+
     def test_probe_entry_refuses_paths_shadowed_by_the_worker_view(self):
         image_program = self.entry["WorkerNetwork"].image_program
         for folder in ("workspace", "dev", "proc", "run", "tmp"):
@@ -249,6 +324,36 @@ class WorkerNetworkTests(unittest.TestCase):
                 launcher.arm_watchdog(lease.fileno(), paths, stack, cleanup)
             self.assertEqual(error.exception.cause, "cleanup-watchdog")
         launcher.revoke_route.assert_called_once_with(paths)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux process handles required")
+    def test_cleanup_failure_keeps_the_startup_refusal_and_its_own_cause(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        close_fds = self.entry["close_other_fds"]
+
+        def failed_stop(wake_fd, _owner, _lease, _paths, armed_fd):
+            close_fds({wake_fd, armed_fd})
+            os.write(armed_fd, b"1")
+            os.close(armed_fd)
+            select.select([wake_fd], [], [], 4)
+            os._exit(2)
+
+        launcher.watch_cleanup = failed_stop
+        paths = [Path("unused-user-handle"), Path("unused-network-handle")]
+        refusal = self.entry["Refusal"]
+        for startup in (None, refusal("checkout-untrusted", "private-owner"), refusal("checkout-failed", exit_code=9)):
+            with self.subTest(startup=startup), open(os.devnull, "rb") as lease:
+                with self.assertRaises(refusal) as error, ExitStack() as stack, ExitStack() as cleanup:
+                    launcher.arm_watchdog(lease.fileno(), paths, stack, cleanup)
+                    if startup is not None:
+                        raise startup
+                if startup is None:
+                    self.assertEqual(error.exception.key, "worker-network-unavailable")
+                    self.assertEqual(error.exception.cause, "unit-stop-unconfirmed")
+                else:
+                    self.assertEqual(error.exception.key, startup.key)
+                    self.assertEqual(error.exception.cause, startup.cause)
+                    self.assertEqual(error.exception.exit_code, startup.exit_code)
+                    self.assertIn("cleanup=unit-stop-unconfirmed", str(error.exception))
 
 
 def item_record(state_dir, item="TEST-1"):
