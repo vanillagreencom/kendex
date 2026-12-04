@@ -1047,8 +1047,10 @@ Run from the repository that owns the linked checkout. Hold the lane's
 ownership lock from this command through teardown.
 
 The merged --checkout check returns:
-  0  The tip reaches the origin default branch.
-  1  The fetch failed or the ancestry check did not prove the tip reached it.
+  0  The tip is an ancestor of the fetched origin default branch, or a
+     same-repository pull request for the checkout's branch merged into
+     that default branch with the exact tip as its head.
+  1  Neither check proved the tip merged, including an unavailable PR lookup.
   2  Checkout validation, default branch resolution, or the HEAD read failed.
 Exits 1 and 2 require a confirmed branch push to origin through orch.
 Any other exit refuses preservation.
@@ -1158,11 +1160,16 @@ worktree-merge-unverified. merged keeps an unanswerable lookup as its own
 exit 2 rather than folding it into exit 1, so a caller that must decide
 before it asks for a tree can tell the two apart.
 
-merged --checkout verifies the exact tip of a registered item checkout
-against the freshly fetched origin default branch. It writes the verified
-checkout tip on success. A lookup without positive ancestry proof exits 1.
-An unread or unowned checkout exits 2. The SSH provider runs this check
-under its ownership lock before removing the checkout.
+merged --checkout first checks whether the exact tip of a registered item
+checkout is an ancestor of the freshly fetched origin default branch. If
+ancestry does not prove the merge, it looks for a same-repository pull request
+for the checkout's branch that merged into that default branch with the exact
+tip as its head. It writes the checkout tip and exits 0 when either check
+proves the merge. With neither proof it exits 1, including when the PR lookup
+cannot answer or the detached checkout has no branch to look up. An unread
+or unowned checkout or a failure to resolve the default branch exits 2.
+The SSH provider runs this check under its ownership lock before removing
+the checkout.
 
 create --reuse asks the same question before its rebase and skips the rebase
 on a merged branch; create --restack and create --replay refuse there

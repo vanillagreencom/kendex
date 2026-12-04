@@ -2757,8 +2757,12 @@ open_pr_for_branch() {
 # apply to this origin, or no merged PR carries this branch and tip. Exit 2
 # is an unavailable or unreadable lookup. 1 and 2 leave a one-line reason
 # in GITHUB_ANSWER. Exit 0 alone authorizes a delete.
-merged_pr_for_branch() {
-  local branch="$1" tip="" rows="" err_file="" detail="" oid="" number="" seen="" rc=0 origin_status=0
+#
+# A caller supplying a checkout tip asks about its branch on the same
+# repository. Only the branch-ref lookup recognizes fork inspection names.
+merged_pr_for_branch() { # BRANCH [CHECKOUT_TIP]
+  local branch="$1" checkout_tip="${2:-}" tip="${2:-}"
+  local rows="" err_file="" detail="" oid="" number="" seen="" rc=0 origin_status=0
   github_ownership_repo || origin_status=$?
   case "$origin_status" in
     1) GITHUB_ANSWER='origin has no selected GitHub repository'; return 1 ;;
@@ -2769,16 +2773,17 @@ merged_pr_for_branch() {
     GITHUB_ANSWER='gh is not installed'
     return 2
   fi
-  tip="$(git -C "$PROJECT_ROOT" rev-parse --verify --quiet "refs/heads/$branch" || true)"
   if [[ -z "$tip" ]]; then
-    GITHUB_ANSWER='branch has no local tip to compare a merged pull request against'
-    return 2
+    if ! tip="$(git -C "$PROJECT_ROOT" rev-parse --verify --quiet "refs/heads/$branch")"; then
+      GITHUB_ANSWER='branch has no local tip to compare a merged pull request against'
+      return 2
+    fi
   fi
   github_read_auth || { GITHUB_ANSWER='the GitHub read credential was asked for in a subshell'; return 2; }
   # A fork inspection branch is named fork-pr-<n> (see resolve_pr_head), and
   # GitHub files that PR under the contributor's head name, so a --head query
   # can never find it. The number in the name is the lookup key instead.
-  if [[ "$branch" =~ ^fork-pr-([0-9]+)$ ]]; then
+  if [[ -z "$checkout_tip" && "$branch" =~ ^fork-pr-([0-9]+)$ ]]; then
     merged_fork_pr_at_tip "${BASH_REMATCH[1]}" "$tip"
     return $?
   fi
@@ -5519,13 +5524,15 @@ case "${1:-}" in
       fi
       resolve_default_branch || exit 2
       MERGED_TIP="$(git -C "$3" rev-parse --verify HEAD)" || exit 2
-      if git_with_github_https_auth -C "$PROJECT_ROOT" fetch --quiet --no-tags origin \
-           "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" &&
-         git -C "$3" merge-base --is-ancestor "$MERGED_TIP" "refs/remotes/origin/$DEFAULT_BRANCH"; then
-        printf '%s\n' "$MERGED_TIP"
-        exit 0
+      if ! git_with_github_https_auth -C "$PROJECT_ROOT" fetch --quiet --no-tags origin \
+           "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" ||
+         ! git -C "$3" merge-base --is-ancestor "$MERGED_TIP" "refs/remotes/origin/$DEFAULT_BRANCH"; then
+        MERGED_BRANCH="$(git -C "$3" branch --show-current)" || exit 1
+        [[ -n "$MERGED_BRANCH" ]] || exit 1
+        merged_pr_for_branch "$MERGED_BRANCH" "$MERGED_TIP" || exit 1
       fi
-      exit 1
+      printf '%s\n' "$MERGED_TIP"
+      exit 0
     fi
     # The read-only half of the reuse refusal, for a caller that must decide
     # before it asks for a tree: a relaunch skips `create --reuse` entirely on
