@@ -14,8 +14,7 @@ use agent_runtime::host::{self, Place};
 
 use crate::error::{Error, Result};
 use crate::ops::proof::{
-    self, Declaration, Need, ProofRead, ReadProof, RestackEvidence, RestackSkip, RestackTrees,
-    Verdict,
+    self, Declaration, ProofRead, ReadProof, RestackEvidence, RestackSkip, RestackTrees, Verdict,
 };
 use crate::settings::Settings;
 use crate::state::{self, ItemState};
@@ -39,14 +38,10 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
     let mut tree_of = |commit: &str| named_object(worktree?, commit, "tree").ok().flatten();
     let mut docs_only =
         |commit: &str| validate::docs_only(settings, worktree?, commit, request.base.as_deref()?);
-    let skip = (request.need == Need::Restack)
-        .then(|| {
-            skips
-                .iter()
-                .rev()
-                .find(|skip| request.head.as_ref() == Some(&skip.head))
-        })
-        .flatten();
+    let skip = skips
+        .iter()
+        .rev()
+        .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
     let context = skip.zip(worktree).zip(request.base.as_deref());
     let diagnostic = RefCell::new(None);
     let cached_base = OnceCell::new();
@@ -72,11 +67,12 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
             // recorded snapshot at the validated head.
             return request.base.is_none()
                 && skip.is_some_and(|skip| {
-                    stages
-                        .iter()
-                        .filter_map(|stage| stage.proof.as_ref())
-                        .filter(|proof| proof.head == skip.validated_head)
-                        .all(|proof| proof.tree == tree)
+                    skip.conflict.is_none()
+                        && stages
+                            .iter()
+                            .filter_map(|stage| stage.proof.as_ref())
+                            .filter(|proof| proof.head == skip.validated_head)
+                            .all(|proof| proof.tree == tree)
                 });
         };
         let check = || -> Result<bool> {
@@ -95,15 +91,17 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
             if !named || named_object(worktree, tree, "tree")?.as_deref() != Some(tree) {
                 return Ok(false);
             }
-            let comparison = proof::matches_restack(
-                worktree,
-                &RestackTrees {
-                    base,
-                    head: &skip.head,
-                    validated_head: &skip.validated_head,
-                    validated_tree: tree,
-                },
-            );
+            let trees = RestackTrees {
+                base,
+                head: &skip.head,
+                validated_head: &skip.validated_head,
+                validated_tree: tree,
+            };
+            let comparison = if skip.conflict.is_some() {
+                proof::matches_clean_restack(worktree, &trees)
+            } else {
+                proof::matches_restack(worktree, &trees)
+            };
             if comparison.is_err() && matches!(branch_base(), Some(PriorBase::Unrelated)) {
                 return Ok(false);
             }
@@ -215,6 +213,7 @@ fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Optio
 )]
 mod tests {
     use super::*;
+    use crate::ops::proof::Need;
     use agent_runtime::settings::Roots;
     use serde_json::{Value, json};
     use std::fs;

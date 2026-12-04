@@ -4,7 +4,8 @@
 //! transition per read of the map: the hops a restack left before the push,
 //! then the hop the push itself wrote. The modes are the branch push, the
 //! review checkpoint, the push-base delivery's preparation and publication,
-//! the live-round question alone, and the post-push record of a restack run.
+//! the live-round check, the conflict proof read, and the post-push record
+//! of a restack run.
 //! A mode that publishes refuses `push-read-only` from a worktree whose git
 //! directory holds the read-only record a hosted `read_only` launch puts
 //! there. On its host this refusal is the lane's only hold, and it binds
@@ -105,6 +106,11 @@ pub enum RecordPush {
         #[serde(default)]
         landing: bool,
     },
+    CheckConflictRestack {
+        worktree: PathBuf,
+        head: String,
+        base: String,
+    },
     RecordRestackValidation {
         worktree: PathBuf,
         run_dir: PathBuf,
@@ -165,6 +171,7 @@ impl RecordPush {
             | RecordPush::CheckShared { worktree, .. }
             | RecordPush::Retry { worktree, .. }
             | RecordPush::CheckLiveRound { worktree, .. }
+            | RecordPush::CheckConflictRestack { worktree, .. }
             | RecordPush::RecordRestackValidation { worktree, .. } => worktree,
         }
     }
@@ -178,6 +185,7 @@ impl RecordPush {
             RecordPush::CheckShared { .. } => "check-shared",
             RecordPush::Retry { .. } => "retry",
             RecordPush::CheckLiveRound { .. } => "check-live-round",
+            RecordPush::CheckConflictRestack { .. } => "check-conflict-restack",
             RecordPush::RecordRestackValidation { .. } => "record-restack-validation",
         }
     }
@@ -193,6 +201,7 @@ impl RecordPush {
             RecordPush::Retry { .. }
             | RecordPush::CheckShared { .. }
             | RecordPush::CheckLiveRound { .. }
+            | RecordPush::CheckConflictRestack { .. }
             | RecordPush::RecordRestackValidation { .. } => false,
         }
     }
@@ -1261,9 +1270,9 @@ impl RestackLanding {
     /// The last validation for this head must have an acceptable native
     /// result. A restack with no run yet still owes validation.
     fn ready(&self, worktree: &Path, item: &str, head: &str) -> Result<bool> {
-        if conflict_marker(worktree, item)? {
+        if conflict_marker(worktree, item)?.is_some() {
             return Ok(matches!(
-                conflict_validation(worktree, head, None)?,
+                conflict_validation(worktree, &files::runs(worktree)?, head, None)?,
                 ConflictValidation::Owed | ConflictValidation::Passed(_)
             ));
         }
@@ -1277,18 +1286,32 @@ impl RestackLanding {
     }
 }
 
-fn conflict_marker(worktree: &Path, item: &str) -> Result<bool> {
+struct ConflictMarker {
+    validated_head: Option<String>,
+}
+
+fn conflict_marker(worktree: &Path, item: &str) -> Result<Option<ConflictMarker>> {
     let marker = worktree
         .join("tmp")
         .join(format!("restack-conflict-{item}"));
     match fs::read_to_string(&marker) {
-        Ok(text) if text.trim() == "conflict" => Ok(true),
+        Ok(text) if text.trim() == "conflict" => Ok(Some(ConflictMarker {
+            validated_head: None,
+        })),
+        Ok(ref text)
+            if let Some(head) = text.trim().strip_prefix("conflict ")
+                && full_base_oid(head) =>
+        {
+            Ok(Some(ConflictMarker {
+                validated_head: Some(head.to_owned()),
+            }))
+        }
         Err(error)
             if error.kind() == ErrorKind::NotFound
                 && fs::symlink_metadata(&marker)
                     .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
         {
-            Ok(false)
+            Ok(None)
         }
         _ => Err(refuse(
             "restack-conflict-marker-unreadable",
@@ -1297,29 +1320,30 @@ fn conflict_marker(worktree: &Path, item: &str) -> Result<bool> {
     }
 }
 
-enum ConflictValidation {
+enum ConflictValidation<'a> {
     Owed,
     Unproved,
-    Passed(PathBuf),
+    Passed(&'a RunFile),
 }
 
 /// Ordinary CI pending records have no conflict base and cannot replace a
 /// failed worker run in the workflow or the interrupted-landing reader.
-fn conflict_validation(
+fn conflict_validation<'a>(
     worktree: &Path,
+    runs: &'a [RunFile],
     head: &str,
     required_base: Option<&str>,
-) -> Result<ConflictValidation> {
-    let mut runs = files::runs(worktree)?
-        .into_iter()
+) -> Result<ConflictValidation<'a>> {
+    let mut runs = runs
+        .iter()
         .rev()
         .filter(|run| run.get("head") == head && !run.get("restack-conflict-base").is_empty());
     let Some(latest) = runs.next() else {
         return Ok(ConflictValidation::Owed);
     };
+    let required_base = required_base.unwrap_or_else(|| latest.get("restack-conflict-base"));
     let start = |run: &RunFile| run.get("start").parse::<u64>().unwrap_or(u64::MAX);
-    let latest_start = start(&latest);
-    let run_dir = latest.dir.clone();
+    let latest_start = start(latest);
     // Directory order can choose a record only once every run in that
     // recorded second proves the candidate.
     let tied = runs.take_while(|run| proof::starts_at_or_after(start(run), latest_start));
@@ -1330,7 +1354,7 @@ fn conflict_validation(
     )
     .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
     for run in std::iter::once(latest).chain(tied) {
-        if required_base.is_some_and(|wanted| wanted != run.get("restack-conflict-base")) {
+        if required_base != run.get("restack-conflict-base") {
             return Ok(ConflictValidation::Unproved);
         }
         run.record()?;
@@ -1345,7 +1369,97 @@ fn conflict_validation(
             return Ok(ConflictValidation::Unproved);
         }
     }
-    Ok(ConflictValidation::Passed(run_dir))
+    Ok(ConflictValidation::Passed(latest))
+}
+
+fn conflict_candidate<'a>(
+    worktree: &Path,
+    runs: &'a [RunFile],
+    marker: &ConflictMarker,
+    candidate: &str,
+    base: &str,
+    flags: &settings::Flags,
+) -> Result<ConflictValidation<'a>> {
+    let exact = conflict_validation(worktree, runs, candidate, Some(base))?;
+    let Some(previous) = marker.validated_head.as_deref() else {
+        return Ok(exact);
+    };
+    // A worker run for the candidate has priority, including a failed or
+    // unfinished run. Only a candidate that still owes its first run can
+    // inherit validation from the last resolved head.
+    if !matches!(exact, ConflictValidation::Owed) || previous == candidate {
+        return Ok(exact);
+    }
+    let ConflictValidation::Passed(run) = conflict_validation(worktree, runs, previous, None)?
+    else {
+        return Ok(ConflictValidation::Owed);
+    };
+    let previous_base = run.get("restack-conflict-base");
+    if !full_base_oid(previous_base) || previous_base == base {
+        return Ok(ConflictValidation::Owed);
+    }
+    let operand_base = |a, b| {
+        git(worktree, "restack-base", &["merge-base", "--all", a, b])
+            .map_err(|cause| refuse("restack-base", &[("cause", &cause)]))
+    };
+    if operand_base(previous_base, previous)? != previous_base
+        || operand_base(previous_base, base)? != previous_base
+        || operand_base(base, candidate)? != base
+    {
+        return Ok(ConflictValidation::Owed);
+    }
+    let tree = git(
+        worktree,
+        "restack-tree",
+        &["rev-parse", &format!("{candidate}^{{tree}}")],
+    )
+    .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
+    let validated_tree = run.get("tree");
+    let source = run.stage()?;
+    let settings = crate::validate::entry::resolve_at(worktree, flags)?;
+    let declaration = proof::Declaration::of(&settings.validate);
+    let branch_base = operand_base(previous, base)?;
+    if proof::conflict_reuse(
+        &source,
+        &declaration,
+        candidate,
+        |base| base == previous_base && base == branch_base,
+        || crate::validate::docs_only(&settings, worktree, candidate, base) == Some(true),
+    )
+    .is_none()
+    {
+        return Ok(ConflictValidation::Owed);
+    }
+    let start = source.start;
+    for other in runs {
+        if other.get("start").parse::<u64>().is_ok_and(|at| at < start) {
+            continue;
+        }
+        if !other.get("restack-conflict-base").is_empty() && other.get("head") != previous {
+            // A later attempt can establish a new source only through its
+            // exact-head pass. An older marker cannot overtake that attempt.
+            return Ok(ConflictValidation::Unproved);
+        }
+        let other_tree = other.get("tree");
+        if [validated_tree, tree.as_str()].contains(&other_tree) {
+            let stage = other.stage()?;
+            if proof::unpassed_at(other_tree, &stage, &[]) {
+                return Ok(ConflictValidation::Unproved);
+            }
+        }
+    }
+    if !proof::matches_clean_restack(
+        worktree,
+        &proof::RestackTrees {
+            base,
+            head: candidate,
+            validated_head: previous,
+            validated_tree,
+        },
+    )? {
+        return Ok(ConflictValidation::Owed);
+    }
+    Ok(ConflictValidation::Passed(run))
 }
 
 /// Anchor the checkout's current tip to the mapped drop or prior owed head.
@@ -1631,6 +1745,7 @@ fn record_stage(
     dirs: &[PathBuf],
     named: bool,
     head: &str,
+    skip: Option<&Value>,
     locking: Locking,
 ) -> std::result::Result<Option<String>, String> {
     if state::load(path).map_err(|e| e.to_string())?.is_none() {
@@ -1680,15 +1795,20 @@ fn record_stage(
             // A round's stage spells the run's directory from the record's
             // worktree, which may differ from the canonical one: the run's
             // id is the same in both.
-            if stages.iter().any(|s| {
+            let already_recorded = stages.iter().any(|s| {
                 s.get("run_dir")
                     .and_then(Value::as_str)
                     .is_some_and(|d| super::run_id_of(d) == id)
-            }) {
+            });
+            if !already_recorded {
+                stages.push(stage.clone());
+                record::array_mut(path, &mut doc, "validate_rounds")?.push(row.clone());
+            }
+            if let Some(skip) = skip {
+                super::progress::set_restack_skip(path, &mut doc, skip.clone())?;
+            } else if already_recorded {
                 return Ok(());
             }
-            stages.push(stage.clone());
-            record::array_mut(path, &mut doc, "validate_rounds")?.push(row.clone());
             Ok(record::store(path, &snapshot.doc, &doc, locking)?)
         },
         Error::key,
@@ -1723,12 +1843,12 @@ fn run_dirs(worktree: &Path) -> Vec<PathBuf> {
     clippy::disallowed_methods,
     reason = "the push's private timing record beside the map, written whole and renamed into place"
 )]
-fn save_pending(pending: &Path, item: &str, head: &str, run_dir: &str) -> std::io::Result<()> {
+fn save_pending(pending: &Path, item: &str, head: &str, run: &PendingRun) -> std::io::Result<()> {
     let tmp = pending.with_extension(format!("{}", std::process::id()));
-    fs::write(
-        &tmp,
-        json!({"issue": item, "head": head, "run_dir": run_dir}).to_string() + "\n",
-    )?;
+    let mut record = json!(run);
+    record["issue"] = json!(item);
+    record["head"] = json!(head);
+    fs::write(&tmp, record.to_string() + "\n")?;
     fs::rename(&tmp, pending)
 }
 
@@ -1744,11 +1864,26 @@ fn clear_pending(pending: &Path) -> std::io::Result<()> {
 }
 
 /// The pending identity where it names this item and this head.
-fn pending_run(pending: &Path, item: &str, head: &str) -> Option<PathBuf> {
+#[derive(Serialize, Deserialize)]
+struct PendingRun {
+    #[serde(rename = "run_dir")]
+    dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reused: Option<ReusedConflictRun>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReusedConflictRun {
+    head: String,
+    candidate_base: String,
+}
+
+fn pending_run(pending: &Path, item: &str, head: &str) -> Option<PendingRun> {
     let value: Value = serde_json::from_str(&fs::read_to_string(pending).ok()?).ok()?;
-    (value["issue"] == item && value["head"] == head)
-        .then(|| value["run_dir"].as_str().map(PathBuf::from))
-        .flatten()
+    if value["issue"] != item || value["head"] != head {
+        return None;
+    }
+    serde_json::from_value(value).ok()
 }
 
 fn finish_restack_stage(
@@ -1756,12 +1891,35 @@ fn finish_restack_stage(
     pending: &Path,
     worktree: &Path,
     head: &str,
-    bound_run: Option<PathBuf>,
+    bound_run: Option<PendingRun>,
     locking: Locking,
 ) -> String {
-    let named = bound_run.is_some();
-    let dirs = bound_run.map_or_else(|| run_dirs(worktree), |dir| vec![dir]);
-    match record_stage(path, &dirs, named, head, locking) {
+    let recorded = if let Some(run) = bound_run {
+        let skip = run.reused.as_ref().map(|prior| {
+            json!({
+                "head": head,
+                "validated_head": prior.head,
+                "condition": "no-conflict",
+                "paths": [],
+                "conflict": {"base": prior.candidate_base, "run_dir": run.dir},
+            })
+        });
+        let validated_head = run
+            .reused
+            .as_ref()
+            .map_or(head, |prior| prior.head.as_str());
+        record_stage(
+            path,
+            &[run.dir],
+            true,
+            validated_head,
+            skip.as_ref(),
+            locking,
+        )
+    } else {
+        record_stage(path, &run_dirs(worktree), false, head, None, locking)
+    };
+    match recorded {
         Ok(recorded) => match clear_pending(pending) {
             Ok(()) => recorded.unwrap_or_else(|| "none".into()),
             Err(e) => format!("unrecorded cause={e}"),
@@ -2909,12 +3067,44 @@ fn run_resolved(
         RecordPush::RecordRestackValidation { run_dir, .. } => {
             let at = head(&worktree)?;
             reply.stage = Some(
-                match record_stage(path, std::slice::from_ref(run_dir), true, &at, locking) {
+                match record_stage(
+                    path,
+                    std::slice::from_ref(run_dir),
+                    true,
+                    &at,
+                    None,
+                    locking,
+                ) {
                     Ok(Some(dir)) => dir,
                     Ok(None) => "none".into(),
                     Err(cause) => format!("unrecorded cause={cause}"),
                 },
             );
+            return Ok(reply);
+        }
+        RecordPush::CheckConflictRestack {
+            head: candidate,
+            base,
+            ..
+        } => {
+            let Some(marker) = conflict_marker(&worktree, &item)? else {
+                return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+            };
+            if *candidate != head(&worktree)? || !full_base_oid(base) {
+                return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+            }
+            let runs = files::runs(&worktree)?;
+            let validation =
+                match conflict_candidate(&worktree, &runs, &marker, candidate, base, flags)? {
+                    ConflictValidation::Owed => json!({"status": "owed"}),
+                    ConflictValidation::Unproved => json!({"status": "unproved"}),
+                    ConflictValidation::Passed(run) => json!({
+                        "status": if run.get("head") == candidate { "exact" } else { "reused" },
+                        "head": run.get("head"),
+                        "run_dir": run.dir,
+                    }),
+                };
+            reply.validation = Some(validation);
             return Ok(reply);
         }
         _ => {}
@@ -2927,21 +3117,40 @@ fn run_resolved(
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
     let conflict = match r {
-        RecordPush::Branch { args, .. } if conflict_marker(&worktree, &item)? => {
+        RecordPush::Branch { args, .. }
+            if let Some(marker) = conflict_marker(&worktree, &item)? =>
+        {
             let [flag, candidate, base] = args.as_slice() else {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };
-            if flag != "--publish-candidate" || *candidate != head(&worktree)? || preserve {
+            if flag != "--publish-candidate"
+                || *candidate != head(&worktree)?
+                || !full_base_oid(base)
+                || preserve
+            {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             }
+            let runs = files::runs(&worktree)?;
             let ConflictValidation::Passed(run) =
-                conflict_validation(&worktree, candidate, Some(base))?
+                conflict_candidate(&worktree, &runs, &marker, candidate, base, flags)?
             else {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };
-            Some((candidate.clone(), run))
+            let reused = (run.get("head") != candidate).then(|| ReusedConflictRun {
+                head: run.get("head").to_owned(),
+                candidate_base: base.clone(),
+            });
+            Some((
+                candidate.clone(),
+                PendingRun {
+                    dir: run.dir.clone(),
+                    reused,
+                },
+            ))
         }
-        RecordPush::Checkpoint { round: None, .. } if conflict_marker(&worktree, &item)? => {
+        RecordPush::Checkpoint { round: None, .. }
+            if conflict_marker(&worktree, &item)?.is_some() =>
+        {
             return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
         }
         _ => None,
@@ -2958,7 +3167,7 @@ fn run_resolved(
             return;
         };
         if let Ok(Some((dir, ..))) = restack_run(&run_dirs(worktree), &at) {
-            let _ = save_pending(&pending, &item, &at, &dir.display().to_string());
+            let _ = save_pending(&pending, &item, &at, &PendingRun { dir, reused: None });
         }
     };
     let restacked = if checkpoint.is_none() {
@@ -2976,14 +3185,14 @@ fn run_resolved(
         false
     };
     let current = head(&worktree)?;
-    let bound = if let Some((at, dir)) = conflict {
-        save_pending(&pending, &item, &at, &dir.display().to_string()).map_err(|cause| {
+    let bound = if let Some((at, run)) = conflict {
+        save_pending(&pending, &item, &at, &run).map_err(|cause| {
             refuse(
                 "restack-conflict-record-unwritable",
                 &[("cause", &cause.to_string())],
             )
         })?;
-        Some((at, Some(dir)))
+        Some((at, Some(run)))
     } else if checkpoint.is_none() {
         pending_run(&pending, &item, &current)
             .map(|dir| (current.clone(), Some(dir)))
