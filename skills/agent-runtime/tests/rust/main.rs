@@ -2303,46 +2303,8 @@ fn standalone_host_matrix_uses_each_harness_native_receipt() {
 
 #[test]
 #[cfg(unix)]
-fn mixed_controller_handover_waits_for_the_successors_native_answer() {
-    mixed_controller_handover(
-        &[
-            ("tmux", None),
-            ("hc", Some("refuse")),
-            ("hc", Some("drop")),
-            ("hc", Some("drop-ended")),
-            ("hc", Some("block")),
-            ("hc", Some("delayed-answer")),
-            ("tmux", Some("before-retire")),
-            ("hc", None),
-            ("tmux", Some("retired")),
-        ],
-        true,
-    );
-}
-
-#[test]
-#[cfg(unix)]
-fn herdr_handover_reconcile_keeps_its_predecessor_when_the_successor_ends() {
-    for host in ["hc", "tmux"] {
-        mixed_controller_handover(&[("hc", None), (host, Some("retirement-refused"))], false);
-    }
-}
-
-#[test]
-#[cfg(unix)]
-fn a_first_predecessor_signal_that_cannot_start_requires_a_live_successor_on_retry() {
-    mixed_controller_handover(&[("hc", None), ("hc", Some("signal-not-started"))], false);
-}
-
-#[test]
-#[cfg(unix)]
-fn changing_the_successors_guard_before_retirement_keeps_the_tmux_predecessor() {
-    mixed_controller_handover(&[("tmux", None), ("hc", Some("guard-changed"))], false);
-}
-
-#[cfg(unix)]
-fn mixed_controller_handover(rows: &[(&str, Option<&str>)], stop_and_resume: bool) {
-    use agent_runtime::{launch::shell_quote, session};
+fn an_ended_herdr_start_settles_its_receipt_without_stopping_the_guard() {
+    use agent_runtime::{process, reading::Reading};
     use serde_json::{Value, json};
 
     if !herdr_available() {
@@ -2350,739 +2312,88 @@ fn mixed_controller_handover(rows: &[(&str, Option<&str>)], stop_and_resume: boo
     }
     let core = PrivateHerdr::start();
     core.guard();
-    let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().canonicalize().unwrap();
-    let tmux = PrivatePane::start(&root);
-    let record = agent_runtime::record::fleet_path(&root);
-    let mail = root.join("mail");
+    let cwd = core.root.path().canonicalize().unwrap();
+    let home = cwd.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let (program, _) = standalone_claude_program(&cwd, &home, "ended-start", "exec sleep 60");
+    let record = agent_runtime::record::fleet_path(&cwd);
+    let request = cwd.join("request.json");
+    let brief = cwd.join("brief.md");
+    let handoff = cwd.join("handoff.md");
+    let mail = cwd.join("mail");
     std::fs::write(&record, "{}\n").unwrap();
-    write_executable(&mail, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n");
-    let read =
-        || serde_json::from_str::<Value>(&std::fs::read_to_string(&record).unwrap()).unwrap();
-
-    for (index, &(host, interruption)) in rows.iter().enumerate() {
-        let cwd = root.join(format!("runner-{index}"));
-        let home = cwd.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        plant_login(&home);
-        let transcript = home.join("projects").join(session::claude_slug(&cwd));
-        let program = cwd.join("claude");
-        let screen = cwd.join("screen");
-        let saw_predecessor = cwd.join("predecessor-live-at-answer");
-        let brief = cwd.join("brief.md");
-        let line = format!("start runner {index}");
-        std::fs::write(&brief, format!("{line}\n")).unwrap();
-        let fixture = include_str!("fixtures/claude-idle.txt");
-        std::fs::write(
-            &screen,
-            fixture
-                .lines()
-                .rev()
-                .take(5)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|line| line.trim_end_matches(' '))
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n",
-        )
-        .unwrap();
-        let old = read()["controller"].clone();
-        let generation = old["generation"].as_u64().unwrap_or(0);
-        let prior: Option<agent_runtime::process::Identity> =
-            old["harness_pid"].as_u64().map(|pid| {
-                serde_json::from_value(json!({"pid":pid, "start":old["harness_start"]})).unwrap()
-            });
-        let answer_gate = cwd.join("answer-gate");
-        let prompt_logged = cwd.join("prompt-logged");
-        let delayed_answer = if matches!(interruption, Some("delayed-answer" | "guard-changed")) {
-            format!(
-                "touch {}\nfor ((n=0; n<400; n++)); do [ -f {} ] && break; sleep .02; done",
-                shell_quote(prompt_logged.to_str().unwrap()),
-                shell_quote(answer_gate.to_str().unwrap()),
-            )
-        } else {
-            String::new()
-        };
-        let before_turn = prior.as_ref().map_or_else(String::new, |identity| {
-            format!(
-                "{} process identity {} > {}",
-                shell_quote(&binary().display().to_string()),
-                identity.pid,
-                shell_quote(&saw_predecessor.display().to_string())
-            )
-        });
-        let json_cwd = shell_quote(&json!(cwd).to_string());
-        let prompt = json!({"type":"user","message":{"role":"user","content":line}});
-        let answer = json!({"type":"assistant","message":{"role":"assistant",
-            "content":[{"type":"text","text":"I answered the first turn."}]}});
-        write_executable(
-            &program,
-            format!(
-                r#"#!/bin/bash
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --session-id|--resume) id=$2; shift ;;
-    esac
-    shift
-done
-[ -n "$id" ] || exit 51
-mkdir -p {transcript}
-file={transcript}/"$id.jsonl"
-if [ ! -f "$file" ]; then
-    printf '{{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":%s}}\n' "$id" {json_cwd} > "$file"
-fi
-cat {screen}
-while IFS= read -r line; do
-    if [ "$line" = {line} ]; then
-        {before_turn}
-        printf '%s\n' {prompt} >> "$file"
-        {delayed_answer}
-        printf '%s\n' {answer} >> "$file"
-        cat {screen}
-    fi
-done
-"#,
-                transcript = shell_quote(&transcript.display().to_string()),
-                screen = shell_quote(&screen.display().to_string()),
-                line = shell_quote(&line),
-                prompt = shell_quote(&prompt.to_string()),
-                answer = shell_quote(&answer.to_string()),
-            ),
-        );
-
-        let handoff = cwd.join("handoff.md");
-        std::fs::write(&handoff, format!("Start here: generation={generation}\n")).unwrap();
-        let pending = json!({"harness":"claude","account":home,"cwd":cwd,"permission":"bypass","handoff":handoff});
-        let request = if prior.is_some() {
-            let expected = [
-                "pane",
-                "server",
-                "server_start",
-                "herdr",
-                "generation",
-                "launch_line",
-                "cwd",
-                "session_id",
-                "pending",
-            ]
-            .into_iter()
-            .filter_map(|key| old.get(key).map(|value| (key.to_owned(), value.clone())))
-            .collect::<serde_json::Map<_, _>>();
-            json!({"expected":expected,"successor":pending,"brief_file":brief,"cause":"live","session":tmux.session})
-        } else {
-            json!({"controller":pending,"brief_file":brief,"session":tmux.session})
-        };
-        let request_file = cwd.join("request.json");
-        std::fs::write(&request_file, request.to_string()).unwrap();
-        let relay = interruption.map(|_| HerdrRelay::new(&cwd).unwrap());
-        if interruption == Some("signal-not-started") {
-            // Limit the launch failure to the job's kill lookup while the
-            // test and its later reconcile retain their normal executables.
-            std::os::unix::fs::symlink("kill", cwd.join("relay/kill")).unwrap();
-        }
-        let command = |selected: &PrivateHerdr, use_relay: bool| {
-            let mut command = if use_relay {
-                relay
-                    .as_ref()
-                    .unwrap()
-                    .command(selected, interruption.unwrap())
-            } else {
-                selected.command(binary())
-            };
-            command
-                .env("AGENT_RUNTIME_HOST", host)
-                .env(
-                    "AGENT_RUNTIME_HARNESS_BINARIES",
-                    format!("claude={}", program.display()),
-                )
-                .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
-                .env("FIXTURE_RECORD", &record);
-            command
-        };
-        let mut cli = command(&core, interruption.is_some());
-        cli.args([
-            "controller",
-            if prior.is_some() { "transfer" } else { "start" },
-            "--request",
-            request_file.to_str().unwrap(),
-            "--record",
-            record.to_str().unwrap(),
-            "--mail-program",
-            mail.to_str().unwrap(),
-            "--mail-root",
-            root.to_str().unwrap(),
-        ]);
-        if host == "tmux" {
-            cli.args(["--socket", tmux.socket.to_str().unwrap()]);
-        }
-        let before_refusal =
-            (interruption == Some("refuse")).then(|| core.engine(&["ls", "--json"]));
-        let out = cli.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{host} start/transfer: {}\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            isolation::stderr(&out),
-            read()
-        );
-        let reconcile = |selected: &PrivateHerdr| {
-            let mut cli = command(selected, false);
-            cli.args([
-                "controller",
-                "reconcile",
-                "--record",
-                record.to_str().unwrap(),
-                "--mail-program",
-                mail.to_str().unwrap(),
-                "--mail-root",
-                root.to_str().unwrap(),
-            ]);
-            if host == "tmux" && interruption != Some("retirement-refused") {
-                cli.args(["--socket", tmux.socket.to_str().unwrap()]);
-            }
-            let out = cli.output().unwrap();
-            assert!(
-                out.status.success(),
-                "{} \n {}",
-                isolation::stderr(&out),
-                read()
-            );
-        };
-        if matches!(interruption, Some("refuse" | "block")) {
-            let state = standalone_wait("the definitive refusal settles", || {
-                let state = read();
-                let intent = &state["intents"][index];
-                (intent["outcome"] != "asked" && intent["observation"].is_object()).then_some(state)
-            });
-            let intent = &state["intents"][index];
-            assert_eq!(intent["outcome"], "failed", "{intent}");
-            assert_eq!(intent["obligations"]["standing"], json!([]), "{intent}");
-            if let Some(before) = before_refusal {
-                assert_eq!(
-                    intent["observation"]["note"], "hc-launch-refused",
-                    "{intent}"
-                );
-                assert_eq!(core.engine(&["ls", "--json"]), before);
-            } else {
-                assert_eq!(
-                    intent["observation"]["cause"], "hc-input-blocked",
-                    "{intent}"
-                );
-                assert_eq!(intent["phase"]["phase"], "window-opened", "{intent}");
-                assert!(relay.as_ref().unwrap().seen.is_file());
-            }
-            assert!(matches!(
-                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
-                agent_runtime::reading::Reading::Live(_)
-            ));
-            assert_eq!(state["controller"]["generation"], generation, "{state}");
-            continue;
-        }
-        if matches!(interruption, Some("drop" | "drop-ended")) {
-            let reply = relay.as_ref().unwrap().paused_reply();
-            let address = reply["address"].as_str().unwrap();
-            let opened = standalone_wait("the Herdr receipt registered the original", || {
-                let detail = core.engine(&["get", "--json", address]);
-                detail["pid"]
-                    .as_u64()
-                    .map(|pid| identity_reading(u32::try_from(pid).unwrap()))
-            });
-            let current = standalone_wait("the unanswered opener is recorded", || {
-                let state = read();
-                (state["intents"][index]["outcome"] == "unconfirmed").then_some(state)
-            });
-            let intent = &current["intents"][index];
-            assert_eq!(intent["phase"]["phase"], "opening", "{intent}");
-            assert!(
-                intent["phase"]["herdr"]["asked"]["token"].is_string(),
-                "{intent}"
-            );
-            assert!(
-                intent["phase"]["herdr"]["asked"]
-                    .get("acknowledged")
-                    .is_none(),
-                "{intent}"
-            );
-            let receipt =
-                agent_runtime::record::receipt_path(&root, intent["id"].as_str().unwrap());
-            standalone_wait("the reserved receipt file stands", || {
-                receipt.is_file().then_some(())
-            });
-            let held = receipt.with_extension("held");
-            std::fs::rename(&receipt, &held).unwrap();
-            reconcile(&core);
-            assert_eq!(
-                read()["intents"][index]["observation"]["cause"],
-                "receipt-missing"
-            );
-            assert_eq!(
-                core.engine(&["get", "--json", address])["pid"],
-                opened["pid"]
-            );
-            std::fs::rename(&held, &receipt).unwrap();
-
-            let other = if interruption == Some("drop") {
-                let other = PrivateHerdr::start();
-                other.guard();
-                let unrelated = other.engine(&["run", "--json", "--bg", "--", "/bin/sleep", "30"]);
-                assert_eq!(unrelated["address"], address);
-                reconcile(&other);
-                assert_eq!(
-                    read()["intents"][index]["observation"]["cause"],
-                    "hc-core-mismatch"
-                );
-                let unrelated_pid = other.engine(&["get", "--json", address])["pid"].clone();
-                assert_ne!(unrelated_pid, opened["pid"]);
-                Some((other, unrelated_pid))
-            } else {
-                None
-            };
-
-            let replacement = if interruption == Some("drop-ended") {
-                kill_herdr_fixture_process(&core, &json!({"original":opened}), false);
-                let pid = standalone_wait("the guard replaced the receipted original", || {
-                    let detail = core.engine(&["get", "--json", address]);
-                    (detail["pid"].is_number() && detail["pid"] != opened["pid"])
-                        .then(|| detail["pid"].clone())
-                });
-                let retried = command(&core, false)
-                    .env("AGENT_RUNTIME_HOST", "fixture-invalid-host")
-                    .args(["controller", "transfer", "--request"])
-                    .arg(&request_file)
-                    .args([
-                        "--record",
-                        record.to_str().unwrap(),
-                        "--mail-program",
-                        mail.to_str().unwrap(),
-                        "--mail-root",
-                        root.to_str().unwrap(),
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(retried.status.success(), "{}", isolation::stderr(&retried));
-                Some(pid)
-            } else {
-                reconcile(&core);
-                None
-            };
-            let abandoned = read();
-            assert_eq!(
-                abandoned["controller"]["generation"], generation,
-                "{abandoned}"
-            );
-            assert_eq!(
-                abandoned["intents"][index]["outcome"], "failed",
-                "{abandoned}"
-            );
-            assert_eq!(
-                abandoned["intents"][index]["obligations"]["standing"],
-                json!([]),
-                "{abandoned}"
-            );
-            if let Some((other, unrelated_pid)) = other {
-                assert_eq!(
-                    other.engine(&["get", "--json", address])["pid"],
-                    unrelated_pid
-                );
-            }
-            if let Some(pid) = replacement {
-                assert_eq!(
-                    abandoned["intents"][index]["observation"]["cause"],
-                    "hc-program-lost"
-                );
-                assert_eq!(core.engine(&["get", "--json", address])["pid"], pid);
-            }
-            let original = serde_json::from_value(opened).unwrap();
-            assert!(matches!(
-                agent_runtime::process::still_runs(&original),
-                agent_runtime::reading::Reading::Gone
-            ));
-            assert!(matches!(
-                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
-                agent_runtime::reading::Reading::Live(_)
-            ));
-            assert!(
-                !relay.as_ref().unwrap().sent.exists(),
-                "the recovered but abandoned opener received input"
-            );
-            continue;
-        }
-        if matches!(
-            interruption,
-            Some("retirement-refused" | "signal-not-started")
-        ) {
-            let predecessor = old["herdr"]["terminal"]["address"].as_str().unwrap();
-            if interruption == Some("retirement-refused") {
-                let relay = relay.as_ref().unwrap();
-                relay.paused_reply();
-                core.engine(&["label", "--json", predecessor, "kendex.launch="]);
-                relay.release();
-            }
-            let held = standalone_wait("the predecessor stop was refused", || {
-                let state = read();
-                (state["intents"][index]["outcome"] == "unconfirmed").then_some(state)
-            });
-            let phase = &held["intents"][index]["phase"];
-            if host == "tmux" {
-                assert!(old.get("server_socket").is_none(), "{old}");
-                assert_eq!(phase["socket"], json!(tmux.socket));
-            }
-            if interruption == Some("retirement-refused") {
-                reconcile(&core);
-                assert_eq!(
-                    read()["intents"][index]["observation"]["cause"],
-                    "hc-adoption-label-missing"
-                );
-            } else {
-                assert_ne!(
-                    held["intents"][index]["obligations"]["predecessor_may_have_signalled"],
-                    true
-                );
-                assert!(matches!(
-                    agent_runtime::process::still_runs(prior.as_ref().unwrap()),
-                    agent_runtime::reading::Reading::Live(_)
-                ));
-            }
-            assert_eq!(
-                read()["intents"][index]["observation"]["note"],
-                "predecessor-retirement-refused"
-            );
-            let mut sibling = None;
-            let cause = if host == "tmux" {
-                let pane = phase["pane"].as_str().unwrap();
-                tmux.tmux(&["set-option", "-w", "-t", pane, "remain-on-exit", "on"]);
-                let added = tmux.tmux(&[
-                    "split-window",
-                    "-d",
-                    "-P",
-                    "-F",
-                    "#{pane_id} #{pane_pid}",
-                    "-t",
-                    pane,
-                    "exec /bin/sleep 60",
-                ]);
-                let (id, pid) = added.trim().split_once(' ').unwrap();
-                let agent_runtime::reading::Reading::Live(identity) =
-                    agent_runtime::process::identity(pid.parse().unwrap())
-                else {
-                    panic!("the sibling in the retained window must be live");
-                };
-                sibling = Some((id.to_owned(), identity));
-
-                let identity: agent_runtime::process::Identity =
-                    serde_json::from_value(phase["identity"].clone()).unwrap();
-                assert!(matches!(
-                    agent_runtime::process::still_runs(&identity),
-                    agent_runtime::reading::Reading::Live(_)
-                ));
-                assert!(
-                    Command::new("kill")
-                        .args(["-KILL", &identity.pid.to_string()])
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-                standalone_wait("tmux reports the successor's retained pane dead", || {
-                    let dead = tmux.tmux(&["display-message", "-p", "-t", pane, "#{pane_dead}"]);
-                    (dead.trim() == "1").then_some(())
-                });
-                "pane-dead"
-            } else {
-                let address = phase["herdr"]["terminal"]["address"].as_str().unwrap();
-                core.engine(&["kill", "--json", address]);
-                "hc-program-ended"
-            };
-            if interruption == Some("retirement-refused") {
-                core.engine(&["label", "--json", predecessor, "kendex.launch=1"]);
-            }
-            reconcile(&core);
-            let current = read();
-            assert_eq!(current["intents"][index]["observation"]["cause"], cause);
-            assert_eq!(current["intents"][index]["outcome"], "failed");
-            assert_eq!(
-                current["intents"][index]["obligations"]["standing"],
-                json!([])
-            );
-            assert_eq!(current["controller"]["generation"], generation);
-            assert!(matches!(
-                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
-                agent_runtime::reading::Reading::Live(_)
-            ));
-            if let Some((sibling, identity)) = sibling {
-                let pane = phase["pane"].as_str().unwrap();
-                let panes = tmux.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
-                assert!(!panes.lines().any(|line| line == pane), "{panes}");
-                assert!(panes.lines().any(|line| line == sibling), "{panes}");
-                assert!(matches!(
-                    agent_runtime::process::still_runs(&identity),
-                    agent_runtime::reading::Reading::Live(_)
-                ));
-            }
-            continue;
-        }
-        if interruption == Some("guard-changed") {
-            standalone_wait("the successor recorded the prompt", || {
-                prompt_logged.is_file().then_some(())
-            });
-            core.config("shell = [\"/bin/sh\"]\nnotes = false\n");
-            std::fs::write(&answer_gate, "").unwrap();
-            let held = standalone_wait(
-                "retirement waits when the successor's guard is ineligible",
-                || {
-                    let state = read();
-                    (state["intents"][index]["outcome"] == "unconfirmed"
-                        || state["intents"][index]["outcome"] == "confirmed")
-                        .then_some(state)
-                },
-            );
-            let intent = &held["intents"][index];
-            assert_eq!(
-                intent["observation"]["cause"], "hc-entry-ineligible",
-                "{intent}"
-            );
-            assert_eq!(intent["observation"]["retired"], false, "{intent}");
-            assert_eq!(held["controller"]["generation"], generation);
-            assert!(matches!(
-                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
-                agent_runtime::reading::Reading::Live(_)
-            ));
-            core.guard();
-            continue;
-        }
-        if interruption == Some("delayed-answer") {
-            let relay = relay.as_ref().unwrap();
-            standalone_wait("the successor recorded the prompt", || {
-                prompt_logged.is_file().then_some(())
-            });
-            let methods = || std::fs::read_to_string(&relay.methods).unwrap();
-            let seen: std::collections::BTreeSet<String> = methods()
-                .lines()
-                .filter_map(|line| line.split_once(' ').map(|(id, _)| id.to_owned()))
-                .collect();
-            let polls = standalone_wait("the transfer polls for the delayed answer", || {
-                let traces = methods();
-                let mut gets = 0;
-                let calls: Vec<_> = traces
-                    .lines()
-                    .filter(|row| {
-                        row.split_once(' ')
-                            .is_some_and(|(id, _)| !seen.contains(id))
-                    })
-                    .scan((), |(), row| {
-                        if gets == 3 {
-                            return None;
-                        }
-                        gets += usize::from(row.ends_with(" terminal.get"));
-                        Some(row.to_owned())
-                    })
-                    .collect();
-                (gets == 3).then_some(calls)
-            });
-            assert!(
-                polls.iter().all(|call| !call.ends_with(" server.status")),
-                "{polls:?}"
-            );
-            assert_eq!(
-                polls.iter().filter(|call| call.ends_with(" hello")).count(),
-                polls
-                    .iter()
-                    .filter(|call| call.ends_with(" terminal.get"))
-                    .count()
-            );
-            std::fs::write(&answer_gate, "").unwrap();
-            let traces = methods();
-            let capture = traces
-                .lines()
-                .find(|call| call.ends_with(" terminal.read"))
-                .unwrap();
-            let connection = capture.split_once(' ').unwrap().0;
-            assert_eq!(
-                traces
-                    .lines()
-                    .filter(|call| { call.split_once(' ') == Some((connection, "terminal.get")) })
-                    .count(),
-                2,
-                "{traces}"
-            );
-        }
-        let interrupted_pane = if matches!(interruption, Some("before-retire" | "retired")) {
-            relay.as_ref().unwrap().paused_reply();
-            let interrupted = standalone_wait("the interrupted effect exits", || {
-                let state = read();
-                let job = serde_json::from_value(state["intents"][index]["owner"].clone()).ok()?;
-                matches!(
-                    agent_runtime::process::still_runs(&job),
-                    agent_runtime::reading::Reading::Gone
-                )
-                .then_some(state)
-            });
-            assert_eq!(interrupted["controller"]["generation"], generation);
-            let phase = &interrupted["intents"][index]["phase"];
-            assert_eq!(phase["phase"], "delivered");
-            let file = Path::new(phase["session"]["file"].as_str().unwrap());
-            assert_eq!(
-                session::user_texts_after(agent_runtime::Harness::Claude, file, 0).unwrap(),
-                [line.as_str()]
-            );
-            let prior = prior.as_ref().unwrap();
-            let prior_read = agent_runtime::process::still_runs(prior);
-            if interruption == Some("before-retire") {
-                assert!(matches!(
-                    prior_read,
-                    agent_runtime::reading::Reading::Live(_)
-                ));
-                assert_ne!(
-                    interrupted["intents"][index]["obligations"]["signalled"],
-                    true
-                );
-            } else {
-                assert!(matches!(prior_read, agent_runtime::reading::Reading::Gone));
-            }
-            let pane = phase["pane"].clone();
-            assert!(pane.is_string());
-            reconcile(&core);
-            Some(pane)
-        } else {
-            None
-        };
-        let state = standalone_wait("the effect settles", || {
-            let state = read();
-            let outcome = &state["intents"][index]["outcome"];
-            (outcome == "confirmed" || outcome == "failed" || outcome == "unconfirmed")
-                .then_some(state)
-        });
-        let current = &state["controller"];
-        assert_eq!(current["generation"], generation + 1, "{state}");
-        if let Some(pane) = interrupted_pane {
-            assert_eq!(
-                current["pane"], pane,
-                "reconcile must publish the same opened successor"
-            );
-        }
-        if host == "hc" {
-            assert!(
-                current["herdr"]["terminal"]["address"].is_string(),
-                "{state}"
-            );
-            assert_eq!(current["runtime"], "herdr", "{state}");
-            assert!(current.get("pane").is_none(), "{state}");
-            assert!(current.get("server").is_none(), "{state}");
-        } else {
-            assert!(
-                current["pane"]
-                    .as_str()
-                    .is_some_and(|pane| pane.starts_with('%')),
-                "{state}"
-            );
-            assert!(current.get("herdr").is_none(), "{state}");
-        }
-        let id = current["session_id"].as_str().unwrap();
-        let transcript = transcript.join(format!("{id}.jsonl"));
-        assert_eq!(
-            session::user_texts_after(agent_runtime::Harness::Claude, &transcript, 0).unwrap(),
-            [line]
-        );
-        if let Some(prior) = prior {
-            let seen: Value =
-                serde_json::from_slice(&std::fs::read(saw_predecessor).unwrap()).unwrap();
-            assert_eq!(
-                seen["result"],
-                json!({"reading":"live", "pid":prior.pid, "start":prior.start})
-            );
-            assert!(matches!(
-                agent_runtime::process::still_runs(&prior),
-                agent_runtime::reading::Reading::Gone
-            ));
-        }
-    }
-    if !stop_and_resume {
-        return;
-    }
-    let retired = read()["controller"].clone();
-    let cwd = PathBuf::from(retired["cwd"].as_str().unwrap());
-    let program = cwd.join("claude");
-    let file = PathBuf::from(retired["home"].as_str().unwrap())
-        .join("projects")
-        .join(session::claude_slug(&cwd))
-        .join(format!("{}.jsonl", retired["session_id"].as_str().unwrap()));
-    let before_resume =
-        session::user_texts_after(agent_runtime::Harness::Claude, &file, 0).unwrap();
-    let [final_prompt] = before_resume.as_slice() else {
-        panic!("the retiring controller had unexpected turns: {before_resume:?}");
-    };
+    std::fs::write(&brief, "Take over.\n").unwrap();
+    std::fs::write(&handoff, "Start here: generation=0\n").unwrap();
+    write_executable(&mail, "#!/bin/sh\nprintf '%s\n' '{\"ok\":true}'\n");
+    std::fs::write(&request, json!({
+        "controller": {"harness":"claude","account":home,"cwd":cwd,"permission":"bypass","handoff":handoff},
+        "brief_file": brief,
+    }).to_string()).unwrap();
     let reach = [
+        "--record",
+        record.to_str().unwrap(),
         "--mail-program",
         mail.to_str().unwrap(),
         "--mail-root",
-        root.to_str().unwrap(),
+        cwd.to_str().unwrap(),
     ];
-    let stopped = core
-        .command(binary())
-        .env("AGENT_RUNTIME_HOST", "tmux")
-        .env(
-            "AGENT_RUNTIME_HARNESS_BINARIES",
-            format!("claude={}", program.display()),
-        )
-        .args([
-            "controller",
-            "stop",
-            "--record",
-            record.to_str().unwrap(),
-            "--socket",
-            tmux.socket.to_str().unwrap(),
-        ])
-        .args(reach)
-        .output()
-        .unwrap();
-    assert!(stopped.status.success(), "{}", isolation::stderr(&stopped));
-    standalone_wait("the tmux controller is explicitly retired", || {
-        read()["controller"]["off"].is_object().then_some(())
-    });
-    let resume = core.cli(&["controller", "successor", "--resume"], &record);
-    assert_eq!(
-        resume["result"]["successor"]["resume"], retired["session_id"],
-        "{resume}"
-    );
-    let request = cwd.join("resume.json");
-    std::fs::write(
-        &request,
-        json!({
-            "controller": resume["result"]["successor"], "brief_file": cwd.join("brief.md"),
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let started = core
-        .command(binary())
-        .env(
-            "AGENT_RUNTIME_HARNESS_BINARIES",
-            format!("claude={}", program.display()),
-        )
-        .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
+    let binaries = format!("claude={}", program.display());
+    let relay = HerdrRelay::new(&cwd).unwrap();
+    let output = relay
+        .command(&core, "drop")
+        .env("AGENT_RUNTIME_HARNESS_BINARIES", &binaries)
         .args([
             "controller",
             "start",
-            "--record",
-            record.to_str().unwrap(),
             "--request",
             request.to_str().unwrap(),
         ])
         .args(reach)
         .output()
         .unwrap();
-    assert!(
-        started.status.success(),
-        "{}\n{}",
-        isolation::stderr(&started),
-        read()
+    assert!(output.status.success(), "{}", isolation::stderr(&output));
+    let launched = relay.paused_reply();
+    let address = launched["address"].as_str().unwrap();
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
+    let opening = read()["intents"][0].clone();
+    assert_eq!(opening["outcome"], "unconfirmed", "{opening}");
+    assert_eq!(opening["phase"]["phase"], "opening", "{opening}");
+    let receipt = agent_runtime::record::receipt_path(&cwd, opening["id"].as_str().unwrap());
+    let original = standalone_wait("the launched guard recorded its process", || {
+        let bytes = std::fs::read(&receipt).ok()?;
+        let receipt: Value = serde_json::from_slice(&bytes).ok()?;
+        let pid = u32::try_from(receipt["pid"].as_u64()?).ok()?;
+        match process::identity(pid) {
+            Reading::Live(identity) => Some(identity),
+            Reading::Gone | Reading::Unreadable { .. } => None,
+        }
+    });
+    kill_herdr_fixture_process(&core, &json!({"original": original}), false);
+    let guarded = standalone_wait("the guard recovers on the original address", || {
+        let detail = core.engine(&["get", "--json", address]);
+        (detail["pid"].is_number() && detail["pid"] != original.pid).then_some(detail)
+    });
+    let output = core
+        .command(binary())
+        .env("AGENT_RUNTIME_HOST", "tmux")
+        .env("AGENT_RUNTIME_HARNESS_BINARIES", &binaries)
+        .args(["controller", "reconcile"])
+        .args(reach)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", isolation::stderr(&output));
+    let settled = read()["intents"][0].clone();
+    assert_eq!(settled["outcome"], "failed", "{settled}");
+    assert_eq!(
+        settled["observation"]["cause"], "hc-program-lost",
+        "{settled}"
     );
-    let restored = read()["controller"].clone();
-    assert_eq!(restored["session_id"], retired["session_id"], "{restored}");
-    assert_eq!(restored["runtime"], "herdr", "{restored}");
-    let turns = session::user_texts_after(agent_runtime::Harness::Claude, &file, 0).unwrap();
-    assert_eq!(turns, [final_prompt.as_str(), final_prompt.as_str()]);
+    assert_eq!(settled["obligations"]["standing"], json!([]), "{settled}");
+    assert_eq!(
+        core.engine(&["get", "--json", address])["pid"],
+        guarded["pid"]
+    );
+    assert!(!relay.sent.exists());
 }
 
 #[test]
@@ -3390,7 +2701,6 @@ struct HerdrRelay {
     seen: PathBuf,
     release: PathBuf,
     sent: PathBuf,
-    methods: PathBuf,
 }
 
 #[cfg(unix)]
@@ -3405,7 +2715,7 @@ impl HerdrRelay {
         write_executable(
             &dir.join("hc"),
             r#"#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 mode = os.environ["FIXTURE_REPLY"]
 if mode == "core-unavailable":
@@ -3417,31 +2727,10 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
         for line in sys.stdin.buffer:
             req = json.loads(line)
             method = req["method"]
-            if mode == "delayed-answer":
-                with Path(os.environ["FIXTURE_METHODS"]).open("a") as log:
-                    log.write(f"{os.getpid()} {method}\n")
-            if method == "terminal.get" and mode == "retirement-refused":
-                intent = json.loads(Path(os.environ["FIXTURE_RECORD"]).read_text())["intents"][-1]
-                if any(row.get("role") == "predecessor" for row in intent.get("obligations", {}).get("standing", [])):
-                    seen = Path(os.environ["FIXTURE_SEEN"])
-                    if not seen.exists():
-                        seen.write_text("{}")
-                        deadline = time.monotonic() + 8
-                        while not Path(os.environ["FIXTURE_RELEASE"]).exists():
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError("fixture did not release retirement proof")
-                            time.sleep(0.01)
             if method == "terminal.run" and mode == "refuse":
                 sys.stdout.write(json.dumps({"jsonrpc":"2.0", "id":req["id"],
                     "error":{"code":-32000, "message":"no holder: fixture holder startup failed",
                     "data":{"kind":"unavailable", "hint":"run hc server restart on this machine, then retry; see holder.log and core.log in the state directory"}}}) + "\n")
-                sys.stdout.flush()
-                break
-            if method == "terminal.send" and mode == "block":
-                Path(os.environ["FIXTURE_SEEN"]).write_bytes(line)
-                sys.stdout.write(json.dumps({"jsonrpc":"2.0", "id":req["id"],
-                    "error":{"code":-32000, "message":"fixture input blocked",
-                    "data":{"kind":"blocked"}}}) + "\n")
                 sys.stdout.flush()
                 break
             if method == "terminal.send":
@@ -3455,7 +2744,7 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
             if method == "terminal.keys" and mode == "drop-key" and result is not None:
                 Path(os.environ["FIXTURE_SEEN"]).write_bytes(reply)
                 break
-            if method == "terminal.run" and mode in ("drop", "drop-ended", "save-failed"):
+            if method == "terminal.run" and mode in ("drop", "save-failed"):
                 with Path(os.environ["FIXTURE_SEEN"]).open("a") as seen:
                     seen.write(json.dumps(result) + "\n")
                 if mode == "save-failed":
@@ -3464,20 +2753,6 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
                         "data":{"kind":"unavailable", "hint":"check the terminal and disk before retrying"}}}) + "\n")
                     sys.stdout.flush()
                 break
-            if method == "terminal.get" and mode in ("before-retire", "retired"):
-                fleet = json.loads(Path(os.environ["FIXTURE_RECORD"]).read_text())
-                intent = fleet["intents"][-1]
-                obligations = intent.get("obligations", {})
-                parent = os.getppid()
-                owner = intent.get("owner", {}).get("pid")
-                prior = obligations.get("standing" if mode == "before-retire" else "discharged", [])
-                if parent == owner and intent.get("phase", {}).get("phase") == "delivered" and any(
-                    row.get("role") == "predecessor" and row.get("obligation", row).get("kind") == "process"
-                    for row in prior
-                ):
-                    Path(os.environ["FIXTURE_SEEN"]).write_bytes(reply)
-                    os.kill(parent, signal.SIGKILL)
-                    break
             pause = (mode == "foreground" and method == "terminal.get" and guarded
                      or mode == "accepted" and method == "terminal.send")
             if pause and result is not None:
@@ -3501,7 +2776,6 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
             seen: root.join("relay-reply.jsonl"),
             release: root.join("relay-release"),
             sent: root.join("relay-send.json"),
-            methods: root.join("relay-methods.log"),
         })
     }
 
@@ -3513,8 +2787,7 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
             .env("FIXTURE_REPLY", mode)
             .env("FIXTURE_SEEN", &self.seen)
             .env("FIXTURE_RELEASE", &self.release)
-            .env("FIXTURE_SENT", &self.sent)
-            .env("FIXTURE_METHODS", &self.methods);
+            .env("FIXTURE_SENT", &self.sent);
         command
     }
 

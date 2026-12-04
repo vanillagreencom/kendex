@@ -758,9 +758,6 @@ pub struct ObligationRecord {
     pub discharged: Vec<Discharged>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signalled: bool,
-    /// A stop of this intent's predecessor may already have sent a signal.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub predecessor_may_have_signalled: bool,
     /// Independent stale readings per recorded identity (`pid:start`), one
     /// per run that read the pid live under another start; the second
     /// settles the identity.
@@ -901,7 +898,6 @@ impl ObligationRecord {
         self.standing == other.standing
             && self.discharged == other.discharged
             && self.signalled == other.signalled
-            && self.predecessor_may_have_signalled == other.predecessor_may_have_signalled
             && self.stale == other.stale
     }
 
