@@ -768,7 +768,9 @@ Omit empty sections.
    - Set `tracker.type` to `TRACKER`, plus `tracker.repository` for GitHub items.
    - Each escalated item's `outcome` sets its `origin`: `"skipped"` gives `origin: "skipped"`; `"blocked"` or no `outcome` gives `origin: "escalated"`.
    - With `TRACKER=linear`, also set `in_pr_bundle: true`. Only this section marks `[ISSUE_ID]` an in-PR bundle root and works the children the audit files under it.
-5. Apply [skill-rules.md § Coordination](../references/skill-rules.md#coordination). A static SSH lane hands the audit-input file to the controller through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) when the audit files or acts on Linear issues. The controller runs the audit and returns its created issue IDs and dispositions. Other routes run `⤵ .agents/skills/project-management/workflows/audit-issues.md --issues [FILE_PATH] § 1-9 → § 8 step 6`.
+5. Apply [skill-rules.md § Coordination](../references/skill-rules.md#coordination). A static SSH lane hands the audit-input file to the controller through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) when the audit files or acts on Linear issues.
+   - The controller verifies the artifact against the original lane and head. Preserve that evidence, then save a local copy of the input with `worktree` set to the controller checkout. Run the audit on that copy and return the created issue IDs and dispositions.
+   - Other routes run `⤵ .agents/skills/project-management/workflows/audit-issues.md --issues [FILE_PATH] § 1-9 → § 8 step 6`.
 6. Record each created issue:
 
    ```bash
