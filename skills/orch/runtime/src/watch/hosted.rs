@@ -591,7 +591,17 @@ fn parse_ownership(text: &str, item: &str, repo: &str) -> Option<HostOwnership> 
 /// as well; a `touch` that fails, a call the dispatch refused and any other
 /// status are unreadable with their cause.
 pub fn fetch(scripts: &Path, host: &str, item: &str, path: &str) -> Answer<String> {
-    match fetch_bytes(scripts, host, item, path, false) {
+    fetch_bounded(scripts, host, item, path, || Some(READ_BOUND))
+}
+
+fn fetch_bounded(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    path: &str,
+    remaining: impl Fn() -> Option<Duration>,
+) -> Answer<String> {
+    match fetch_bytes(scripts, host, item, path, false, remaining) {
         Answer::Live(bytes) => Answer::Live(String::from_utf8_lossy(&bytes).into_owned()),
         Answer::Gone => Answer::Gone,
         Answer::Unreadable { cause } => Answer::Unreadable { cause },
@@ -599,18 +609,24 @@ pub fn fetch(scripts: &Path, host: &str, item: &str, path: &str) -> Answer<Strin
 }
 
 fn fetch_bytes(
-    scripts: &Path,
+    _scripts: &Path,
     host: &str,
     item: &str,
     path: &str,
     window: bool,
+    remaining: impl Fn() -> Option<Duration>,
 ) -> Answer<Vec<u8>> {
+    let read = |args: &[&str]| {
+        let bound = remaining().ok_or_else(|| "read-deadline-passed".to_owned())?;
+        crate::provider::call(host, args, None, bound.min(READ_BOUND), TAG)
+            .map_err(|failure| failure.to_string())
+    };
     let args: &[&str] = if window {
         &["cat", "--item", item, "--session-rows", path]
     } else {
         &["cat", "--item", item, path]
     };
-    let out = match lane_host(scripts, host, args) {
+    let out = match read(args) {
         Ok(out) => out,
         Err(cause) => {
             return Answer::Unreadable {
@@ -620,7 +636,7 @@ fn fetch_bytes(
     };
     match out.status.code() {
         Some(0) => Answer::Live(out.stdout),
-        Some(2) => match lane_host(scripts, host, &["touch", "--item", item]) {
+        Some(2) => match read(&["touch", "--item", item]) {
             Ok(touched) if touched.status.success() => Answer::Gone,
             Ok(touched) => Answer::Unreadable {
                 cause: cause_of("touch", &touched),
@@ -635,9 +651,8 @@ fn fetch_bytes(
     }
 }
 
-fn status_worktree(scripts: &Path, host: &str, item: &str) -> Result<String, String> {
-    let out = lane_host(
-        scripts,
+fn status_worktree(host: &str, item: &str, bound: Duration) -> Result<String, String> {
+    let out = crate::provider::call(
         host,
         &[
             "status",
@@ -647,7 +662,11 @@ fn status_worktree(scripts: &Path, host: &str, item: &str) -> Result<String, Str
             "claude",
             "--worktree",
         ],
-    )?;
+        None,
+        bound.min(READ_BOUND),
+        TAG,
+    )
+    .map_err(|failure| failure.to_string())?;
     if !out.status.success() {
         return Err(cause_of("status", &out));
     }
@@ -699,6 +718,9 @@ pub(crate) fn worktree_head(
 /// Read the worktree's attached HEAD. A detached checkout supplies no
 /// branch, while an unread file keeps the path and provider refusal.
 /// Only callers that use origin's tracking ref ask to read it.
+/// `git symbolic-ref HEAD` and `git rev-parse --verify HEAD` provide these
+/// answers in a local checkout. The hosted provider exposes bounded `cat`
+/// reads and no general Git command, so resolve the recorded files here.
 pub(crate) fn worktree_head_evidence(
     scripts: &Path,
     host: &str,
@@ -706,7 +728,18 @@ pub(crate) fn worktree_head_evidence(
     root: &str,
     read_origin: bool,
 ) -> Result<Option<WorktreeHead>, String> {
-    let cat = |path: &str| match fetch(scripts, host, item, path) {
+    worktree_head_evidence_bounded(scripts, host, item, root, read_origin, || Some(READ_BOUND))
+}
+
+pub(crate) fn worktree_head_evidence_bounded(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    root: &str,
+    read_origin: bool,
+    remaining: impl Fn() -> Option<Duration>,
+) -> Result<Option<WorktreeHead>, String> {
+    let cat = |path: &str| match fetch_bounded(scripts, host, item, path, &remaining) {
         Answer::Live(text) => Ok(Some(text)),
         Answer::Gone => Ok(None),
         Answer::Unreadable { cause } => Err(format!("path={path} {cause}")),
@@ -3511,6 +3544,7 @@ pub(crate) fn session_rows_at(
         item,
         &file.to_string_lossy(),
         caps.session_rows,
+        || Some(READ_BOUND),
     ) {
         Answer::Live(bytes) if caps.session_rows => match SessionRows::from_window(bytes) {
             Some(rows) => Answer::Live(rows),
@@ -3537,10 +3571,46 @@ pub(super) fn needs_mail_root(lane: &Lane) -> bool {
 /// still bind the lane to its launch identity, which lets its provider
 /// prove the owned worktree while that worker runs.
 pub(super) fn with_session_root<'a>(
-    scripts: &Path,
+    _scripts: &Path,
     lane: &'a Lane,
     intents: &[Intent],
     caps: Capabilities,
+) -> Result<Cow<'a, Lane>, String> {
+    session_root(lane, intents, || {
+        caps.worktree_status
+            .then(|| status_worktree(host_of(lane), &lane.item, READ_BOUND))
+            .transpose()
+    })
+}
+
+/// Resolve the current launch proof under the publication evidence budget.
+pub(crate) fn publication_root<'a>(
+    lane: &'a Lane,
+    intents: &[Intent],
+    remaining: impl Fn() -> Option<Duration>,
+) -> Result<Cow<'a, Lane>, String> {
+    if !needs_mail_root(lane) {
+        return Ok(Cow::Borrowed(lane));
+    }
+    let bound = || {
+        remaining()
+            .map(|left| left.min(READ_BOUND))
+            .ok_or_else(|| "read-deadline-passed".to_owned())
+    };
+    session_root(lane, intents, || {
+        let host = host_of(lane);
+        let caps = crate::provider::capabilities(host, bound()?, TAG)
+            .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))?;
+        caps.worktree_status
+            .then(|| status_worktree(host, &lane.item, bound()?))
+            .transpose()
+    })
+}
+
+fn session_root<'a>(
+    lane: &'a Lane,
+    intents: &[Intent],
+    read_root: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<Cow<'a, Lane>, String> {
     if lane.mail_root_confirmed
         || lane.harness.as_deref() != Some("claude")
@@ -3557,9 +3627,10 @@ pub(super) fn with_session_root<'a>(
         .filter(|root| !root.is_empty())
     {
         Some(root) => root.to_owned(),
-        None if caps.worktree_status && lane.status == LaneStatus::Running => {
-            status_worktree(scripts, host_of(lane), &lane.item)?
-        }
+        None if lane.status == LaneStatus::Running => match read_root()? {
+            Some(root) => root,
+            None => return Ok(Cow::Borrowed(lane)),
+        },
         None => return Ok(Cow::Borrowed(lane)),
     };
     let mut lane = lane.clone();
@@ -3575,6 +3646,32 @@ pub(crate) fn confirmed_session_root<'a>(lane: &Lane, intents: &'a [Intent]) -> 
         .hosted_mail_root
         .as_deref()
         .filter(|root| !root.is_empty())
+}
+
+/// A recovered root can be reused within a pass while its launch still owns it.
+pub(super) fn same_mailbox_root(
+    observed: &Lane,
+    current: &Lane,
+    intents: &[Intent],
+    root: &Path,
+) -> bool {
+    if current.launch != observed.launch
+        || current.session_since != observed.session_since
+        || current.harness != observed.harness
+    {
+        return false;
+    }
+    if let Ok(recorded) = mail_root(current) {
+        return Path::new(recorded) == root;
+    }
+    needs_mail_root(observed)
+        && confirmed_session(current, intents).is_some_and(|opened| {
+            opened
+                .hosted_mail_root
+                .as_deref()
+                .filter(|recorded| !recorded.is_empty())
+                .is_none_or(|recorded| Path::new(recorded) == root)
+        })
 }
 
 fn confirmed_session<'a>(

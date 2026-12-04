@@ -7668,6 +7668,413 @@ esac
     }
 }
 
+#[test]
+fn a_hosted_publication_reply_includes_the_live_holders_pushed_tip() {
+    use orch_runtime::watch::{self, github, mail};
+
+    if !isolated_row("a_hosted_publication_reply_includes_the_live_holders_pushed_tip") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let (world, ssh) = HostedWorld::ssh(
+        dir.path(),
+        &server,
+        &fleet,
+        &["KEN-1", "KEN-2", "KEN-3", "KEN-4"],
+    );
+    let _publisher = ssh.lead("KEN-1", "claude");
+    let _holder = ssh.lead("KEN-2", "claude");
+    let unscoped = ssh.lane_root("KEN-3");
+    let transport = ssh.tools.join("ssh");
+    let original_transport = transport.with_extension("real");
+    std::fs::rename(&transport, &original_transport).unwrap();
+    // The legacy provider read verifies the live group's working directory.
+    // Give the fixture lead the same working directory as a real launch.
+    write_executable(
+        &transport,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = -t ]; then
+  set -- "$1" "$2" "$3" "cd -- '{root}' && $4"
+fi
+exec '{original}' "$@"
+"#,
+            root = unscoped.display(),
+            original = original_transport.display()
+        ),
+    );
+    let _unscoped = ssh.lead("KEN-3", "claude");
+    std::fs::rename(&original_transport, &transport).unwrap();
+    let _slow = ssh.lead("KEN-4", "claude");
+    let publisher = ssh.lane_root("KEN-1");
+    let peer = ssh.lane_root("KEN-2");
+    let slow = ssh.lane_root("KEN-4");
+    let git = |dir: &Path, args: &[&str]| {
+        let out = program("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        host::stdout_text(&out)
+    };
+    let head = git(&publisher, &["rev-parse", "HEAD"]);
+    std::fs::write(peer.join("shared.rs"), "fn first() { holder(); }\n").unwrap();
+    git(&peer, &["add", "shared.rs"]);
+    git(&peer, &["commit", "-qm", "peer change"]);
+    let pushed = git(&peer, &["rev-parse", "HEAD"]);
+    assert_ne!(pushed, head);
+    let peer_branch = git(&peer, &["branch", "--show-current"]);
+    let peer_ref = format!("refs/heads/{peer_branch}");
+    let origin = dir.path().join("publication-origin.git");
+    let origin_path = origin.to_str().unwrap();
+    git(dir.path(), &["init", "-q", "--bare", origin_path]);
+    git(&origin, &["config", "gc.auto", "0"]);
+    git(&origin, &["config", "maintenance.auto", "false"]);
+    git(
+        &peer,
+        &["push", "-q", origin_path, &format!("HEAD:{peer_ref}")],
+    );
+    assert_eq!(
+        git(dir.path(), &["ls-remote", "--refs", origin_path, &peer_ref]),
+        format!("{pushed}\t{peer_ref}")
+    );
+    let publisher_holds_peer = || {
+        program("git")
+            .current_dir(&publisher)
+            .args(["cat-file", "-e", &pushed])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!publisher_holds_peer());
+    world.plant_gh(json!({
+        format!("repos/o/r/git/matching-refs/heads/{peer_branch}"): {
+            "body": [{"ref": peer_ref, "object": {"type": "commit", "sha": pushed}}]
+        }
+    }));
+
+    let mut lanes = [
+        (&publisher, "KEN-1"),
+        (&peer, "KEN-2"),
+        (&unscoped, "KEN-3"),
+        (&slow, "KEN-4"),
+    ]
+    .map(|(root, item)| {
+        let mut lane = hosted_lane(dir.path(), item, "unused", root.to_str().unwrap());
+        lane["host"] = ssh.provider().into();
+        lane["repo"] = "o/r".into();
+        lane["touched"] = json!(["shared.rs"]);
+        lane
+    });
+    // Only the co-holder names the shared scope. The unscoped publisher
+    // has a legacy launch proof and recovers its root from the provider.
+    lanes[1]["in_scope"] = json!(["shared.rs"]);
+    let opened_at = "2026-01-29T15:20:00Z";
+    let intents = lanes[..3]
+        .iter_mut()
+        .enumerate()
+        .map(|(n, lane)| {
+            let root = lane["mail_root"].take();
+            let item = lane["item"].as_str().unwrap().to_owned();
+            let pane = format!("%{}", n + 1);
+            let launch =
+                json!({"pane": pane, "server": server.pid, "pid": 123, "start": "ticks:4"});
+            lane["session_since"] = opened_at.into();
+            lane["launch"] = launch;
+            json!({
+                "id": format!("launch-session:{item}:1-1"), "op": "launch-session", "target": item,
+                "created_at": opened_at, "outcome": "confirmed", "phase": {
+                    "phase":"window-opened", "pane": pane, "server": server.pid,
+                    "server_start": server.start, "socket": server.socket, "since_ms": 0,
+                    "identity": {"pid": 123, "start":"ticks:4"},
+                    "hosted_mail_root": if n == 2 { Value::Null } else { root },
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    lanes[2]["touched"] = json!(["elsewhere.rs"]);
+    lanes[3]["touched"] = json!(["deadline.rs"]);
+    lanes[3]["in_scope"] = json!(["deadline.rs"]);
+    // The deadline probe must signal before the other asks do their reads.
+    let [publisher_lane, holder_lane, unscoped_lane, slow_lane] = lanes;
+    fleet.set_lanes(vec![slow_lane, publisher_lane, holder_lane, unscoped_lane]);
+    let mut record = fleet.runner.fleet();
+    record["intents"] = json!(intents);
+    fleet.runner.write_fleet(&record);
+    let unread_head =
+        PathBuf::from(git(&unscoped, &["rev-parse", "--absolute-git-dir"])).join("HEAD");
+    let slow_head = PathBuf::from(git(&slow, &["rev-parse", "--absolute-git-dir"])).join("HEAD");
+    let ready = dir.path().join("hosted-publication-read-ready");
+    let release = dir.path().join("hosted-publication-read-release");
+    let provider = PathBuf::from(ssh.provider());
+    let original_provider = provider.with_extension("real");
+    std::fs::rename(&provider, &original_provider).unwrap();
+    write_executable(
+        &provider,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = cat ] && [ "${{3-}}" = KEN-3 ] && [ "${{4-}}" = '{unread}' ]; then
+  echo 'fixture: unscoped publisher HEAD unavailable' >&2
+  exit 1
+fi
+if [ "$1" = cat ] && [ "${{3-}}" = KEN-4 ] && [ "${{4-}}" = '{slow}' ]; then
+  : > '{ready}'
+  tries=400
+  while [ ! -f '{release}' ] && [ "$tries" -gt 0 ]; do
+    tries=$((tries - 1))
+    sleep 0.05
+  done
+  [ -f '{release}' ] || exit 1
+fi
+exec '{original}' "$@"
+"#,
+            unread = unread_head.display(),
+            slow = slow_head.display(),
+            ready = ready.display(),
+            release = release.display(),
+            original = original_provider.display(),
+        ),
+    );
+    let clock = FakeClock::new();
+    let lookup_overrun = Duration::from_secs(121);
+    let wall_after_probe = clock.wall_secs() + lookup_overrun.as_secs();
+    let body = json!({
+        "kind": "shared-publication", "item": "KEN-1", "repo": "o/r",
+        "ref": "refs/heads/release", "head": head,
+        "transport": {"kind": "prepared-base", "base": head},
+    });
+    let mut wrong_head = body.clone();
+    wrong_head["head"] = "f".repeat(40).into();
+    let mailbox = publisher.join("tmp/lane-mail/KEN-1");
+    std::fs::create_dir_all(&mailbox).unwrap();
+    let ask = |id: &str, item: &str, at: u64, body: &Value| {
+        json!({
+            "id": id, "kind": "ask", "from": item,
+            "at": clock::iso_utc(at), "text": body.to_string(),
+        })
+    };
+    std::fs::write(
+        mailbox.join("to-overseer.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            ask("publication-ask", "KEN-1", wall_after_probe - 180, &body),
+            ask(
+                "expired-publication",
+                "KEN-1",
+                wall_after_probe - 1000,
+                &body
+            ),
+            ask(
+                "wrong-head-publication",
+                "KEN-1",
+                wall_after_probe + 1,
+                &wrong_head
+            ),
+        ),
+    )
+    .unwrap();
+    let late_mailbox = slow.join("tmp/lane-mail/KEN-4");
+    let late_branch = git(&slow, &["branch", "--show-current"]);
+    let after_deadline = json!({
+        "kind": "shared-publication", "item": "KEN-4", "repo": "o/r",
+        "ref": format!("refs/heads/{late_branch}"), "head": git(&slow, &["rev-parse", "HEAD"]),
+        "transport": {"kind": "branch"},
+    });
+    std::fs::create_dir_all(&late_mailbox).unwrap();
+    std::fs::write(
+        late_mailbox.join("to-overseer.jsonl"),
+        format!(
+            "{}\n",
+            ask(
+                "deadline-publication",
+                "KEN-4",
+                clock.wall_secs(),
+                &after_deadline
+            )
+        ),
+    )
+    .unwrap();
+    let ordinary_mailbox = unscoped.join("tmp/lane-mail/KEN-3");
+    let ordinary = json!({
+        "kind": "shared-publication", "item": "KEN-3", "repo": "o/r",
+        "ref": format!("refs/heads/{}", git(&unscoped, &["branch", "--show-current"])),
+        "head": git(&unscoped, &["rev-parse", "HEAD"]), "transport": {"kind": "branch"},
+    });
+    std::fs::create_dir_all(&ordinary_mailbox).unwrap();
+    std::fs::write(
+        ordinary_mailbox.join("to-overseer.jsonl"),
+        format!(
+            "{}\n",
+            ask("ordinary-publication", "KEN-3", wall_after_probe, &ordinary)
+        ),
+    )
+    .unwrap();
+
+    let project = dir.path().join("project");
+    git_checkout(&project);
+    git(
+        &project,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    std::fs::write(
+        project.join("kendex.settings.toml"),
+        format!(
+            "[env]\nORCH_STATE_DIR = {:?}\n",
+            fleet.runner.state_dir().display().to_string()
+        ),
+    )
+    .unwrap();
+    let ladder = project.join(".agents/skills/github/scripts/gh-auth-ladder");
+    std::fs::create_dir_all(ladder.parent().unwrap()).unwrap();
+    let renewed = dir.path().join("publication-sign-in-renewed");
+    write_executable(
+        &ladder,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nprintf 'GH_TOKEN=renewed-fixture\\nGITHUB_TOKEN=secondary-fixture\\n'\n",
+            renewed.display()
+        ),
+    );
+    github::install_sign_in(&project);
+    let gh = world.gh();
+    let real_gh = gh.with_extension("real");
+    std::fs::rename(&gh, &real_gh).unwrap();
+    write_executable(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+case "$2" in
+  repos/o/r/git/matching-refs/heads/*)
+    if [ "$GH_TOKEN" != renewed-fixture ] || [ "$GITHUB_TOKEN" != secondary-fixture ]; then
+      echo 'gh: expired fixture (HTTP 401)' >&2
+      exit 1
+    fi ;;
+esac
+exec '{}' "$@"
+"#,
+            real_gh.display()
+        ),
+    );
+    let publication_mail = project.join(".agents/skills/mailbox/scripts/lane-mail");
+    let mut settings = settings_with(
+        &project,
+        &[
+            ("RECONCILE_GH_CLI", gh.to_str().unwrap()),
+            ("LANE_MAIL_CLI", publication_mail.to_str().unwrap()),
+            ("ORCH_WATCH_MAIL_INTERVAL", "180"),
+        ],
+    );
+    settings.reach = Some(agent_runtime::effects::Reach {
+        mail_program: publication_mail,
+        mail_root: project.clone(),
+        notice_to: agent_runtime::effects::NoticeAudience::Owner,
+        socket: Some(server.socket.clone()),
+    });
+    let paths = watch::Paths::of(&fleet.path()).unwrap();
+    let pid = std::process::id();
+    let identity = Identity {
+        pid,
+        start: start_of(pid),
+    };
+    let mut runner = watch::Runner::new(
+        paths.clone(),
+        &clock,
+        &settings,
+        watch::Flags {
+            interval: Duration::from_secs(240),
+            max_loops: 25,
+            since: None,
+            repos: Vec::new(),
+            fresh: true,
+        },
+        identity.clone(),
+        watch::Recorded {
+            pane: "none".into(),
+            script: "orch-runtime".into(),
+            cwd: project.display().to_string(),
+        },
+    )
+    .unwrap();
+    mail::register(&mut runner, &fleet.path(), &settings).unwrap();
+    run_driven(runner, &clock, &paths, &identity, || {
+        await_ready(&ready);
+        clock.release(lookup_overrun);
+        std::fs::write(&release, "").unwrap();
+        // The idle shared scheduler can sleep while mail is still answering.
+        // Let mail finish before the shutdown helper advances its clock.
+        clock.await_sleepers(2)
+    })
+    .unwrap();
+
+    let output = std::fs::read_to_string(mailbox.join("to-lane.jsonl")).unwrap_or_else(|error| {
+        panic!(
+            "answer unread: {error}; {}",
+            std::fs::read_to_string(&paths.log).unwrap_or_default()
+        );
+    });
+    let answer = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|envelope| envelope["re"] == "publication-ask")
+        .unwrap_or_else(|| panic!("{output}"));
+    assert!(!output.contains("expired-publication"));
+    assert!(renewed.exists());
+    let refused = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|envelope| envelope["re"] == "wrong-head-publication")
+        .unwrap_or_else(|| panic!("{output}"));
+    let refusal: Value = serde_json::from_str(refused["text"].as_str().unwrap()).unwrap();
+    assert_eq!(refusal["head"], wrong_head["head"]);
+    assert!(
+        refusal["unreadable"]["cause"]
+            .as_str()
+            .unwrap()
+            .contains("publisher-head-mismatch")
+    );
+    let evidence: Value = serde_json::from_str(answer["text"].as_str().unwrap()).unwrap();
+    assert_eq!(evidence["ref"], body["ref"]);
+    assert_eq!(evidence["head"], body["head"]);
+    assert_eq!(evidence["transport"], body["transport"]);
+    assert_eq!(evidence["scope"], json!(["shared.rs"]));
+    assert_eq!(
+        evidence["holders"],
+        json!([{
+            "item": "KEN-2", "ref": peer_ref, "head": pushed, "scope":["shared.rs"],
+            "paths": {"include": ["shared.rs"], "exclude": []},
+        }])
+    );
+    let ordinary_output = std::fs::read_to_string(ordinary_mailbox.join("to-lane.jsonl")).unwrap();
+    let answer = ordinary_output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|envelope| envelope["re"] == "ordinary-publication")
+        .unwrap();
+    let result: Value = serde_json::from_str(answer["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["holders"], json!([]));
+    assert_eq!(result["head"], ordinary["head"]);
+    let calls = ssh.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|line| line.ends_with("status --item KEN-3 --harness claude --worktree"))
+            .count(),
+        1,
+        "the pass recovers the legacy root once: {calls:?}"
+    );
+    assert!(!publisher_holds_peer());
+    let late_answers =
+        std::fs::read_to_string(late_mailbox.join("to-lane.jsonl")).unwrap_or_default();
+    assert!(!late_answers.contains("deadline-publication"));
+    let next_read = format!(
+        "cat --item KEN-4 {}/.git/refs/heads/{late_branch}",
+        ssh.clone_of("KEN-4").display()
+    );
+    assert!(
+        !calls.iter().any(|line| line.ends_with(&next_read)),
+        "unexpected provider read after the deadline"
+    );
+}
+
 /// A hosted lane with a merge newer than its session still owns a
 /// close-out while the state record stands. The idle key earns one line,
 /// and removal of the record lets the pending close finish.

@@ -24,9 +24,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agent_runtime::clock::Clock;
 use agent_runtime::host::{self, Place};
 use serde::{Deserialize, Serialize};
 
+use crate::error::{Error, Result as OrchResult};
+use crate::ops::admission::SharedPublicationEvidence;
 use crate::ops::mail::DirectiveSend;
 use crate::settings::{OwnerAsks, TRACKER_CLI_KEY};
 use crate::state::Lane;
@@ -57,6 +60,226 @@ const DIRECTIVE_SEND: &str = "lane-mail: directive-send item=";
 
 /// The keyed line's prefix.
 const KEYED: &str = "lane-mail: ";
+
+/// The maximum evidence lookup time per scoped publication request.
+pub(crate) const PUBLICATION_WAIT: Duration = Duration::from_secs(120);
+
+/// Allow one scheduled mail turn in addition to the evidence lookup.
+pub(crate) fn publication_wait(mail_interval: Duration) -> Duration {
+    mail_interval.saturating_add(PUBLICATION_WAIT)
+}
+
+// Same polling interval as lane-mail wait. A peek leaves the cursor alone.
+const PUBLICATION_POLL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum PublicationKind {
+    SharedPublication,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum PublicationTransport {
+    Branch,
+    PreparedBase { base: String },
+}
+
+impl PublicationTransport {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Branch => true,
+            Self::PreparedBase { base } => publication_oid(base),
+        }
+    }
+}
+
+/// Binding echoed verbatim by the answer to the lane's ask.
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) struct PublicationRequest {
+    kind: PublicationKind,
+    pub(crate) item: String,
+    pub(crate) repo: String,
+    #[serde(rename = "ref")]
+    pub(crate) reference: String,
+    pub(crate) head: String,
+    pub(crate) transport: PublicationTransport,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PublicationUnreadable {
+    cause: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PublicationAnswer {
+    #[serde(flatten)]
+    binding: PublicationRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unreadable: Option<PublicationUnreadable>,
+    #[serde(flatten)]
+    evidence: Option<SharedPublicationEvidence>,
+}
+
+pub(crate) fn publication_oid(head: &str) -> bool {
+    matches!(head.len(), 40 | 64)
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A branch ref coming from a mailbox or repository record before a remote
+/// read. Git's ref grammar excludes traversal segments and wildcard patterns.
+/// See https://git-scm.com/docs/git-check-ref-format.
+pub(crate) fn publication_branch(reference: &str) -> Option<&str> {
+    let branch = reference.strip_prefix("refs/heads/")?;
+    (!branch.contains(['~', '^', ':', '?', '*', '[', '\\'])
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch.ends_with('.')
+        && !branch.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        && branch
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock")))
+    .then_some(branch)
+}
+
+impl PublicationRequest {
+    pub(crate) fn new(
+        item: &str,
+        repo: &str,
+        reference: &str,
+        head: &str,
+        transport: PublicationTransport,
+    ) -> Self {
+        Self {
+            kind: PublicationKind::SharedPublication,
+            item: item.to_owned(),
+            repo: repo.to_owned(),
+            reference: reference.to_owned(),
+            head: head.to_owned(),
+            transport,
+        }
+    }
+
+    /// Only a regular ask from this lane can carry the publication request.
+    pub(crate) fn of(item: &str, envelope: &Envelope) -> Option<Self> {
+        if envelope.kind.as_deref() != Some("ask")
+            || envelope.from.as_deref() != Some(item)
+            || !valid_ask_id(envelope.id())
+            || !envelope.options.is_empty()
+            || envelope.to.is_some()
+            || envelope.re.is_some()
+        {
+            return None;
+        }
+        let text = envelope.text.as_deref()?;
+        let body: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
+        let request: PublicationRequest = serde_json::from_str(text).ok()?;
+        (request.item == item
+            && body.len() == 6
+            && crate::verify::validate_repo(&request.repo).is_ok()
+            && publication_branch(&request.reference).is_some()
+            && publication_oid(&request.head)
+            && request.transport.valid())
+        .then_some(request)
+    }
+}
+
+fn valid_ask_id(id: &str) -> bool {
+    id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn publication_unread(cause: impl std::fmt::Display) -> Error {
+    Error::Artifact {
+        key: "push-shared-evidence-unread",
+        cause: cause.to_string(),
+    }
+}
+
+fn publication_answer(
+    request: &PublicationRequest,
+    text: &str,
+) -> OrchResult<SharedPublicationEvidence> {
+    let answer: PublicationAnswer = serde_json::from_str(text)
+        .map_err(|error| publication_unread(format!("invalid answer: {error}")))?;
+    if answer.binding != *request {
+        return Err(publication_unread("answer names a different publication"));
+    }
+    match (answer.unreadable, answer.evidence) {
+        (None, Some(evidence)) => {
+            for holder in &evidence.holders {
+                if holder.item.is_empty()
+                    || holder.item == request.item
+                    || holder.scope.is_empty()
+                    || !publication_oid(&holder.head)
+                    || publication_branch(&holder.reference).is_none()
+                {
+                    return Err(publication_unread("invalid holder in publication answer"));
+                }
+            }
+            if !evidence.holders.is_empty()
+                && (evidence.scope.is_empty() || evidence.paths.is_none())
+            {
+                return Err(publication_unread(
+                    "publication answer has holders without scope",
+                ));
+            }
+            Ok(evidence)
+        }
+        (Some(unreadable), _) => Err(publication_unread(unreadable.cause)),
+        (None, None) => Err(publication_unread("answer has no holder evidence")),
+    }
+}
+
+fn publication_reply(
+    request: &PublicationRequest,
+    id: &str,
+    inbox: &Peeked,
+) -> OrchResult<Option<SharedPublicationEvidence>> {
+    if inbox
+        .unread
+        .iter()
+        .any(|(_, envelope)| envelope.kind() == "directive" && envelope.halt == Some(true))
+    {
+        return Err(publication_unread("lane has an unread halt directive"));
+    }
+    let Some((_, answer)) = inbox
+        .unread
+        .iter()
+        .find(|(_, envelope)| envelope.kind() == "answer" && envelope.re.as_deref() == Some(id))
+    else {
+        return Ok(None);
+    };
+    let text = answer
+        .text
+        .as_deref()
+        .ok_or_else(|| publication_unread("answer has no text"))?;
+    publication_answer(request, text).map(Some)
+}
+
+/// `lane-mail --file` reads only during the call. The writer owns this file
+/// exclusively and it is removed when the call exits, including on refusal.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a transient lane-mail payload under the writer's checkout tmp, removed by its exclusive owner"
+)]
+fn publication_file(root: &Path, value: &impl Serialize) -> OrchResult<tempfile::NamedTempFile> {
+    let dir = root.join("tmp");
+    let failed = |error: std::io::Error| {
+        publication_unread(format!("mail payload in {}: {error}", dir.display()))
+    };
+    std::fs::create_dir_all(&dir).map_err(failed)?;
+    let mut file = tempfile::Builder::new()
+        .prefix("shared-publication-")
+        .tempfile_in(&dir)
+        .map_err(failed)?;
+    serde_json::to_writer(file.as_file_mut(), value).map_err(publication_unread)?;
+    Ok(file)
+}
 
 /// The client over the mailbox program at `cli`.
 #[derive(Debug, Clone)]
@@ -209,6 +432,8 @@ impl From<Refusal> for crate::Error {
 pub struct Envelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1107,6 +1332,128 @@ impl Mailbox {
         }
     }
 
+    /// Ask from the publishing worktree. A new attempt has its own ask ID,
+    /// so a retry cannot read earlier tips from a previous attempt.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the publication evidence wait owns its one injected deadline and bounded peeks"
+    )]
+    pub(crate) fn request_shared_publication(
+        &self,
+        worktree: &Path,
+        request: &PublicationRequest,
+        mail_interval: Duration,
+        clock: &dyn Clock,
+    ) -> OrchResult<SharedPublicationEvidence> {
+        let item = request.item.as_str();
+        let file = publication_file(worktree, request)?;
+        let filename = file.path().display().to_string();
+        let asked = self
+            .call_on(
+                "ask",
+                &["--item", item, "--file", &filename],
+                None,
+                Some(worktree),
+            )
+            .and_then(|answer| answer.ok("ask"))
+            .map_err(publication_unread)?;
+        let id = asked
+            .trim_end()
+            .strip_prefix("id=")
+            .filter(|id| valid_ask_id(id))
+            .ok_or_else(|| publication_unread("ask did not return its ID"))?;
+        let deadline = clock
+            .now()
+            .checked_add(publication_wait(mail_interval))
+            .ok_or_else(|| publication_unread("publication deadline unavailable"))?;
+        loop {
+            let remaining = deadline.saturating_duration_since(clock.now());
+            if remaining.is_zero() {
+                return Err(publication_unread(
+                    "timed out waiting for publication evidence",
+                ));
+            }
+            let inbox = self
+                .clone()
+                .bounded(self.bound.min(remaining))
+                .inbox_peek(item, worktree)
+                .map_err(publication_unread)?;
+            if clock.now() >= deadline {
+                continue;
+            }
+            if let Some(evidence) = publication_reply(request, id, &inbox)? {
+                return Ok(evidence);
+            }
+            clock.sleep(
+                deadline
+                    .saturating_duration_since(clock.now())
+                    .min(PUBLICATION_POLL),
+            );
+        }
+    }
+
+    /// Reply in the same box drained by the watch. The next drain omits asks
+    /// with an answer. A replay before that read can also return the provider's
+    /// duplicate receipt. `lane-mail` reserves delivery keys for local sends.
+    pub(crate) fn answer_shared_publication(
+        &self,
+        cwd: &Path,
+        drain: &Drain,
+        host: &str,
+        id: &str,
+        binding: PublicationRequest,
+        evidence: OrchResult<SharedPublicationEvidence>,
+    ) -> OrchResult<()> {
+        const VERB: &str = "send";
+        let (evidence, unreadable) = match evidence {
+            Ok(evidence) => (Some(evidence), None),
+            Err(cause) => (
+                None,
+                Some(PublicationUnreadable {
+                    cause: cause.to_string(),
+                }),
+            ),
+        };
+        let file = publication_file(
+            cwd,
+            &PublicationAnswer {
+                binding,
+                unreadable,
+                evidence,
+            },
+        )?;
+        let root = drain.root.display().to_string();
+        let filename = file.path().display().to_string();
+        let answer = self.call_on(
+            VERB,
+            &[
+                "--item",
+                &drain.item,
+                "--root",
+                &root,
+                "--host",
+                "--re",
+                id,
+                "--file",
+                &filename,
+            ],
+            Some(host),
+            Some(cwd),
+        )?;
+        if !answer.success {
+            if answer.keyed().is_some_and(|keyed| {
+                keyed
+                    .strip_prefix("duplicate id=")
+                    .is_some_and(valid_ask_id)
+            }) {
+                return Ok(());
+            }
+            return Err(answer.refused(VERB).into());
+        }
+        sent_line(VERB, &answer.stdout)?;
+        Ok(())
+    }
+
     /// `send --directive` to the lane `item` by `route`, the text in
     /// `file`, run in `cwd` where the caller names it; under `delivery_id`
     /// where the caller names its delivery, so a retry after a crash between
@@ -1518,5 +1865,186 @@ mod tests {
             decode_directive_send("lane-mail: sent item=CC-1 channel=session session=s"),
             None
         );
+    }
+
+    #[test]
+    fn publication_wait_requires_a_bound_positive_answer() {
+        let binding = serde_json::json!({
+            "kind": "shared-publication",
+            "item": "KEN-1",
+            "repo": "owner/repo",
+            "ref": "refs/heads/ken-1",
+            "head": "a".repeat(40),
+            "transport": {"kind": "branch"},
+        });
+        let request = serde_json::from_value(binding.clone()).unwrap();
+        let answer = PublicationAnswer {
+            binding: serde_json::from_value(binding.clone()).unwrap(),
+            unreadable: None,
+            evidence: Some(SharedPublicationEvidence::default()),
+        };
+        let mut answer = serde_json::to_value(answer).unwrap();
+        assert_eq!(answer["holders"], serde_json::json!([]));
+        assert!(
+            publication_answer(&request, &answer.to_string())
+                .unwrap()
+                .holders
+                .is_empty()
+        );
+        assert_eq!(
+            publication_answer(&request, &binding.to_string())
+                .unwrap_err()
+                .key(),
+            "push-shared-evidence-unread"
+        );
+        answer["transport"] = serde_json::json!({"kind": "prepared-base", "base": "b".repeat(40)});
+        assert_eq!(
+            publication_answer(&request, &answer.to_string())
+                .unwrap_err()
+                .key(),
+            "push-shared-evidence-unread"
+        );
+        answer["transport"] = binding["transport"].clone();
+        answer["head"] = "b".repeat(40).into();
+        assert_eq!(
+            publication_answer(&request, &answer.to_string())
+                .unwrap_err()
+                .key(),
+            "push-shared-evidence-unread"
+        );
+        answer["head"] = binding["head"].clone();
+        answer["unreadable"] = serde_json::json!({"cause": "cannot read holder"});
+        assert_eq!(
+            publication_answer(&request, &answer.to_string())
+                .unwrap_err()
+                .key(),
+            "push-shared-evidence-unread"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "fixture for the installed lane-mail cursor interface"
+    )]
+    fn publication_wait_leaves_the_lane_inbox_unread_and_covers_the_mail_cadence() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+        use std::time::{Instant, SystemTime};
+
+        struct CadenceClock {
+            start: Instant,
+            reply: std::path::PathBuf,
+            ready: Mutex<bool>,
+        }
+
+        impl Clock for CadenceClock {
+            fn now(&self) -> Instant {
+                self.start + Duration::from_secs(if *self.ready.lock().unwrap() { 180 } else { 0 })
+            }
+
+            fn wall(&self) -> SystemTime {
+                unreachable!("the publisher wait uses monotonic time")
+            }
+
+            fn sleep(&self, _: Duration) {
+                let mut ready = self.ready.lock().unwrap();
+                assert!(!*ready);
+                std::fs::write(&self.reply, "").unwrap();
+                *ready = true;
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("lane-mail");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+root=${0%/*}
+case "$1" in
+  ask) printf 'id=ask-1\n';;
+  inbox)
+    if [ -e "$root/cursor-moved" ]; then
+      printf 'count=2 first=halt\n'
+    elif [ -e "$root/wait-for-cadence" ]; then
+      if [ -e "$root/reply-ready" ]; then
+        cat "$root/cadence-inbox"
+      else
+        printf 'count=0 first=\n'
+      fi
+    else
+      cat "$root/inbox"
+    fi
+    if [ "$6" != --peek ]; then touch "$root/cursor-moved"; fi
+    ;;
+  wait) touch "$root/cursor-moved"; cat "$root/answer"; head -n 1 "$root/directive" >&2;;
+  *) exit 2;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directive = serde_json::json!({"id": "halt", "kind": "directive", "halt": true});
+        let answer = serde_json::json!({
+            "kind": "shared-publication", "item": "KEN-1", "repo": "owner/repo",
+            "ref": "refs/heads/ken-1", "head": "a".repeat(40), "transport": {"kind": "branch"},
+            "scope": [], "paths": null, "holders": [],
+        });
+        let answer_row = serde_json::json!({"id": "answer", "kind": "answer", "re": "ask-1", "text": answer.to_string()});
+        std::fs::write(
+            dir.path().join("inbox"),
+            format!("count=2 first=halt\n{directive}\n{answer_row}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("directive"), format!("{directive}\n")).unwrap();
+        std::fs::write(dir.path().join("answer"), answer.to_string()).unwrap();
+
+        let mail = Mailbox::new(script);
+        let request = PublicationRequest::new(
+            "KEN-1",
+            "owner/repo",
+            "refs/heads/ken-1",
+            &"a".repeat(40),
+            PublicationTransport::Branch,
+        );
+        let refused = mail
+            .request_shared_publication(
+                dir.path(),
+                &request,
+                Duration::ZERO,
+                &agent_runtime::clock::SystemClock,
+            )
+            .unwrap_err();
+        assert_eq!(refused.key(), "push-shared-evidence-unread");
+        assert!(!dir.path().join("cursor-moved").exists());
+        let inbox = mail.inbox_peek("KEN-1", dir.path()).unwrap();
+        assert_eq!(
+            inbox
+                .unread
+                .iter()
+                .map(|(_, envelope)| envelope.id())
+                .collect::<Vec<_>>(),
+            ["halt", "answer"]
+        );
+
+        std::fs::write(
+            dir.path().join("cadence-inbox"),
+            format!("count=1 first=answer\n{answer_row}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("wait-for-cadence"), "").unwrap();
+        let clock = CadenceClock {
+            start: agent_runtime::clock::SystemClock.now(),
+            reply: dir.path().join("reply-ready"),
+            ready: Mutex::new(false),
+        };
+        let evidence = mail
+            .request_shared_publication(dir.path(), &request, Duration::from_secs(180), &clock)
+            .unwrap();
+        assert!(
+            evidence.scope.is_empty() && evidence.paths.is_none() && evidence.holders.is_empty()
+        );
+        assert_eq!(clock.now() - clock.start, Duration::from_secs(180));
+        assert!(!dir.path().join("cursor-moved").exists());
     }
 }

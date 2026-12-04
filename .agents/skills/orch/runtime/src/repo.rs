@@ -52,14 +52,19 @@ pub fn resolver(project: &Path) -> PathBuf {
 /// The repository of the checkout at `dir`, read by the resolver at
 /// `resolver` (`kendex_github_resolve_gh_repo`).
 pub fn of(resolver: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(resolver, dir, "kendex_github_resolve_gh_repo")
+    resolve(resolver, Some(dir), "kendex_github_resolve_gh_repo", None)
 }
 
 /// The remote-tracking ref of the branch a publication from the checkout
 /// at `dir` lands on: `WORKTREE_DEFAULT_BRANCH`, else GitHub's default read
 /// under the credential `worktree push` selects, else `origin/HEAD`.
 pub(crate) fn publication_base(project: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(&resolver(project), dir, "kendex_github_default_branch")
+    resolve(
+        &resolver(project),
+        Some(dir),
+        "kendex_github_default_branch",
+        None,
+    )
 }
 
 /// The repository a lane works in: the one its record names, else the
@@ -76,31 +81,75 @@ pub fn of_lane(recorded: Option<&str>, project: &Path) -> Result<String, Unread>
 /// github.com (`kendex_github_origin_slug`): read offline, and not judged
 /// by the classes, as the resolver prints it.
 pub fn origin(resolver: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(resolver, dir, "kendex_github_origin_slug")
+    resolve(resolver, Some(dir), "kendex_github_origin_slug", None)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EndpointHost {
+    Checkout,
+    Remote,
+}
+
+/// Classify a credential-free effective endpoint with the same identity
+/// rules as the checkout's origin, without applying Git rewrites again.
+pub(crate) fn public_endpoint(
+    resolver: &Path,
+    endpoint: &str,
+    host: EndpointHost,
+) -> Result<String, Unread> {
+    if endpoint.contains(['\n', '\r', '\0']) {
+        return Err(Unread::Unresolved);
+    }
+    resolve(
+        resolver,
+        None,
+        "kendex_github_origin_slug",
+        Some((endpoint, host)),
+    )
 }
 
 #[allow(
     clippy::disallowed_methods,
     reason = "the one reader of a checkout's repository, the github package's resolver run through the one runner in that checkout; it acts on nothing"
 )]
-fn resolve(resolver: &Path, dir: &Path, function: &'static str) -> Result<String, Unread> {
+fn resolve(
+    resolver: &Path,
+    dir: Option<&Path>,
+    function: &'static str,
+    endpoint: Option<(&str, EndpointHost)>,
+) -> Result<String, Unread> {
     let library = resolver.display().to_string();
-    let place = dir.display().to_string();
+    let place = dir.map(|dir| dir.display().to_string()).unwrap_or_default();
     // gh reads GitHub under the watch's renewed sign-in where one stands.
-    let credential = crate::watch::github::renewed_credential();
+    let credential = if endpoint.is_some() {
+        Vec::new()
+    } else {
+        crate::watch::github::renewed_credential()
+    };
     let mut env = crate::watch::github::credential_env(&credential);
     env.extend([
         ("GH_REPO", OsStr::new("")),
         ("GITHUB_REPOSITORY", OsStr::new("")),
     ]);
-    let out = host::run_tagged_in(
-        TAG,
-        "bash",
-        Path::new("bash"),
-        function,
-        &[
-            "-c",
-            r#"source "$1" || exit 3
+    let bash =
+        crate::ready::on_path("bash").ok_or_else(|| Unread::Failed("bash unavailable".into()))?;
+    let mut args = vec![
+        "-c",
+        r#"source "$1" || exit 3
+                if [ "$#" -ge 4 ]; then
+                    endpoint=$4
+                    git() { printf '%s\n' "$endpoint"; }
+                fi
+                if [ "${5-}" = remote ]; then
+                    # The resolver can classify a literal host without OpenSSH.
+                    # This endpoint was selected using the publishing host's config.
+                    command() {
+                        if [ "$#" -eq 2 ] && [ "$1" = -v ] && [ "$2" = ssh ]; then
+                            return 1
+                        fi
+                        builtin command "$@"
+                    }
+                fi
                 if [ "$2" = kendex_github_default_branch ]; then
                     lib=${1%/*}
                     source "$lib/repo-settings.sh" && source "$lib/kendex-env.sh" && source "$lib/gh-auth.sh" && source "$lib/settings-names.sh" || exit 3
@@ -117,13 +166,26 @@ fn resolve(resolver: &Path, dir: &Path, function: &'static str) -> Result<String
                 else
                     "$2" "$3"
                 fi"#,
-            "repo",
-            &library,
-            function,
-            &place,
-        ],
+        "repo",
+        &library,
+        function,
+        &place,
+    ];
+    if let Some((endpoint, host)) = endpoint {
+        args.push(endpoint);
+        match host {
+            EndpointHost::Checkout => {}
+            EndpointHost::Remote => args.push("remote"),
+        }
+    }
+    let out = host::run_tagged_in(
+        TAG,
+        "bash",
+        &bash,
+        function,
+        &args,
         host::Place {
-            cwd: Some(dir),
+            cwd: dir,
             env: &env,
         },
         BOUND,
@@ -139,5 +201,46 @@ fn resolve(resolver: &Path, dir: &Path, function: &'static str) -> Result<String
             out.status,
             host::stderr_text(&out).lines().next().unwrap_or("")
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EndpointHost, Unread, public_endpoint};
+    use std::io::Write;
+
+    #[test]
+    fn a_remote_endpoint_uses_only_the_literal_forge_identity() {
+        let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = checkout.join("github/scripts/lib/gh-repo.sh");
+        let mut resolver = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            resolver.as_file_mut(),
+            "source {:?}\nssh() {{ printf 'hostname github.com\\n'; }}",
+            library.display().to_string()
+        )
+        .unwrap();
+
+        for (endpoint, expected) in [
+            ("https://github.com/o/r.git", Ok("o/r".to_owned())),
+            ("git@github.com:o/r.git", Ok("o/r".to_owned())),
+            ("ssh://git@SSH.GitHub.com:443/o/r.git", Ok("o/r".to_owned())),
+            ("git@publishing-host:o/r.git", Err(Unread::Unresolved)),
+            ("ssh://git@publishing-host/o/r.git", Err(Unread::Unresolved)),
+        ] {
+            assert_eq!(
+                public_endpoint(resolver.path(), endpoint, EndpointHost::Remote),
+                expected,
+                "{endpoint}"
+            );
+        }
+        assert_eq!(
+            public_endpoint(
+                resolver.path(),
+                "git@publishing-host:o/r.git",
+                EndpointHost::Checkout
+            ),
+            Ok("o/r".into())
+        );
     }
 }

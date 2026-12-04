@@ -53,19 +53,23 @@ A directed change's run comes back as the item [directed-change.md § Escape](di
 - On surfaces 2 and 3, judge the same rule yourself.
 - The touched set starts with the item's Location paths, the paths the brief names, the change-scope paths in the requested range and the paths the request adds.
 - A first writing launch can also admit `X_tests.rs` and `X_tests/` beside an admitted Rust module `X.rs`, including companions that do not exist yet. A module name ending in `_tests` generates no further companions.
-- The launch admits each companion that fits the selected tier and lies outside the request's append-only scope and any hold by an unowned open pull request or a lane the launch does not join. A joined item uses its carrier's recorded tier and can share companions with other items on that carrier.
-- A path the request's `in_scope` names as an append-only addition holds nothing.
+- The launch admits each companion that fits the selected tier and lies outside the request's `in_scope` paths and any hold by an unowned open pull request or a lane the launch does not join. A joined item uses its carrier's recorded tier and can share companions with other items on that carrier.
+- Admit a path through the ordinary touched-path inputs. The request may also name it in `in_scope` to omit it from the overlap refusal.
+- After the transport resolves the commit for delivery, `record-push` reads the pushed tips of live co-holders in the same repository. The publishing checkout trial-merges each tip in that snapshot that changes a path both lanes hold and either lane names in `in_scope`. `push-shared-conflict` names the conflicting path and co-holder. `push-shared-evidence-unread` holds the send when a required read or trial fails.
+- Regular delivery with shared-path scope needs each effective push destination to match the repository that supplied the pushed tips. [Branch preservation before retirement](skill-rules.md#preserve-the-branch-before-retirement) uses `preserve: true` and can update origin without a shared-path trial.
+- A hosted publisher asks the live watch's mail duty for the evidence it needs before sending. The duty reads the fleet's scope and holds, resolves hosted branches through their provider and reads pushed tips from GitHub. When neither lane names applicable scope, the duty answers without reading checkout heads or pushed tips. The publishing checkout runs the trial. A custom `ORCH_WATCH_MAIL_INTERVAL` must have the same effective value on the publisher and the controller so the publisher waits through a scheduled mail turn.
 - A `read_only` launch touches nothing, and its lane holds nothing ([lane-directive.md § A read-only launch](lane-directive.md#a-read-only-launch)).
 - The launch judges a holder by its lane's liveness:
 
 | The holder's lane | The launch |
 |---|---|
-| Local, running or preparing, before its review | A shared path alone refuses `launch-overlap` naming the `file` and the `holder`. |
-| Running or preparing, in its review | Refuses `launch-overlap` naming the `file` and the `holder` |
+| Local, running or preparing, before its review | A shared path alone refuses `launch-overlap`. |
+| Running or preparing, in its review | Refuses `launch-overlap`. |
 | Stopped, parked or gone | Proceeds and records nothing |
 | Unreadable | Refuses `holder-unreadable` |
 
 - A joined launch's reply's `.result.report` reads `op` `joined` with the `holder`. Send nothing after it.
+- A `launch-overlap` refusal puts every shared path and its holder in the `overlaps` entry of `refusal.fields`. Decode its string value as a JSON array of objects with `file` and `holder` keys. The `file` and `holder` entries still name the first pair.
 - [Lane directive § A joined launch](lane-directive.md#a-joined-launch) gives the carrier eligibility rules for a blocker-backed join. [Lane directive § Before anything is written](lane-directive.md#before-anything-is-written) gives the retry conditions for a hosted holder.
 - Before retrying a standalone launch, check that the launch blockers have cleared and that any active path holds permit the launch.
 - Under `ORCH_DELIVERY=push-base`, a first launch passes a holder in its review.

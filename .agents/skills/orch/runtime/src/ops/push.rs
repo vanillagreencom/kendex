@@ -26,10 +26,13 @@ use agent_runtime::host::{self, Place};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::admission::ScopeRange;
+use super::admission::{self, ScopeRange};
 use super::proof::{self, Hop};
 use super::{findings, loaded, tier, validate};
 use crate::error::{Error, Result};
+use crate::mailbox::{
+    PublicationRequest, PublicationTransport, publication_branch, publication_oid,
+};
 use crate::policy::{Stage, Stages};
 use crate::settings::{self, Settings};
 use crate::state::{self, Record, StageOutcome, ValidateMode};
@@ -83,6 +86,12 @@ pub enum RecordPush {
         base: String,
         head: String,
     },
+    /// The worktree transport asks on the exact commit it will send, after
+    /// any rebase. Read-only with respect to the worktree and item state.
+    CheckShared {
+        worktree: PathBuf,
+        send: SharedSend,
+    },
     Retry {
         worktree: PathBuf,
         attempt_id: String,
@@ -100,6 +109,25 @@ pub enum RecordPush {
         worktree: PathBuf,
         run_dir: PathBuf,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSend {
+    head: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    repositories: Vec<String>,
+    destination: SharedDestination,
+    transport: PublicationTransport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SharedDestination {
+    Origin,
+    Other,
+    Unread,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +162,7 @@ impl RecordPush {
             | RecordPush::Checkpoint { worktree, .. }
             | RecordPush::Prepare { worktree }
             | RecordPush::Publish { worktree, .. }
+            | RecordPush::CheckShared { worktree, .. }
             | RecordPush::Retry { worktree, .. }
             | RecordPush::CheckLiveRound { worktree, .. }
             | RecordPush::RecordRestackValidation { worktree, .. } => worktree,
@@ -146,6 +175,7 @@ impl RecordPush {
             RecordPush::Checkpoint { .. } => "checkpoint",
             RecordPush::Prepare { .. } => "prepare",
             RecordPush::Publish { .. } => "publish",
+            RecordPush::CheckShared { .. } => "check-shared",
             RecordPush::Retry { .. } => "retry",
             RecordPush::CheckLiveRound { .. } => "check-live-round",
             RecordPush::RecordRestackValidation { .. } => "record-restack-validation",
@@ -161,6 +191,7 @@ impl RecordPush {
             | RecordPush::Prepare { .. }
             | RecordPush::Publish { .. } => true,
             RecordPush::Retry { .. }
+            | RecordPush::CheckShared { .. }
             | RecordPush::CheckLiveRound { .. }
             | RecordPush::RecordRestackValidation { .. } => false,
         }
@@ -484,6 +515,431 @@ fn not_read_only(item: &str, git_dir: &Path) -> Result<()> {
             "push-read-only",
             &[("issue", item), ("record", &record.display().to_string())],
         ));
+    }
+    Ok(())
+}
+
+fn shared_unread(item: &str, cause: &str) -> Error {
+    refuse(
+        "push-shared-evidence-unread",
+        &[("item", item), ("cause", cause)],
+    )
+}
+
+fn hosted_publisher(worktree: &Path, item: &str) -> Result<bool> {
+    let checkout = crate::marker::checkout(worktree)?;
+    let path = crate::marker::launch_path(&checkout.common, item);
+    path.try_exists()
+        .map_err(|e| shared_unread(item, &e.to_string()))
+}
+
+/// Git and its transport may print credentials in an error URL. Preserve
+/// the cause class and operation while keeping the transport's text private.
+fn shared_git_cause(stderr: &[u8]) -> &'static str {
+    let stderr = String::from_utf8_lossy(stderr);
+    [
+        ("Authentication failed", "authentication-failed"),
+        ("could not read Username", "credential-unavailable"),
+        ("Permission denied", "permission-denied"),
+        ("Could not resolve host", "host-unresolved"),
+        ("Could not resolve hostname", "host-unresolved"),
+        ("repository not found", "repository-unavailable"),
+        ("Repository not found", "repository-unavailable"),
+        (
+            "does not appear to be a git repository",
+            "repository-unavailable",
+        ),
+        (
+            "refusing to merge unrelated histories",
+            "unrelated-histories",
+        ),
+        ("bad object", "object-unreadable"),
+    ]
+    .into_iter()
+    .find_map(|(text, cause)| stderr.contains(text).then_some(cause))
+    .unwrap_or("git-failed")
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "record-push seeds the existing attempt path before the worktree transport takes it"
+)]
+fn seed_shared_check(
+    attempt: &Path,
+    path: &Path,
+    settings: &Settings,
+    flags: &settings::Flags,
+    worktree: &Path,
+    item: &str,
+) -> Result<bool> {
+    if !record::fleet_path(&settings.state_dir)
+        .try_exists()
+        .map_err(|e| shared_unread(item, &e.to_string()))?
+        && !hosted_publisher(worktree, item)?
+    {
+        return Ok(false);
+    }
+    let state_dir = std::path::absolute(&settings.state_dir)
+        .map_err(|e| shared_unread(item, &e.to_string()))?;
+    let item_file = std::path::absolute(path).map_err(|e| shared_unread(item, &e.to_string()))?;
+    let context = json!({
+        "phase": "preparing",
+        "version": ATTEMPT_VERSION,
+        "publisher": std::process::id(),
+        "shared_check": {"state_dir": state_dir, "item_file": item_file, "private_env": flags.private_env},
+    });
+    let doc = serde_json::from_value(context)?;
+    record::create_document(attempt, &doc)?;
+    Ok(true)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reads the publication's remote refs and fetches pinned objects only"
+)]
+fn shared_git(
+    settings: &Settings,
+    worktree: &Path,
+    operation: &'static str,
+    args: &[&str],
+) -> std::result::Result<Vec<u8>, String> {
+    let auth = settings
+        .roots
+        .project
+        .join(".agents/skills/github/scripts/git-https-auth");
+    let (label, program) = if auth.is_file() {
+        ("git-https-auth", auth.as_path())
+    } else {
+        ("git", Path::new("git"))
+    };
+    let out = host::run_tagged_in(
+        TAG,
+        label,
+        program,
+        operation,
+        args,
+        Place {
+            cwd: Some(worktree),
+            env: &[("LC_ALL", std::ffi::OsStr::new("C"))],
+        },
+        READ,
+    )
+    .map_err(|error| format!("{operation}: {}", error.key()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{operation}: {} {}",
+            shared_git_cause(&out.stderr),
+            out.status
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn pushed_shared_tip(
+    settings: &Settings,
+    worktree: &Path,
+    lane: &state::Lane,
+    reference: &str,
+    intents: &[agent_runtime::intent::Intent],
+) -> std::result::Result<Option<(String, String)>, String> {
+    let mut reference = reference.to_owned();
+    use crate::watch::hosted;
+    if let Some(host) = lane.mail_host() {
+        let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
+        let rooted = hosted::publication_root(lane, intents, || Some(READ))?;
+        let root = hosted::mail_root(&rooted)?;
+        let attached = hosted::worktree_head_evidence(&scripts, host, &lane.item, root, false)?
+            .ok_or_else(|| "holder-branch-detached".to_owned())?;
+        reference = format!("refs/heads/{}", attached.branch);
+    } else if !lane.session_channel()
+        && let Some(root) = &lane.mail_root
+    {
+        reference = git(
+            Path::new(root),
+            "shared-holder-branch",
+            &["symbolic-ref", "--quiet", "HEAD"],
+        )?;
+    }
+    if publication_branch(&reference).is_none() {
+        return Err("invalid-holder-branch".to_owned());
+    }
+    let bytes = shared_git(
+        settings,
+        worktree,
+        "shared-ref",
+        &["ls-remote", "--refs", "origin", &reference],
+    )?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let row = std::str::from_utf8(&bytes).map_err(|_| "invalid-shared-ref".to_owned())?;
+    let (oid, actual) = row
+        .trim_end_matches('\n')
+        .split_once('\t')
+        .ok_or("invalid-shared-ref")?;
+    if actual != reference || !publication_oid(oid) {
+        return Err("invalid-shared-ref".to_owned());
+    }
+    Ok(Some((reference, oid.to_owned())))
+}
+
+/// Git's NUL-delimited merge-tree output includes conflicted index paths and
+/// structured records for conflicts such as directory renames without stages.
+/// https://git-scm.com/docs/git-merge-tree/2.41.0#_output
+fn trial_conflicts(bytes: &[u8]) -> Option<BTreeSet<&str>> {
+    let mut fields = std::str::from_utf8(bytes)
+        .ok()?
+        .strip_suffix('\0')?
+        .split('\0');
+    if !publication_oid(fields.next()?) {
+        return None;
+    }
+    let mut paths = BTreeSet::new();
+    loop {
+        let field = fields.next()?;
+        if field.is_empty() {
+            break;
+        }
+        paths.insert(field);
+    }
+    while let Some(count) = fields.next() {
+        let count = count.parse::<usize>().ok()?;
+        let affected: Vec<_> = fields.by_ref().take(count).collect();
+        if affected.len() != count {
+            return None;
+        }
+        let kind = fields.next()?;
+        fields.next()?; // Human message. Only Git's stable kind classifies it.
+        if kind.starts_with("CONFLICT (") {
+            paths.extend(affected);
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runs the worktree skill's existing merge trial on pinned commits"
+)]
+fn check_shared_trial(
+    settings: &Settings,
+    worktree: &Path,
+    item: &str,
+    head: &str,
+    evidence: &admission::SharedPublicationEvidence,
+    holder: &admission::SharedPublicationHolder,
+) -> Result<()> {
+    let unread = |cause: &str| {
+        refuse(
+            "push-shared-evidence-unread",
+            &[("item", item), ("holder", &holder.item), ("cause", cause)],
+        )
+    };
+    if !publication_oid(&holder.head) || publication_branch(&holder.reference).is_none() {
+        return Err(unread("invalid-holder-tip"));
+    }
+    if git(
+        worktree,
+        "shared-object",
+        &["cat-file", "-e", &format!("{}^{{commit}}", holder.head)],
+    )
+    .is_err()
+    {
+        shared_git(
+            settings,
+            worktree,
+            "shared-fetch",
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "origin",
+                &holder.head,
+            ],
+        )
+        .map_err(|cause| unread(&cause))?;
+    }
+    let range = format!("{head}...{}", holder.head);
+    let changed = shared_git(
+        settings,
+        worktree,
+        "shared-paths",
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            &range,
+            "--",
+        ],
+    )
+    .map_err(|cause| unread(&cause))?;
+    let changed = std::str::from_utf8(&changed).map_err(|_| unread("invalid-shared-paths"))?;
+    if !changed.is_empty() && !changed.ends_with('\0') {
+        return Err(unread("incomplete-shared-paths"));
+    }
+    if !changed
+        .split_terminator('\0')
+        .any(|file| evidence.includes(holder, file))
+    {
+        return Ok(());
+    }
+    let base_reading = settings
+        .worktree_cli
+        .with_file_name("lib")
+        .join("base-reading.sh");
+    let command = r#"source "$1" || exit 2
+merge_trial "$2" "$3" --paths git
+case "$MERGE_TRIAL" in clean) exit 0;; conflicts) exit 1;; *) exit 2;; esac"#;
+    let bash = crate::ready::on_path("bash")
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or_else(|| unread("bash-unavailable"))?;
+    let out = host::run_tagged_in(
+        TAG,
+        "bash",
+        &bash,
+        "shared-trial",
+        &[
+            "-c",
+            command,
+            "shared-trial",
+            &base_reading.to_string_lossy(),
+            head,
+            &holder.head,
+        ],
+        Place {
+            cwd: Some(worktree),
+            env: &[("LC_ALL", std::ffi::OsStr::new("C"))],
+        },
+        READ,
+    )
+    .map_err(|error| unread(error.key()))?;
+    match out.status.code() {
+        Some(0)
+            if std::str::from_utf8(&out.stdout)
+                .ok()
+                .and_then(|out| out.strip_suffix('\0'))
+                .is_some_and(publication_oid) =>
+        {
+            Ok(())
+        }
+        Some(0) => Err(unread("invalid-trial-output")),
+        Some(1) => {
+            let paths =
+                trial_conflicts(&out.stdout).ok_or_else(|| unread("invalid-trial-output"))?;
+            if let Some(path) = paths
+                .into_iter()
+                .find(|path| evidence.includes(holder, path))
+            {
+                return Err(refuse(
+                    "push-shared-conflict",
+                    &[("item", item), ("file", path), ("holder", &holder.item)],
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(unread(&format!(
+            "shared-trial-failed: {} {}",
+            shared_git_cause(&out.stderr),
+            out.status
+        ))),
+    }
+}
+
+fn check_shared(
+    settings: &Settings,
+    worktree: &Path,
+    item: &str,
+    send: &SharedSend,
+    env: &Env,
+) -> Result<()> {
+    if !publication_oid(&send.head)
+        || publication_branch(&send.reference).is_none()
+        || !send.transport.valid()
+        || send.repositories.is_empty()
+    {
+        return Err(shared_unread(item, "invalid-send-identity"));
+    }
+    let resolver = crate::repo::resolver(&settings.roots.project);
+    let origin = || crate::repo::origin(&resolver, worktree);
+    let evidence = if hosted_publisher(worktree, item)? {
+        let repo = origin().map_err(|e| shared_unread(item, &e.to_string()))?;
+        crate::mailbox::Mailbox::new(settings.lane_mail_cli.clone()).request_shared_publication(
+            worktree,
+            &PublicationRequest::new(
+                item,
+                &repo,
+                &send.reference,
+                &send.head,
+                send.transport.clone(),
+            ),
+            settings.watch.get()?.mail_interval,
+            &agent_runtime::clock::SystemClock,
+        )?
+    } else {
+        let fleet = record::fleet_path(&settings.state_dir);
+        let evidence = admission::shared_publication_evidence(
+            &fleet,
+            item,
+            env,
+            |lane, _scoped, _intents| {
+                if let Some(root) = &lane.mail_root {
+                    let root = fs::canonicalize(root)
+                        .map_err(|_| shared_unread(item, "publisher-worktree-unread"))?;
+                    if root != worktree {
+                        return Err(shared_unread(item, "publisher-worktree-mismatch"));
+                    }
+                }
+                Ok(())
+            },
+            |lane, reference, intents| {
+                pushed_shared_tip(settings, worktree, lane, reference, intents)
+            },
+        )?;
+        let Some(evidence) = evidence else {
+            return Ok(());
+        };
+        evidence
+    };
+    if !evidence.scope.is_empty() {
+        match send.destination {
+            SharedDestination::Origin => {}
+            SharedDestination::Unread => {
+                return Err(shared_unread(item, "read-publication-destination-identity"));
+            }
+            SharedDestination::Other => {
+                let repo = origin().map_err(|cause| match cause {
+                    crate::repo::Unread::Unresolved => {
+                        shared_unread(item, "push-destination-unbound")
+                    }
+                    _ => shared_unread(item, "read-publication-destination-identity"),
+                })?;
+                for endpoint in &send.repositories {
+                    match crate::repo::public_endpoint(
+                        &resolver,
+                        endpoint,
+                        crate::repo::EndpointHost::Checkout,
+                    ) {
+                        Ok(candidate) if candidate.eq_ignore_ascii_case(&repo) => {}
+                        Ok(_) | Err(crate::repo::Unread::Unresolved) => {
+                            return Err(shared_unread(item, "push-destination-unbound"));
+                        }
+                        Err(_) => {
+                            return Err(shared_unread(
+                                item,
+                                "read-publication-destination-identity",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for holder in &evidence.holders {
+        check_shared_trial(settings, worktree, item, &send.head, &evidence, holder)?;
     }
     Ok(())
 }
@@ -1312,6 +1768,49 @@ fn finish_restack_stage(
         },
         Err(cause) => format!("unrecorded cause={cause}"),
     }
+}
+
+/// An older configured transport can overwrite the attempt without running
+/// its shared check. Verify the selected executable before giving it the send.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read-only help from the exact configured transport in its publication environment"
+)]
+fn require_shared_check(cli: &Path, cwd: &Path, item: &str) -> Result<()> {
+    let help = host::run_tagged_in(
+        TAG,
+        "worktree",
+        cli,
+        "push-help",
+        &["push", "--help"],
+        Place {
+            cwd: Some(cwd),
+            env: settings::worktree_env(),
+        },
+        READ,
+    )
+    .map_err(|error| shared_unread(item, error.key()))?;
+    if !help.status.success() {
+        let stderr = host::stderr_text(&help);
+        let repair = stderr
+            .lines()
+            .find(|line| {
+                line.starts_with("worktree-message-library: path=")
+                    && line.ends_with(" recovery=fix-links-from-main")
+            })
+            .unwrap_or_default();
+        return Err(shared_unread(
+            item,
+            format!("worktree-shared-check-unread: {} {repair}", help.status).trim_end(),
+        ));
+    }
+    if host::stdout_text(&help)
+        .lines()
+        .any(|line| line == "Managed attempt capability: shared-check-v1.")
+    {
+        return Ok(());
+    }
+    Err(shared_unread(item, "worktree-shared-check-unsupported"))
 }
 
 /// `worktree push` in the worktree through the one runner, in its own
@@ -2186,6 +2685,11 @@ fn run_resolved(
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
     }
+    if let RecordPush::CheckShared { send, .. } = r {
+        check_shared(settings, &worktree, &item, send, env)?;
+        reply.head = Some(send.head.clone());
+        return Ok(reply);
+    }
     let checkpoint = match r {
         RecordPush::Checkpoint {
             round: Some(round),
@@ -2638,7 +3142,26 @@ fn run_resolved(
         locking,
     )?;
     let cwd = if preserve { common } else { &worktree };
-    let mut push = match push_once(cli, cwd, &worktree, &args, preserve) {
+    // A retiring lane can save its branch after its watch has stopped
+    // reading that mailbox. Preservation does not deliver the change.
+    let shared_check = if preserve {
+        Ok(false)
+    } else {
+        seed_shared_check(&attempt_path, path, settings, flags, &worktree, &item)
+    };
+    let mut push = match shared_check.and_then(|seeded| {
+        let pushed = if seeded {
+            require_shared_check(cli, cwd, &item)
+                .and_then(|()| push_once(cli, cwd, &worktree, &args, preserve))
+        } else {
+            push_once(cli, cwd, &worktree, &args, preserve)
+        };
+        if seeded && pushed.is_err() {
+            fs::remove_file(&attempt_path)
+                .map_err(|e| agent_runtime::Error::io("push-attempt-remove", &attempt_path, e))?;
+        }
+        pushed
+    }) {
         Ok(push) => push,
         Err(e) => {
             attempt["state"] = json!("failed");

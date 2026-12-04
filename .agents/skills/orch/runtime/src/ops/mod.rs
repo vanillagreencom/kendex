@@ -1917,7 +1917,7 @@ mod tests {
                             matches!(error, Error::LaneLive { item, status: LaneStatus::Running } if item == ITEM)
                         ),
                         _ => assert!(
-                            matches!(error, Error::LaunchOverlap { item, file, holder } if item == ITEM && file == CLAIM && holder == OTHER)
+                            matches!(error, Error::LaunchOverlap { item, file, holder, .. } if item == ITEM && file == CLAIM && holder == OTHER)
                         ),
                     }
                     assert!(stored.intents.is_empty());

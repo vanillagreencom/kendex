@@ -5369,6 +5369,7 @@ fn a_hosted_publication_requires_the_attached_head_and_exact_remote_ref() {
     }
     let mut world = queued_world();
     let root = world.dir.path().to_path_buf();
+    github_skill_under(&root);
     let disk = root.join("host-disk");
     let checkout = disk.join("remote/KEN-H");
     let gitdir = "/remote/clone/.git/worktrees/KEN-H";
