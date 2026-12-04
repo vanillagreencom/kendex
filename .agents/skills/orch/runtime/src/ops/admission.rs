@@ -18,7 +18,7 @@
 //!
 //! | Holder's lane reads (`occupancy::lane_charge`) | Judgement |
 //! |---|---|
-//! | `live`, `wake` or `preparing`, before its review | a first launch joins it where [`join_checkout`] allows; a running lane's added path, and a relaunch's recorded set, block: `launch-overlap holder=<item>` |
+//! | Local `live`, `wake` or `preparing`, before its review | A shared path alone gives `launch-overlap holder=<item>`. A first launch can join the sole carrier of its launch blockers where [`join_checkout`] allows, including on the carrier's own hold. |
 //! | `live`, `wake` or `preparing`, in its review | blocks: `launch-overlap holder=<item>`; under `ORCH_DELIVERY=push-base` a first launch, or a relaunch beside a holder on this host, passes, nothing recorded: the publication takes the order |
 //! | `unknown`: an unreadable identity, or an in-flight record with none | blocks: `holder-unreadable read=identity` |
 //! | `reservation`, or no charge: a stopped, parked or gone holder | yields: nothing is recorded |
@@ -63,8 +63,9 @@
 //! ancestor's up its `parent_id` chain: an open blocker anywhere on the
 //! chain refuses `launch-blocked` naming the blockers, and a node the
 //! tracker could not read whole, or whose answer carries no launch-blocker
-//! field, refuses `launch-blocked-unread`, before any holder is judged or
-//! any record is written.
+//! field, refuses `launch-blocked-unread`, before any path holder is judged
+//! or any record is written. A first launch can ship with the sole lane
+//! carrying every blocker if that lane is still before its review.
 //!
 //! A launch is bound before its item is read: its checkout (`mail_root`)
 //! is of the fleet's repository, the one the fleet file sits in, by git
@@ -645,7 +646,7 @@ pub(super) struct Admission<'r> {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Launch<'r> {
     /// A first launch, from the checkout it runs in, bound to the fleet's
-    /// repository before anything is read: it may join a live holder.
+    /// repository before anything is read: it may join its blockers' carrier.
     First(&'r Path),
     /// A recorded lane's relaunch, bound on its own ([`bound`]): it carries
     /// its own record's work, so it never joins another lane.
@@ -712,28 +713,25 @@ impl Judged {
     }
 }
 
-/// A live holder before its review that a first launch ships with, at its
-/// index among the judged lanes, and what tied them: a shared path, or the
-/// candidate's launch blockers the holder carries. The tie is the refusal
-/// the launch answers where the holder turns out to own a pull request.
+/// A live lane before its review that a first launch ships with, at its
+/// index among the judged lanes, and the launch blockers it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Join {
     pub holder: usize,
-    tie: Tie,
+    blockers: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Tie {
-    File(String),
-    Blockers(Vec<String>),
+enum Tie<'a> {
+    File(&'a str),
+    Blockers(&'a [String]),
 }
 
-impl Tie {
+impl Tie<'_> {
     /// The field a refusal names the tie by, so the overseer sees what
     /// holds the launch without searching the fleet for it.
     fn field(&self) -> (&'static str, String) {
         match self {
-            Tie::File(file) => ("file", file.clone()),
+            Tie::File(file) => ("file", (*file).to_owned()),
             Tie::Blockers(blockers) => ("blockers", blockers.join(",")),
         }
     }
@@ -744,7 +742,7 @@ impl Tie {
 /// then whatever the head verdict adds.
 fn join_unreachable(
     item: &str,
-    tie: &Tie,
+    tie: &Tie<'_>,
     holder: &str,
     route: &str,
     verdict: &[(&str, &str)],
@@ -761,17 +759,10 @@ fn join_unreachable(
 }
 
 impl Join {
-    fn refusal(&self, item: &str, holder: &str) -> Error {
-        match &self.tie {
-            Tie::File(file) => Error::LaunchOverlap {
-                item: item.to_owned(),
-                file: file.clone(),
-                holder: holder.to_owned(),
-            },
-            Tie::Blockers(blockers) => Error::LaunchBlocked {
-                item: item.to_owned(),
-                blockers: blockers.clone(),
-            },
+    fn refusal(&self, item: &str) -> Error {
+        Error::LaunchBlocked {
+            item: item.to_owned(),
+            blockers: self.blockers.clone(),
         }
     }
 }
@@ -1211,8 +1202,7 @@ fn named_paths(text: &str, source: PathSource) -> Vec<String> {
 /// Whether a backticked token reads as a path: one holding a `/`, less a
 /// URL, or a file name with an extension (`Cargo.lock`, `.gitignore`), and
 /// never an option word or a pattern wild from its first part, which has
-/// no folder to reserve ([`reserved`]). A function, a field or a version
-/// names no file.
+/// no folder to reserve ([`reserved`]).
 fn is_path(token: &str) -> bool {
     if token.starts_with('-') || token.contains("://") {
         return false;
@@ -1500,7 +1490,7 @@ fn carrier(lanes: &[Lane], blockers: &[String], repo: Option<&str>) -> Option<us
 /// `holder-unreadable read=stage`. A hosted or cloud holder refuses
 /// `join-unreachable` naming the `tie`: its stage and its mailbox are on
 /// its host, and a join tells its lane itself.
-fn before_review(path: &Path, lane: &Lane, item: &str, tie: &Tie) -> Result<bool> {
+fn before_review(path: &Path, lane: &Lane, item: &str, tie: &Tie<'_>) -> Result<bool> {
     if let Some(route) = unreachable(lane) {
         return Err(join_unreachable(item, tie, &lane.item, route, &[]));
     }
@@ -1550,7 +1540,7 @@ fn unreachable(lane: &Lane) -> Option<&'static str> {
 fn branch_judged(
     lane: &Lane,
     route: &str,
-    tie: &Tie,
+    tie: &Tie<'_>,
     touched: PathSet,
     in_scope: &[String],
     a: &Admission,
@@ -2063,26 +2053,27 @@ pub(super) fn judge(
         }
     };
     // An inferred path may be held without changing the launch's explicit
-    // overlap judgement. Keep it out of the candidate that can tie a join.
+    // overlap judgement. Keep it out of the candidate's required set.
     let mut companions = if matches!(a.launch, Launch::First(_)) {
         rust_test_companions(&touched, &in_scope)
     } else {
         Vec::new()
     };
-    let mut join = None;
-    if let Some((index, blockers)) = blocked {
+    let join = if let Some((index, blockers)) = blocked {
         let holder = &lanes[index];
         let tied = Join {
             holder: index,
-            tie: Tie::Blockers(blockers),
+            blockers,
         };
         let joins = matches!(holding(holder, intents, env, host), Holding::Live)
-            && before_review(path, holder, a.item, &tied.tie)?;
+            && before_review(path, holder, a.item, &Tie::Blockers(&tied.blockers))?;
         if !joins {
-            return Err(tied.refusal(a.item, &holder.item));
+            return Err(tied.refusal(a.item));
         }
-        join = Some(tied);
-    }
+        Some(tied)
+    } else {
+        None
+    };
     let holder_unreadable =
         |holder: &str, read: &'static str, cause: String| Error::HolderUnreadable {
             item: a.item.to_owned(),
@@ -2147,40 +2138,33 @@ pub(super) fn judge(
         if let Err(cause) = live {
             return Err(holder_unreadable(&lane.item, "identity", cause));
         }
-        // A first launch joins one live holder before its review, and under
-        // direct delivery passes one in its review, the publication taking
-        // the order; a relaunch, which never joins, passes one in its review
-        // there too, where its review reads here; the paths a running lane
-        // adds never merge two lanes.
-        let first = a.checkout().is_some();
-        let tie = Tie::File(file.clone());
-        if first && let Some(route) = unreachable(lane) {
+        if join.as_ref().is_some_and(|join| join.holder == index) {
+            // A shared-path join still requires a valid delivery route.
+            direct(host)?;
+            continue;
+        }
+        let tie = Tie::File(file);
+        let route = unreachable(lane);
+        if a.checkout().is_some()
+            && let Some(route) = route
+        {
             branch_judged(lane, route, &tie, candidate, &in_scope, a, host)?;
+            return Err(join_unreachable(a.item, &tie, &lane.item, route, &[]));
         }
-        let joinable = first && join.as_ref().is_none_or(|j: &Join| j.holder == index);
-        let direct = match a.launch {
-            Launch::First(_) => direct(host)?,
-            Launch::Relaunch(_) => unreachable(lane).is_none() && direct(host)?,
-            Launch::Added | Launch::BeforeRelaunch => false,
-        };
-        let before = if joinable || direct {
-            Some(before_review(path, lane, a.item, &tie)?)
-        } else {
-            None
-        };
-        match before {
-            Some(true) if joinable => {
-                join.get_or_insert(Join { holder: index, tie });
-            }
-            Some(false) if direct => omit_held_companions(&mut companions, held, None),
-            _ => {
-                return Err(Error::LaunchOverlap {
-                    item: a.item.to_owned(),
-                    file: file.clone(),
-                    holder: lane.item.clone(),
-                });
-            }
+        // Direct delivery orders publication after a local holder in review.
+        if matches!(a.launch, Launch::First(_) | Launch::Relaunch(_))
+            && route.is_none()
+            && direct(host)?
+            && !before_review(path, lane, a.item, &tie)?
+        {
+            omit_held_companions(&mut companions, held, None);
+            continue;
         }
+        return Err(Error::LaunchOverlap {
+            item: a.item.to_owned(),
+            file: file.clone(),
+            holder: lane.item.clone(),
+        });
     }
     let check_unowned = a.checkout().is_some() && !touched.is_empty();
     let check_narrowed = !touched.is_empty()
@@ -2239,7 +2223,7 @@ pub(super) fn judge(
                 if pulls.iter().any(|pull| {
                     names_pull(holder, branch.as_deref(), pull.number, &pull.branch, repo)
                 }) {
-                    return Err(join.refusal(a.item, &holder.item));
+                    return Err(join.refusal(a.item));
                 }
             }
             if (check_unowned || check_narrowed) && !pulls.is_empty() {
@@ -6120,7 +6104,7 @@ mod tests {
         assert_eq!(err.fields()[1].1, "classification");
     }
 
-    fn judge_brief_against_holder(text: &str) -> Judged {
+    fn judge_brief_against_holder(text: &str) -> Result<Judged> {
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("brief.md");
         std::fs::write(&brief, text).unwrap();
@@ -6153,7 +6137,6 @@ mod tests {
             &env(),
             &planted.host(&planted.still_runs()),
         )
-        .unwrap()
     }
 
     #[test]
@@ -6163,25 +6146,22 @@ mod tests {
             "KEN-H holds `scripts/sandbox-shots.sh`; ask for screenshot units, do not edit it.",
             "Do not edit `scripts/sandbox-shots.sh:14`. Do not edit `src/portal.sh`.",
         ] {
-            let judged = judge_brief_against_holder(brief);
+            let judged = judge_brief_against_holder(brief).unwrap();
             assert_eq!(judged.join, None, "{brief}");
             assert_eq!(judged.touched, ["src/portal.sh"], "{brief}");
         }
     }
 
     #[test]
-    fn edit_brief_paths_still_join_the_holder() {
+    fn edit_brief_paths_are_held_by_existing_lanes() {
         for brief in [
             "Edit `scripts/sandbox-shots.sh`.",
             "Edit `scripts/sandbox-shots.sh` for portal coverage. Do not edit `scripts/sandbox-shots.sh` for clock coverage.",
         ] {
-            let judged = judge_brief_against_holder(brief);
-            assert_eq!(
-                judged.join,
-                Some(Join {
-                    holder: 0,
-                    tie: Tie::File("scripts/sandbox-shots.sh".into()),
-                }),
+            let refused = judge_brief_against_holder(brief).unwrap_err();
+            assert!(
+                matches!(refused, Error::LaunchOverlap { file, holder, .. }
+                    if file == "scripts/sandbox-shots.sh" && holder == "KEN-H"),
                 "{brief}"
             );
         }

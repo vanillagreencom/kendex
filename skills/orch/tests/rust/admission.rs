@@ -254,6 +254,10 @@ impl Fleet {
     /// The tracker's answer for `item` under the container `parent` (none
     /// for an empty word), blocked by the started issues `blockers`.
     fn item_under(&self, item: &str, parent: &str, blockers: &[&str]) {
+        self.item_under_at(item, parent, blockers, "");
+    }
+
+    fn item_under_at(&self, item: &str, parent: &str, blockers: &[&str], location: &str) {
         let relations: Vec<Value> = blockers
             .iter()
             .map(|b| {
@@ -265,6 +269,7 @@ impl Fleet {
         self.plant(
             item,
             json!({
+                "description": if location.is_empty() { "Some text.".to_owned() } else { format!("**Location**: {location}\n") },
                 "parent": if parent.is_empty() { Value::Null } else { json!({"identifier": parent}) },
                 "inverseRelations": {"nodes": relations},
             }),
@@ -1912,14 +1917,14 @@ fn a_running_lanes_added_path_is_judged_in_its_lanes_repository() {
 
 /// A live holder before its review stage that owns an open pull request,
 /// one on its head branch (its item key), is in its review: the candidate
-/// sharing its path is refused `launch-overlap` with nothing written and
+/// that depends on it is refused `launch-blocked` with nothing written and
 /// the holder told nothing; an unrelated path, a fork's pull request or
 /// a closed one leaves the candidate free to join the holder.
 #[test]
 fn a_holder_owning_an_open_pull_request_is_in_its_review_and_never_joined() {
     let mut fleet = Fleet::new();
     fleet.init_fleet();
-    fleet.item("KEN-N", "`docs/x.md`", 0, &[]);
+    fleet.item_under_at("KEN-N", "", &["KEN-T"], "`docs/x.md`");
     let root = fleet.checkout("t", None);
     let harness = Owned::sleep();
     let mut t = holder("KEN-T", "running", Some(&harness), Some(&["docs/x.md"]));
@@ -1932,19 +1937,12 @@ fn a_holder_owning_an_open_pull_request_is_in_its_review_and_never_joined() {
     let before = fleet.fleet();
 
     let (key, fields) = refusal(&fleet.op(&request));
-    assert_eq!(key, "launch-overlap");
-    assert_eq!(
-        fields,
-        pairs(&[
-            ("item", "KEN-N"),
-            ("file", "docs/x.md"),
-            ("holder", "KEN-T")
-        ])
-    );
+    assert_eq!(key, "launch-blocked");
+    assert_eq!(fields, pairs(&[("item", "KEN-N"), ("blockers", "KEN-T")]));
     assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
     assert!(inbox(&root, "KEN-T").is_empty());
     let (key, _) = refusal(&fleet.op_with(&request, &[("ORCH_DELIVERY", "push-base")]));
-    assert_eq!(key, "launch-overlap", "its pull request keeps the order");
+    assert_eq!(key, "launch-blocked", "its pull request keeps the order");
     assert_eq!(fleet.fleet(), before);
 
     let mut fork = fake_pull(9, "KEN-T", &["docs/x.md"]);
@@ -2064,7 +2062,7 @@ fn inferred_test_companions_fit_both_first_and_joined_launch_tiers() {
         carrier[field] = recorded[field].clone();
     }
     fleet.write_lanes(vec![carrier]);
-    fleet.item("KEN-N", "`src/module.rs`, `src/extra.rs`", 0, &[]);
+    fleet.item_under_at("KEN-N", "", &["KEN-H"], "`src/module.rs`, `src/extra.rs`");
     let out = fleet.op(&launch("KEN-N", &n));
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{}", stderr(&out));
@@ -2309,8 +2307,8 @@ fn a_recorded_security_fix_admits_only_its_own_dependabot_pull() {
 fn the_fleets_own_repository_is_read_from_its_checkout_by_gh_then_by_its_origin() {
     let mut fleet = Fleet::new();
     fleet.init_fleet();
-    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
-    fleet.item("KEN-M", "`src/m.sh`", 0, &[]);
+    fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
+    fleet.item_under_at("KEN-M", "", &["KEN-H"], "`src/m.sh`");
     let root = fleet.checkout("h", None);
     let harness = Owned::sleep();
     let mut held = holder(
@@ -2399,7 +2397,7 @@ fn the_fleets_own_repository_is_read_from_its_checkout_by_gh_then_by_its_origin(
 fn a_gh_failure_or_a_malformed_member_refuses_a_join_holders_unreadable_with_nothing_written() {
     let mut fleet = Fleet::new();
     fleet.init_fleet();
-    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
+    fleet.item_under_at("KEN-L", "", &["KEN-S"], "`src/a.sh`");
     let root = fleet.checkout("s", None);
     let mut harness = Owned::sleep();
     let mut joinable = holder("KEN-S", "running", Some(&harness), Some(&["src/a.sh"]));
@@ -2456,13 +2454,14 @@ fn a_gh_failure_or_a_malformed_member_refuses_a_join_holders_unreadable_with_not
     }
     // Unread pull requests still hold admission when the live lane yields.
     end(&mut harness);
+    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
     let out = fleet.op(&request);
     assert_eq!(refusal(&out).0, "holders-unreadable");
     assert_eq!(fleet.fleet(), before);
 }
 
-/// A first launch sharing a path with a running lane on this disk whose
-/// current session holds no review stage joins that lane: the reply is
+/// A first launch whose blocker a running lane carries can join that lane
+/// before its review: the reply is
 /// `joined` naming the holder, the holder's record carries the item with
 /// its touched set widened, no record, intent or slot is the candidate's
 /// (the cap of one the holder fills admits it), and the holder's own inbox
@@ -2471,10 +2470,10 @@ fn a_gh_failure_or_a_malformed_member_refuses_a_join_holders_unreadable_with_not
 /// holder's recorded `micro` tier is judged over the widened set: a
 /// candidate whose brief names a workflow file needs `standard` and is
 /// refused `join-tier-narrower`. Once the holder's session holds a review
-/// stage, ended with a fix round open after it, the next candidate is
-/// refused `launch-overlap`.
+/// stage, ended with a fix round open after it, the next dependent
+/// candidate is refused `launch-blocked`.
 #[test]
-fn a_launch_beside_a_running_lane_before_its_review_joins_it_and_its_lane_is_told() {
+fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     let fleet = Fleet::new();
     fleet.init_fleet();
     let root = fleet.checkout("h", None);
@@ -2489,6 +2488,28 @@ fn a_launch_beside_a_running_lane_before_its_review_joins_it_and_its_lane_is_tol
     let mut request = launch("KEN-L", &fleet.checkout("l", None));
     request["brief_file"] = json!(brief.display().to_string());
     let cap = [("ORCH_OVERSEER_LANES", "1")];
+
+    let before = fleet.fleet();
+    let (key, fields) = refusal(&fleet.op_with(&request, &cap));
+    assert_eq!(key, "launch-overlap");
+    assert_eq!(
+        fields,
+        pairs(&[("item", "KEN-L"), ("file", "src/a.sh"), ("holder", "KEN-H")])
+    );
+    assert_eq!(fleet.fleet(), before);
+    assert!(inbox(&root, "KEN-H").is_empty());
+
+    fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
+    let before = std::fs::read(fleet.fleet_path()).unwrap();
+    let (key, fields) =
+        refusal(&fleet.op_with(&request, &[cap[0], ("ORCH_DELIVERY", "invalid-route")]));
+    assert_eq!(key, "setting-invalid");
+    assert_eq!(
+        fields,
+        pairs(&[("key", "ORCH_DELIVERY"), ("value", "invalid-route")])
+    );
+    assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before);
+    assert!(inbox(&root, "KEN-H").is_empty());
 
     let out = fleet.op_with(&request, &cap);
     let answer = reply(&out);
@@ -2527,7 +2548,7 @@ fn a_launch_beside_a_running_lane_before_its_review_joins_it_and_its_lane_is_tol
     assert_eq!(fleet.lane("KEN-H")["carried"], lane["carried"]);
     assert_eq!(inbox(&root, "KEN-H").len(), 1, "a repeated join lands once");
 
-    fleet.item("KEN-T", "`src/a.sh`", 0, &[]);
+    fleet.item_under_at("KEN-T", "", &["KEN-H"], "`src/a.sh`");
     std::fs::write(
         &brief,
         "Change `src/a.sh` and `.github/workflows/ci.yml`.\n",
@@ -2559,13 +2580,10 @@ fn a_launch_beside_a_running_lane_before_its_review_joins_it_and_its_lane_is_tol
             {"kind": "fix", "round_id": "r1", "start": IN_SESSION + 60},
         ]),
     );
-    fleet.item("KEN-M", "`src/a.sh`", 0, &[]);
+    fleet.item_under_at("KEN-M", "", &["KEN-H"], "`src/a.sh`");
     let (key, fields) = refusal(&fleet.op(&launch("KEN-M", &fleet.checkout("m", None))));
-    assert_eq!(key, "launch-overlap");
-    assert_eq!(
-        fields,
-        pairs(&[("item", "KEN-M"), ("file", "src/a.sh"), ("holder", "KEN-H")])
-    );
+    assert_eq!(key, "launch-blocked");
+    assert_eq!(fields, pairs(&[("item", "KEN-M"), ("blockers", "KEN-H")]));
     assert_eq!(inbox(&root, "KEN-H").len(), 1);
 }
 
@@ -2582,7 +2600,7 @@ fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_b
     let mut held = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
     held["mail_root"] = json!(root.display().to_string());
     fleet.write_lanes(vec![held.clone()]);
-    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
+    fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
     let request = launch("KEN-L", &fleet.checkout("l", None));
     let cap = [("ORCH_OVERSEER_LANES", "1")];
 
@@ -2616,22 +2634,30 @@ fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_b
     );
 }
 
-/// A join names on its carried row the entries it brought that the
-/// holder's own item does not hold, the holder's releases it lifted and the
-/// in-scope entries it added; a second item joining through those entries
-/// names them too, including inferred Rust test companions. Handing the
-/// first back keeps what the second still holds. Handing the second back
-/// takes the rest off the holder and puts
-/// the lifted release back, each time telling the holder its set. An item
-/// the holder does not carry is refused, nothing written. The first item,
-/// still sharing a path with the holder, joins it again and its lane is
-/// told again; the second launches its own lane beside the running holder.
+/// The first join records the paths, release and scope it brings. The
+/// second join shares paths with it, including inferred test companions.
+/// Each unjoin removes the departing item's scope and returns a lifted
+/// release once no remaining item needs it. The first item joins again.
+/// The second launches its own lane after its blocker resolves.
 #[test]
 fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane() {
+    if !isolated_row("an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane")
+    {
+        return;
+    }
     let fleet = Fleet::new();
     fleet.init_fleet();
     let root = fleet.checkout("h", None);
     let mut harness = Owned::sleep();
+    let shared_paths = json!(["ui/x.sh", "web/b.rs", "web/b_tests.rs", "web/b_tests/"]);
+    let widened = json!([
+        "src/a.sh",
+        "ui/",
+        "ui/x.sh",
+        "web/b.rs",
+        "web/b_tests.rs",
+        "web/b_tests/"
+    ]);
     let mut held = holder(
         "KEN-H",
         "running",
@@ -2641,14 +2667,10 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     held["mail_root"] = json!(root.display().to_string());
     held["tier"] = json!("standard");
     held["touched_excluded"] = json!(["ui/x.sh"]);
-    // KEN-L joined once already, through `src/a.sh` alone.
-    held["carried"] = json!([
-        {"item": "KEN-L", "tracker": "linear", "at": "2026-01-01T00:00:00Z", "paths": []}
-    ]);
     fleet.write_lanes(vec![held]);
     fleet.item("KEN-H", "`src/a.sh`", 0, &[]);
-    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
-    fleet.item("KEN-N", "`web/b.rs`", 0, &[]);
+    fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
+    fleet.item_under_at("KEN-N", "", &["KEN-H"], "`web/b.rs`");
     let brief = |item: &str, text: &str| {
         let file = fleet.dir.path().join(format!("{item}.md"));
         std::fs::write(&file, text).unwrap();
@@ -2665,11 +2687,69 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         "KEN-N",
         "Change `web/b.rs` and `ui/x.sh` for KEN-N.\n"
     ));
-    let joined = |request: &Value| {
-        let out = fleet.op(request);
-        let answer = reply(&out);
-        assert_eq!(answer["ok"], true, "{}", stderr(&out));
-        joined_or_launched(&answer)["op"].clone()
+    let tracker = fleet.dir.path().join("tracker");
+    std::os::unix::fs::symlink(
+        fixtures().join("linear-items/linear.sh"),
+        fleet.dir.path().join("linear.sh"),
+    )
+    .unwrap();
+    let formatters = linear_formatters();
+    std::os::unix::fs::symlink(
+        formatters.parent().unwrap(),
+        fleet.dir.path().join("linear-lib"),
+    )
+    .unwrap();
+    write_executable(
+        &tracker,
+        r#"#!/bin/sh
+root=${0%/*}
+export LINEAR_ITEMS_DIR="$root/items" LINEAR_FORMATTERS="$root/linear-lib/formatters.sh" LINEAR_FAKE_LOG="$root/linear.log"
+exec "$root/linear.sh" "$@"
+"#,
+    );
+    let settings = orch_runtime::settings::load(
+        &agent_runtime::settings::Roots {
+            project: fleet.state_dir(),
+            common: fleet.state_dir(),
+        },
+        &[("LANE_MAIL_CLI".into(), lane_mail().as_os_str().into())],
+        &orch_runtime::settings::Flags {
+            state_dir: Some(fleet.state_dir()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let host = orch_runtime::ops::Host::kernel()
+        .caps(&settings)
+        .admitting(orch_runtime::ops::Clis {
+            tracker,
+            gh: fixtures().join("gh-issue/gh"),
+            scope_paths: harness_only(),
+            resolver: orch_runtime::repo::resolver(&fleet.state_dir()),
+            scripts: orch_runtime::watch::overseer::scripts_dir(&fleet.state_dir()),
+        })
+        .judging(&settings);
+    // Distinct join seconds let the real mailbox distinguish the two
+    // deliveries to the same carrier record, even on a fast host.
+    let join = |request: &Value, now_secs| {
+        let env = agent_runtime::journal::Env {
+            now_secs,
+            now_nanos: u128::from(now_secs) * 1_000_000_000,
+            nonce: 1,
+            owner: None,
+        };
+        let applied = orch_runtime::ops::apply_on(
+            &fleet.fleet_path(),
+            &serde_json::from_value(request.clone()).unwrap(),
+            &env,
+            agent_runtime::record::Locking::FLOCK,
+            &host,
+        )
+        .unwrap();
+        let orch_runtime::ops::Report::Joined(report) = applied.report else {
+            panic!("expected a join, got {:?}", applied.report);
+        };
+        assert_eq!(report.holder, "KEN-H");
     };
     let unjoin = |item: &str| {
         let out = fleet.admit(&json!({"item": "KEN-H", "unjoin": item}));
@@ -2681,19 +2761,10 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         told[n - 1]["text"].as_str().unwrap().to_owned()
     };
 
-    assert_eq!(joined(&first), "joined");
+    join(&first, IN_SESSION);
     assert!(told(1).starts_with("joined item=KEN-L holder=KEN-H"));
-    assert_eq!(joined(&second), "joined");
+    join(&second, IN_SESSION + 1);
     let lane = fleet.lane("KEN-H");
-    let shared_paths = json!(["ui/x.sh", "web/b.rs", "web/b_tests.rs", "web/b_tests/"]);
-    let widened = json!([
-        "src/a.sh",
-        "ui/",
-        "ui/x.sh",
-        "web/b.rs",
-        "web/b_tests.rs",
-        "web/b_tests/"
-    ]);
     assert_eq!(
         (
             &lane["touched"],
@@ -2704,7 +2775,6 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         "{lane}"
     );
     let rows = lane["carried"].as_array().unwrap();
-    assert_eq!(rows[0]["at"], "2026-01-01T00:00:00Z", "{lane}");
     for (row, item, scope) in [
         (&rows[0], "KEN-L", json!(["docs/log.md"])),
         (&rows[1], "KEN-N", Value::Null),
@@ -2714,7 +2784,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         assert_eq!(row["exclusions"], json!(["ui/x.sh"]), "{lane}");
         assert_eq!(row["in_scope"], scope, "{lane}");
     }
-    told(2);
+    assert!(told(2).starts_with("joined item=KEN-N holder=KEN-H"));
 
     let before = fleet.fleet();
     let (key, fields) = refusal(&fleet.admit(&json!({"item": "KEN-H", "unjoin": "KEN-Z"})));
@@ -2761,11 +2831,22 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     assert!(lane.get("carried").is_none(), "{lane}");
     assert!(told(4).starts_with("unjoined item=KEN-N holder=KEN-H"));
 
-    first["brief_file"] = json!(brief("KEN-L", "Change `src/a.sh` for KEN-L.\n"));
-    assert_eq!(joined(&first), "joined");
-    assert!(told(5).starts_with("joined item=KEN-L holder=KEN-H"));
+    let fresh_brief = "Change `src/a.sh` for KEN-L.\n";
+    first["brief_file"] = json!(brief("KEN-L", fresh_brief));
+    first["in_scope"] = json!([]);
+    join(&first, IN_SESSION + 2);
+    let text = told(5);
+    assert!(text.starts_with("joined item=KEN-L holder=KEN-H"), "{text}");
+    assert!(text.contains(fresh_brief), "{text}");
+    let lane = fleet.lane("KEN-H");
+    assert_eq!(lane["carried"][0]["item"], "KEN-L");
+    assert_eq!(lane["carried"][0]["paths"], json!([]));
 
-    assert_ne!(joined(&second), "joined");
+    fleet.item("KEN-N", "`web/b.rs`", 0, &[]);
+    let out = fleet.op(&second);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    assert_ne!(joined_or_launched(&answer)["op"], "joined");
     assert_eq!(fleet.lane_count(), 2);
     assert_eq!(fleet.lane("KEN-N")["touched"], shared_paths);
     assert_eq!(fleet.lane("KEN-H")["status"], "running");
@@ -2792,7 +2873,7 @@ fn a_holder_whose_stage_cannot_be_read_or_whose_mailbox_is_on_its_host_is_not_jo
     fleet.write_lanes(vec![held, hosted]);
     std::fs::create_dir_all(root.join("tmp")).unwrap();
     std::fs::write(support::item_record(&root.join("tmp"), "KEN-H"), "[]").unwrap();
-    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
+    fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
     fleet.item("KEN-S", "`src/r.sh`", 0, &[]);
     let before = fleet.fleet();
 
@@ -3101,88 +3182,67 @@ fn a_read_only_launch_starts_beside_its_items_launch_blockers_and_a_writing_one_
     }
 }
 
-/// Two candidates of one pass sharing a path, launched one after the other:
+/// Two candidates of one pass sharing a directory, launched one after the other:
 /// the first opens its window on the fleet's server and stays `preparing`
-/// (its harness never draws), and the second joins it in place of a launch
-/// of its own: no record, intent or window is the second's, and the first's
-/// lane, told in its own inbox, carries it.
+/// (its harness never draws), and the second is refused without changing
+/// the fleet, opening a window or sending a directive.
 #[test]
-fn two_candidates_of_one_pass_ride_the_first_ones_lane() {
+fn a_preparing_lane_holds_its_directory_against_a_first_launch() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = Runner::new(&server, "stub-unconfirmed");
     runner.verify = Some(1);
     runner.init_fleet();
     let root = runner.state_dir().to_path_buf();
-    let candidate = |item: &str| {
+    let candidate = |item: &str, path: &str| {
         let brief = root.join(format!("{item}.md"));
-        std::fs::write(&brief, format!("Change `src/a.sh` for {item}.\n")).unwrap();
+        std::fs::write(&brief, format!("Change `{path}` for {item}.\n")).unwrap();
         let mut request = launch_request(item, &root);
         request["brief_file"] = json!(brief.display().to_string());
         request
     };
 
-    let first = effect_report(&runner.op_fleet(&candidate("KEN-2209")));
+    let first = effect_report(&runner.op_fleet(&candidate("KEN-2209", "src/")));
     assert_eq!(first["intent"]["outcome"], "unconfirmed", "{first}");
     let panes = server.panes();
 
-    let out = runner.op_fleet(&candidate("KEN-2210"));
-    let answer = reply(&out);
-    assert_eq!(answer["ok"], true, "{}", stderr(&out));
-    let report = joined_or_launched(&answer);
+    let before = runner.fleet();
+    let out = runner.op_fleet(&candidate("KEN-2210", "src/new.sh"));
+    let (key, fields) = refusal(&out);
+    assert_eq!(key, "launch-overlap");
     assert_eq!(
-        (&report["op"], &report["item"], &report["holder"]),
-        (&json!("joined"), &json!("KEN-2210"), &json!("KEN-2209")),
-        "{report}"
+        fields,
+        pairs(&[
+            ("item", "KEN-2210"),
+            ("file", "src/new.sh"),
+            ("holder", "KEN-2209"),
+        ])
     );
     let fleet = runner.fleet();
     let lanes = fleet["lanes"].as_array().unwrap();
     assert_eq!(lanes.len(), 1, "no record is the second's: {fleet}");
     assert_eq!(lanes[0]["status"], "preparing");
-    assert_eq!(lanes[0]["carried"][0]["item"], "KEN-2210");
-    assert_eq!(fleet["intents"].as_array().unwrap().len(), 1, "{fleet}");
+    assert_eq!(fleet, before);
     assert_eq!(server.panes(), panes, "no window is the second's");
-    let told = inbox(&root, "KEN-2209");
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert!(
-        told[0]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("joined item=KEN-2210 holder=KEN-2209")
-    );
+    assert!(inbox(&root, "KEN-2209").is_empty());
 }
 
 /// Joining two linked worktrees needs the current launch's unconfined answer.
-/// A confined holder may still carry work in its own checkout. Both ties
-/// are judged before the holder's record or mailbox changes.
+/// A confined holder may still carry work in its own checkout.
 #[test]
 fn a_join_respects_the_current_holders_confinement() {
     let unconfined = json!({"state": "unconfined", "cause": "linked-seat"});
     let confined = json!({"state": "confined"});
-    for (row, blocker, same_checkout, answer, refusal_cause) in [
+    for (row, same_checkout, answer, refusal_cause) in [
         (
-            "shared file",
-            false,
+            "confined across worktrees",
             false,
             Some(&confined),
             Some("worktree-outside-holder"),
         ),
-        (
-            "launch blocker",
-            true,
-            false,
-            Some(&confined),
-            Some("worktree-outside-holder"),
-        ),
-        (
-            "opening again",
-            false,
-            false,
-            None,
-            Some("confinement-unproved"),
-        ),
-        ("linked seat", false, false, Some(&unconfined), None),
-        ("same checkout", false, true, Some(&confined), None),
+        ("opening again", false, None, Some("confinement-unproved")),
+        ("linked seat", false, Some(&unconfined), None),
+        ("same checkout", true, Some(&confined), None),
     ] {
         let fleet = Fleet::new();
         fleet.init_fleet();
@@ -3255,11 +3315,7 @@ fn a_join_respects_the_current_holders_confinement() {
         }
         intents.push(current);
         fleet.write_lanes_and_intents(vec![held], intents);
-        if blocker {
-            fleet.item_under("KEN-C", "", &["KEN-H"]);
-        } else {
-            fleet.item("KEN-C", "`src/a.sh`", 0, &[]);
-        }
+        fleet.item_under_at("KEN-C", "", &["KEN-H"], "`src/a.sh`");
         let before = std::fs::read(fleet.fleet_path()).unwrap();
         let out = fleet.op(&launch("KEN-C", &checkout));
         if let Some(cause) = refusal_cause {
@@ -3283,21 +3339,21 @@ fn a_join_respects_the_current_holders_confinement() {
 
 /// A running lane before its review takes the candidate tied to it: a
 /// `linear` candidate whose one launch blocker is its item, its body naming
-/// no path, joins it in place of `launch-blocked`, and so does one sharing
-/// its recorded path. A `read_only` lane takes no join on either side: a
+/// no path, joins it in place of `launch-blocked`. A `read_only` lane
+/// takes no join on either side: a
 /// read-only holder, its record holding no path, leaves the blocked
 /// candidate `launch-blocked`, and a read-only candidate beside a writing
 /// holder opens its own lane. A holder that owns an open pull request is in
 /// its review and refuses the same. A relaunch naming `read_only` over a
 /// stopped writing record keeps the record writing and its path held: a
-/// candidate sharing it joins. Every refusal writes nothing, and every
+/// candidate depending on it can still join. Every refusal writes nothing, and every
 /// outcome but a join leaves the holder's mailbox empty.
 #[test]
 fn a_candidate_tied_to_a_running_lane_joins_it_unless_it_is_in_review_or_read_only() {
     #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Tie {
-        Blocker,
-        File,
+    enum Scope {
+        NoPath,
+        SharedPath,
     }
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum ReadOnly {
@@ -3312,14 +3368,19 @@ fn a_candidate_tied_to_a_running_lane_joins_it_unless_it_is_in_review_or_read_on
         Blocked,
         OwnLane,
     }
-    for (tie, owns_pull, read_only, outcome) in [
-        (Tie::Blocker, false, ReadOnly::Neither, Outcome::Joins),
-        (Tie::Blocker, true, ReadOnly::Neither, Outcome::Blocked),
-        (Tie::Blocker, false, ReadOnly::Holder, Outcome::Blocked),
-        (Tie::Blocker, false, ReadOnly::Candidate, Outcome::OwnLane),
-        (Tie::File, false, ReadOnly::HolderRelaunched, Outcome::Joins),
+    for (scope, owns_pull, read_only, outcome) in [
+        (Scope::NoPath, false, ReadOnly::Neither, Outcome::Joins),
+        (Scope::NoPath, true, ReadOnly::Neither, Outcome::Blocked),
+        (Scope::NoPath, false, ReadOnly::Holder, Outcome::Blocked),
+        (Scope::NoPath, false, ReadOnly::Candidate, Outcome::OwnLane),
+        (
+            Scope::SharedPath,
+            false,
+            ReadOnly::HolderRelaunched,
+            Outcome::Joins,
+        ),
     ] {
-        let row = format!("{tie:?} owns_pull={owns_pull} read_only={read_only:?}");
+        let row = format!("{scope:?} owns_pull={owns_pull} read_only={read_only:?}");
         let mut fleet = Fleet::new();
         fleet.init_fleet();
         let root = fleet.checkout("h", None);
@@ -3359,10 +3420,11 @@ fn a_candidate_tied_to_a_running_lane_joins_it_unless_it_is_in_review_or_read_on
             ReadOnly::Neither | ReadOnly::Candidate => {}
         }
         fleet.write_lanes(vec![held]);
-        match tie {
-            Tie::Blocker => fleet.item_under("CC-1", "", &["KEN-H"]),
-            Tie::File => fleet.item("CC-1", "`src/a.sh`", 0, &[]),
-        }
+        let location = match scope {
+            Scope::NoPath => "",
+            Scope::SharedPath => "`src/a.sh`",
+        };
+        fleet.item_under_at("CC-1", "", &["KEN-H"], location);
         let pulls = if owns_pull {
             vec![fake_pull(8, "KEN-H", &["src/a.sh"])]
         } else {

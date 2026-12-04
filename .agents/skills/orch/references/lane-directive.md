@@ -90,14 +90,15 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `item-foreign`: file it in its own tracker and follow `route` and [peer-mail.md](peer-mail.md#addressing).
 - `item-ineligible`: leave an issue bound to an owner ask for the owner (`cause=owner-ask`). For a container, select its eligible children.
 - `launch-overlap`: launch once that lane stops. A first launch may instead name the file in `in_scope` where the brief adds to it append-only; a relaunch, and the recovery close before it, keep the record's scope (§ Recovery relaunch).
-- `join-unreachable`: the holder is hosted or a cloud session, which no join reaches. Launch once that lane stops.
-  - A hosted lane that carries the launch's blockers refuses with no branch read, naming them as `blockers`.
+- `join-unreachable`: the holder is hosted or a cloud session, which no join reaches.
+  - A hosted lane that carries the launch's blockers refuses with no branch read, naming them as `blockers`. Retry a standalone launch once Linear clears those blockers.
   - A hosted lane that holds a shared path always refuses, naming the held path as `file`. The refusal says whether its head commit, read on its host and compared by GitHub with the repository's default branch, changes a shared path.
   - A head that changes a shared path refuses with `item`, `file`, `holder` and `route`.
-  - Any other refusal adds `branch`, `unknown` where the head itself was unread, and `cause`. `worktree-unproved` is a head that changes none of the launch's paths. A cloud session's head is never read.
+  - Any other refusal adds `branch`, `unknown` where the head itself was unread, and `cause`. `worktree-unproved` is a head that changes none of the launch's paths. A cloud session's head is never read. For a shared path, retry once the holder releases the path.
 - `read-only-unconfined`: nothing can hold the lane to changing no file, as `cause` names: a cloud session (`cloud`), or a harness this machine cannot confine. Launch it here on a harness the confinement holds, or on an ssh host. A first launch, or one over a `done` record, may instead leave out `read_only`; a relaunch keeps the record's (§ Recovery relaunch).
-- `join-confined`: the holder's confinement bars the join. For a shared-file tie, retry once the holder stops. For a launch-blocker tie, retry a standalone launch once Linear clears the launch blockers. Retry the join if the holder becomes eligible under [§ A joined launch](#a-joined-launch). For `confinement-unproved`, wait for the holder's launch to report its confinement before retrying the join.
-- `join-unsent`, `join-tier-narrower`: repair the mailbox, or launch once the holder stops.
+- `join-confined`: the carrier's confinement bars the join. Retry a standalone launch once Linear clears the launch blockers, or retry the join if the carrier becomes eligible under [§ A joined launch](#a-joined-launch). For `confinement-unproved`, wait for the carrier's launch to report its confinement before retrying the join.
+- `join-unsent`: repair the eligible carrier's mailbox and retry. For a standalone launch, wait for Linear to clear the launch blockers.
+- `join-tier-narrower`: the combined paths need a wider tier than the carrier's recorded tier. Retry a standalone launch once Linear clears the launch blockers.
 - `tier-narrower`: brief the judged cycle.
 - `lane-repo-conflict`: leave `repo` out of the `admit-paths` request; the lane's own is judged.
 - `launch-class-missing`: name both `class` and `class_reason`, under [skill-rules.md § Model class](skill-rules.md#model-class). A relaunch naming neither keeps the record's.
@@ -109,7 +110,7 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 
 ### A joined launch
 
-A first launch can join a live lane of the same repository before that lane's review, through a shared path or the launch blockers that lane carries. Across worktrees the holder must be unconfined. The reply's `op` is `joined`. Nothing is launched and no slot is charged. The brief reaches the holder's mailbox after the holder's widened `Admitted paths:` line where the holder's record renders one ([§ Brief file](#brief-file) item 1). [skill-rules.md § Single-PR bundles](skill-rules.md#single-pr-bundles) routes the brief before the holder starts the item. A holder that opened with no admitted set stays unbounded: its record keeps that fact (`unbounded`) through every later join, added path and relaunch, so neither a directive nor a relaunch brief carries the line.
+A first launch can join a live lane of the same repository before that lane's review when that lane alone carries every launch blocker. An eligible join can include paths held by its carrier. Across worktrees the carrier must be unconfined. A shared path alone follows [lane-launch.md § Shared files](lane-launch.md#shared-files). The reply's `op` is `joined`. Nothing is launched and no slot is charged. The brief reaches the holder's mailbox after the holder's widened `Admitted paths:` line where the holder's record renders one ([§ Brief file](#brief-file) item 1). [skill-rules.md § Single-PR bundles](skill-rules.md#single-pr-bundles) routes the brief before the holder starts the item. A holder that opened with no admitted set stays unbounded: its record keeps that fact (`unbounded`) through every later join, added path and relaunch, so neither a directive nor a relaunch brief carries the line.
 
 The holder's carried row names the `touched` entries the joined item holds and the holder's own item does not, as `paths`. It also names the holder's releases the item's entries lifted, as `exclusions`, and the `in_scope` entries the item added, as `in_scope`. A row has no `paths` where the join could not tell the holder's own entries from the item's: a row joined before rows named their entries, one joined to a holder whose record kept no `touched` set, or one joined beside such a row. What the running lane later adds through `admit-paths` becomes its own item's and leaves every row.
 
@@ -119,7 +120,7 @@ A joined item the holder has not started goes back to the launch queue with one 
 2. After the confirmation, the overseer writes `{"item": "[HOLDER_KEY]", "unjoin": "[ITEM_KEY]"}` and runs `orch-runtime admit --fleet --request [REQUEST_FILE]` ([lane-launch.md § Shared files](lane-launch.md#shared-files)).
 3. The runtime removes the item's carried row from the holder's record under the launch lock. So do the entries and `in_scope` entries no other row names, and the lifted releases no other row holds lifted are put back. It tells the holder's mailbox `unjoined item=[ITEM_KEY] holder=[HOLDER_KEY]`, followed by the holder's narrowed `Admitted paths:` line where its record renders one. A send that does not land refuses `unjoin-unsent` and writes nothing.
 4. Where [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 4 created the item's worktree for the joined launch, remove it: `.agents/skills/worktree/scripts/worktree remove [ITEM_KEY]`. That claim is unused, and its next dispatch's `worktree create` would otherwise exit 75 and skip the item. A refused removal names what holds the worktree: report it.
-5. The queue's read no longer skips the item, so its next launch is judged as a first launch. An item still sharing a path with the holder joins it again.
+5. The queue's read no longer skips the item, so its next launch is judged as a first launch. The item can rejoin if that lane still carries every blocker and remains eligible.
 
 `admit-unjoin` refuses, writing nothing, with `cause`:
 
