@@ -171,7 +171,8 @@ linear_authorization() (
     printf 'Bearer %s' "$token"
 )
 
-# Mint once from the pair and print {access_token, expires_at}; never write files.
+# Explicit callers need the granted scope before publishing a token. Automatic
+# callers pass no mode and keep the existing token-and-expiry cache record.
 linear_mint_token() (
     local _LJ_TRANSPORT=mint _LJ_OPERATION=oauth-token _LJ_METHOD=POST
     local _LJ_REQUEST_ID="$BASHPID-$RANDOM-$RANDOM" _LJ_PHASE=0
@@ -183,6 +184,8 @@ linear_mint_token() (
     fi
     local LINEAR_AUTH_KIND="app"
     linear_resolve_credentials || return 1
+    local mode="${1:-}"
+    [[ "$mode" != read-and-comment ]] || _LINEAR_APP_SCOPE='read,comments:create'
     local now reply http_code response payload payload_quote cached
     now=$(date +%s) || return 1
     # Environment values cannot contain NUL; it separates credentials on stdin.
@@ -209,12 +212,28 @@ linear_mint_token() (
         jq -cn --arg code "$http_code" '{error: ("linear-auth: token-http=" + $code)}' >&2
         return 1
     fi
-    if ! cached=$(jq -ce --argjson now "$now" '
+    # Older Linear apps return an array. Validate each token before joining so
+    # malformed entries cannot appear as several grants (RFC 6749 § 3.3).
+    if ! cached=$(jq -ce --argjson now "$now" --arg mode "$mode" '
+        def normalized_scope:
+            if type == "string" then split(" ")
+            elif type == "array" then .
+            else [] end |
+            if length > 0 and all(.[]; type == "string" and test("\\A[\\x21\\x23-\\x5B\\x5D-\\x7E]+\\z"))
+            then join(" ") else null end;
         select(.token_type == "Bearer") |
         select(.access_token | type == "string" and length > 0) |
         select(.expires_in | type == "number" and . > 60 and . <= 2592000 and . == floor) |
-        {access_token, expires_at: ($now + .expires_in)}' <<<"$response"); then
+        {access_token, expires_at: ($now + .expires_in)} as $token |
+        if $mode == "" then $token
+        else (.scope | normalized_scope) as $scope |
+            if $scope == null then "missing-scope" else $token + {scope: $scope} end
+        end' <<<"$response"); then
         echo '{"error": "linear-auth: token=invalid-response"}' >&2
+        return 1
+    fi
+    if [[ "$cached" == '"missing-scope"' ]]; then
+        echo '{"error": "linear-auth: token=missing-scope"}' >&2
         return 1
     fi
     printf '%s\n' "$cached"

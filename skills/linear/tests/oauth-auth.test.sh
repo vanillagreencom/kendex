@@ -93,7 +93,7 @@ if [[ "$*" == *'-K -'* ]]; then
             "$config" != *'client_id=resolved%2Fid&client_secret=resolved%26secret'* ) ]]; then
             printf '{"error":"invalid_client"}___HTTP_CODE___400'
         else
-            printf '{"access_token":"token-%s","token_type":"Bearer","expires_in":3600}___HTTP_CODE___200' "$n"
+            printf '{"access_token":"token-%s","token_type":"Bearer","expires_in":3600,"scope":"read write"}___HTTP_CODE___200' "$n"
         fi
         exit
     fi
@@ -128,13 +128,21 @@ fi
 SH
 # ACTION: unset for one GraphQL request, `twice` for two requests in one
 # invocation, `binding` for the journal and quota identity, `none` for no
-# request at all, `download` for one attachment download into download.txt.
+# request at all, `download` for one attachment download into download.txt,
+# or `mint-read-and-comment` to pass the scope option to the mint command.
 cat >"$PROJECT/request" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${ACTION:-}" == download ]]; then
     exec bash "$PWD/.agents/skills/linear/scripts/linear.sh" attachments fetch \
         'https://uploads.linear.app/asset/file.txt' --output "$PWD/download.txt"
+fi
+if [[ "${ACTION:-}" == mint-read-and-comment ]]; then
+    if [[ -n "${LINEAR_JOURNAL_DIR:-}" ]]; then
+        "$BASH" "$PWD/.agents/skills/linear/scripts/linear.sh" journal start \
+            --max-bytes 100000 --actor-id 00000000-0000-0000-0000-000000000001 >/dev/null
+    fi
+    exec "$BASH" "$PWD/.agents/skills/linear/scripts/linear.sh" auth-mint --read-and-comment
 fi
 source "$PWD/.agents/skills/linear/scripts/lib/common.sh"
 if [[ "${ACTION:-}" == none ]]; then exit 0; fi
@@ -448,7 +456,7 @@ for row in 'mint-host|app/id|app&secret' 'mint-host-reference|op://selected/app/
     run_oauth_request auth-mint LINEAR_CLIENT_ID="$id" LINEAR_CLIENT_SECRET="$secret" \
         LINEAR_APP_TOKEN=op://unused/token LINEAR_API_KEY_OVERRIDE=op://unused/key LINEAR_APP_ASSIGNABLE_CLIENT_ID=resolved/id
     assert_eq "$label: mint succeeds" "$RC" 0
-    assert_jq "$label: token JSON" "$OUT" '. == {access_token:"token-1",expires_at:4600}'
+    assert_jq "$label: token JSON" "$OUT" '. == {access_token:"token-1",expires_at:4600,scope:"read write"}'
     assert_not "$label: no GraphQL call" test -s "$LOG/auth"
     assert_not "$label: cache directory absent" test -e "$TOKEN_DIR"
     after=$(find "$PROJECT" -type f | sort)
@@ -461,6 +469,42 @@ for row in 'mint-host|app/id|app&secret' 'mint-host-reference|op://selected/app/
         assert_contains 'mint-host-reference: scope matches the resolved client ID' "$config" \
             "grant_type=client_credentials&scope=$assignable_scope&client_id=resolved%2Fid&client_secret=resolved%26secret"
     fi
+done
+
+# Even an opted-in delegation app requests only the two named scopes in this mode.
+# The fixture grants a different scope so a publisher can detect the mismatch.
+mint_pair=(LINEAR_CLIENT_ID=app/id LINEAR_CLIENT_SECRET='app&secret')
+for row in 'modern|"read comments:create write"' 'legacy|["read","comments:create","write"]'; do
+    IFS='|' read -r label grant <<<"$row"
+    : >"$LOG/config"
+    journal="$LOG/mint-journal-$label"
+    run_oauth_request request ACTION=mint-read-and-comment "${mint_pair[@]}" \
+        LINEAR_APP_ASSIGNABLE_CLIENT_ID=app/id LINEAR_JOURNAL_DIR="$journal" MODE=token-response \
+        TOKEN_RESPONSE="{\"access_token\":\"issued-token\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":$grant}"
+    assert_eq "$label read-and-comment mint succeeds" "$RC" 0
+    assert_eq "$label read-and-comment mint sends exactly the two requested scopes" "$(mint_payloads)" \
+        'grant_type=client_credentials&scope=read%2Ccomments%3Acreate&client_id=app%2Fid&client_secret=app%26secret'
+    assert_jq "$label read-and-comment mint reports the full normalized grant" "$OUT" \
+        '. == {access_token:"issued-token",expires_at:4600,scope:"read comments:create write"}'
+    assert_not "$label read-and-comment mint leaves the cache absent" test -e "$TOKEN_DIR"
+    attempt="$journal/attempts.jsonl"
+    # SHA-256 of the fixture pair and read,comments:create, truncated to 12 hex digits.
+    assert_jq "$label journal binds the attempt to the requested scope" "$(cat "$attempt")" \
+        '.transport == "mint" and .credential == {kind:"app",binding:"d20186359158"}'
+    assert_file_lacks "$label journal omits the minted token" "$attempt" 'issued-token'
+    assert_file_lacks "$label journal omits the client secret" "$attempt" 'app&secret'
+done
+
+for row in 'auth-mint|absent|' 'request|absent|' 'request|empty-array|,"scope":[]' \
+    'request|blank-entry|,"scope":["read"," "]' 'request|joined-entry|,"scope":["read write"]' \
+    'request|nonstring-entry|,"scope":["read",42]'; do
+    IFS='|' read -r mint_command label scope_field <<<"$row"
+    run_oauth_request "$mint_command" ACTION=mint-read-and-comment "${mint_pair[@]}" MODE=token-response \
+        TOKEN_RESPONSE="{\"access_token\":\"unverified\",\"token_type\":\"Bearer\",\"expires_in\":3600$scope_field}"
+    assert_eq "$mint_command $label grant refuses" "$RC" 1
+    assert_jq "$mint_command $label grant returns the scope error" "$(cat "$LOG/error")" \
+        '.error == "linear-auth: token=missing-scope"'
+    assert_eq "$mint_command $label grant prints no token" "$OUT" ''
 done
 
 for row in 'mint-missing||' 'mint-missing-secret|app/id|' 'mint-missing-id||app&secret'; do

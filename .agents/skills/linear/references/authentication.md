@@ -17,10 +17,18 @@ Read when selecting, checking or renewing the credential a Linear command uses, 
 - HTTP 401 reports that the token is expired or revoked.
 - A configured client pair does not provide a fallback.
 
+## Explicit mint
+
+- Run `linear.sh auth-mint` from a checkout with the client pair to request the default scope.
+- Use `linear.sh auth-mint --read-and-comment` with a dedicated application that always requests exactly `read,comments:create`. Changing the scope set replaces the app's existing workspace credentials. See [when credentials become invalid](https://linear.app/developers/oauth-2-0-authentication#when-credentials-become-invalid).
+- Both modes print JSON with `access_token`, `expires_at` in epoch seconds, and `scope`. The command returns the grant as a space-separated string, including when an older app receives an array. Compare the grant with the scopes you intend to publish. See [client credentials tokens](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens).
+- The command never stores the minted token. Opt-in [request journaling](request-journal.md) and rate-limit holds still apply.
+- A reply without a usable grant fails with `linear-auth: token=missing-scope`.
+
 ## Delegation scope
 
 - Set `LINEAR_APP_ASSIGNABLE_CLIENT_ID` to the delegation app's client ID alongside the pair in its private env file. Use the literal ID when `LINEAR_CLIENT_ID` is a 1Password reference.
-- A match with the resolved client ID adds only `app:assignable` for `auth-mint`, first use and renewal. An unset or different ID keeps the default scope set in `scripts/lib/auth.sh`. See [agent scopes](https://linear.app/developers/agents#actor-and-scopes).
+- A match with the resolved client ID adds `app:assignable` to the default scope for minting, first use and renewal. An unset or different ID keeps the default scope set in `scripts/lib/auth.sh`. See [agent scopes](https://linear.app/developers/agents#actor-and-scopes).
 - Coordinate every process that mints for the same app in the workspace before changing the scope set. Linear replaces the app's existing credentials in that workspace on the first mint with the new set. See [when credentials become invalid](https://linear.app/developers/oauth-2-0-authentication#when-credentials-become-invalid).
 - If a mint host publishes `LINEAR_APP_TOKEN`, distribute the new token after the change.
 - From the app's configured checkout, run `linear.sh users me` after minting or publishing the token. Check that the ID matches the intended workspace installation and that `app` and `assignable` are both `true`.
