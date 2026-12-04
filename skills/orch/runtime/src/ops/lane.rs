@@ -1775,10 +1775,8 @@ pub(super) fn launch_lane(
     // The admission judgement, under the same launch lock and before the
     // account's room and the cap, so one transition admits, joins or
     // refuses with one cause: a first launch is judged on its item, its
-    // brief and the range it names; a relaunch keeps the record's sets,
-    // judged when it was admitted, and meets the holders standing now with
-    // them, since a stopped record held nothing while another lane could
-    // take its path.
+    // brief and the range it names; a relaunch keeps the record's touched
+    // set, adds any requested append-only scope and checks current holders.
     let candidate = Admission {
         item: &r.item,
         tracker: r.tracker.as_deref(),
@@ -1794,7 +1792,7 @@ pub(super) fn launch_lane(
         alert_verdicts: &[],
         triage_decisions: None,
     };
-    let (mut judged, checkout_common) = match admission::judge_launch(
+    let (mut judged, checkout_common, relaunch_scope) = match admission::judge_launch(
         path,
         &lanes,
         &intents,
@@ -1809,9 +1807,12 @@ pub(super) fn launch_lane(
     )? {
         admission::LaunchJudgement::First(mut judged) => {
             let common = judged.checkout_common.take();
-            (Some(judged), common)
+            (Some(judged), common, None)
         }
-        admission::LaunchJudgement::Relaunch(common) => (None, common),
+        admission::LaunchJudgement::Relaunch {
+            checkout_common,
+            scope,
+        } => (None, checkout_common, scope),
         // A join opens no lane record, launch intent, slot or account.
         admission::LaunchJudgement::Join(join) => {
             let lane = admission::join(path, doc, &candidate, join, env, host)?;
@@ -1896,6 +1897,9 @@ pub(super) fn launch_lane(
             let lane = lane_doc_mut(path, doc, index)?;
             if relaunch.is_some() {
                 lanes[index].migrate_paths(lane)?;
+                if let Some(scope) = relaunch_scope {
+                    scope.record(lane, &lanes[index])?;
+                }
             }
             // A new phase takes its admission's checkout. A retained lane
             // at the same root keeps the anchor from before it ran.

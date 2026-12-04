@@ -74,8 +74,9 @@
 //! A fleet file in no checkout names no repository and binds every launch
 //! as its own. A relaunch is bound the same way, on its request's checkout
 //! and its effective tracker and repository (the request's, else the
-//! record's). Its touched set, scope and Ancestor gate stand from its first
-//! admission, and that set meets current holders ([`relaunch_held`]).
+//! record's). Its touched set and Ancestor gate stand from its first
+//! admission. Its recorded append-only scope can grow with the request
+//! when its touched set meets current holders ([`relaunch_held`]).
 //! A `github` item of another repository than the checkout's,
 //! or a `linear` item of another team than the fleet's `LINEAR_TEAM` on
 //! the fleet's own repository, refuses `item-foreign`, and a repository or
@@ -663,6 +664,16 @@ impl<'r> Admission<'r> {
             Launch::First(checkout) => Some(checkout),
             Launch::Relaunch(_) | Launch::Added | Launch::BeforeRelaunch => None,
         }
+    }
+
+    fn requested_scope(&self) -> Result<Vec<String>> {
+        LanePaths::read(self.in_scope, self.checkout(), PathInput::Request).map_err(|cause| {
+            Error::TouchedUnreadable {
+                item: self.item.to_owned(),
+                read: "in-scope",
+                cause,
+            }
+        })
     }
 }
 
@@ -2019,11 +2030,38 @@ fn bound(path: &Path, a: &Admission, checkout: &Path, host: &Host) -> Result<Opt
     bind(path, a, checkout, reads, host.accounts)
 }
 
-/// A relaunch's holders (the module's binding paragraph): the record's
-/// touched set and scope, kept from its admission, met against the lanes
-/// that hold paths now, with each holder's append-only scope. A stopped
-/// or parked record yields while it stands, so its relaunch must respect
-/// any hold another lane acquired in the meantime.
+/// A recovery close has only the standing scope to judge.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the recovery close and launch compare the fleet with the same holder judgement"
+)]
+pub(super) fn relaunch_held(
+    path: &Path,
+    lanes: &[Lane],
+    intents: &[Intent],
+    record: &Lane,
+    tracker: Option<&str>,
+    repo: Option<&str>,
+    heartbeat: Option<&HeartbeatReads>,
+    env: &Env,
+    host: &Host,
+) -> Result<()> {
+    judge_relaunch_holds(
+        path,
+        lanes,
+        intents,
+        record,
+        tracker,
+        repo,
+        record.in_scope.as_deref().unwrap_or_default(),
+        heartbeat,
+        env,
+        host,
+    )
+}
+
+/// A stopped or parked record yields while it stands, so its relaunch
+/// must respect any hold another lane acquired in the meantime.
 /// `tracker` and `repo` are the relaunch's effective ones, the request's
 /// else the record's. A record no judgement wrote, a surface lane's, holds
 /// no set: its item's Location paths are its set, read as a first launch
@@ -2033,15 +2071,16 @@ fn bound(path: &Path, a: &Admission, checkout: &Path, host: &Host) -> Result<Opt
 /// none is.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the relaunch's one holder judgement: the fleet as the transition read it, the record and its effective tracker and repository, and the host"
+    reason = "the relaunch's one holder judgement uses the locked fleet, effective tracker, repository and scope, and the host"
 )]
-pub(super) fn relaunch_held(
+fn judge_relaunch_holds(
     path: &Path,
     lanes: &[Lane],
     intents: &[Intent],
     record: &Lane,
     tracker: Option<&str>,
     repo: Option<&str>,
+    in_scope: &[String],
     heartbeat: Option<&HeartbeatReads>,
     env: &Env,
     host: &Host,
@@ -2093,7 +2132,7 @@ pub(super) fn relaunch_held(
         brief_file: None,
         repo_dir: None,
         scope_range: None,
-        in_scope: record.in_scope.as_deref().unwrap_or_default(),
+        in_scope,
         paths: paths.include,
         launch: Launch::Relaunch(paths),
         read_only: record.read_only,
@@ -2276,8 +2315,7 @@ pub(super) fn judge(
         checkout_paths
     };
     let in_scope = if matches!(a.launch, Launch::First(_)) {
-        LanePaths::read(a.in_scope, a.checkout(), PathInput::Request)
-            .map_err(|cause| unreadable("in-scope", cause))?
+        a.requested_scope()?
     } else {
         a.in_scope.to_vec()
     };
@@ -2850,8 +2888,25 @@ pub(super) struct CheckedJoin<'a> {
 
 pub(super) enum LaunchJudgement<'a> {
     First(Judged),
-    Relaunch(Option<PathBuf>),
+    Relaunch {
+        checkout_common: Option<PathBuf>,
+        scope: Option<RelaunchScope>,
+    },
     Join(CheckedJoin<'a>),
+}
+
+pub(super) struct RelaunchScope {
+    requested: Vec<String>,
+    effective: Vec<String>,
+}
+
+impl RelaunchScope {
+    pub(super) fn record(self, doc: &mut Document, lane: &Lane) -> Result<()> {
+        record::set(doc, "in_scope", serde_json::to_value(self.effective)?);
+        let mut shared = lane.shared_paths().clone();
+        shared.in_scope = shared_carrier_scope(lane, &self.requested);
+        Lane::write_shared_paths(doc, &shared)
+    }
 }
 
 /// The launch admission used by the overseer's queue read and the locked
@@ -2900,18 +2955,33 @@ pub(super) fn judge_launch<'a>(
                 }
             }
         }
-        relaunch_held(
+        let standing = record.in_scope.as_deref().unwrap_or_default();
+        let scope = if a.in_scope.is_empty() {
+            None
+        } else {
+            let requested = a.requested_scope()?;
+            let effective = union(standing, &requested);
+            Some(RelaunchScope {
+                requested,
+                effective,
+            })
+        };
+        judge_relaunch_holds(
             path,
             lanes,
             intents,
             record,
             tracker,
             repo,
+            scope.as_ref().map_or(standing, |scope| &scope.effective),
             a.heartbeat,
             env,
             host,
         )?;
-        return Ok(LaunchJudgement::Relaunch(common));
+        return Ok(LaunchJudgement::Relaunch {
+            checkout_common: common,
+            scope,
+        });
     }
     let judged = judge(path, lanes, intents, a, env, host)?;
     match judged.join.as_ref().map(|join| join.holder) {
@@ -4299,6 +4369,21 @@ fn recorded_paths(path: &Path, doc: &Document, index: usize) -> Result<PathsAdmi
     })
 }
 
+// An explicit grant to the carrier outlasts unjoin of a row also holding it.
+fn shared_carrier_scope(lane: &Lane, requested: &[String]) -> Vec<String> {
+    LanePaths::combine(
+        lane.shared_paths()
+            .in_scope
+            .iter()
+            .chain(requested.iter().filter(|entry| {
+                lane.carried
+                    .iter()
+                    .any(|row| LanePaths::contains(&row.in_scope, entry))
+            }))
+            .cloned(),
+    )
+}
+
 /// The `admit-paths` transition runs under the launch lock. A narrowing
 /// releases paths. A stopped or parked lane that yields can record
 /// additions before its relaunch judges them against the current holders.
@@ -4445,18 +4530,7 @@ pub(super) fn admit_paths(
                 .cloned(),
         ),
     );
-    shared.in_scope = LanePaths::combine(
-        shared.in_scope.into_iter().chain(
-            requested_scope
-                .iter()
-                .filter(|entry| {
-                    carried
-                        .iter()
-                        .any(|row| LanePaths::contains(&row.in_scope, entry))
-                })
-                .cloned(),
-        ),
-    );
+    shared.in_scope = shared_carrier_scope(standing, &requested_scope);
     shared.checkout = LanePaths::combine(
         shared.checkout.into_iter().chain(
             added_checkout
@@ -5507,7 +5581,7 @@ esac
                 &host,
             )
             .unwrap_or_else(|err| panic!("{tracker} relaunch: {err:?}"));
-            assert!(matches!(judged, LaunchJudgement::Relaunch(_)));
+            assert!(matches!(judged, LaunchJudgement::Relaunch { .. }));
             assert_eq!(tracker_reads.get(), expected_reads, "{tracker} relaunch");
         }
     }
@@ -7089,12 +7163,15 @@ esac
         use agent_runtime::protocol::Outcome;
         use std::cell::Cell;
 
+        const FILE: &str = "docs/log.md";
+        const EXISTING_SCOPE: &str = "docs/notes.md";
         let writer = "KEN-W";
         let peer = "KEN-P";
         for (first, appender, close_reason) in [
-            (writer, peer, "keep-sandbox"),
-            (writer, peer, "restart-recovery"),
-            (peer, writer, "keep-sandbox"),
+            (writer, Some(peer), "keep-sandbox"),
+            (writer, Some(peer), "restart-recovery"),
+            (peer, Some(writer), "keep-sandbox"),
+            (writer, None, "keep-sandbox"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
@@ -7123,23 +7200,25 @@ esac
                 nonce.set(stamp.nonce + 1);
                 apply_on(&path, request, &stamp, LOCK, &host)
             };
-            let launch = |item, append| {
+            let initial_scope = |item| match appender {
+                Some(appender) if appender == item => vec![FILE.to_owned()],
+                None if item == writer => vec![EXISTING_SCOPE.to_owned()],
+                _ => Vec::new(),
+            };
+            let launch = |item, append, in_scope| {
                 Request::LaunchLane(Box::new(LaunchLane {
                     brief_file: Some(if append {
                         append_brief.clone()
                     } else {
                         brief.clone()
                     }),
-                    in_scope: if append {
-                        vec!["docs/log.md".into()]
-                    } else {
-                        Vec::new()
-                    },
+                    in_scope,
                     ..launch_fields(item)
                 }))
             };
             let confirm = |id: &str, item| {
                 let (pane, pid) = if item == writer {
+                    writer_live.set(true);
                     ("%11", 6001)
                 } else {
                     ("%12", 6000)
@@ -7152,7 +7231,9 @@ esac
                 apply(&Request::RecordOutcome(confirmation)).unwrap();
             };
             let start = |item| {
-                let id = intent_id(&apply(&launch(item, appender == item)).unwrap());
+                let id = intent_id(
+                    &apply(&launch(item, appender == Some(item), initial_scope(item))).unwrap(),
+                );
                 confirm(&id, item);
             };
             let stop = || {
@@ -7169,33 +7250,88 @@ esac
                 assert_eq!(lane_doc(&path, writer)["status"], "stopped");
             };
             start(first);
+            // An exclusive holder can take the path while the writer yields.
+            if appender.is_none() {
+                stop();
+            }
             start(if first == writer { peer } else { writer });
 
             let peer_record = lane_doc(&path, peer);
-            let scopes = |append| {
-                if append {
-                    json!(["docs/log.md"])
-                } else {
-                    json!([])
-                }
-            };
             assert_eq!(peer_record["status"], "running");
-            assert_eq!(peer_record["touched"], json!(["docs/log.md"]));
-            assert_eq!(peer_record["in_scope"], scopes(appender == peer));
+            assert_eq!(peer_record["touched"], json!([FILE]));
+            assert_eq!(peer_record["in_scope"], json!(initial_scope(peer)));
             assert_eq!(
                 lane_doc(&path, writer)["in_scope"],
-                scopes(appender == writer)
+                json!(initial_scope(writer))
             );
 
-            stop();
-            apply(&launch(writer, false))
+            let without_scope = launch(writer, false, Vec::new());
+            let expected_scope = if appender.is_none() {
+                let before = object(&path);
+                let refused = apply(&without_scope).unwrap_err();
+                assert!(matches!(refused, Error::LaunchOverlap { file, holder, .. }
+                    if file == FILE && holder == peer));
+                assert_eq!(object(&path), before);
+
+                let requested = launch(writer, true, vec!["./docs//log.md".into()]);
+                let launched = apply(&requested)
+                    .unwrap_or_else(|err| panic!("explicit scope refused {}: {err}", err.key()));
+                let expected = json!([FILE, EXISTING_SCOPE]);
+                let resumed = lane_doc(&path, writer);
+                assert_eq!(resumed["status"], "preparing");
+                assert_eq!(resumed["touched"], json!([FILE]));
+                assert_eq!(resumed["in_scope"], expected);
+                assert_eq!(lane_doc(&path, peer), peer_record);
+                confirm(&intent_id(&launched), writer);
+                stop();
+                expected
+            } else {
+                stop();
+                json!(initial_scope(writer))
+            };
+
+            apply(&without_scope)
                 .unwrap_or_else(|err| panic!("relaunch refused {}: {err}", err.key()));
             let resumed = lane_doc(&path, writer);
             assert_eq!(resumed["status"], "preparing");
-            assert_eq!(resumed["touched"], json!(["docs/log.md"]));
-            assert_eq!(resumed["in_scope"], scopes(appender == writer));
+            assert_eq!(resumed["touched"], json!([FILE]));
+            assert_eq!(resumed["in_scope"], expected_scope);
             assert_eq!(lane_doc(&path, peer), peer_record);
         }
+    }
+
+    #[test]
+    fn an_explicit_relaunch_scope_is_owned_by_the_carrier_too() {
+        use super::super::{LaunchLane, Request};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let file = "docs/log.md";
+        let mut carrier = delegating_holder("stopped", vec![file]);
+        carrier.tracker = None;
+        carrier.in_scope = Some(vec![file.into()]);
+        carrier.carried.push(Carried {
+            item: "KEN-L".into(),
+            tracker: Some("linear".into()),
+            repo: None,
+            at: env().iso(),
+            paths: Some(vec![file.into()]),
+            checkout_paths: None,
+            exclusions: Vec::new(),
+            in_scope: vec![file.into()],
+        });
+        let mut doc = object(&path);
+        doc["lanes"] = json!([carrier]);
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let request = Request::LaunchLane(Box::new(LaunchLane {
+            in_scope: vec![file.into()],
+            ..launch_fields("KEN-H")
+        }));
+        run(&path, &request).unwrap();
+        let resumed = lane(&path, "KEN-H");
+        assert_eq!(resumed.shared_paths().in_scope, [file]);
+        assert_eq!(resumed.carried[0].in_scope, [file]);
     }
 
     #[test]
