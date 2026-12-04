@@ -274,9 +274,11 @@ pub(super) fn close(item: &str) -> Request {
 
 pub(super) fn identity(pane: &str, pid: u64) -> LaunchIdentity {
     LaunchIdentity {
-        pane: Some(pane.into()),
-        server: Some(41020),
-        server_start: None,
+        host: agent_runtime::intent::TerminalHost::Tmux(agent_runtime::intent::TmuxLaunch {
+            pane: Some(pane.into()),
+            server: Some(41020),
+            server_start: None,
+        }),
         pid: Some(pid),
         start: Some(format!("ticks:{pid}")),
     }
@@ -326,6 +328,7 @@ pub(super) fn successor() -> Pending {
 /// is a number.
 pub(super) fn expected() -> OverseerExpected {
     OverseerExpected {
+        herdr: Value::Null,
         server: json!("41020"),
         server_start: json!(1769590000),
         pane: json!("%7"),

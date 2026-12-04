@@ -20,6 +20,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use agent_runtime::controller::model::{self as rule, Check, Place};
+use agent_runtime::controller::views::RecordHost;
 use agent_runtime::controller::{self, MEMBER};
 use agent_runtime::harness::{self, ModelWord, claude_model_id};
 use agent_runtime::host;
@@ -61,7 +62,7 @@ const ACCOUNT_CEILING: Duration = Duration::from_secs(20);
 /// the fleet record binds this session as.
 enum Seat {
     Lane(String),
-    Controller,
+    Controller(String),
 }
 
 /// How a lane's recorded launch stands to the session that switched: the
@@ -101,7 +102,14 @@ pub(super) fn switch(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payloa
             }
             Seat::Lane(item.clone())
         }
-        (None, Kind::Overseer, Binding::Bound(_)) => Seat::Controller,
+        (None, Kind::Overseer, Binding::Bound(_)) => {
+            let predecessor = match (&role.herdr, &role.key) {
+                (Some(binding), _) => RecordHost::Herdr(binding.clone()).predecessor_name(),
+                (None, Some(key)) => key.pane.clone(),
+                (None, None) => return Ok(()),
+            };
+            Seat::Controller(predecessor)
+        }
         (None, _, _) => return Ok(()),
     };
     let settings = match marks::marks_settings(turn, &lane.root, vars.private_env) {
@@ -116,7 +124,7 @@ pub(super) fn switch(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payloa
     };
     let item = match &seat {
         Seat::Lane(item) => item.clone(),
-        Seat::Controller => FLEET_ITEM.to_owned(),
+        Seat::Controller(_) => FLEET_ITEM.to_owned(),
     };
     let judged = Switch {
         settings,
@@ -632,7 +640,7 @@ impl Switch<'_> {
                             .cloned();
                         (entry, Place::Lane(item.clone()))
                     }
-                    Seat::Controller => (
+                    Seat::Controller(_) => (
                         doc.get(MEMBER).filter(|m| m.is_object()).cloned(),
                         Place::Controller,
                     ),
@@ -724,12 +732,11 @@ impl Switch<'_> {
         if let Some(cause) = cause {
             return Err(handed(turn, &Said::ModelUnavailable(cause), ""));
         }
-        match place {
-            Place::Controller => self.recover(turn, payload, &entry, &check, &env),
-            Place::Lane(_) => self.recover_lane(turn, lane, payload, &record, &check, &env),
-            Place::Item => match hosting {
+        match seat {
+            Seat::Controller(predecessor) => self.recover(turn, payload, predecessor, &check, &env),
+            Seat::Lane(_) => match hosting {
                 Some(hosting) => self.recover_item(turn, lane, payload, hosting, &check, &env),
-                None => unreachable!("a check at the item place is a hosted switch's"),
+                None => self.recover_lane(turn, lane, payload, &record, &check, &env),
             },
         }
     }
@@ -976,25 +983,21 @@ impl Switch<'_> {
         &self,
         turn: &mut Turn,
         payload: &Payload,
-        entry: &Value,
+        predecessor: &str,
         check: &Check,
         env: &Env,
     ) -> Flow {
         let fleet = self.fleet();
+        let answer = match successor::recovery(&self.settings, &fleet, predecessor) {
+            Ok(answer) => answer,
+            Err(e) => return self.unavailable(turn, "recovery-unstarted", &e.to_string()),
+        };
         let started = controller::rewrite(&fleet, Locking::FLOCK, |doc| {
             rule::start_model_recovery(&fleet, doc, &Place::Controller, self.session)
         });
         if let Err(e) = started {
             return self.unavailable(turn, "recovery-unstarted", &e.to_string());
         }
-        let pane = entry
-            .get("pane")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let answer = match successor::recovery(&self.settings, &fleet, pane) {
-            Ok(answer) => answer,
-            Err(e) => return self.unavailable(turn, "recovery-unstarted", &e.to_string()),
-        };
         let Some(snapshot) = answer["successor"]["handoff"].as_str() else {
             let cause = "the successor names no handoff";
             return self.unavailable(turn, "recovery-unstarted", cause);

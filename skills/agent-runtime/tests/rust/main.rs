@@ -1201,10 +1201,15 @@ fn herdr_controller_adoption_checks_guard_label_identity_and_retries_after_inter
     ];
     let detail = || core.engine(&["get", "--json", &address]);
     let read_record = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
+    let initial = std::fs::read(&record).unwrap();
+    let wrong_entry = root.join("agent-terminal-shell");
+    write_executable(&wrong_entry, "#!/bin/sh\nexit 0\n");
+    let wrong_config = format!("shell = {}\n", serde_json::json!([wrong_entry]));
     for (config, key) in [
         (None, "hc-entry-missing"),
         (Some("shell = ["), "hc-entry-unreadable"),
         (Some("shell = ['/bin/sh']\n"), "hc-entry-ineligible"),
+        (Some(&wrong_config), "hc-entry-ineligible"),
     ] {
         if let Some(config) = config {
             core.config(config);
@@ -1212,9 +1217,32 @@ fn herdr_controller_adoption_checks_guard_label_identity_and_retries_after_inter
         let reply = core.cli(&adopt, &record);
         assert_eq!(reply["refusal"]["key"], key, "{reply}");
         assert!(detail()["labels"]["kendex.launch"].is_null());
-        assert!(read_record()["controller"].is_null());
+        assert_eq!(
+            reply["refusal"]["fields"],
+            serde_json::json!([["provisioning", "FLT-1889/BRAD-362"]]),
+            "{reply}"
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), initial);
     }
-    core.guard();
+    let recovered_input = root.join("recovered-input");
+    let recovery_witness = root.join("recovery-witness");
+    let fallback = root.join("fallback");
+    core.guard_with_recovery(&format!(
+        r#"
+detail=$(HC_SOCKET="$HC_TERMINAL_SOCKET" hc get --json "$HC_TERMINAL_ID") || exit 51
+if ! printf '%s' "$detail" | jq -e --argjson pid "$$" '.pid == $pid and .labels["kendex.launch"] == "1"' >/dev/null; then
+    : > {fallback}
+    exit 52
+fi
+printf 'adopted recovery guarded\n'
+printf '%s\n' "$$" >> {witness}
+IFS= read -r line && printf '%s\n' "$line" > {input}
+read -r _
+"#,
+        fallback = agent_runtime::launch::shell_quote(&fallback.display().to_string()),
+        witness = agent_runtime::launch::shell_quote(&recovery_witness.display().to_string()),
+        input = agent_runtime::launch::shell_quote(&recovered_input.display().to_string()),
+    ));
 
     // Interrupt the command after the real core makes the label visible,
     // before the adoption can read it back or write its journal binding.
@@ -1224,15 +1252,34 @@ fn herdr_controller_adoption_checks_guard_label_identity_and_retries_after_inter
         &relay.join("hc"),
         r#"#!/usr/bin/env python3
 import json, os, signal, subprocess, sys
+from pathlib import Path
+mode = os.environ["FIXTURE_MODE"]
 with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
     try:
+        labelled = False
         for line in sys.stdin.buffer:
             core.stdin.write(line)
             core.stdin.flush()
             reply = core.stdout.readline()
-            if json.loads(line)["method"] == "terminal.label" and "result" in json.loads(reply):
-                os.kill(os.getppid(), signal.SIGKILL)
-                break
+            method = json.loads(line)["method"]
+            response = json.loads(reply)
+            if "result" in response:
+                if mode == "unreadable" and method == "terminal.get":
+                    response["result"]["pid"] = None
+                    reply = (json.dumps(response) + "\n").encode()
+                if method == "terminal.label":
+                    if mode == "interrupt":
+                        os.kill(os.getppid(), signal.SIGKILL)
+                        break
+                    labelled = True
+                if labelled and method in ("terminal.label", "terminal.get"):
+                    live_label = response["result"]["labels"]["kendex.launch"]
+                    bound = json.loads(Path(os.environ["FIXTURE_RECORD"]).read_text()).get("controller")
+                    with Path(os.environ["FIXTURE_ORDER"]).open("a") as log:
+                        log.write(json.dumps([method, live_label, bound]) + "\n")
+                    if mode == "failed-readback" and method == "terminal.get":
+                        response["result"]["labels"].pop("kendex.launch")
+                        reply = (json.dumps(response) + "\n").encode()
             sys.stdout.buffer.write(reply)
             sys.stdout.buffer.flush()
     finally:
@@ -1241,10 +1288,25 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
     );
     let relay_path =
         std::env::join_paths(std::iter::once(relay).chain(std::env::split_paths(&path))).unwrap();
-    let interrupted = core
-        .command(binary())
-        .env("PATH", relay_path)
-        .env("FIXTURE_HC", hc)
+    let order = root.join("adoption-order.jsonl");
+    let adoption_command = |mode| {
+        let mut command = core.command(binary());
+        command
+            .env("PATH", &relay_path)
+            .env("FIXTURE_HC", &hc)
+            .env("FIXTURE_MODE", mode)
+            .env("FIXTURE_ORDER", &order)
+            .env("FIXTURE_RECORD", &record);
+        command
+    };
+    let unreadable = standalone_reply(&mut adoption_command("unreadable"), &adopt, &record);
+    assert_eq!(
+        unreadable["refusal"]["key"], "hc-program-mismatch",
+        "{unreadable}"
+    );
+    assert!(detail()["labels"]["kendex.launch"].is_null());
+    assert_eq!(std::fs::read(&record).unwrap(), initial);
+    let interrupted = adoption_command("interrupt")
         .args(adopt)
         .arg("--record")
         .arg(&record)
@@ -1260,7 +1322,27 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
     assert_eq!(detail()["labels"]["kendex.launch"], "1");
     assert!(read_record()["controller"].is_null());
 
-    let adopted = core.cli(&adopt, &record);
+    let expected_order =
+        serde_json::json!([["terminal.label", "1", null], ["terminal.get", "1", null],]);
+    let read_order = || {
+        Value::Array(
+            std::fs::read_to_string(&order)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+        )
+    };
+    let failed = standalone_reply(&mut adoption_command("failed-readback"), &adopt, &record);
+    assert_eq!(
+        failed["refusal"]["key"], "hc-adoption-label-missing",
+        "{failed}"
+    );
+    assert_eq!(read_order(), expected_order);
+    assert_eq!(std::fs::read(&record).unwrap(), initial);
+    std::fs::write(&order, "").unwrap();
+    let adopted = standalone_reply(&mut adoption_command("observe"), &adopt, &record);
+    assert_eq!(read_order(), expected_order);
     assert_eq!(adopted["result"]["generation"], 1, "{adopted}");
     assert_eq!(
         read_record()["controller"]["cwd"],
@@ -1269,12 +1351,46 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
     let binding = read_record()["controller"]["herdr"].clone();
     assert_eq!(binding["terminal"]["address"], address);
     assert_eq!(binding["original"]["pid"], detail()["pid"]);
+    let contender = core.engine(&[
+        "run",
+        "--json",
+        "--bg",
+        "--cwd",
+        root.to_str().unwrap(),
+        "--",
+        program.to_str().unwrap(),
+        "--session-id",
+        "contender",
+    ]);
+    let contender = contender["address"].as_str().unwrap();
+    standalone_wait("the contender has a live harness", || {
+        home.join("projects")
+            .join(agent_runtime::session::claude_slug(root))
+            .join("contender.jsonl")
+            .is_file()
+            .then_some(())
+    });
+    let mut competing = adopt;
+    competing[3] = contender;
+    competing[9] = "contender";
+    let before_contender = std::fs::read(&record).unwrap();
+    let predecessor = core.cli(&competing, &record);
+    assert_eq!(
+        predecessor["refusal"]["key"], "overseer-live",
+        "{predecessor}"
+    );
+    assert_eq!(std::fs::read(&record).unwrap(), before_contender);
+    let contender = core.engine(&["get", "--json", contender]);
+    assert!(
+        contender["labels"]["kendex.launch"].is_null(),
+        "{contender}"
+    );
+
     let status = core.cli(&["controller", "status"], &record);
     assert_eq!(status["result"]["live"], true, "{status}");
 
-    let deliver = |core: &PrivateHerdr, text| {
-        let output = core
-            .command(binary())
+    let deliver_from = |command: &mut Command, text| {
+        let output = command
             .args([
                 "deliver",
                 "--controller-generation",
@@ -1291,6 +1407,7 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
         serde_json::from_slice::<Value>(&output.stdout)
             .unwrap_or_else(|error| panic!("{error}: {}", isolation::stderr(&output)))
     };
+    let deliver = |core: &PrivateHerdr, text| deliver_from(&mut core.command(binary()), text);
     let delivered = deliver(&core, "guarded adoption turn");
     assert_eq!(delivered["result"]["delivery"], "confirmed", "{delivered}");
 
@@ -1337,15 +1454,51 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
     let retry = core.cli(&adopt, &record);
     assert_eq!(retry["result"]["generation"], 1, "{retry}");
     assert_eq!(retry["result"]["healed"], true, "{retry}");
-    core.engine(&["send", "--json", &address, "fixture-terminate"]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-    while detail()["pid"] == binding["original"]["pid"] || detail()["pid"].is_null() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the fixture did not recover"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let loss_relay = HerdrRelay::new(root).unwrap();
+    let wait_for_recovery = |previous: &Value| {
+        standalone_wait(
+            "the configured entry recovered the adopted terminal",
+            || {
+                let current = detail();
+                (!current["pid"].is_null() && &current["pid"] != previous).then_some(current)
+            },
+        )
+    };
+    let original = serde_json::from_value(binding["original"].clone()).unwrap();
+    let pending = std::thread::scope(|scope| {
+        let delivery = scope.spawn(|| {
+            deliver_from(
+                &mut loss_relay.command(&core, "foreground"),
+                "pending sentinel",
+            )
+        });
+        let held = loss_relay.paused_reply();
+        assert_eq!(held["result"]["pid"], binding["original"]["pid"]);
+        core.engine(&["send", "--json", &address, "fixture-terminate"]);
+        wait_for_recovery(&binding["original"]["pid"]);
+        loss_relay.release();
+        delivery.join().unwrap()
+    });
+    assert_eq!(pending["refusal"]["key"], "paste-unsent", "{pending}");
+    assert_eq!(
+        pending["refusal"]["fields"],
+        serde_json::json!([["cause", "hc-program-mismatch"]]),
+        "{pending}"
+    );
+    assert!(
+        !loss_relay.sent.exists(),
+        "pending delivery reached terminal.send"
+    );
+    assert!(matches!(
+        agent_runtime::process::still_runs(&original),
+        agent_runtime::reading::Reading::Gone
+    ));
+    standalone_wait("recovery reads the adopted label", || {
+        core.engine(&["read", "--json", &address])["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("adopted recovery guarded"))
+            .then_some(())
+    });
     let refused = deliver(&core, "replacement sentinel");
     assert_eq!(
         refused["refusal"]["key"], "hc-program-mismatch",
@@ -1353,6 +1506,42 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
     );
     assert_eq!(read_record()["controller"]["herdr"], binding);
     let replacement = detail();
+    let replacement_pid = u32::try_from(replacement["pid"].as_u64().unwrap()).unwrap();
+    let agent_runtime::reading::Reading::Live(recovered) =
+        agent_runtime::process::identity(replacement_pid)
+    else {
+        panic!("the private core's recovered guard was not live");
+    };
+    kill_herdr_fixture_process(
+        &core,
+        &serde_json::json!({"terminal": binding["terminal"], "original": recovered}),
+        true,
+    );
+    standalone_wait("the private core observed holder loss", || {
+        (detail()["reason"] == "holder_lost").then_some(())
+    });
+    let before_restart = deliver(&core, "holder-loss sentinel");
+    assert_eq!(
+        before_restart["refusal"]["key"], "hc-program-mismatch",
+        "{before_restart}"
+    );
+    // The v0.1.21 holder-loss row is re-opened by the supported core restart.
+    core.engine(&["server", "restart", "--json"]);
+    let recovered = wait_for_recovery(&replacement["pid"]);
+    assert_eq!(recovered["labels"]["kendex.launch"], "1");
+    assert_eq!(
+        recovered["argv"],
+        serde_json::json!([root.join(".local/bin/agent-terminal-shell")])
+    );
+    let recovered_pid = recovered["pid"].as_u64().unwrap().to_string();
+    standalone_wait("the restarted guard writes its own live PID", || {
+        let rows = std::fs::read_to_string(&recovery_witness).ok()?;
+        (rows.lines().last() == Some(recovered_pid.as_str())).then_some(())
+    });
+    assert_eq!(read_record()["controller"]["herdr"], binding);
+    assert!(!recovered_input.exists());
+    assert!(!fallback.exists());
+
     let mail = root.join("mail");
     write_executable(
         &mail,
@@ -1386,7 +1575,8 @@ exit 0
         assert!(std::time::Instant::now() < deadline, "{intent}");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert_eq!(detail()["pid"], replacement["pid"]);
+    assert_eq!(detail()["pid"], recovered["pid"]);
+
     let transcript = std::fs::read_to_string(&transcript).unwrap();
     assert!(!transcript.contains("sentinel"), "{transcript}");
 }
@@ -1497,6 +1687,17 @@ exit 0
         root.to_str().unwrap(),
     ];
     let second = PrivateHerdr::start();
+    second.guard();
+    let decoy_input = second.root.path().join("decoy-input");
+    let decoy = second.root.path().join("decoy");
+    write_executable(
+        &decoy,
+        r#"#!/bin/sh
+printf '❯ \n  ? for shortcuts\n'
+IFS= read -r line && printf '%s\n' "$line" > "$HOME/decoy-input"
+read -r _
+"#,
+    );
     let other = second.engine(&[
         "run",
         "--json",
@@ -1504,61 +1705,43 @@ exit 0
         "--label",
         "kendex.launch=1",
         "--",
-        "/bin/sleep",
-        "60",
+        decoy.to_str().unwrap(),
     ]);
     assert_eq!(other["address"], address);
     wait(&|| second.engine(&["get", "--json", address])["pid"].is_number());
     let other = second.engine(&["get", "--json", address]);
-    let wait_for_job = |cause| {
-        wait(&|| {
-            let intent = &read()["intents"][0];
-            assert!(
-                foreground_alive(),
-                "the stop signalled a foreground refused for {cause}: {intent}"
-            );
-            intent["observation"]["cause"] == cause
-                && serde_json::from_value(intent["owner"].clone()).is_ok_and(|owner| {
-                    matches!(
-                        agent_runtime::process::still_runs(&owner),
-                        agent_runtime::reading::Reading::Gone
-                    )
-                })
-        })
+    let decoy_core = second.engine(&["server", "status", "--json"])["core"]["id"].clone();
+    let recorded_core = &binding["terminal"]["core"]["id"];
+    assert_ne!(*recorded_core, decoy_core);
+    let decoy_identity = agent_runtime::process::identity(other["pid"].as_u64().unwrap() as u32);
+    let check_decoy = || {
+        let current = second.engine(&["get", "--json", address]);
+        for field in ["pid", "labels", "turn"] {
+            assert_eq!(current[field], other[field], "{current}");
+        }
+        assert_eq!(
+            agent_runtime::process::identity(other["pid"].as_u64().unwrap() as u32),
+            decoy_identity
+        );
+        assert!(!decoy_input.exists());
     };
-    let wrong_stop = second.cli(&stop, &record);
-    assert_eq!(wrong_stop["ok"], true, "{wrong_stop}");
-    wait_for_job("hc-core-mismatch");
-    assert_ne!(read()["intents"][0]["obligations"]["signalled"], true);
-    assert!(foreground_alive());
-    assert_eq!(
-        second.engine(&["get", "--json", address])["pid"],
-        other["pid"]
-    );
-    core.engine(&["label", "--json", address, "kendex.launch="]);
-    let started = core.cli(&stop, &record);
-    assert_eq!(started["ok"], true, "{started}");
-    wait_for_job("hc-adoption-label-missing");
-    assert_ne!(read()["intents"][0]["obligations"]["signalled"], true);
-    assert!(read()["controller"]["off"].is_null());
-    assert!(foreground_alive());
-    core.engine(&["label", "--json", address, "kendex.launch=1"]);
-
-    // Interrupt the real job only after its exact process stop is durable,
-    // just as it starts to read the terminal's separate disposition.
     let relay = root.join("stop-relay");
     std::fs::create_dir(&relay).unwrap();
     write_executable(
         &relay.join("hc"),
         r#"#!/usr/bin/env python3
 import json, os, signal, subprocess, sys
+from pathlib import Path
 with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
     try:
         for line in sys.stdin.buffer:
             core.stdin.write(line)
             core.stdin.flush()
             reply = core.stdout.readline()
-            if json.loads(line)["method"] == "terminal.get":
+            request = json.loads(line)
+            with Path(os.environ["FIXTURE_TRACE"]).open("a") as trace:
+                trace.write(json.dumps([os.getpid(), request, json.loads(reply)]) + "\n")
+            if os.environ["FIXTURE_MODE"] == "interrupt" and request["method"] == "terminal.get":
                 with open(os.environ["FIXTURE_RECORD"]) as record:
                     intent = json.load(record)["intents"][0]
                 if any(row["obligation"]["kind"] == "process" for row in intent["obligations"]["discharged"]):
@@ -1575,12 +1758,81 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
     let relay_path =
         std::env::join_paths(std::iter::once(relay).chain(std::env::split_paths(&path))).unwrap();
     let interrupted = root.join("stop-interrupted");
-    let out = core
-        .command(binary())
-        .env("PATH", relay_path)
-        .env("FIXTURE_HC", hc)
-        .env("FIXTURE_RECORD", &record)
-        .env("FIXTURE_INTERRUPT", &interrupted)
+    let trace = root.join("rpc.jsonl");
+    let traced_command = |target: &PrivateHerdr, mode| {
+        let mut command = target.command(binary());
+        command
+            .env("PATH", &relay_path)
+            .env("FIXTURE_HC", &hc)
+            .env("FIXTURE_MODE", mode)
+            .env("FIXTURE_TRACE", &trace)
+            .env("FIXTURE_RECORD", &record)
+            .env("FIXTURE_INTERRUPT", &interrupted);
+        command
+    };
+    let deliver = [
+        "deliver",
+        "--controller-generation",
+        "1",
+        "--line",
+        "saved-core turn",
+        "--bound-secs",
+        "4",
+        "--controller-record",
+        record.to_str().unwrap(),
+    ];
+    let deliver_on = |target: &PrivateHerdr| {
+        let out = traced_command(target, "observe")
+            .args(deliver)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let wrong_delivery = deliver_on(&second);
+    assert_eq!(
+        wrong_delivery["refusal"]["key"], "hc-core-mismatch",
+        "{wrong_delivery}"
+    );
+    let delivered = deliver_on(&core);
+    assert_eq!(delivered["result"]["delivery"], "confirmed", "{delivered}");
+    assert!(
+        std::fs::read_to_string(&transcript)
+            .unwrap()
+            .contains("saved-core turn")
+    );
+    check_decoy();
+    let wait_for_job = |cause| {
+        wait(&|| {
+            let intent = &read()["intents"][0];
+            assert!(
+                foreground_alive(),
+                "the stop signalled a foreground refused for {cause}: {intent}"
+            );
+            intent["observation"]["cause"] == cause
+                && serde_json::from_value(intent["owner"].clone()).is_ok_and(|owner| {
+                    matches!(
+                        agent_runtime::process::still_runs(&owner),
+                        agent_runtime::reading::Reading::Gone
+                    )
+                })
+        })
+    };
+    let wrong_stop = standalone_reply(&mut traced_command(&second, "observe"), &stop, &record);
+    assert_eq!(wrong_stop["ok"], true, "{wrong_stop}");
+    wait_for_job("hc-core-mismatch");
+    assert_ne!(read()["intents"][0]["obligations"]["signalled"], true);
+    assert!(foreground_alive());
+    check_decoy();
+    core.engine(&["label", "--json", address, "kendex.launch="]);
+    let started = core.cli(&stop, &record);
+    assert_eq!(started["ok"], true, "{started}");
+    wait_for_job("hc-adoption-label-missing");
+    assert_ne!(read()["intents"][0]["obligations"]["signalled"], true);
+    assert!(read()["controller"]["off"].is_null());
+    assert!(foreground_alive());
+    core.engine(&["label", "--json", address, "kendex.launch=1"]);
+
+    let out = traced_command(&core, "interrupt")
         .args(stop)
         .arg("--record")
         .arg(&record)
@@ -1596,7 +1848,7 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
     );
     assert!(!foreground_alive());
 
-    let wrong_core = second.cli(&reconcile, &record);
+    let wrong_core = standalone_reply(&mut traced_command(&second, "observe"), &reconcile, &record);
     assert_eq!(wrong_core["ok"], true, "{wrong_core}");
     assert_eq!(
         read()["intents"][0]["observation"]["cause"],
@@ -1604,12 +1856,9 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
         "{wrong_core}"
     );
     assert!(read()["controller"]["off"].is_null());
-    assert_eq!(
-        second.engine(&["get", "--json", address])["pid"],
-        other["pid"]
-    );
+    check_decoy();
 
-    let recovered = core.cli(&reconcile, &record);
+    let recovered = standalone_reply(&mut traced_command(&core, "observe"), &reconcile, &record);
     assert_eq!(recovered["ok"], true, "{recovered}");
     let finished = read();
     assert_eq!(finished["intents"][0]["outcome"], "confirmed", "{finished}");
@@ -1621,10 +1870,37 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
         finished["controller"]["off"]["generation"],
         adopted["result"]["generation"]
     );
-    assert_eq!(
-        core.engine(&["get", "--json", address])["pid"],
-        detail["pid"]
-    );
+    let surviving = core.engine(&["get", "--json", address]);
+    assert_eq!(surviving["pid"], detail["pid"]);
+    assert_eq!(surviving["labels"]["kendex.launch"], "1");
+    check_decoy();
+
+    let mut connections = std::collections::HashMap::new();
+    let mut sent = false;
+    let mut read_terminal = false;
+    let mut refused_core = false;
+    for line in std::fs::read_to_string(&trace).unwrap().lines() {
+        let (relay_pid, request, response): (u32, Value, Value) =
+            serde_json::from_str(line).unwrap();
+        let method = request["method"].as_str().unwrap();
+        if method == "hello" {
+            let received = response["result"]["core"]["id"].clone();
+            assert!(
+                received == decoy_core || &received == recorded_core,
+                "{response}"
+            );
+            assert!(connections.insert(relay_pid, received.clone()).is_none());
+            refused_core |= received == decoy_core;
+        } else {
+            assert_eq!(connections.get(&relay_pid), Some(recorded_core));
+            if let Some(target) = request["params"].get("terminal") {
+                assert_eq!(target, address);
+            }
+            sent |= method == "terminal.send";
+            read_terminal |= method == "terminal.get";
+        }
+    }
+    assert!(sent && read_terminal && refused_core);
     let status = second.cli(&["controller", "status"], &record);
     assert_eq!(status["result"]["live"], false, "{status}");
 }
@@ -1724,6 +2000,10 @@ fn standalone_herdr_launch(
 /// captures in fixtures/load. Only Claude takes a fixed launch ID.
 #[test]
 #[cfg(unix)]
+#[allow(
+    clippy::print_stdout,
+    reason = "the required Linux and macOS CI steps read the matrix completion record"
+)]
 fn standalone_host_matrix_uses_each_harness_native_receipt() {
     use agent_runtime::{Harness, launch::shell_quote, session};
     use serde_json::json;
@@ -1731,21 +2011,27 @@ fn standalone_host_matrix_uses_each_harness_native_receipt() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().canonicalize().unwrap();
     let tmux = PrivatePane::start(&root);
-    let herdr = herdr_available().then(|| {
-        let core = PrivateHerdr::start();
-        core.guard();
-        core
-    });
+    let has_herdr = herdr_available();
+    assert!(
+        has_herdr || std::env::var_os("AGENT_RUNTIME_REQUIRE_HERDR").is_none(),
+        "hc must be available for the Herdr host matrix"
+    );
     for host in ["tmux", "herdr"] {
-        if host == "herdr" && herdr.is_none() {
+        if host == "herdr" && !has_herdr {
             continue;
         }
-        for (harness, capture) in [
-            (Harness::Claude, include_str!("fixtures/claude-idle.txt")),
-            (Harness::Codex, include_str!("fixtures/codex-idle.txt")),
-            (Harness::Copilot, include_str!("fixtures/copilot-idle.txt")),
-            (Harness::Pi, PI_IDLE),
-        ] {
+        for harness in Harness::ALL {
+            let herdr = (host == "herdr").then(|| {
+                let core = PrivateHerdr::start();
+                core.guard();
+                core
+            });
+            let capture = match harness {
+                Harness::Claude => include_str!("fixtures/claude-idle.txt"),
+                Harness::Codex => include_str!("fixtures/codex-idle.txt"),
+                Harness::Copilot => include_str!("fixtures/copilot-idle.txt"),
+                Harness::Pi => PI_IDLE,
+            };
             let name = harness.name();
             let cwd = root.join(format!("{host}-{name}"));
             let home = cwd.join("home");
@@ -1814,10 +2100,16 @@ fn standalone_host_matrix_uses_each_harness_native_receipt() {
             std::fs::write(&screen, footer).unwrap();
             let program = cwd.join(name);
             let pid_file = cwd.join("harness.pid");
+            let launch_env = cwd.join("launch-env");
+            let lifecycle = cwd.join("lifecycle");
+            let leave = cwd.join("normal-exit");
             write_executable(
                 &program,
                 format!(
-                    "#!/bin/bash\nmkdir -p {parent}\nprintf '%s\\n' {first} > {rows}\n{workspace}printf '%s\\n' \"$$\" > {pid}\ncat {screen}\nwhile IFS= read -r line; do\n  if [ \"$line\" = {text} ]; then printf '%s\\n' {turn} >> {rows}; fi\ndone\n",
+                    "#!/bin/bash\nmkdir -p {parent}\nprintf '%s\\n' \"${{CLAUDE_CODE_CHILD_SESSION-unset}}\" > {env}\nprintf '%s\\n' {first} > {rows}\n{workspace}printf '%s\\n' \"$$\" > {pid}\ncat {screen}\nif [ -f {lifecycle} ]; then\n  while [ ! -f {leave} ]; do sleep 0.02; done\n  exit 7\nfi\nwhile IFS= read -r line; do\n  if [ \"$line\" = {text} ]; then printf '%s\\n' {turn} >> {rows}; fi\ndone\n",
+                    env = shell_quote(&launch_env.display().to_string()),
+                    lifecycle = shell_quote(lifecycle.to_str().unwrap()),
+                    leave = shell_quote(leave.to_str().unwrap()),
                     parent = shell_quote(&rows.parent().unwrap().display().to_string()),
                     first = shell_quote(&first.to_string()),
                     rows = shell_quote(&rows.display().to_string()),
@@ -1830,8 +2122,10 @@ fn standalone_host_matrix_uses_each_harness_native_receipt() {
             let intent = standalone_intent(&cwd, harness, &home, &program, &id);
             let record = cwd.join("launch.json");
             let command = || {
-                if host == "herdr" {
-                    herdr.as_ref().unwrap().command(binary())
+                if let Some(core) = &herdr {
+                    let mut command = core.command(binary());
+                    command.env_remove("CLAUDE_CODE_CHILD_SESSION");
+                    command
                 } else {
                     let mut command = isolation::program(binary());
                     command.env("AGENT_RUNTIME_HOST", "tmux");
@@ -1900,6 +2194,34 @@ fn standalone_host_matrix_uses_each_harness_native_receipt() {
                 session::user_texts_after(harness, &file, 0).unwrap(),
                 [text]
             );
+            if let Some(core) = &herdr {
+                assert_eq!(
+                    std::fs::read_to_string(&launch_env).unwrap().trim(),
+                    "unset"
+                );
+                let unreadable = standalone_reply(
+                    command().env(
+                        "HC_SOCKET",
+                        core.socket().with_file_name("unavailable.sock"),
+                    ),
+                    &["inspect"],
+                    &record,
+                );
+                assert_eq!(
+                    unreadable["result"]["herdr_program"]["program"],
+                    "unreadable"
+                );
+                assert_eq!(unreadable["result"]["pane"]["reading"], "unreadable");
+                assert_eq!(
+                    unreadable["result"]["harness_process"],
+                    seen["harness_process"]
+                );
+                let unchanged = core.cli(&["inspect"], &record);
+                assert_eq!(
+                    unchanged["result"]["harness_process"],
+                    seen["harness_process"]
+                );
+            }
             let stopped = standalone_reply(&mut command(), &["stop"], &record);
             assert_eq!(
                 stopped["result"]["stop"]["outcome"], "stopped",
@@ -1913,8 +2235,855 @@ fn standalone_host_matrix_uses_each_harness_native_receipt() {
                 )
                 .then_some(())
             });
+            if let Some(core) = &herdr {
+                let inspected_stop = core.cli(&["inspect"], &record);
+                assert_eq!(
+                    inspected_stop["result"]["herdr_program"]["program"],
+                    "stopped"
+                );
+                assert_eq!(
+                    inspected_stop["result"]["harness_process"],
+                    seen["harness_process"]
+                );
+                std::fs::write(&lifecycle, "").unwrap();
+                for (case, expected, victim) in [
+                    ("normal-exit", "exited", None),
+                    ("signal-death", "lost", Some(false)),
+                    ("holder-loss", "lost", Some(true)),
+                ] {
+                    let record = cwd.join(format!("{case}.json"));
+                    let launched = standalone_reply(&mut command(), &launch, &record);
+                    assert_eq!(launched["ok"], true, "{name}/{case}: {launched}");
+                    let pane = &launched["result"]["pane"];
+                    let original = &pane["original"];
+                    let live = standalone_wait("the lifecycle fixture's harness is live", || {
+                        let reply = core.cli(&["inspect"], &record);
+                        (reply["result"]["herdr_program"]["program"] == "live"
+                            && reply["result"]["harness_process"] == *original)
+                            .then_some(reply)
+                    });
+                    match victim {
+                        Some(holder) => kill_herdr_fixture_process(core, pane, holder),
+                        None => std::fs::write(&leave, "").unwrap(),
+                    }
+                    let ended = standalone_wait(&format!("{name}/{case}: {expected}"), || {
+                        let reply = core.cli(&["inspect"], &record);
+                        (reply["result"]["herdr_program"]["program"] == expected).then_some(reply)
+                    });
+                    assert_eq!(ended["result"]["pane"]["reading"], "gone", "{ended}");
+                    assert_eq!(
+                        ended["result"]["harness_process"],
+                        live["result"]["harness_process"]
+                    );
+                    if victim.is_none() {
+                        assert_eq!(ended["result"]["herdr_program"]["code"], 7, "{ended}");
+                        std::fs::remove_file(&leave).unwrap();
+                    }
+                    if victim == Some(true) {
+                        let address = pane["terminal"]["address"].as_str().unwrap();
+                        let detail = core.engine(&["get", "--json", address]);
+                        assert_eq!(detail["reason"], "holder_lost", "{detail}");
+                        assert!(detail["pid"].is_null(), "{detail}");
+                    }
+                    let saved: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+                    assert_eq!(saved["pane"]["original"], *original);
+                }
+                println!(
+                    "herdr-matrix: harness={name} lifecycle=normal-exit,stop,holder-loss,signal-death,unreadable"
+                );
+            }
+            println!("herdr-matrix: host={host} harness={name} native-turn=confirmed stop=proved");
         }
     }
+    if has_herdr {
+        println!("herdr-matrix: complete");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mixed_controller_handover_waits_for_the_successors_native_answer() {
+    use agent_runtime::{launch::shell_quote, session};
+    use serde_json::{Value, json};
+
+    if !herdr_available() {
+        return;
+    }
+    let core = PrivateHerdr::start();
+    core.guard();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let tmux = PrivatePane::start(&root);
+    let record = agent_runtime::record::fleet_path(&root);
+    let mail = root.join("mail");
+    std::fs::write(&record, "{}\n").unwrap();
+    write_executable(&mail, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n");
+    let read =
+        || serde_json::from_str::<Value>(&std::fs::read_to_string(&record).unwrap()).unwrap();
+
+    for (index, (host, interruption)) in [
+        ("tmux", None),
+        ("hc", Some("refuse")),
+        ("hc", Some("drop")),
+        ("hc", Some("block")),
+        ("hc", None),
+        ("tmux", Some("before-retire")),
+        ("hc", None),
+        ("tmux", Some("retired")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cwd = root.join(format!("runner-{index}"));
+        let home = cwd.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        plant_login(&home);
+        let transcript = home.join("projects").join(session::claude_slug(&cwd));
+        let program = cwd.join("claude");
+        let screen = cwd.join("screen");
+        let saw_predecessor = cwd.join("predecessor-live-at-answer");
+        let brief = cwd.join("brief.md");
+        let line = format!("start runner {index}");
+        std::fs::write(&brief, format!("{line}\n")).unwrap();
+        let fixture = include_str!("fixtures/claude-idle.txt");
+        std::fs::write(
+            &screen,
+            fixture
+                .lines()
+                .rev()
+                .take(5)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|line| line.trim_end_matches(' '))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let old = read()["controller"].clone();
+        let generation = old["generation"].as_u64().unwrap_or(0);
+        let prior: Option<agent_runtime::process::Identity> =
+            old["harness_pid"].as_u64().map(|pid| {
+                serde_json::from_value(json!({"pid":pid, "start":old["harness_start"]})).unwrap()
+            });
+        let before_turn = prior.as_ref().map_or_else(String::new, |identity| {
+            format!(
+                "{} process identity {} > {}",
+                shell_quote(&binary().display().to_string()),
+                identity.pid,
+                shell_quote(&saw_predecessor.display().to_string())
+            )
+        });
+        let json_cwd = shell_quote(&json!(cwd).to_string());
+        let prompt = json!({"type":"user","message":{"role":"user","content":line}});
+        let answer = json!({"type":"assistant","message":{"role":"assistant",
+            "content":[{"type":"text","text":"I answered the first turn."}]}});
+        write_executable(
+            &program,
+            format!(
+                r#"#!/bin/bash
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --session-id|--resume) id=$2; shift ;;
+    esac
+    shift
+done
+[ -n "$id" ] || exit 51
+mkdir -p {transcript}
+file={transcript}/"$id.jsonl"
+if [ ! -f "$file" ]; then
+    printf '{{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":%s}}\n' "$id" {json_cwd} > "$file"
+fi
+cat {screen}
+while IFS= read -r line; do
+    if [ "$line" = {line} ]; then
+        {before_turn}
+        printf '%s\n' {prompt} {answer} >> "$file"
+        cat {screen}
+    fi
+done
+"#,
+                transcript = shell_quote(&transcript.display().to_string()),
+                screen = shell_quote(&screen.display().to_string()),
+                line = shell_quote(&line),
+                prompt = shell_quote(&prompt.to_string()),
+                answer = shell_quote(&answer.to_string()),
+            ),
+        );
+
+        let handoff = cwd.join("handoff.md");
+        std::fs::write(&handoff, format!("Start here: generation={generation}\n")).unwrap();
+        let pending = json!({"harness":"claude","account":home,"cwd":cwd,"permission":"bypass","handoff":handoff});
+        let request = if prior.is_some() {
+            let expected = [
+                "pane",
+                "server",
+                "server_start",
+                "herdr",
+                "generation",
+                "launch_line",
+                "cwd",
+                "session_id",
+                "pending",
+            ]
+            .into_iter()
+            .filter_map(|key| old.get(key).map(|value| (key.to_owned(), value.clone())))
+            .collect::<serde_json::Map<_, _>>();
+            json!({"expected":expected,"successor":pending,"brief_file":brief,"cause":"live","session":tmux.session})
+        } else {
+            json!({"controller":pending,"brief_file":brief,"session":tmux.session})
+        };
+        let request_file = cwd.join("request.json");
+        std::fs::write(&request_file, request.to_string()).unwrap();
+        let relay = interruption.map(|_| HerdrRelay::new(&cwd).unwrap());
+        let command = |selected: &PrivateHerdr, use_relay: bool| {
+            let mut command = if use_relay {
+                relay
+                    .as_ref()
+                    .unwrap()
+                    .command(selected, interruption.unwrap())
+            } else {
+                selected.command(binary())
+            };
+            command
+                .env("AGENT_RUNTIME_HOST", host)
+                .env(
+                    "AGENT_RUNTIME_HARNESS_BINARIES",
+                    format!("claude={}", program.display()),
+                )
+                .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
+                .env("FIXTURE_RECORD", &record);
+            command
+        };
+        let mut cli = command(&core, interruption.is_some());
+        cli.args([
+            "controller",
+            if prior.is_some() { "transfer" } else { "start" },
+            "--request",
+            request_file.to_str().unwrap(),
+            "--record",
+            record.to_str().unwrap(),
+            "--mail-program",
+            mail.to_str().unwrap(),
+            "--mail-root",
+            root.to_str().unwrap(),
+        ]);
+        if host == "tmux" {
+            cli.args(["--socket", tmux.socket.to_str().unwrap()]);
+        }
+        let before_refusal =
+            (interruption == Some("refuse")).then(|| core.engine(&["ls", "--json"]));
+        let out = cli.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{host} start/transfer: {}\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            isolation::stderr(&out),
+            read()
+        );
+        let reconcile = |selected: &PrivateHerdr| {
+            let mut cli = command(selected, false);
+            cli.args([
+                "controller",
+                "reconcile",
+                "--record",
+                record.to_str().unwrap(),
+                "--mail-program",
+                mail.to_str().unwrap(),
+                "--mail-root",
+                root.to_str().unwrap(),
+            ]);
+            if host == "tmux" {
+                cli.args(["--socket", tmux.socket.to_str().unwrap()]);
+            }
+            let out = cli.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{} \n {}",
+                isolation::stderr(&out),
+                read()
+            );
+        };
+        if matches!(interruption, Some("refuse" | "block")) {
+            let state = standalone_wait("the definitive refusal settles", || {
+                let state = read();
+                let intent = &state["intents"][index];
+                (intent["outcome"] != "asked" && intent["observation"].is_object()).then_some(state)
+            });
+            let intent = &state["intents"][index];
+            assert_eq!(intent["outcome"], "failed", "{intent}");
+            assert_eq!(intent["obligations"]["standing"], json!([]), "{intent}");
+            if let Some(before) = before_refusal {
+                assert_eq!(
+                    intent["observation"]["note"], "hc-launch-refused",
+                    "{intent}"
+                );
+                assert_eq!(core.engine(&["ls", "--json"]), before);
+            } else {
+                assert_eq!(
+                    intent["observation"]["cause"], "hc-input-blocked",
+                    "{intent}"
+                );
+                assert_eq!(intent["phase"]["phase"], "window-opened", "{intent}");
+                assert!(relay.as_ref().unwrap().seen.is_file());
+            }
+            assert!(matches!(
+                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
+                agent_runtime::reading::Reading::Live(_)
+            ));
+            assert_eq!(state["controller"]["generation"], generation, "{state}");
+            continue;
+        }
+        if interruption == Some("drop") {
+            let reply = relay.as_ref().unwrap().paused_reply();
+            let address = reply["address"].as_str().unwrap();
+            let opened = standalone_wait("the Herdr receipt registered the original", || {
+                let detail = core.engine(&["get", "--json", address]);
+                detail["pid"]
+                    .as_u64()
+                    .map(|pid| identity_reading(u32::try_from(pid).unwrap()))
+            });
+            let current = standalone_wait("the unanswered opener is recorded", || {
+                let state = read();
+                (state["intents"][index]["outcome"] == "unconfirmed").then_some(state)
+            });
+            let intent = &current["intents"][index];
+            assert_eq!(intent["phase"]["phase"], "opening", "{intent}");
+            assert!(
+                intent["phase"]["herdr"]["asked"]["token"].is_string(),
+                "{intent}"
+            );
+            assert!(
+                intent["phase"]["herdr"]["asked"]
+                    .get("acknowledged")
+                    .is_none(),
+                "{intent}"
+            );
+            let receipt =
+                agent_runtime::record::receipt_path(&root, intent["id"].as_str().unwrap());
+            standalone_wait("the reserved receipt file stands", || {
+                receipt.is_file().then_some(())
+            });
+            let held = receipt.with_extension("held");
+            std::fs::rename(&receipt, &held).unwrap();
+            reconcile(&core);
+            assert_eq!(
+                read()["intents"][index]["observation"]["cause"],
+                "receipt-missing"
+            );
+            assert_eq!(
+                core.engine(&["get", "--json", address])["pid"],
+                opened["pid"]
+            );
+            std::fs::rename(&held, &receipt).unwrap();
+
+            let other = PrivateHerdr::start();
+            other.guard();
+            let unrelated = other.engine(&["run", "--json", "--bg", "--", "/bin/sleep", "30"]);
+            assert_eq!(unrelated["address"], address);
+            reconcile(&other);
+            assert_eq!(
+                read()["intents"][index]["observation"]["cause"],
+                "hc-core-mismatch"
+            );
+            let unrelated_pid = other.engine(&["get", "--json", address])["pid"].clone();
+            assert_ne!(unrelated_pid, opened["pid"]);
+
+            reconcile(&core);
+            let abandoned = read();
+            assert_eq!(
+                abandoned["controller"]["generation"], generation,
+                "{abandoned}"
+            );
+            assert_eq!(
+                abandoned["intents"][index]["outcome"], "failed",
+                "{abandoned}"
+            );
+            assert_eq!(
+                abandoned["intents"][index]["obligations"]["standing"],
+                json!([]),
+                "{abandoned}"
+            );
+            assert_eq!(
+                other.engine(&["get", "--json", address])["pid"],
+                unrelated_pid
+            );
+            let original = serde_json::from_value(opened).unwrap();
+            assert!(matches!(
+                agent_runtime::process::still_runs(&original),
+                agent_runtime::reading::Reading::Gone
+            ));
+            assert!(matches!(
+                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
+                agent_runtime::reading::Reading::Live(_)
+            ));
+            assert!(
+                !relay.as_ref().unwrap().sent.exists(),
+                "the recovered but abandoned opener received input"
+            );
+            continue;
+        }
+        let interrupted_pane = if matches!(interruption, Some("before-retire" | "retired")) {
+            relay.as_ref().unwrap().paused_reply();
+            let interrupted = standalone_wait("the interrupted effect exits", || {
+                let state = read();
+                let job = serde_json::from_value(state["intents"][index]["owner"].clone()).ok()?;
+                matches!(
+                    agent_runtime::process::still_runs(&job),
+                    agent_runtime::reading::Reading::Gone
+                )
+                .then_some(state)
+            });
+            assert_eq!(interrupted["controller"]["generation"], generation);
+            let phase = &interrupted["intents"][index]["phase"];
+            assert_eq!(phase["phase"], "delivered");
+            let file = Path::new(phase["session"]["file"].as_str().unwrap());
+            assert_eq!(
+                session::user_texts_after(agent_runtime::Harness::Claude, file, 0).unwrap(),
+                [line.as_str()]
+            );
+            let prior = prior.as_ref().unwrap();
+            let prior_read = agent_runtime::process::still_runs(prior);
+            if interruption == Some("before-retire") {
+                assert!(matches!(
+                    prior_read,
+                    agent_runtime::reading::Reading::Live(_)
+                ));
+                assert_ne!(
+                    interrupted["intents"][index]["obligations"]["signalled"],
+                    true
+                );
+            } else {
+                assert!(matches!(prior_read, agent_runtime::reading::Reading::Gone));
+            }
+            let pane = phase["pane"].clone();
+            assert!(pane.is_string());
+            reconcile(&core);
+            Some(pane)
+        } else {
+            None
+        };
+        let state = standalone_wait("the effect settles", || {
+            let state = read();
+            let outcome = &state["intents"][index]["outcome"];
+            (outcome == "confirmed" || outcome == "failed" || outcome == "unconfirmed")
+                .then_some(state)
+        });
+        let current = &state["controller"];
+        assert_eq!(current["generation"], generation + 1, "{state}");
+        if let Some(pane) = interrupted_pane {
+            assert_eq!(
+                current["pane"], pane,
+                "reconcile must publish the same opened successor"
+            );
+        }
+        if host == "hc" {
+            assert!(
+                current["herdr"]["terminal"]["address"].is_string(),
+                "{state}"
+            );
+            assert_eq!(current["runtime"], "herdr", "{state}");
+            assert!(current.get("pane").is_none(), "{state}");
+            assert!(current.get("server").is_none(), "{state}");
+        } else {
+            assert!(
+                current["pane"]
+                    .as_str()
+                    .is_some_and(|pane| pane.starts_with('%')),
+                "{state}"
+            );
+            assert!(current.get("herdr").is_none(), "{state}");
+        }
+        let id = current["session_id"].as_str().unwrap();
+        let transcript = transcript.join(format!("{id}.jsonl"));
+        assert_eq!(
+            session::user_texts_after(agent_runtime::Harness::Claude, &transcript, 0).unwrap(),
+            [line]
+        );
+        if let Some(prior) = prior {
+            let seen: Value =
+                serde_json::from_slice(&std::fs::read(saw_predecessor).unwrap()).unwrap();
+            assert_eq!(
+                seen["result"],
+                json!({"reading":"live", "pid":prior.pid, "start":prior.start})
+            );
+            assert!(matches!(
+                agent_runtime::process::still_runs(&prior),
+                agent_runtime::reading::Reading::Gone
+            ));
+        }
+    }
+    let retired = read()["controller"].clone();
+    let cwd = PathBuf::from(retired["cwd"].as_str().unwrap());
+    let program = cwd.join("claude");
+    let file = PathBuf::from(retired["home"].as_str().unwrap())
+        .join("projects")
+        .join(session::claude_slug(&cwd))
+        .join(format!("{}.jsonl", retired["session_id"].as_str().unwrap()));
+    let before_resume =
+        session::user_texts_after(agent_runtime::Harness::Claude, &file, 0).unwrap();
+    let [final_prompt] = before_resume.as_slice() else {
+        panic!("the retiring controller had unexpected turns: {before_resume:?}");
+    };
+    let reach = [
+        "--mail-program",
+        mail.to_str().unwrap(),
+        "--mail-root",
+        root.to_str().unwrap(),
+    ];
+    let stopped = core
+        .command(binary())
+        .env("AGENT_RUNTIME_HOST", "tmux")
+        .env(
+            "AGENT_RUNTIME_HARNESS_BINARIES",
+            format!("claude={}", program.display()),
+        )
+        .args([
+            "controller",
+            "stop",
+            "--record",
+            record.to_str().unwrap(),
+            "--socket",
+            tmux.socket.to_str().unwrap(),
+        ])
+        .args(reach)
+        .output()
+        .unwrap();
+    assert!(stopped.status.success(), "{}", isolation::stderr(&stopped));
+    standalone_wait("the tmux controller is explicitly retired", || {
+        read()["controller"]["off"].is_object().then_some(())
+    });
+    let resume = core.cli(&["controller", "successor", "--resume"], &record);
+    assert_eq!(
+        resume["result"]["successor"]["resume"], retired["session_id"],
+        "{resume}"
+    );
+    let request = cwd.join("resume.json");
+    std::fs::write(
+        &request,
+        json!({
+            "controller": resume["result"]["successor"], "brief_file": cwd.join("brief.md"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let started = core
+        .command(binary())
+        .env(
+            "AGENT_RUNTIME_HARNESS_BINARIES",
+            format!("claude={}", program.display()),
+        )
+        .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
+        .args([
+            "controller",
+            "start",
+            "--record",
+            record.to_str().unwrap(),
+            "--request",
+            request.to_str().unwrap(),
+        ])
+        .args(reach)
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}\n{}",
+        isolation::stderr(&started),
+        read()
+    );
+    let restored = read()["controller"].clone();
+    assert_eq!(restored["session_id"], retired["session_id"], "{restored}");
+    assert_eq!(restored["runtime"], "herdr", "{restored}");
+    let turns = session::user_texts_after(agent_runtime::Harness::Claude, &file, 0).unwrap();
+    assert_eq!(turns, [final_prompt.as_str(), final_prompt.as_str()]);
+}
+
+#[test]
+#[cfg(unix)]
+fn managed_herdr_keeps_the_guard_in_charge_after_program_and_holder_loss() {
+    use agent_runtime::{Harness, launch::shell_quote, session};
+    use serde_json::{Value, json};
+
+    if !herdr_available() {
+        return;
+    }
+    for loss in ["program", "holder"] {
+        let core = PrivateHerdr::start();
+        let cwd = core.root.path().canonicalize().unwrap();
+        let home = cwd.join("home");
+        std::fs::create_dir(&home).unwrap();
+        plant_login(&home);
+        let guard = core.root.path().join(".local/bin/agent-terminal-shell");
+        let start = cwd.join("guard-start");
+        let recovery = cwd.join("guard-recovery");
+        let recovered_input = cwd.join("recovered-input");
+        let input = cwd.join("original-input");
+        let guard_log = cwd.join("harness-mark");
+        let q = |path: &Path| shell_quote(path.to_str().unwrap());
+        write_executable(
+            &guard,
+            format!(
+                r#"#!/bin/sh
+if [ "${{AGENT_RUNTIME_MANAGED-}}" = 1 ] && [ "$1" = --first-start ] && [ "$2" = -- ]; then
+    printf '%s\n' "$0" "$AGENT_RUNTIME_MANAGED" "$@" > {start}
+    shift 2
+    unset AGENT_RUNTIME_MANAGED
+    exec "$@" 2>>"$HOME/guard-stderr"
+fi
+printf '%s\n' "$0" "${{AGENT_RUNTIME_MANAGED-unset}}" "$#" > {recovery}
+stty -echo
+if IFS= read -r line; then printf '%s\n' "$line" > {recovered_input}; fi
+exec sleep 60
+"#,
+                start = q(&start),
+                recovery = q(&recovery),
+                recovered_input = q(&recovered_input),
+            ),
+        );
+        core.config(&format!("shell = {}\nnotes = false\n", json!([guard])));
+        core.engine(&["server", "restart", "--json"]);
+
+        let program = cwd.join("claude");
+        let transcripts = home.join("projects").join(session::claude_slug(&cwd));
+        let cwd_json = shell_quote(&json!(cwd).to_string());
+        let pending_line = "accepted delivery with no native answer";
+        let opening_line = "opening managed turn";
+        let resumed_line = "resumed managed turn";
+        write_executable(
+            &program,
+            format!(
+                r#"#!/bin/bash
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --session-id|--resume) id=$2; shift ;;
+    esac
+    shift
+done
+[ -n "$id" ] || exit 51
+mkdir -p {transcripts}
+file={transcripts}/"$id.jsonl"
+if [ ! -f "$file" ]; then
+    printf '{{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":%s}}\n' "$id" {cwd_json} > "$file"
+fi
+printf '%s\n' "${{AGENT_RUNTIME_MANAGED-unset}}" >> {guard_log}
+stty -echo
+printf '❯ \n  ? for shortcuts\n'
+while IFS= read -r line; do
+    case "$line" in
+        {pending}) printf '%s\n' "$line" > {input} ;;
+        {opening}|{resumed})
+            printf '{{"type":"user","message":{{"role":"user","content":"%s"}}}}\n' "$line" >> "$file"
+            printf '%s\n' {answer} >> "$file"
+            printf '❯ \n  ? for shortcuts\n'
+            ;;
+    esac
+done
+"#,
+                transcripts = q(&transcripts),
+                guard_log = q(&guard_log),
+                input = q(&input),
+                pending = shell_quote(pending_line),
+                opening = shell_quote(opening_line),
+                resumed = shell_quote(resumed_line),
+                answer = shell_quote(
+                    r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"turn answered"}]}}"#
+                ),
+            ),
+        );
+        let record = agent_runtime::record::fleet_path(&cwd);
+        let brief = cwd.join("brief.md");
+        let handoff = cwd.join("handoff.md");
+        let request = cwd.join("request.json");
+        let mail = cwd.join("mail");
+        std::fs::write(&record, "{}\n").unwrap();
+        std::fs::write(&handoff, "Start here: generation=0\n").unwrap();
+        write_executable(&mail, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n");
+        let read_record =
+            || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
+        let open = |pending: &Value, line, generation| {
+            std::fs::write(&brief, format!("{line}\n")).unwrap();
+            std::fs::write(
+                &request,
+                json!({"controller":pending,"brief_file":brief}).to_string(),
+            )
+            .unwrap();
+            let output = core
+                .command(binary())
+                .env(
+                    "AGENT_RUNTIME_HARNESS_BINARIES",
+                    format!("claude={}", program.display()),
+                )
+                .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
+                .args(["controller", "start", "--effect-exit", "--record"])
+                .arg(&record)
+                .arg("--request")
+                .arg(&request)
+                .arg("--mail-program")
+                .arg(&mail)
+                .arg("--mail-root")
+                .arg(&cwd)
+                .output()
+                .unwrap();
+            let state = read_record();
+            assert!(
+                output.status.success(),
+                "{loss}: {}\n{}\n{state}",
+                String::from_utf8_lossy(&output.stdout),
+                isolation::stderr(&output),
+            );
+            assert_eq!(state["controller"]["generation"], generation, "{state}");
+            state["controller"].clone()
+        };
+        let original = open(
+            &json!({"harness":"claude","account":home,"cwd":cwd,"permission":"bypass","handoff":handoff}),
+            opening_line,
+            1,
+        );
+        let saved = &original["herdr"];
+        let address = saved["terminal"]["address"].as_str().unwrap();
+        let detail = || core.engine(&["get", "--json", address]);
+        let opened = detail();
+        assert_eq!(opened["keep"], true, "{opened}");
+        assert_eq!(opened["pid"], saved["original"]["pid"], "{opened}");
+        let argv = opened["argv"].as_array().unwrap();
+        assert_eq!(
+            argv[..4],
+            [
+                json!(guard),
+                json!("--first-start"),
+                json!("--"),
+                json!("/bin/sh")
+            ]
+        );
+        let observed = std::fs::read_to_string(&start).unwrap();
+        let expected = argv
+            .iter()
+            .map(|word| word.as_str().unwrap())
+            .collect::<Vec<_>>();
+        let (entry, call) = expected.split_first().unwrap();
+        assert_eq!(observed, format!("{entry}\n1\n{}\n", call.join("\n")));
+        assert_eq!(std::fs::read_to_string(&guard_log).unwrap(), "unset\n");
+        let id = original["session_id"].as_str().unwrap();
+        let transcript = transcripts.join(format!("{id}.jsonl"));
+        let turns = || session::user_texts_after(Harness::Claude, &transcript, 0).unwrap();
+        assert_eq!(turns(), [opening_line]);
+
+        let relay = HerdrRelay::new(&cwd).unwrap();
+        let deliver = |mode, line| {
+            let output = relay
+                .command(&core, mode)
+                .args([
+                    "deliver",
+                    "--controller-generation",
+                    "1",
+                    "--bound-secs",
+                    "0",
+                    "--line",
+                    line,
+                    "--controller-record",
+                ])
+                .arg(&record)
+                .output()
+                .unwrap();
+            serde_json::from_slice::<Value>(&output.stdout)
+                .unwrap_or_else(|error| panic!("{loss}: {error}: {}", isolation::stderr(&output)))
+        };
+        let answer = std::thread::scope(|scope| {
+            let sending = scope.spawn(|| deliver("accepted", pending_line));
+            let receipt = relay.paused_reply();
+            assert!(receipt["result"]["turn"].as_u64().is_some(), "{receipt}");
+            standalone_wait(
+                "the original harness received the accepted delivery",
+                || (std::fs::read_to_string(&input).ok()?.trim() == pending_line).then_some(()),
+            );
+            kill_herdr_fixture_process(&core, saved, loss == "holder");
+            if loss == "holder" {
+                let lost = standalone_wait("the core reports the real holder loss", || {
+                    let observed = detail();
+                    (observed["reason"] == "holder_lost").then_some(observed)
+                });
+                assert!(lost["pid"].is_null(), "{lost}");
+            } else {
+                let expected = format!("{}\n1\n0\n", guard.display());
+                standalone_wait("the configured guard acknowledges program recovery", || {
+                    (std::fs::read_to_string(&recovery).ok()? == expected).then_some(())
+                });
+                assert_eq!(detail()["argv"], json!([guard]));
+            }
+            relay.release();
+            sending.join().unwrap()
+        });
+        assert_eq!(answer["result"]["delivery"], "unconfirmed", "{answer}");
+        assert_eq!(answer["result"]["turns_before"], 1, "{answer}");
+        assert_eq!(
+            core.cli(&["controller", "status"], &record)["result"]["live"],
+            false
+        );
+        assert_eq!(read_record()["controller"]["herdr"], *saved);
+        std::fs::remove_file(&relay.sent).unwrap();
+        let fresh_line = "fresh delivery must not cross the dead binding";
+        let refused = deliver("observe", fresh_line);
+        assert_eq!(
+            refused["refusal"]["key"], "hc-program-mismatch",
+            "{refused}"
+        );
+        assert!(!relay.sent.exists(), "{refused}");
+        assert!(!recovered_input.exists());
+        assert_eq!(turns(), [opening_line]);
+
+        if loss == "holder" {
+            core.engine(&["server", "restart", "--json"]);
+        }
+        let resume = core.cli(&["controller", "successor", "--resume"], &record);
+        assert_eq!(resume["result"]["successor"]["resume"], id, "{resume}");
+        let next = open(&resume["result"]["successor"], resumed_line, 2);
+        assert_ne!(next["herdr"]["terminal"]["address"], json!(address));
+        assert_eq!(next["session_id"], id);
+        assert_eq!(
+            std::fs::read_to_string(&guard_log).unwrap(),
+            "unset\nunset\n"
+        );
+        assert_eq!(turns(), [opening_line, resumed_line]);
+        assert!(!recovered_input.exists());
+    }
+}
+
+#[cfg(unix)]
+fn kill_herdr_fixture_process(core: &PrivateHerdr, pane: &serde_json::Value, holder: bool) {
+    use agent_runtime::{process, reading::Reading};
+
+    let original: process::Identity = serde_json::from_value(pane["original"].clone()).unwrap();
+    assert!(matches!(process::still_runs(&original), Reading::Live(_)));
+    let victim = if holder {
+        let status = core.engine(&["server", "status", "--json"]);
+        assert_eq!(
+            status["core"]["id"], pane["terminal"]["core"]["id"],
+            "{status}"
+        );
+        let pid = u32::try_from(status["holder"]["pid"].as_u64().unwrap()).unwrap();
+        let row = process::table()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.pid == original.pid)
+            .unwrap();
+        assert_eq!(row.ppid, pid, "{status}");
+        let Reading::Live(holder) = process::identity(pid) else {
+            panic!("the private terminal's holder must be live: {status}");
+        };
+        holder
+    } else {
+        original
+    };
+    assert!(matches!(process::still_runs(&victim), Reading::Live(_)));
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &victim.pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 /// One hc relay for losing a launch acknowledgement or delaying a delivery
@@ -1940,7 +3109,7 @@ impl HerdrRelay {
         write_executable(
             &dir.join("hc"),
             r#"#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 mode = os.environ["FIXTURE_REPLY"]
 if mode == "core-unavailable":
@@ -1956,6 +3125,13 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
                 sys.stdout.write(json.dumps({"jsonrpc":"2.0", "id":req["id"],
                     "error":{"code":-32000, "message":"no holder: fixture holder startup failed",
                     "data":{"kind":"unavailable", "hint":"run hc server restart on this machine, then retry; see holder.log and core.log in the state directory"}}}) + "\n")
+                sys.stdout.flush()
+                break
+            if method == "terminal.send" and mode == "block":
+                Path(os.environ["FIXTURE_SEEN"]).write_bytes(line)
+                sys.stdout.write(json.dumps({"jsonrpc":"2.0", "id":req["id"],
+                    "error":{"code":-32000, "message":"fixture input blocked",
+                    "data":{"kind":"blocked"}}}) + "\n")
                 sys.stdout.flush()
                 break
             if method == "terminal.send":
@@ -1978,6 +3154,20 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
                         "data":{"kind":"unavailable", "hint":"check the terminal and disk before retrying"}}}) + "\n")
                     sys.stdout.flush()
                 break
+            if method == "terminal.get" and mode in ("before-retire", "retired"):
+                fleet = json.loads(Path(os.environ["FIXTURE_RECORD"]).read_text())
+                intent = fleet["intents"][-1]
+                obligations = intent.get("obligations", {})
+                parent = os.getppid()
+                owner = intent.get("owner", {}).get("pid")
+                prior = obligations.get("standing" if mode == "before-retire" else "discharged", [])
+                if parent == owner and intent.get("phase", {}).get("phase") == "delivered" and any(
+                    row.get("role") == "predecessor" and row.get("obligation", row).get("kind") == "process"
+                    for row in prior
+                ):
+                    Path(os.environ["FIXTURE_SEEN"]).write_bytes(reply)
+                    os.kill(parent, signal.SIGKILL)
+                    break
             pause = (mode == "foreground" and method == "terminal.get" and guarded
                      or mode == "accepted" and method == "terminal.send")
             if pause and result is not None:
@@ -2196,6 +3386,12 @@ fn standalone_herdr_keeps_engine_acceptance_separate_from_the_transcript_after_l
     let record = cwd.join("record.json");
     let pane = standalone_herdr_launch(&core, &cwd, &program, &home, id, &record);
     let address = pane["terminal"]["address"].as_str().unwrap();
+    let live = core.cli(&["inspect"], &record);
+    assert_eq!(live["result"]["herdr_program"]["program"], "live", "{live}");
+    assert!(
+        live["result"]["harness_process"]["start"].is_string(),
+        "{live}"
+    );
     let cursor = standalone_wait("the original turn cursor is available", || {
         let reply = core.cli(&["deliver", "--no-paste"], &record);
         reply["result"]["turns"].as_u64()
@@ -2246,6 +3442,11 @@ fn standalone_herdr_keeps_engine_acceptance_separate_from_the_transcript_after_l
     assert_eq!(answer["result"]["turns_before"], 0, "{answer}");
     let lost = core.cli(&["inspect"], &record);
     assert_eq!(lost["result"]["herdr_program"]["program"], "lost", "{lost}");
+    assert_eq!(lost["result"]["pane"]["reading"], "gone", "{lost}");
+    assert_eq!(
+        lost["result"]["harness_process"],
+        live["result"]["harness_process"]
+    );
     let replay = core.cli(
         &[
             "deliver",
@@ -2296,55 +3497,103 @@ fn standalone_herdr_keeps_engine_acceptance_separate_from_the_transcript_after_l
 
 #[test]
 #[cfg(unix)]
-fn standalone_herdr_distinguishes_unreadable_detail_from_a_normal_exit() {
+fn standalone_herdr_uses_the_reread_entry_for_launch_and_recovery() {
     use agent_runtime::launch::shell_quote;
+    use serde_json::{Value, json};
 
     if !herdr_available() {
         return;
     }
     let core = PrivateHerdr::start();
-    core.guard();
-    let cwd = core.root.path().canonicalize().unwrap();
-    let home = cwd.join("home");
-    let leave = cwd.join("normal-exit");
-    let id = "normal-exit";
+    let root = core.root.path();
+    let prepare = |home: &Path| {
+        let entry = home.join(".local/bin/agent-terminal-shell");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let proof = shell_quote(home.join("guard-calls").to_str().unwrap());
+        write_executable(
+            &entry,
+            format!(
+                r#"#!/bin/sh
+printf '%s|%s|%s\n' "$0" "${{AGENT_RUNTIME_MANAGED-unset}}" "${{1-none}}" >> {proof}
+if [ "${{AGENT_RUNTIME_MANAGED-}}" = 1 ] && [ "$1" = --first-start ] && [ "$2" = -- ]; then
+    shift 2
+    unset AGENT_RUNTIME_MANAGED
+    exec "$@"
+fi
+exec sleep 60
+"#,
+            ),
+        );
+        core.config(&format!("shell = {}\nnotes = false\n", json!([entry])));
+        let output = core
+            .command("hc")
+            .env("HOME", home)
+            .args(["server", "restart", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", isolation::stderr(&output));
+        let restarted: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (entry, restarted["core"]["id"].clone())
+    };
+    let (first, core_id) = prepare(root);
+    let cwd = root.canonicalize().unwrap();
+    let home = cwd.join("harness-home");
+    let kill = cwd.join("kill-original");
     let (program, _) = standalone_claude_program(
         &cwd,
         &home,
-        id,
+        "first",
         &format!(
-            "while [ ! -f {} ]; do sleep 0.02; done\nexit 7",
-            shell_quote(&leave.display().to_string()),
+            "while [ ! -f {} ]; do sleep 0.02; done\nkill -KILL \"$$\"",
+            shell_quote(kill.to_str().unwrap()),
         ),
     );
-    let record = cwd.join("record.json");
-    let pane = standalone_herdr_launch(&core, &cwd, &program, &home, id, &record);
-    let unreadable = standalone_reply(
-        core.command(binary())
-            .env("HC_SOCKET", cwd.join("unavailable.sock")),
-        &["inspect"],
-        &record,
+    let record = cwd.join("first.json");
+    let original = standalone_herdr_launch(&core, &cwd, &program, &home, "first", &record);
+    let address = original["terminal"]["address"].as_str().unwrap();
+    let detail = || core.engine(&["get", "--json", address]);
+    assert_eq!(detail()["argv"][0], json!(first));
+    let other_home = root.join("new-core-home");
+    let (second, reread_id) = prepare(&other_home);
+    assert_eq!(reread_id, core_id);
+    assert_eq!(detail()["pid"], original["original"]["pid"]);
+
+    let second_cwd = cwd.join("second");
+    std::fs::create_dir(&second_cwd).unwrap();
+    let (program, _) = standalone_claude_program(&second_cwd, &home, "second", "exec sleep 60");
+    let next = standalone_herdr_launch(
+        &core,
+        &second_cwd,
+        &program,
+        &home,
+        "second",
+        &cwd.join("second.json"),
     );
+    let next_address = next["terminal"]["address"].as_str().unwrap();
+    let next_detail = core.engine(&["get", "--json", next_address]);
+    assert_eq!(next_detail["argv"][0], json!(second));
+    assert_eq!(next_detail["argv"][1], "--first-start");
+    std::fs::write(kill, "").unwrap();
+    let expected = format!(
+        "{}|1|--first-start\n{}|1|none\n",
+        second.display(),
+        second.display()
+    );
+    standalone_wait(
+        "the same kept terminal uses the new entry without first-start",
+        || {
+            (std::fs::read_to_string(other_home.join("guard-calls")).ok()? == expected)
+                .then_some(())
+        },
+    );
+    let recovered = detail();
+    assert_eq!(recovered["argv"], json!([second]));
+    assert!(recovered["pid"].is_number());
+    assert_ne!(recovered["pid"], original["original"]["pid"]);
     assert_eq!(
-        unreadable["result"]["herdr_program"]["program"], "unreadable",
-        "{unreadable}"
+        std::fs::read_to_string(root.join("guard-calls")).unwrap(),
+        format!("{}|1|--first-start\n", first.display()),
     );
-    assert_eq!(
-        unreadable["result"]["pane"]["reading"], "unreadable",
-        "{unreadable}"
-    );
-    let live = core.cli(&["inspect"], &record);
-    assert_eq!(live["result"]["herdr_program"]["program"], "live", "{live}");
-    std::fs::write(leave, "").unwrap();
-    let exited = standalone_wait("the real core reports the program exited", || {
-        let reply = core.cli(&["inspect"], &record);
-        (reply["result"]["herdr_program"]["program"] == "exited").then_some(reply)
-    });
-    assert_eq!(exited["result"]["herdr_program"]["code"], 7, "{exited}");
-    assert_eq!(exited["result"]["pane"]["reading"], "gone", "{exited}");
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-    assert_eq!(saved["pane"]["original"], pane["original"]);
 }
 
 #[test]
@@ -2426,15 +3675,19 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         "fixture",
     ];
 
-    let missing = core.cli(&launch, &record);
-    assert_eq!(missing["refusal"]["key"], "hc-entry-missing", "{missing}");
-    core.config("shell = ['/bin/sh']\n");
-    let ineligible = core.cli(&launch, &record);
-    assert_eq!(
-        ineligible["refusal"]["key"], "hc-entry-ineligible",
-        "{ineligible}"
-    );
-    assert!(!record.exists());
+    let unopened = core.engine(&["ls", "--json"]);
+    for (config, key) in [
+        ("notes = false\n", "hc-entry-missing"),
+        ("shell = [", "hc-entry-unreadable"),
+        ("shell = []\n", "hc-entry-missing"),
+        ("shell = ['/bin/sh']\n", "hc-entry-ineligible"),
+    ] {
+        core.config(config);
+        let refused = core.cli(&launch, &record);
+        assert_eq!(refused["refusal"]["key"], key, "{refused}");
+        assert_eq!(core.engine(&["ls", "--json"]), unopened);
+        assert!(!record.exists());
+    }
     core.guard();
     let bad_selector = standalone_reply(
         core.command(binary())
@@ -2526,6 +3779,8 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         after["result"]["herdr_program"]["program"], "stopped",
         "{after}"
     );
+    assert_eq!(after["result"]["pane"]["reading"], "gone", "{after}");
+    assert_eq!(core.engine(&["get", "--json", address])["reason"], "killed");
     let value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     assert_eq!(value["pane"]["original"], *original);
@@ -2629,8 +3884,45 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
             std::thread::sleep(std::time::Duration::from_millis(40));
         };
         assert_eq!(probe, "hidden\nmasked\nno holder\n");
+        assert_eq!(launched["result"]["confinement"]["state"], "confined");
+        let opened = &launched["result"]["pane"]["original"];
+        let exact: agent_runtime::process::Identity =
+            serde_json::from_value(opened.clone()).unwrap();
+        let receipt = standalone_wait("the confined harness has a native cursor", || {
+            let reply = core.cli(&["deliver", "--no-paste"], &confined_record);
+            reply["result"]["turns"].is_u64().then_some(reply)
+        });
+        let cursor = receipt["result"]["turns"].as_u64().unwrap();
+        let transcript = Path::new(receipt["result"]["file"].as_str().unwrap());
+        let line = "one guarded turn inside Bubblewrap";
+        let delivered = core.cli(
+            &[
+                "deliver",
+                "--line",
+                line,
+                "--turns-before",
+                &cursor.to_string(),
+            ],
+            &confined_record,
+        );
+        assert_eq!(delivered["result"]["delivery"], "confirmed", "{delivered}");
+        assert_eq!(delivered["result"]["file"], receipt["result"]["file"]);
+        assert_eq!(delivered["result"]["turns_after"], cursor + 1);
+        assert_eq!(
+            agent_runtime::session::user_texts_after(
+                agent_runtime::Harness::Claude,
+                transcript,
+                cursor
+            )
+            .unwrap(),
+            [line]
+        );
         let stopped = core.cli(&["stop"], &confined_record);
         assert_eq!(stopped["result"]["stop"]["outcome"], "stopped", "{stopped}");
+        assert!(matches!(
+            agent_runtime::process::still_runs(&exact),
+            agent_runtime::reading::Reading::Gone
+        ));
     }
 }
 

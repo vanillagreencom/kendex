@@ -2695,6 +2695,33 @@ macro_rules! overseer_driver {
     };
 }
 
+#[test]
+fn a_malformed_herdr_binding_cannot_fall_back_to_a_tmux_controller() {
+    if !isolated_row("a_malformed_herdr_binding_cannot_fall_back_to_a_tmux_controller") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let (pane, identity) = harness_in_shell(dir.path(), &server);
+    let mut record = overseer_at(&server, &pane, &window_of(&server, &pane), dir.path());
+    record["harness_pid"] = json!(identity.pid.to_string());
+    record["harness_start"] = json!(identity.start);
+    record["runtime"] = json!("herdr");
+    record["herdr"] = json!({"terminal": null});
+    fleet.set_overseer(record);
+
+    overseer_driver!(server, fleet, below, no_walk, readers, transfers, driver);
+    driver.pass(&fleet.read());
+    assert_eq!(
+        driver.slot.read().unwrap().verdict,
+        overseer::Verdict::Unreadable {
+            cause: "hc-adoption-record-invalid".to_owned(),
+        }
+    );
+    assert!(transfers.borrow().is_empty());
+}
+
 /// The controller record naming `pane` on the test's server.
 fn overseer_at(server: &Server, pane: &str, window: &str, cwd: &Path) -> Value {
     json!({

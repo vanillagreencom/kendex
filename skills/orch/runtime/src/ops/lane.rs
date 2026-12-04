@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use agent_runtime::clock;
 use agent_runtime::confine;
+use agent_runtime::controller::{MEMBER, Overseer};
 use agent_runtime::harness::{Harness, PermissionMeaning};
 use agent_runtime::launch::Permission;
 use agent_runtime::process::Identity;
@@ -42,7 +43,7 @@ use crate::state::{
 };
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime};
 use agent_runtime::intent::Intent;
-use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
+use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role, TerminalHost};
 use agent_runtime::journal::{self, Env, RecordOutcome, intents};
 use agent_runtime::journal::{new_intent, push_intent};
 
@@ -2230,10 +2231,10 @@ fn close_ground(lane: &Lane, r: &CloseOwnedResources, host: &Host) -> Result<Clo
 
 /// The lane's recorded session read ended, as a close with no stated
 /// ground and a restart's relaunch both need it: its harness read gone, or
-/// no harness recorded and no pane either; a recorded pane with no identity
-/// is a lane not known exited, whatever the status, unless that pane is a
-/// viewer's, which holds no harness. A launch that settled failed on its
-/// pane read gone leaves no pane ([`record_launch_outcome`]); one a close
+/// no harness or terminal recorded. With a terminal but no harness identity,
+/// the lane is only known to be exited if it was a viewer. A launch that
+/// failed on a terminal read of gone leaves no terminal
+/// ([`record_launch_outcome`]); one a close
 /// superseded keeps it until the close ends what it holds. A live harness
 /// refuses `lane-live`, an unreadable one `harness-unreadable`.
 pub(crate) fn ended(lane: &Lane, host: &Host) -> Result<()> {
@@ -2249,7 +2250,15 @@ fn session_ended(lane: &Lane, reading: Option<&Reading<Identity>>) -> Result<()>
         Some(Reading::Gone) => Ok(()),
         Some(Reading::Live(_)) => Err(live()),
         Some(Reading::Unreadable { cause }) => Err(unreadable(lane, cause)),
-        None if !lane.viewer() && lane.launch.as_ref().is_some_and(|l| l.pane.is_some()) => {
+        None if !lane.viewer()
+            && lane
+                .launch
+                .as_ref()
+                .is_some_and(|launch| match &launch.host {
+                    TerminalHost::Tmux(tmux) => tmux.pane.is_some(),
+                    TerminalHost::Herdr { .. } => true,
+                }) =>
+        {
             Err(live())
         }
         None => Ok(()),
@@ -2999,6 +3008,21 @@ pub(super) fn record_launch_outcome(
         Outcome::Confirmed => {
             if let Some(session) = &members.tmux_session {
                 record_tmux_session(path, doc, session)?;
+            }
+            if let Some(socket) = &r.server_socket
+                && let Some(overseer) = record::field::<Overseer>(path, doc, MEMBER)?
+                && overseer
+                    .extra
+                    .get("server_socket")
+                    .is_none_or(Value::is_null)
+                && overseer.herdr()?.is_some()
+            {
+                // The first confirmed worker can establish tmux reach for a Herdr fleet.
+                record::set(
+                    record::object_mut(path, doc, MEMBER)?,
+                    "server_socket",
+                    socket.as_str(),
+                );
             }
             let hosted_root =
                 members.mail_root.is_some() && lane_at(path, doc, index)?.mail_host().is_some();
@@ -4832,11 +4856,14 @@ mod tests {
         fs::write(&path, fleet_fixture()).unwrap();
         let id = intend(&path, &transfer(expected()));
         let opened = agent_runtime::intent::OpenedPane {
-            pane: "%12".into(),
-            server: 41020,
-            server_start: 1_769_590_000,
-            server_process_start: Some("ticks:7".into()),
-            socket: "/tmp/tmux-1000/default".into(),
+            host: TerminalHost::Tmux(agent_runtime::intent::TmuxOpened {
+                pane: "%12".into(),
+                server: 41020,
+                server_start: 1_769_590_000,
+                server_process_start: Some("ticks:7".into()),
+                socket: "/tmp/tmux-1000/default".into(),
+                idle_shell: None,
+            }),
             since_ms: 1,
             session_rows_at_launch: None,
             brief: Some("/h/handoff.md".into()),
@@ -4845,7 +4872,6 @@ mod tests {
             identity: None,
             home: None,
             home_implicit: false,
-            idle_shell: None,
             hosted_mail_root: None,
         };
         let session = agent_runtime::intent::BoundSession {

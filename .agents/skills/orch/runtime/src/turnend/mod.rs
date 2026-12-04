@@ -545,8 +545,11 @@ fn judged(
         }
     }
     role::session_pane(turn, vars, lane, payload)?;
-    if let Arm::Row { .. } = arm {
+    if let Arm::Row { event } = arm {
         if lane.item.is_none() {
+            if vars.managed_herdr.is_some() && event != "SessionStart" {
+                role::read(turn, vars, lane, payload);
+            }
             rows::session_row(turn, vars, lane, payload)?;
         }
         return Ok(());

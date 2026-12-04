@@ -1864,7 +1864,7 @@ fn mail_root<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_runtime::intent::{LaunchIdentity, Obligation};
+    use agent_runtime::intent::{LaunchIdentity, Obligation, TerminalHost, TmuxLaunch};
 
     fn identity(pid: u32) -> Identity {
         Identity {
@@ -1880,9 +1880,11 @@ mod tests {
         start: Option<&str>,
     ) -> LaunchIdentity {
         LaunchIdentity {
-            pane: pane.map(str::to_owned),
-            server,
-            server_start: None,
+            host: TerminalHost::Tmux(TmuxLaunch {
+                pane: pane.map(str::to_owned),
+                server,
+                server_start: None,
+            }),
             pid,
             start: start.map(str::to_owned),
         }

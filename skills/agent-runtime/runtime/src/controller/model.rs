@@ -78,6 +78,9 @@ pub fn launch_of(place: &Place, record: &Value) -> Value {
     };
     Value::Object(
         keys.iter()
+            .filter(|key| {
+                **key != super::HERDR_BINDING || record.get(super::HERDR_BINDING).is_some()
+            })
             .map(|key| {
                 (
                     (*key).to_owned(),

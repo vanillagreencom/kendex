@@ -30,9 +30,43 @@ use crate::controller::{AdoptController, AdoptionHostRead, AdoptionRead, Control
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{
-    BoundSession, Obligation, OpenedPane, Phase, Role, TmuxTransfer, TransferAbort,
-    TransferExecution, TransferStop,
+    BoundSession, HerdrOpened, Obligation, OpenedPane, Phase, Role, TerminalHost, TmuxTransfer,
+    TransferAbort, TransferExecution, TransferStop,
 };
+
+#[derive(Clone)]
+pub(crate) enum Runner {
+    Tmux(Pane),
+    Herdr(HerdrOpened),
+}
+
+impl Runner {
+    pub(crate) fn tmux(&self) -> Option<&Pane> {
+        match self {
+            Self::Tmux(pane) => Some(pane),
+            Self::Herdr(_) => None,
+        }
+    }
+
+    pub(super) fn capture(&self) -> Result<String> {
+        match self {
+            Self::Tmux(pane) => host::capture(pane),
+            Self::Herdr(herdr) => herdr.terminal.capture(),
+        }
+    }
+
+    pub(super) fn press_enter(&self, identity: Option<&Identity>) -> Result<()> {
+        match self {
+            Self::Tmux(pane) => host::send_key(pane, "Enter"),
+            Self::Herdr(herdr) => herdr.terminal.press(
+                &herdr.original,
+                identity.ok_or_else(|| Error::refused("hc-foreground-not-standing", &[]))?,
+                true,
+                "Enter",
+            ),
+        }
+    }
+}
 
 /// The job record of the tmux server a fleet start made, beside the fleet
 /// state: the server's lifetime owner.
@@ -68,6 +102,10 @@ pub enum WindowClose {
         cause: &'static str,
     },
     Window(Close),
+    /// The recorded Herdr predecessor ended. Its retained terminal may still stand.
+    Herdr {
+        disposition: &'static str,
+    },
 }
 
 impl WindowClose {
@@ -76,6 +114,7 @@ impl WindowClose {
             WindowClose::Unrecorded => "unrecorded".to_owned(),
             WindowClose::Gone { cause } => (*cause).to_owned(),
             WindowClose::Unobservable { cause } => format!("unreadable:{cause}"),
+            WindowClose::Herdr { disposition } => (*disposition).to_owned(),
             WindowClose::Window(Close::Closed) => "closed".to_owned(),
             WindowClose::Window(Close::AlreadyGone) => "gone".to_owned(),
             WindowClose::Window(Close::Unreadable { cause }) => format!("unreadable:{cause}"),
@@ -258,7 +297,7 @@ pub(super) fn observe_fields(server: &Server, id: &str) -> Observed<Pane> {
     }
 }
 
-fn observe_pane(opened: &OpenedPane) -> Observed<Pane> {
+fn observe_pane(opened: &crate::intent::TmuxOpened) -> Observed<Pane> {
     let server = match host::recorded_server(Path::new(&opened.socket), opened.server) {
         Ok(server) => server,
         Err(e) => {
@@ -978,13 +1017,21 @@ impl Operation<'_> {
             }
         };
         match &self.phase {
-            Some(crate::intent::Phase::Opening { opening }) => push(PathBuf::from(&opening.socket)),
+            Some(crate::intent::Phase::Opening { opening }) => {
+                if let Some(tmux) = opening.tmux() {
+                    push(PathBuf::from(&tmux.socket));
+                }
+            }
             Some(
                 crate::intent::Phase::WindowOpened { opened }
                 | crate::intent::Phase::Delivering { opened, .. }
                 | crate::intent::Phase::Delivered { opened, .. }
                 | crate::intent::Phase::IdentityRead { opened, .. },
-            ) => push(PathBuf::from(&opened.socket)),
+            ) => {
+                if let Some(tmux) = opened.tmux() {
+                    push(PathBuf::from(&tmux.socket));
+                }
+            }
             Some(
                 crate::intent::Phase::CloudCreate { .. } | crate::intent::Phase::Preparing { .. },
             )
@@ -1008,8 +1055,10 @@ impl Operation<'_> {
     /// or group. Run first by every reconcile.
     pub fn read_standing(&mut self, overseer: Option<&Overseer>) -> Result<()> {
         self.read_standing_processes()?;
-        let terminals = self.obligations.herdr_terminals();
-        for binding in terminals {
+        for opened in self.obligations.herdr_programs() {
+            let _ = self.read_managed_retirement(&opened)?;
+        }
+        for binding in self.obligations.herdr_terminals() {
             let _ = self.read_herdr_retirement(&binding)?;
         }
         let sockets = self.sockets(overseer);
@@ -1031,6 +1080,8 @@ impl Operation<'_> {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -1093,6 +1144,10 @@ impl Operation<'_> {
         Ok(Ok(disposition))
     }
 
+    pub(crate) fn verify_adopted_foreground(&self, binding: &host::HerdrController) -> Result<()> {
+        binding.require_retirement_target()
+    }
+
     /// Recheck the exact adopted target immediately before the existing
     /// identity stop. Address-level kill has no compare-pid precondition
     /// and can hit the recovery program if the original ends in between.
@@ -1110,7 +1165,7 @@ impl Operation<'_> {
         if !self.obligations.stands(&terminal) {
             return Ok(Err("hc-terminal-not-standing"));
         }
-        if let Err(error) = binding.require_retirement_target() {
+        if let Err(error) = self.verify_adopted_foreground(binding) {
             return Ok(Err(error.key()));
         }
         self.stop_process(token, owns).map(Ok)
@@ -1133,6 +1188,8 @@ impl Operation<'_> {
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -1177,9 +1234,141 @@ impl Operation<'_> {
         Ok(read)
     }
 
+    pub(crate) fn observe_runner(&mut self, opened: &OpenedPane) -> Result<Observed<Runner>> {
+        Ok(match &opened.host {
+            TerminalHost::Tmux(_) => match self.observe_pane(opened)? {
+                Observed::Present(pane) => Observed::Present(Runner::Tmux(pane)),
+                Observed::Gone { cause } => Observed::Gone { cause },
+                Observed::Unobservable { cause } => Observed::Unobservable { cause },
+            },
+            TerminalHost::Herdr { herdr } => {
+                let runner = Runner::Herdr(herdr.clone());
+                match self.runner_pid(&runner)? {
+                    Reading::Live(_) => Observed::Present(runner),
+                    Reading::Gone => Observed::Gone {
+                        cause: "hc-program-ended",
+                    },
+                    Reading::Unreadable { cause } => Observed::Unobservable { cause },
+                }
+            }
+        })
+    }
+
+    pub(crate) fn runner_pid(&mut self, runner: &Runner) -> Result<Reading<u32>> {
+        let herdr = match runner {
+            Runner::Tmux(pane) => return self.pane_pid(pane),
+            Runner::Herdr(herdr) => herdr,
+        };
+        Ok(match herdr.terminal.managed_live(&herdr.original) {
+            Ok(true) => Reading::Live(herdr.original.pid),
+            Ok(false) => match self.read_managed_retirement(herdr)? {
+                Ok(host::HerdrRetirement::Standing) => Reading::Unreadable {
+                    cause: "hc-program-mismatch",
+                },
+                Ok(_) => Reading::Gone,
+                Err(cause) => Reading::Unreadable { cause },
+            },
+            Err(error) => Reading::Unreadable { cause: error.key() },
+        })
+    }
+
+    fn read_managed_retirement(
+        &mut self,
+        herdr: &HerdrOpened,
+    ) -> Result<std::result::Result<host::HerdrRetirement, &'static str>> {
+        let disposition = match herdr.terminal.original_retirement(&herdr.original) {
+            Ok(disposition) => disposition,
+            Err(error) => return Ok(Err(error.key())),
+        };
+        if !matches!(disposition, host::HerdrRetirement::Standing) {
+            self.discharge(Discharge::HerdrProgram {
+                opened: herdr.clone(),
+                disposition: disposition.word(),
+            })?;
+        }
+        Ok(Ok(disposition))
+    }
+
+    /// Stop only kernel identities this managed opening owns. The Herdr
+    /// address itself has no compare-and-stop command.
+    pub(crate) fn stop_managed_runner(
+        &mut self,
+        herdr: &HerdrOpened,
+        identity: Option<&Identity>,
+        owns: &dyn Fn(&str) -> bool,
+    ) -> Result<&'static str> {
+        let pending = match self.read_managed_retirement(herdr)? {
+            Ok(host::HerdrRetirement::Standing) => true,
+            Ok(_) => false,
+            Err(cause) => return Ok(cause),
+        };
+        if !pending {
+            if let Some(identity) = identity {
+                self.read_process(identity)?;
+            }
+            return Ok("gone");
+        }
+        if !self.obligations.stands(&Obligation::HerdrProgram {
+            opened: herdr.clone(),
+        }) {
+            return Ok("hc-terminal-not-standing");
+        }
+        if let Some(foreground) = identity
+            && let Some(token) = self.standing_process(foreground)
+        {
+            match process::still_runs(foreground) {
+                Reading::Live(_) => {
+                    let binding = host::HerdrController {
+                        terminal: herdr.terminal.clone(),
+                        original: herdr.original.clone(),
+                        foreground: foreground.clone(),
+                    };
+                    if let Err(error) = binding.require_retirement_target() {
+                        return Ok(error.key());
+                    }
+                    match self.stop_process(token, owns)?.answer() {
+                        Stop::Stopped { .. } | Stop::AlreadyGone => {}
+                        Stop::IdentityStale => return Ok("identity-stale"),
+                        Stop::Timeout { .. } => return Ok("identity-timeout"),
+                        Stop::Unreadable { .. } => return Ok("identity-unreadable"),
+                    }
+                }
+                Reading::Gone => {
+                    self.read_process(foreground)?;
+                }
+                Reading::Unreadable { cause } => return Ok(cause),
+            }
+        }
+        match herdr.terminal.managed_live(&herdr.original) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.add(Obligation::Process(herdr.original.clone()))?;
+                let Some(token) = self.standing_process(&herdr.original) else {
+                    return Ok("hc-original-not-standing");
+                };
+                match self.stop_process(token, &|_| false)?.answer() {
+                    Stop::Stopped { .. } | Stop::AlreadyGone => {}
+                    Stop::IdentityStale => return Ok("identity-stale"),
+                    Stop::Timeout { .. } => return Ok("identity-timeout"),
+                    Stop::Unreadable { .. } => return Ok("identity-unreadable"),
+                }
+            }
+            Err(error) => return Ok(error.key()),
+        }
+        Ok(match self.read_managed_retirement(herdr)? {
+            Ok(disposition) => disposition.word(),
+            Err(cause) => cause,
+        })
+    }
+
     /// The recorded phase pane as it reads on its own server; one gone, or
     /// its server with it, discharges the recorded pane by that read.
     pub fn observe_pane(&mut self, opened: &OpenedPane) -> Result<Observed<Pane>> {
+        let Some(opened) = opened.tmux() else {
+            return Ok(Observed::Unobservable {
+                cause: "opening-host-mismatch",
+            });
+        };
         let observed = observe_pane(opened);
         if let Observed::Gone { .. } = &observed {
             self.discharge(Discharge::Pane {
@@ -1312,18 +1501,28 @@ impl Operation<'_> {
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
     ) -> Result<Reading<(Foreground, State, String)>> {
-        let pid = match self.pane_pid(pane)? {
+        self.read_runner_screen(&Runner::Tmux(pane.clone()), harness, owns, recorded)
+    }
+
+    pub(crate) fn read_runner_screen(
+        &mut self,
+        runner: &Runner,
+        harness: Harness,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: Option<&Identity>,
+    ) -> Result<Reading<(Foreground, State, String)>> {
+        let pid = match self.runner_pid(runner)? {
             Reading::Live(pid) => pid,
             Reading::Gone => return Ok(Reading::Gone),
             Reading::Unreadable { cause } => return Ok(Reading::Unreadable { cause }),
         };
         let foreground = self.foreground_of(pid, owns, recorded)?;
-        let (screen, foreground) = match host::capture(pane) {
+        let (screen, foreground) = match runner.capture() {
             Ok(screen) if foreground.harness.is_none() => (screen, foreground),
             capture => {
                 // The pane can vanish during capture, or a shell can take
                 // over and draw a prompt that looks like the composer.
-                let after_pid = match self.pane_pid(pane)? {
+                let after_pid = match self.runner_pid(runner)? {
                     Reading::Live(pid) => pid,
                     Reading::Gone => return Ok(Reading::Gone),
                     Reading::Unreadable { cause } => return Ok(Reading::Unreadable { cause }),
@@ -1423,6 +1622,9 @@ impl Operation<'_> {
     /// the controller record that still names it as the next recovery's
     /// session anchor.
     pub(crate) fn return_recovery_pane(&mut self, overseer: &Overseer) -> Result<()> {
+        if let Some(binding) = overseer.herdr()? {
+            let _ = self.read_herdr_retirement(&binding)?;
+        }
         if let Some(key) = self.overseer_pane_key(overseer) {
             self.discharge(Discharge::Pane {
                 pane: key,
@@ -1439,6 +1641,17 @@ impl Operation<'_> {
     /// socket, or none with the recorded server's process gone, proves the
     /// window gone with its server, discharged by that read.
     pub fn close_overseer_window(&mut self, overseer: &Overseer) -> Result<WindowClose> {
+        if let Some(binding) = overseer.herdr()? {
+            return Ok(match self.read_herdr_retirement(&binding)? {
+                Ok(host::HerdrRetirement::Standing) => WindowClose::Unobservable {
+                    cause: "hc-foreground-live",
+                },
+                Ok(disposition) => WindowClose::Herdr {
+                    disposition: disposition.word(),
+                },
+                Err(cause) => WindowClose::Unobservable { cause },
+            });
+        }
         let Some(key) = self.overseer_pane_key(overseer) else {
             return Ok(WindowClose::Unrecorded);
         };
@@ -1945,6 +2158,61 @@ impl Operation<'_> {
             Ok(()) => Delivery::Pasted,
             Err(e) => Delivery::Unanswered(e),
         })
+    }
+
+    pub(crate) fn deliver_runner(
+        &mut self,
+        runner: &Runner,
+        identity: Option<&Identity>,
+        text: &str,
+        delivering: Phase,
+    ) -> Result<Delivery> {
+        let herdr = match runner {
+            Runner::Tmux(pane) => {
+                return match self.standing_pane(pane.clone()) {
+                    Ok(token) => self.deliver(&token, text, delivering),
+                    Err(_) => Ok(Delivery::Unsent(Error::refused("pane-not-standing", &[]))),
+                };
+            }
+            Runner::Herdr(herdr) => herdr,
+        };
+        let Some(identity) = identity.filter(|id| self.standing_process(id).is_some()) else {
+            return Ok(Delivery::Unsent(Error::refused(
+                "hc-foreground-not-standing",
+                &[],
+            )));
+        };
+        let binding = host::HerdrController {
+            terminal: herdr.terminal.clone(),
+            original: herdr.original.clone(),
+            foreground: identity.clone(),
+        };
+        if !self.obligations.stands(&Obligation::HerdrProgram {
+            opened: herdr.clone(),
+        }) {
+            return Ok(Delivery::Unsent(Error::refused(
+                "hc-terminal-not-standing",
+                &[],
+            )));
+        }
+        if let Err(error) = binding.require_retirement_target() {
+            return Ok(Delivery::Unsent(error));
+        }
+        let saved = self
+            .phase
+            .clone()
+            .ok_or_else(|| Error::refused("hc-delivery-phase-unrecorded", &[]))?;
+        self.record_phase(delivering)?;
+        Ok(
+            match herdr.terminal.send(&herdr.original, identity, true, text) {
+                Ok(()) => Delivery::Pasted,
+                Err(error) if host::paste_was_unsent(&error) => {
+                    self.record_phase(saved)?;
+                    Delivery::Unsent(error)
+                }
+                Err(error) => Delivery::Unanswered(error),
+            },
+        )
     }
 
     /// The user turns the session file `file` records.
