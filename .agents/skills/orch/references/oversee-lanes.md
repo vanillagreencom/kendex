@@ -32,7 +32,9 @@ A hosted lane can wait for its own queued pull request, for another pull request
 ### The lane's steps before a park
 
 1. Commit the work and push the branch to `origin`.
-2. In the worktree, read `git status --porcelain`, `git rev-parse HEAD`, `git branch --show-current` and `date -u +%Y-%m-%dT%H:%M:%SZ`. A nonempty status stops here.
+2. In the worktree, read `git status --porcelain` and `git stash list`. Continue once both commands succeed and both outputs are empty.
+   - Clear a nonempty stash list from oldest to newest. Push each entry with `.agents/skills/github/scripts/git-https-auth push origin 'stash@{N}:refs/heads/recovery/[ITEM]/stash-N'`. If that recovery ref is already in use, choose the next unused numeric suffix on the destination. Drop the entry with `git stash drop 'stash@{N}'` after the push succeeds. For an entry whose work is already merged, drop it directly. Recheck both readings.
+   - Read `git rev-parse HEAD`, `git branch --show-current` and `date -u +%Y-%m-%dT%H:%M:%SZ`.
 3. With the harness file tool, write `tmp/park-status.json` as `{ "head": "[SHA]", "branch": "[BRANCH]", "porcelain": "", "at": "[UTC_TIME]" }` from those readings.
 4. Write a notice to `tmp/park-request.md`. Name the repository, the lane's own pull request if any, and what the lane waits on: the blocking pull request and the step it holds, its ask, or a hold with no wait.
 5. Send it with `.agents/skills/mailbox/scripts/lane-mail notice --item [ITEM_KEY] --file tmp/park-request.md`. Then change no file while it waits.
@@ -44,7 +46,7 @@ The close judges a park before it signals anything, and refuses one that fails a
 - the provider can stop and start the disk again (`stop-sandbox --check`); a local lane never parks;
 - an ask park's ask is the lane's oldest open one;
 - a named pull request is OPEN; a dependency park needs only the blocking pull request open;
-- the lane's head stands on the sandbox's `origin`. On `reason=unpushed`, tell the lane to push, then park again;
+- the lane's head stands on the sandbox's `origin` and its common Git directory holds no stash. On `reason=unpushed`, tell the lane to push, then park again;
 - `tmp/park-status.json` under the lane's `mail_root` names that branch and head with an empty status and a time.
   - File reads cannot prove current cleanliness: the lane owns the status reading and its quiet wait after the notice.
   - A hold park needs this pushed-head and clean-status proof too;

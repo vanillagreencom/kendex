@@ -6273,6 +6273,92 @@ fn a_park_stops_the_sandbox_and_records_parked() {
     }
 }
 
+#[test]
+fn a_queue_park_refuses_a_stash_until_it_is_gone() {
+    const STASH: &str = "0123456789abcdef0123456789abcdef01234567";
+    for (path, contents) in [
+        ("/w/main/.git/refs/stash", format!("{STASH}\n")),
+        (
+            "/w/main/.git/packed-refs",
+            format!("# pack-refs with: peeled fully-peeled sorted\n{STASH} refs/stash\n"),
+        ),
+    ] {
+        let fleet = Fleet::park_world();
+        fleet.write_lanes(vec![with("repo", json!("o/r"))]);
+        fleet.plant_tracker("KEN-1", "started");
+        fleet.disk(path, &contents);
+        let park = json!({"op": "close-lane", "item": "KEN-1", "mode": {"park": {"pr": 7}}});
+
+        let before = fleet.lane("KEN-1");
+        let refused = fleet.close(park.clone());
+        assert_eq!(
+            refused["refusal"]["key"], "park-refused",
+            "{path}: {refused}"
+        );
+        let fields = refusal_fields(&refused);
+        assert_eq!(fields["reason"], "unpushed", "{path}: {refused}");
+        assert_eq!(fields["stash"], STASH, "{path}: {refused}");
+        assert_eq!(fleet.lane("KEN-1"), before);
+        assert!(
+            !fleet
+                .provider_calls()
+                .iter()
+                .any(|c| c.starts_with("stop ") || c == "stop-sandbox --item KEN-1")
+        );
+
+        fleet.undisk(path);
+        let parked = fleet.close(park);
+        assert_eq!(parked["result"]["word"], "parked", "{path}: {parked}");
+        assert_eq!(fleet.lane("KEN-1")["status"], "parked");
+    }
+}
+
+#[test]
+fn a_queue_park_falls_back_on_the_head_only_after_proving_stash_absence() {
+    for (path, touch_status, expected) in [
+        ("/w/ken-1/.git", None, "worktree-unread"),
+        ("/w/main/.git/refs/stash", None, "worktree-unread"),
+        ("/w/main/.git/refs/stash", Some("1"), "worktree-unread"),
+        ("/w/main/.git/packed-refs", None, "worktree-unread"),
+        ("/w/main/.git/worktrees/ken-1/HEAD", None, "parked"),
+    ] {
+        let mut fleet = Fleet::park_world();
+        fleet.write_lanes(vec![with("repo", json!("o/r"))]);
+        fleet.plant_tracker("KEN-1", "started");
+        std::fs::write(
+            support::item_record(fleet.state_dir(), "KEN-1"),
+            r#"{"version":1,"issue_id":"KEN-1","branch":"ken-1"}"#,
+        )
+        .unwrap();
+        fleet.answer("CAT_PATH", path);
+        fleet.answer("CAT_STATUS", if touch_status.is_some() { "2" } else { "1" });
+        if let Some(status) = touch_status {
+            fleet.answer("TOUCH_STATUS", status);
+        }
+        let before = fleet.lane("KEN-1");
+        let answer =
+            fleet.close(json!({"op": "close-lane", "item": "KEN-1", "mode": {"park": {"pr": 7}}}));
+        if expected == "parked" {
+            assert_eq!(answer["result"]["word"], expected, "{path}: {answer}");
+            assert_eq!(fleet.lane("KEN-1")["status"], "parked");
+        } else {
+            assert_eq!(answer["refusal"]["key"], "park-refused", "{path}: {answer}");
+            assert_eq!(
+                refusal_fields(&answer)["reason"],
+                expected,
+                "{path}: {answer}"
+            );
+            assert_eq!(fleet.lane("KEN-1"), before);
+            assert!(
+                !fleet
+                    .provider_calls()
+                    .iter()
+                    .any(|c| c.starts_with("stop ") || c == "stop-sandbox --item KEN-1")
+            );
+        }
+    }
+}
+
 fn hold_request() -> Value {
     json!({"op": "close-lane", "item": "KEN-1", "mode": {"park": {"hold": true}}})
 }

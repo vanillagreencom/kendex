@@ -624,6 +624,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Run the build, install and verification work the project's own instructions require after a merge. This workflow defines no generic command and infers none.
    - The route the project's own instructions name records its install record (`.kendex-lock.json`). The lane never records it after a merge or a restack.
    - Report the command and its diagnostic on a verification failure.
+   - In a hosted lane, run `git stash list` in the lane worktree before close-out. Clear a nonempty list using the recovery pushes and drops in [The lane's steps before a park](../references/oversee-lanes.md#the-lanes-steps-before-a-park). Continue once the read succeeds with an empty list. If the read or cleanup fails, take § 7's unfinished close-out route.
 
    **The close-out in a confined lane.** Skip the copy and the archived close-out below. Where the verification passed, run the close-out with no `--archive` pair:
 
