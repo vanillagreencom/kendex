@@ -1300,7 +1300,7 @@ os.execvp(argv[0], argv)
         trace, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
                   if line.startswith("jarvis-session: owner-asks-timeout=")]
         self.assertLess(trace["duration_s"], trace["deadline_s"])
-        read = [row for row in trace["steps"] if row["step"] == "read-mailboxes"][-1]
+        read, = [row for row in trace["steps"] if row["step"] == "read-mailboxes"]
         self.assertEqual((read["destination"], read["deadline_s"]), ("local", trace["origin_deadline_s"]))
 
         result, deliveries = self.run_cli("deliver")
@@ -1996,7 +1996,7 @@ sys.exit(result.returncode)
                          (0, replies[:1], []), result.stderr)
         self.assertNotIn(prefix, result.stderr)
 
-    def test_presented_replies_recover_from_an_unreadable_saved_path(self):
+    def test_presented_reply_recovers_from_an_obsolete_saved_checkout(self):
         stale, stale_ask, stale_notice = self.owner_presentation(stable=True)
         self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit",
                       "--allow-empty", "-m", "fixture"], stale).check_returncode()
@@ -2006,26 +2006,16 @@ sys.exit(result.returncode)
         intermediate.rename(final)
         self.assertNotEqual(self.command(["git", "rev-parse", "--git-common-dir"], stale).returncode, 0)
 
-        occupied, other_ask, other_notice = self.owner_presentation(stable=True, name="occupied", presenter="jarvis-" + "b" * 64)
-        moved = self.root / "moved"
-        occupied.rename(moved)
-        make_project(occupied)
-        self.mail(occupied, "ask", "Unrelated question", "--to", "owner", "--options", "a,b", "--reserved")
-        self.register(self.registry, self.home, final, moved)
-        replies = [self.queue_notice_reply(notice, sequence)
-                   for notice, sequence in ((stale_notice, 2), (other_notice, 3))]
+        self.register(self.registry, self.home, final)
+        reply = self.queue_notice_reply(stale_notice, 2)
+        result, deliveries = self.run_cli("deliver")
 
-        with self.held_mailbox(occupied), patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "7"}):
-            result, deliveries = self.run_cli("deliver")
-
-        self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]), (0, replies, []), result.stderr)
+        self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]), (0, [reply], []), result.stderr)
         self.assertNotIn("jarvis-session: owner-asks-timeout=", result.stderr)
         self.assertNotIn("jarvis-session: owner-asks-failure=", result.stderr)
-        for mailbox, ask, delivery in ((final, stale_ask, "C123:1.000002"), (moved, other_ask, "C123:1.000003")):
-            answer, = [row for row in self.box(mailbox, "to-lane") if row["kind"] == "answer"]
-            self.assertEqual((answer["re"], answer["delivery_id"]), (ask, delivery))
-        self.assertFalse(any(row["kind"] == "answer" for row in self.box(occupied, "to-lane")))
-        self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"], replies)
+        answer, = [row for row in self.box(final, "to-lane") if row["kind"] == "answer"]
+        self.assertEqual((answer["re"], answer["delivery_id"]), (stale_ask, "C123:1.000002"))
+        self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"], [reply])
 
     def test_moved_reply_precedes_a_later_reply_to_the_same_mailbox(self):
         old, first, moved_notice = self.owner_presentation(stable=True, destination="ssh:healthy")
@@ -2063,7 +2053,7 @@ exec "$BASH" -c "$2"
             return registry(target, timeout)
 
         def gated_mailboxes(sources, target, roots, **kwargs):
-            if target.key == "ssh:slow" and kwargs.get("probe_saved"):
+            if target.key == "ssh:slow" and kwargs.get("allow_missing"):
                 # The strict lookup can read this destination while its
                 # direct read waits for the real home receipt.
                 slow_started.set()

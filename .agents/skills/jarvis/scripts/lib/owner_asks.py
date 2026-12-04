@@ -103,8 +103,7 @@ MAILBOX_READS = ("lock_refusal=" + shlex.quote(LOCK_REFUSAL) + "\n"
                  + "lock_expiry=" + shlex.quote(LOCK_EXPIRY) + "\n") + r"""set -euo pipefail
 mail=$1
 lock_deadline=$2
-clock=$3
-if [ "$clock" = relative ]; then
+if [ "$3" = relative ]; then
   # Host clocks have different origins. Start one local lock deadline for
   # all reads before probing roots, not another deadline for each verb.
   lock_deadline="$(python3 -I -c 'import sys, time; print(time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)) + int(sys.argv[1]))' "$lock_deadline")"
@@ -116,7 +115,7 @@ work="$(mktemp -d)"
 trap 'wait; rm -rf -- "${work:?}"' EXIT
 seen=()
 for root in "$@"; do
-  if [ "$clock" = once ] && [ ! -d "$root" ]; then
+  if [ "${allow_missing:-false}" = true ] && [ ! -d "$root" ]; then
     # A stale presentation path can have moved. An unreadable path cannot
     # establish absence, even though test -d is false in both cases.
     present="$(python3 -I -c 'import os, sys
@@ -193,7 +192,7 @@ read_mail() {
   (cd -- "$common" && "$BASH" "$mail" "$@") 2>"$job.read.err" || status=$?
   [ ! -s "$job.read.err" ] || cat -- "$job.read.err" >&2
   if [ "$status" = 2 ] && grep -q '^lane-mail: lock-failed=' "$job.read.err"; then
-    if [ "$clock" != once ] && [ "$(tail -n 1 "$job.read.err")" = 'lane-mail: lock-deadline-expired' ]; then
+    if [ "$(tail -n 1 "$job.read.err")" = 'lane-mail: lock-deadline-expired' ]; then
       printf '%s\n' "$lock_expiry" >"$job.refusal"
     else
       printf '%s\n' "$lock_refusal" >"$job.refusal"
@@ -679,21 +678,18 @@ class Sources:
             raise source_failure("project-list", target.key, error) from error
         return roots
 
-    def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, probe_saved=False, saved=None):
+    def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, allow_missing=False, saved=None):
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
         saved = saved or {}
         with self.bounded("prepare-mailboxes", target.key, "mailbox/lane-mail", target.key) as remaining:
-            script = read_marker("mailbox-read") + "\n" + MAILBOX_READS if target.host else MAILBOX_READS
-            if probe_saved:
-                # The old path may hold another mailbox. Leave any lock
-                # wait to the read that follows strict registration lookup.
-                deadline_ns, clock = 0, "once"
-            elif target.host:
+            if target.host:
+                script = read_marker("mailbox-read") + "\n" + MAILBOX_READS
                 deadline_ns = int(max(0, remaining - REMOTE_LOCK_MARGIN) * 1_000_000_000)
                 clock = "relative"
             else:
+                script = MAILBOX_READS
                 # The session clock can have a process-local origin on macOS.
                 # Give lane-mail an OS-clock deadline without restarting its budget.
                 now_ns = time.clock_gettime_ns(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
@@ -701,6 +697,7 @@ class Sources:
                 clock = "absolute"
             closes = "true" if include_closes else "false"
             script = (f"include_closes={closes}\nselected_root={shlex.quote(selected_root or '')}\n"
+                      f"allow_missing={'true' if allow_missing else 'false'}\n"
                       f"skip_roots=({shlex.join(saved)})\n" + script)
         result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
                            shell_args=["-c", script, "owner-asks"], mailbox_read=True, step="read-mailboxes")
@@ -765,7 +762,7 @@ class Sources:
         stable_path = saved_path == "stable"
         selected_root = root if stable_path or root not in roots else None
         return next((record for record in self.mailboxes(target, candidates, include_closes=include_closes,
-                                                        selected_root=selected_root, probe_saved=stable_path)
+                                                        selected_root=selected_root, allow_missing=stable_path)
                      if root == record["root"] or root in record["aliases"]), None)
 
     def reread(self, mailbox):
@@ -1165,8 +1162,9 @@ class Sources:
                 has_origin = bool(presentation["route"].get("origin"))
                 evidence, failure = stable if has_origin else legacy
                 ask = presentation_ask(evidence, presentation) if evidence else None
-                timed_out = failure and (failure.diagnostic or {}).get("key", [])[1:2] == ["timeout"]
-                if has_origin and ask is None and not timed_out:
+                key = (failure.diagnostic or {}).get("key", []) if failure else []
+                terminal = key[1:2] == ["timeout"] or key == ["mailbox/lane-mail", "refusal", "lock-failed"]
+                if has_origin and ask is None and not terminal:
                     missing[notice] = ((destination, root), failure)
                 elif failure is not None:
                     diagnostic(failure, "owner-asks-origin", presentation=notice, destination=destination + ":" + root)
