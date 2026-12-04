@@ -28,7 +28,7 @@ use crate::intent::{
 };
 use crate::journal::{
     self, ClaimIntent, Effect, Env, IntentClaimed, ProgressRecorded, RecordOutcome, RecordProgress,
-    intents, new_intent, push_intent,
+    new_intent, push_intent,
 };
 use crate::protocol::Outcome;
 use crate::record::{self, Document, Locking, null_held};
@@ -541,20 +541,27 @@ pub fn request_transfer(
     r: &RequestTransfer,
     env: &Env,
 ) -> Result<TransferRequested> {
-    request_transfer_at(path, doc, r, env, None)
+    request_transfer_prepared(path, doc, r, env, || {
+        Ok((std::borrow::Cow::Borrowed(r), None))
+    })
 }
 
-fn request_transfer_at(
+/// Prepare a fresh launch only after resolving open transfers, on the same
+/// snapshot as the intent and pending successor the write binds.
+pub fn request_transfer_prepared<'a, E: From<Error>>(
     path: &Path,
     doc: &mut Document,
-    r: &RequestTransfer,
+    r: &'a RequestTransfer,
     env: &Env,
-    socket: Option<&Path>,
-) -> Result<TransferRequested> {
+    prepare: impl FnOnce() -> std::result::Result<
+        (std::borrow::Cow<'a, RequestTransfer>, Option<PathBuf>),
+        E,
+    >,
+) -> std::result::Result<TransferRequested, E> {
     let current = overseer(path, doc)?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
-    let intents = intents(path, doc)?;
+    let intents = journal::intents_matching(path, doc, |_| true)?;
     if let Some(intent) = journal::open_intent(&intents, EffectOp::RequestTransfer, &target)? {
         return Ok(TransferRequested {
             generation,
@@ -562,12 +569,12 @@ fn request_transfer_at(
             effect: Effect::Reconciled { intent },
         });
     }
+    // An open operation on an earlier generation still owns its effects.
+    no_other_controller_intent(&intents, EffectOp::RequestTransfer, &target)?;
+    let (ready, resolved_socket) = prepare()?;
+    let r = ready.as_ref();
     pending_harness(&r.successor)?;
     current.require_tmux_actions()?;
-    // One open controller operation per overseer, not per generation
-    // string: a transfer still open on an earlier generation is reconciled
-    // first.
-    no_other_controller_intent(&intents, EffectOp::RequestTransfer, &target)?;
     refuse_off(path, &current)?;
     check_cause(r, &current)?;
     // A model recovery's binding, judged in the same transition that
@@ -580,7 +587,8 @@ fn request_transfer_at(
         return Err(Error::RecoveryUnbound {
             path: path.to_path_buf(),
             cause,
-        });
+        }
+        .into());
     }
     // The succession compare-and-swap: the six identity
     // keys equal, `session_id` equal or not expected, `pending` equal. A
@@ -604,13 +612,12 @@ fn request_transfer_at(
         return Err(Error::OverseerChanged {
             path: path.to_path_buf(),
             fields: changed,
-        });
+        }
+        .into());
     }
     record::set(record, "pending", value(path, &r.successor)?);
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
-    let socket = socket
-        .map(Path::to_path_buf)
-        .or_else(|| crate::effects::overseer_socket(&current));
+    let socket = resolved_socket.or_else(|| crate::effects::overseer_socket(&current));
     intent.obligations = Some(ObligationRecord {
         standing: vec![Held {
             obligation: Obligation::TmuxTransfer {
@@ -653,7 +660,7 @@ pub fn start_controller(
     }
     let generation = current.as_ref().and_then(|o| o.generation).unwrap_or(0);
     let target = overseer_target(generation);
-    let intents = intents(path, doc)?;
+    let intents = journal::intents_matching(path, doc, |_| true)?;
     if let Some(intent) = journal::open_intent(&intents, EffectOp::StartController, &target)? {
         return Ok(ControllerStarted {
             generation,
@@ -689,7 +696,7 @@ pub fn stop_controller(
     current.herdr()?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
-    let intents = intents(path, doc)?;
+    let intents = journal::intents_matching(path, doc, |_| true)?;
     if let Some(intent) = journal::open_intent(&intents, EffectOp::StopController, &target)? {
         return Ok(StopRequested {
             generation,
@@ -1160,9 +1167,11 @@ fn transition_at(
     socket: Option<&Path>,
 ) -> Result<Report> {
     Ok(match request {
-        Request::RequestTransfer(r) => {
-            Report::RequestTransfer(Box::new(request_transfer_at(path, doc, r, env, socket)?))
-        }
+        Request::RequestTransfer(r) => Report::RequestTransfer(Box::new(
+            request_transfer_prepared(path, doc, r, env, || {
+                Ok::<_, Error>((std::borrow::Cow::Borrowed(r), socket.map(Path::to_path_buf)))
+            })?,
+        )),
         Request::StartController(r) => {
             Report::StartController(Box::new(start_controller(path, doc, r, env)?))
         }
@@ -1885,14 +1894,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
         let id = intend(&path, &transfer(expected()));
+        let marker = fleet(&path).intents[0]
+            .obligations
+            .as_ref()
+            .unwrap()
+            .standing[0]
+            .clone();
         let set = |revision: u64| ObligationRecord {
-            standing: vec![crate::intent::Held {
-                obligation: crate::intent::Obligation::JobSidecar {
-                    record: "/fleet/intents/transfer.job".to_owned(),
+            standing: vec![
+                marker.clone(),
+                crate::intent::Held {
+                    obligation: crate::intent::Obligation::JobSidecar {
+                        record: "/fleet/intents/transfer.job".to_owned(),
+                    },
+                    role: Some(crate::intent::Role::Job),
+                    harness: None,
                 },
-                role: Some(crate::intent::Role::Job),
-                harness: None,
-            }],
+            ],
             discharged: Vec::new(),
             signalled: true,
             revision,
@@ -1945,6 +1963,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
         let id = intend(&path, &transfer(expected()));
+        let marker = fleet(&path).intents[0]
+            .obligations
+            .as_ref()
+            .unwrap()
+            .standing[0]
+            .clone();
         // The job claims: the owner moves from the launcher's to the job's.
         let job = Env {
             owner: Some(crate::intent::Owner {
@@ -1971,7 +1995,7 @@ mod tests {
             harness: None,
         };
         let launcher_set = ObligationRecord {
-            standing: vec![sidecar()],
+            standing: vec![marker.clone(), sidecar()],
             discharged: Vec::new(),
             signalled: true,
             ..Default::default()
@@ -2024,7 +2048,7 @@ mod tests {
                 intent_id: id.clone(),
                 phase: None,
                 obligations: Some(ObligationRecord {
-                    standing: vec![sidecar()],
+                    standing: vec![marker.clone(), sidecar()],
                     discharged: Vec::new(),
                     signalled: true,
                     revision,
@@ -2044,7 +2068,7 @@ mod tests {
         let landed = after.obligations.unwrap();
         assert_eq!(
             landed.standing,
-            vec![sidecar()],
+            vec![marker.clone(), sidecar()],
             "an unguarded write at the current revision lands"
         );
         // A write that replaces the set moves its
@@ -2084,6 +2108,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
         let id = intend(&path, &transfer(expected()));
+        let marker = fleet(&path).intents[0]
+            .obligations
+            .as_ref()
+            .unwrap()
+            .standing[0]
+            .clone();
         let claimant = Env {
             owner: Some(crate::intent::Owner {
                 pid: 777,
@@ -2096,13 +2126,16 @@ mod tests {
             intent_id: id.clone(),
             phase: None,
             obligations: Some(ObligationRecord {
-                standing: vec![crate::intent::Held {
-                    obligation: crate::intent::Obligation::JobSidecar {
-                        record: "/fleet/intents/transfer.job".to_owned(),
+                standing: vec![
+                    marker,
+                    crate::intent::Held {
+                        obligation: crate::intent::Obligation::JobSidecar {
+                            record: "/fleet/intents/transfer.job".to_owned(),
+                        },
+                        role: Some(crate::intent::Role::Job),
+                        harness: None,
                     },
-                    role: Some(crate::intent::Role::Job),
-                    harness: None,
-                }],
+                ],
                 ..Default::default()
             }),
             while_owner: Some(owner()),
@@ -2153,6 +2186,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
         let id = intend(&path, &transfer(expected()));
+        let marker = fleet(&path).intents[0]
+            .obligations
+            .as_ref()
+            .unwrap()
+            .standing[0]
+            .clone();
         let job = Env {
             owner: Some(crate::intent::Owner {
                 pid: 777,
@@ -2165,13 +2204,16 @@ mod tests {
             intent_id: id.clone(),
             phase: None,
             obligations: Some(ObligationRecord {
-                standing: vec![crate::intent::Held {
-                    obligation: crate::intent::Obligation::JobSidecar {
-                        record: "/fleet/intents/transfer.job".to_owned(),
+                standing: vec![
+                    marker.clone(),
+                    crate::intent::Held {
+                        obligation: crate::intent::Obligation::JobSidecar {
+                            record: "/fleet/intents/transfer.job".to_owned(),
+                        },
+                        role: Some(crate::intent::Role::Job),
+                        harness: None,
                     },
-                    role: Some(crate::intent::Role::Job),
-                    harness: None,
-                }],
+                ],
                 ..Default::default()
             }),
             while_owner: Some(owner()),

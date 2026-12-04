@@ -692,11 +692,16 @@ struct ReachArgs {
 impl ReachArgs {
     fn for_transfer(self, path: &Path, allow_herdr: bool) -> Result<agent_runtime::effects::Reach> {
         let saved = record::read_document(path)?
-            .map(|doc| agent_runtime::journal::intents(path, &doc))
+            .map(|doc| {
+                agent_runtime::journal::intents_matching(
+                    path,
+                    &doc,
+                    agent_runtime::intent::Intent::open,
+                )
+            })
             .transpose()?
             .unwrap_or_default()
             .into_iter()
-            .filter(|intent| intent.open())
             .find_map(|intent| intent.transfer_socket().map(Path::to_path_buf));
         Self {
             socket: saved.or(self.socket),

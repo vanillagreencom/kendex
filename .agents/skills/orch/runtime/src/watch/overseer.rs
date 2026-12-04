@@ -3671,10 +3671,8 @@ pub(crate) fn record_marks(
     })
 }
 
-/// The transfer as the `op` command runs it: its successor's posture the
-/// settings' where it carries none, as the `successor` verb fills it,
-/// admitted, applied through the store's entry with the host's facts, its
-/// effect started.
+/// A transfer through the `op` command's store and effect entries. The host
+/// supplies the settings for a fresh transfer.
 #[allow(
     clippy::disallowed_methods,
     reason = "the overseer duty's one request, request-transfer with its cause: the same sequence the op command runs (admit, the store's entry with the kernel's readers, the effect's start), from the duty that read the session dead or walled"
@@ -3685,13 +3683,10 @@ pub fn run_transfer(
     env: &agent_runtime::journal::Env,
     locking: agent_runtime::record::Locking,
     clock: &dyn agent_runtime::clock::Clock,
-    mut request: RequestTransfer,
+    request: RequestTransfer,
 ) -> crate::error::Result<String> {
-    agent_runtime::controller::successor::posture(&mut request.successor, &settings.launch)?;
-    let mut request = crate::ops::Request::RequestTransfer(Box::new(request));
-    let held_brief = crate::ops::successor::overseer_defaults(&mut request, path)?;
-    crate::ops::admit(&request, settings)?;
-    let host = crate::ops::Host::kernel();
+    let request = crate::ops::Request::RequestTransfer(Box::new(request));
+    let host = crate::ops::Host::kernel().judging(settings);
     let applied = crate::ops::apply_on(path, &request, env, locking, &host)?;
     let crate::ops::Report::RequestTransfer(report) = &applied.report else {
         unreachable!("a transfer request reports its transfer")
@@ -3701,15 +3696,6 @@ pub fn run_transfer(
         | agent_runtime::journal::Effect::Reconciled { intent }
         | agent_runtime::journal::Effect::Supersedes { intent } => intent.id.clone(),
     };
-    // The intent stands: a brief that cannot be written names it, so the
-    // reconcile that finds it is the caller's next step.
-    if let Some(held) = &held_brief {
-        held.write()
-            .map_err(|error| crate::error::Error::Persisted {
-                intent: intent.clone(),
-                error: Box::new(error),
-            })?;
-    }
     crate::effects::run(
         path,
         &request,

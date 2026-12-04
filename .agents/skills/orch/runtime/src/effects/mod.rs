@@ -370,6 +370,24 @@ pub fn run(
     locking: Locking,
     clock: &dyn Clock,
 ) -> Result<Option<Effected>> {
+    let mut launch;
+    let request = if let (Request::RequestTransfer(original), Report::RequestTransfer(transfer)) =
+        (request, report)
+        && let Effect::Persisted { intent } = &transfer.effect
+    {
+        let mut prepared = original.clone();
+        prepared.successor = transfer.pending.clone();
+        launch = Request::RequestTransfer(prepared);
+        if let Some(brief) = crate::ops::successor::overseer_defaults(&mut launch, path)? {
+            brief.write().map_err(|error| Error::Persisted {
+                intent: intent.id.clone(),
+                error: Box::new(error),
+            })?;
+        }
+        &launch
+    } else {
+        request
+    };
     run_configured(request, report, || {
         if let Some(socket) = live_effect(report).and_then(effect_socket) {
             let mut reach = fleet_mailbox(settings);
@@ -1084,7 +1102,7 @@ pub fn reconcile(
     locking: Locking,
     clock: &dyn Clock,
 ) -> Result<ReconcileRun> {
-    let fleet = fleet(path)?;
+    let fleet = load(path)?.into_fleet_matching(path, |_| true)?;
     let controller = fleet.overseer.as_ref();
     let herdr = controller
         .map(agent_runtime::controller::Overseer::herdr)

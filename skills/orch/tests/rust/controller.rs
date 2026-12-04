@@ -1099,73 +1099,91 @@ fn a_transfer_judges_the_successor_by_the_walks_sign_in_answer() {
 /// refused before its brief is typed, the predecessor left running.
 #[test]
 fn a_successor_running_another_account_than_its_launch_named_is_refused_before_retirement() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
-    let mut runner = suite_runner(&server, "stub-rehomed");
-    runner.init_fleet();
-    gated_readiness(&mut runner);
-    let capture = dir.path().join("capture");
-    let capturing = dir.path().join("capturing");
-    let rehome = dir.path().join("rehome");
-    mkfifo(&capture);
-    mkfifo(&rehome);
-    let wrapper = dir.path().join("claude");
-    write_executable(
-        &wrapper,
-        format!(
-            "#!/bin/bash\nif [ \"${{1:-}}\" != --version ]; then\n  exec 9<>'{}'\n  read -r -t 40 -u 9 _ || exit 124\n  exec 9<&-\nfi\nexec '{}' \"$@\"\n",
-            rehome.display(),
-            stub("stub-rehomed").display(),
-        ),
-    );
-    runner.stub = wrapper;
-    let tools = dir.path().join("tools");
-    std::fs::create_dir(&tools).unwrap();
-    write_executable(
-        &tools.join("tmux"),
-        format!(
-            "#!/bin/bash\n[ ! -e \"$TMUX_HOLD_MARK\" ] || unset TMUX_HOLD_FIFO\nexec '{}' \"$@\"\n",
-            fixtures().join("tmux-hold/tmux").display(),
-        ),
-    );
-    runner.tools = Some(tools);
-    runner.env.extend([
-        ("TMUX_HOLD_VERB".to_owned(), "capture-pane".to_owned()),
-        ("TMUX_HOLD_FIFO".to_owned(), capture.display().to_string()),
-        ("TMUX_HOLD_MARK".to_owned(), capturing.display().to_string()),
-    ]);
-    let predecessor = Owned::sleep();
-    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
-    runner.transfer_started(&transfer_request(&server, runner.state_dir()));
-    // The gate saw the wrapper on the named seat before asking to see an
-    // idle composer. Rehome by exec while the capture is held.
-    wait_until(
-        "capture reached after the initial account read",
-        SETTLE,
-        || capturing.exists(),
-    );
-    let pane = runner_pane(&server);
-    release_hold(&rehome, SETTLE, || format!("wrapper in {pane}"));
-    await_drawn(&server, &pane, "? for shortcuts");
-    release_hold(&capture, SETTLE, || format!("capture of {pane}"));
-    let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
-    assert_eq!(intent["outcome"], "failed", "{intent}");
-    let account = runner.state_dir().display().to_string();
-    assert_eq!(
-        intent["observation"]["note"], "successor-wrong-account",
-        "{intent}"
-    );
-    assert_eq!(intent["observation"]["account"], account.as_str());
-    assert_eq!(
-        intent["observation"]["found"],
-        format!("{account}-wrapped"),
-        "{intent}"
-    );
-    assert_eq!(
-        intent["phase"]["phase"], "window-opened",
-        "no brief was typed"
-    );
-    assert!(live(predecessor.pid()), "the predecessor keeps running");
+    for replay in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = suite_runner(&server, "stub-rehomed");
+        runner.init_fleet();
+        gated_readiness(&mut runner);
+        let capture = dir.path().join("capture");
+        let capturing = dir.path().join("capturing");
+        let rehome = dir.path().join("rehome");
+        mkfifo(&capture);
+        mkfifo(&rehome);
+        let wrapper = dir.path().join("claude");
+        write_executable(
+            &wrapper,
+            format!(
+                "#!/bin/bash\nif [ \"${{1:-}}\" != --version ]; then\n  exec 9<>'{}'\n  read -r -t 40 -u 9 _ || exit 124\n  exec 9<&-\nfi\nexec '{}' \"$@\"\n",
+                rehome.display(),
+                stub("stub-rehomed").display(),
+            ),
+        );
+        runner.stub = wrapper;
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        write_executable(
+            &tools.join("tmux"),
+            format!(
+                "#!/bin/bash\n[ ! -e \"$TMUX_HOLD_MARK\" ] || unset TMUX_HOLD_FIFO\nexec '{}' \"$@\"\n",
+                fixtures().join("tmux-hold/tmux").display(),
+            ),
+        );
+        runner.tools = Some(tools);
+        runner.env.extend([
+            ("TMUX_HOLD_VERB".to_owned(), "capture-pane".to_owned()),
+            ("TMUX_HOLD_FIFO".to_owned(), capture.display().to_string()),
+            ("TMUX_HOLD_MARK".to_owned(), capturing.display().to_string()),
+        ]);
+        let predecessor = Owned::sleep();
+        plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+        let started = runner.transfer_started(&transfer_request(&server, runner.state_dir()));
+        // The gate saw the wrapper on the named seat before asking to see an
+        // idle composer. Rehome by exec while the capture is held.
+        wait_until(
+            "capture reached after the initial account read",
+            SETTLE,
+            || capturing.exists(),
+        );
+        let pane = runner_pane(&server);
+        if replay {
+            let job = started["owner"]["pid"].as_u64().unwrap() as u32;
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{job}")])
+                .status();
+            wait_until("the opening job ended", SETTLE, || !live(job));
+            assert_eq!(
+                runner.fleet()["intents"][0]["phase"]["phase"],
+                "window-opened"
+            );
+        }
+        release_hold(&rehome, SETTLE, || format!("wrapper in {pane}"));
+        await_drawn(&server, &pane, "? for shortcuts");
+        let intent = if replay {
+            runner.tools = None;
+            runner.reconcile_one()["intent"].clone()
+        } else {
+            release_hold(&capture, SETTLE, || format!("capture of {pane}"));
+            runner.wait_intent_settled("request-transfer:", SETTLE)
+        };
+        assert_eq!(intent["outcome"], "failed", "{intent}");
+        let account = runner.state_dir().display().to_string();
+        assert_eq!(
+            intent["observation"]["note"], "successor-wrong-account",
+            "{intent}"
+        );
+        assert_eq!(intent["observation"]["account"], account.as_str());
+        assert_eq!(
+            intent["observation"]["found"],
+            format!("{account}-wrapped"),
+            "{intent}"
+        );
+        assert_eq!(
+            intent["phase"]["phase"], "window-opened",
+            "no brief was typed"
+        );
+        assert!(live(predecessor.pid()), "the predecessor keeps running");
+    }
 }
 
 fn split_sleep_sibling(server: &Server, pane: &str) -> (String, u32) {
@@ -4376,118 +4394,308 @@ fn an_unproven_predecessor_is_never_replaced_and_its_pane_never_closed() {
 /// answering again, the reconcile closes the window and publishes.
 #[test]
 fn a_publication_waits_for_the_predecessors_window_to_read() {
+    for login_wall in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = suite_runner(&server, "stub-confirm");
+        runner.init_fleet();
+        let predecessor = Owned::sleep();
+        // The record names an idle pane on this server as the predecessor's,
+        // with the held child as its identity: the identity stops, the pane
+        // stands for the window close.
+        let idle = server.open_idle("overseer", runner.state_dir());
+        let split = tmux(
+            &server.socket,
+            &[
+                "split-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id} #{pane_pid}",
+                "-t",
+                &idle,
+                "exec /bin/sleep 90",
+            ],
+        );
+        assert!(split.status.success(), "{}", stderr(&split));
+        let sibling = String::from_utf8(split.stdout).unwrap();
+        let (sibling, pid) = sibling.trim().split_once(' ').unwrap();
+        let sibling_identity = agent_runtime::process::Identity {
+            pid: pid.parse().unwrap(),
+            start: start_of(pid.parse().unwrap()),
+        };
+        let record = record_on(
+            &server,
+            runner.state_dir(),
+            &idle,
+            Some((predecessor.pid(), &predecessor.start())),
+        );
+        plant(&runner, record.clone());
+        let brief = runner.state_dir().join("handoff.md");
+        std::fs::write(&brief, "HANDOFF\n").unwrap();
+        runner.tools = Some(fixtures().join("tmux-fail"));
+        runner.env.push(("TMUX_REAL".to_owned(), which_tmux()));
+        runner
+            .env
+            .push(("TMUX_FAIL_VERB".to_owned(), "kill-pane".to_owned()));
+        let mut request = request_for(&record, runner.state_dir(), "live");
+        request["brief_file"] = json!(brief.display().to_string());
+        runner.transfer_started(&request);
+        let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
+        assert_eq!(intent["outcome"], "unconfirmed", "{intent}");
+        assert_eq!(intent["observation"]["note"], "predecessor-window-unread");
+        assert_eq!(intent["observation"]["retired"], true);
+        assert!(
+            intent["observation"]["cause"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("pane-close:"),
+            "{intent}"
+        );
+        // A failed publication consumed nothing: the predecessor's window stands
+        // among the held handles, beside the runner's own, which the publication
+        // did not take.
+        assert!(
+            intent["observation"]["remaining"]
+                .as_array()
+                .is_some_and(|rows| rows
+                    .iter()
+                    .any(|o| o["kind"] == "pane" && o["pane"] == json!(idle))),
+            "{intent}"
+        );
+        // The runner's own process was not published either: a failed
+        // publication consumes nothing.
+        assert!(
+            intent["obligations"]["standing"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|o| o["kind"] == "process")),
+            "the unpublished runner stands: {intent}"
+        );
+        assert_eq!(intent["phase"]["phase"], "identity-read");
+        assert!(!live(predecessor.pid()), "the predecessor was retired");
+        assert!(server.panes().contains(&idle), "its window stands unread");
+        assert_eq!(
+            runner.stub_turns(runner.state_dir(), runner.state_dir()),
+            vec!["HANDOFF".to_owned()],
+            "the brief was delivered"
+        );
+        let overseer = runner.fleet()["controller"].clone();
+        assert_eq!(overseer["generation"], 3, "nothing published");
+        assert!(
+            overseer["pending"]["runner"]["pid"].is_u64(),
+            "the runner is kept"
+        );
+        // The host answers again: the reconcile closes the window and publishes.
+        runner.tools = None;
+        runner.env.retain(|(name, _)| name != "TMUX_FAIL_VERB");
+        if login_wall {
+            let successor = intent["phase"]["pane"].as_str().unwrap();
+            let successor_pid = intent["phase"]["pid"].as_u64().unwrap() as u32;
+            let (runner_sibling, runner_sibling_pid) = split_sleep_sibling(&server, successor);
+            let tools = dir.path().join("publication-screen");
+            let screen = tools.join("capture");
+            std::fs::create_dir(&tools).unwrap();
+            write_executable(
+                &tools.join("tmux"),
+                format!(
+                    r#"#!/bin/sh
+    capture=
+    target=
+    for arg; do
+      case "$arg" in capture-pane) capture=1;; '{successor}') target=1;; esac
+    done
+    if [ "$capture$target" = 11 ]; then exec cat '{screen}'; fi
+    exec '{tmux}' "$@"
+    "#,
+                    screen = screen.display(),
+                    tmux = which_tmux(),
+                ),
+            );
+            runner.tools = Some(tools);
+            std::fs::write(&screen, "Do you want to proceed?\n").unwrap();
+            let prompt = runner.reconcile_one();
+            assert_eq!(prompt["intent"]["outcome"], "unconfirmed", "{prompt}");
+            assert_eq!(
+                prompt["intent"]["observation"]["cause"], "successor-dialog-open",
+                "{prompt}"
+            );
+            assert!(live(successor_pid));
+
+            std::fs::write(&screen, "Not logged in · Please run /login\n").unwrap();
+            let refused = runner.reconcile_one();
+            assert_eq!(refused["intent"]["outcome"], "failed", "{refused}");
+            assert_eq!(
+                refused["intent"]["observation"]["cause"], "auth-wall",
+                "{refused}"
+            );
+            assert_eq!(
+                refused["intent"]["observation"]["retired"], true,
+                "{refused}"
+            );
+            let controller = &runner.fleet()["controller"];
+            assert_eq!(
+                controller["unproved"][0]["account"],
+                json!(runner.state_dir()),
+                "{refused}"
+            );
+            assert_eq!(controller["generation"], 3);
+            assert!(!server.panes().iter().any(|id| id == successor));
+            assert!(!live(successor_pid));
+            assert!(server.panes().contains(&idle));
+            assert!(server.panes().iter().any(|id| id == sibling));
+            assert!(live(sibling_identity.pid));
+            assert!(server.panes().contains(&runner_sibling));
+            assert!(live(runner_sibling_pid));
+            continue;
+        }
+        let report = runner.reconcile_one();
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        assert_eq!(
+            report["intent"]["observation"]["predecessor_window"],
+            "closed"
+        );
+        assert!(
+            !server.panes().contains(&idle),
+            "the recorded pane is closed"
+        );
+        assert!(server.panes().iter().any(|id| id == sibling));
+        assert_eq!(
+            agent_runtime::process::still_runs(&sibling_identity),
+            agent_runtime::reading::Reading::Live(sibling_identity),
+        );
+        let overseer = runner.fleet()["controller"].clone();
+        assert_eq!(overseer["generation"], 4);
+        let successor = overseer["pane"].as_str().unwrap().to_owned();
+        assert_eq!(overseer["harness_pid"], server.pane_pid(&successor));
+    }
+}
+
+#[test]
+fn an_old_open_transfer_remains_visible_but_requires_hand_finish() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    let mut runner = suite_runner(&server, "stub-confirm");
+    let runner = suite_runner(&server, "stub-confirm");
     runner.init_fleet();
     let predecessor = Owned::sleep();
-    // The record names an idle pane on this server as the predecessor's,
-    // with the held child as its identity: the identity stops, the pane
-    // stands for the window close.
-    let idle = server.open_idle("overseer", runner.state_dir());
-    let split = tmux(
-        &server.socket,
-        &[
-            "split-window",
-            "-d",
-            "-P",
-            "-F",
-            "#{pane_id} #{pane_pid}",
-            "-t",
-            &idle,
-            "exec /bin/sleep 90",
-        ],
-    );
-    assert!(split.status.success(), "{}", stderr(&split));
-    let sibling = String::from_utf8(split.stdout).unwrap();
-    let (sibling, pid) = sibling.trim().split_once(' ').unwrap();
-    let sibling_identity = agent_runtime::process::Identity {
-        pid: pid.parse().unwrap(),
-        start: start_of(pid.parse().unwrap()),
-    };
-    let record = record_on(
-        &server,
-        runner.state_dir(),
-        &idle,
-        Some((predecessor.pid(), &predecessor.start())),
-    );
-    plant(&runner, record.clone());
-    let brief = runner.state_dir().join("handoff.md");
-    std::fs::write(&brief, "HANDOFF\n").unwrap();
-    runner.tools = Some(fixtures().join("tmux-fail"));
-    runner.env.push(("TMUX_REAL".to_owned(), which_tmux()));
-    runner
-        .env
-        .push(("TMUX_FAIL_VERB".to_owned(), "kill-pane".to_owned()));
-    let mut request = request_for(&record, runner.state_dir(), "live");
-    request["brief_file"] = json!(brief.display().to_string());
-    runner.transfer_started(&request);
-    let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
-    assert_eq!(intent["outcome"], "unconfirmed", "{intent}");
-    assert_eq!(intent["observation"]["note"], "predecessor-window-unread");
-    assert_eq!(intent["observation"]["retired"], true);
-    assert!(
-        intent["observation"]["cause"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("pane-close:"),
-        "{intent}"
-    );
-    // A failed publication consumed nothing: the predecessor's window stands
-    // among the held handles, beside the runner's own, which the publication
-    // did not take.
-    assert!(
-        intent["observation"]["remaining"]
-            .as_array()
-            .is_some_and(|rows| rows
-                .iter()
-                .any(|o| o["kind"] == "pane" && o["pane"] == json!(idle))),
-        "{intent}"
-    );
-    // The runner's own process was not published either: a failed
-    // publication consumes nothing.
-    assert!(
-        intent["obligations"]["standing"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|o| o["kind"] == "process")),
-        "the unpublished runner stands: {intent}"
-    );
-    assert_eq!(intent["phase"]["phase"], "identity-read");
-    assert!(!live(predecessor.pid()), "the predecessor was retired");
-    assert!(server.panes().contains(&idle), "its window stands unread");
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let path = agent_runtime::record::fleet_path(runner.state_dir());
+    let mut open = transfer_intent(None, None);
+    open.as_object_mut().unwrap().remove("obligations");
+    let id = open["id"].as_str().unwrap().to_owned();
+    let mut closed = open.clone();
+    closed["id"] = json!("request-transfer:overseer:2:1-1");
+    closed["outcome"] = json!("failed");
+    let mut fleet = runner.fleet();
+    fleet["intents"] = json!([closed, open]);
+    runner.write_fleet(&fleet);
+    let before = std::fs::read(&path).unwrap();
+    let view = agent_runtime::effects::fleet_view(&path).unwrap();
+    assert_eq!(view.intents.len(), 2);
+    assert_eq!(view.intents[1].id, id);
+
+    let document = agent_runtime::record::read_document(&path)
+        .unwrap()
+        .unwrap();
+    let error = agent_runtime::journal::find_intent(&path, &document, &id).unwrap_err();
+    assert_eq!(error.key(), "unsupported-open-transfer");
+    let response = reply(&runner.run(&["reconcile", "--fleet"]));
     assert_eq!(
-        runner.stub_turns(runner.state_dir(), runner.state_dir()),
-        vec!["HANDOFF".to_owned()],
-        "the brief was delivered"
+        response["refusal"]["key"], "unsupported-open-transfer",
+        "{response}"
     );
-    let overseer = runner.fleet()["controller"].clone();
-    assert_eq!(overseer["generation"], 3, "nothing published");
-    assert!(
-        overseer["pending"]["runner"]["pid"].is_u64(),
-        "the runner is kept"
-    );
-    // The host answers again: the reconcile closes the window and publishes.
-    runner.tools = None;
-    runner.env.retain(|(name, _)| name != "TMUX_FAIL_VERB");
-    let report = runner.reconcile_one();
-    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(
-        report["intent"]["observation"]["predecessor_window"],
-        "closed"
+        response["refusal"]["fields"],
+        json!([["path", path.display().to_string()], ["intent", id]]),
+        "{response}"
     );
-    assert!(
-        !server.panes().contains(&idle),
-        "the recorded pane is closed"
-    );
-    assert!(server.panes().iter().any(|id| id == sibling));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(live(predecessor.pid()));
+
+    fleet["intents"][1]["outcome"] = json!("failed");
+    runner.write_fleet(&fleet);
+    let settled = reply(&runner.run(&["reconcile", "--fleet"]));
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert!(live(predecessor.pid()));
+}
+
+#[test]
+fn a_fresh_orch_transfer_saves_reach_before_launch_and_replays_before_new_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let other = Server::start(other_dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-mute");
+    runner.verify = Some(30);
+    runner.init_fleet();
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let mut fleet = runner.fleet();
+    fleet["controller"]
+        .as_object_mut()
+        .unwrap()
+        .remove("server_socket");
+    runner.write_fleet(&fleet);
+
+    let mut request = transfer_request(&server, runner.state_dir());
+    let first = reply(&runner.op_fleet(&request));
+    let persisted = &first["result"]["persisted"]["report"]["effect"]["intent"];
+    let id = persisted["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{first}"));
+    assert!(persisted["phase"].is_null(), "{first}");
+    let marker = persisted["obligations"]["standing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "tmux-transfer")
+        .unwrap();
     assert_eq!(
-        agent_runtime::process::still_runs(&sibling_identity),
-        agent_runtime::reading::Reading::Live(sibling_identity),
+        marker["progress"]["socket"],
+        json!(server.socket),
+        "{first}",
     );
-    let overseer = runner.fleet()["controller"].clone();
-    assert_eq!(overseer["generation"], 4);
-    let successor = overseer["pane"].as_str().unwrap().to_owned();
-    assert_eq!(overseer["harness_pid"], server.pane_pid(&successor));
+    let owner = first["result"]["effect"]["owner"]["pid"].as_u64().unwrap() as u32;
+    wait_until("the brief was delivered", SETTLE, || {
+        runner.fleet()["intents"][0]["phase"]["phase"] == "delivered"
+    });
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{owner}")])
+        .status();
+    wait_until("the first job ended", SETTLE, || !live(owner));
+    let intent = runner.fleet()["intents"][0].clone();
+    let pane = intent["phase"]["pane"].as_str().unwrap();
+    let (sibling, sibling_pid) = split_sleep_sibling(&server, pane);
+
+    request["successor"]["harness"] = json!("not-a-harness");
+    runner.server_socket = other.socket.clone();
+    let wrong_server_before = other.panes();
+    let replay =
+        || reply(&runner.op_fleet_env(&request, &[("AGENT_RUNTIME_CONTROLLER_SUCCESSION", "off")]));
+    let held = replay();
+    let held_intent = &held["result"]["effect"]["report"]["intent"];
+    assert_eq!(held_intent["id"], id, "{held}");
+    assert_eq!(held_intent["outcome"], "unconfirmed", "{held}");
+    assert!(
+        held_intent["observation"]["brief_wait"]["until_ms"].is_u64(),
+        "{held}"
+    );
+    let mut fleet = runner.fleet();
+    fleet["intents"][0]["observation"]["brief_wait"]["until_ms"] = json!(1);
+    runner.write_fleet(&fleet);
+
+    let settled = replay();
+    let failed = &settled["result"]["effect"]["report"]["intent"];
+    assert_eq!(failed["id"], id, "{settled}");
+    assert_eq!(failed["outcome"], "failed", "{settled}");
+    assert_eq!(
+        failed["observation"]["note"], "brief-unconfirmed",
+        "{settled}"
+    );
+    assert!(live(predecessor.pid()));
+    assert!(!server.panes().iter().any(|id| id == pane));
+    assert!(server.panes().contains(&sibling));
+    assert!(live(sibling_pid));
+    assert_eq!(other.panes(), wrong_server_before);
 }
 
 /// A crash between a job intent's failed outcome write and its send leaves
@@ -4917,6 +5125,7 @@ fn a_crash_before_the_retired_write_never_publishes_over_an_unread_window() {
     let mut intent = transfer_intent(Some(ph), None);
     intent["obligations"] = json!({
         "standing": [
+            transfer_marker(intent.get("phase")),
             {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
             {"kind": "process", "pid": pid, "start": start_of(pid), "role": "runner"},
         ],
@@ -5071,6 +5280,7 @@ fn a_recovered_copilot_transfer_retries_only_its_retained_draft_within_the_bound
         intent["cause"] = json!(if live_prior { "live" } else { "dead" });
         intent["obligations"] = json!({
             "standing": [
+                transfer_marker(intent.get("phase")),
                 {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
                 {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
             ],
@@ -5477,6 +5687,7 @@ fn a_retired_transfer_preserves_the_only_recovery_pane_when_its_runner_never_ans
         intent["cause"] = json!("dead");
         intent["obligations"] = json!({
             "standing": [
+                transfer_marker(intent.get("phase")),
                 {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
                 {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
             ],
@@ -5651,6 +5862,7 @@ fn the_predecessors_close_never_discharges_the_runners_pane() {
     // and identity, then the predecessor's pane and identity.
     intent["obligations"] = json!({
         "standing": [
+            transfer_marker(intent.get("phase")),
             {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
             {"kind": "process", "pid": GONE_PID - 7, "start": "ticks:7", "role": "runner"},
             {"kind": "pane", "pane": idle, "server": server.pid, "server_start": server.start, "role": "predecessor"},
@@ -5820,6 +6032,7 @@ fn pending_missing_after_retirement_consumes_the_predecessor() {
     let mut intent = transfer_intent(Some(ph), None);
     intent["obligations"] = json!({
         "standing": [
+            transfer_marker(intent.get("phase")),
             {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
             {"kind": "process", "pid": runner_pid, "start": runner_start, "role": "runner"},
             {"kind": "pane", "pane": idle, "server": server.pid, "server_start": server.start, "role": "predecessor"},
@@ -7754,48 +7967,6 @@ exec /bin/kill \"$@\"
 }
 
 #[test]
-fn legacy_successor_cleanup_does_not_infer_a_predecessor_stop_from_the_signal_bit() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
-    let runner = suite_runner(&server, "stub-confirm");
-    runner.init_fleet();
-    let predecessor = Owned::sleep();
-    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
-    let pane = server.open_stub(
-        "successor",
-        "stub-confirm",
-        runner.state_dir(),
-        runner.state_dir(),
-    );
-    server.await_composer(&pane);
-    let runner_pid = server.pane_pid(&pane);
-    let identity = json!({"pid": runner_pid, "start": start_of(runner_pid)});
-    let mut opened = phase("window-opened", &server, &pane, now_ms(), None);
-    opened["identity"] = identity.clone();
-    let mut intent = transfer_intent(Some(opened), None);
-    intent["obligations"] = json!({
-        "signalled": true,
-        "standing": [
-            {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
-            {"kind": "process", "pid": identity["pid"], "start": identity["start"], "role": "runner"},
-        ],
-    });
-    let mut fleet = runner.fleet();
-    fleet["intents"] = json!([intent]);
-    runner.write_fleet(&fleet);
-    let outcome = runner.reconcile_one();
-    assert_eq!(outcome["intent"]["outcome"], "failed", "{outcome}");
-    assert_eq!(outcome["intent"]["observation"]["retired"], false);
-    assert_eq!(
-        outcome["intent"]["observation"]["predecessor_stop"]["state"], "unsent",
-        "{outcome}"
-    );
-    assert!(!server.panes().contains(&pane));
-    assert!(live(predecessor.pid()));
-    assert_eq!(runner.fleet()["controller"]["generation"], 3);
-}
-
-#[test]
 fn two_stale_successor_readings_settle_cleanup_without_signalling_the_reused_pid() {
     for retained in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -8015,7 +8186,7 @@ fn the_reconcile_reads_a_launcher_record_three_valued() {
         let mut fleet = runner.fleet();
         fleet["intents"] = json!([{
             "id": id, "op": "request-transfer", "target": "overseer:3", "created_at": "2026-01-29T15:20:00Z", "outcome": "not-started",
-            "obligations": {"standing": [{"kind": "job-sidecar", "record": job_record(&runner, id), "role": "job"}], "discharged": [], "signalled": false},
+            "obligations": {"standing": [transfer_marker(None), {"kind": "job-sidecar", "record": job_record(&runner, id), "role": "job"}], "discharged": [], "signalled": false},
         }]);
         runner.write_fleet(&fleet);
         let record = runner.state_dir().join("intents").join(format!("{id}.job"));
@@ -8738,6 +8909,10 @@ impl Launch {
     /// for under `--effect-exit`. `sync-base`, the checkout step between,
     /// is the worktree skill's own command and is not run here.
     fn run(&self) -> Launched {
+        self.run_with_effect_exit(self.predecessor.is_some())
+    }
+
+    fn run_with_effect_exit(&self, effect_exit: bool) -> Launched {
         let exists = reply(
             &self
                 .runtime(&["state", "exists", "--fleet"])
@@ -8818,7 +8993,7 @@ impl Launch {
         std::fs::write(&file, request.to_string()).unwrap();
         let file = file.display().to_string();
         let mut args = vec!["op", "--fleet"];
-        if self.predecessor.is_some() {
+        if effect_exit {
             args.push("--effect-exit");
         }
         args.extend(["--request", &file]);
@@ -14167,6 +14342,7 @@ fn ken6137_a_pi_reconcile_checks_the_billed_seat_before_delivering() {
         intent["cause"] = json!("dead");
         intent["obligations"] = json!({
             "standing": [
+                transfer_marker(intent.get("phase")),
                 {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
                 {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
             ],
@@ -14233,6 +14409,13 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
             "bypass",
             &[],
         );
+        let tools = dir.path().join("refuse-startup-cleanup");
+        std::fs::create_dir(&tools).unwrap();
+        std::os::unix::fs::symlink("kill", tools.join("kill")).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
         let out = workflow_launch(
             &runner,
             &scripts,
@@ -14244,12 +14427,32 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
             &stub(screen),
         )
         .predecessor("%99")
+        .env("PATH", path.to_str().unwrap())
         .wait_secs(1)
-        .run();
-        let op = out.op();
-        assert_eq!(op.status.code(), Some(3), "{screen}: {}", stderr(op));
-        let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
+        .run_with_effect_exit(false);
+        let held = runner.wait_intent_settled("request-transfer:", SETTLE);
+        assert_eq!(held["outcome"], "unconfirmed", "{screen}: {held}");
+        assert!(
+            held["observation"]["cleanup"]["cause"].is_string(),
+            "{held}"
+        );
+        let pane = held["phase"]["pane"].as_str().unwrap();
+        let (sibling, sibling_pid) = split_sleep_sibling(&server, pane);
+        let intent = runner.reconcile_one()["intent"].clone();
         assert_eq!(intent["outcome"], "failed", "{screen}: {intent}");
+        let fields: &[&str] = if step.is_some() {
+            &["note", "step", "account"]
+        } else {
+            &["note", "state", "process", "screen_tail", "session_id"]
+        };
+        for field in fields {
+            assert!(!held["observation"][field].is_null(), "{field}: {held}");
+            assert_eq!(
+                intent["observation"][field], held["observation"][field],
+                "{field}: {intent}"
+            );
+        }
+        assert!(intent["observation"]["cleanup"].is_null(), "{intent}");
         let observation = &intent["observation"];
         assert_eq!(observation["note"], note, "{screen}: {intent}");
         assert_eq!(observation["retired"], false, "{screen}: {intent}");
@@ -14257,11 +14460,9 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
             live(running.pid()),
             "{screen}: the predecessor keeps running"
         );
-        assert_eq!(
-            server.panes().len(),
-            1,
-            "{screen}: the runner's window is closed"
-        );
+        assert!(!server.panes().iter().any(|id| id == pane));
+        assert!(server.panes().contains(&sibling));
+        assert!(live(sibling_pid));
         let account = &out.chosen()["result"]["successor"]["account"];
         let controller = runner.fleet()["controller"].clone();
         match step {
@@ -14288,6 +14489,46 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
             }
         }
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-first-run");
+    runner.verify = Some(30);
+    runner.init_fleet();
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let started = runner.transfer_started(&transfer_request(&server, runner.state_dir()));
+    wait_until("the successor opened before readiness", SETTLE, || {
+        runner.fleet()["intents"][0]["phase"]["phase"] == "window-opened"
+    });
+    let intent = runner.fleet()["intents"][0].clone();
+    let pane = intent["phase"]["pane"].as_str().unwrap();
+    await_drawn(&server, pane, "Quick safety check:");
+    let job = started["owner"]["pid"].as_u64().unwrap() as u32;
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{job}")])
+        .status();
+    wait_until("the original startup job ended", SETTLE, || !live(job));
+    let (sibling, sibling_pid) = split_sleep_sibling(&server, pane);
+    runner.verify = Some(1);
+    let replay = runner.reconcile_one();
+    let observation = &replay["intent"]["observation"];
+    assert_eq!(replay["intent"]["outcome"], "failed", "{replay}");
+    assert_eq!(observation["note"], "successor-asking", "{replay}");
+    assert_eq!(observation["step"], "folder-trust", "{replay}");
+    assert_eq!(
+        observation["account"],
+        json!(runner.state_dir()),
+        "{replay}"
+    );
+    assert!(
+        runner.fleet()["controller"]["unproved"].is_null(),
+        "{replay}"
+    );
+    assert!(live(predecessor.pid()));
+    assert!(!server.panes().iter().any(|id| id == pane));
+    assert!(server.panes().contains(&sibling));
+    assert!(live(sibling_pid));
 }
 
 /// The fleet's session the server does not hold fails the start
@@ -16182,6 +16423,7 @@ fn a_reconcile_of_an_opened_successor_writes_no_trust_record_and_asks_no_gate() 
         let mut intent = transfer_intent(Some(ph), None);
         intent["obligations"] = json!({
             "standing": [
+                transfer_marker(intent.get("phase")),
                 {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
                 {"kind": "process", "pid": pid, "start": start_of(pid), "role": "runner"},
             ],
@@ -16796,7 +17038,7 @@ fn a_start_ended_before_its_line_ran_in_the_idle_shell_fails_and_leaves_the_shel
 }
 
 #[test]
-fn an_ended_transfer_opening_settles_on_its_legacy_socket() {
+fn an_ended_transfer_opening_settles_on_its_saved_socket() {
     let dir = tempfile::tempdir().unwrap();
     let other_dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
@@ -16836,7 +17078,8 @@ fn an_ended_transfer_opening_settles_on_its_legacy_socket() {
     });
     let mut fleet = runner.fleet();
     let opening = opening_phase(&server, now_ms(), Some(&pane));
-    let intent = transfer_intent(Some(opening), None);
+    let mut intent = transfer_intent(Some(opening), None);
+    intent["obligations"]["standing"][0] = transfer_marker(None);
     let id = intent["id"].as_str().unwrap();
     plant_receipt(&runner, id, &pane, pid);
     fleet["intents"] = json!([intent]);

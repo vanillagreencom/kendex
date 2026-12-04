@@ -1596,7 +1596,6 @@ impl Operation<'_> {
         let previous = progress.clone();
         debug_assert!(progress.abort.is_none());
         progress.stop_in_progress = true;
-        progress.stop_owner = None;
         progress.execution = Some(TransferExecution::Guarded {
             group: group.clone(),
         });

@@ -1390,47 +1390,12 @@ impl Operation<'_> {
         Ok(())
     }
 
-    pub(crate) fn transfer_stop_end(
-        &self,
-        intent: &Intent,
-        progress: &crate::intent::TmuxTransfer,
-    ) -> Reading<()> {
+    pub(crate) fn transfer_stop_end(&self, progress: &crate::intent::TmuxTransfer) -> Reading<()> {
         match &progress.execution {
             Some(crate::intent::TransferExecution::Ended) => Reading::Gone,
             Some(crate::intent::TransferExecution::Guarded { group }) => group_reading(group),
-            None => match progress.stop_owner.as_ref().or(intent.owner.as_ref()) {
-                Some(owner) if Some(owner) == intent.owner.as_ref() => {
-                    self.transfer_stop_job_end(owner)
-                }
-                _ => Reading::Unreadable {
-                    cause: "stop-job-unbound",
-                },
-            },
-        }
-    }
-
-    /// The claimed job's sidecar still names the unit or process group
-    /// whose exit has to be proved before returning a surviving predecessor.
-    fn transfer_stop_job_end(&self, owner: &Owner) -> Reading<()> {
-        let Ok(pid) = u32::try_from(owner.pid) else {
-            return Reading::Unreadable {
-                cause: "stop-owner-unreadable",
-            };
-        };
-        let identity = Identity {
-            pid,
-            start: owner.start.clone(),
-        };
-        match process::still_runs(&identity) {
-            Reading::Live(_) => return Reading::Live(()),
-            Reading::Unreadable { cause } => return Reading::Unreadable { cause },
-            Reading::Gone => {}
-        }
-        let record = crate::record::job_record_path(&self.run.state_dir, &self.intent_id);
-        match read_handle(&record) {
-            read @ SidecarRead::Present(_) => live_handle(read),
-            _ => Reading::Unreadable {
-                cause: "stop-job-unreadable",
+            None => Reading::Unreadable {
+                cause: "stop-job-unbound",
             },
         }
     }
@@ -2498,7 +2463,7 @@ mod tests {
         let intent: Intent = serde_json::from_value(json!({
             "id": ID, "op": "request-transfer", "target": "overseer:3",
             "created_at": env.iso(), "outcome": "not-started", "owner": env.owner,
-            "obligations": {"standing": [], "discharged": [], "signalled": false}
+            "obligations": {"standing": [{"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}}], "discharged": [], "signalled": false}
         }))
         .unwrap();
         let mut fleet: Value = serde_json::from_str(super::super::testing::FLEET).unwrap();
@@ -3104,7 +3069,7 @@ mod tests {
             "id": "request-transfer:overseer:3:1-1", "op": "request-transfer",
             "target": "overseer:3",
             "created_at": "2026-01-29T15:20:00Z", "outcome": "not-started", "owner": owner,
-            "obligations": {"standing": [], "discharged": [], "signalled": false}
+            "obligations": {"standing": [{"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}}], "discharged": [], "signalled": false}
         }))
         .unwrap();
         let mut fleet: Value = serde_json::from_str(super::super::testing::FLEET).unwrap();
@@ -3310,7 +3275,7 @@ mod tests {
             "id": "request-transfer:overseer:3:1-1", "op": "request-transfer",
             "target": "overseer:3",
             "created_at": "2026-01-29T15:20:00Z", "outcome": "not-started", "owner": owner,
-            "obligations": {"standing": [{"kind": "job-sidecar", "record": record::job_record_path(dir.path(), "request-transfer:overseer:3:1-1").display().to_string(), "role": "job"}],
+            "obligations": {"standing": [{"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}}, {"kind": "job-sidecar", "record": record::job_record_path(dir.path(), "request-transfer:overseer:3:1-1").display().to_string(), "role": "job"}],
                 "discharged": [], "signalled": false}
         }))
         .unwrap();

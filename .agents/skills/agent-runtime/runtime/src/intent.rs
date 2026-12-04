@@ -477,8 +477,6 @@ pub struct TmuxTransfer {
     pub stop: TransferStop,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<TransferExecution>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_owner: Option<Owner>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_in_progress: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -876,8 +874,9 @@ impl Intent {
         }
         self.obligations
             .as_ref()
-            .and_then(ObligationRecord::tmux_transfer)
-            .and_then(|transfer| transfer.socket.as_deref())
+            .and_then(ObligationRecord::tmux_transfer)?
+            .socket
+            .as_deref()
             .or_else(|| match self.phase.as_ref()? {
                 Phase::Opening { opening } => Some(std::path::Path::new(&opening.socket)),
                 phase => phase

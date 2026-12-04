@@ -28,8 +28,7 @@ use serde_json::{Map, Value, json};
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{
-    EffectOp, Obligation, ObligationRecord, OpenedPane, Phase, Role, TmuxTransfer, TransferAbort,
-    TransferStop,
+    EffectOp, Obligation, ObligationRecord, OpenedPane, Phase, Role, TmuxTransfer,
 };
 
 use super::{Operation, pid_value, predecessor_identity};
@@ -829,36 +828,6 @@ impl Obligations {
 
     pub(super) fn transfer(&self) -> TmuxTransfer {
         self.record.tmux_transfer().cloned().unwrap_or_default()
-    }
-
-    pub(super) fn legacy_transfer(&self) -> TmuxTransfer {
-        let mut progress = TmuxTransfer::default();
-        if self
-            .record
-            .discharged
-            .iter()
-            .any(|held| held.role == Some(Role::Predecessor) && held.by == "not-signalled")
-        {
-            progress.stop = TransferStop::ProvedUnsent;
-            progress.abort = Some(TransferAbort::new(
-                "predecessor-unreadable",
-                "predecessor-stop-proved-unsent",
-            ));
-        } else if self.record.signalled
-            && (self
-                .record
-                .standing
-                .iter()
-                .any(|held| held.role == Some(Role::Predecessor))
-                || self
-                    .record
-                    .discharged
-                    .iter()
-                    .any(|held| held.role == Some(Role::Predecessor)))
-        {
-            progress.stop = TransferStop::Uncertain;
-        }
-        progress
     }
 
     pub(super) fn update_transfer(&mut self, progress: TmuxTransfer) {

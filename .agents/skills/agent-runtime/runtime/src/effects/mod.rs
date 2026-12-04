@@ -214,7 +214,13 @@ pub struct FleetView {
 /// The fleet record at `path`, read through the store's reader; a missing
 /// file refuses `record-missing`.
 pub fn fleet_view(path: &Path) -> Result<FleetView> {
-    fleet_view_matching(path, |_| true)
+    let doc = crate::record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
+        path: path.to_path_buf(),
+    })?;
+    Ok(FleetView {
+        intents: crate::journal::intents(path, &doc)?,
+        overseer: crate::record::field(path, &doc, crate::controller::MEMBER)?,
+    })
 }
 
 fn fleet_view_matching(path: &Path, matches: impl FnMut(&Intent) -> bool) -> Result<FleetView> {
@@ -386,6 +392,7 @@ impl<'a> Operation<'a> {
         intent: &Intent,
         bootstrap: Bootstrap<'_>,
     ) -> Result<Operation<'a>> {
+        crate::journal::require_supported_transfer(run.path, intent)?;
         let recorded = Obligations::recorded(intent)?;
         let bootstrapped = recorded.is_none();
         let principal = bootstrap.principal();
@@ -538,26 +545,6 @@ impl<'a> Operation<'a> {
 
     pub(crate) fn transfer(&self) -> Option<TmuxTransfer> {
         (self.op == EffectOp::RequestTransfer).then(|| self.obligations.transfer())
-    }
-
-    /// Freeze the legacy interpretation before a delivery or cleanup can
-    /// change the shared signal bit.
-    pub(crate) fn bind_transfer(
-        &mut self,
-        intent: &Intent,
-        legacy_abort: impl FnOnce() -> Option<crate::intent::TransferAbort>,
-    ) -> Result<()> {
-        if self.op == EffectOp::RequestTransfer
-            && self.obligations.record().tmux_transfer().is_none()
-        {
-            let mut progress = self.obligations.legacy_transfer();
-            progress.socket = intent.transfer_socket().map(Path::to_owned);
-            if progress.abort.is_none() {
-                progress.abort = legacy_abort();
-            }
-            self.record_transfer(progress)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn phase(&self) -> Option<&Phase> {

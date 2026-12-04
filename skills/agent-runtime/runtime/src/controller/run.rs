@@ -311,9 +311,9 @@ pub fn reconcile(run: &Run) -> Result<Reconciled> {
     let doc = record::read_document(run.engine.path)?.ok_or_else(|| Error::RecordMissing {
         path: run.engine.path.to_path_buf(),
     })?;
-    let open: Vec<String> = crate::journal::intents(run.engine.path, &doc)?
+    let open: Vec<String> = crate::journal::intents_matching(run.engine.path, &doc, Intent::open)?
         .into_iter()
-        .filter(|i| i.open() && i.op.on_controller())
+        .filter(|i| i.op.on_controller())
         .map(|i| i.id)
         .collect();
     let mut reconciled = Vec::new();
