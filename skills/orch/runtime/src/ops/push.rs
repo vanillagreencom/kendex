@@ -2750,15 +2750,31 @@ mod tests {
 
     #[test]
     fn conflict_recovery_distinguishes_owed_worker_checks_from_unproved_runs() {
-        let scratch = tempfile::tempdir().unwrap();
-        let worktree = scratch.path().canonicalize().unwrap();
-        let git_fixture = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .current_dir(&worktree)
+        const CHILD_ROOT: &str = "ORCH_RESTACK_RECOVERY_TEST_ROOT";
+        const ROW: &str = "ops::push::tests::conflict_recovery_distinguishes_owed_worker_checks_from_unproved_runs";
+        let Some(worktree) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+            let scratch = tempfile::tempdir().unwrap();
+            let worktree = scratch.path().canonicalize().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", ROW])
+                .env(CHILD_ROOT, &worktree)
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_COMMON_DIR")
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            let stdout = host::stdout_text(&out);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{ROW} in its isolated child:\n{stdout}\n{}",
+                host::stderr_text(&out)
+            );
+            return;
+        };
+        let git_fixture = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&worktree)
                 .args(args)
                 .output()
                 .unwrap();
