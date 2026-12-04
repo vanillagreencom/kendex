@@ -470,7 +470,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,state,autoMergeRequest
    ```
 
-   Bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Apply [submit-pr.md § 1.1](submit-pr.md#11-preflight) from candidate binding through the validation and proof reads before sending. A CI-only checkpoint leaves a declared selector's result outstanding. Have the confined dev lane validate that tree and read its proof before continuing. Use `[FIX_HEAD]` as the candidate, and retain the publication base and the worker record's CI event for the request.
+   Bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Use `[FIX_HEAD]` as the candidate. Bind `[PUBLISHER_ROOT]` to the trusted main checkout and apply [submit-pr.md § 1.1](submit-pr.md#11-preflight) from candidate binding through the validation and proof reads. Retain the publication base and the admitted proof's CI event for the request.
 
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
    - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` using the branch request in [submit-pr.md § 2](submit-pr.md#2-push-and-submit). Omit `--set-upstream`. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.

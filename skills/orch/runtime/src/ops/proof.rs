@@ -146,6 +146,8 @@ pub struct ProofRow {
     /// This pending CI row also proves successful worker selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_pass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_event: Option<String>,
     pub base: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_base: Option<String>,
@@ -201,6 +203,7 @@ fn row_of((index, stage): (usize, &Stage)) -> Option<ProofRow> {
         head: proof.head.clone(),
         mode: proof.mode,
         worker_pass: None,
+        ci_event: None,
         base: proof.base.clone(),
         class_base: proof.class_base.clone(),
         selection: proof.selection.clone(),
@@ -319,12 +322,27 @@ pub(crate) fn scoped_pass(
         .max_by_key(|row| (row.start, row.index))
         .map(|mut row| {
             row.worker_pass = Some(true);
+            row.ci_event = stages[row.index]
+                .proof
+                .as_ref()
+                .and_then(|proof| proof.ci_event.clone());
             row
         })
 }
 
 pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
+}
+
+/// A scoped result from the controller's own recorded launcher.
+pub(crate) fn admitted_worker(stage: &Stage) -> bool {
+    stage.round_id.is_some()
+        && stage.job.as_ref().is_some_and(|job| {
+            matches!(
+                job.runner.as_deref(),
+                Some("attached" | "setsid" | "systemd")
+            )
+        })
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an
@@ -476,13 +494,20 @@ pub(super) fn read_with_bound_run(
     }
     if matches!(r.need, Need::Submit | Need::Restack)
         && let Some(cmd) = &declaration.selection_cmd
+        && let Some(base) = r.base.as_deref().filter(|base| !base.is_empty())
         && let Some(row) = scoped_pass(stages, &r.tree, |stage| {
-            stage.proof.as_ref().is_some_and(|proof| {
-                &proof.cmd == cmd && proof.finding_prefix == declaration.finding_prefix
-            }) && stage.run_dir.as_deref().is_some_and(|dir| {
-                crate::validate::files::RunFile::read(std::path::Path::new(dir))
-                    .is_ok_and(|run| crate::validate::scoped_executed(&run))
-            })
+            admitted_worker(stage)
+                && stage.proof.as_ref().is_some_and(|proof| {
+                    proof.class_base.as_deref() == Some(base)
+                        && (proof.base.is_empty() || proof.base == base)
+                        && proof.class_fallback.is_none()
+                        && &proof.cmd == cmd
+                        && proof.finding_prefix == declaration.finding_prefix
+                        && matches!(
+                            proof.ci_event.as_deref(),
+                            Some("pull_request" | "merge_group")
+                        )
+                })
         })
     {
         return (answer(Verdict::Pending, vec![row], None), None);

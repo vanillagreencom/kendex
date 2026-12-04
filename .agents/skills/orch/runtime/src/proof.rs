@@ -1,4 +1,4 @@
-//! The `read-proof` verb: an item's validate stages, native worker runs
+//! The `read-proof` verb: one item's validate stages
 //! and recorded restack skips read through `ops::proof`, the one reader,
 //! under the project's declaration from the settings. The read records
 //! nothing. It reads committed bases and an open round's current HEAD tree
@@ -7,7 +7,6 @@
 //! supplies no coverage.
 use agent_runtime::record;
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -31,39 +30,12 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
     let snapshot = validate::load(&path)?.ok_or_else(|| {
         Error::Runtime(agent_runtime::Error::RecordMissing { path: path.clone() })
     })?;
-    let mut stages = snapshot.view::<ItemState>(&path)?.stages;
+    let stages = snapshot.view::<ItemState>(&path)?.stages;
     let skips: Vec<RestackSkip> =
         record::field(&path, &snapshot.doc, "restack_skips")?.unwrap_or_default();
     let worktree: Option<String> = record::field(&path, &snapshot.doc, "worktree")?;
     let worktree = worktree.as_deref().filter(|w| !w.is_empty()).map(Path::new);
     let declaration = Declaration::of(&settings.validate);
-    if declaration.selection_cmd.is_some()
-        && matches!(request.need, Need::Submit | Need::Restack)
-        && let Some(worktree) = worktree
-    {
-        // The item record owns managed runs. The final worker can also
-        // run outside a development round on the already committed tree.
-        let recorded: HashSet<_> = stages
-            .iter()
-            .filter_map(|stage| {
-                stage
-                    .run_dir
-                    .as_deref()
-                    .and_then(|dir| Path::new(dir).file_name())
-            })
-            .collect();
-        let standalone: Vec<_> = validate::files::stages(worktree)?
-            .into_iter()
-            .filter(|stage| {
-                stage
-                    .run_dir
-                    .as_deref()
-                    .and_then(|dir| Path::new(dir).file_name())
-                    .is_some_and(|id| !recorded.contains(id))
-            })
-            .collect();
-        stages.extend(standalone);
-    }
     let mut tree_of = |commit: &str| named_object(worktree?, commit, "tree").ok().flatten();
     let mut docs_only =
         |commit: &str| validate::docs_only(settings, worktree?, commit, request.base.as_deref()?);

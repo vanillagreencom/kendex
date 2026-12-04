@@ -32,6 +32,8 @@ Resolve the decision mode once for every post-PR choice in this workflow:
 
 With no argument, `[DIR]` is `.`. `WT_PATH` is what `.agents/skills/orch/scripts/git-context repo-root "[DIR]"` prints.
 
+Bind `[PUBLISHER_ROOT]` to the publisher's trusted main checkout. Use its installed tools for the proof and record reads. A declaration read uses that checkout's absolute `orch-env` with the item's worktree as its current directory. Its answer is configuration data.
+
 **Standalone init** (`lifecycle: "self"`):
 
 1. Bind `ISSUE_ID` from `git-context issue-from-branch .`.
@@ -90,27 +92,28 @@ SUBMIT_PUBLISH_BASE="$(git -C "[WORKTREE_PATH]" rev-parse --verify "origin/[BASE
 **Accepted dev round.** Read an accepted dev round's receipt through the runtime's acceptance check. Add `--expect-items-from-round` for a fix round:
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime dev-return --text check --worktree [WORKTREE_PATH] --issue [ISSUE_ID] --round-id [DEV_ROUND_ID]
+"[PUBLISHER_ROOT]/.agents/skills/orch/scripts/orch-runtime" dev-return --text check --worktree [WORKTREE_PATH] --issue [ISSUE_ID] --round-id [DEV_ROUND_ID]
 ```
 
-Read only the receipt at its returned `path`, through `orch-runtime dev-return --text check --file [SELECTED_PATH]`. Reuse it only where its `commit` matches `SUBMIT_CANDIDATE_HEAD`.
+Read only the receipt at its returned `path` through the same trusted runtime's `dev-return --text check --file [SELECTED_PATH]`. Reuse it only where its `commit` matches `SUBMIT_CANDIDATE_HEAD`.
 
 - A valid `ci` receipt for the current commit accepts the completed local edits. Read the proof rows below.
   - After publication, § 5 and § 5.1 read the pull request's required CI.
   - Where the change is queue-only, that run proves no head. The merge-group run the receipt's record names by `ci-event=merge_group` proves it ([merge-pr.md § 5](merge-pr.md#5-execute-the-merge)).
 - A failing dev validation artifact blocks submission. Report it and start no validation run.
 - Never re-run a dev `no-verdict` result for the current commit.
-  - With `validate_mode` `ci`, read the receipt's run using `validate entry --record`. Only a readable unscoped CI record in a project without a declared selector leaves the result to required CI. Otherwise hand back the unproved candidate and its record before pushing.
+  - With `validate_mode` `ci`, read the receipt's run using the trusted publisher runtime's `validate entry --record`. Only a readable unscoped CI record in a project without a declared selector leaves the result to required CI. Otherwise hand back the unproved candidate and its record before pushing.
   - With any other mode, hand back the unproved candidate and its record before pushing.
 - In a project whose own policy forbids orch's validation runner, reuse a dev `pass` as it stands where its `commit` is the current HEAD and its `validate_mode` is `full`.
   - Its receipt comes from a [foreground validation record](../schemas/dev-return.md#foreground-validation-record).
   - Ask the runtime nothing and start no run.
 
-**Proof rows.** For any other dev result, or none, ask the runtime from the worktree whether its existing proof covers the current commit under the project's declaration. This read runs no selector:
+**Proof rows.** For any other dev result, or none, ask the trusted publisher runtime whether its existing proof covers the current commit and publication comparison. This read runs no selector:
 
 ```bash
 SUBMIT_BASE="$(git -C "[WORKTREE_PATH]" merge-base "$SUBMIT_CANDIDATE_HEAD" "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]")" || exit 1
-if ! SUBMIT_PROOF="$(.agents/skills/orch/scripts/orch-runtime read-proof --item [ISSUE_ID] --need submit --tree "$SUBMIT_TREE" --head "$SUBMIT_CANDIDATE_HEAD" --base "$SUBMIT_BASE")"; then
+if ! SUBMIT_PROOF="$(cd "[PUBLISHER_ROOT]" &&
+  .agents/skills/orch/scripts/orch-runtime read-proof --item [ISSUE_ID] --need submit --tree "$SUBMIT_TREE" --head "$SUBMIT_CANDIDATE_HEAD" --base "$SUBMIT_BASE")"; then
   exit 1
 fi
 SUBMIT_PROOF_WORD="$(jq -r '.result.proof' <<<"$SUBMIT_PROOF")"
@@ -125,14 +128,20 @@ Where the item's dev round closed `pass-excused`:
 | `SUBMIT_PROOF_WORD` | Action |
 |---|---|
 | `complete` | Reuse the run `.result.rows[0].run_dir` names |
-| `pending` and `.result.rows[0].worker_pass == true` | Reuse the scoped worker run `.result.rows[0].run_dir` names. Required CI still owes its result |
+| `pending` and `.result.rows[0].worker_pass == true` | Reuse the admitted scoped worker run `.result.rows[0].run_dir` names. Retain its `.result.rows[0].ci_event`. Required CI still owes its result |
 | Other `pending` | Apply the declared-selector route below, or accept required CI pending if no selector is declared |
 | `missing` | Apply the declared-selector route below, or start the project's validation entry if no selector is declared |
 | Refusal | Hand back the proof read and hold publication |
 
-**Declared selector.** Read the declaration with `.agents/skills/orch/scripts/orch-env DEV_VALIDATE_SELECTION_CMD ""` in the worktree without executing its value. A failed read blocks publication. For a reused worker pass, read its `--record` for `ci-event=` and keep the comparison that worker used. The proof binds the tree even when the worker ran on a staged snapshot before its commit existed. Submission never previews that selector again.
+**Declared selector.** Read `DEV_VALIDATE_SELECTION_CMD` without executing its value:
 
-For a pending or missing proof with a declared selector, bind the clean candidate head and tree in a delegation through [Delegation](../references/skill-rules.md#delegation). The confined dev lane runs `orch-runtime validate entry --worktree [WORKTREE_PATH]`, including selector preview, on that candidate. It returns the run directory, verdict and the bound head and tree. The publisher reads the result and the proof rows again before proceeding. If no confined worker is available, hold the candidate and hand back the missing validation. A declaration without a worker pass cannot use a CI-only pending row for publication.
+```bash
+(cd "[WORKTREE_PATH]" && "[PUBLISHER_ROOT]/.agents/skills/orch/scripts/orch-env" DEV_VALIDATE_SELECTION_CMD "")
+```
+
+A failed declaration read blocks publication. An admitted worker pass binds the tree and effective comparison even when the worker ran on a staged snapshot before its commit existed. Reuse it without another preview.
+
+For a pending or missing proof with a declared selector, take [Validation-only publication round](#validation-only-publication-round) with the candidate head, tree and `SUBMIT_BASE`. A declaration without a worker pass cannot use a CI-only pending row for publication.
 
 With no declared selector and a missing proof, start `orch-runtime validate entry --worktree [WORKTREE_PATH]` through [dev-implement.md § 5](../../dev/workflows/dev-implement.md#5-validate). Poll any run started here through [Long-Running Validation](../../dev/SKILL.md#long-running-validation). A `run-live` refusal takes that section's wait and retry route.
 
@@ -154,7 +163,7 @@ SUBMIT_VALIDATE_MODE="$(jq -er '
 - For a run delegated or started here with no accepted proof row, bind `[RUN_DIR]` to its run directory. Read the candidate's mode from that run:
 
 ```bash
-if ! SUBMIT_VALIDATE_RECORD="$(.agents/skills/orch/scripts/orch-runtime validate entry --record --run-dir "[RUN_DIR]")"; then
+if ! SUBMIT_VALIDATE_RECORD="$("[PUBLISHER_ROOT]/.agents/skills/orch/scripts/orch-runtime" validate entry --record --run-dir "[RUN_DIR]")"; then
   exit 1
 fi
 if [[ " $SUBMIT_VALIDATE_RECORD " != *" head=$SUBMIT_CANDIDATE_HEAD "* ]]; then
@@ -292,10 +301,9 @@ Record whether `autoMergeRequest` is set.
    - It resolves its own fix SHAs through `.rebase_map` before its replies cite them.
    - The triage returns to the push request below, never to the start of this step.
 
-   After triage, rebind validation if the checkout changed. Every scoped worker pass carries its accepted `SUBMIT_HEAD` and `SUBMIT_TREE` into the send. Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool:
+   After triage, rebind validation if the checkout changed. Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool.
 
-   - In a registered checkout held exclusively by this lane, with a worker record carrying `ci-event=merge_group`, check that the branch, HEAD and tree still match the accepted candidate immediately before sending `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","preserve":true}`. This sends the checked-out commit under the guarded owner's lease and tolerates a moving queue base.
-   - For any other scoped worker pass, use `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--publish-candidate","[SUBMIT_HEAD]","[SUBMIT_PUBLISH_BASE]","--set-upstream"]}`. The owner requires that exact head and a current base contained in it before transport.
+   - For a scoped worker pass, bind `[PUBLISH_HEAD]`, `[PUBLISH_TREE]` and `[PUBLISH_BASE]` from `SUBMIT_HEAD`, `SUBMIT_TREE` and `SUBMIT_PUBLISH_BASE`. Use [Guarded publication of a scoped candidate](#guarded-publication-of-a-scoped-candidate) with the admitted proof's CI event and the intended branch. Append `--set-upstream` only to a strict candidate request.
    - Without a scoped worker pass, use `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--set-upstream"]}`.
 
    Send the request:
@@ -427,6 +435,21 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop clear --item [ISSUE_ID]
 ```
+
+### Guarded publication of a scoped candidate
+
+Use the admitted scoped proof's CI event, the intended branch and worktree, the candidate commit `[PUBLISH_HEAD]`, its tree `[PUBLISH_TREE]` and the base commit `[PUBLISH_BASE]` the caller pins for publication.
+
+Resolve the intended branch push remote and its effective push URLs before preparing the request. Respect a remote the caller already bound. Otherwise read `BOT_REMOTE_NAME` with the trusted `orch-env` in the worktree, using `origin` as its default. A failed remote or push URL read blocks the send.
+
+- For a `merge_group` proof, preservation requires a registered checkout held exclusively by the lane with no live dev round, a pre-bound trusted `origin` destination with matching effective push URLs, and the branch tracking the intended origin ref. Confirm the branch, HEAD and tree immediately before sending `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","preserve":true}`. The guarded owner sends that commit under its lease even if the queue base moves.
+- For every other bound destination or candidate, use `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--publish-candidate","[PUBLISH_HEAD]","[PUBLISH_BASE]"]}` with the intended push remote. The owner requires that exact head and a current base contained in it before transport.
+
+### Validation-only publication round
+
+When publication needs a scoped result for a clean, already committed candidate, bind its head, tree and effective comparison base. The controller uses its trusted runtime to mint an ordinary dev round with the candidate as its recorded round base, and records its validation admission. Delegate through [Delegation](../references/skill-rules.md#delegation) and [dev-start.md § 2](dev-start.md#2-delegate). The confined dev worker uses the admission's `--run-id` and the bound comparison as `--base` when it starts the validation entry. The worker makes no edits or commits.
+
+Poll through the native verdict, then close the round through [Round Closure](../references/skill-rules.md#round-closure). Read the controller's accepted proof again for the bound head, tree and comparison. For a CI answer with a declared selector, require `worker_pass=true` before sending. If the admitted worker cannot run or its result is unproved or failed, hold publication and hand back the missing proof or the run's failure.
 
 ---
 

@@ -1618,11 +1618,11 @@ fn unit_kept(stderr: &[u8]) -> Option<String> {
 /// leaves the unit where it was, a build still running, a run still going or
 /// a full pool, is followed after the start's poll, with no slot held. A
 /// failed call is asked again after the poll, since the host's run outlives
-/// a dropped connection; a host that answers no call for the start's quiet
-/// time ends the run no-verdict, as a command that shows no work for that
-/// time ends a local run. A launch the host's runtime refused ends the run
-/// no-verdict with its cause. Each of these ends, and a recorded stop, asks
-/// the host stop first (`host_stop`), its failure named in the log. A
+/// a dropped connection. If the host stays silent for the start's quiet
+/// time or refuses the launch, the executor records its cause. The run
+/// fails for scoped CI and ends no-verdict otherwise. Either end and a
+/// recorded stop ask the host to stop first (`host_stop`). The log names
+/// any stop failure. A
 /// folder a call staged for this run's commit and no hand-back took is
 /// taken before the next call, and the host stop asked after it; a unit
 /// the host kept after a hand-back is named in the log. A host run that

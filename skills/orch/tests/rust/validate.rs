@@ -4627,6 +4627,9 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
         stamp.extend(identity);
         stamp.extend(["--item", "1", "Repair validation", "fix round fixture"]);
         ok(&w.run(&stamp, &[]));
+        let source = (0..100)
+            .map(|n| format!("fn fixture_{n}() {{}}\n"))
+            .collect::<String>();
         if checkpoint {
             let mut state: Value = serde_json::from_slice(&fs::read(&w.item).unwrap()).unwrap();
             let stage = state["stages"]
@@ -4637,7 +4640,7 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
                 .unwrap();
             stage["checkpoint_base"] = json!(base);
             fs::write(&w.item, state.to_string()).unwrap();
-            w.commit_files(&[("source.rs", "fn before() {}\n")]);
+            w.commit_files(&[("source.rs", &source)]);
         }
         let (path, replies, log) = ci_world(&w, world);
         let head = w.head();
@@ -4714,7 +4717,6 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
         assert_eq!(receipt["validate_mode"], mode, "{world}: {receipt}");
         if checkpoint {
             assert_eq!(w.stage(&dir)["job"]["runner"], "none");
-            let args = ["--validate-mode", "range", "--base", &base];
             let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
             let read = [
                 "--need", "submit", "--tree", &tree, "--head", &head, "--base", &base,
@@ -4722,10 +4724,34 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             let unproved = w.read_proof(&read, &extra);
             assert_eq!(unproved["proof"], "pending", "{unproved}");
             assert!(unproved["rows"][0]["worker_pass"].is_null());
-            let published = w.local(&args, &extra);
-            assert!(published.status.success(), "{}", stderr(&published));
-            assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
-            let published_dir = directory(&published);
+            let standalone = w.local(&[], &extra);
+            assert!(standalone.status.success(), "{}", stderr(&standalone));
+            let unadmitted = w.read_proof(&read, &extra);
+            assert!(
+                unadmitted["rows"][0]["worker_pass"].is_null(),
+                "{unadmitted}"
+            );
+
+            let begun = ok(&w.op(&json!({"op":"begin-round","kind":"dev"}), &[]));
+            let round = begun["report"]["round_id"].as_str().unwrap();
+            let start_admitted = || {
+                let admission = ok(&w.op(
+                    &json!({"op":"record-validation-admission","round_id":round}),
+                    &[],
+                ));
+                let id = admission["report"]["run_id"].as_str().unwrap();
+                let out = w.local(&["--run-id", id], &extra);
+                assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+                let dir = directory(&out);
+                w.wait_closed(&dir);
+                dir
+            };
+            let published_dir = start_admitted();
+            assert_eq!(field(&run_file(&published_dir, "start"), "pass-run"), "");
+            assert_eq!(
+                fs::read_to_string(&invocation).unwrap(),
+                "selected\nselected\n"
+            );
             let preview_file = w.worktree.join("tmp/selector-preview");
             let previews = fs::read_to_string(&preview_file).unwrap();
             let accepted = w.read_proof(&read, &extra);
@@ -4733,27 +4759,68 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             let row = &accepted["rows"][0];
             assert_eq!(row["worker_pass"], true, "{accepted}");
             assert_eq!(row["run_dir"], published_dir);
-            assert_eq!(row["base"], base);
+            assert_eq!(row["base"], "");
+            assert_eq!(row["class_base"], base);
+            assert_eq!(row["ci_event"], "pull_request");
             assert_eq!(fs::read_to_string(&preview_file).unwrap(), previews);
-            let check = w.local(&args, &extra);
-            assert!(check.status.success(), "{}", stderr(&check));
-            let check_dir = directory(&check);
-            assert_eq!(field(&run_file(&check_dir, "runner"), "runner"), "none");
+            let wrong_comparison = w.read_proof(
+                &[
+                    "--need", "submit", "--tree", &tree, "--head", &head, "--base", &head,
+                ],
+                &extra,
+            );
+            assert!(
+                wrong_comparison["rows"][0]["worker_pass"].is_null(),
+                "{wrong_comparison}"
+            );
+
+            let check_dir = start_admitted();
+            assert_eq!(w.stage(&check_dir)["job"]["runner"], "none");
             assert_eq!(
                 field(&run_file(&check_dir, "start"), "pass-run"),
                 published_dir
             );
-            assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
+            assert_eq!(
+                fs::read_to_string(&invocation).unwrap(),
+                "selected\nselected\n"
+            );
 
-            // Compare the same command and path list against new bytes.
-            let revised_head = w.commit_files(&[("source.rs", "fn after() {}\n")]);
-            let revised = w.local(&args, &extra);
-            assert!(revised.status.success(), "{}", stderr(&revised));
-            let revised_dir = directory(&revised);
+            // Keep the class and paths fixed while changing the tree.
+            let revised_source = source.replacen("fn fixture_0", "fn revised_0", 1);
+            let revised_head = w.commit_files(&[("source.rs", &revised_source)]);
+            let revised_tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+            let unproved = w.read_proof(
+                &[
+                    "--need",
+                    "submit",
+                    "--tree",
+                    &revised_tree,
+                    "--head",
+                    &revised_head,
+                    "--base",
+                    &base,
+                ],
+                &extra,
+            );
+            assert!(unproved["rows"][0]["worker_pass"].is_null(), "{unproved}");
+            let revised_dir = start_admitted();
             let revised_start = run_file(&revised_dir, "start");
             assert_eq!(field(&revised_start, "head"), revised_head);
-            assert_ne!(field(&revised_start, "tree"), tree);
+            assert_eq!(field(&revised_start, "tree"), revised_tree);
+            assert_ne!(revised_tree, tree);
             assert_eq!(field(&revised_start, "pass-run"), "");
+            let published_start = run_file(&published_dir, "start");
+            for key in [
+                "class",
+                "class-base",
+                "validate-base",
+                "ci-event",
+                "selection",
+            ] {
+                let recorded = field(&published_start, key);
+                assert_eq!(field(&revised_start, key), recorded, "{key}");
+            }
+            assert_eq!(field(&revised_start, "class"), "small");
             assert_eq!(run_file(&published_dir, "paths"), "source.rs\n");
             assert_eq!(
                 run_file(&revised_dir, "paths"),
@@ -4761,7 +4828,7 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             );
             assert_eq!(
                 fs::read_to_string(&invocation).unwrap(),
-                "selected\nselected\n"
+                "selected\nselected\nselected\n"
             );
         }
     }

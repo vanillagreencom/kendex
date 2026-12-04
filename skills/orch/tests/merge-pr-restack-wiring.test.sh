@@ -297,10 +297,11 @@ SH
 chmod +x "$TMP_ROOT/ci-bin/gh"
 CONFLICT_WT="$TMP_ROOT/conflict-restack"
 cp -R "$CI_WT" "$CONFLICT_WT"
-CI_COMMAND='orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base origin/[BASE_BRANCH] --restack'
+CI_COMMAND='orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --restack --base [RESTACK_BASE]'
+CI_BASE="$(git -C "$CI_WT" rev-parse origin/main)"
 CI_RESOLVED="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$RESOLVE" "$CI_WT" main -)" || fixture_failed ci-resolve
 assert_eq "$CI_RESOLVED" validate-mode=ci 'a covered restack resolves to pending CI'
-CI_OUT="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CI_WT" main -)" || fixture_failed ci-start
+CI_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CI_WT" main -)" || fixture_failed ci-start
 CI_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$CI_OUT")"
 CI_RECORD="$(live "$RESTACK_DOC" "$RECORD" "$CI_WT" main "$CI_DIR")" || fixture_failed ci-record
 CI_HEAD="$(git -C "$CI_WT" rev-parse HEAD)"
@@ -308,7 +309,6 @@ assert_contains "$CI_RECORD" 'validate-mode=ci selection=unreported verdict=pend
 assert_contains "$CI_RECORD" "head=$CI_HEAD" 'restack CI record binds the restacked head'
 
 echo '=== conflict validation gates the shipped publication request ==='
-CI_BASE="$(git -C "$CONFLICT_WT" rev-parse origin/main)"
 "$RUNTIME" --state-dir "$CONFLICT_WT/tmp" state init --item KEN-1 --worktree "$CONFLICT_WT" >/dev/null || fixture_failed conflict-state
 printf 'conflict\n' > "$CONFLICT_WT/tmp/restack-conflict-KEN-1"
 cat >> "$CONFLICT_WT/kendex.settings.toml" <<'TOML'
@@ -343,7 +343,7 @@ for worker in before-red red green; do
     assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=pending' 'the earlier run leaves CI pending'
     continue
   fi
-  ordinary="$(DEV_VALIDATE_SELECTION_CMD='' PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CONFLICT_WT" main -)" || fixture_failed conflict-ordinary
+  ordinary="$(RESTACK_BASE_PIN="$CI_BASE" DEV_VALIDATE_SELECTION_CMD='' PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CONFLICT_WT" main -)" || fixture_failed conflict-ordinary
   ordinary_dir="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$ordinary")"
   ordinary_record="$(live "$RESTACK_DOC" "$RECORD" "$CONFLICT_WT" main "$ordinary_dir")" || fixture_failed conflict-ordinary-record
   assert_contains "$ordinary_record" 'verdict=pending' 'ordinary pending CI can follow the conflict run'
@@ -461,6 +461,7 @@ submit_ci_fence() { # NEEDLE
   local block
   block="$(submit_fence "$1")" || return 2
   block="${block//\[BASE_BRANCH_FROM_PREVIOUS_COMMAND\]/main}"
+  block="${block//\[PUBLISHER_ROOT\]/$CI_WT}"
   block="${block//\[WORKTREE_PATH\]/$CI_WT}"
   block="${block//\[PR_NUMBER\]/42}"
   block="${block//\[ISSUE_ID\]/KEN-1}"
@@ -489,7 +490,7 @@ submit_empty_check() { # SOURCE MODE VERDICT
   block="$(submit_fence 'SUBMIT_CI_EMPTY=')" || return 2
   if [[ "$1" == run ]]; then
     binding="$(submit_fence 'SUBMIT_VALIDATE_RECORD=')" || return 2
-    binding="${binding//.agents\/skills\/orch\/scripts\//$REPO_ROOT/skills/orch/scripts/}"
+    binding="${binding//\[PUBLISHER_ROOT\]\/.agents\/skills\/orch\/scripts\//$REPO_ROOT/skills/orch/scripts/}"
     binding="${binding//\[RUN_DIR\]/$CI_DIR}"
     block="$binding"$'\n'"$block"
     mode=
@@ -577,7 +578,7 @@ run_submit_ci "$POSTWAIT" main "$REPLACEMENT_HEAD" '' "$SUBMIT_REPLY" full 2> "$
 assert_eq "$post_rc $(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-post.err")" \
   '1 verification-head-unproved' 'a replacement verdict alone cannot update accepted validation'
 
-REPLACEMENT_OUT="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CI_WT" main -)" || fixture_failed replacement-validation
+REPLACEMENT_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CI_WT" main -)" || fixture_failed replacement-validation
 REPLACEMENT_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$REPLACEMENT_OUT")"
 STAGE="$(op_live "$RESTACK_DOC" restack-stage "$CI_WT" "$REPLACEMENT_DIR")" || fixture_failed replacement-stage
 [[ "$(jq -r '.result.stage' <<<"$STAGE")" == "$REPLACEMENT_DIR" ]] || fixture_failed replacement-stage-recorded
@@ -612,6 +613,7 @@ merge_proof() {
   block="${block//\[STATE_KEY\]/KEN-1}"
   block="${block//\[PREPARED_HEAD\]/$published}"
   block="${block//\[WORKTREE_PATH\]/$wt}"
+  block="${block//\[MAIN_REPO_ROOT\]/$wt}"
   block="${block//\[BASE_BRANCH\]/main}"
   (cd "$wt" && env -u ORCH_STATE_DIR -u DEV_VALIDATE_CI_CONTEXT -u DEV_VALIDATE_SELECTION_CMD \
     -u ORCH_PR_ORDER "${INSTALL[@]}" WORKTREE_CLI="$NETWORK_PUSH" "$BASH" -euo pipefail -c "$block"$'\n''echo merge-admitted')

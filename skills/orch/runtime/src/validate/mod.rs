@@ -1431,8 +1431,15 @@ fn settle(
     }
     if scoped {
         cmd = settings.validate.selection_cmd.clone().unwrap_or_default();
-        if let Some(Ok(context)) = &merge_group {
-            class_base.clone_from(&context.base);
+        if mode == ValidateMode::Ci {
+            // Keep the comparison that the captured paths actually used.
+            // A second merge-base read can observe a moved remote ref.
+            class_base = class
+                .base
+                .as_deref()
+                .filter(|base| class.paths_read && full_object_id(base))
+                .unwrap_or_default()
+                .to_owned();
         } else if class_base.is_empty() && !context_failed {
             let Some(branch) = base_branch(settings, worktree, &mut log)? else {
                 return Err(Error::ValidateUnreadable {
@@ -1503,16 +1510,23 @@ fn settle(
 /// A scoped CI pass answers only the same selector invocation on the
 /// exact tree. Required CI still owes its own result after publication.
 fn scoped_pass(
-    worktree: &Path,
+    stages: &[Stage],
     proof: &Proof,
     paths: &[String],
     merge_group: Option<&MergeGroupContext>,
+    source: RunSource,
 ) -> Option<String> {
-    let stages = files::stages(worktree).ok()?;
-    crate::ops::proof::scoped_pass(&stages, &proof.tree, |stage| {
+    crate::ops::proof::scoped_pass(stages, &proof.tree, |stage| {
         let Some(prior) = stage.proof.as_ref() else {
             return false;
         };
+        if matches!(source, RunSource::Admitted { .. })
+            && (!crate::ops::proof::admitted_worker(stage)
+                || prior.ci_event != proof.ci_event
+                || prior.paths_hash != proof.paths_hash)
+        {
+            return false;
+        }
         let Some(run) = stage
             .run_dir
             .as_deref()
@@ -1543,9 +1557,15 @@ fn scoped_pass(
 
 /// A host returns the executor's sentinel and timing. Its execution
 /// marker stays in the host's copy of the run.
-pub(crate) fn scoped_executed(run: &files::RunFile) -> bool {
+fn scoped_executed(run: &files::RunFile) -> bool {
     !run.get("host").is_empty()
         || fs::read_to_string(run.dir.join("execution")).is_ok_and(|mark| mark == "attempted\n")
+}
+
+#[derive(Clone, Copy)]
+enum RunSource {
+    Standalone,
+    Admitted { checkpoint: bool },
 }
 
 /// Resolve the run from the declaration and the worktree, reading
@@ -1556,7 +1576,7 @@ fn resolve(
     worktree: &Path,
     stages: &[Stage],
     req: &StartRequest,
-    checkpoint: bool,
+    source: RunSource,
     env: &Env,
 ) -> Result<Resolved> {
     let Settled {
@@ -1573,7 +1593,13 @@ fn resolve(
         preview,
         merge_group,
         mut log,
-    } = settle(settings, scratch, worktree, req, checkpoint)?;
+    } = settle(
+        settings,
+        scratch,
+        worktree,
+        req,
+        matches!(source, RunSource::Admitted { checkpoint: true }),
+    )?;
     let finding_prefix = settings.validate.finding_prefix.clone().unwrap_or_default();
     let head = git(
         worktree,
@@ -1624,7 +1650,7 @@ fn resolve(
     {
         let pass = match mode {
             ValidateMode::Ci if scoped => {
-                scoped_pass(worktree, &proof, &class.paths, merge_group.as_ref())
+                scoped_pass(stages, &proof, &class.paths, merge_group.as_ref(), source)
             }
             ValidateMode::Ci => None,
             _ if req.restack_conflict => None,
@@ -2409,7 +2435,15 @@ fn start_admitted(
                 && stage.round_id.as_deref() == Some(round.as_str())
                 && stage.checkpoint_base.is_some()
         });
-        let resolved = resolve(settings, &scratch, &worktree, &stages, req, checkpoint, env)?;
+        let resolved = resolve(
+            settings,
+            &scratch,
+            &worktree,
+            &stages,
+            req,
+            RunSource::Admitted { checkpoint },
+            env,
+        )?;
         let run_dir_given = req.run_dir.clone().or_else(|| {
             stages
                 .iter()
