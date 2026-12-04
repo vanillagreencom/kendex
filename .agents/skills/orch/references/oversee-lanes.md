@@ -33,7 +33,11 @@ A hosted lane can wait for its own queued pull request, for another pull request
 
 1. Commit the work and push the branch to `origin`.
 2. In the worktree, read `git status --porcelain` and `git stash list`. Continue once both commands succeed and both outputs are empty.
-   - Clear a nonempty stash list from oldest to newest. Push each entry with `.agents/skills/github/scripts/git-https-auth push origin 'stash@{N}:refs/heads/recovery/[ITEM]/stash-N'`. If that recovery ref is already in use, choose the next unused numeric suffix on the destination. Drop the entry with `git stash drop 'stash@{N}'` after the push succeeds. For an entry whose work is already merged, drop it directly. Recheck both readings.
+   - Clear a nonempty stash list from oldest to newest. Drop an entry directly if its work is already merged. For each other entry, resolve its commit with `git rev-parse --verify 'stash@{N}^{commit}'`. Use that SHA as `[STASH_SHA]`.
+   - Create a fresh scratch directory under the lane worktree's `tmp/` and use its absolute path as `[SCRATCH_WORKTREE]`. Run `git worktree add --detach "[SCRATCH_WORKTREE]" [STASH_SHA]` from the lane worktree so the push hook can check the stash commit and its index.
+   - Choose an unused numeric suffix `M` for the recovery ref. From the lane worktree, run `.agents/skills/github/scripts/git-https-auth -C "[SCRATCH_WORKTREE]" push origin HEAD:refs/heads/recovery/[ITEM]/stash-M`.
+   - Read the recovery ref with `.agents/skills/github/scripts/git-https-auth ls-remote --exit-code origin refs/heads/recovery/[ITEM]/stash-M` and check that it names `[STASH_SHA]`. Remove only the scratch checkout with `git worktree remove "[SCRATCH_WORKTREE]"`.
+   - Drop the original entry with `git stash drop 'stash@{N}'` only after the push succeeds, the remote ref names `[STASH_SHA]` and `git rev-parse --verify 'stash@{N}^{commit}'` still names that SHA. If a push or verification fails, keep the stash. Recheck both readings before continuing.
    - Read `git rev-parse HEAD`, `git branch --show-current` and `date -u +%Y-%m-%dT%H:%M:%SZ`.
 3. With the harness file tool, write `tmp/park-status.json` as `{ "head": "[SHA]", "branch": "[BRANCH]", "porcelain": "", "at": "[UTC_TIME]" }` from those readings.
 4. Write a notice to `tmp/park-request.md`. Name the repository, the lane's own pull request if any, and what the lane waits on: the blocking pull request and the step it holds, its ask, or a hold with no wait.

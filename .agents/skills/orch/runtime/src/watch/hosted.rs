@@ -749,6 +749,9 @@ pub(crate) enum ParkWorktree {
     Head(Option<WorktreeHead>),
 }
 
+/// In a files-format Git repository, `git rev-parse --verify --quiet
+/// refs/stash` resolves the stash tip. The hosted provider exposes bounded
+/// `cat` reads and no Git command, so read the loose or packed ref here.
 pub(crate) fn park_worktree(
     scripts: &Path,
     host: &str,
