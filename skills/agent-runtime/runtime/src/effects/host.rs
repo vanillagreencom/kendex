@@ -2030,7 +2030,10 @@ pub enum CallerHost {
         server: host::Server,
         pane: String,
     },
-    Herdr(host::HerdrAddress),
+    Herdr {
+        address: host::HerdrAddress,
+        tmux_unreadable: Option<Error>,
+    },
     ManagedHerdr {
         row_address: String,
         terminal: Option<host::HerdrAddress>,
@@ -2044,14 +2047,29 @@ pub fn caller_host() -> Result<Option<CallerHost>> {
     let herdr_present = managed.is_some()
         || std::env::var_os("HC_TERMINAL_ID").is_some()
         || std::env::var_os("HC_TERMINAL_SOCKET").is_some();
-    if let Some(pane) = caller_var("TMUX_PANE") {
+    let tmux_unreadable = if let Some(pane) = caller_var("TMUX_PANE") {
         match tmux_caller(pane, herdr_present) {
             Ok(Some(caller)) => return Ok(Some(caller)),
             Err(error) if !herdr_present => return Err(error),
-            Ok(None) | Err(_) => {}
+            Ok(None) => None,
+            Err(error) => Some(error),
         }
-    }
+    } else {
+        None
+    };
     let terminal = host::HerdrTerminal::caller_address();
+    if let Some(error) = tmux_unreadable {
+        // A failed observation leaves the inner pane a candidate. A live
+        // Herdr proof can still resolve the caller, but the inherited
+        // marker alone cannot claim the row while tmux is unreadable.
+        return match terminal {
+            Ok(Some(address)) => Ok(Some(CallerHost::Herdr {
+                address,
+                tmux_unreadable: Some(error),
+            })),
+            Ok(None) | Err(_) => Err(error),
+        };
+    }
     if let Some(row_address) = managed {
         // Confinement intentionally removes the socket selector. This
         // address is for rows only; registration still needs a live proof.
@@ -2060,18 +2078,31 @@ pub fn caller_host() -> Result<Option<CallerHost>> {
             terminal: terminal.ok().flatten(),
         }));
     }
-    terminal.map(|address| address.map(CallerHost::Herdr))
+    terminal.map(|address| {
+        address.map(|address| CallerHost::Herdr {
+            address,
+            tmux_unreadable: None,
+        })
+    })
 }
 
 fn tmux_caller(pane: String, competing: bool) -> Result<Option<CallerHost>> {
     if !is_pane_id(&pane) {
         return Err(Error::refused("pane-invalid", &[("pane", &pane)]));
     }
-    let server = host::server(&caller_socket()?)?;
+    let server = match host::server(&caller_socket()?) {
+        Ok(server) => server,
+        Err(error) if competing && host::server_absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     if !competing {
         return Ok(Some(CallerHost::Tmux { server, pane }));
     }
-    let fields = pane_read(&server, &pane)?;
+    let fields = match pane_read(&server, &pane) {
+        Ok(fields) => fields,
+        Err(error) if error.key() == "pane-gone" => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let serves = crate::rows::served_by_here(fields.pid, &|_| false)
         .map_err(|unread| Error::refused("pane-unreadable", &[("cause", unread.cause)]))?;
     Ok(serves.then_some(CallerHost::Tmux { server, pane }))
@@ -2627,7 +2658,7 @@ pub fn register_controller(
 ) -> Result<(Value, Harness)> {
     let (pane, tmux, resolved) = match caller_host()? {
         Some(
-            CallerHost::Herdr(address)
+            CallerHost::Herdr { address, .. }
             | CallerHost::ManagedHerdr {
                 terminal: Some(address),
                 ..

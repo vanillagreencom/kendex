@@ -1943,6 +1943,9 @@ impl HerdrRelay {
 import json, os, subprocess, sys, time
 from pathlib import Path
 mode = os.environ["FIXTURE_REPLY"]
+if mode == "core-unavailable":
+    sys.stderr.write("fixture original core unavailable\n")
+    sys.exit(1)
 guarded = False
 with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
     try:
@@ -2558,6 +2561,54 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         assert!(refusal_field(&refused, "hint").is_some());
         assert!(!confined_record.exists());
         assert!(!socket_probe.exists());
+
+        let relay = HerdrRelay::new(root).unwrap();
+        let held = standalone_reply(
+            &mut relay.command(&core, "save-failed"),
+            &launch,
+            &confined_record,
+        );
+        assert_eq!(held["refusal"]["key"], "hc-launch-unconfirmed", "{held}");
+        let pending = std::fs::read(&confined_record).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&pending).unwrap();
+        let attempt = saved["herdr_attempt"].as_str().unwrap();
+        let receipt = agent_runtime::record::receipt_path(root, attempt);
+        standalone_wait("the guard's refusal receipt is present", || {
+            receipt.is_file().then_some(())
+        });
+        let opened: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&relay.seen).unwrap()).unwrap();
+        let refused_address = opened["address"].as_str().unwrap();
+        standalone_wait("the guard exited on the fixture core", || {
+            (core.engine(&["get", "--json", refused_address])["state"] == "finished").then_some(())
+        });
+        let unavailable = standalone_reply(
+            &mut relay.command(&core, "core-unavailable"),
+            &["inspect"],
+            &confined_record,
+        );
+        assert_eq!(
+            unavailable["refusal"]["key"], "hc-launch-unconfirmed",
+            "{unavailable}"
+        );
+        assert_eq!(
+            refusal_field(&unavailable, "operation").as_deref(),
+            Some("hc connect"),
+            "{unavailable}"
+        );
+        assert_eq!(
+            refusal_field(&unavailable, "detail").as_deref(),
+            Some("fixture original core unavailable"),
+            "{unavailable}"
+        );
+        assert_eq!(std::fs::read(&confined_record).unwrap(), pending);
+        let confirmed = core.cli(&launch, &confined_record);
+        assert_eq!(
+            confirmed["refusal"]["key"], "hc-socket-directory-unsafe",
+            "{confirmed}"
+        );
+        assert!(!confined_record.exists());
+        assert!(!socket_probe.exists());
         std::fs::remove_file(&ordinary_file).unwrap();
         let launched = core.cli(&launch, &confined_record);
         assert_eq!(launched["ok"], true, "{launched}");
@@ -2701,8 +2752,8 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     std::fs::create_dir(&receipt).unwrap();
     let unreadable = core.cli(&["inspect"], &record);
     assert_eq!(
-        unreadable["refusal"]["fields"],
-        serde_json::json!([["cause", "receipt-unreadable"]]),
+        refusal_field(&unreadable, "cause").as_deref(),
+        Some("receipt-unreadable"),
         "{unreadable}"
     );
     std::fs::remove_dir(&receipt).unwrap();
@@ -2723,8 +2774,8 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     std::fs::write(&record, &stale_bytes).unwrap();
     let held = core.cli(&["inspect"], &record);
     assert_eq!(
-        held["refusal"]["fields"],
-        serde_json::json!([["cause", "hc-launch-identity-unreadable"]]),
+        refusal_field(&held, "cause").as_deref(),
+        Some("hc-launch-identity-unreadable"),
         "{held}"
     );
     assert_eq!(std::fs::read(&record).unwrap(), stale_bytes);

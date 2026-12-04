@@ -146,8 +146,11 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
             });
             return Ok(());
         }
-        Ok(Some(CallerHost::Herdr(address))) if turn.caller != Caller::Subagent => Some(address),
-        Ok(Some(CallerHost::Herdr(_)) | None) => None,
+        Ok(Some(CallerHost::Herdr {
+            address,
+            tmux_unreadable,
+        })) if turn.caller != Caller::Subagent => Some((address, tmux_unreadable)),
+        Ok(Some(CallerHost::Herdr { .. }) | None) => None,
         Err(cause) => {
             turn.role = Rc::new(Role {
                 unkeyed: Some(cause.to_string()),
@@ -177,16 +180,19 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
         key,
         ..Role::default()
     };
-    if role.key.is_none() {
-        if let (Some(Arm::Row { .. }), Some(address)) = (&turn.arm, &herdr_address) {
+    if let Some((address, tmux_unreadable)) = herdr_address {
+        role.unkeyed = tmux_unreadable.map(|error| error.to_string());
+        if matches!(turn.arm, Some(Arm::Row { .. })) {
             let answer = marks::marks_settings(turn, &lane.root, vars.private_env)
-                .and_then(|settings| prove_herdr(turn, &settings, address.clone(), None));
+                .and_then(|settings| prove_herdr(turn, &settings, address, None));
             match answer {
                 Ok(binding) => role.herdr = Some(binding),
-                Err(cause) => role.unkeyed = Some(cause),
+                Err(cause) => {
+                    role.unkeyed.get_or_insert(cause);
+                }
             }
         } else {
-            role.herdr_address = herdr_address;
+            role.herdr_address = Some(address);
         }
     }
     turn.role = Rc::new(role);
@@ -342,6 +348,7 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
         if !matches!(turn.arm, Some(Arm::Halt))
             && let Err(cause) = read_herdr(turn, vars, lane, payload, address)
         {
+            let cause = turn.role.unkeyed.clone().unwrap_or(cause);
             turn.note(&Said::ControllerUnjudged("herdr"), &cause);
         }
         return;

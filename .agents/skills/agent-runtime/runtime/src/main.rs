@@ -1696,7 +1696,7 @@ fn launch_held(cause: &str) -> Error {
     Error::refused(HERDR_LAUNCH_HELD, &[("cause", cause)])
 }
 
-fn launch_held_after_run(error: Error) -> Error {
+fn launch_held_with_diagnostic(error: Error) -> Error {
     let mut fields = vec![("cause".to_owned(), error.key().to_owned())];
     if let Error::Refused {
         fields: diagnostic, ..
@@ -1820,7 +1820,7 @@ fn finish_herdr_launch(
                 receipt.remove();
                 return Err(error);
             }
-            Err(error) => return Err(launch_held(error.key())),
+            Err(error) => return Err(launch_held_with_diagnostic(error)),
         }
         // A concurrent reader can resolve this attempt and clear its receipt.
         if let Some(opened) = opened_herdr_attempt(path, core, attempt, acknowledged)? {
@@ -1879,7 +1879,7 @@ fn start_herdr(
             receipt.remove();
             Err(error)
         }
-        (Err(error), Some(_)) => Err(launch_held_after_run(error)),
+        (Err(error), Some(_)) => Err(launch_held_with_diagnostic(error)),
         (Err(error), None) => Err(error),
         (Ok(_), None) => unreachable!("the host reserved the record before opening"),
     }

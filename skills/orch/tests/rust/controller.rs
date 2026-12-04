@@ -3352,14 +3352,19 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     let home = checkout.join("pane-home");
     let registration = checkout.join("nested-registration.json");
     let nested_hook = checkout.join("register-from-pane");
+    let unreadable = checkout.join("unreadable-pane.out");
     std::fs::write(
         &nested_hook,
         format!(
-        "#!/bin/sh\nbash '{}' \"$@\" || exit\nPATH='{}':\"$PATH\" '{}' register --fleet > '{}'\n",
+            "#!/bin/sh\npayload=$(cat)\nprintf '%s' \"$payload\" | bash '{}' \"$@\" || exit\nPATH='{}':\"$PATH\" '{}' register --fleet > '{}' || exit\nunset HC_TERMINAL_ID HC_TERMINAL_SOCKET\nprintf '%s' \"$payload\" | PATH='{}':\"$PATH\" TMUX_FAIL_VERB=display-message TMUX_REAL='{}' bash '{}' \"$@\" > '{}' 2>&1\n",
             hook.display(),
             runner.tools.as_ref().unwrap().display(),
             binary().display(),
             registration.display(),
+            fixtures().join("tmux-fail").display(),
+            which_tmux(),
+            hook.display(),
+            unreadable.display(),
         ),
     )
     .unwrap();
@@ -3402,6 +3407,21 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     });
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["result"]["notices"], json!([]), "{answer}");
+    let outer_rows = agent_runtime::rows::managed_herdr_session_file(
+        &checkout.join("tmp/lane-mail/overseer"),
+        "outer-core/t1",
+    )
+    .unwrap();
+    assert!(
+        !outer_rows.exists(),
+        "the unreadable pane wrote the outer Herdr row"
+    );
+    let notice = std::fs::read_to_string(&unreadable).unwrap();
+    assert!(notice.contains("rows-unwritten"), "{notice}");
+    assert!(
+        notice.contains("tmux-fail: refused verb=display-message"),
+        "{notice}"
+    );
     let record = runner.fleet()["controller"].clone();
     assert_eq!(record["session_rows"], rows.display().to_string());
     assert_eq!(record["model"], "claude-fable-5-1", "{record}");
