@@ -36,7 +36,6 @@ use orch_runtime::schedule::Duty;
 use orch_runtime::settings::{self, Flags as SettingsFlags, Settings};
 use orch_runtime::watch::github;
 use orch_runtime::watch::heartbeat;
-use orch_runtime::watch::report;
 use orch_runtime::watch::tracker::{self, Context, OpenHold, OwedState, Shared, TerminalState};
 use orch_runtime::watch::verifying;
 use orch_runtime::watch::{
@@ -3397,20 +3396,9 @@ esac
                 .to_owned()
         };
         std::fs::write(&blocked, "").unwrap();
-        let settings = world.settings(&[
-            ("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap()),
-            ("COMMUNICATION_TECHNICAL", "on"),
-        ]);
+        let settings = world.settings(&[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]);
         if mode == "watch" {
             let context = world.context(settings, None);
-            let report = watch::report::Context {
-                fleet: context.fleet.clone(),
-                settings: context.settings.clone(),
-                github: world.dir.path().join("github"),
-                gh: context.gh.clone(),
-                repos: context.repos.clone(),
-                shared: context.shared.clone(),
-            };
             let mut body = tracker::body(context);
             let mut baseline = Baseline::default();
             let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
@@ -3421,17 +3409,6 @@ esac
             assert!(held.starts_with("retry|supersession|"));
             assert!(
                 held.contains("supersession-children") && !held.contains("supersedes-malformed")
-            );
-            baseline
-                .store(&Paths::of(&report.fleet).unwrap().baseline)
-                .unwrap();
-            let report = watch::report::render(&report, SINCE_EPOCH + 1000).unwrap();
-            assert!(
-                report
-                    .lines()
-                    .any(|line| line.contains("held: close refused (")
-                        && line.contains("supersession-children")),
-                "{report}"
             );
             std::fs::remove_file(&blocked).unwrap();
             let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
@@ -4378,21 +4355,6 @@ fn queue_context(world: &World, extra: &[(&str, &str)]) -> heartbeat::Context {
         nonce: 7,
         owner: None,
     }
-}
-
-fn queue_report(context: &heartbeat::Context) -> report::Context {
-    let mut report = report::Context::new(
-        context.path.clone(),
-        &context.settings,
-        context.repos.clone(),
-        context.shared.clone(),
-    );
-    report.gh.clone_from(&context.gh);
-    report.github = real_github_script(
-        &context.settings.roots.project.join("report-github"),
-        "github.sh",
-    );
-    report
 }
 
 /// The records and mailboxes of `world`, by path: the fleet record, the
@@ -5645,7 +5607,6 @@ fn a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait() {
         &world,
         &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())],
     );
-    let report = queue_report(&context);
     let mut body = heartbeat::body(context);
     for (elapsed, queue, expected) in [
         (0, &["KEN-Q"][..], &[][..]),
@@ -5710,28 +5671,6 @@ fn a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait() {
             .filter(|line| line.starts_with("launch-contention "))
             .collect();
         assert_eq!(contention, expected, "at {elapsed}s");
-        if elapsed == 60 {
-            let report = report::render(&report, SINCE_EPOCH + elapsed).unwrap();
-            for section in ["In progress", "Blocked"] {
-                let text = report
-                    .split_once(&format!("```\n{section}\n```\n\n"))
-                    .unwrap()
-                    .1
-                    .split_once("\n```\n")
-                    .unwrap()
-                    .0;
-                assert!(
-                    text.lines().any(|line| line.contains("KEN-Q")
-                        && line.contains("waiting for another change that needs the same files")),
-                    "{text}"
-                );
-                assert!(
-                    text.lines().any(|line| line.contains("KEN-C")
-                        && line.contains("waiting for a change it depends on")),
-                    "{text}"
-                );
-            }
-        }
     }
 }
 
@@ -6102,7 +6041,6 @@ exec "$(dirname "$0")/gh" "$@"
             .repos
             .extend(additional_repos.iter().map(|repo| (*repo).to_owned()));
         context.gh.clone_from(&gh);
-        let report = queue_report(&context);
         let now = SINCE_EPOCH + 1000;
         assert_eq!(
             queue_lines(
@@ -6117,11 +6055,6 @@ exec "$(dirname "$0")/gh" "$@"
                 "launch-queue issue-7 verdict=item-ineligible cause=selection-blocked"
             ],
             "additional repositories: {additional_repos:?}"
-        );
-        let text = report::render(&report, now).unwrap();
-        assert!(
-            text.contains("[issue-7](https://github.com/owner/repo/issues/7) The item repository keeps its settings _(the issue was marked blocked and the reason is unavailable)_"),
-            "additional repositories: {additional_repos:?}\n{text}"
         );
     }
 }

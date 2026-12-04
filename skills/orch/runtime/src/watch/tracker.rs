@@ -379,28 +379,6 @@ pub(super) enum Answered<T> {
     Quota(Quota),
 }
 
-pub(super) enum ReportVerification {
-    Clear,
-    Checklist(String),
-    ReadIssue,
-}
-
-impl ReportVerification {
-    fn of(state_type: &str, verifying: bool, body: Option<&str>) -> Option<Self> {
-        if dropped(state_type) {
-            return Some(Self::Clear);
-        }
-        // The merge integration can move an issue to Done before the
-        // owner has settled its final checks.
-        if state_type == "completed" || verifying {
-            return Some(body.map_or(Self::ReadIssue, |description| {
-                Self::Checklist(description.to_owned())
-            }));
-        }
-        None
-    }
-}
-
 macro_rules! quota {
     ($answered:expr) => {
         match $answered {
@@ -417,54 +395,6 @@ pub(super) struct Linear<'a> {
 }
 
 impl Linear<'_> {
-    pub(super) fn report_issues(
-        settings: &Settings,
-        items: &[&str],
-    ) -> Result<Answered<BulkReply>> {
-        let mut args = vec!["issues", "bulk-get"];
-        args.extend_from_slice(items);
-        args.push("--format=raw");
-        Linear {
-            cli: &settings.reads.tracker_cli,
-        }
-        .json("report-issues", &args)
-    }
-
-    /// The safe item read applies the workflow roles of the item's own team.
-    pub(super) fn report_verification(
-        settings: &Settings,
-        id: &str,
-    ) -> Result<Answered<ReportVerification>> {
-        #[derive(Deserialize)]
-        struct Policy {
-            verifying: bool,
-        }
-        #[derive(Deserialize)]
-        struct Item {
-            id: String,
-            state_type: String,
-            description: String,
-            launch_policy: Policy,
-        }
-        let linear = Linear {
-            cli: &settings.reads.tracker_cli,
-        };
-        let item: Item = quota!(linear.json(
-            "report-verification",
-            &["issues", "get", id, "--format=safe"]
-        )?);
-        if !item.id.eq_ignore_ascii_case(id) || item.state_type.is_empty() {
-            return Err(invalid("report-verification", "item", id));
-        }
-        Ok(Answered::Value(
-            ReportVerification::of(
-                &item.state_type,
-                item.launch_policy.verifying,
-                Some(&item.description),
-            )
-            .unwrap_or(ReportVerification::Clear),
-        ))
-    }
     pub(super) fn comment_bodies(cli: &Path, item: &str) -> Result<Answered<Vec<String>>> {
         #[derive(Deserialize)]
         struct Comment {
@@ -719,54 +649,14 @@ struct BulkNodes {
 #[derive(Debug, Deserialize)]
 pub(super) struct BulkNode {
     pub(super) identifier: String,
-    pub(super) url: Option<String>,
     #[serde(default)]
     pub(super) description: Nullable<String>,
     state: StateType,
     #[serde(default)]
     children: Nullable<ChildNodes>,
-    #[serde(rename = "inverseRelations", default)]
-    blockers: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BulkBlockers {
-    nodes: Vec<BulkRelation>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BulkRelation {
-    #[serde(rename = "type")]
-    kind: String,
-    issue: Option<BulkNode>,
 }
 
 impl BulkNode {
-    pub(super) fn report_verification(&self) -> Option<ReportVerification> {
-        let body = match &self.description {
-            Nullable::Present(body) => Some(body.as_str()),
-            Nullable::Null => Some(""),
-            Nullable::Absent => None,
-        };
-        ReportVerification::of(&self.state.kind, false, body)
-    }
-
-    pub(super) fn open_report_blockers(&self) -> Option<Vec<BulkNode>> {
-        let blockers: BulkBlockers = serde_json::from_value(self.blockers.clone()?).ok()?;
-        blockers
-            .nodes
-            .into_iter()
-            .filter(|r| r.kind == "blocks")
-            .map(|r| r.issue)
-            .collect::<Option<Vec<_>>>()
-            .map(|issues| {
-                issues
-                    .into_iter()
-                    .filter(|issue| issue.state.kind != "completed" && !dropped(&issue.state.kind))
-                    .collect()
-            })
-    }
-
     fn may_owe_supersession(&self) -> bool {
         self.state.kind == "completed"
             && matches!(&self.description, Nullable::Present(d) if d.lines().any(|line| line == "**Supersedes**:"))
@@ -1584,22 +1474,6 @@ fn completed_containers<'a>(
         })
         .map(|(id, _, _)| id.to_owned())
         .collect()
-}
-
-/// The Verifying list of a process that runs no tracker duty: the duty's
-/// own list read for `team` over the fleet record at `fleet`.
-pub(super) fn verifying_read(
-    settings: &Settings,
-    team: &str,
-    fleet: &Path,
-    now: u64,
-) -> Result<Answered<TrackerInventory>> {
-    let fleet = load_fleet(fleet)?;
-    let linear = Linear {
-        cli: &settings.reads.tracker_cli,
-    };
-    let open = quota!(read_list(&linear, team, &fleet, now)?);
-    Ok(Answered::Value(open.inventory))
 }
 
 /// Read the team's open inventory, Triage items and lane terminal states,

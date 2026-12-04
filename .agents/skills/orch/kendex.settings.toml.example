@@ -269,10 +269,9 @@
 # values: auto | ask
 # ORCH_MERGE_AUTONOMY = "ask"
 
-# The overseer's status report on what landed, is running, comes next and
-# waits on you, pasted into its chat and saved. "on" writes one on the
-# schedule below; "off" writes none on a schedule. Whether a handover
-# writes one: workflows/oversee.md § Succession.
+# The overseer's progress report, saved and sent as one Markdown file.
+# "on" writes a scheduled report; "off" disables the schedule.
+# Handover reports: workflows/oversee.md § Succession.
 # values: on | off
 # ORCH_REPORT = "on"
 
@@ -283,9 +282,6 @@
 # minutes above say. 0 leaves the report on its minutes alone. When a report
 # falls due: references/oversee-events.md, report-due.
 # ORCH_REPORT_EVERY_ISSUES = "0"
-
-# How many queued items the report's In progress section lists.
-# ORCH_REPORT_UPCOMING = "5"
 
 # The owner-local hours, start-end, in which a report is written with no
 # owner notice, and the owner's time zone they are read in; empty quiet hours
@@ -323,10 +319,6 @@ ORCH_REPORT_STANDARD_SECS = "5400"
 # Enter decimal digits for 0 through 4294967295, without a sign or leading
 # zeros. Empty uses 3. 0 disables filing.
 ORCH_REPORT_REPEAT_MISSES = "3"
-
-# Past or current experiment week to compare with this and last week.
-# Use the UTC Monday in YYYY-MM-DD form. Empty omits the comparison.
-ORCH_REPORT_ESCAPE_WEEK = ""
 
 # Where and how often an existing scheduler runs /orch verify on the base
 # checkout: a Claude Code routine, a cron line that starts a harness, or the

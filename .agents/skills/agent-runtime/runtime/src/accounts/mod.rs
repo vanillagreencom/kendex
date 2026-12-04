@@ -665,6 +665,23 @@ impl Roster {
         })
     }
 
+    /// Report readings keep unmeasured accounts and retain measured local
+    /// figures when the provider has none. They need no launch credentials
+    /// or settings.
+    pub fn report_readings(&self, harness: Harness, now: u64) -> impl Iterator<Item = AccountRow> {
+        resolve(
+            &self.rows,
+            harness,
+            ReadingSelection::Observed,
+            &PickRequest::new(harness),
+            &usage::TokenFiles::none(),
+            now,
+            &mut BTreeMap::new(),
+        )
+        .into_iter()
+        .filter(move |row| row.harness == harness)
+    }
+
     /// Apply a configured provider's occupancy and confirmed plan ends to
     /// matching accounts on a local roster.
     pub fn carry_provider_occupancy(&mut self, provider: &[Value], settings: &AccountSettings) {
@@ -921,7 +938,12 @@ fn provider_reading(row: &AccountRow) -> bool {
     !matches!(row.measured_through.as_str(), "local" | "stated")
 }
 
-/// One reading per billed account for a pick of `billed` on `model`: the
+enum ReadingSelection {
+    Observed,
+    Pick,
+}
+
+/// One reading per billed account. For a pick of `billed` on the requested model, the
 /// listing carries this machine's reading of an account and the provider's
 /// beside it, local first, and a pick judges one of them. The provider's
 /// reading stands, except: an account-facts-only row leaves the local
@@ -952,12 +974,13 @@ fn provider_reading(row: &AccountRow) -> bool {
 fn resolve(
     rows: &[AccountRow],
     billed: Harness,
-    model: &str,
+    selection: ReadingSelection,
     req: &PickRequest,
     files: &usage::TokenFiles,
     now: u64,
     missing_sign_ins: &mut BTreeMap<String, String>,
 ) -> Vec<AccountRow> {
+    let model = req.model.as_deref().unwrap_or("");
     let signs: Vec<(&str, usage::SignIn)> = if req.opens_here {
         rows.iter()
             .filter(|r| r.harness == billed && !provider_reading(r))
@@ -1019,7 +1042,12 @@ fn resolve(
                     .map(|row| row.detail.clone());
                 let mut stands = if signed_in && !measures_declared && !provider.provider_facts_only
                 {
-                    prefer(own, provider, billed, model)
+                    match selection {
+                        ReadingSelection::Observed if own.measured() && !provider.measured() => own,
+                        ReadingSelection::Observed | ReadingSelection::Pick => {
+                            prefer(own, provider, billed, model)
+                        }
+                    }
                 } else {
                     own
                 };
@@ -2557,7 +2585,15 @@ fn resolved(
     } else {
         usage::TokenFiles::none()
     };
-    let rows = resolve(rows, billed, model, req, &files, now, missing_sign_ins);
+    let rows = resolve(
+        rows,
+        billed,
+        ReadingSelection::Pick,
+        req,
+        &files,
+        now,
+        missing_sign_ins,
+    );
     Ok(Some(Resolved {
         billed,
         rows,

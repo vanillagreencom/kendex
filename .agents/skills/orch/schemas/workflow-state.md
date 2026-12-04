@@ -455,8 +455,8 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 
 | Record | Readers | Retention |
 |---|---|---|
-| Fleet log rows, `fleet_log[]` | The successor overseer, audits and `orch-runtime report render`. | A row whose `at` is past the retention moves into the prune archive. |
-| Standing instructions, `standing[]` | The [successor overseer](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) and `orch-runtime report render`. | A row leaves when the overseer lifts it or expires its date. |
+| Fleet log rows, `fleet_log[]` | The successor overseer, audits and cycle reports. | A row whose `at` is past the retention moves into the prune archive. |
+| Standing instructions, `standing[]` | The [successor overseer](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) and [status report](../references/communication-modes.md#status-report) preparation. | A row leaves when the overseer lifts it or expires its date. |
 | Overseer handoff file, `handoffs/OVERSEER-HANDOFF.md` | The successor overseer, at [oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff). | None. |
 | Lane records, `lanes[]` | The watch, the close, the overseer, and every rollup of a lane's times. | Judged by the record's recorded end. |
 | Operation intents, `intents[]` | The watch, the effect journal and detached jobs. | [§ Prune](#prune). |
@@ -473,9 +473,9 @@ The records' rules, in the table's order:
 
 - Fleet log rows: the successor overseer reads the last `ORCH_TAKEOVER_ROWS` rows through `orch-runtime state log takeover --fleet`. This read omits `cycle` and `token` rows and the `standing_lifted` audit field. With no fleet record it answers `rows: []`.
 - Fleet log rows: audits read the `proposal` and `ruling` rows through `state log audit --fleet`.
-- Fleet log rows: `orch-runtime report render` reads the `use1` and `cycle` rows.
+- Fleet log rows: use `use1` rows for recorded review actions and `orch-runtime cycle report` or `cycle rollup` for cycle readings.
 - Fleet log rows: a row with no ISO 8601 UTC `at` stays.
-- Standing instructions: `orch-runtime report render` reads the rows whose `holds_launches` is set ([communication-modes.md § Recording](../references/communication-modes.md#recording)).
+- Standing instructions: the overseer checks which `holds_launches` rows are current during [status report preparation](../references/communication-modes.md#status-report).
 - Overseer handoff file: its shape is [communication-modes.md § Handoff](../references/communication-modes.md#handoff).
 - Overseer handoff file: a file under `handoffs/` named for an item leaves at the item's close-out.
 - Lane records: the recorded end is the latest confirmed close of the record's session, else its item's latest `close` row, else its `launched_at`.
@@ -498,7 +498,7 @@ The records' rules, in the table's order:
 - Lane session rows: the watch and `orch-runtime lane status` judge local lanes from their prompt, tool and turn-end rows, with the pane and hosted-lane exceptions [oversee-events.md § `idle-after-return`](../references/oversee-events.md#idle-after-return) states.
 - Lane session rows: with no row, Claude Code, Codex and Copilot CLI use the pane; Pi stays unjudged as `rows-none`.
 - Owner progress report: `orch-runtime report` reads the reports' names and modification times but none of their content ([`watch/report.rs`](../runtime/src/watch/report.rs)).
-- Owner progress report: [communication-modes.md § Status report](../references/communication-modes.md#status-report) gives its shape, and what a written file and a confirmed receipt each advance.
+- Owner progress report: [Status report](../references/communication-modes.md#status-report) explains the saved-file cadence and the cutoff supplied by an attached file with a confirmed owner notice.
 - Owner progress report: each decision names the paths it chose between and the outcome of each.
 
 List the closed cloud sessions by account for the archive relay. For closes after UTC time T, add `select(.at > "T")` before `.text`:
@@ -507,7 +507,7 @@ List the closed cloud sessions by account for the archive relay. For closes afte
 STATE_READ="$(.agents/skills/orch/scripts/orch-runtime state get --fleet /fleet_log)" && jq -r '[.result.value[] | select(.kind == "close") | .text | capture("session=(?<session>[^ ]+) account=(?<account>[^ ]+)")] | group_by(.account)[] | "\(.[0].account) \(map(.session) | join(" "))"' <<<"$STATE_READ"
 ```
 
-`orch-runtime state progress-report-path [--succession]` answers a progress report's path as `result.path` and creates its directory. The name is `MM-DD-HH-MM.md` in UTC, or `MM-DD-HH-MM-succession.md` for a succession's report. [oversee.md § 5](../workflows/oversee.md#5-stop), [§ Succession](../workflows/oversee.md#succession) and the [`report-due`](../references/oversee-events.md#report-due) event say when to write one.
+`orch-runtime state progress-report-path [--succession]` answers a progress report's path as `result.path` and creates its directory. The name is `MM-DD-HH-MM.md` in UTC, or `MM-DD-HH-MM-succession.md` for a succession's report. [Save a report](../references/communication-modes.md#save-a-report) uses this path for requested reports and chat-only stops. The [`report-due`](../references/oversee-events.md#report-due) and [succession](../workflows/oversee.md#succession) routes use the writer.
 
 ### Prune
 

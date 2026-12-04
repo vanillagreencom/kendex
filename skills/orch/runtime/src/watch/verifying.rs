@@ -620,7 +620,6 @@ fn gh_json(
 /// The linear CLI's parser on `description`, `tick` its `--met` options
 /// where a box is ticked: the parse with the parser's own words, or the
 /// call's failure. A parser that never starts refuses `missing-linear`.
-/// The owner report also uses this parse to describe pending final checks.
 #[allow(
     clippy::disallowed_methods,
     reason = "the verification duty's calls of the linear CLI's own Done-when parser through the one runner under its tag, one per item and one per GitHub item's box it ticks; it reads nothing"
@@ -655,54 +654,6 @@ fn parse(
     Ok(serde_json::from_str::<Parsed>(&text)
         .map(|parsed| (parsed, text))
         .map_err(|e| format!("done-when parse: {e}")))
-}
-
-pub(super) enum ReportCheck {
-    Clear,
-    Pending(&'static str),
-    Invalid,
-    Unread(String),
-}
-
-pub(super) fn report_check(
-    settings: &Settings,
-    description: &str,
-    container: bool,
-    issue_repo: Option<&str>,
-    now: u64,
-) -> ReportCheck {
-    let parsed = match parse(settings, description, &[]) {
-        Ok(Ok((parsed, _))) => parsed,
-        Ok(Err(cause)) => return ReportCheck::Unread(cause),
-        Err(cause) => return ReportCheck::Unread(cause.to_string()),
-    };
-    let Some(mut boxes) = judged_boxes(&parsed, container, issue_repo.is_some()) else {
-        return ReportCheck::Invalid;
-    };
-    if own_repository_only(&mut boxes, issue_repo).is_err() {
-        return ReportCheck::Invalid;
-    }
-    let Some(first) = boxes.first() else {
-        return ReportCheck::Clear;
-    };
-    if boxes
-        .iter()
-        .any(|check| check.trigger_kind != first.trigger_kind)
-    {
-        return ReportCheck::Pending("waiting to finish the final checks");
-    }
-    ReportCheck::Pending(match first.trigger_kind.as_str() {
-        "release" => "the final checks follow the release",
-        "merge" => "the change has been integrated and final checks are pending",
-        "time"
-            if boxes
-                .iter()
-                .all(|check| check.trigger_epoch.is_some_and(|at| at > now)) =>
-        {
-            "waiting for the scheduled time to check the change"
-        }
-        _ => "waiting to finish the final checks",
-    })
 }
 
 /// The boxes of `description`'s checklist the completion command refuses
