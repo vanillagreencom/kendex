@@ -4,11 +4,8 @@
 
 set -euo pipefail
 
-# The static SSH provider checks the checkout that will run Linear.
-if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == --hosted-worker-auth ]]; then
-    printf '%s\n' hosted-worker-auth
-    exit 0
-fi
+# The static SSH provider reads this marker before provisioning a checkout.
+# lane-host-linear: provisioned-worker-token
 
 # Configuration
 LINEAR_API="https://api.linear.app/graphql"
@@ -58,7 +55,8 @@ _LINEAR_HOSTED=0
 if [[ -e "$_LINEAR_COMMON_DIR/lane-host-linear" || -L "$_LINEAR_COMMON_DIR/lane-host-linear" ||
       -e "$_LINEAR_COMMON_DIR/lane-host-item" || -L "$_LINEAR_COMMON_DIR/lane-host-item" ]]; then
     _LINEAR_HOSTED=1
-    unset LINEAR_API_KEY LINEAR_API_KEY_OVERRIDE LINEAR_APP_TOKEN LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET
+    unset LINEAR_API_KEY LINEAR_API_KEY_OVERRIDE LINEAR_APP_ASSIGNABLE_CLIENT_ID
+    unset LINEAR_APP_TOKEN LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET LINEAR_WORKER_APP_TOKEN
 fi
 
 # First 12 hex chars of sha256 — enough to tell two keys apart in a diagnostic

@@ -1068,7 +1068,7 @@ def runtimes(row):
     return built(row, "orch", "runtime"), built(row, "agent-runtime", "agent-runtime")
 
 
-def hosted_settings(source):
+def hosted_worker_token(source):
     """Read the Fleet-published worker token on the controller."""
     bash = shutil.which("bash")
     if bash is None:
@@ -1076,8 +1076,11 @@ def hosted_settings(source):
     loader = Path(__file__).resolve().parent / "lib/kendex-env.sh"
     credential = subprocess.run([bash, "+x", "-c", r'''
 set -euo pipefail
+unset LINEAR_WORKER_APP_TOKEN
 source "$1"
-kendex_load_project_env "$2" -- LINEAR_WORKER_APP_TOKEN
+# Project settings select the publication file. Only the file supplies the token.
+kendex_load_project_env "$2" private_file --
+kendex_source_env_file "$2/$private_file" -- LINEAR_WORKER_APP_TOKEN
 token=${LINEAR_WORKER_APP_TOKEN-}
 if [[ "$token" == op://* ]]; then
   token=$(op read "$token") && [[ -n "$token" ]] || exit 2
@@ -1097,15 +1100,34 @@ printf '%s' "$token"
     if token.startswith(b"op://") or any(byte in token for byte in (b"'", b"\r", b"\n", b"\0")):
         notice("linear-worker-credential-invalid", fix="publish a pre-minted worker token as LINEAR_WORKER_APP_TOKEN")
         raise SystemExit(1)
-    env_file = source / ".env.local"
-    data = env_file.read_bytes() if env_file.exists() else b""
+    return token
+
+
+def project_hosted_settings(data, env_file, token):
     if data.startswith(b"\xef\xbb\xbf") or b"\0" in data:
         notice("private-settings-invalid", file=env_file, fix="remove the byte order mark or NUL bytes before provisioning")
         raise SystemExit(1)
     data = LINEAR_ASSIGNMENT.sub(b"", data)
+    if token is None:
+        return data
     if data and not data.endswith(b"\n"):
         data += b"\n"
     return data + b"LINEAR_APP_TOKEN='" + token + b"'\n"
+
+
+def refresh_retained_linear_settings(row, checkout, token):
+    # A former WORKTREE_COPIES entry can leave a regular .env.local behind.
+    # Keep its other settings. A link is owned by its target, and a tracked
+    # file is owned by Git, so this migration leaves those paths alone.
+    env_file = checkout + "/.env.local"
+    result = remote(row, '''if test -L "$1" || ! test -f "$1"; then exit 2; fi
+tracked=$(git -C "$2" ls-files -- .env.local) || exit 1
+if test -n "$tracked"; then exit 2; fi
+cat -- "$1"''', env_file, checkout, accept=(2,))
+    if result.returncode == 0:
+        data = project_hosted_settings(result.stdout, env_file, token)
+        if data != result.stdout:
+            put(row, env_file, data)
 
 
 def require_hosted_linear(row, checkout):
@@ -1115,15 +1137,14 @@ common="$scripts/lib/common.sh"
 if [[ ! -e "$scripts/linear.sh" && ! -L "$scripts/linear.sh" && ! -e "$common" && ! -L "$common" ]]; then
   exit 0
 fi
-if reply=$(LINEAR_SKIP_API_KEY_RESOLUTION=1 "$BASH" "$common" --hosted-worker-auth 2>/dev/null) &&
-   [[ "$reply" == hosted-worker-auth ]]; then
+if test -f "$common" && grep -Fxq -- '# lane-host-linear: provisioned-worker-token' "$common"; then
   exit 0
 fi
 printf 'lane-host-ssh: linear-host-render-outdated path=%s fix=update the worktree Linear render to a build with hosted worker authentication before launching\n' "$common" >&2
 exit 1''', checkout)
 
 
-def create(row, args, settings):
+def create(row, args, settings, token):
     """Prepare the clone and account, then acquire the worktree through its owner."""
     result = remote(row, '''if test -f "$1/.git/lane-host-item"; then
   owner=$(cat -- "$1/.git/lane-host-item") || exit 1
@@ -1160,7 +1181,10 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"])
     prepared = result.stdout == b"existing" or args.relaunch or args.reuse
     if prepared:
         create_worktree(row, args.item, create_flags(row, args.item, args.relaunch or args.reuse), preliminary=True)
-    require_hosted_linear(row, worktree_path(row, args.item) if prepared else row["clone"])
+    checkout = worktree_path(row, args.item) if prepared else row["clone"]
+    require_hosted_linear(row, checkout)
+    if prepared:
+        refresh_retained_linear_settings(row, checkout, token)
     put(row, row["clone"] + "/.env.local", settings)
     # The Linear CLI can trust this provisioned file before the consumer's
     # setup runs. The lane's ownership marker also exists on older clones.
@@ -1749,8 +1773,9 @@ The optional mode is static by default. A worker row supplies repo, item and
 target. Worker mode refuses every operation before SSH. list omits worker rows,
 and read-many returns a failed read for each requested worker row.
 LANE_HOST_SSH_SOURCE names the local source clone (default: current directory).
-create copies its .env.local with only Fleet's LINEAR_WORKER_APP_TOKEN as
-LINEAR_APP_TOKEN. The controller resolves any worker secret reference locally.
+create removes Linear credentials from the copied .env.local. For Linear
+items, it writes Fleet's LINEAR_WORKER_APP_TOKEN as LINEAR_APP_TOKEN,
+resolving any worker secret reference locally.
 Dependency installation temporarily removes .env.local and the loader-selected
 private files from the clone and the current item's standing worktree after resolving settings.
 It restores each file or link on success or failure.
@@ -2038,12 +2063,17 @@ capabilities prints the static ssh host kind's one capability line
             notice("repo-mismatch", item=args.item, repo=args.repo)
             raise SystemExit(2)
         source = Path(os.environ.get("LANE_HOST_SSH_SOURCE", os.getcwd()))
-        settings = hosted_settings(source)
+        # Tracker Resolution in orch's SKILL.md assigns these keys no Linear work.
+        token = None if args.item.startswith(("issue-", "directive-")) else hosted_worker_token(source)
+        env_file = source / ".env.local"
+        data = env_file.read_bytes() if env_file.exists() else b""
+        settings = project_hosted_settings(data, env_file, token)
+    if args.verb in ("create", "status", "stop", "close"):
         with ownership_lock(row) as locked:
-            create(locked, args, settings)
-    elif args.verb in ("status", "stop", "close"):
-        with ownership_lock(row) as locked:
-            dispatch(locked, args)
+            if args.verb == "create":
+                create(locked, args, settings, token)
+            else:
+                dispatch(locked, args)
     else:
         dispatch(row, args)
 
