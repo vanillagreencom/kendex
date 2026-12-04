@@ -226,6 +226,8 @@ pub struct Readers<'a> {
     pub foreground: ForegroundRead<'a>,
     /// The pane's screen, or the reader's cause.
     pub capture: &'a dyn Fn(&Pane) -> Result<String, String>,
+    /// The guarded controller's screen on its recorded Herdr core.
+    pub controller_screen: &'a dyn Fn(&host::HerdrController) -> Result<Option<String>, String>,
     /// The epoch second the identity's process started (the wall rule).
     pub start_epoch: &'a dyn Fn(&Identity) -> Reading<u64>,
     /// Whether the exact recorded process still runs.
@@ -317,6 +319,11 @@ impl Readers<'static> {
             pane: &pane,
             foreground: &foreground,
             capture: &capture,
+            controller_screen: &|binding| {
+                binding
+                    .controller_screen()
+                    .map_err(|error| error.key().to_owned())
+            },
             start_epoch: &observe::start_epoch,
             still_runs: &process::still_runs,
             rows: &rows::last_row,

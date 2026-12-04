@@ -209,7 +209,8 @@ See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits
 | `ORCH_MODEL_RECOVERY_LIMIT` | Model recoveries that may relaunch a lane since its last reset. |
 | `AGENT_RUNTIME_TMUX_VERIFY_SECS` | Seconds a launch waits for the harness to come up at its composer, the bound of each pane wait, and how long a started fleet server has to answer before `tmux-server-unstarted`. |
 | `AGENT_RUNTIME_JOB_CLAIM_SECS` | Seconds a transfer's or a stop's caller waits for its detached job to claim the intent. |
-| `AGENT_RUNTIME_TMUX_SESSION` | The tmux session every harness window opens in, where the caller names none. |
+| `AGENT_RUNTIME_HOST` | The host for new controller launches. Use `tmux` (default) or `hc` with the guarded entry configured on the Herdr core. |
+| `AGENT_RUNTIME_TMUX_SESSION` | The session a tmux harness window opens in, where the caller names none. |
 | `AGENT_RUNTIME_LAUNCH_PERMISSION` | `bypass` runs every launch unattended. `native` keeps the harness's own prompts. |
 | `AGENT_RUNTIME_HARNESS_BINARIES` | `harness=/absolute/path` pairs, comma-separated, for a harness not on `PATH`. |
 

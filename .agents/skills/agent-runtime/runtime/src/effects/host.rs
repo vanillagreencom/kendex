@@ -1113,6 +1113,23 @@ impl Operation<'_> {
         binding.require_retirement_target()
     }
 
+    /// Return the exact predecessor handles when the successor has ended
+    /// and this attempt never authorized a stop of the predecessor.
+    pub(crate) fn return_herdr_predecessor(
+        &mut self,
+        binding: &host::HerdrController,
+    ) -> Result<()> {
+        debug_assert!(!self.herdr_retirement_authorized(binding));
+        self.discharge(Discharge::Process {
+            identity: binding.foreground.clone(),
+            end: ProcessEnd::NotSignalled,
+        })?;
+        self.discharge(Discharge::HerdrTerminal {
+            binding: binding.clone(),
+            disposition: "not-signalled",
+        })
+    }
+
     /// Recheck the exact adopted target immediately before the existing
     /// identity stop. Address-level kill has no compare-pid precondition
     /// and can hit the recovery program if the original ends in between.
@@ -1133,7 +1150,7 @@ impl Operation<'_> {
         if let Err(error) = self.verify_adopted_foreground(binding) {
             return Ok(Err(error.key()));
         }
-        self.stop_process(token, owns).map(Ok)
+        self.stop_process_with_retirement(token, owns, true).map(Ok)
     }
 
     /// Read every standing `Process` and `Pid` obligation by its own key
@@ -1223,16 +1240,20 @@ impl Operation<'_> {
             Runner::Tmux(pane) => return self.pane_pid(pane),
             Runner::Herdr(herdr) => herdr,
         };
-        Ok(match herdr.terminal.managed_live(&herdr.original) {
-            Ok(true) => Reading::Live(herdr.original.pid),
-            Ok(false) => match self.read_managed_retirement(herdr)? {
-                Ok(host::HerdrRetirement::Standing) => Reading::Unreadable {
-                    cause: "hc-program-mismatch",
-                },
-                Ok(_) => Reading::Gone,
-                Err(cause) => Reading::Unreadable { cause },
+        match herdr.terminal.managed_live(&herdr.original) {
+            Ok(true) => Ok(Reading::Live(herdr.original.pid)),
+            Ok(false) => self.read_managed_loss(herdr),
+            Err(error) => Ok(Reading::Unreadable { cause: error.key() }),
+        }
+    }
+
+    fn read_managed_loss<T>(&mut self, herdr: &HerdrOpened) -> Result<Reading<T>> {
+        Ok(match self.read_managed_retirement(herdr)? {
+            Ok(host::HerdrRetirement::Standing) => Reading::Unreadable {
+                cause: "hc-program-mismatch",
             },
-            Err(error) => Reading::Unreadable { cause: error.key() },
+            Ok(_) => Reading::Gone,
+            Err(cause) => Reading::Unreadable { cause },
         })
     }
 
@@ -1306,6 +1327,9 @@ impl Operation<'_> {
         match herdr.terminal.managed_live(&herdr.original) {
             Ok(false) => {}
             Ok(true) => {
+                if let Err(error) = herdr.terminal.require_managed_guard(&herdr.original) {
+                    return Ok(error.key());
+                }
                 self.add(Obligation::Process(herdr.original.clone()))?;
                 let Some(token) = self.standing_process(&herdr.original) else {
                     return Ok("hc-original-not-standing");
@@ -1405,7 +1429,10 @@ impl Operation<'_> {
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
     ) -> Result<Foreground> {
-        let reading = observe::foreground(pane_pid, owns, recorded);
+        self.record_foreground(observe::foreground(pane_pid, owns, recorded))
+    }
+
+    fn record_foreground(&mut self, reading: ProcessReading) -> Result<Foreground> {
         let harness = match &reading {
             ProcessReading::Harness { identity } => {
                 self.add(Obligation::Process(identity.clone()))?;
@@ -1475,6 +1502,23 @@ impl Operation<'_> {
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
     ) -> Result<Reading<(Foreground, State, String)>> {
+        if let Runner::Herdr(herdr) = runner {
+            let inspect = || observe::foreground(herdr.original.pid, owns, recorded);
+            let (before, screen, after) =
+                match herdr.terminal.managed_screen(&herdr.original, inspect) {
+                    Ok(Some(read)) => read,
+                    Ok(None) => return self.read_managed_loss(herdr),
+                    Err(error) => return Ok(Reading::Unreadable { cause: error.key() }),
+                };
+            if matches!(after, ProcessReading::Harness { .. }) && before != after {
+                return Ok(Reading::Unreadable {
+                    cause: "foreground-changed",
+                });
+            }
+            let foreground = self.record_foreground(after)?;
+            let state = observe::judge(&screen, harness, &foreground.reading, None);
+            return Ok(Reading::Live((foreground, state, screen)));
+        }
         let pid = match self.runner_pid(runner)? {
             Reading::Live(pid) => pid,
             Reading::Gone => return Ok(Reading::Gone),
@@ -1711,10 +1755,23 @@ impl Operation<'_> {
         target: Standing<Identity>,
         owns: &dyn Fn(&str) -> bool,
     ) -> Result<Stopped> {
+        self.stop_process_with_retirement(target, owns, false)
+    }
+
+    fn stop_process_with_retirement(
+        &mut self,
+        target: Standing<Identity>,
+        owns: &dyn Fn(&str) -> bool,
+        herdr_retirement: bool,
+    ) -> Result<Stopped> {
         self.check_process_token(&target)?;
         let id = target.key().clone();
+        let grace = self.run.close_grace.get()?;
+        if herdr_retirement {
+            self.obligations.mark_herdr_retirement();
+        }
         self.write_signal()?;
-        let answer = process::stop_tree(&id, owns, self.run.close_grace.get()?)?;
+        let answer = process::stop_tree(&id, owns, grace)?;
         match &answer {
             Stop::IdentityStale => {
                 self.note_stale(&id)?;

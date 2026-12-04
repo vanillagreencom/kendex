@@ -61,7 +61,7 @@ pub mod job;
 mod obligations;
 pub mod prepare;
 mod receipt;
-pub use receipt::HerdrReceipt;
+pub use receipt::{HerdrOpened as HerdrOpenedReceipt, HerdrReceipt};
 #[cfg(test)]
 mod testing;
 mod window;
@@ -210,6 +210,74 @@ impl Target {
 pub struct FleetView {
     pub intents: Vec<Intent>,
     pub overseer: Option<Overseer>,
+}
+
+/// Recorded controller reach, including the tmux socket a Herdr controller
+/// may retain for the fleet. A new launch chooses only when no effect is open.
+#[derive(Default)]
+pub struct ControllerReach {
+    pub socket: Option<PathBuf>,
+    bound: Option<crate::settings::LaunchHost>,
+    open: Option<(crate::intent::EffectOp, Option<crate::settings::LaunchHost>)>,
+}
+
+impl ControllerReach {
+    pub fn recorded(overseer: Option<&Overseer>, intents: &[Intent]) -> Result<Self> {
+        use crate::settings::LaunchHost;
+        let bound = match overseer {
+            Some(row) if row.herdr()?.is_some() => Some(LaunchHost::Herdr),
+            Some(row) if row.extra.get("pane").is_some_and(|pane| pane.is_string()) => {
+                Some(LaunchHost::Tmux)
+            }
+            _ => None,
+        };
+        let open = intents
+            .iter()
+            .find(|intent| intent.open() && intent.op.on_controller())
+            .map(|intent| {
+                (
+                    intent.op,
+                    intent.phase.as_ref().and_then(Phase::launch_host),
+                )
+            });
+        Ok(Self {
+            socket: overseer.and_then(overseer_socket),
+            bound,
+            open,
+        })
+    }
+
+    pub fn bound_host(&self) -> Option<crate::settings::LaunchHost> {
+        self.bound
+    }
+
+    pub fn current_host(&self) -> Option<crate::settings::LaunchHost> {
+        self.open.and_then(|(_, host)| host).or(self.bound)
+    }
+
+    fn needs_launch_host(&self, op: EffectOp) -> bool {
+        !self.open.is_some_and(|(open, _)| open == op)
+    }
+
+    pub fn launch_host(
+        &self,
+        op: crate::intent::EffectOp,
+        preference: &Judged<crate::settings::LaunchHost>,
+    ) -> Result<crate::settings::LaunchHost> {
+        if self.needs_launch_host(op) {
+            preference.get()
+        } else {
+            Ok(self
+                .current_host()
+                .unwrap_or(crate::settings::LaunchHost::Tmux))
+        }
+    }
+}
+
+impl FleetView {
+    pub fn controller_reach(&self) -> Result<ControllerReach> {
+        ControllerReach::recorded(self.overseer.as_ref(), &self.intents)
+    }
 }
 
 /// The fleet record at `path`, read through the store's reader; a missing
@@ -541,6 +609,17 @@ impl<'a> Operation<'a> {
     /// an earlier one.
     pub fn signalled(&self) -> bool {
         self.obligations.record().signalled
+    }
+
+    pub(crate) fn herdr_retirement_authorized(
+        &self,
+        binding: &crate::host::HerdrController,
+    ) -> bool {
+        let record = self.obligations.record();
+        record.herdr_retirement
+            && record.holds(&Obligation::HerdrTerminal {
+                binding: binding.clone(),
+            })
     }
 
     /// Whether the record never acquired a handle at all: nothing stands and

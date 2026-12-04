@@ -301,6 +301,7 @@ impl Obligations {
                     .collect(),
                 discharged: Vec::new(),
                 signalled: false,
+                herdr_retirement: false,
                 stale: Default::default(),
                 revision: 0,
             },
@@ -809,6 +810,10 @@ impl Obligations {
         let first = !self.record.signalled;
         self.record.signalled = true;
         first
+    }
+
+    pub(super) fn mark_herdr_retirement(&mut self) {
+        self.record.herdr_retirement = true;
     }
 
     /// The refusal token, minted only while the record says nothing was

@@ -563,7 +563,13 @@ impl Operation<'_> {
         let deadline = self.verify_deadline()?;
         let exact = loop {
             match self.read_herdr_opening(core, &receipt, &asked) {
-                Ok(Some(opened)) => break opened,
+                Ok(Some(receipt::HerdrOpened::Live { terminal, original })) => {
+                    break HerdrOpened { terminal, original };
+                }
+                Ok(Some(receipt::HerdrOpened::Ended { cause })) => {
+                    self.discharge_herdr_opening(core, &asked, cause, ReceiptEnd::Read);
+                    return Ok(Err(OpenRefusal::Refused(crate::Error::refused(cause, &[]))));
+                }
                 Ok(None) if self.now() < deadline => self.clock.sleep(POLL),
                 Ok(None) => {
                     return Ok(Err(OpenRefusal::Unanswered {
@@ -600,7 +606,7 @@ impl Operation<'_> {
         core: &host::HerdrCore,
         receipt: &receipt::HerdrReceipt,
         asked: &HerdrAttempt,
-    ) -> Result<Option<HerdrOpened>> {
+    ) -> Result<Option<receipt::HerdrOpened>> {
         let key = Obligation::HerdrOpen {
             core: core.clone(),
             attempt: asked.token.clone(),
@@ -615,9 +621,7 @@ impl Operation<'_> {
                 core: core.clone(),
                 address: address.clone(),
             });
-        Ok(receipt
-            .read_opened(core, acknowledged.as_ref())?
-            .map(|(terminal, original)| HerdrOpened { terminal, original }))
+        receipt.read_opened(core, acknowledged.as_ref())
     }
 
     fn record_herdr_opening(
@@ -660,14 +664,18 @@ impl Operation<'_> {
         let receipt = receipt::HerdrReceipt::for_operation(&self.receipt_path(), &asked.token)?;
         Ok(
             match self.read_herdr_opening(&herdr.core, &receipt, asked) {
-                Ok(Some(exact)) => Recovered::Herdr {
+                Ok(Some(receipt::HerdrOpened::Live { terminal, original })) => Recovered::Herdr {
                     opened: Box::new(self.record_herdr_opening(
                         opening,
                         &herdr.core,
                         asked,
-                        exact,
+                        HerdrOpened { terminal, original },
                     )?),
                 },
+                Ok(Some(receipt::HerdrOpened::Ended { cause })) => {
+                    self.discharge_herdr_opening(&herdr.core, asked, cause, ReceiptEnd::Read);
+                    recovered_failed("launch-ended", Some(cause), &self.obligations)
+                }
                 Ok(None) => Recovered::Pending {
                     note: "receipt-pending",
                     cause: Some("receipt-missing".to_owned()),

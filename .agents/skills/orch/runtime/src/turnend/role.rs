@@ -413,6 +413,10 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
 /// A managed hook's inherited address can route a start row before
 /// publication. It only gains controller duties after the saved foreground
 /// and exact native session both name this caller.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the confined turn-end hook checks ancestry under the exact recorded foreground after matching its terminal and native session"
+)]
 fn managed_controller(
     turn: &mut Turn,
     vars: &Vars,

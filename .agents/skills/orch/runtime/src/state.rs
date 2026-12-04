@@ -1947,18 +1947,107 @@ pub fn inspect_start(
     socket: &str,
     pane: &str,
 ) -> Result<Value> {
+    inspect_start_at(
+        path,
+        doc,
+        StartTerminal::Tmux {
+            server,
+            socket,
+            pane,
+        },
+    )
+}
+
+pub fn inspect_start_herdr(
+    path: &Path,
+    doc: &Document,
+    terminal: &agent_runtime::host::HerdrTerminal,
+) -> Result<Value> {
+    inspect_start_at(path, doc, StartTerminal::Herdr(terminal))
+}
+
+enum StartTerminal<'a> {
+    Tmux {
+        server: u64,
+        socket: &'a str,
+        pane: &'a str,
+    },
+    Herdr(&'a agent_runtime::host::HerdrTerminal),
+}
+
+impl StartTerminal<'_> {
+    fn published_here(&self, row: &Overseer) -> Result<bool> {
+        if row.extra.get("off").is_some_and(|off| !off.is_null()) {
+            return Ok(false);
+        }
+        Ok(match self {
+            Self::Tmux {
+                server,
+                socket,
+                pane,
+            } => {
+                number(row.extra.get("server")) == Some(*server)
+                    && row.extra.get("server_socket").and_then(Value::as_str) == Some(socket)
+                    && row.extra.get("pane").and_then(Value::as_str) == Some(pane)
+            }
+            Self::Herdr(terminal) => row
+                .herdr()?
+                .is_some_and(|binding| &binding.terminal == *terminal),
+        })
+    }
+
+    fn matches_phase(&self, phase: &Phase) -> bool {
+        match self {
+            Self::Tmux {
+                server,
+                socket,
+                pane,
+            } => {
+                let key = match phase {
+                    Phase::Opening { opening } => opening.tmux().and_then(|opening| {
+                        opening
+                            .pane
+                            .as_deref()
+                            .map(|pane| (opening.server, opening.socket.as_str(), pane))
+                    }),
+                    _ => phase
+                        .opened()
+                        .and_then(|opened| opened.tmux())
+                        .map(|opened| {
+                            (opened.server, opened.socket.as_str(), opened.pane.as_str())
+                        }),
+                };
+                key == Some((*server, *socket, *pane))
+            }
+            Self::Herdr(terminal) => match phase {
+                Phase::Opening { opening } => opening.host.herdr().is_some_and(|opening| {
+                    opening.core == terminal.core
+                        && opening
+                            .asked
+                            .as_ref()
+                            .and_then(|asked| asked.acknowledged.as_ref())
+                            == Some(&terminal.address)
+                }),
+                _ => phase
+                    .opened()
+                    .and_then(|opened| opened.host.herdr())
+                    .is_some_and(|opened| &opened.terminal == *terminal),
+            },
+        }
+    }
+}
+
+fn inspect_start_at(path: &Path, doc: &Document, terminal: StartTerminal<'_>) -> Result<Value> {
     let controller: Option<Overseer> = field(path, doc, "controller")?;
     let generation = controller.as_ref().and_then(|row| row.generation);
     let pending_resume = controller
         .as_ref()
         .and_then(|row| row.pending.as_ref())
         .and_then(|pending| pending.resume.as_deref());
-    let published_here = controller.as_ref().is_some_and(|row| {
-        number(row.extra.get("server")) == Some(server)
-            && row.extra.get("server_socket").and_then(Value::as_str) == Some(socket)
-            && row.extra.get("pane").and_then(Value::as_str) == Some(pane)
-            && row.extra.get("off").is_none_or(Value::is_null)
-    });
+    let published_here = match &controller {
+        Some(row) => terminal.published_here(row)?,
+        None => false,
+    };
     let intents = agent_runtime::journal::intents_matching(path, doc, |intent| {
         if intent.op != EffectOp::StartController {
             return false;
@@ -1971,19 +2060,10 @@ pub fn inspect_start(
             && target.and_then(|target| target.checked_add(1)) == generation
             && generation.is_some();
         (current || previous)
-            && intent.phase.as_ref().and_then(|phase| match phase {
-                Phase::Opening { opening } => {
-                    let opening = opening.tmux()?;
-                    opening
-                        .pane
-                        .as_deref()
-                        .map(|pane| (opening.server, opening.socket.as_str(), pane))
-                }
-                _ => phase
-                    .opened()
-                    .and_then(|opened| opened.tmux())
-                    .map(|opened| (opened.server, opened.socket.as_str(), opened.pane.as_str())),
-            }) == Some((server, socket, pane))
+            && intent
+                .phase
+                .as_ref()
+                .is_some_and(|phase| terminal.matches_phase(phase))
     })?;
     let start = intents.last().map(|intent| {
         let session_id = match intent.phase.as_ref() {

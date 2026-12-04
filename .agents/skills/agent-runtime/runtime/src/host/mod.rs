@@ -99,6 +99,16 @@ mod herdr {
         pub foreground: Identity,
     }
 
+    pub(crate) enum LaunchDisposition {
+        Live(Identity),
+        Ended(&'static str),
+    }
+
+    enum LaunchDetail {
+        Live,
+        Ended(&'static str),
+    }
+
     pub(crate) enum Retirement {
         Standing,
         ForegroundEnded,
@@ -261,6 +271,19 @@ mod herdr {
     }
 
     impl TerminalRef {
+        pub fn named(value: &str) -> Result<Self> {
+            let (core, address) = value
+                .split_once('/')
+                .filter(|(core, _)| !core.is_empty())
+                .ok_or_else(|| Error::refused("hc-terminal-name-invalid", &[]))?;
+            Ok(Self {
+                core: Core {
+                    id: core.to_owned(),
+                },
+                address: Address::try_from(address.to_owned())?,
+            })
+        }
+
         pub fn local(address: Address) -> Result<Self> {
             Ok(Self {
                 core: Core::local()?,
@@ -354,25 +377,74 @@ mod herdr {
             )
         }
 
-        /// Recover a live original program. A kept terminal's replacement
-        /// uses the configured guard alone and no longer carries our argv.
-        pub(crate) fn launch_identity(&self, attempt: &str) -> Result<Identity> {
+        /// Read the original attempt on its reserved core and local address.
+        pub(crate) fn launch_disposition(
+            &self,
+            attempt: &str,
+            receipt_pid: u32,
+        ) -> Result<LaunchDisposition> {
             let unreadable = || self.launch_identity_unreadable();
             with_connection(Some(&self.core), |rpc, _| {
-                let first = self.detail_on(rpc)?;
-                let pid = first.launch_pid(attempt).ok_or_else(unreadable)?;
-                let Reading::Live(id) = process::identity(pid) else {
-                    return Err(unreadable());
-                };
-                let second = self.detail_on(rpc)?;
-                if second.launch_pid(attempt) == Some(pid)
-                    && matches!(process::still_runs(&id), Reading::Live(_))
+                let first = self.detail_on(rpc);
+                if let LaunchDetail::Ended(cause) =
+                    self.launch_detail(first, attempt, receipt_pid)?
                 {
-                    Ok(id)
-                } else {
-                    Err(unreadable())
+                    return Ok(LaunchDisposition::Ended(cause));
+                }
+                let Reading::Live(id) = process::identity(receipt_pid) else {
+                    let detail = self.detail_on(rpc);
+                    return match self.launch_detail(detail, attempt, receipt_pid)? {
+                        LaunchDetail::Ended(cause) => Ok(LaunchDisposition::Ended(cause)),
+                        LaunchDetail::Live => Err(unreadable()),
+                    };
+                };
+                let detail = self.detail_on(rpc);
+                match self.launch_detail(detail, attempt, receipt_pid)? {
+                    LaunchDetail::Live if matches!(process::still_runs(&id), Reading::Live(_)) => {
+                        Ok(LaunchDisposition::Live(id))
+                    }
+                    LaunchDetail::Live => Err(unreadable()),
+                    LaunchDetail::Ended(cause) => Ok(LaunchDisposition::Ended(cause)),
                 }
             })
+        }
+
+        fn launch_detail(
+            &self,
+            detail: Result<Detail>,
+            attempt: &str,
+            receipt_pid: u32,
+        ) -> Result<LaunchDetail> {
+            let cause = match detail {
+                Ok(detail) => match detail.program(receipt_pid) {
+                    Program::Live if detail.names_attempt(attempt) => {
+                        return Ok(LaunchDetail::Live);
+                    }
+                    Program::Exited { .. } if detail.names_attempt(attempt) => "hc-program-exited",
+                    Program::Stopped if detail.names_attempt(attempt) => "hc-program-stopped",
+                    Program::Lost if detail.names_attempt(attempt) => "hc-program-lost",
+                    // A kept terminal replaces the launch argv with the guarded recovery entry.
+                    Program::Lost
+                        if detail.pid.is_some()
+                            && !detail.argv.iter().any(|word| word == "--first-start")
+                            && require_label(&detail).is_ok() =>
+                    {
+                        "hc-program-lost"
+                    }
+                    Program::Live
+                    | Program::Exited { .. }
+                    | Program::Stopped
+                    | Program::Lost
+                    | Program::Unreadable => return Err(self.launch_identity_unreadable()),
+                },
+                Err(error) if error.key() == "hc-terminal-not-found" => "hc-terminal-not-found",
+                Err(error) => return Err(error),
+            };
+            if matches!(process::identity(receipt_pid), Reading::Gone) {
+                Ok(LaunchDetail::Ended(cause))
+            } else {
+                Err(self.launch_identity_unreadable())
+            }
         }
 
         /// The first-start refusal must be from this attempt, and the
@@ -412,33 +484,64 @@ mod herdr {
             }
         }
 
-        /// The recorded original still occupies the exact guarded terminal.
-        /// The launch label is durable from the opener's own terminal.run.
         pub(crate) fn managed_live(&self, original: &Identity) -> Result<bool> {
-            with_connection(Some(&self.core), |rpc, core| {
-                let detail = match self.detail_on(rpc) {
-                    Ok(detail) => detail,
-                    Err(error) if error.key() == "hc-terminal-not-found" => return Ok(false),
-                    Err(error) => return Err(error),
-                };
-                match detail.program(original.pid) {
-                    Program::Exited { .. } | Program::Stopped | Program::Lost => return Ok(false),
-                    Program::Unreadable => {
-                        return Err(Error::refused("hc-program-unreadable", &[]));
-                    }
-                    Program::Live => {}
-                }
-                match process::still_runs(original) {
-                    Reading::Gone => return Ok(false),
-                    Reading::Unreadable { cause } => {
-                        return Err(Error::refused("hc-program-unreadable", &[("cause", cause)]));
-                    }
-                    Reading::Live(_) => {}
-                }
-                guarded_entry(rpc, &core)?;
-                require_label(&detail)?;
-                Ok(true)
+            with_connection(Some(&self.core), |rpc, _| {
+                self.guarded_live_on(rpc, original, None)
             })
+        }
+
+        pub(crate) fn require_managed_guard(&self, original: &Identity) -> Result<()> {
+            with_connection(Some(&self.core), |rpc, core| {
+                guarded_entry(rpc, &core)?;
+                require_label(&self.require_live(rpc, original)?)
+            })
+        }
+
+        pub(crate) fn managed_screen<T>(
+            &self,
+            original: &Identity,
+            foreground: impl Fn() -> T,
+        ) -> Result<Option<(T, String, T)>> {
+            with_connection(Some(&self.core), |rpc, _| {
+                if !self.guarded_live_on(rpc, original, None)? {
+                    return Ok(None);
+                }
+                let before = foreground();
+                let screen = self.capture_on(rpc);
+                if !self.guarded_live_on(rpc, original, None)? {
+                    return Ok(None);
+                }
+                Ok(Some((before, screen?, foreground())))
+            })
+        }
+
+        fn guarded_live_on(
+            &self,
+            rpc: &mut Rpc,
+            original: &Identity,
+            foreground: Option<&Identity>,
+        ) -> Result<bool> {
+            let detail = match self.detail_on(rpc) {
+                Ok(detail) => detail,
+                Err(error) if error.key() == "hc-terminal-not-found" => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            match detail.program(original.pid) {
+                Program::Exited { .. } | Program::Stopped | Program::Lost => return Ok(false),
+                Program::Unreadable => return Err(Error::refused("hc-program-unreadable", &[])),
+                Program::Live => {}
+            }
+            if ended(original)? {
+                return Ok(false);
+            }
+            if let Some(foreground) = foreground {
+                if ended(foreground)? {
+                    return Ok(false);
+                }
+                require_foreground(original, foreground)?;
+            }
+            require_label(&detail)?;
+            Ok(true)
         }
 
         pub(crate) fn original_retirement(&self, original: &Identity) -> Result<Retirement> {
@@ -647,18 +750,19 @@ mod herdr {
         /// Read a controller's screen only while its exact guarded foreground
         /// holds the recorded terminal. Proved retirement has no screen.
         pub fn controller_screen(&self) -> Result<Option<String>> {
-            with_connection(Some(&self.terminal.core), |rpc, core| {
-                let disposition = self
-                    .terminal
-                    .read_original_retirement(rpc, &self.original)?;
-                if !matches!(disposition, Retirement::Standing) || ended(&self.foreground)? {
+            with_connection(Some(&self.terminal.core), |rpc, _| {
+                let live = |rpc: &mut Rpc| {
+                    self.terminal
+                        .guarded_live_on(rpc, &self.original, Some(&self.foreground))
+                };
+                if !live(rpc)? {
                     return Ok(None);
                 }
-                guarded_entry(rpc, &core)?;
-                require_label(&self.require_foreground(rpc)?)?;
-                let screen = self.terminal.capture_on(rpc)?;
-                require_label(&self.require_foreground(rpc)?)?;
-                Ok(Some(screen))
+                let screen = self.terminal.capture_on(rpc);
+                if !live(rpc)? {
+                    return Ok(None);
+                }
+                screen.map(Some)
             })
         }
 
@@ -678,34 +782,9 @@ mod herdr {
         /// Whether the same adopted process still holds this guarded
         /// terminal. Loss is terminal; an unavailable proof is unread.
         pub fn live(&self) -> Result<bool> {
-            with_connection(Some(&self.terminal.core), |rpc, core| {
-                let detail = match self.terminal.detail_on(rpc) {
-                    Ok(detail) => detail,
-                    Err(error) if error.key() == "hc-terminal-not-found" => return Ok(false),
-                    Err(error) => return Err(error),
-                };
-                match detail.program(self.original.pid) {
-                    Program::Exited { .. } | Program::Stopped | Program::Lost => return Ok(false),
-                    Program::Unreadable => {
-                        return Err(Error::refused("hc-program-unreadable", &[]));
-                    }
-                    Program::Live => {}
-                }
-                for identity in [&self.original, &self.foreground] {
-                    match process::still_runs(identity) {
-                        Reading::Gone => return Ok(false),
-                        Reading::Unreadable { cause } => {
-                            return Err(Error::refused(
-                                "hc-program-unreadable",
-                                &[("cause", cause)],
-                            ));
-                        }
-                        Reading::Live(_) => {}
-                    }
-                }
-                guarded_entry(rpc, &core)?;
-                require_label(&detail)?;
-                Ok(true)
+            with_connection(Some(&self.terminal.core), |rpc, _| {
+                self.terminal
+                    .guarded_live_on(rpc, &self.original, Some(&self.foreground))
             })
         }
     }
@@ -768,11 +847,6 @@ mod herdr {
             };
             matches!(&self.argv[start..], [_, separator, shell, flag, _script, argv0, key, ..]
                 if separator == "--" && shell == "/bin/sh" && flag == "-c" && argv0 == RECEIPT_ARG0 && key == attempt)
-        }
-
-        fn launch_pid(&self, attempt: &str) -> Option<u32> {
-            self.pid
-                .filter(|pid| self.names_attempt(attempt) && self.program(*pid) == Program::Live)
         }
     }
 
@@ -1318,6 +1392,7 @@ mod herdr {
     }
 }
 
+pub(crate) use herdr::LaunchDisposition as HerdrLaunchDisposition;
 pub(crate) use herdr::RECEIPT_ARG0 as HERDR_RECEIPT_ARG0;
 pub(crate) use herdr::Retirement as HerdrRetirement;
 pub(crate) use herdr::SOCKET_REFUSAL_EXIT as HERDR_SOCKET_REFUSAL_EXIT;
