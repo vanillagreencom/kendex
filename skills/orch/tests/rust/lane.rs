@@ -3145,9 +3145,19 @@ fn a_launch_joining_a_running_lane_skips_the_provider_capacity_read() {
     holder["touched"] = json!(["src/shared.sh"]);
     fleet.write_lanes(vec![kept_sandbox("KEN-1"), holder]);
     fleet.answer("LIST", "o/r/KEN-1\tstarted\t1h\tlane-one");
+    let tracker = json!({
+        "issues get": {"body": {
+            "uuid": "uuid-KEN-3",
+            "state": "Todo",
+            "state_type": "unstarted",
+            "blocked_by_launch": ["KEN-2"]
+        }}
+    });
+    std::fs::write(fleet.state_dir().join("linear.json"), tracker.to_string()).unwrap();
     let brief = fleet.state_dir().join("brief.md");
     std::fs::write(&brief, "Change `src/shared.sh`.\n").unwrap();
     let mut request = launch("KEN-3", &checkout);
+    request["tracker"] = json!("linear");
     request["brief_file"] = json!(brief);
 
     let answer = reply(&fleet.op(&request));

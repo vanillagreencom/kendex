@@ -15,9 +15,9 @@
 //! `preparing` record that names no identity at all.
 //!
 //! One slot per lane record, the first rule that holds deciding
-//! (`lane_charge`). A `kind: claude-cloud` record charges the cloud cap,
-//! never this one (`cloud_charge`): it names no process, so its in-flight
-//! status word is its evidence, read after its reservation:
+//! (`lane_charge_with_sandbox`). A `kind: claude-cloud` record charges the
+//! cloud cap, never this one (`cloud_charge`): it names no process, so its
+//! in-flight status word is its evidence, read after its reservation:
 //!
 //! | Record reads | Charge | Reason, cause |
 //! |---|---|---|
@@ -424,9 +424,10 @@ pub(super) fn cloud_charge(lane: &Lane, launch_open: bool, now_secs: u64) -> Opt
 }
 
 /// What charges the lane cap `cap` now: every lane but the cloud sessions,
-/// judged by [`lane_charge`] from identities read once each, except the
-/// lane a relaunch replaces (`replacing`: its item and the identities the
-/// caller read), which charges only what the relaunch does not replace.
+/// judged by [`lane_charge_with_sandbox`] from identities read once each
+/// and provider power where needed. A relaunch's record (`replacing`: its
+/// item and the identities the caller read) charges only what the relaunch
+/// does not replace.
 pub(super) fn occupancy(
     lanes: &[Lane],
     intents: &[Intent],
