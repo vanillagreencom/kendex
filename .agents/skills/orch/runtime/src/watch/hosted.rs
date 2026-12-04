@@ -5,8 +5,9 @@
 //! or hosted; and the provider calls a hosted launch makes, the run of a
 //! `pane=verb` provider's prefix among them.
 //!
-//! Every provider read is one `provider::call` on the record's host,
-//! three-valued: a `cat` that exits 2 is a missing file only once a `touch`
+//! Provider reads run on the record's host. A handoff batches its reads
+//! through `read-many`, whose row status distinguishes missing files from
+//! failures. A `cat` that exits 2 is a missing file only once a `touch`
 //! of the host answers, and every other status, and every call the dispatch
 //! refused (`host-kind-verb`, `host-local`, `host-busy`), is unreadable with
 //! its cause and never "no file". The capability line a host declares is
@@ -3096,31 +3097,36 @@ pub(crate) fn configured_state_dir(
     root: &str,
 ) -> Result<Option<(PathBuf, PathBuf)>, String> {
     let host = host_of(lane);
-    let clone = match fetch(scripts, host, &lane.item, &format!("{root}/.git")) {
+    configured_state_dir_with(Path::new(root), |path| {
+        fetch(scripts, host, &lane.item, &path.display().to_string())
+    })
+}
+
+fn configured_state_dir_with(
+    root: &Path,
+    read: impl Fn(&Path) -> Answer<String>,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let git = root.join(".git");
+    let clone = match read(&git) {
         Answer::Live(gitfile) => match clone_of(&gitfile) {
             Some(clone) => clone,
-            None => return Err(format!("gitfile-unread path={root}/.git")),
+            None => return Err(format!("gitfile-unread path={}", git.display())),
         },
         Answer::Gone => return Ok(None),
-        Answer::Unreadable { cause } => {
-            match fetch(scripts, host, &lane.item, &format!("{root}/.git/HEAD")) {
-                Answer::Live(_) => PathBuf::from(root),
-                Answer::Gone | Answer::Unreadable { .. } => return Err(cause),
-            }
-        }
+        Answer::Unreadable { cause } => match read(&git.join("HEAD")) {
+            Answer::Live(_) => root.to_path_buf(),
+            Answer::Gone | Answer::Unreadable { .. } => return Err(cause),
+        },
     };
-    let read = |path: &Path| -> agent_runtime::Result<Option<String>> {
-        let shown = path.display().to_string();
-        match fetch(scripts, host, &lane.item, &shown) {
-            Answer::Live(text) => Ok(Some(text)),
-            Answer::Gone => Ok(None),
-            Answer::Unreadable { cause } => Err(agent_runtime::Error::refused(
-                "host-file-unread",
-                &[("path", &shown), ("cause", &cause)],
-            )),
-        }
-    };
-    let dir = settings::state_dir_named(Path::new(root), &read).map_err(|e| e.to_string())?;
+    let dir = settings::state_dir_named(root, &|path| match read(path) {
+        Answer::Live(text) => Ok(Some(text)),
+        Answer::Gone => Ok(None),
+        Answer::Unreadable { cause } => Err(agent_runtime::Error::refused(
+            "host-file-unread",
+            &[("path", &path.display().to_string()), ("cause", &cause)],
+        )),
+    })
+    .map_err(|e| e.to_string())?;
     let dir = if dir.is_absolute() {
         dir
     } else {
@@ -3417,31 +3423,55 @@ pub fn retained_clone(fleet: &Path, item: &str) -> Result<Option<PathBuf>, Strin
 /// checkout's configured state directory ([`configured_state_dir`]) and the
 /// lane root's `tmp`, the root's alone for a worktree the host no longer
 /// has. The first standing record wins, else a place that could not be read
-/// or holds no JSON object, else none. A state directory that does not
-/// read is judged by the provider's list ([`refused_handoff`]): its first
-/// read, the worktree's `.git`, is the one a host holding no sandbox for the
-/// item refuses, and a host that answered it holds the sandbox for the
-/// places after it. `Err` is the read that failed, as the fields after
-/// `item=`. The clone the worktree's `.git` names is kept in [`CLONE_ROW`]
-/// where it moved.
+/// or holds no JSON object, else none. If the initial batch fails or
+/// state directory resolution reports an error, [`refused_handoff`]
+/// checks the provider's list. An absent sandbox has no handoff. `Err`
+/// carries the read failure in the fields after `item=`.
+/// The clone the worktree's `.git` names is kept in [`CLONE_ROW`] where it
+/// moved.
 pub fn handoff(pass: &Pass, lane: &Lane, out: &mut Produced) -> Result<HandoffReading, String> {
-    let scripts = pass.scripts;
-    let root = mail_root(lane).map_err(|cause| format!("cause={cause}"))?;
-    let places = match configured_state_dir(scripts, lane, root) {
+    use agent_runtime::settings::{DEFAULT_ENV_FILE, SETTINGS_FILES};
+
+    let root = Path::new(mail_root(lane).map_err(|cause| format!("cause={cause}"))?);
+    let fallback = state::item_path(&root.join("tmp"), &lane.item);
+    let paths = [".git", ".git/HEAD"]
+        .into_iter()
+        .chain(SETTINGS_FILES)
+        .chain([DEFAULT_ENV_FILE])
+        .map(|name| root.join(name))
+        .chain([fallback.clone()]);
+    let first = match handoff_files(lane, paths) {
+        Ok(files) => files,
+        Err(cause) => return refused_handoff(pass, lane, format!("cause={cause}")),
+    };
+    // Settings can name a different private env file, which can in turn
+    // name a state directory. Neither path is known before its input is read.
+    let read = |path: &Path| {
+        first.get(path).cloned().unwrap_or_else(|| {
+            match handoff_files(lane, [path.to_path_buf()]) {
+                Ok(mut files) => files
+                    .remove(path)
+                    .expect("read-many validated the requested row"),
+                Err(cause) => Answer::Unreadable { cause },
+            }
+        })
+    };
+    let places = match configured_state_dir_with(root, read) {
         Ok(Some((dir, clone))) => {
             let clone = clone.display().to_string();
             if pass.baseline.get(CLONE_ROW, &lane.item) != Some(clone.as_str()) {
                 out.changes.push(set(CLONE_ROW, &lane.item, clone));
             }
-            handoff_places(&dir, &lane.item, Some(Path::new(root)))
+            handoff_places(&dir, &lane.item, Some(root))
         }
-        Ok(None) => vec![state::item_path(&Path::new(root).join("tmp"), &lane.item)],
+        Ok(None) => vec![fallback],
         Err(cause) => return refused_handoff(pass, lane, format!("cause={cause}")),
     };
     let mut unread = None;
     for place in places {
+        let answer = read(&place);
         let place = place.display().to_string();
-        match fetch(scripts, host_of(lane), &lane.item, &place) {
+        match answer {
             Answer::Live(text) => match doc_of(&text) {
                 Some(doc) => {
                     if let Some(record) = standing_record(&doc) {
@@ -3459,6 +3489,32 @@ pub fn handoff(pass: &Pass, lane: &Lane, out: &mut Produced) -> Result<HandoffRe
         }
     }
     unread.map_or(Ok(HandoffReading::None), Err)
+}
+
+fn handoff_files(
+    lane: &Lane,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Result<BTreeMap<PathBuf, Answer<String>>, String> {
+    let paths: Vec<_> = paths.into_iter().collect();
+    let requests: Vec<_> = paths
+        .iter()
+        .map(|path| (lane.item.clone(), path.display().to_string()))
+        .collect();
+    let rows = crate::provider::read_many(host_of(lane), &requests, READ_BOUND, TAG)
+        .map_err(|cause| format!("read-many {}", crate::provider::cause_line(&cause)))?;
+    Ok(paths
+        .into_iter()
+        .zip(rows.into_iter().map(|(status, data, error)| match status {
+            0 => Answer::Live(String::from_utf8_lossy(&data).into_owned()),
+            2 => Answer::Gone,
+            _ => Answer::Unreadable {
+                cause: format!(
+                    "read-many exit={status} {}",
+                    crate::provider::cause_line(&error)
+                ),
+            },
+        }))
+        .collect())
 }
 
 /// A handoff read the host refused, judged by the provider's list

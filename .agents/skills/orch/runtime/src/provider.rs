@@ -765,32 +765,11 @@ pub fn snapshot(
         Err(e) => return Err(e),
     }
     std::fs::create_dir_all(dir)?;
-    let request: Vec<Value> = files
-        .iter()
-        .map(|(item, path)| json!({"item": item, "path": path}))
-        .collect();
-    let request = Value::Array(request).to_string();
-    let failed = |cause: &str| -> std::io::Result<()> {
-        std::fs::write(dir.join("error"), format!("{cause}\n"))?;
-        std::fs::write(dir.join("failed"), "1\n")
-    };
-    let out = match call(
-        host,
-        &["read-many"],
-        Some(request.as_bytes()),
-        SNAPSHOT_BOUND,
-        tag,
-    ) {
-        Ok(out) if out.status.success() => out,
-        Ok(out) => return failed(host::stderr_text(&out).trim_end()),
-        Err(failure) => return failed(&format!("orch-runtime: {failure}")),
-    };
-    let rows = match unpack(&out.stdout, files) {
+    let rows = match read_many(host, files, SNAPSHOT_BOUND, tag) {
         Ok(rows) => rows,
         Err(cause) => {
-            return failed(&format!(
-                "orch-runtime: snapshot-invalid host={host} cause={cause}"
-            ));
+            std::fs::write(dir.join("error"), format!("{cause}\n"))?;
+            return std::fs::write(dir.join("failed"), "1\n");
         }
     };
     let mut index = String::new();
@@ -802,8 +781,34 @@ pub fn snapshot(
     std::fs::write(dir.join("index"), index)
 }
 
-/// One file of a snapshot: its status, its bytes and its error text.
-type Read = (u8, Vec<u8>, String);
+/// A file reply's status, bytes and error text.
+pub(crate) type Read = (u8, Vec<u8>, String);
+
+/// A fresh `read-many` of `(item, path)` pairs, admitted only with a complete reply.
+pub(crate) fn read_many(
+    host: &str,
+    files: &[(String, String)],
+    bound: Duration,
+    tag: &'static str,
+) -> Result<Vec<Read>, String> {
+    let request: Vec<Value> = files
+        .iter()
+        .map(|(item, path)| json!({"item": item, "path": path}))
+        .collect();
+    let request = Value::Array(request).to_string();
+    let out = call(host, &["read-many"], Some(request.as_bytes()), bound, tag)
+        .map_err(|failure| format!("orch-runtime: {failure}"))?;
+    if !out.status.success() {
+        let stderr = host::stderr_text(&out);
+        return Err(if stderr.trim().is_empty() {
+            format!("exit={} stderr=empty", out.status.code().unwrap_or(-1))
+        } else {
+            stderr.trim_end().to_owned()
+        });
+    }
+    unpack(&out.stdout, files)
+        .map_err(|cause| format!("orch-runtime: snapshot-invalid host={host} cause={cause}"))
+}
 
 /// The `read-many` reply read whole: one row per requested file, in order,
 /// each naming its file, a status from 0 to 255 other than the 69 the

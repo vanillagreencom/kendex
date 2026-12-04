@@ -38,7 +38,7 @@ Each key, its values, and what the runtime does with it:
   - The wake reaches a hosted lane only where `launch=ssh`.
 - `channel`: `mailbox`, `session`, `task`. Declared, read by no caller.
 - `files`: `local`, `verb`, `none`.
-  - `verb`: the watch and the close read lane files, session rows and their prompt digests among them, through `cat`.
+  - `verb`: the watch and the close read lane files through the provider. They use `cat` for session rows and their prompt digests. See [Who calls each verb](#who-calls-each-verb) for the checkout and handoff reads.
   - `none`: no lane file is read.
 - `status`: `pane`, `verb`, `task`, `none`. `verb`: the watch, the wake and the close ask `status`.
 - `pane`: `local`, `verb`.
@@ -238,6 +238,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
 - The watch observes lanes in flight. Reconciliation of a held Done close also reads `list` to check provider presence.
   - Each pass reads each host's `capabilities` once and makes one `read-many` per host for the hosted lanes' mailbox files under `<lane root>/tmp/lane-mail/<item>/`.
   - Its lane duty asks `cat`, `touch`, `status` on a `status=verb` host and `capture` on a `pane=verb` host.
+  - On each pass its lane duty asks `read-many` for the checkout and handoff files of an in-flight lane on a `files=verb` host when the lane has a usable recorded root.
   - Before a hosted relaunch it asks `stop`.
   - Each heartbeat asks `capabilities` of each provider host of an item's latest `running` or `stopped` record whose item no tracker read answered ended, and `list --json` of each such host that declares `park=verb`.
 - The wake:
