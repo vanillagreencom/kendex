@@ -1416,23 +1416,19 @@ fn conflict_candidate<'a>(
     .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
     let validated_tree = run.get("tree");
     let source = run.stage()?;
-    if let Some(source_proof) = source.proof.as_ref()
-        && matches!(source_proof.mode, ValidateMode::Range | ValidateMode::Docs)
+    let settings = crate::validate::entry::resolve_at(worktree, flags)?;
+    let declaration = proof::Declaration::of(&settings.validate);
+    let branch_base = operand_base(previous, base)?;
+    if proof::conflict_reuse(
+        &source,
+        &declaration,
+        candidate,
+        |base| base == previous_base && base == branch_base,
+        || crate::validate::docs_only(&settings, worktree, candidate, base) == Some(true),
+    )
+    .is_none()
     {
-        let settings = crate::validate::entry::resolve_at(worktree, flags)?;
-        let declaration = proof::Declaration::of(&settings.validate);
-        let eligible = if source_proof.mode == ValidateMode::Range {
-            operand_base(previous, base)? == previous_base
-                && proof::pinned_conflict_range(&source, &declaration, previous_base)
-        } else {
-            declaration.admitted(proof::Need::Restack, source_proof.mode)
-                == Some(source_proof.cmd.as_str())
-                && proof::docs_scope_reaches(source_proof, candidate)
-                && crate::validate::docs_only(&settings, worktree, candidate, base) == Some(true)
-        };
-        if !eligible {
-            return Ok(ConflictValidation::Owed);
-        }
+        return Ok(ConflictValidation::Owed);
     }
     let start = source.start;
     for other in runs {

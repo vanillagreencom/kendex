@@ -596,6 +596,82 @@ TOML
     "$(printf 'confirmed\t%s\t%s' "$REUSE_HEAD" "$HUNK_DIR")" 'the fresh pass authorizes publication of the new resolution'
 done
 
+echo '=== conflict reuse requires the current full command ==='
+REUSE_WT="$(make_worktree conflict-full-command)" || fixture_failed reuse-full-worktree
+full_settings="$REUSE_WT/kendex.settings.toml"
+mkdir -p "$REUSE_WT/tmp"
+awk '!/^DEV_VALIDATE_RANGE_CMD = /' "$full_settings" > "$REUSE_WT/tmp/full-settings"
+mv -- "$REUSE_WT/tmp/full-settings" "$full_settings"
+git -C "$REUSE_WT" config user.name t
+git -C "$REUSE_WT" config user.email t@example.com
+git -C "$REUSE_WT" config commit.gpgsign false
+printf 'echo resolved\n' > "$REUSE_WT/guide.sh"
+git -C "$REUSE_WT" add guide.sh
+git -C "$REUSE_WT" commit -qm 'record the branch resolution'
+"$RUNTIME" --state-dir "$REUSE_WT/tmp" state init --item KEN-1 --worktree "$REUSE_WT" >/dev/null || fixture_failed reuse-full-state
+PRIOR_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
+PRIOR_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
+printf 'conflict\n' > "$REUSE_WT/tmp/restack-conflict-KEN-1"
+original_full="$(RESTACK_BASE_PIN="$PRIOR_BASE" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fixture_failed reuse-full-worker
+PRIOR_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$original_full")"
+full_record="$(live "$RESTACK_DOC" "$RECORD" "$REUSE_WT" main "$PRIOR_DIR")" || fixture_failed reuse-full-record
+assert_eq "$(sed -n 's/^validate-mode=\([^ ]*\).* verdict=\([^ ]*\).*/\1 \2/p' <<<"$full_record")" \
+  'full pass' 'the original conflict worker passed the full command'
+printf 'conflict %s\n' "$PRIOR_HEAD" > "$REUSE_WT/tmp/restack-conflict-KEN-1"
+git -C "$REUSE_WT" checkout -qb full-upstream origin/main
+printf 'echo independent\n' > "$REUSE_WT/unrelated.sh"
+git -C "$REUSE_WT" add unrelated.sh
+git -C "$REUSE_WT" commit -qm 'advance upstream independently'
+git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
+git -C "$REUSE_WT" checkout -q ken-1
+git -C "$REUSE_WT" rebase -q origin/main
+REUSE_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
+REUSE_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
+full_probe="$(candidate_op restack-conflict-check)" || fixture_failed reuse-full-probe
+assert_eq "$(jq -r '.result.validation | [.status, .run_dir] | @tsv' <<<"$full_probe")" \
+  "$(printf 'reused\t%s' "$PRIOR_DIR")" 'the clean candidate can reuse the current full command'
+awk '/^DEV_VALIDATE_CMD = / {print "DEV_VALIDATE_CMD = \"false\""; n++; next}
+  {print} END {if (n != 1) exit 1}' "$full_settings" > "$REUSE_WT/tmp/changed-full-settings"
+mv -- "$REUSE_WT/tmp/changed-full-settings" "$full_settings"
+full_probe="$(candidate_op restack-conflict-check)" || fixture_failed changed-full-probe
+assert_eq "$(jq -r '.result.validation.status' <<<"$full_probe")" owed 'a changed full command needs fresh validation'
+full_rc=0
+full_push="$(candidate_op restack-conflict-push)" || full_rc=$?
+assert_eq "$full_rc $(jq -r '.refusal.key' <<<"$full_push")" '1 restack-conflict-validation' \
+  'the changed full command prevents publication before transport'
+assert_eq "$([[ -d "$REUSE_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'the full refusal reaches no transport'
+
+echo '=== direct proof covers the committed snapshot from a staged docs run ==='
+STAGED_DOCS_WT="$(make_worktree staged-docs)" || fixture_failed staged-docs-worktree
+cat >> "$STAGED_DOCS_WT/kendex.settings.toml" <<'TOML'
+DEV_VALIDATE_SELECTION_CMD = 'echo "validate: lanes=docs-worker selection=subset"'
+TOML
+git -C "$STAGED_DOCS_WT" config user.name t
+git -C "$STAGED_DOCS_WT" config user.email t@example.com
+git -C "$STAGED_DOCS_WT" config commit.gpgsign false
+printf '# A staged guide\n' > "$STAGED_DOCS_WT/guide.md"
+git -C "$STAGED_DOCS_WT" add guide.md
+staged_head="$(git -C "$STAGED_DOCS_WT" rev-parse HEAD)"
+staged_tree="$(git -C "$STAGED_DOCS_WT" write-tree)"
+staged_base="$(git -C "$STAGED_DOCS_WT" rev-parse origin/main)"
+"$RUNTIME" --state-dir "$STAGED_DOCS_WT/tmp" state init --item KEN-1 --worktree "$STAGED_DOCS_WT" >/dev/null || fixture_failed staged-docs-state
+staged_docs="$(live "$RESTACK_DOC" "$RANGE" "$STAGED_DOCS_WT" main -)" || fixture_failed staged-docs-validation
+staged_dir="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$staged_docs")"
+staged_docs_record="$(live "$RESTACK_DOC" "$RECORD" "$STAGED_DOCS_WT" main "$staged_dir")" || fixture_failed staged-docs-record
+assert_contains "$staged_docs_record" 'validate-mode=docs' 'the ordinary dev run validated the staged docs'
+assert_contains "$staged_docs_record" 'scoped=true' 'the staged docs run used the selector'
+staged_stage="$(op_live "$RESTACK_DOC" restack-stage "$STAGED_DOCS_WT" "$staged_dir")" || fixture_failed staged-docs-stage
+[[ "$(jq -r '.result.stage' <<<"$staged_stage")" == "$staged_dir" ]] || fixture_failed staged-docs-stage
+git -C "$STAGED_DOCS_WT" commit -qm 'commit the validated staged docs'
+staged_candidate="$(git -C "$STAGED_DOCS_WT" rev-parse HEAD)"
+[[ "$staged_candidate" != "$staged_head" && "$(git -C "$STAGED_DOCS_WT" rev-parse 'HEAD^{tree}')" == "$staged_tree" ]] ||
+  fixture_failed staged-docs-tree
+for need in restack submit; do
+  staged_proof="$(cd "$STAGED_DOCS_WT" && "$RUNTIME" --state-dir "$STAGED_DOCS_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$staged_candidate" --tree "$staged_tree" --base "$staged_base")" || fixture_failed staged-docs-proof
+  assert_eq "$(jq -r '.result | [.proof, .rows[0].head, .rows[0].tree] | @tsv' <<<"$staged_proof")" \
+    "$(printf 'complete\t%s\t%s' "$staged_head" "$staged_tree")" "$need accepts the staged docs pass after its identical tree is committed"
+done
+
 echo '=== a rewritten candidate can carry ordinary docs evidence ==='
 for docs_case in code ordinary scoped; do
   REUSE_WT="$(make_worktree "conflict-docs-$docs_case")" || fixture_failed reuse-docs-worktree
@@ -633,6 +709,31 @@ TOML
   stage="$(op_live "$RESTACK_DOC" restack-stage "$REUSE_WT" "$PRIOR_DIR")" || fixture_failed reuse-docs-stage
   [[ "$(jq -r '.result.stage' <<<"$stage")" == "$PRIOR_DIR" ]] || fixture_failed reuse-docs-stage
   printf 'conflict %s\n' "$PRIOR_HEAD" > "$REUSE_WT/tmp/restack-conflict-KEN-1"
+
+  if [[ "$docs_case" == scoped ]]; then
+    git -C "$REUSE_WT" checkout -q docs-upstream
+    git -C "$REUSE_WT" commit -qm 'advance the base with an empty commit' --allow-empty
+    git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
+    git -C "$REUSE_WT" checkout -q ken-1
+    git -C "$REUSE_WT" rebase -q origin/main
+    REUSE_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
+    REUSE_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
+    same_tree="$(git -C "$REUSE_WT" rev-parse 'HEAD^{tree}')"
+    [[ "$REUSE_HEAD" != "$PRIOR_HEAD" && "$same_tree" == "$(git -C "$REUSE_WT" rev-parse "${PRIOR_HEAD}^{tree}")" ]] ||
+      fixture_failed scoped-conflict-same-tree
+    for skip_state in absent recorded; do
+      if [[ "$skip_state" == recorded ]]; then
+        skip_json="$(jq -cn --arg head "$REUSE_HEAD" --arg prior "$PRIOR_HEAD" --arg base "$REUSE_BASE" --arg run "$PRIOR_DIR" \
+          '[{head:$head,validated_head:$prior,condition:"no-conflict",paths:[],conflict:{base:$base,run_dir:$run}}]')"
+        "$RUNTIME" --state-dir "$REUSE_WT/tmp" state set --item KEN-1 /restack_skips "$skip_json" >/dev/null || fixture_failed scoped-conflict-same-tree-skip
+      fi
+      for need in restack submit; do
+        same_proof="$(cd "$REUSE_WT" && "$RUNTIME" --state-dir "$REUSE_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$REUSE_HEAD" --tree "$same_tree" --base "$REUSE_BASE")" || fixture_failed scoped-conflict-same-tree-proof
+        assert_eq "$(jq -r '.result.proof' <<<"$same_proof")" missing \
+          "$need still owes scoped docs proof after an equal-tree conflict rewrite with the skip $skip_state"
+      done
+    done
+  fi
 
   git -C "$REUSE_WT" checkout -q docs-upstream
   docs_path=script.sh

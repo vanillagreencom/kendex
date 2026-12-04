@@ -37,6 +37,7 @@ pub struct Declaration {
     pub cmd: String,
     pub range_cmd: Option<String>,
     pub docs_cmd: Option<String>,
+    selector_cmd: Option<String>,
     pub ci_declared: bool,
     pub finding_prefix: String,
 }
@@ -51,13 +52,14 @@ impl Declaration {
                 .selection_cmd
                 .clone()
                 .or_else(|| crate::validate::text_cmd(settings)),
+            selector_cmd: settings.selection_cmd.clone(),
             ci_declared: settings.ci_context.is_some(),
             finding_prefix: settings.finding_prefix.clone().unwrap_or_default(),
         }
     }
 
     /// The declared local command that can prove this need in this mode.
-    pub(super) fn admitted(&self, need: Need, mode: ValidateMode) -> Option<&str> {
+    fn admitted(&self, need: Need, mode: ValidateMode) -> Option<&str> {
         match mode {
             ValidateMode::Full => Some(self.cmd.as_str()),
             ValidateMode::Docs => self.docs_cmd.as_deref(),
@@ -344,16 +346,53 @@ pub(super) fn docs_scope_reaches(proof: &Proof, candidate: &str) -> bool {
     !proof.scoped || proof.head == candidate
 }
 
-/// A conflict worker can run the range command when CI cannot admit the
-/// pinned snapshot. This pass covers that branch only from its verified base.
-pub(super) fn pinned_conflict_range(stage: &Stage, declaration: &Declaration, base: &str) -> bool {
-    own_pass(stage, declaration, &[])
-        && stage.proof.as_ref().is_some_and(|proof| {
-            proof.mode == ValidateMode::Range
-                && proof.base == base
-                && proof.class_base.as_deref() == Some(base)
-                && declaration.admitted(Need::Restack, proof.mode) == Some(proof.cmd.as_str())
-        })
+/// Admit the original run for a conflict reuse. Git equivalence and newer
+/// contrary runs are checked by the caller against both committed snapshots.
+pub(super) fn conflict_reuse(
+    stage: &Stage,
+    declaration: &Declaration,
+    candidate: &str,
+    previous_base_matches: impl FnOnce(&str) -> bool,
+    candidate_is_docs: impl FnOnce() -> bool,
+) -> Option<Verdict> {
+    let proof = stage.proof.as_ref()?;
+    if stage.kind != StageKind::Validate
+        || stage.end.is_none()
+        || stage.outcome != Some(StageOutcome::Pass)
+        || stage.run_dir.as_deref().is_none_or(str::is_empty)
+        || proof.head.is_empty()
+        || proof.tree.is_empty()
+        || proof.cmd.is_empty()
+        || proof.reused.is_some()
+        || proof.finding_prefix != declaration.finding_prefix
+    {
+        return None;
+    }
+    if proof.mode == ValidateMode::Ci {
+        return (proof.scoped
+            && declaration.ci_declared
+            && declaration.selector_cmd.as_deref() == Some(proof.cmd.as_str()))
+        .then_some(Verdict::Pending);
+    }
+    if !own_pass(stage, declaration, &[])
+        || declaration.admitted(Need::Restack, proof.mode) != Some(proof.cmd.as_str())
+    {
+        return None;
+    }
+    let covers = match proof.mode {
+        ValidateMode::Full => {
+            let row = row_of((0, stage))?;
+            whole(&row) || partial_base(&row).is_some_and(previous_base_matches)
+        }
+        ValidateMode::Range => {
+            !proof.base.is_empty()
+                && proof.class_base.as_deref() == Some(proof.base.as_str())
+                && previous_base_matches(&proof.base)
+        }
+        ValidateMode::Docs => docs_scope_reaches(proof, candidate) && candidate_is_docs(),
+        ValidateMode::Ci => unreachable!("scoped CI admission returns its own verdict"),
+    };
+    covers.then_some(Verdict::Complete)
 }
 
 /// A `full` row that covers its tree whole: its command reported the whole
@@ -411,6 +450,12 @@ pub(super) fn read_with_bound_run(
     } else {
         None
     };
+    let restack = restacks.iter().rev().find(|evidence| {
+        r.head.as_ref() == Some(&evidence.skip.head) && evidence.skip.serves(r.need)
+    });
+    let conflict_run = restack
+        .and_then(|evidence| evidence.skip.conflict.as_ref())
+        .map(|conflict| conflict.run_dir.as_str());
     let mut reader = Reader {
         stages,
         round: match r.need {
@@ -418,6 +463,7 @@ pub(super) fn read_with_bound_run(
             Need::Round | Need::Submit | Need::Restack => None,
         },
         need: r.need,
+        conflict_run,
         declaration,
         excused: excused_runs(stages, r, current.as_deref()),
         exception: r.exception.as_ref(),
@@ -444,56 +490,57 @@ pub(super) fn read_with_bound_run(
         &r.tree,
         r.head.as_deref(),
         r.base.as_deref(),
-        r.base.is_some(),
+        Coverage::Direct {
+            recheck_docs: r.base.is_some(),
+        },
         &mut vec![r.tree.clone()],
     ) {
         return (answer(Verdict::Complete, rows, None), None);
     }
-    if let Some(head) = r.head.as_deref()
-        && let Some(RestackEvidence {
-            skip,
-            previous_base,
-            matches_tree,
-        }) = restacks
-            .iter()
-            .rev()
-            .find(|evidence| evidence.skip.head == head && evidence.skip.serves(r.need))
-        && skip
-            .conflict
-            .as_ref()
-            .is_none_or(|conflict| r.base.as_ref() == Some(&conflict.base))
-        && (skip.conflict.is_some()
-            || !stages
-                .iter()
-                .any(|s| unpassed_at(&r.tree, s, &reader.excused)))
+    if let Some(RestackEvidence {
+        skip,
+        previous_base,
+        matches_tree,
+    }) = restack
+        && let Some(conflict) = &skip.conflict
+        && r.base.as_ref() == Some(&conflict.base)
     {
-        if let Some(conflict) = &skip.conflict
-            && declaration.ci_declared
-            && let Some(row) = reader.pending_matching(|stage| {
-                stage.run_dir.as_ref() == Some(&conflict.run_dir)
-                    && stage
-                        .proof
-                        .as_ref()
-                        .is_some_and(|proof| proof.scoped && proof.head == skip.validated_head)
-            })
-            && !voided(stages, &r.tree, &row, &reader.excused)
-            && matches_tree(&row.tree)
-        {
-            return (
-                answer(Verdict::Pending, vec![row], Some(skip.clone())),
-                None,
-            );
+        for (index, stage) in stages.iter().enumerate().rev() {
+            if stage.run_dir.as_ref() != Some(&conflict.run_dir) {
+                continue;
+            }
+            if let Some(row) = row_of((index, stage))
+                && row.head == skip.validated_head
+                && !voided(stages, &row.tree, &row, &reader.excused)
+                && !voided(stages, &r.tree, &row, &reader.excused)
+                && let Some(verdict) = conflict_reuse(
+                    stage,
+                    declaration,
+                    &skip.head,
+                    |base| previous_base().as_deref() == Some(base),
+                    || (reader.docs_only)(&skip.head) == Some(true),
+                )
+                && matches_tree(&row.tree)
+            {
+                return (answer(verdict, vec![row], Some(skip.clone())), None);
+            }
         }
+    }
+    if let Some(RestackEvidence {
+        skip,
+        previous_base,
+        matches_tree,
+    }) = restack
+        && skip.conflict.is_none()
+        && !stages
+            .iter()
+            .any(|s| unpassed_at(&r.tree, s, &reader.excused))
+    {
         let mut trees = Vec::new();
         for row in reader.rows().filter(|row| {
             row.head == skip.validated_head
-                && skip
-                    .conflict
-                    .as_ref()
-                    .is_none_or(|conflict| row.run_dir == conflict.run_dir)
                 && !row.tree.is_empty()
                 && !voided(stages, &row.tree, row, &reader.excused)
-                && (skip.conflict.is_none() || !voided(stages, &r.tree, row, &reader.excused))
         }) {
             if !trees.contains(&row.tree) {
                 trees.push(row.tree);
@@ -503,14 +550,13 @@ pub(super) fn read_with_bound_run(
             if !matches_tree(&tree) {
                 continue;
             }
-            // A conflict reuse must still classify the candidate as docs.
             // Partial passes cover the prior branch from its own base.
             let mut covers = |base: Option<&str>| {
                 reader.covers(
                     &tree,
-                    Some(head),
+                    Some(&skip.head),
                     base,
-                    skip.conflict.is_some(),
+                    Coverage::OrdinarySkip,
                     &mut vec![tree.clone()],
                 )
             };
@@ -539,6 +585,9 @@ struct Reader<'a> {
     /// A recovery reads the round's own rows alone.
     round: Option<&'a str>,
     need: Need,
+    /// The bound run reaches this candidate through conflict admission alone,
+    /// even when the rewrite kept the same tree.
+    conflict_run: Option<&'a str>,
     declaration: &'a Declaration,
     /// The failed runs read as passes under the read's
     /// exception, and that exception, printed on each such row.
@@ -550,6 +599,12 @@ struct Reader<'a> {
     unproved_range_base: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum Coverage {
+    Direct { recheck_docs: bool },
+    OrdinarySkip,
+}
+
 impl Reader<'_> {
     /// The item's own passes under the admission, newest first: closed
     /// `pass`, their own command, in an admitted mode running that mode's
@@ -559,6 +614,10 @@ impl Reader<'_> {
             .stages
             .iter()
             .enumerate()
+            .filter(|(_, s)| {
+                self.conflict_run
+                    .is_none_or(|dir| s.run_dir.as_deref() != Some(dir))
+            })
             .filter(|(_, s)| own_pass(s, self.declaration, &self.excused))
             .filter(|(_, s)| {
                 self.round
@@ -593,7 +652,7 @@ impl Reader<'_> {
         tree: &str,
         commit: Option<&str>,
         base: Option<&str>,
-        recheck_docs: bool,
+        coverage: Coverage,
         visited: &mut Vec<String>,
     ) -> Option<Vec<ProofRow>> {
         if tree.is_empty() {
@@ -605,19 +664,20 @@ impl Reader<'_> {
                 continue;
             }
             if row.mode == ValidateMode::Docs {
-                // The docs pass read its tree against the base its run
-                // classified with; a base that moved can turn the same tree
-                // into a code change.
-                let still_docs = !recheck_docs
-                    || commit.is_some_and(|commit| {
-                        let publication = matches!(self.need, Need::Submit | Need::Restack);
-                        (!publication
-                            || self.stages[row.index]
-                                .proof
-                                .as_ref()
-                                .is_some_and(|proof| docs_scope_reaches(proof, commit)))
-                            && (self.docs_only)(commit) == Some(true)
-                    });
+                let still_docs = match coverage {
+                    Coverage::OrdinarySkip => true,
+                    Coverage::Direct { recheck_docs } => {
+                        let proof = self.stages[row.index].proof.as_ref()?;
+                        // The conflict worker pins its docs classification
+                        // base. An ordinary docs round instead records its
+                        // staged tree before the commit has a name.
+                        let conflict = matches!(self.need, Need::Submit | Need::Restack)
+                            && (self.conflict_run.is_some() || proof.class_base.is_some());
+                        (!conflict || commit.is_some_and(|head| docs_scope_reaches(proof, head)))
+                            && (!recheck_docs
+                                || commit.is_some_and(|head| (self.docs_only)(head) == Some(true)))
+                    }
+                };
                 if still_docs {
                     return Some(vec![row]);
                 }
@@ -637,8 +697,7 @@ impl Reader<'_> {
                 && !visited.contains(&next)
             {
                 visited.push(next.clone());
-                if let Some(mut chain) = self.covers(&next, Some(from), base, recheck_docs, visited)
-                {
+                if let Some(mut chain) = self.covers(&next, Some(from), base, coverage, visited) {
                     chain.insert(0, row);
                     return Some(chain);
                 }
@@ -653,24 +712,22 @@ impl Reader<'_> {
     /// A `ci` row at `tree` closed `pass`, CI pending on the published
     /// head, not voided by a later local row that did not pass.
     fn pending(&self, tree: &str) -> Option<ProofRow> {
-        self.pending_matching(|s| s.proof.as_ref().is_some_and(|p| p.tree == tree))
-    }
-
-    fn pending_matching(&self, matches: impl Fn(&Stage) -> bool) -> Option<ProofRow> {
         self.stages
             .iter()
             .enumerate()
             .filter(|(_, s)| {
                 s.kind == StageKind::Validate
+                    && self
+                        .conflict_run
+                        .is_none_or(|dir| s.run_dir.as_deref() != Some(dir))
                     && s.end.is_some()
                     && s.outcome == Some(StageOutcome::Pass)
                     && self
                         .round
                         .is_none_or(|round| s.round_id.as_deref() == Some(round))
-                    && s.proof
-                        .as_ref()
-                        .is_some_and(|p| p.mode == ValidateMode::Ci && !p.tree.is_empty())
-                    && matches(s)
+                    && s.proof.as_ref().is_some_and(|p| {
+                        p.mode == ValidateMode::Ci && p.tree == tree && !tree.is_empty()
+                    })
             })
             .filter_map(row_of)
             .filter(|row| !voided(self.stages, &row.tree, row, &self.excused))
@@ -1358,6 +1415,7 @@ mod tests {
             cmd: "full".into(),
             range_cmd: Some("range".into()),
             docs_cmd: None,
+            selector_cmd: None,
             ci_declared: false,
             finding_prefix: String::new(),
         }
