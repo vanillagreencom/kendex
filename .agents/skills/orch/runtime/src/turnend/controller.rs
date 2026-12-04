@@ -37,31 +37,41 @@ const CONTEXT_TOLD: &str = "context-told";
 /// overseer's record still names it; any other session meets nothing here.
 pub(super) fn turn_end(turn: &mut Turn, lane: &Lane, vars: &Vars, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
-    if role.herdr.is_some() {
+    if role.herdr.is_some() && role.managed_herdr.is_none() {
         if let Binding::Bound(controller) = &role.binding {
             super::wake::check(turn, vars, lane, payload, &controller.fleet)?;
         }
         return rows::session_row(turn, vars, lane, payload);
     }
-    let Some(key) = &role.key else {
-        return Ok(());
+    let (identity, predecessor) = match (&role.key, &role.herdr) {
+        (_, Some(binding)) if matches!(role.binding, Binding::Bound(_)) => {
+            let name = format!(
+                "{}/{}",
+                binding.terminal.core.id(),
+                binding.terminal.address.as_str()
+            );
+            (name.clone(), name)
+        }
+        (_, Some(_)) => return rows::session_row(turn, vars, lane, payload),
+        (Some(key), None) => (caller_key(key), key.pane.clone()),
+        (None, None) if role.managed_herdr.is_some() => {
+            return rows::session_row(turn, vars, lane, payload);
+        }
+        (None, None) => return Ok(()),
     };
     match (&role.kind, &role.binding) {
         (_, Binding::Unreadable { .. }) => Ok(()),
-        (Kind::Jarvis(jarvis), Binding::Bound(controller)) => jarvis_marks(
-            turn,
-            lane,
-            vars,
-            payload,
-            jarvis,
-            (caller_key(key), controller),
-        ),
+        (Kind::Jarvis(jarvis), Binding::Bound(controller)) => {
+            jarvis_marks(turn, lane, vars, payload, jarvis, (identity, controller))
+        }
         (Kind::Jarvis(_), Binding::Lost(_) | Binding::None) => Ok(()),
         (Kind::Overseer, Binding::Bound(controller)) => {
-            overseer(turn, lane, vars, payload, key, controller)
+            overseer(turn, lane, vars, payload, identity, predecessor, controller)
         }
         (Kind::None | Kind::Overseer, Binding::Lost(controller)) => {
-            lost(turn, lane, vars, payload, key, controller);
+            if let Some(key) = &role.key {
+                lost(turn, lane, vars, payload, key, controller);
+            }
             Ok(())
         }
         (Kind::None, Binding::Bound(_)) | (Kind::None | Kind::Overseer, Binding::None) => Ok(()),
@@ -190,7 +200,8 @@ fn overseer(
     lane: &Lane,
     vars: &Vars,
     payload: &Payload,
-    key: &Key,
+    caller_key: String,
+    predecessor: String,
     controller: &Controller,
 ) -> Flow {
     let settings = match marks::marks_settings(turn, &lane.root, vars.private_env) {
@@ -200,7 +211,6 @@ fn overseer(
             return Err(turn.pass());
         }
     };
-    let caller_key = caller_key(key);
     let standing = match handoff_standing(&settings.state_dir, OVERSEER_ITEM, None) {
         Ok(standing) => standing,
         Err(e) => {
@@ -226,7 +236,7 @@ fn overseer(
     let mailbox = overseer_dir(&settings.roots.common);
     let seat = Seat::Overseer {
         key: caller_key.clone(),
-        pane: key.pane.clone(),
+        pane: predecessor,
         home: controller.home.clone(),
     };
     let judge = Judge::controller(lane, vars, payload, settings, file.into(), mailbox, seat);

@@ -4432,4 +4432,50 @@ os.execv({runtime:?}, [{runtime:?}] + args)
     );
     assert!(pass(&mut body, &clock).is_empty());
     assert_eq!(fleet.turns("lead-herdr").len(), 2);
+    watch::claim::release(&fleet.paths, &me()).unwrap();
+    let resume = format!(
+        "server_error|herdr:{}|row:1|pass:0",
+        serde_json::to_string(herdr).unwrap()
+    );
+    let mut resumes = Baseline::default();
+    resumes.apply(Change::Set {
+        kind: wake::RESUME_KIND.into(),
+        identity: OVERSEER_TARGET.into(),
+        value: resume.clone(),
+    });
+    adopt(moved_home.to_str().unwrap());
+    assert!(
+        run_once(&mut body, &resumes, &clock)
+            .unwrap()
+            .failed
+            .is_none()
+    );
+    assert_eq!(
+        fleet.turns("lead-herdr").len(),
+        2,
+        "stale resume must not type after a native lookup change"
+    );
+    adopt(home);
+
+    let sent = run_once(&mut body, &resumes, &clock).unwrap();
+    assert!(
+        rendered(&sent)
+            .iter()
+            .any(|line| line == "EVENT wake-delivered overseer resume=server_error")
+    );
+    let saved = fleet.mark(OVERSEER_TARGET).unwrap();
+    assert_eq!(saved.target, mark.target);
+    assert_eq!(saved.resume.as_deref(), Some(resume.as_str()));
+    assert_eq!(fleet.turns("lead-herdr").len(), 3);
+    assert!(
+        run_once(&mut body, &resumes, &clock)
+            .unwrap()
+            .failed
+            .is_none()
+    );
+    assert_eq!(
+        fleet.turns("lead-herdr").len(),
+        3,
+        "the same receipt must not paste twice"
+    );
 }

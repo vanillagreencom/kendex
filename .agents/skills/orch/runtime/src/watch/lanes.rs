@@ -803,7 +803,7 @@ fn ssh_claude_rows(
     let at = if let Some(at) = lane.session_rows_at_launch {
         at
     } else {
-        let Some(launch) = &lane.launch else {
+        let Some(launch) = lane.launch.as_ref().and_then(|launch| launch.host.tmux()) else {
             return Ok(Reading::Gone);
         };
         let name = lane_name(lane);
@@ -878,7 +878,7 @@ fn read_lane<'a>(
     let name = lane_name(lane);
     let harness = lane.harness.as_deref().and_then(Harness::parse);
     let identity = identity_of(lane);
-    let launch = lane.launch.as_ref();
+    let launch = lane.launch.as_ref().and_then(|launch| launch.host.tmux());
     let recorded = match (
         launch.and_then(|l| l.server),
         launch.and_then(|l| l.pane.as_deref()),
@@ -3897,7 +3897,12 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
     let mut known: BTreeSet<String> = receipts.into_iter().collect();
     known.extend(pass.own_panes.iter().cloned());
     for lane in &fleet.lanes {
-        if let Some(pane) = lane.launch.as_ref().and_then(|l| l.pane.clone()) {
+        if let Some(pane) = lane
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.host.tmux())
+            .and_then(|tmux| tmux.pane.clone())
+        {
             known.insert(pane);
         }
     }
@@ -3912,13 +3917,13 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
     let mut asked = false;
     for intent in fleet.intents.iter().filter(|i| i.open()) {
         let pane = match &intent.phase {
-            Some(Phase::Opening { opening }) => opening.pane.clone(),
+            Some(Phase::Opening { opening }) => opening.tmux().and_then(|tmux| tmux.pane.clone()),
             Some(
                 Phase::WindowOpened { opened }
                 | Phase::Delivering { opened, .. }
                 | Phase::Delivered { opened, .. }
                 | Phase::IdentityRead { opened, .. },
-            ) => Some(opened.pane.clone()),
+            ) => opened.tmux().map(|tmux| tmux.pane.clone()),
             Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) | None => None,
         };
         known.extend(pane);
@@ -3939,6 +3944,8 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
                 | Obligation::HerdrTerminal { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
                 | Obligation::JobUnit { .. }

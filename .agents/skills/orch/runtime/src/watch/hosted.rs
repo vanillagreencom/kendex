@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use agent_runtime::clock;
 use agent_runtime::host;
-use agent_runtime::intent::{EffectOp, Intent};
+use agent_runtime::intent::{EffectOp, Intent, TerminalHost};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::reading::Reading;
 use agent_runtime::record::Document;
@@ -3582,7 +3582,6 @@ fn confirmed_session<'a>(
     intents: &'a [Intent],
 ) -> Option<&'a agent_runtime::intent::OpenedPane> {
     let launch = lane.launch.as_ref()?;
-    let pane = launch.pane.as_deref()?;
     let intent = intents.iter().rev().find(|intent| {
         intent.target == lane.item
             && lane.session_since.as_deref() == Some(intent.created_at.as_str())
@@ -3592,11 +3591,21 @@ fn confirmed_session<'a>(
     })?;
     let opened = intent.phase.as_ref()?.opened()?;
     let identity = opened.identity.as_ref()?;
-    (opened.pane == pane
-        && launch.server == Some(opened.server)
-        && launch
-            .server_start
-            .is_none_or(|start| start == opened.server_start)
+    let same_terminal = match (&launch.host, &opened.host) {
+        (TerminalHost::Tmux(launch), TerminalHost::Tmux(opened)) => {
+            launch.pane.as_deref() == Some(opened.pane.as_str())
+                && launch.server == Some(opened.server)
+                && launch
+                    .server_start
+                    .is_none_or(|start| start == opened.server_start)
+        }
+        (TerminalHost::Herdr { herdr: launch }, TerminalHost::Herdr { herdr: opened }) => {
+            launch == opened
+        }
+        (TerminalHost::Tmux(_), TerminalHost::Herdr { .. })
+        | (TerminalHost::Herdr { .. }, TerminalHost::Tmux(_)) => false,
+    };
+    (same_terminal
         && launch.pid == Some(u64::from(identity.pid))
         && launch.start.as_deref() == Some(identity.start.as_str()))
     .then_some(opened)

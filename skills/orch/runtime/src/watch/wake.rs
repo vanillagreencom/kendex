@@ -108,7 +108,7 @@ use crate::error::{Error, Result, WatchError};
 use crate::mailbox::{DATA_RULE, Mailbox};
 pub use crate::ops::wake::OVERSEER_TARGET;
 use crate::ops::wake::{
-    HerdrWake, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord, WakeTarget,
+    OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord, WakeTarget,
 };
 use crate::schedule::Duty;
 use crate::settings::Settings;
@@ -605,7 +605,7 @@ fn host_line(
 /// Whether `lane`'s standing mark is the one for `unread` on its recorded
 /// window.
 fn marked(record: &WakeRecord, lane: &Lane, unread: &str) -> bool {
-    let Some(launch) = lane.launch.as_ref() else {
+    let Some(launch) = lane.launch.as_ref().and_then(|launch| launch.host.tmux()) else {
         return false;
     };
     matches!(
@@ -714,6 +714,7 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
     }
     let harness = Harness::parse(lane.harness.as_deref()?)?;
     let launch = lane.launch.as_ref()?;
+    let tmux = launch.host.tmux()?;
     let identity = match (launch.pid, &launch.start) {
         (Some(pid), Some(start)) => Some((pid, start.clone())),
         (None, _) | (Some(_), None) => None,
@@ -728,9 +729,9 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
         name: lane.item.clone(),
         harness,
         key: WakeTarget::Tmux {
-            pane: launch.pane.clone()?,
-            server: launch.server?,
-            server_start: launch.server_start,
+            pane: tmux.pane.clone()?,
+            server: tmux.server?,
+            server_start: tmux.server_start,
         },
         socket: Some(socket.to_path_buf()),
         identity,
@@ -761,13 +762,7 @@ fn overseer_target(
         (None, _) | (Some(_), None) => None,
     };
     let key = match herdr {
-        Some(binding) => WakeTarget::Herdr {
-            herdr: HerdrWake {
-                binding,
-                generation: overseer.generation?,
-                lookup: overseer.native_lookup()?,
-            },
-        },
+        Some(binding) => WakeTarget::controller_herdr(overseer, binding)?,
         None => WakeTarget::Tmux {
             pane: text("pane")?.to_owned(),
             server: extra.get("server").and_then(u64_of)?,
@@ -1109,6 +1104,9 @@ impl Wake {
             .filter_map(|(key, mark)| {
                 let item =
                     RetiredReceipt::from_key(key).map_or(key.as_str(), |retired| retired.item);
+                if item == OVERSEER_TARGET {
+                    return None;
+                }
                 resume_receipt(item, mark).map(|resume| (key.clone(), mark.clone(), resume))
             })
             .collect();
@@ -1145,10 +1143,14 @@ impl Wake {
             let Some(lane) = fleet.lanes.iter().find(|lane| {
                 lane.item == *item
                     && lane.status == LaneStatus::Running
-                    && lane.launch.as_ref().is_some_and(|launch| {
-                        mark.target
-                            .tmux(launch.pane.as_deref(), launch.server, launch.server_start)
-                    })
+                    && lane
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.host.tmux())
+                        .is_some_and(|tmux| {
+                            mark.target
+                                .tmux(tmux.pane.as_deref(), tmux.server, tmux.server_start)
+                        })
             }) else {
                 if RetiredReceipt::from_key(&key).is_some() {
                     self.write(&mut record, &key, None)?;
@@ -1242,12 +1244,7 @@ impl Wake {
                 let Some(target) = self.controller_target(&fleet)? else {
                     continue;
                 };
-                // The current wall producer names a tmux pane on its server.
-                let WakeTarget::Tmux { pane, server, .. } = &target.key else {
-                    continue;
-                };
-                let session = format!("{server} {pane}");
-                if resume_cause(&row, &session).is_none() {
+                if resume_cause(&row, &target.key.controller_resume_key()).is_none() {
                     continue;
                 }
                 if let Some(mark) = record
@@ -1621,6 +1618,12 @@ impl Wake {
         record: &mut WakeRecord,
         produced: &mut Produced,
     ) -> Result<()> {
+        if (matches!(target.key, WakeTarget::Herdr { .. })
+            || matches!(mark.target, WakeTarget::Herdr { .. }))
+            && mark.target != target.key
+        {
+            return Ok(());
+        }
         let name = target.name.clone();
         let key = receipt.key;
         let resume = receipt.resume;

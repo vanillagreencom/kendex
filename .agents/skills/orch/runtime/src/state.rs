@@ -1628,7 +1628,11 @@ impl Lane {
         self.harness.as_deref() == Some("copilot")
             && self.provider_hosted()
             && !self.viewer()
-            && self.launch.as_ref().is_some_and(|l| l.pane.is_some())
+            && self
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.host.tmux())
+                .is_some_and(|tmux| tmux.pane.is_some())
     }
 
     /// Whether the lane's sandbox is a provider's, which the provider's own
@@ -2618,12 +2622,16 @@ pub fn inspect_start(
             && generation.is_some();
         (current || previous)
             && intent.phase.as_ref().and_then(|phase| match phase {
-                Phase::Opening { opening } => opening
-                    .pane
-                    .as_deref()
-                    .map(|pane| (opening.server, opening.socket.as_str(), pane)),
+                Phase::Opening { opening } => {
+                    let opening = opening.tmux()?;
+                    opening
+                        .pane
+                        .as_deref()
+                        .map(|pane| (opening.server, opening.socket.as_str(), pane))
+                }
                 _ => phase
                     .opened()
+                    .and_then(|opened| opened.tmux())
                     .map(|opened| (opened.server, opened.socket.as_str(), opened.pane.as_str())),
             }) == Some((server, socket, pane))
     })?;

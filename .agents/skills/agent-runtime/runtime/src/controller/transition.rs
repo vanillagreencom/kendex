@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::successor::provider;
 use super::{
-    MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
+    HERDR_BINDING, MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
     SUCCESSOR_BINDING_KEYS, SUCCESSOR_IDENTITY_KEYS, TransferCause,
 };
 use crate::accounts::wall::canon;
@@ -40,6 +40,8 @@ use crate::settings::{ControllerSettings, Succession};
 /// recorded one; `pending` left out requires none to stand.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverseerExpected {
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub herdr: Value,
     #[serde(default)]
     pub server: Value,
     #[serde(default)]
@@ -64,10 +66,11 @@ impl OverseerExpected {
             "server" => &self.server,
             "server_start" => &self.server_start,
             "pane" => &self.pane,
+            HERDR_BINDING => &self.herdr,
             "generation" => &self.generation,
             "launch_line" => &self.launch_line,
             "cwd" => &self.cwd,
-            _ => unreachable!("OVERSEER_COMPARE_KEYS names the six fields above"),
+            _ => unreachable!("OVERSEER_COMPARE_KEYS names the fields above"),
         }
     }
 }
@@ -135,6 +138,8 @@ impl DeathCause {
 /// compares as `null`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Recovery {
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub herdr: Value,
     #[serde(default)]
     pub server: Value,
     #[serde(default)]
@@ -153,6 +158,7 @@ pub struct Recovery {
 
 /// The launch fields a model recovery must match.
 pub const MODEL_LAUNCH_KEYS: &[&str] = &[
+    HERDR_BINDING,
     "server",
     "server_start",
     "pane",
@@ -168,11 +174,12 @@ impl Recovery {
             "server" => &self.server,
             "server_start" => &self.server_start,
             "pane" => &self.pane,
+            HERDR_BINDING => &self.herdr,
             "generation" => &self.generation,
             "launch_line" => &self.launch_line,
             "cwd" => &self.cwd,
             "session_id" => &self.session_id,
-            _ => unreachable!("MODEL_LAUNCH_KEYS names the seven fields above"),
+            _ => unreachable!("MODEL_LAUNCH_KEYS names the fields above"),
         }
     }
 }
@@ -200,6 +207,7 @@ fn recovery_bound(record: &Document, recovery: &Recovery) -> std::result::Result
     }
     let identity: serde_json::Map<String, Value> = MODEL_LAUNCH_KEYS
         .iter()
+        .filter(|key| **key != HERDR_BINDING || record.contains_key(HERDR_BINDING))
         .map(|key| ((*key).to_owned(), launch(key)))
         .collect();
     if check.get("launch_identity") != Some(&Value::Object(identity)) {
@@ -352,15 +360,41 @@ fn brief_named(pending: &Pending, brief_file: Option<&Path>) -> Result<()> {
 /// `launch-missing` for the member it lacks: the published record is the
 /// successor's own, and its watch start keeps only a record naming its pane
 /// on its server.
-fn successor_binding<'a>(intent: &str, r: &'a RecordOutcome) -> Result<(&'a str, u64)> {
+enum SuccessorBinding<'a> {
+    Tmux { pane: &'a str, server: u64 },
+    Herdr(crate::host::HerdrController),
+}
+
+fn successor_binding<'a>(intent: &str, r: &'a RecordOutcome) -> Result<SuccessorBinding<'a>> {
     let missing = |field| Error::LaunchMissing {
         intent: intent.to_owned(),
         field,
     };
     let launch = r.launch.as_ref().ok_or_else(|| missing("launch"))?;
-    let pane = launch.pane.as_deref().ok_or_else(|| missing("pane"))?;
-    let server = launch.server.ok_or_else(|| missing("server"))?;
-    Ok((pane, server))
+    Ok(match &launch.host {
+        crate::intent::TerminalHost::Tmux(tmux) => SuccessorBinding::Tmux {
+            pane: tmux.pane.as_deref().ok_or_else(|| missing("pane"))?,
+            server: tmux.server.ok_or_else(|| missing("server"))?,
+        },
+        crate::intent::TerminalHost::Herdr { herdr } => {
+            SuccessorBinding::Herdr(crate::host::HerdrController {
+                terminal: herdr.terminal.clone(),
+                original: herdr.original.clone(),
+                foreground: crate::process::Identity {
+                    pid: launch
+                        .pid
+                        .and_then(|pid| u32::try_from(pid).ok())
+                        .filter(|pid| *pid != 0)
+                        .ok_or_else(|| missing("pid"))?,
+                    start: launch
+                        .start
+                        .clone()
+                        .filter(|start| !start.is_empty())
+                        .ok_or_else(|| missing("start"))?,
+                },
+            })
+        }
+    })
 }
 
 /// The overseer view and its document, or `overseer-missing`.
@@ -576,7 +610,7 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
     let (ready, resolved_socket) = prepare(&current)?;
     let r = ready.as_ref();
     pending_harness(&r.successor)?;
-    current.require_tmux_actions()?;
+    current.herdr()?;
     refuse_off(path, &current)?;
     check_cause(r, &current)?;
     // A model recovery's binding, judged in the same transition that
@@ -658,7 +692,7 @@ pub fn start_controller(
     pending_harness(&r.controller)?;
     let current: Option<Overseer> = record::field(path, doc, MEMBER)?;
     if let Some(current) = &current {
-        current.require_tmux_actions()?;
+        current.herdr()?;
     }
     let generation = current.as_ref().and_then(|o| o.generation).unwrap_or(0);
     let target = overseer_target(generation);
@@ -856,7 +890,7 @@ fn record_transfer_outcome(
 ) -> Result<()> {
     match r.outcome {
         Outcome::Confirmed => {
-            let (pane, server) = successor_binding(&intent.id, r)?;
+            let binding = successor_binding(&intent.id, r)?;
             let generation = overseer(path, doc)?.generation.unwrap_or(0);
             let record = record::object_mut(path, doc, MEMBER)?;
             let Some(Value::Object(pending)) = record.get("pending").cloned() else {
@@ -926,16 +960,29 @@ fn record_transfer_outcome(
                 }
             }
             record::set(record, "generation", generation + 1);
-            // The controller record compares the server as a string;
-            // the launch identity carries it as a number.
-            record::set(record, "pane", pane);
-            record::set(record, "server", server.to_string());
-            match r.server_start {
-                Some(start) => record::set(record, "server_start", start),
-                None => null_held(record, "server_start"),
-            }
-            if let Some(socket) = &r.server_socket {
-                record::set(record, "server_socket", socket.as_str());
+            match binding {
+                SuccessorBinding::Tmux { pane, server } => {
+                    record::delete(record, HERDR_BINDING);
+                    if record.get("runtime").and_then(Value::as_str) == Some("herdr") {
+                        record::set(record, "runtime", "tmux");
+                    }
+                    record::set(record, "pane", pane);
+                    record::set(record, "server", server.to_string());
+                    match r.server_start {
+                        Some(start) => record::set(record, "server_start", start),
+                        None => null_held(record, "server_start"),
+                    }
+                    if let Some(socket) = &r.server_socket {
+                        record::set(record, "server_socket", socket.as_str());
+                    }
+                }
+                SuccessorBinding::Herdr(binding) => {
+                    for key in ["pane", "server", "server_start", "tmux_session"] {
+                        record::delete(record, key);
+                    }
+                    record::set(record, "runtime", "herdr");
+                    record::set(record, HERDR_BINDING, value(path, binding)?);
+                }
             }
             for key in SUCCESSOR_BINDING_KEYS {
                 match (*key, &r.window) {
@@ -1003,21 +1050,22 @@ fn record_transfer_outcome(
                 let record = record::object_mut(path, doc, MEMBER)?;
                 if let Some(Value::Object(pending)) = record.get_mut("pending") {
                     let mut runner_obj = serde_json::Map::new();
-                    runner_obj.insert("pane".to_owned(), json!(runner.pane));
-                    runner_obj.insert(
-                        "server".to_owned(),
-                        runner.server.map(Value::from).unwrap_or(Value::Null),
-                    );
+                    match &runner.host {
+                        crate::intent::TerminalHost::Tmux(tmux) => {
+                            runner_obj.insert("pane".to_owned(), json!(tmux.pane));
+                            runner_obj.insert("server".to_owned(), json!(tmux.server));
+                            runner_obj.insert("server_start".to_owned(), json!(r.server_start));
+                            runner_obj.insert("socket".to_owned(), json!(r.server_socket));
+                        }
+                        crate::intent::TerminalHost::Herdr { herdr } => {
+                            runner_obj.insert("herdr".to_owned(), json!(herdr));
+                        }
+                    }
                     runner_obj.insert(
                         "pid".to_owned(),
                         runner.pid.map(Value::from).unwrap_or(Value::Null),
                     );
                     runner_obj.insert("start".to_owned(), json!(runner.start));
-                    runner_obj.insert(
-                        "server_start".to_owned(),
-                        r.server_start.map(Value::from).unwrap_or(Value::Null),
-                    );
-                    runner_obj.insert("socket".to_owned(), json!(r.server_socket));
                     runner_obj.insert("session_id".to_owned(), json!(r.session_id));
                     pending.insert("runner".to_owned(), Value::Object(runner_obj));
                 }
@@ -1845,11 +1893,14 @@ mod tests {
         );
         // A phase recorded: the prior owner opened something.
         let opened = crate::intent::OpenedPane {
-            pane: "%12".into(),
-            server: 41020,
-            server_start: 1_769_590_000,
-            server_process_start: None,
-            socket: "/tmp/tmux-1000/default".into(),
+            host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpened {
+                pane: "%12".into(),
+                server: 41020,
+                server_start: 1_769_590_000,
+                server_process_start: None,
+                socket: "/tmp/tmux-1000/default".into(),
+                idle_shell: None,
+            }),
             since_ms: 1,
             session_rows_at_launch: None,
             brief: None,
@@ -1858,7 +1909,6 @@ mod tests {
             identity: None,
             home: None,
             home_implicit: false,
-            idle_shell: None,
             hosted_mail_root: None,
         };
         run(
@@ -2395,14 +2445,20 @@ mod tests {
             (None, "launch"),
             (
                 Some(LaunchIdentity {
-                    pane: None,
+                    host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
+                        pane: None,
+                        ..identity("%20", 7000).host.tmux().unwrap().clone()
+                    }),
                     ..identity("%20", 7000)
                 }),
                 "pane",
             ),
             (
                 Some(LaunchIdentity {
-                    server: None,
+                    host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxLaunch {
+                        server: None,
+                        ..identity("%20", 7000).host.tmux().unwrap().clone()
+                    }),
                     ..identity("%20", 7000)
                 }),
                 "server",
@@ -2489,6 +2545,7 @@ mod tests {
     /// The fixture record's launch fields that a recovery must match.
     fn bound_recovery() -> Recovery {
         Recovery {
+            herdr: Value::Null,
             server: json!("41020"),
             server_start: json!(1769590000),
             pane: json!("%7"),

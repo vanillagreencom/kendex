@@ -80,6 +80,7 @@ pub use crate::observe::{ProcessReading, State};
 pub use crate::process::{Identity, Stop};
 pub use crate::reading::Reading;
 pub use host::Recorded;
+pub(crate) use host::Runner;
 pub use host::{
     Binding, Delivery, Foreground, ProcessRead, Proof, SessionFloor, WindowClose, adopt_controller,
     default_home, fixed_file, fixed_id_file, heal_controller, owner,
@@ -94,7 +95,7 @@ pub use window::{
     OpenRefusal, Polled, Recovered, TurnConfirm, close_idle_shell, opening_observation,
 };
 
-use obligations::{Discharge, Obligations, PaneRef, Terminal};
+use obligations::{Discharge, Obligations, Terminal, opened_obligation};
 
 use crate::clock::Clock;
 use crate::controller::Overseer;
@@ -809,7 +810,7 @@ impl<'a> Operation<'a> {
         self.publish_handles(
             published,
             vec![
-                PaneRef::of_opened(opened).obligation(),
+                opened_obligation(opened),
                 Obligation::Process(identity.clone()),
             ],
             observation,

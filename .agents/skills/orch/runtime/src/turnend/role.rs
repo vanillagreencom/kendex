@@ -357,6 +357,17 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
     if lane.item.is_some() || turn.caller == Caller::Subagent {
         return;
     }
+    if let Some(address) = turn.role.managed_herdr.clone() {
+        // A halt cannot read the overseer mailbox or write a session row.
+        if !matches!(turn.arm, Some(Arm::Halt))
+            && vars.controller_launch
+            && turn.caller == Caller::Lead
+            && let Err(cause) = managed_controller(turn, vars, lane, payload, &address)
+        {
+            turn.note(&Said::ControllerUnjudged("herdr"), &cause);
+        }
+        return;
+    }
     if let Some(address) = turn.role.herdr_address.clone() {
         // A halt cannot read the overseer mailbox or write a session row.
         if !matches!(turn.arm, Some(Arm::Halt))
@@ -397,6 +408,89 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
         managed_herdr: None,
         herdr_address: None,
     });
+}
+
+/// A managed hook's inherited address can route a start row before
+/// publication. It only gains controller duties after the saved foreground
+/// and exact native session both name this caller.
+fn managed_controller(
+    turn: &mut Turn,
+    vars: &Vars,
+    lane: &Lane,
+    payload: &Payload,
+    address: &str,
+) -> Result<(), String> {
+    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
+    let fleet = record::fleet_path(&settings.state_dir);
+    let view = match agent_runtime::effects::fleet_view(&fleet) {
+        Ok(view) => view,
+        Err(agent_runtime::Error::RecordMissing { .. }) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let Some(overseer) = view.overseer else {
+        return Ok(());
+    };
+    if overseer.extra.get("off").is_some_and(|off| !off.is_null()) {
+        return Ok(());
+    }
+    let Some(terminal) = overseer.herdr().map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let matches_address = address.split_once('/').is_some_and(|(core, local)| {
+        core == terminal.terminal.core.id() && local == terminal.terminal.address.as_str()
+    });
+    let home = caller_home(turn.harness, vars);
+    let harness = marks::harness_word(turn.harness);
+    let native = overseer.native_lookup().is_some_and(|lookup| {
+        lookup.harness.name() == harness
+            && lookup.session_id == payload.session
+            && lookup.home.as_deref() == Some(Path::new(&home))
+    });
+    if !matches_address || !native {
+        return Ok(());
+    }
+    let binaries = settings
+        .engine
+        .harness_binaries
+        .get()
+        .map_err(|error| error.to_string())?;
+    let owns = |name: &str| {
+        agent_runtime::Harness::ALL.iter().any(|harness| {
+            harness.owns_process_of(binaries.get(harness).map(PathBuf::as_path), name)
+        })
+    };
+    if !terminal
+        .serves_hook(&owns)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(());
+    }
+    let mut recorded = Value::Object(overseer.extra);
+    recorded["generation"] = serde_json::json!(overseer.generation);
+    recorded["session_id"] = serde_json::json!(overseer.session_id);
+    let controller = Controller {
+        fleet,
+        recorded,
+        home,
+    };
+    let kind = if jarvis_seat(turn, payload, &controller) {
+        Kind::Jarvis(Jarvis {
+            home: PathBuf::from(controller.recorded["cwd"].as_str().unwrap_or_default()),
+            account_home: controller.home.clone(),
+        })
+    } else if lane.common.is_some() {
+        Kind::Overseer
+    } else {
+        Kind::None
+    };
+    turn.role = Rc::new(Role {
+        herdr: Some(terminal),
+        managed_herdr: Some(address.to_owned()),
+        kind,
+        binding: Binding::Bound(controller),
+        ..Role::default()
+    });
+    Ok(())
 }
 
 fn prove_herdr(
