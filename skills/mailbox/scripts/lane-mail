@@ -51,6 +51,9 @@ owner-answers reconciles Linear ask issues and imports answers. The destination
 uses LINEAR_OWNER_ASK_TEAM and LINEAR_OWNER_ASK_PROJECT. The owner comes from
 ORCH_OWNER_EMAIL or KENDEX_USER_EMAIL. A trackerless mailbox makes no tracker
 calls.
+The pass projects a new ask only after `lane-mail present` records its
+presentation. A checkout without a presenter projects no new asks until a
+presenter records their presentation.
 After a failed read, use the confirmed `projection.binding.identifier` for
 each projected ask. Verify it still names the bound `issue_id`. For an old
 reply alias, use its original issue identifier and question comment ID.
@@ -1923,7 +1926,7 @@ owner_answers() {
           else . end
       else . end' "$WORK_DIR/owner-asks" >"$WORK_DIR/project-asks" || { owner_pass_failure asks-format; return 0; }
   while IFS= read -r ask; do
-    if jq -e '.projection.binding == null and
+    if jq -e '.presentation != null and .projection.binding == null and
       (.resolved != true or .projection.key != null or .projection_requested == true)' <<<"$ask" >/dev/null; then
       owner_project "$ask" || :
       [ "$OWNER_TRACKER_QUOTA" -eq 0 ] || return 0

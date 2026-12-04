@@ -26,4 +26,6 @@ Use the owner channel for a decision or task the owner owes. Name the choices fo
 
 Use `--issue` for the originating work item and repeat `--blocks` for other items waiting on the same answer. Use `--replaces ID` when new wording supersedes an existing ask. An identified late reply reaches the original ask under its old ID.
 
+With a Linear destination configured, `owner-answers` projects a new ask only after `lane-mail present` records its presentation.
+
 Use `lane-mail --help` for the owner ask, answer import and resolution commands.
