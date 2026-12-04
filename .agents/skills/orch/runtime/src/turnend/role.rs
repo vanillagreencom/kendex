@@ -120,8 +120,8 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     if lane.item.is_some() {
         return Ok(());
     }
-    let caller = if vars.tmux_pane.is_some() || vars.herdr_terminal || vars.managed_herdr.is_some()
-    {
+    let herdr_selected = vars.herdr_terminal || vars.managed_herdr.is_some();
+    let caller = if herdr_selected {
         effects::caller_host()
     } else {
         Ok(None)
@@ -164,20 +164,34 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
         Some(Arm::Compact) => payload.trigger == "auto",
         _ => false,
     };
-    let key = if herdr_address.is_none()
-        && vars.tmux_socket.is_some()
-        && recovers
-        && turn.caller != Caller::Subagent
-    {
-        match recovered(turn, vars, lane, payload) {
-            Ok(key) => Some(key),
-            Err(cause) => return unjudged(turn, vars, lane, payload, &cause),
-        }
-    } else {
+    let tmux_pane = if herdr_selected {
         None
+    } else {
+        vars.tmux_pane.as_deref()
+    };
+    let key = match tmux_pane {
+        Some(pane) => key_on(vars, pane),
+        None if herdr_address.is_none()
+            && vars.tmux_socket.is_some()
+            && recovers
+            && turn.caller != Caller::Subagent =>
+        {
+            match recovered(turn, vars, lane, payload) {
+                Ok(key) => Some(key),
+                Err(cause) => return unjudged(turn, vars, lane, payload, &cause),
+            }
+        }
+        None => None,
+    };
+    // A named pane on a socket that is set keys nothing only where its
+    // server did not answer.
+    let unkeyed = match (&key, tmux_pane, &vars.tmux_socket) {
+        (None, Some(pane), Some(_)) => Some(format!("pane=unkeyed tmux_pane={pane}")),
+        _ => None,
     };
     let mut role = Role {
         key,
+        unkeyed,
         ..Role::default()
     };
     if let Some((address, tmux_unreadable)) = herdr_address {
