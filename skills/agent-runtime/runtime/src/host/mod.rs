@@ -237,6 +237,13 @@ mod herdr {
             with_connection(None, |_, core| Ok(core))
         }
 
+        pub(crate) fn local_guarded() -> Result<Self> {
+            with_connection(None, |rpc, core| {
+                guarded_entry(rpc, &core)?;
+                Ok(core)
+            })
+        }
+
         pub fn id(&self) -> &str {
             &self.id
         }

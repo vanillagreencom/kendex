@@ -220,6 +220,7 @@ pub struct FleetView {
 pub struct ControllerReach {
     fleet_socket: Option<PathBuf>,
     transfer_socket: Option<PathBuf>,
+    transfer_host: Option<crate::settings::LaunchHost>,
     bound: Option<crate::settings::LaunchHost>,
     open: Option<(EffectOp, Option<ControllerPhaseHost>)>,
 }
@@ -240,7 +241,11 @@ impl ControllerReach {
         let open = open_intent.map(|intent| {
             (
                 intent.op,
-                intent.phase.as_ref().and_then(Phase::controller_host),
+                intent
+                    .phase
+                    .as_ref()
+                    .and_then(Phase::controller_host)
+                    .or_else(|| intent.transfer_core().map(|_| ControllerPhaseHost::Herdr)),
             )
         });
         Ok(Self {
@@ -248,6 +253,7 @@ impl ControllerReach {
             transfer_socket: open_intent
                 .and_then(Intent::transfer_socket)
                 .map(Path::to_path_buf),
+            transfer_host: open_intent.and_then(Intent::transfer_launch_host),
             bound,
             open,
         })
@@ -266,7 +272,7 @@ impl ControllerReach {
         match self.open_host() {
             Some(ControllerPhaseHost::Tmux(_)) => Some(LaunchHost::Tmux),
             Some(ControllerPhaseHost::Herdr) => Some(LaunchHost::Herdr),
-            None => self.bound,
+            None => self.transfer_host.or(self.bound),
         }
     }
 

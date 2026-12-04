@@ -591,6 +591,7 @@ impl Obligations {
             | Obligation::Pid { .. }
             | Obligation::PaneUnaddressed { .. }
             | Obligation::TmuxTransfer { .. }
+            | Obligation::HerdrTransfer { .. }
             | Obligation::Window { .. }
             | Obligation::HerdrOpen { .. }
             | Obligation::HerdrProgram { .. }
@@ -634,6 +635,7 @@ impl Obligations {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
@@ -656,6 +658,7 @@ impl Obligations {
             | Obligation::Pane { .. }
             | Obligation::PaneUnaddressed { .. }
             | Obligation::TmuxTransfer { .. }
+            | Obligation::HerdrTransfer { .. }
             | Obligation::Window { .. }
             | Obligation::HerdrOpen { .. }
             | Obligation::HerdrProgram { .. }
@@ -699,6 +702,7 @@ impl Obligations {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
@@ -722,6 +726,7 @@ impl Obligations {
             Obligation::Pane { .. }
             | Obligation::PaneUnaddressed { .. }
             | Obligation::TmuxTransfer { .. }
+            | Obligation::HerdrTransfer { .. }
             | Obligation::Window { .. }
             | Obligation::HerdrOpen { .. }
             | Obligation::HerdrProgram { .. }
@@ -758,6 +763,7 @@ impl Obligations {
             | Obligation::Pid { .. }
             | Obligation::PaneUnaddressed { .. }
             | Obligation::TmuxTransfer { .. }
+            | Obligation::HerdrTransfer { .. }
             | Obligation::Window { .. }
             | Obligation::HerdrOpen { .. }
             | Obligation::HerdrProgram { .. }
@@ -799,6 +805,7 @@ impl Obligations {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
@@ -890,13 +897,17 @@ impl Obligations {
     }
 
     pub(super) fn update_transfer(&mut self, progress: TmuxTransfer) {
-        if let Some(held) = self
-            .record
-            .standing
-            .iter_mut()
-            .find(|held| matches!(held.obligation, Obligation::TmuxTransfer { .. }))
+        if let Some(current) =
+            self.record
+                .standing
+                .iter_mut()
+                .find_map(|held| match &mut held.obligation {
+                    Obligation::TmuxTransfer { progress }
+                    | Obligation::HerdrTransfer { progress, .. } => Some(progress),
+                    _ => None,
+                })
         {
-            held.obligation = Obligation::TmuxTransfer { progress };
+            *current = progress;
         } else {
             self.add(Obligation::TmuxTransfer { progress }, Role::Runner, None);
         }
@@ -915,9 +926,12 @@ impl Obligations {
     }
 
     pub(super) fn has_resources(&self) -> bool {
-        self.record
-            .standing_obligations()
-            .any(|obligation| !matches!(obligation, Obligation::TmuxTransfer { .. }))
+        self.record.standing_obligations().any(|obligation| {
+            !matches!(
+                obligation,
+                Obligation::TmuxTransfer { .. } | Obligation::HerdrTransfer { .. }
+            )
+        })
     }
 
     /// The proof that nothing stands, or what still does.
@@ -940,8 +954,10 @@ impl Obligations {
         let handles: Vec<Obligation> = handles.into_iter().collect();
         let standing = &self.record.standing;
         if let Some(held) = standing.iter().find(|held| {
-            !matches!(held.obligation, Obligation::TmuxTransfer { .. })
-                && !handles.contains(&held.obligation)
+            !matches!(
+                held.obligation,
+                Obligation::TmuxTransfer { .. } | Obligation::HerdrTransfer { .. }
+            ) && !handles.contains(&held.obligation)
         }) {
             self.blocker = Some(Box::new(held.clone()));
             return Err(self);
@@ -1041,6 +1057,11 @@ fn observation_value(obligation: &Obligation) -> Value {
     match obligation {
         Obligation::TmuxTransfer { progress } => json!({
             "kind": "tmux-transfer",
+            "stop": progress.stop,
+            "abort": progress.abort,
+        }),
+        Obligation::HerdrTransfer { progress, .. } => json!({
+            "kind": "herdr-transfer",
             "stop": progress.stop,
             "abort": progress.abort,
         }),

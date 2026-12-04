@@ -1080,6 +1080,7 @@ impl Operation<'_> {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
@@ -1187,6 +1188,7 @@ impl Operation<'_> {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
@@ -1363,7 +1365,8 @@ impl Operation<'_> {
             Err(error) => return Ok(error.key()),
         }
         Ok(match self.read_managed_retirement(herdr)? {
-            Ok(disposition) => disposition.word(),
+            Ok(host::HerdrRetirement::Standing) => "hc-program-standing",
+            Ok(_) => "gone",
             Err(cause) => cause,
         })
     }
@@ -1596,7 +1599,7 @@ impl Operation<'_> {
 
     /// Close the standing pane alone by exact id, as `close_window` closes
     /// its window.
-    pub(super) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
+    pub(crate) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
         let close = host::kill_pane(pane.key());
@@ -1778,6 +1781,9 @@ impl Operation<'_> {
 
     pub(crate) fn transfer_stop_binding_matches(&self, overseer: &Overseer) -> Result<bool> {
         let progress = self.obligations.transfer();
+        if self.obligations.record().herdr_transfer_predecessor() != overseer.herdr()?.as_ref() {
+            return Ok(false);
+        }
         if progress
             .predecessor
             .as_ref()
@@ -1851,7 +1857,19 @@ impl Operation<'_> {
         self.obligations.update_transfer(progress.clone());
         self.write_signal()?;
 
-        let answer = process::stop_tree_in(token.key(), owns, grace, Some(&guard))?;
+        let guard_proof = overseer
+            .herdr()?
+            .as_ref()
+            .map(|binding| self.verify_adopted_foreground(binding))
+            .transpose();
+        let answer = match guard_proof {
+            Ok(_) => process::stop_tree_in(token.key(), owns, grace, Some(&guard))?,
+            Err(error) => Stop::Unreadable {
+                pid: identity.pid,
+                cause: error.key().to_owned(),
+                signalled: false,
+            },
+        };
         // Keep the pipe armed on the normal path too. An unanswered helper
         // can leave another process in the group even after its call ends.
         drop(guard);

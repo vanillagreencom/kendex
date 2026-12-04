@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::effect::{self, Run, Settings};
-use super::transition::{OutcomeRecorded, Report, Request, admit, apply_at};
+use super::transition::{OutcomeRecorded, Report, Request, TransferReach, admit, apply_at};
 use crate::clock::Clock;
 use crate::effects::job::{self, JobStarted, NoticeUnmarked};
 use crate::effects::{Reading, UNCONFIRMED_EXIT, read_intent};
@@ -126,26 +126,42 @@ fn persisted(intent: &str, error: Error) -> Error {
 /// Judge, admit and commit `request`, then run, hand off or reconcile the
 /// live effect its intent names.
 pub fn request(run: &Run, request: &Request) -> Result<Answered> {
-    judge_settings(run.settings, &run.engine.close_grace, request)?;
-    admit(request, run.settings.controller)?;
-    let live = matches!(
-        request,
-        Request::RequestTransfer(_) | Request::StartController(_) | Request::StopController(_)
-    );
-    // The continuation a crash between an earlier outcome's write and its
-    // send left behind, run before this request's own transition.
-    let notices_unmarked = if live {
-        job::send_owed_notices(&run.engine)?
-    } else {
-        Vec::new()
+    let admit_fresh = || {
+        judge_settings(run.settings, &run.engine.close_grace, request)?;
+        admit(request, run.settings.controller)
     };
+    if !matches!(request, Request::RequestTransfer(_)) {
+        admit_fresh()?;
+    }
     let persisted_report = apply_at(
         run.engine.path,
         request,
         run.engine.env,
         run.engine.locking,
-        run.engine.reach.socket.as_deref(),
+        || {
+            admit_fresh()?;
+            if let Request::RequestTransfer(r) = request
+                && r.recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.handoff_body.is_some())
+            {
+                return Err(Error::refused("model-handoff-requires-orch", &[]));
+            }
+            TransferReach::resolve(
+                run.settings.engine.launch_host.get()?,
+                run.engine.reach.socket.clone(),
+            )
+        },
     )?;
+    // Replay older notices only after this request passed admission.
+    let notices_unmarked = if matches!(
+        request,
+        Request::RequestTransfer(_) | Request::StartController(_) | Request::StopController(_)
+    ) {
+        job::send_owed_notices(&run.engine)?
+    } else {
+        Vec::new()
+    };
     let standing = match &persisted_report {
         Report::RequestTransfer(t) => Some(&t.effect),
         Report::StartController(s) => Some(&s.effect),
