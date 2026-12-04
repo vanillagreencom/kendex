@@ -251,15 +251,11 @@ fn recorded_controller_reach(path: &Path) -> Result<agent_runtime::effects::Cont
 
 fn controller_reach(
     settings: &Settings,
-    recorded: &agent_runtime::effects::ControllerReach,
+    socket: Option<&Path>,
     host: LaunchHost,
 ) -> Result<agent_runtime::effects::Reach> {
     let mut reach = controller_mailbox(settings);
-    reach.socket = recorded
-        .transfer_socket()
-        .map(Path::to_path_buf)
-        .or(reach.socket)
-        .or_else(|| recorded.socket.clone());
+    reach.socket = socket.map(Path::to_path_buf).or(reach.socket);
     if reach.socket.is_none() && host == LaunchHost::Tmux {
         return fleet_reach(settings);
     }
@@ -282,7 +278,10 @@ fn watch_controller_reach(
     recorded: &agent_runtime::effects::ControllerReach,
     host: LaunchHost,
 ) -> Result<agent_runtime::effects::Reach> {
-    let mut reach = controller_reach(settings, recorded, host)?;
+    let socket = recorded
+        .fleet_socket()
+        .or_else(|| recorded.current_socket());
+    let mut reach = controller_reach(settings, socket, host)?;
     if host == LaunchHost::Tmux {
         reach.socket()?;
     } else if reach.socket.is_none() && std::env::var("TMUX").is_ok_and(|value| !value.is_empty()) {
@@ -469,15 +468,18 @@ pub fn run(
         return Ok(None);
     };
     let recorded = recorded_controller_reach(path)?;
-    let host = if !opening || matches!(effect, Effect::Reconciled { .. }) {
-        recorded.current_host().unwrap_or(LaunchHost::Tmux)
+    let (host, socket) = if !opening || matches!(effect, Effect::Reconciled { .. }) {
+        (
+            recorded.current_host().unwrap_or(LaunchHost::Tmux),
+            recorded.current_socket(),
+        )
     } else {
-        settings.engine.launch_host.get()?
+        (settings.engine.launch_host.get()?, recorded.fleet_socket())
     };
     let run = Run::with_reach(
         path,
         settings,
-        controller_reach(settings, &recorded, host)?,
+        controller_reach(settings, socket, host)?,
         env,
         locking,
         clock,
@@ -1182,7 +1184,7 @@ pub fn reconcile(
         settings,
         controller_reach(
             settings,
-            &recorded,
+            recorded.current_socket(),
             recorded.current_host().unwrap_or(LaunchHost::Tmux),
         )?,
         env,
