@@ -3776,6 +3776,94 @@ mod dev_artifacts {
         }
     }
 
+    #[test]
+    fn a_replacement_round_binds_its_changed_run_from_a_validated_ancestor() {
+        let w = World::new();
+        w.with_origin();
+        let merge_base = w.head();
+        w.commit("code.rs");
+        let earlier = w.head();
+        let earlier_run = w.range_run("earlier", &merge_base);
+        fs::write(earlier_run.join("paths"), "code.rs\n").unwrap();
+        let earlier_stage = World::ledger_stage(&earlier_run);
+        let sibling = git(
+            &w.wt,
+            &["commit-tree", &w.tree(), "-p", &merge_base, "-m", "side"],
+        );
+
+        w.commit("notes.md");
+        let round = w.begin_with(&json!({
+            "op": "begin-round", "kind": "dev",
+            "exception": {"by": "overseer", "id": "retained-fix", "excused": ["lint"]}
+        }));
+        w.stamp(&round);
+        let run = w.range_run("changed", &earlier);
+        let newer = w.range_run("newer", &earlier);
+        // Validation classifies the range as docs-only and runs the range
+        // command because the branch also contains code.
+        for run in [&run, &newer] {
+            fs::write(run.join("paths"), "notes.md\n").unwrap();
+            w.record_start(run, "docs-only=true");
+        }
+        let off_line = w.range_run("off-line", &sibling);
+        let wrong_tree = w.range_run("wrong-tree", &earlier);
+        let earlier_tree = git(&w.wt, &["rev-parse", &format!("{earlier}^{{tree}}")]);
+        w.record_start(&wrong_tree, &format!("tree={earlier_tree}"));
+
+        let mut cited = World::ledger_stage(&run);
+        let later = earlier_stage["end"].as_u64().unwrap() + 1;
+        cited["round_id"] = json!(round);
+        cited["start"] = json!(later);
+        cited["end"] = json!(later + 1);
+        let mut unrelated = cited.clone();
+        unrelated["round_id"] = json!("r1");
+        let mut unfinished_prior = earlier_stage.clone();
+        unfinished_prior["end"] = json!(later + 1);
+        let same_round_stage = |run: &Path| {
+            let mut stage = World::ledger_stage(run);
+            for key in ["round_id", "start", "end"] {
+                stage[key] = cited[key].clone();
+            }
+            stage
+        };
+        let mut newer = same_round_stage(&newer);
+        newer["start"] = json!(later + 2);
+        newer["end"] = json!(later + 3);
+        let before = w.doc();
+        let ledger = |stages: &[&Value]| {
+            let mut doc = before.clone();
+            doc["stages"]
+                .as_array_mut()
+                .unwrap()
+                .extend(stages.iter().map(|stage| (*stage).clone()));
+            fs::write(w.item(), doc.to_string()).unwrap();
+        };
+        for (run, stages) in [
+            (&run, vec![&cited]),
+            (&run, vec![&unfinished_prior, &cited]),
+            (&run, vec![&earlier_stage]),
+            (&run, vec![&earlier_stage, &unrelated]),
+            (
+                &off_line,
+                vec![&earlier_stage, &same_round_stage(&off_line)],
+            ),
+            (
+                &wrong_tree,
+                vec![&earlier_stage, &same_round_stage(&wrong_tree)],
+            ),
+            (&run, vec![&earlier_stage, &cited, &newer]),
+        ] {
+            ledger(&stages);
+            refused(&w.range_write(&round, run), "run-off-round");
+        }
+
+        ledger(&[&earlier_stage, &cited]);
+        let receipt = result(&w.range_write(&round, &run));
+        let check = w.check(&round);
+        assert_eq!(check["verdict"], "accept", "{check}");
+        assert_eq!(check["path"], receipt["path"]);
+    }
+
     /// A fix round rebased twice by plain `git rebase`, so no rebase map
     /// records where it began, binds the cited range pass from the receipt
     /// commit's merge base with `origin/main`.

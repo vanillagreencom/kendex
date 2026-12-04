@@ -104,7 +104,7 @@ Field rules:
 - `validate` is `pass`, `no-verdict`, `not-run`, `handed-over` or `FAILING: check1,check2`, a closed set. § [`validate` and its note](#validate-and-its-note) gives each word's evidence rule.
 - `validate_mode`:
   - `full` is the whole battery, which may run scoped suites.
-  - `range` is a fix round's changes since its base.
+  - `range` describes the changes from the run's comparison commit to the validated tree. A run directory records the comparison commit as `validate-base`.
   - `docs` is a docs-only snapshot's declared text checks.
   - `ci` is completed local edits with required CI pending.
   - A run directory reports the mode through `orch-runtime validate entry --record`; a [foreground validation record](#foreground-validation-record) states `full` or `range`.
@@ -184,8 +184,9 @@ A `fix` receipt that names a run must bind it to its round record ([dev-round.md
 - The run's HEAD contains the record's `base_sha`; or the base's tree is the run's tree; or the run's start record names that base as its `validate-base`; or the run's HEAD contains the base's rewritten commit in the worktree-private `kendex-rebase-map` (ordered hops per [workflow-state.md](workflow-state.md), `rebase_map` rules). Where no map file stands, the rewritten commit is the first one the item record's `rebase_map` maps the base to, hop by hop, that the worktree's HEAD contains.
 - A run directory whose start record names no tree, and a foreground record, prove their recorded HEAD's tree only while that HEAD is the worktree's HEAD and `git status --porcelain --untracked-files=all` prints nothing.
 - A `pass` also needs the round's proof: the runtime's proof reader, as `read-proof --need round` reads it, answers the tree `complete` or `pending`. A `no-verdict` needs the run itself to have ended `no-verdict`.
+- Where the receipt commit still contains `base_sha`, a passing range run can compare from an earlier commit. The comparison commit must be a strict ancestor of `base_sha` and an ancestor of the run's HEAD. The item must hold complete proof of the comparison commit's tree from before the run's admission. The cited run must be admitted to this round, pass its declared range command, and be the run the round's receipt selector chooses. A documentation-only delta recorded as `docs_only=true` qualifies when the validator still runs the declared command in `range` mode.
 - A range `pass` the rules above refuse can still bind after a rewrite where all of these hold.
-  - The receipt commit no longer contains the record's `base_sha`. Where it does, only a range from that base proves the round.
+  - The receipt commit no longer contains the record's `base_sha`.
   - The proof reader answers the tree `complete` from one of the boundaries below and selects the named run first. Each selected row records its own declared range command passing with `docs_only=false`. A `pass-run` reuse supplies no proof on these routes.
   - The named run can compare from the exact mapped round base when the mapping preserves it as a separate commit and both the run's HEAD and the receipt commit contain it. The round's receipt selector must select the named run. This route works without a remote merge base.
   - The named run can compare directly from the receipt commit's merge base with `refs/remotes/origin/<base>` without a rebase map. A local base branch names no merge base.

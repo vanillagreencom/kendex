@@ -867,6 +867,59 @@ fn range_pass_from(
         })
 }
 
+/// A replacement round can retain commits beyond the last proved commit.
+/// Read that ancestor's proof independently of the replacement's range run.
+fn earlier_pass(
+    settings: &Settings,
+    worktree: &Path,
+    rows: &[Stage],
+    declared: &proof::Declaration,
+    from: &str,
+    cited: usize,
+) -> Result<bool> {
+    let base = merge_base(settings, worktree, from)?;
+    let request = proof::ReadProof {
+        need: proof::Need::Round,
+        tree: committed_tree(worktree, from)?,
+        head: Some(from.to_owned()),
+        base: base.clone(),
+        round: None,
+        exception: None,
+    };
+    let answer = proof::read(
+        rows,
+        &[],
+        &request,
+        declared,
+        &mut |head| committed_tree(worktree, head).ok(),
+        &mut |head| crate::validate::docs_only(settings, worktree, head, base.as_deref()?),
+    );
+    Ok(answer.proof == proof::Verdict::Complete
+        && answer
+            .rows
+            .iter()
+            .all(|row| row.index < cited && row.end.is_some_and(|end| end <= rows[cited].start)))
+}
+
+fn require_selected_run(settings: &Settings, r: &WriteReturn) -> Result<()> {
+    let run_dir = r
+        .validate_run_dir
+        .as_deref()
+        .expect("a recorded range base needs a run directory");
+    let keyed = keyed_path(&r.id, run_dir)?;
+    let (selected, _) = select_receipt(settings, &r.id, Some(&keyed))?;
+    if selected != keyed {
+        return Err(refuse(
+            "run-off-round",
+            format!(
+                "the round selects another validation receipt: {}",
+                selected.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 const OFF_BASE: &str = "the run head does not contain the round base";
 
 /// Binds a fix receipt's run to its round and answers the tree the run
@@ -880,16 +933,12 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
     // longer contains may still bind from the projected round base or
     // from the merge base, either directly or through a range proof on
     // the round's recorded rebased line.
-    // Where the commit still holds the round's base, a range from the
-    // merge base can omit a path the round restored to the
-    // base branch's content, so only the round's own base proves it. A
-    // failure, a no-verdict and a pass left to CI bind only where the
-    // round's base carries.
-    let range_pass = r.validate == "pass"
-        && run.verdict == "pass"
-        && run.mode == "range"
-        && !ancestor(&r.id.worktree, base, commit)?;
-    if !carried && !range_pass {
+    // A range from the merge base can omit a path the round restored to the
+    // base branch's content. With the round base still in place, an earlier
+    // comparison needs proof of the ancestor and admission to this round.
+    let range_pass = r.validate == "pass" && run.verdict == "pass" && run.mode == "range";
+    let rewritten_range = range_pass && !ancestor(&r.id.worktree, base, commit)?;
+    if !carried && !rewritten_range {
         return Err(refuse("run-off-round", OFF_BASE));
     }
     // A failure is reported over the tree that ran, staged work included,
@@ -1008,6 +1057,26 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
             ("no-verdict", _) if run.verdict == "no-verdict" => return Ok(tree),
             _ => {}
         }
+        // The reader identifies the cited row only if its declaration and
+        // verdict qualify and no later run voided it.
+        if range_pass
+            && !rewritten_range
+            && let (Some(index), Some(from)) = (recorded, unproved_range_base.as_deref())
+            && rows[index].round_id.as_deref() == Some(&r.id.round_id)
+            && rows[index]
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.tree == tree)
+            && run.compared_from.as_deref() == Some(from)
+            && sha(from)
+            && from != base
+            && ancestor(&r.id.worktree, from, base)?
+            && ancestor(&r.id.worktree, from, &run.head)?
+            && earlier_pass(settings, &r.id.worktree, &rows, &declared, from, index)?
+        {
+            require_selected_run(settings, r)?;
+            return Ok(tree);
+        }
         match unproved_range_base {
             Some(from) => format!(
                 "the range base differs from the round base and its tree has no applicable proof. range-base={from} round-base={base}"
@@ -1017,7 +1086,7 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
     } else {
         OFF_BASE.to_owned()
     };
-    if range_pass {
+    if rewritten_range {
         let worktree = &r.id.worktree;
         let merge_base = merge_base(settings, worktree, commit)?;
         let run_base = run_base.filter(|b| !b.is_empty());
@@ -1060,21 +1129,7 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
                 // A later validation can own receipt selection even when it
                 // compares from a different boundary on the same tree.
                 if Some(boundary) != merge_base.as_deref() {
-                    let run_dir = r
-                        .validate_run_dir
-                        .as_deref()
-                        .expect("a recorded range base needs a run directory");
-                    let keyed = keyed_path(&r.id, run_dir)?;
-                    let (selected, _) = select_receipt(settings, &r.id, Some(&keyed))?;
-                    if selected != keyed {
-                        return Err(refuse(
-                            "run-off-round",
-                            format!(
-                                "the round selects another validation receipt: {}",
-                                selected.display()
-                            ),
-                        ));
-                    }
+                    require_selected_run(settings, r)?;
                 }
                 return Ok(tree);
             }
