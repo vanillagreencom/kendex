@@ -2141,6 +2141,30 @@ esac
             )
             .unwrap();
             std::fs::write(root.join("reader"), reader).unwrap();
+            // lane-mail deduplicates asks by text, so keep the binding and
+            // vary the JSON whitespace to record a distinct earlier ask.
+            std::fs::write(
+                root.join("earlier-ask"),
+                serde_json::to_vec_pretty(&request()).unwrap(),
+            )
+            .unwrap();
+            let earlier_answer = PublicationAnswer {
+                binding: request(),
+                unreadable: None,
+                evidence: Some(SharedPublicationEvidence {
+                    scope: vec!["shared.rs".into()],
+                    paths: Some(crate::state::NarrowedPaths {
+                        include: vec!["shared.rs".into()],
+                        exclude: Vec::new(),
+                    }),
+                    holders: Vec::new(),
+                }),
+            };
+            std::fs::write(
+                root.join("earlier-answer"),
+                serde_json::to_vec(&earlier_answer).unwrap(),
+            )
+            .unwrap();
             let answer = PublicationAnswer {
                 binding: request(),
                 unreadable: None,
@@ -2161,7 +2185,10 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE ORCH_STATE_DIR
 root=${0%/*}
 mail=$(cat "$root/real-lane-mail")
 if [ "$1" != ask ]; then exec "$mail" "$@"; fi
+earlier=$("$mail" ask --item KEN-1 --file "$root/earlier-ask")
+"$mail" send --item KEN-1 --root "$root" --re "${earlier#id=}" --file "$root/earlier-answer" >&2
 receipt=$("$mail" "$@")
+[ "$earlier" != "$receipt" ]
 answer_path=$(cat "$root/answer-path")
 "$mail" send --item KEN-1 --root "$root" --re "${receipt#id=}" --file "$answer_path" >&2
 reader=$(cat "$root/reader")
