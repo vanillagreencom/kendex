@@ -32,7 +32,7 @@ use super::{findings, loaded, tier, validate};
 use crate::error::{Error, Result};
 use crate::policy::{Stage, Stages};
 use crate::settings::{self, Settings};
-use crate::state::{self, Record};
+use crate::state::{self, Record, StageOutcome, ValidateMode};
 use crate::validate::files::{self, RunFile};
 use agent_runtime::journal::Env;
 
@@ -804,8 +804,11 @@ impl RestackLanding {
 
     /// The last validation for this head must have an acceptable native
     /// result. A restack with no run yet still owes validation.
-    fn ready(&self, runs: Vec<RunFile>, head: &str) -> Result<bool> {
-        let run = runs
+    fn ready(&self, worktree: &Path, item: &str, head: &str) -> Result<bool> {
+        if conflict_marker(worktree, item)? {
+            return Ok(passing_conflict_run(worktree, head, None)?.is_some());
+        }
+        let run = files::runs(worktree)?
             .into_iter()
             .filter(|run| run.get("head") == head)
             .max_by_key(|run| (run.get("start").parse::<u64>().ok(), run.dir.clone()));
@@ -813,6 +816,60 @@ impl RestackLanding {
         run.record()?;
         Ok(matches!(run.verdict()?, "pass" | "pending"))
     }
+}
+
+fn conflict_marker(worktree: &Path, item: &str) -> Result<bool> {
+    let marker = worktree
+        .join("tmp")
+        .join(format!("restack-conflict-{item}"));
+    match fs::read_to_string(&marker) {
+        Ok(text) if text.trim() == "conflict" => Ok(true),
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && fs::symlink_metadata(&marker)
+                    .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(false)
+        }
+        _ => Err(refuse(
+            "restack-conflict-marker-unreadable",
+            &[("path", &marker.display().to_string())],
+        )),
+    }
+}
+
+/// Ordinary CI pending records have no conflict base and cannot replace a
+/// failed worker run in the workflow or the interrupted-landing reader.
+fn passing_conflict_run(
+    worktree: &Path,
+    head: &str,
+    required_base: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let Some(run) = files::runs(worktree)?
+        .into_iter()
+        .rfind(|run| run.get("head") == head && !run.get("restack-conflict-base").is_empty())
+    else {
+        return Ok(None);
+    };
+    let base = run.get("restack-conflict-base");
+    if required_base.is_some_and(|wanted| wanted != base) {
+        return Ok(None);
+    }
+    run.record()?;
+    let stage = run.stage()?;
+    let tree = git(
+        worktree,
+        "restack-tree",
+        &["rev-parse", &format!("{head}^{{tree}}")],
+    )
+    .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
+    Ok((stage.outcome == Some(StageOutcome::Pass)
+        && stage.proof.is_some_and(|proof| {
+            proof.tree == tree
+                && !proof.cmd.is_empty()
+                && (proof.mode != ValidateMode::Ci || proof.scoped)
+        }))
+    .then_some(run.dir))
 }
 
 /// Anchor the checkout's current tip to the mapped drop or prior owed head.
@@ -857,7 +914,7 @@ pub(crate) fn open_restack(doc: &Document, item: &str, worktree: &Path) -> Resul
                 .map_err(|cause| refuse("restack-branch", &[("cause", &cause)]))?
                 .as_str(),
             )
-        || !landing.ready(files::runs(worktree)?, &current)?
+        || !landing.ready(worktree, item, &current)?
     {
         return Ok(None);
     }
@@ -2345,10 +2402,31 @@ fn run_resolved(
     }
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
+    let conflict = match r {
+        RecordPush::Branch { args, .. } if conflict_marker(&worktree, &item)? => {
+            let [flag, candidate, base] = args.as_slice() else {
+                return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+            };
+            if flag != "--publish-candidate" || *candidate != head(&worktree)? || preserve {
+                return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+            }
+            let run = passing_conflict_run(&worktree, candidate, Some(base))?
+                .ok_or_else(|| refuse("restack-conflict-validation", &[("issue", &item)]))?;
+            Some((candidate.clone(), run))
+        }
+        RecordPush::Checkpoint { round: None, .. } if conflict_marker(&worktree, &item)? => {
+            return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+        }
+        _ => None,
+    };
     // The hops a restack left are reconciled before the push, where nothing
     // new is stale yet; the run that validated the restacked head is kept
     // for the stage the push records once it lands.
+    let manual_conflict = conflict.is_some();
     let keep_pending = |worktree: &Path| {
+        if manual_conflict {
+            return;
+        }
         let Ok(at) = head(worktree) else {
             return;
         };
@@ -2371,7 +2449,15 @@ fn run_resolved(
         false
     };
     let current = head(&worktree)?;
-    let bound = if checkpoint.is_none() {
+    let bound = if let Some((at, dir)) = conflict {
+        save_pending(&pending, &item, &at, &dir.display().to_string()).map_err(|cause| {
+            refuse(
+                "restack-conflict-record-unwritable",
+                &[("cause", &cause.to_string())],
+            )
+        })?;
+        Some((at, Some(dir)))
+    } else if checkpoint.is_none() {
         pending_run(&pending, &item, &current)
             .map(|dir| (current.clone(), Some(dir)))
             .or_else(|| restacked.then(|| (current.clone(), None)))

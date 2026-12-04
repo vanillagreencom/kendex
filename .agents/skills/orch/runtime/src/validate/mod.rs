@@ -996,6 +996,7 @@ fn ci_admission(
 /// the run directory takes, and whether a command runs at all.
 struct Resolved {
     proof: Proof,
+    conflict_base: Option<String>,
     class_log: String,
     paths: Vec<String>,
     /// The sentinel and log a run that runs nothing records at once.
@@ -1031,6 +1032,7 @@ struct Settled {
     ci_event: String,
     cause: Option<String>,
     base_sha: String,
+    conflict_base: Option<String>,
     class: Classified,
     class_base: String,
     scoped: bool,
@@ -1101,6 +1103,7 @@ fn settle(
         };
         base_sha = sha.trim().to_owned();
     }
+    let conflict_base = req.restack_conflict.then(|| base_sha.clone());
     let round_class_base = if requested == ValidateMode::Full {
         String::new()
     } else {
@@ -1123,14 +1126,27 @@ fn settle(
             log,
         )
     };
-    let branch_docs = read("", &mut log)?;
-    let mut class = read(&class_base, &mut log)?;
+    // The old remote HEAD may disagree with the base the guarded restack
+    // fetched. Use the pinned comparison for every conflict classification.
+    let branch_base = if req.restack_conflict {
+        round_class_base.as_str()
+    } else {
+        ""
+    };
+    let branch_docs = read(branch_base, &mut log)?;
+    let mut class = if req.restack_conflict {
+        branch_docs.clone()
+    } else {
+        read(&class_base, &mut log)?
+    };
     let docs_mode = !req.reproduce
         && branch_docs.docs_only
         && branch_docs.fallback.is_none()
         && (settings.validate.selection_cmd.is_some() || text_cmd(&settings.validate).is_some());
     if docs_mode {
-        class = read("", &mut log)?;
+        if !req.restack_conflict {
+            class = read("", &mut log)?;
+        }
         class_base.clear();
         base_sha.clear();
     }
@@ -1143,17 +1159,19 @@ fn settle(
     // covers the change, whatever the publication order, so a worker runs
     // locally only what required CI does not; a fallback names its cause.
     if !docs_mode && !req.reproduce {
-        let branch = read("", &mut log)?;
+        let branch = if req.restack_conflict {
+            branch_docs
+        } else {
+            read("", &mut log)?
+        };
         if requested != ValidateMode::Full {
             mode = ValidateMode::Range;
         }
         match ci_admission(settings, worktree, &branch, &mut log)? {
             CiAdmission::Admitted { .. }
-                if req.restack_conflict
-                    && settings.validate.selection_cmd.is_some()
-                    && class.fallback.is_some() =>
+                if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
             {
-                ci_fallback = Some("selection-unread".to_owned());
+                ci_fallback = Some("selection-undeclared".to_owned());
             }
             CiAdmission::Admitted { event } => {
                 ci_event = event;
@@ -1187,7 +1205,7 @@ fn settle(
             }
             CiAdmission::Fallback(cause) => ci_fallback = Some(cause),
         }
-        if mode != ValidateMode::Ci {
+        if mode != ValidateMode::Ci && !req.restack_conflict {
             class = read(&class_base, &mut log)?;
         }
     }
@@ -1313,6 +1331,7 @@ fn settle(
         ci_event,
         cause,
         base_sha,
+        conflict_base,
         class,
         class_base,
         scoped,
@@ -1338,6 +1357,7 @@ fn resolve(
         ci_event,
         cause,
         base_sha,
+        conflict_base,
         class,
         class_base,
         scoped,
@@ -1437,6 +1457,7 @@ fn resolve(
     };
     Ok(Resolved {
         proof,
+        conflict_base,
         class_log: log,
         paths: class.paths,
         ran_nothing,
@@ -1572,10 +1593,13 @@ fn write_run_dir(
     write("cmd", &resolved.proof.cmd)?;
     // A wait on a queued run reads the run as started once `start` exists,
     // so the record lands whole by a rename, never seen half written.
-    write(
-        ".start",
-        &start_record(worktree, &resolved.proof, start, memory, host),
-    )?;
+    let mut start_text = start_record(worktree, &resolved.proof, start, memory, host);
+    // record-push requires this base even when validation falls back to a
+    // full or docs check that carries no comparison base of its own.
+    if let Some(base) = &resolved.conflict_base {
+        start_text.push_str(&format!("restack-conflict-base={base}\n"));
+    }
+    write(".start", &start_text)?;
     fs::rename(run_dir.join(".start"), run_dir.join("start"))
         .map_err(|e| unwritable("start", &e))?;
     record::locked(&worktree.join("tmp").join(RUN_INDEX), locking, || {

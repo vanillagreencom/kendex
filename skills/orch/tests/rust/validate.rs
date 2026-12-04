@@ -4696,12 +4696,11 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
     let (path, replies, log) = ci_world(&w, "required");
     let base = w.restack_onto(
         &w.head(),
-        &[("source.rs", "pub fn upstream() {}\n")],
+        &[
+            ("source.rs", "pub fn upstream() {}\n"),
+            ("upstream-only.rs", "pub fn on_base() {}\n"),
+        ],
         &[("source.rs", "pub fn resolved() {}\n")],
-    );
-    git(
-        &w.worktree,
-        &["update-ref", "refs/remotes/origin/main", &base],
     );
     let head = w.head();
     let invocation = w.worktree.join("tmp/selector-invoked");
@@ -4767,30 +4766,50 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
 }
 
 #[test]
-fn a_conflict_restack_without_ci_or_a_range_command_runs_full_validation() {
-    let w = World::new();
-    let base = w.head();
-    let head = w.commit("source.rs");
-    let out = w.local(
-        &[
-            "--validate-mode",
-            "ci",
-            "--base",
-            &base,
-            "--restack",
-            "--restack-conflict",
-        ],
-        &[(
-            "DEV_VALIDATE_CMD",
-            "test -f source.rs && printf 'validate: lanes=full-check selection=all\n'",
-        )],
-    );
-    assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
-    let record = read_record(&w, &directory(&out));
-    assert_eq!(field(&record, "validate-mode"), "full");
-    assert_eq!(field(&record, "head"), head);
-    assert_eq!(field(&record, "verdict"), "pass");
-    assert_eq!(field(&record, "lanes"), "full-check");
+fn conflict_restacks_use_local_validation_when_no_worker_selection_can_run() {
+    let local_check = "test -f source.rs && printf 'validate: lanes=local-check selection=all\n'";
+    for (context, range, mode, fallback) in [
+        ("", "", "full", "setting-empty"),
+        ("CI", local_check, "range", "selection-undeclared"),
+    ] {
+        let w = World::new();
+        let base = w.head();
+        let (path, replies, log) = ci_world(&w, "required");
+        let head = w.head();
+        let out = w.local(
+            &[
+                "--validate-mode",
+                "ci",
+                "--base",
+                &base,
+                "--restack",
+                "--restack-conflict",
+            ],
+            &[
+                ("PATH", &path),
+                ("GH_FAKE_REPLIES", &replies),
+                ("GH_FAKE_LOG", &log),
+                ("GH_REPO", "o/r"),
+                ("ORCH_DELIVERY", "pr"),
+                ("DEV_VALIDATE_CI_CONTEXT", context),
+                ("DEV_VALIDATE_RANGE_CMD", range),
+                ("DEV_VALIDATE_CMD", local_check),
+            ],
+        );
+        assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+        let dir = directory(&out);
+        let record = read_record(&w, &dir);
+        assert_eq!(field(&record, "validate-mode"), mode);
+        assert_eq!(field(&record, "head"), head);
+        assert_eq!(field(&record, "verdict"), "pass");
+        assert_eq!(field(&record, "lanes"), "local-check");
+        assert_eq!(field(&record, "ci-fallback"), fallback);
+        assert!(
+            run_file(&dir, "start")
+                .lines()
+                .any(|line| { line.strip_prefix("restack-conflict-base=") == Some(base.as_str()) })
+        );
+    }
 }
 
 #[test]

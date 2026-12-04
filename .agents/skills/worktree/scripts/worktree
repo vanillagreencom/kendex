@@ -4347,6 +4347,7 @@ case "${1:-}" in
     fi
     release_issue_claim_lock
     setup_app_worktree "$WT_PATH"
+    printf 'restack-base: %s\n' "$RESTACK_BASE_OID" >&2
     worktree_message restack-complete "$WT_PATH" "Completed guarded restack for $RESTACK_BRANCH: $WT_PATH"
     ;;
 
@@ -4525,7 +4526,8 @@ case "${1:-}" in
           fi
           worktree_message reuse-fast-forward "$REUSE_REMOTE/$CURRENT_BRANCH" "Fast-forwarded '$CURRENT_BRANCH' to the remote's $REUSE_EXPECTED_OID." >&2
         fi
-        if git -C "$WT_PATH" merge-base --is-ancestor "origin/$DEFAULT_BRANCH" HEAD; then
+        REUSE_BASE_OID="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH^{commit}")" || exit 1
+        if git -C "$WT_PATH" merge-base --is-ancestor "$REUSE_BASE_OID" HEAD; then
           : # origin/$DEFAULT_BRANCH already contained — nothing to rebase
         elif merged_branch_commit "$CURRENT_BRANCH"; then
           REUSE_MERGED_COMMIT="$GITHUB_ANSWER"
@@ -4556,7 +4558,6 @@ case "${1:-}" in
           # --replay ask for the rebase now.
           :
         else
-          REUSE_BASE_OID="$(git -C "$WT_PATH" rev-parse "origin/$DEFAULT_BRANCH")"
           if [[ "$REPLAY" == true ]]; then
             # An ordered cherry-pick cannot represent merge commits. Refuse
             # before the replay detaches rather than stopping mid-sequence.
@@ -4682,7 +4683,7 @@ case "${1:-}" in
               restore_unshadowed_worktree_setup "$WT_PATH"
               exit 1
             fi
-          elif REBASE_OUTPUT="$(without_committed_settings git -C "$WT_PATH" rebase "origin/$DEFAULT_BRANCH" 2>&1)"; then
+          elif REBASE_OUTPUT="$(without_committed_settings git -C "$WT_PATH" rebase "$REUSE_BASE_OID" 2>&1)"; then
             if ! emit_restack_rebase_map "$WT_PATH" ||
                ! finalize_pending_restack_authorization "$WT_PATH" "$REUSE_REMOTE" "$CURRENT_BRANCH" "$REUSE_EXPECTED_OID"; then
               restore_unshadowed_worktree_setup "$WT_PATH"
@@ -4750,6 +4751,9 @@ case "${1:-}" in
       # Refresh setup (rebase may have replaced symlinks with tracked content)
       release_issue_claim_lock
       setup_app_worktree "$WT_PATH" true true
+      if [[ "$RESTACK" == true && -n "$CURRENT_BRANCH" ]]; then
+        printf 'restack-base: %s\n' "$REUSE_BASE_OID" >&2
+      fi
       report_reused_worktree
     fi
 
