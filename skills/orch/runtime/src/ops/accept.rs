@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host;
+use agent_runtime::intent::EffectOp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -522,13 +523,53 @@ impl HostedAcceptance<'_> {
         state::item_path(&self.settings.state_dir, state::FLEET_KEY)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "read the acceptance binding and its owning launch intent from one controller snapshot"
+    )]
     fn owner_and_binding(&self) -> Result<(HostedOwner, Option<HostedBinding>)> {
-        let lane = crate::send::lane_record(self.settings, self.item)?
-            .ok_or_else(|| hosted_refused("hosted-no-change-lane-unread", self.item))?;
+        let path = self.fleet_path();
+        let missing_lane = || hosted_refused("hosted-no-change-lane-unread", self.item);
+        let snapshot = state::load(&path)?.ok_or_else(missing_lane)?;
+        let fleet = snapshot.into_fleet_matching(&path, |intent| {
+            intent.op == EffectOp::LaunchSession && intent.target == self.item
+        })?;
+        let lane = fleet
+            .lanes
+            .into_iter()
+            .find(|lane| lane.item == self.item)
+            .ok_or_else(missing_lane)?;
         let owner = HostedOwner::read(&lane)?;
-        let binding =
-            record::field::<HostedBinding>(&self.fleet_path(), &lane.extra, HOSTED_NO_CHANGE)?;
+        let binding = record::field::<HostedBinding>(&path, &lane.extra, HOSTED_NO_CHANGE)?;
+        if let Some(binding) = &binding {
+            self.require_launch(&binding.owner, &owner)?;
+        }
+        let launch = fleet
+            .intents
+            .iter()
+            .find(|intent| intent.id == owner.launch_attempt)
+            .ok_or_else(|| {
+                hosted_refused("hosted-no-change-launch-unread", &owner.launch_attempt)
+            })?;
+        // launch_lane records kept_mail_root on the retained launch intent
+        // even if the earlier launch never bound an implementation round.
+        if launch.extra.contains_key("kept_mail_root") {
+            return Err(hosted_refused(
+                "hosted-no-change-relaunch",
+                &self.r.round_id,
+            ));
+        }
         Ok((owner, binding))
+    }
+
+    fn require_launch(&self, expected: &HostedOwner, current: &HostedOwner) -> Result<()> {
+        if expected.launch_attempt != current.launch_attempt {
+            return Err(hosted_refused(
+                "hosted-no-change-relaunch",
+                &self.r.round_id,
+            ));
+        }
+        Ok(())
     }
 
     #[allow(
@@ -548,7 +589,9 @@ impl HostedAcceptance<'_> {
                     .enumerate()
                     .find(|(_, lane)| lane.item == self.item)
                     .ok_or_else(|| hosted_refused("hosted-no-change-lane-unread", self.item))?;
-                if HostedOwner::read(&lane)? != *owner {
+                let current = HostedOwner::read(&lane)?;
+                self.require_launch(owner, &current)?;
+                if current != *owner {
                     return Err(hosted_refused("hosted-no-change-owner-changed", self.item));
                 }
                 let row = super::lane_doc_mut(&path, doc, index)?;
@@ -624,8 +667,8 @@ impl HostedAcceptance<'_> {
     }
 
     fn bind(&self) -> Result<HostedApplied> {
-        let approved = self.approval()?;
         let (owner, binding) = self.owner_and_binding()?;
+        let approved = self.approval()?;
         if let Some(binding) = binding
             .as_ref()
             .filter(|binding| binding.delegation.round_id == self.r.round_id)
@@ -705,8 +748,8 @@ impl HostedAcceptance<'_> {
 
     fn controller(&self, expected: Option<&HostedNoChangeProof>) -> Result<HostedApplied> {
         let round = &self.r.round_id;
-        let approved = self.approval()?;
         let (owner, binding) = self.owner_and_binding()?;
+        let approved = self.approval()?;
         let binding = binding
             .filter(|binding| binding.delegation.round_id == *round)
             .ok_or_else(|| hosted_refused("hosted-no-change-delegation-unread", round))?;
