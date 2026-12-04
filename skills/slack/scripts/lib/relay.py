@@ -147,6 +147,7 @@ from store import (
     State,
     Thread,
 
+    ask_issue_id,
     compact,
     format_at,
     parse_at,
@@ -221,6 +222,7 @@ TRIGGER = re.compile(r"[0-9A-Za-z._-]{1,255}")
 # The orch watch's report notice names no directive: an ordinary notice.
 COMMAND_KEY = "command:"
 OVERDUE_HISTORY_UNKNOWN = "overdue-history-unknown"
+OVERDUE_ASK_TITLE = "Overdue, no default. Question from "
 # A forwarded owner directive: a satellite Jarvis's `jarvis-session forward`
 # sends the request under this delivery key, its text ending in one
 # provenance line of these fields in this order. The relay reads this shape,
@@ -858,15 +860,20 @@ class RootRelay:
             bool(thread.presenter or thread.presentations) or thread.open
             or max(float(thread.ts), thread.active) >= self.settings.horizon(self.clock()))
 
+    def read_thread_root(self, thread_ts: str, retries: int = RETRIES, *,
+                         channel: Optional[str] = None, metadata: bool = False) -> Optional[Dict]:
+        messages = self.api.get("conversations.replies", retries=retries, channel=channel or self.channel,
+                                ts=thread_ts, limit=1, include_all_metadata="true" if metadata else None)["messages"]
+        return messages[0] if messages and str(messages[0]["ts"]) == thread_ts else None
+
     def parent_context(self, thread_ts: str, message: Optional[Dict] = None, retries: int = RETRIES) -> Dict:
         """Read a parent's small context once, persisting it across restarts."""
         thread = self.state.threads.get(thread_ts)
         parent = thread.parent if thread is not None else None
         if message is None and (parent is None or self.state.pending_files and not parent.get("envelope")):
-            messages = self.api.get("conversations.replies", retries=retries, channel=self.channel, ts=thread_ts, limit=1)["messages"]
-            if not messages or str(messages[0]["ts"]) != thread_ts:
+            message = self.read_thread_root(thread_ts, retries)
+            if message is None:
                 raise Refusal("slack-api-failed", f"conversations.replies parent={thread_ts} missing", error="thread_not_found")
-            message = messages[0]
         if message is not None:
             self.bind_file_share(message)
             thread = self.state.threads.get(thread_ts)
@@ -1382,11 +1389,12 @@ class RootRelay:
             if (envelope.get("owner_followup") in ("resolution", "replacement") and env_id not in state.resolutions
                     and state.post_thread(str(envelope.get("ref"))) is not None):
                 routed.append((dict(envelope, re=envelope["ref"]), "resolution", {}))
-            if envelope.get("kind") == "ask" and env_id not in closed and self.state.post_thread(env_id) is not None:
+            if envelope.get("kind") == "ask" and env_id not in closed and post is not None:
                 link = projected_ask_link(envelope)
-                link_id = env_id + ":issue"
+                link_id = ask_issue_id(env_id)
                 if link and link_id not in state.carried:
-                    routed.append((dict(envelope, id=link_id, ref=env_id, text=link), "owner-followup", {}))
+                    followup = dict(envelope, id=link_id, ref=env_id, text=link, owner_followup="issue")
+                    routed.append((followup, "owner-followup", {"question": envelope}))
             if env_id in closures:
                 thread_ts = state.by_envelope.get(str(envelope.get("re", "")))
                 if thread_ts in state.threads and env_id not in state.resolutions:
@@ -1422,8 +1430,11 @@ class RootRelay:
             if owner and kind == "notice" and envelope.get("owner_followup"):
                 # The delegate copies this follow-up into the home mailbox
                 # when its own presentation owns the Slack thread.
-                presenter = (reference.get("presentation") or {}).get("presenter", "")
-                if reference.get("kind") != "ask" or not presenter.startswith("jarvis-"):
+                recorded = reference.get("presentation") or {}
+                if (envelope["owner_followup"] == "issue" and recorded.get("route")
+                        and ref in state.by_envelope and at >= horizon):
+                    routed.append((envelope, "owner-followup", {"question": self.presentation_question(reference)}))
+                elif reference.get("kind") != "ask" or not recorded.get("presenter", "").startswith("jarvis-"):
                     if self.state.post_thread(str(ref)) is not None and at >= horizon:
                         routed.append((envelope, "owner-followup", {}))
                 continue
@@ -1485,7 +1496,10 @@ class RootRelay:
             elif route == "presentation-skipped":
                 self._out(envelope, "presentation", "refused", reason=PRESENTATION_CLOSED_BEFORE_POST)
             elif route == "owner-followup":
-                self.post_notice(envelope)
+                if "question" in record:
+                    self.post_ask_issue(envelope, record["question"])
+                else:
+                    self.post_notice(envelope)
             elif route in ("notice", "reply"):
                 self.skipped.discard(str(envelope["id"]))
                 self.post_notice(envelope, record)
@@ -1512,9 +1526,10 @@ class RootRelay:
         anything else journals retry, fails this poll and leaves the envelope for the next."""
         # Slack documents that internal_error and fatal_error can follow a
         # successful chat.postMessage write, just like a lost response.
-        ambiguous = (kind in ("ask", "overdue", "presentation", "replacement-notice")
-                     and err.error in ("internal_error", "fatal_error")
-                     and err.value.startswith("chat.postMessage "))
+        ambiguous = (err.error in ("internal_error", "fatal_error")
+                     and err.value.startswith("chat.postMessage ")
+                     and (kind in ("ask", "overdue", "presentation", "replacement-notice")
+                          or envelope.get("owner_followup") == "issue"))
         if not read and (err.key == "slack-response-lost" or ambiguous):
             self._out(envelope, kind, "unknown")
             print_refusal(err)
@@ -1529,6 +1544,33 @@ class RootRelay:
             raise failure from err
         if self.post_failed is None:
             self.post_failed = failure
+
+    def outbound_body(
+        self, envelope: Dict, kind: str, text: Union[str, List[Union[str, Verbatim]]],
+        attach: str = "", ask_post: Optional[Tuple[Dict, str]] = None, conversation_link: str = "",
+        issue_link: Optional[str] = None,
+    ) -> Tuple[Union[str, List[Union[str, Verbatim]]], str, str]:
+        env_id = str(envelope["id"])
+        written = text
+        text, body_arg = outbound(self.path, text, file_comment=bool(attach))
+        secret_check(text.encode(), f"id={env_id}")
+        if kind in ("ask", "overdue", "presentation"):
+            if len(text) > MARKDOWN_LIMIT and ask_post is not None:
+                ask, header = ask_post
+                link = ask_issue(ask) if issue_link is None else issue_link
+                if link:
+                    question = ask.get("text", "").split("\n", 1)[0]
+                    readback = ("Ask for a readback of the exact action before approving."
+                                if ask.get("reserved") or ask.get("draft") else "")
+                    tail = (link, deadline_clause(ask), readback)
+                    written = " ".join(part for part in (header, question, *tail) if part) + conversation_link
+                    text, body_arg = outbound(self.path, written)
+                    if len(text) > MARKDOWN_LIMIT:
+                        written = " ".join(part for part in (header, *tail) if part) + conversation_link
+                        text, body_arg = outbound(self.path, written)
+                    secret_check(text.encode(), f"id={env_id}")
+            markdown_checked(text, f"id={env_id} kind={kind} fix=shorten-question-or-link-detail-in-file-issue-or-report")
+        return written, text, body_arg
 
     def _send(self, envelope: Dict, kind: str, text: Union[str, List[Union[str, Verbatim]]], thread_ts: Optional[str],
               attach: str = "", admission: Optional[Callable[[], bool]] = None,
@@ -1545,26 +1587,8 @@ class RootRelay:
         write never retries. Returns the
         message ts or the upload's file id; None when nothing landed."""
         env_id = str(envelope["id"])
-        written = text
         try:
-            text, body_arg = outbound(self.path, text, file_comment=bool(attach))
-            secret_check(text.encode(), f"id={env_id}")
-            if kind in ("ask", "overdue", "presentation"):
-                if len(text) > MARKDOWN_LIMIT and ask_post is not None:
-                    ask, header = ask_post
-                    link = ask_issue(ask)
-                    if link:
-                        question = ask.get("text", "").split("\n", 1)[0]
-                        readback = ("Ask for a readback of the exact action before approving."
-                                    if ask.get("reserved") or ask.get("draft") else "")
-                        tail = (link, deadline_clause(ask), readback)
-                        written = " ".join(part for part in (header, question, *tail) if part) + conversation_link
-                        text, body_arg = outbound(self.path, written)
-                        if len(text) > MARKDOWN_LIMIT:
-                            written = " ".join(part for part in (header, *tail) if part) + conversation_link
-                            text, body_arg = outbound(self.path, written)
-                        secret_check(text.encode(), f"id={env_id}")
-                markdown_checked(text, f"id={env_id} kind={kind} fix=shorten-question-or-link-detail-in-file-issue-or-report")
+            written, text, body_arg = self.outbound_body(envelope, kind, text, attach, ask_post, conversation_link)
             data = checked_file(attach, f"id={env_id} file={attach}") if attach else None
             parts = [text] if attach else continuations(text)
             digest = hashlib.sha256(json.dumps([thread_ts, parts], ensure_ascii=False).encode()).hexdigest()
@@ -1643,7 +1667,7 @@ class RootRelay:
             envelope = {"id": env_id, "at": at}
             self.bind_presentation(envelope, message, kind)
             if kind == "ask" and payload.get("issue_link") is True:
-                self._out(dict(envelope, id=env_id + ":issue"), "notice", "resolved", thread=message["ts"])
+                self._out(dict(envelope, id=ask_issue_id(env_id)), "notice", "resolved", thread=message["ts"])
         elif kind == "overdue" and env_id.endswith(":overdue"):
             self.bind_presentation({"id": env_id[:-len(":overdue")], "at": at}, message, "ask")
             self._out({"id": env_id, "at": at}, "overdue", "resolved", thread=message["ts"])
@@ -1655,10 +1679,9 @@ class RootRelay:
             return
         if any(kind in ("ask", "presentation", "overdue") for kind in self.state.unknown.values()):
             # Queue mode has no channel history scan for unconfirmed posts.
-            roots = self.api.get("conversations.replies", channel=self.channel, ts=thread_ts, limit=1,
-                                 include_all_metadata="true")["messages"]
-            if roots and str(roots[0]["ts"]) == thread_ts:
-                self.recover_presentation(roots[0], bot_user)
+            root = self.read_thread_root(thread_ts, metadata=True)
+            if root is not None:
+                self.recover_presentation(root, bot_user)
 
     def recover_confirmed_presentations(self, thread_ts: Optional[str] = None) -> None:
         # The originating mailbox keeps a confirmed binding even when the
@@ -1740,14 +1763,14 @@ class RootRelay:
                 # Confirming an existing post must never make it postable again.
                 self.fail_post(err, envelope)
 
-    def ask_pieces(self, envelope: Dict, header: str) -> List[Union[str, Verbatim]]:
+    def ask_pieces(self, envelope: Dict, header: str, issue_link: Optional[str] = None) -> List[Union[str, Verbatim]]:
         options = ", ".join(envelope.get("options") or [])
         question = envelope.get("text", "")
         action = envelope.get("do") if envelope.get("ask_type") == "task" else None
         lines = [header, action or question]
         if action and question != action:
             lines.append(question)
-        link = ask_issue(envelope)
+        link = ask_issue(envelope) if issue_link is None else issue_link
         if link:
             lines.append(link)
         if envelope.get("evidence"):
@@ -1784,33 +1807,108 @@ class RootRelay:
             if receipt is None or receipt.get("presenter") != self.presenter:
                 return False
             envelope = dict(envelope, presentation={"presenter": self.presenter})
-        label = "Task" if envelope.get("ask_type") == "task" else "Question"
-        header = f"{mention(self.binding)} {label} from {envelope.get('from', 'overseer')}:"
-        pieces = self.ask_pieces(envelope, header)
-        ref = envelope.get("ref")
-        thread_ts = self.state.post_thread(str(ref)) if ref else None
-        conversation_link = ""
-        if thread_ts is not None:
-            try:
-                permalink = self.api.get("chat.getPermalink", channel=self.channel, message_ts=thread_ts)["permalink"]
-            except Refusal as err:
-                self.post_refused(err, envelope, "ask", read=True)
-                return False
-            # The ask needs its own thread so an owner reply answers this ask.
-            conversation_link = f"\n\n[Referenced conversation]({permalink})"
-            pieces.append(conversation_link)
+        try:
+            pieces, header, conversation_link = self.ask_post_content(envelope)
+        except Refusal as err:
+            self.post_refused(err, envelope, "ask", read=True)
+            return False
         ts = self._send(envelope, "ask", pieces, None, presentation=retained,
                         ask_post=(envelope, header), conversation_link=conversation_link)
         if ts is None:
             return False
         if projected_ask_link(envelope):
-            self._out(dict(envelope, id=str(envelope["id"]) + ":issue"), "notice", "resolved", thread=ts)
+            self._out(dict(envelope, id=ask_issue_id(str(envelope["id"]))), "notice", "resolved", thread=ts)
         if retained:
             self.confirm_presentation(envelope)
         # A reserved ask first posted past its deadline is its own reminder.
         if envelope.get("reserved") is True and at_epoch(str(envelope["deadline"])) <= self.clock():
             self._out(dict(envelope, id=overdue_id(str(envelope["id"]))), "overdue", "resolved", thread=ts)
         return True
+
+    def ask_header(self, envelope: Dict, *, overdue: bool = False) -> str:
+        label = "Task" if envelope.get("ask_type") == "task" else "Question"
+        title = OVERDUE_ASK_TITLE if overdue else f"{label} from "
+        return f"{mention(self.binding)} {title}{envelope.get('from', 'overseer')}:"
+
+    def ask_post_content(
+        self, envelope: Dict, issue_link: Optional[str] = None, *, overdue: bool = False,
+    ) -> Tuple[List[Union[str, Verbatim]], str, str]:
+        header = self.ask_header(envelope, overdue=overdue)
+        pieces = self.ask_pieces(envelope, header, issue_link)
+        ref = envelope.get("ref")
+        thread_ts = self.state.post_thread(str(ref)) if ref and not overdue else None
+        conversation_link = ""
+        if thread_ts is not None:
+            try:
+                permalink = self.api.get("chat.getPermalink", channel=self.channel, message_ts=thread_ts)["permalink"]
+            except Refusal as err:
+                # A deleted reference must not keep the issue off an existing ask.
+                if issue_link is None or err.key != "slack-api-failed" or err.error != "message_not_found":
+                    raise
+            else:
+                # The ask needs its own thread so an owner reply answers this ask.
+                conversation_link = f"\n\n[Referenced conversation]({permalink})"
+                pieces.append(conversation_link)
+        return pieces, header, conversation_link
+
+    def overdue_presentation(self, thread: Thread, ask_id: str) -> bool:
+        excerpt = (thread.parent or {}).get("excerpt", "")
+        if not excerpt and not thread.missing:
+            # Mailbox binding recovery knows the stamp, but may have no parent text.
+            try:
+                message = self.read_thread_root(thread.ts, channel=thread.channel, metadata=True)
+            except Refusal as err:
+                if err.key == "slack-api-failed" and err.error == "thread_not_found":
+                    self.thread_refused(err, thread.ts)
+                    return False
+                raise
+            if message is None:
+                raise Refusal("slack-api-failed", f"conversations.replies missing root={thread.ts}")
+            metadata = message.get("metadata") or {}
+            if metadata.get("event_type") == "kendex_owner_presentation":
+                posted_id = (metadata.get("event_payload") or {}).get("id")
+                if posted_id:
+                    return posted_id == overdue_id(ask_id)
+            excerpt = message.get("text") or ""
+        return re.sub(r"^(?:<@[^>]+> )*", "", excerpt).startswith(OVERDUE_ASK_TITLE)
+
+    def post_ask_issue(self, followup: Dict, question: Dict) -> None:
+        ref = str(followup["ref"])
+        thread = self.state.threads[self.state.by_envelope[ref]]
+        post = thread.presentations.get(ref, thread)
+        link = followup["text"]
+        try:
+            overdue = (question.get("reserved") is True and post is thread
+                       and self.overdue_presentation(thread, ref))
+            pieces, header, conversation_link = self.ask_post_content(question, link, overdue=overdue)
+        except Refusal as err:
+            self.post_refused(err, followup, "notice", read=True)
+            return
+        try:
+            _, body, body_arg = self.outbound_body(question, "ask", pieces, ask_post=(question, header),
+                                                  conversation_link=conversation_link, issue_link=link)
+        except Refusal as err:
+            self._out(followup, "notice", "refused", reason=err.key)
+            print_refusal(err)
+            return
+        self._out(followup, "notice", "inflight")
+        try:
+            self.api.post("chat.update", channel=post.channel or self.channel, ts=post.ts, **{body_arg: body})
+        except Refusal as err:
+            if err.key == "slack-api-failed":
+                # An ambiguous edit can have applied. Replying would duplicate its link.
+                # https://docs.slack.dev/reference/methods/chat.update/#errors
+                if not err.error or err.error in ("unknown", "internal_error", "fatal_error"):
+                    self._out(followup, "notice", "unknown")
+                    print_refusal(err)
+                    return
+                if err.error not in ("request_timeout", "service_unavailable", "ratelimited"):
+                    self._out(followup, "notice", "retry", reason=err.key, error=err.error)
+                    self.post_notice(followup)
+                    return
+            self.post_refused(err, followup, "notice")
+            return
+        self._out(followup, "notice", "resolved", thread=thread.ts)
 
     def predecessor_thread(self, predecessor: str, notices: Dict[str, Dict]) -> Optional[str]:
         seen = set()
@@ -1841,10 +1939,12 @@ class RootRelay:
             predecessor = previous.get("ref")
         return None
 
+    def presentation_question(self, envelope: Dict) -> Dict:
+        return dict(envelope["presentation"]["question"], id=envelope["id"], at=envelope["at"])
+
     def post_presentation(self, envelope: Dict, notices: Dict[str, Dict]) -> None:
-        question = dict(envelope["presentation"]["question"], id=envelope["id"], at=envelope["at"])
-        label = "Task" if question.get("ask_type") == "task" else "Question"
-        header = f"{mention(self.binding)} {label} from {question['from']}:"
+        question = self.presentation_question(envelope)
+        header = self.ask_header(question)
         pieces = self.ask_pieces(question, header)
         predecessor = envelope.get("ref")
         saved = envelope["presentation"].get("thread_ts")
@@ -1877,8 +1977,7 @@ class RootRelay:
             if self._send(reminder, "overdue", text, thread_ts) is not None:
                 self._out(reminder, "overdue", "resolved", thread=thread_ts)
             return
-        header = f"{mention(self.binding)} Overdue, no default"
-        header = f"{header}. Question from {envelope.get('from', 'overseer')}:"
+        header = self.ask_header(envelope, overdue=True)
         # A new thread may be the owner's first sight of the question, so it
         # gets the full presentation when it fits.
         binding = self.state.threads.get(self.state.by_envelope.get(ask_id, ""))
