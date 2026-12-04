@@ -171,7 +171,8 @@ linear_authorization() (
     printf 'Bearer %s' "$token"
 )
 
-# Mint once from the pair and print {access_token, expires_at}; never write files.
+# Explicit callers need the granted scope before publishing a token. Automatic
+# callers pass no mode and keep the existing token-and-expiry cache record.
 linear_mint_token() (
     local _LJ_TRANSPORT=mint _LJ_OPERATION=oauth-token _LJ_METHOD=POST
     local _LJ_REQUEST_ID="$BASHPID-$RANDOM-$RANDOM" _LJ_PHASE=0
@@ -183,10 +184,12 @@ linear_mint_token() (
     fi
     local LINEAR_AUTH_KIND="app"
     linear_resolve_credentials || return 1
+    local mode="${1:-}" scope="$_LINEAR_APP_SCOPE"
+    [[ "$mode" != read-and-comment ]] || scope='read,comments:create'
     local now reply http_code response payload payload_quote cached
     now=$(date +%s) || return 1
     # Environment values cannot contain NUL; it separates credentials on stdin.
-    payload=$(printf '%s\0%s' "$LINEAR_CLIENT_ID" "$LINEAR_CLIENT_SECRET" | jq -Rsr --arg scope "$_LINEAR_APP_SCOPE" '
+    payload=$(printf '%s\0%s' "$LINEAR_CLIENT_ID" "$LINEAR_CLIENT_SECRET" | jq -Rsr --arg scope "$scope" '
         split("\u0000") |
         "grant_type=client_credentials&scope=" + ($scope | @uri) + "&client_id=" + (.[0] | @uri) +
         "&client_secret=" + (.[1] | @uri)') || return 1
@@ -209,12 +212,19 @@ linear_mint_token() (
         jq -cn --arg code "$http_code" '{error: ("linear-auth: token-http=" + $code)}' >&2
         return 1
     fi
-    if ! cached=$(jq -ce --argjson now "$now" '
+    if ! cached=$(jq -ce --argjson now "$now" --arg mode "$mode" '
         select(.token_type == "Bearer") |
         select(.access_token | type == "string" and length > 0) |
         select(.expires_in | type == "number" and . > 60 and . <= 2592000 and . == floor) |
-        {access_token, expires_at: ($now + .expires_in)}' <<<"$response"); then
+        {access_token, expires_at: ($now + .expires_in), scope} |
+        if $mode == "" then del(.scope)
+        elif (.scope | type == "string" and test("\\S")) then .
+        else "missing-scope" end' <<<"$response"); then
         echo '{"error": "linear-auth: token=invalid-response"}' >&2
+        return 1
+    fi
+    if [[ "$cached" == '"missing-scope"' ]]; then
+        echo '{"error": "linear-auth: token=missing-scope"}' >&2
         return 1
     fi
     printf '%s\n' "$cached"
