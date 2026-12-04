@@ -279,7 +279,11 @@ fn unpassed_at(tree: &str, s: &Stage, excused_rounds: &[&Stage]) -> bool {
 fn voided(stages: &[Stage], tree: &str, pass: &ProofRow, excused_rounds: &[&Stage]) -> bool {
     stages
         .iter()
-        .any(|s| unpassed_at(tree, s, excused_rounds) && s.start >= pass.start)
+        .any(|s| unpassed_at(tree, s, excused_rounds) && starts_at_or_after(s.start, pass.start))
+}
+
+pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
+    start >= pass_start
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an

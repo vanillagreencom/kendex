@@ -325,6 +325,17 @@ for worker in before-red red green; do
   run_rc=0
   CONFLICT_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$CONFLICT_WT" main -)" || run_rc=$?
   CONFLICT_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$CONFLICT_OUT")"
+  # Force the completed runs into the same second and give the earlier pass
+  # the greater directory name. The next fresh pass still has its real start.
+  if [[ "$worker" != green ]]; then
+    tie_name=dev-validate-tied-z-pass
+    [[ "$worker" != red ]] || tie_name=dev-validate-tied-a-red
+    awk '/^start=/ {print "start=1"; n++; next} {print} END {if (n != 1) exit 1}' \
+      "$CONFLICT_DIR/start" > "$CONFLICT_DIR/start.tied"
+    mv -- "$CONFLICT_DIR/start.tied" "$CONFLICT_DIR/start"
+    mv -- "$CONFLICT_DIR" "$CONFLICT_WT/tmp/$tie_name"
+    CONFLICT_DIR="$CONFLICT_WT/tmp/$tie_name"
+  fi
   CONFLICT_RECORD="$(live "$RESTACK_DOC" "$RECORD" "$CONFLICT_WT" main "$CONFLICT_DIR")" || fixture_failed conflict-record
   if [[ "$worker" == before-red ]]; then
     assert_eq "$run_rc" 0 'the candidate has an earlier passing worker run'
@@ -344,7 +355,7 @@ for worker in before-red red green; do
   pinned_rc=0
   PINNED_OUT="$(RESTACK_HEAD_PIN="$CI_HEAD" RESTACK_BASE_PIN="$CI_BASE" op_live "$RESTACK_DOC" restack-conflict-push "$CONFLICT_WT" "$CONFLICT_DIR")" || pinned_rc=$?
   if [[ "$worker" == red ]]; then
-    assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=FAILING' 'the later worker failure supersedes the earlier pass on the same candidate'
+    assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=FAILING' 'the worker fails in the same recorded second as the earlier pass'
     ordinary_rc=0
     ordinary_push="$(op_live "$RESTACK_DOC" restack-push "$CONFLICT_WT" -)" || ordinary_rc=$?
     assert_eq "$run_rc $pinned_rc $ordinary_rc $(jq -r '.refusal.key' <<<"$PINNED_OUT") $(jq -r '.refusal.key' <<<"$ordinary_push")" \

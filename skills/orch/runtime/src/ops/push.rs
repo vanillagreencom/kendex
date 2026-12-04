@@ -854,37 +854,42 @@ fn conflict_validation(
     head: &str,
     required_base: Option<&str>,
 ) -> Result<ConflictValidation> {
-    let Some(run) = files::runs(worktree)?
+    let mut runs = files::runs(worktree)?
         .into_iter()
-        .rfind(|run| run.get("head") == head && !run.get("restack-conflict-base").is_empty())
-    else {
+        .rev()
+        .filter(|run| run.get("head") == head && !run.get("restack-conflict-base").is_empty());
+    let Some(latest) = runs.next() else {
         return Ok(ConflictValidation::Owed);
     };
-    let base = run.get("restack-conflict-base");
-    if required_base.is_some_and(|wanted| wanted != base) {
-        return Ok(ConflictValidation::Unproved);
-    }
-    run.record()?;
-    let stage = run.stage()?;
+    let start = |run: &RunFile| run.get("start").parse::<u64>().unwrap_or(u64::MAX);
+    let latest_start = start(&latest);
+    let run_dir = latest.dir.clone();
+    // Directory order can choose a record only once every run in that
+    // recorded second proves the candidate.
+    let tied = runs.take_while(|run| proof::starts_at_or_after(start(run), latest_start));
     let tree = git(
         worktree,
         "restack-tree",
         &["rev-parse", &format!("{head}^{{tree}}")],
     )
     .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
-    Ok(
-        if stage.outcome == Some(StageOutcome::Pass)
-            && stage.proof.is_some_and(|proof| {
+    for run in std::iter::once(latest).chain(tied) {
+        if required_base.is_some_and(|wanted| wanted != run.get("restack-conflict-base")) {
+            return Ok(ConflictValidation::Unproved);
+        }
+        run.record()?;
+        let stage = run.stage()?;
+        if stage.outcome != Some(StageOutcome::Pass)
+            || !stage.proof.is_some_and(|proof| {
                 proof.tree == tree
                     && !proof.cmd.is_empty()
                     && (proof.mode != ValidateMode::Ci || proof.scoped)
             })
         {
-            ConflictValidation::Passed(run.dir)
-        } else {
-            ConflictValidation::Unproved
-        },
-    )
+            return Ok(ConflictValidation::Unproved);
+        }
+    }
+    Ok(ConflictValidation::Passed(run_dir))
 }
 
 /// Anchor the checkout's current tip to the mapped drop or prior owed head.
