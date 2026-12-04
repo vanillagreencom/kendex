@@ -2500,6 +2500,17 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     assert!(inbox(&root, "KEN-H").is_empty());
 
     fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
+    let before = std::fs::read(fleet.fleet_path()).unwrap();
+    let (key, fields) =
+        refusal(&fleet.op_with(&request, &[cap[0], ("ORCH_DELIVERY", "invalid-route")]));
+    assert_eq!(key, "setting-invalid");
+    assert_eq!(
+        fields,
+        pairs(&[("key", "ORCH_DELIVERY"), ("value", "invalid-route")])
+    );
+    assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before);
+    assert!(inbox(&root, "KEN-H").is_empty());
+
     let out = fleet.op_with(&request, &cap);
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{}", stderr(&out));

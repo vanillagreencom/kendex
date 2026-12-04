@@ -2150,6 +2150,8 @@ pub(super) fn judge(
             return Err(holder_unreadable(&lane.item, "identity", cause));
         }
         if join.as_ref().is_some_and(|join| join.holder == index) {
+            // A shared-path join still requires a valid delivery route.
+            direct(host)?;
             continue;
         }
         let tie = Tie::File(file);
