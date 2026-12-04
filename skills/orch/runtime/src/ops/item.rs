@@ -158,11 +158,17 @@ pub struct AcceptResult {
     pub pending_summary_attachments: Option<Box<PendingAttachments>>,
 }
 
-/// Where a stage's end is read from: the file whose modification time the
-/// acceptance rests on, stat'ed by the runtime at the close.
+/// Evidence for a stage's end: a local artifact's time or the hosted round
+/// accepted through the fleet controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EndSource {
-    pub from_artifact: PathBuf,
+#[serde(untagged, deny_unknown_fields)]
+pub enum EndSource {
+    Artifact {
+        from_artifact: PathBuf,
+    },
+    Hosted {
+        hosted_no_change: super::accept::HostedNoChangeRequest,
+    },
 }
 
 /// Reconcile a round's admitted validation runs against the host, so no
@@ -918,6 +924,13 @@ pub(super) fn accept_result_at(
     read_end: Option<u64>,
     env: &Env,
 ) -> Result<ResultAccepted> {
+    if matches!(r.end, Some(EndSource::Hosted { .. })) {
+        return Err(agent_runtime::Error::refused(
+            "hosted-no-change-effect-required",
+            &[("round", &r.round_id)],
+        )
+        .into());
+    }
     let stages = stages(path, doc)?;
     let index = match &r.run_dir {
         Some(run_dir) => stages
@@ -981,7 +994,10 @@ pub(super) fn accept_result_at(
     }
     let end = match (read_end, &r.end) {
         (Some(end), _) => end,
-        (None, Some(source)) => artifact_mtime(&source.from_artifact)?,
+        (None, Some(EndSource::Artifact { from_artifact })) => artifact_mtime(from_artifact)?,
+        (None, Some(EndSource::Hosted { .. })) => {
+            unreachable!("hosted evidence uses its own transition")
+        }
         (None, None) => env.now_secs,
     };
     let closed = close_stage(path, doc, index, stage, end, r.outcome, env)?;

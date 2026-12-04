@@ -1693,6 +1693,76 @@ pub fn put(
     }
 }
 
+/// The hosted stage owner's observation or conditional close. The caller
+/// supplies only the receipt it inspected. A lost response can be retried.
+pub(crate) fn no_change_round(
+    host: &str,
+    repo: &str,
+    item: &str,
+    worktree: &str,
+    round: &str,
+    expected: Option<&crate::ops::artifact::HostedNoChangeProof>,
+) -> crate::error::Result<crate::ops::accept::HostedNoChangeReport> {
+    use crate::ops::accept::HostedApplied;
+    use crate::protocol::{PROTOCOL, Reply};
+    let action = if expected.is_some() {
+        "close"
+    } else {
+        "inspect"
+    };
+    let bytes = expected.map(serde_json::to_vec).transpose()?;
+    let args = [
+        "no-change-round",
+        action,
+        "--item",
+        item,
+        "--repo",
+        repo,
+        "--worktree",
+        worktree,
+        "--round-id",
+        round,
+    ];
+    let refusal = |key, cause: &str| agent_runtime::Error::refused(key, &[("cause", cause)]);
+    let out = crate::provider::call(host, &args, bytes.as_deref(), READ_BOUND, TAG).map_err(
+        |failure| {
+            let key = if matches!(failure, crate::provider::Failure::Unanswered(_)) {
+                "hosted-no-change-unconfirmed"
+            } else {
+                "hosted-no-change-provider-refused"
+            };
+            refusal(key, &failure.to_string())
+        },
+    )?;
+    if !out.status.success() {
+        let key = if out.status.code().is_none_or(|code| code >= 128) {
+            "hosted-no-change-unconfirmed"
+        } else {
+            "hosted-no-change-provider-refused"
+        };
+        return Err(refusal(key, &status_cause(&out)).into());
+    }
+    let reply: Reply<HostedApplied> = serde_json::from_slice(&out.stdout)
+        .map_err(|error| refusal("hosted-no-change-unconfirmed", &error.to_string()))?;
+    match reply {
+        Reply {
+            protocol,
+            ok: true,
+            result:
+                Some(HostedApplied {
+                    kind: state::Kind::Item,
+                    report,
+                }),
+            refusal: None,
+        } if protocol == PROTOCOL => Ok(report),
+        _ => Err(refusal(
+            "hosted-no-change-unconfirmed",
+            "provider reply did not confirm the round",
+        )
+        .into()),
+    }
+}
+
 /// The ssh client's run of a `pane=verb` provider's prefix, `program` and
 /// `args` as the launch's builder spelled them (`-T`, so no terminal is
 /// asked for): the prefix starts the harness in a session the provider

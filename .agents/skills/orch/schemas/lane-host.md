@@ -81,6 +81,11 @@ The runtime reads a status of `128` or more, or no answer within its bound, as a
 
 Each verb, its arguments, and its answer:
 
+- `no-change-round inspect|close --item ID --repo OWNER/REPO --worktree PATH --round-id ID`.
+  - Both actions check the provider's item and worktree ownership and read the named live implementation stage, bare no-change receipt, checkout HEAD and clean tree. Exit `0` returns an `orch-runtime-v1` reply with `result.report.state` set to `inspected` or `closed`.
+  - `close` reads the inspected `proof` object on stdin. The hosted record owner compares it again in the stage transition. A repeat with the same proof returns the original stage start, end and outcome.
+  - A refusal names its cause. A missing or invalid reply leaves the close unconfirmed. Retry the same round so the owner can read the recorded result.
+  - The proof contains the item, round, branch, commit, stage start, clause and summary. The provider conveys no approval. The fleet controller reads the existing approval and requires the confirmed close for tracker completion.
 - `capabilities`, no arguments.
   - The host kind's capability line on stdout, exit `0`.
   - It reads no host state.
@@ -251,6 +256,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - A Copilot lane on a `pane=verb` host is first sent `C-c` and `/exit` through `send`.
   - A Copilot lane on a `pane=local` host gets them in its window after the close transition, then is asked `stop` and `status`.
 - The account listing asks `accounts`.
+- The fleet controller's approved mirror no-change acceptance asks `no-change-round inspect` when verifying the receipt. It asks `no-change-round close` after confirming the same proof against its fleet decision.
 - The executor of an admitted start that `validate entry --host` sent to the host asks `capabilities` at the start, then `validate`, one call at a time, until the host's run ends.
 
 ## Call bound

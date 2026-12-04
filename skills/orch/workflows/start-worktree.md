@@ -115,12 +115,14 @@ At the standard tier, read the result of a completed small-tier round:
 
    **Linear only**:
 
+   For a hosted mirror with an approved launch checklist, only the fleet controller performs the Linear steps below. It requires its own [hosted acceptance](dev-start.md#hosted-approved-no-change) for this item, round and commit and the summary comment confirmed in that reply. The controller uses its local checkout's `tmp/` for the approval and evidence files. The hosted lane waits for the tracker outcome or refusal and ends there.
+
    1. Read the item's Done-when boxes under [start.md § Approved Triage checklist](start.md#approved-triage-checklist), or with the ordinary `linear.sh issues get [ISSUE_ID]` when it has no approval.
-   2. Write `[WORKTREE_PATH]/tmp/no-change-evidence-[ISSUE_ID].md` with the harness file tool: one `N: [TEXT]` line per box the comparison meets, where `[TEXT]` names the Completion Summary comment and its finding.
+   2. Write `no-change-evidence-[ISSUE_ID].md` in that `tmp/` directory or, for a conventional close, the worktree's `tmp/`. Add one `N: [TEXT]` line per box the comparison meets. Name the Completion Summary comment and its finding in `[TEXT]`.
    3. Complete the item:
 
       ```bash
-      .agents/skills/linear/scripts/linear.sh issues complete [ISSUE_ID] --done-when-met [N,...] --evidence-file [WORKTREE_PATH]/tmp/no-change-evidence-[ISSUE_ID].md
+      .agents/skills/linear/scripts/linear.sh issues complete [ISSUE_ID] --done-when-met [N,...] --evidence-file [EVIDENCE_FILE]
       ```
 
       An item with no Done-when boxes omits both evidence flags. A mirror take-over still passes its approved file so the current checklist remains the acceptance authority.
