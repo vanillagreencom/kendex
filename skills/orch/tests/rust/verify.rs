@@ -5460,48 +5460,95 @@ fn the_timeout_is_judged_on_the_recorded_stamp() {
     assert_eq!(gh.requests(), 1, "{:?}", gh.log());
 }
 
-/// GitHub can publish a no-files review after Copilot's check stood for the
-/// request. The existing run then takes the micro workflow's fallback.
 #[test]
-fn a_finished_existing_run_with_a_no_files_review_records_the_fallback() {
-    let mut gh = Github::review_world();
-    gh.answer(
-        &check_runs(HEAD, 1),
-        check_runs_page(1, vec![copilot_check(31, "in_progress")]),
-    );
-    let running = ok_result(&gh.review(false, &[]));
-    assert_eq!(running["request"]["outcome"], "existing", "{running}");
-    assert_eq!(running["request"]["reason"], "existing-run", "{running}");
+fn a_standing_request_with_a_no_files_review_falls_back_when_work_ends() {
+    // Requests and resends spend a POST. Copilot work can stand for a
+    // request before a POST or when a refused POST reveals a live run.
+    let rows = [
+        ("requested", json!({"outcome": "requested"})),
+        ("resent", json!({"outcome": "requested", "resent": true})),
+        (
+            "existing run",
+            json!({"outcome": "existing", "reason": "existing-run"}),
+        ),
+        (
+            "existing run after a refusal",
+            json!({"outcome": "existing", "reason": "existing-run", "exit": 1}),
+        ),
+    ];
+    for (name, standing) in rows {
+        let mut gh = Github::review_world();
+        let lane = LaneWorld::new(&gh, true);
+        // A review submitted before the active check started leaves that
+        // check in flight.
+        let check = |status| {
+            with(
+                copilot_check(31, status),
+                "started_at",
+                json!("2026-01-29T15:11:00Z"),
+            )
+        };
+        gh.answer(
+            &check_runs(HEAD, 1),
+            check_runs_page(1, vec![check("in_progress")]),
+        );
+        lane.review(&gh, &lane.root, &[]);
+        gh.set_head("request", standing.clone());
 
-    gh.answer(
-        &check_runs(HEAD, 1),
-        check_runs_page(1, vec![copilot_check(31, "completed")]),
-    )
-    .answer(
-        &format!("pr view {PR}"),
-        review_view("", &[(COPILOT, "COMMENTED")], false),
-    )
-    .answer(
-        &reviews_path(),
-        json!([copilot_review(
-            9,
-            "COMMENTED",
-            "Copilot wasn't able to review any files in this pull request.",
-            "2026-01-29T15:10:00Z"
-        )]),
-    );
-    let fallback = ok_result(&gh.review(false, &[]));
-    assert_eq!(fallback["head"], HEAD, "{fallback}");
-    assert_eq!(fallback["request"]["outcome"], "fallback", "{fallback}");
-    assert_eq!(fallback["request"]["cause"], "no-files", "{fallback}");
-    assert_eq!(fallback["request"]["recorded_now"], true, "{fallback}");
-    assert_eq!(gh.head_record()["request"]["cause"], "no-files");
+        gh.answer(
+            &format!("pr view {PR}"),
+            review_view("", &[(COPILOT, "COMMENTED")], false),
+        )
+        .answer(
+            &reviews_path(),
+            json!([copilot_review(
+                9,
+                "COMMENTED",
+                "Copilot wasn't able to review any files in this pull request.",
+                "2026-01-29T15:10:00Z"
+            )]),
+        );
+        let running = lane.review(&gh, &lane.root, &[]);
+        assert_eq!(gh.head_record()["request"], standing, "{name}: {running}");
+        assert_eq!(lane.calls(), 0, "{name}: {running}");
 
-    let again = ok_result(&gh.review(false, &[]));
-    assert_eq!(again["request"]["outcome"], "fallback", "{again}");
-    assert_eq!(again["request"]["cause"], "no-files", "{again}");
-    assert_eq!(again["request"]["recorded_now"], false, "{again}");
-    assert_eq!(gh.requests(), 0, "{:?}", gh.log());
+        gh.answer(
+            &check_runs(HEAD, 1),
+            check_runs_page(1, vec![check("completed")]),
+        );
+        let fallback = lane.review(&gh, &lane.root, &[]);
+        assert_eq!(fallback["head"], HEAD, "{name}: {fallback}");
+        assert_eq!(
+            fallback["request"]["outcome"], "fallback",
+            "{name}: {fallback}"
+        );
+        assert_eq!(
+            fallback["request"]["cause"], "no-files",
+            "{name}: {fallback}"
+        );
+        assert_eq!(
+            fallback["request"]["recorded_now"], true,
+            "{name}: {fallback}"
+        );
+        let owed = lane.head_at_send(0);
+        assert_eq!(
+            owed["request"],
+            json!({"outcome": "fallback", "cause": "no-files"}),
+            "{name}"
+        );
+        assert_eq!(
+            owed["notices"],
+            json!([{"key": "copilot-fallback", "text": fallback_line("no-files"), "to": "KEN-4687", "owner": "owed"}]),
+            "{name}"
+        );
+
+        let again = lane.review(&gh, &lane.root, &[]);
+        assert_eq!(again["request"]["outcome"], "fallback", "{name}: {again}");
+        assert_eq!(again["request"]["cause"], "no-files", "{name}: {again}");
+        assert_eq!(again["request"]["recorded_now"], false, "{name}: {again}");
+        assert_eq!(lane.calls(), 1, "{name}: {again}");
+        assert_eq!(gh.requests(), 0, "{name}: {:?}", gh.log());
+    }
 }
 
 /// A request whose Copilot work ended with no review of the head, its check

@@ -999,10 +999,10 @@ impl Gate<'_> {
 
     /// A standing `requested`, or an `existing-run` that stood for one, read
     /// against GitHub's record of it: Copilot's work in flight, the pending
-    /// request among it, or a Copilot review on the head confirms it. If an
-    /// existing run ended with a no-files review, record that fallback. Work
-    /// that ended with no review of the head, its check completed or
-    /// cancelled or the request removed, confirms nothing. An
+    /// request among it, or a Copilot review on the head confirms it. If the
+    /// latest review says no files and no work is in flight, record that
+    /// fallback. Work that ended with no review of the head, its check
+    /// completed or cancelled or the request removed, confirms nothing. An
     /// `existing-run` keeps any POST already spent. A miss
     /// takes the next available POST or falls back `unconfirmed` after the
     /// resend, so the fallback notice goes out. The request is
@@ -1021,7 +1021,6 @@ impl Gate<'_> {
         let reviews = self.reviews()?.clone();
         let work = self.work()?.is_some();
         if !work
-            && request.stood_for_run()
             && reviews
                 .latest
                 .as_ref()
