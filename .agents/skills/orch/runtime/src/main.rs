@@ -4463,12 +4463,29 @@ fn applied_effect(
     if let Some(reach) = &notice_reach {
         orch_runtime::validate::run::deliver_owed(settings, reach, path, env, locking)?;
     }
-    // A mark the store refused is in the reply and fails nothing.
-    let notices_unmarked =
-        effects::send_owed_notices(path, request, settings, env, locking, &SystemClock)?;
+    // A transfer's fresh admission is inside persist. Its refusal must
+    // precede notice delivery as well as new transfer effects.
+    let notices_unmarked = if matches!(request, Request::RequestTransfer(_)) {
+        None
+    } else {
+        Some(effects::send_owed_notices(
+            path,
+            request,
+            settings,
+            env,
+            locking,
+            &SystemClock,
+        )?)
+    };
     let applied = persist(path, request, env, locking, settings)?;
     let persisted = effects::persisted_intent(&applied.report).map(str::to_owned);
     let effected = || -> Result<OpAnswer> {
+        let notices_unmarked = match notices_unmarked {
+            Some(notices) => notices,
+            None => {
+                effects::send_owed_notices(path, request, settings, env, locking, &SystemClock)?
+            }
+        };
         if let Some(held) = &held_brief {
             held.write()?;
         }

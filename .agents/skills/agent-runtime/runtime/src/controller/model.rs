@@ -36,7 +36,7 @@ impl Place {
 
 /// A check as its reader saw it: the outcome `switched` or `unavailable`,
 /// with why, the model the launch named and the one read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Check {
     pub session: String,
     pub outcome: String,
@@ -108,6 +108,17 @@ fn stands(current: &Value, session: &str, identity: &Value, outcome: &str) -> bo
         Some("unavailable") => outcome == "unavailable",
         _ => false,
     }
+}
+
+pub fn controller_check_stands(record: &Value, check: &Check) -> bool {
+    record.get("model_check").is_some_and(|current| {
+        stands(
+            current,
+            &check.session,
+            &launch_of(&Place::Controller, record),
+            &check.outcome,
+        )
+    })
 }
 
 fn written(check: &Check, identity: &Value, at: &str) -> Value {

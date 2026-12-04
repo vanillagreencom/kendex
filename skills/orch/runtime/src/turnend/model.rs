@@ -695,6 +695,14 @@ impl Switch<'_> {
             launched: launched.to_owned(),
             observed: self.observed.to_owned(),
         };
+        if let Seat::Controller(predecessor) = &seat
+            && cause.is_none()
+        {
+            if rule::controller_check_stands(&entry, &check) {
+                return Ok(());
+            }
+            return self.recover(turn, payload, predecessor, &check);
+        }
         let env = match Env::system() {
             Ok(env) => env,
             Err(e) => return self.unavailable(turn, "record-unwritten", &e.to_string()),
@@ -733,7 +741,7 @@ impl Switch<'_> {
             return Err(handed(turn, &Said::ModelUnavailable(cause), ""));
         }
         match seat {
-            Seat::Controller(predecessor) => self.recover(turn, payload, predecessor, &check, &env),
+            Seat::Controller(_) => unreachable!("a controller switch reserves its own transfer"),
             Seat::Lane(_) => match hosting {
                 Some(hosting) => self.recover_item(turn, lane, payload, hosting, &check, &env),
                 None => self.recover_lane(turn, lane, payload, &record, &check, &env),
@@ -985,22 +993,11 @@ impl Switch<'_> {
         payload: &Payload,
         predecessor: &str,
         check: &Check,
-        env: &Env,
     ) -> Flow {
         let fleet = self.fleet();
         let answer = match successor::recovery(&self.settings, &fleet, predecessor) {
             Ok(answer) => answer,
             Err(e) => return self.unavailable(turn, "recovery-unstarted", &e.to_string()),
-        };
-        let started = controller::rewrite(&fleet, Locking::FLOCK, |doc| {
-            rule::start_model_recovery(&fleet, doc, &Place::Controller, self.session)
-        });
-        if let Err(e) = started {
-            return self.unavailable(turn, "recovery-unstarted", &e.to_string());
-        }
-        let Some(snapshot) = answer["successor"]["handoff"].as_str() else {
-            let cause = "the successor names no handoff";
-            return self.unavailable(turn, "recovery-unstarted", cause);
         };
         let roster = agents::claude_roster(payload, &turn.deadline);
         let text = format!(
@@ -1014,19 +1011,14 @@ impl Switch<'_> {
         let Ok(body) = Scratch::create(dir, "model-handoff", &text) else {
             return self.unavailable(turn, "handoff-unwritten", "");
         };
-        let snapshot = self.root.join(snapshot);
-        let written =
-            successor::write_handoff(&self.settings, &fleet, &body.0, &snapshot, true, env);
-        drop(body);
-        if let Err(e) = written {
-            return self.unavailable(turn, "handoff-unwritten", &e.to_string());
-        }
+        let mut recovery = answer["recovery"].clone();
+        recovery["prepared"] = json!({"check": check, "handoff_body": body.0});
         let request = json!({
             "op": "request-transfer",
             "cause": "live",
             "successor": answer["successor"],
             "expected": answer["expected"],
-            "recovery": answer["recovery"],
+            "recovery": recovery,
         });
         let Ok(request) = Scratch::create(dir, "model-recovery", &request.to_string()) else {
             return self.unavailable(turn, "recovery-unstarted", "");

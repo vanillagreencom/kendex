@@ -638,6 +638,11 @@ pub enum Obligation {
     TmuxTransfer {
         progress: TmuxTransfer,
     },
+    HerdrTransfer {
+        progress: TmuxTransfer,
+        predecessor: Option<crate::host::HerdrController>,
+        successor_core: Option<crate::host::HerdrCore>,
+    },
     /// A process identity (pid and start) the record names or the effect
     /// read.
     Process(Identity),
@@ -825,7 +830,24 @@ impl ObligationRecord {
     pub fn tmux_transfer(&self) -> Option<&TmuxTransfer> {
         self.standing_obligations()
             .find_map(|obligation| match obligation {
-                Obligation::TmuxTransfer { progress } => Some(progress),
+                Obligation::TmuxTransfer { progress }
+                | Obligation::HerdrTransfer { progress, .. } => Some(progress),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn herdr_transfer_predecessor(&self) -> Option<&crate::host::HerdrController> {
+        self.standing_obligations()
+            .find_map(|obligation| match obligation {
+                Obligation::HerdrTransfer { predecessor, .. } => predecessor.as_ref(),
+                _ => None,
+            })
+    }
+
+    fn transfer_core(&self) -> Option<&crate::host::HerdrCore> {
+        self.standing_obligations()
+            .find_map(|obligation| match obligation {
+                Obligation::HerdrTransfer { successor_core, .. } => successor_core.as_ref(),
                 _ => None,
             })
     }
@@ -916,6 +938,7 @@ impl ObligationRecord {
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::PaneUnaddressed { .. } => true,
                 Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -1026,6 +1049,23 @@ pub struct Intent {
 }
 
 impl Intent {
+    pub(crate) fn transfer_core(&self) -> Option<&crate::host::HerdrCore> {
+        self.obligations.as_ref()?.transfer_core()
+    }
+
+    pub(crate) fn transfer_launch_host(&self) -> Option<crate::settings::LaunchHost> {
+        use crate::settings::LaunchHost;
+        if self.op != EffectOp::RequestTransfer {
+            return None;
+        }
+        self.obligations.as_ref()?.tmux_transfer()?;
+        Some(if self.transfer_core().is_some() {
+            LaunchHost::Herdr
+        } else {
+            LaunchHost::Tmux
+        })
+    }
+
     pub fn transfer_socket(&self) -> Option<&std::path::Path> {
         if self.op != EffectOp::RequestTransfer {
             return None;

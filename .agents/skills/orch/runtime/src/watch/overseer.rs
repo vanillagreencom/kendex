@@ -2468,19 +2468,25 @@ fn transfer(
         OverseerCase::Walled | OverseerCase::Reserve => "overseer-walled",
     };
     let prefix = case_prefix(case);
-    let (cause, exclude_account, successor) = match case {
+    let (cause, exclude_account, successor, auth_notice) = match case {
         OverseerCase::Dead => {
             let Some(successor) = dead_recovery(record, key, pass, out) else {
                 return;
             };
-            (TransferCause::Dead, None, successor)
+            (TransferCause::Dead, None, successor, None)
         }
         OverseerCase::Walled | OverseerCase::Reserve => {
-            let Some(successor) = walled_recovery(record, case, verdict, key, own, pass, out)
+            let Some((successor, auth_notice)) =
+                walled_recovery(record, case, verdict, key, own, pass, out)
             else {
                 return;
             };
-            (TransferCause::Walled, record.account.clone(), successor)
+            (
+                TransferCause::Walled,
+                record.account.clone(),
+                successor,
+                auth_notice,
+            )
         }
     };
     let death = match case {
@@ -2500,12 +2506,16 @@ fn transfer(
         recovery: None,
         death,
     };
-    request(row, key, prefix, asked, pass, out);
+    if request(row, key, prefix, asked, pass, out).is_some()
+        && let Some(text) = auth_notice
+    {
+        notice(record, key, AUTH_STATE, &text, pass, out);
+    }
 }
 
 /// A walled or reserve case's successor from the walk that leaves its
 /// spent account, or `None` where this pass asks nothing, its row and
-/// notices written.
+/// notices written. The account-move notice follows a reserved transfer.
 fn walled_recovery(
     record: &Record,
     case: OverseerCase,
@@ -2514,7 +2524,7 @@ fn walled_recovery(
     own: OwnRoom,
     pass: &Pass,
     out: &mut Produced,
-) -> Option<Pending> {
+) -> Option<(Pending, Option<String>)> {
     let (row, prefix) = ("overseer-walled", case_prefix(case));
     let caller = Caller::of(record);
     let found = match record
@@ -2533,6 +2543,7 @@ fn walled_recovery(
         Found::None(cause) => (None, Some(cause), None),
         Found::Unread(line) => (None, None, Some(line)),
     };
+    let mut auth_notice = None;
     if let (OverseerCase::Walled, Verdict::Walled { kind, text, .. }) = (case, verdict) {
         let ground = stop::Ground {
             own_room: false,
@@ -2549,12 +2560,11 @@ fn walled_recovery(
                     .as_ref()
                     .and_then(|pending| pending.account.as_deref())
                     .unwrap_or("unrecorded");
-                let text = format!(
+                auth_notice = Some(format!(
                     "overseer-auth-wall: the overseer in pane {} can no longer sign in on account {account} ({}). The watch moves it to account {to}. Sign in again on {account}; the remedy is under overseer-walled in the orch skill's references/overseer-session-events.md.\n",
                     record.predecessor_name(),
                     text.lines().next().unwrap_or_default().trim(),
-                );
-                notice(record, key, AUTH_STATE, &text, pass, out);
+                ));
             }
             // Waiting for the reset is no step of its own: the pending case
             // is walked on each pass and resumed once its account reads
@@ -2583,7 +2593,7 @@ fn walled_recovery(
     if successor.is_none() {
         out.changes.push(set(row, key, format!("{prefix}reported")));
     }
-    successor
+    successor.map(|pending| (pending, auth_notice))
 }
 
 /// A dead controller's successor ([`dead_successor`]), or `None` where
