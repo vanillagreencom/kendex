@@ -71,6 +71,13 @@ directives() { # ROOT — every directive's key and text; none before the first 
 }
 answers() { jq -r 'select(.kind == "answer") | [.re, .by, .sender, .delivery_id, .text] | join(" ")' "$(sk_box "$1")/to-lane.jsonl"; }
 posts() { sk_state ".messages.${1}[] | select(.user == \"UBOT\") | [(.thread_ts // \"top\"), .text] | join(\" | \")"; }
+calls_of() { sk_state "[.calls[] | select(. == \"$1\")] | length"; } # METHOD
+
+confirm_ask_issue() { # ROOT ASK URL
+  jq -cn --arg ask "$2" --arg url "$3" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{id: ($ask + "-projection"), re: $ask, kind: "owner-projection", at: $at, text: "",
+      projection: {binding: {url: $url}}}' >>"$(sk_box "$1")/to-overseer.jsonl"
+}
 
 # Older roots have a working writer without the installed compactor's
 # presentation capability. Keep their send, resolve and replay paths real.
@@ -105,7 +112,9 @@ sk_poll "$ROOT"
 assert_eq "$(directives "$ROOT" | wc -l | tr -d ' ')" "1" "a second poll delivers nothing twice"
 
 # --- an ask: every reply answers, until the asker closes ---------------------
-sk_lm "$ROOT" ask --item overseer --to owner --file "$(sk_text q 'Cut the scanner?')" --options cut,keep --recommend cut --effect none --wait 30 >"$SK_TMP/ask.out"
+DIRECTIVE="$(jq -r --arg delivery "C001:$TS1" 'select(.delivery_id == $delivery) | .id' "$(sk_box "$ROOT")/to-lane.jsonl")"
+sk_lm "$ROOT" ask --item overseer --to owner --ref "$DIRECTIVE" --file "$(sk_text q 'Cut the scanner?')" \
+  --options cut,keep --recommend cut --effect none --wait 30 >"$SK_TMP/ask.out" || exit 1
 ASK="$(sed 's/^id=//' "$SK_TMP/ask.out")"
 sk_poll "$ROOT"
 ASK_TS="$(sk_state '.messages.C001[] | select(.text | startswith("<@U001> <@U002> Question")) | .ts')"
@@ -139,13 +148,20 @@ sk_poll "$ROOT"
 sk_poll "$ROOT"
 assert_eq "$(sk_state '[.messages.C001[] | select(.text == "What did you decide or do?") | .thread_ts] | join(" ")')" \
   "$ASK_TS" "a clarification notice reaches the original ask thread once"
-jq -cn --arg ask "$ASK" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  '{id: ($ask + "-projection"), re: $ask, kind: "owner-projection", at: $at, text: "",
-   projection: {binding: {url: "https://linear.app/fixture/issue/BRAD-1"}}}' >>"$(sk_box "$ROOT")/to-overseer.jsonl"
+ISSUE_URL=https://linear.app/fixture/issue/BRAD-1
+ASK_BODY="$(sk_state ".messages.C001[] | select(.ts == \"$ASK_TS\") | .text")"
+ASK_QUESTION='Cut the scanner?'
+assert_has "$ASK_BODY" "[Referenced conversation](https://workspace.slack.com/archives/C001/p${TS1/./})" "the original ask links its referenced Slack conversation"
+CONFIRMED_BODY="${ASK_BODY/"$ASK_QUESTION"/$ASK_QUESTION
+
+[Ask issue]($ISSUE_URL)}"
+confirm_ask_issue "$ROOT" "$ASK" "$ISSUE_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
 sk_poll "$ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.C001[] | select(.ts == \"$ASK_TS\") | [.body_arg, .text] | join(\"|\")")" \
+  "0|1|0|markdown_text|$CONFIRMED_BODY" "an issue confirmed after posting edits the original ask with one link and sends no reply"
 sk_poll "$ROOT"
-assert_eq "$(sk_state '[.messages.C001[] | select(.text | contains("https://linear.app/fixture/issue/BRAD-1")) | .thread_ts] | join(" ")')" \
-  "$ASK_TS" "an issue confirmed after posting adds one link to the original thread"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)" "0|1|0" "restart neither edits the ask again nor sends a link reply"
 assert_eq "$(answers "$ROOT" | wc -l | tr -d ' ')" "2" "a replay lands no extra answer"
 sk_lm "$ROOT" resolve --item overseer --id "$ASK" >/dev/null
 assert_eq "$(sk_lm "$ROOT" pending --item overseer --to owner)" "" "explicit resolve drops the answered ask"
@@ -153,6 +169,67 @@ sk_poll "$ROOT"
 assert_eq "$(jq -c '.open_asks' "$ROOT/tmp/slack/status.json")" "[]" "explicit close leaves no open ask in relay status"
 sk_poll "$ROOT"
 assert_eq "$(jq -s --arg id "$ASK" '[.[] | select(.t == "resolved" and .id == $id)] | length' "$(sk_journal "$ROOT")")" "1" "restart consumes the close once"
+
+# --- a refused edit leaves one link reply and the Slack cause -----------------
+sk_lm "$ROOT" ask --item overseer --to owner --reserved --file "$(sk_text issue-refused 'Hold the scanner?')" --options hold,cut >"$SK_TMP/issue-refused.out" || exit 1
+REFUSED_ASK="$(sed 's/^id=//' "$SK_TMP/issue-refused.out")"
+sk_poll "$ROOT"
+REFUSED_TS="$(sk_state '.messages.C001[] | select(.text | contains("Hold the scanner?")) | .ts')"
+REFUSED_URL=https://linear.app/fixture/issue/BRAD-2
+sk_ctl /_test/fault "{\"method\":\"chat.update\",\"ts\":\"$REFUSED_TS\",\"error\":\"cant_update_message\"}" >/dev/null || exit 1
+confirm_ask_issue "$ROOT" "$REFUSED_ASK" "$REFUSED_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ROOT"
+assert_eq "$RC" "0" "a refused edit can fall back during the same poll"
+sk_poll "$ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.C001[] | select(.text | contains(\"$REFUSED_URL\")) | [.thread_ts, .text] | join(\"|\")")" \
+  "0|1|1|$REFUSED_TS|[Ask issue]($REFUSED_URL)" "a refused edit leaves exactly one link reply across restart"
+assert_eq "$(jq -r --arg id "$REFUSED_ASK:issue" 'select(.t == "out" and .id == $id and .state == "retry") | [.reason, .error] | join("|")' "$(sk_journal "$ROOT")")" \
+  "slack-api-failed|cant_update_message" "the relay journals Slack's edit refusal before sending the link reply"
+sk_lm "$ROOT" resolve --item overseer --id "$REFUSED_ASK" >/dev/null || exit 1
+
+# --- a delegated replacement keeps the issue link on its own Slack message ----
+declare_issue_presentation() { # ID QUESTION [PREDECESSOR]
+  jq -cn --arg root "$ROOT" --arg id "$1" --arg text "$2" --arg ref "${3:-}" \
+    '{route:{destination:"local", root:$root, ask:$id},
+      question:{id:$id, from:"overseer", text:$text}} + (if $ref == "" then {} else {ref:$ref} end)' >"$SK_TMP/issue-presentation" &&
+    sk_lm "$ROOT" present --item overseer --id "$1" --presenter "$1" --file "$SK_TMP/issue-presentation" >/dev/null
+}
+confirm_delegated_issue() { # PRESENTER EVENT_NUMBER URL
+  jq -cn --arg event "$(printf '%064d' "$2")" --arg text "[Ask issue]($3)" \
+    '{event:{id:$event,kind:"issue",text:$text}}' >"$SK_TMP/delegated-issue" &&
+    sk_lm "$ROOT" present --item overseer --id "$1" --presenter "$1" --file "$SK_TMP/delegated-issue" >/dev/null
+}
+DELEGATED="jarvis-$(printf '%064d' 1)"
+REPLACEMENT="jarvis-$(printf '%064d' 2)"
+declare_issue_presentation "$DELEGATED" 'First delegated question?' || exit 1
+sk_poll "$ROOT"
+DELEGATED_TS="$(sk_state '.messages.C001[] | select(.text | contains("First delegated question?")) | .ts')"
+declare_issue_presentation "$REPLACEMENT" 'Revised delegated question?' "$DELEGATED" || exit 1
+sk_poll "$ROOT"
+REPLACEMENT_TS="$(sk_state ".messages.C001[] | select(.thread_ts == \"$DELEGATED_TS\" and (.text | contains(\"Revised delegated question?\"))) | .ts")"
+[ -n "$REPLACEMENT_TS" ] || { bad "the replacement lands under its predecessor"; exit 1; }
+DELEGATED_URL=https://linear.app/fixture/issue/BRAD-3
+confirm_delegated_issue "$REPLACEMENT" 3 "$DELEGATED_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.C001[] | select(.text | contains(\"$DELEGATED_URL\")) | [.ts, .text] | join(\"|\")")" \
+  "0|1|0|$REPLACEMENT_TS|<@U001> <@U002> Question from overseer:
+
+Revised delegated question?
+
+[Ask issue]($DELEGATED_URL)" "a delegated issue link edits the replacement message in place"
+
+# The fake applies the edit and cuts the response before the relay can confirm it.
+REBOUND_URL=https://linear.app/fixture/issue/BRAD-4
+sk_ctl /_test/fault "{\"method\":\"chat.update\",\"ts\":\"$REPLACEMENT_TS\",\"cut\":\"length\"}" >/dev/null || exit 1
+confirm_delegated_issue "$REPLACEMENT" 4 "$REBOUND_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ROOT"
+assert_eq "$RC|${ERR1%%=*}" "0|slack: slack-response-lost" "the relay recognizes an edit whose response was lost"
+sk_poll "$ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.C001[] | select(.text | contains(\"$REBOUND_URL\")) | .ts")|$(asks C001 "$DELEGATED_URL")" \
+  "0|1|0|$REPLACEMENT_TS|0" "restart neither repeats an uncertain edit nor replies with a duplicate issue link"
 
 # --- a chat answer and a deadline default appear in the thread ------------------
 sk_lm "$ROOT" ask --item overseer --to owner --file "$(sk_text q2 'Merge now?')" --options yes,no --recommend no --effect none >"$SK_TMP/ask2.out"
@@ -461,7 +538,6 @@ assert_eq "$RC=$(jq -r "select(.t == \"out\" and .id == \"$LONG_FILE_ID\" and .s
   "0=file=$((UPLOADS + 1))" "a notice past the cap beside a report uploads with it as the comment, the cap being markdown_text's alone"
 
 # --- a 429 ends a catch-up read unretried; a post's 429 is honoured by Retry-After ----------
-calls_of() { sk_state "[.calls[] | select(. == \"$1\")] | length"; } # METHOD
 delivered() { jq -s --arg d "$2" '[.[] | select(.delivery_id == $d)] | length' "$(sk_box "$1")/to-lane.jsonl"; } # ROOT ID
 sk_ctl /_test/calls-reset >/dev/null
 sk_ctl /_test/fault '{"method": "conversations.history", "status": 429, "retry_after": 0, "times": 1}' >/dev/null
