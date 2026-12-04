@@ -1600,7 +1600,7 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         &audits,
         &mut read.inventory,
         &mut read.closed,
-        Some((tick.baseline, &mut read.produced)),
+        (tick.baseline, &mut read.produced),
     )?;
     ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github = Some(read.inventory);
     Ok(read.produced)
@@ -2214,33 +2214,6 @@ pub(super) fn has_post_merge_box(body: &str) -> bool {
     body.contains(POST_MERGE)
 }
 
-/// The report reads the same candidates without a watch event or change sink.
-#[derive(Default)]
-pub(super) struct VerificationRead {
-    pub items: Vec<IssueItem>,
-    pub unread: BTreeMap<String, String>,
-    pub refused: BTreeMap<String, Error>,
-}
-
-pub(super) fn report_verifying(
-    gh: &Gh,
-    repos: &[String],
-    closed: &mut ClosedPulls,
-) -> VerificationRead {
-    let mut inventory = Inventory::default();
-    let mut read = VerificationRead::default();
-    for repo in repos {
-        match issue_items(gh, std::slice::from_ref(repo), &mut inventory, closed, None) {
-            Ok(unread) => read.unread.extend(unread),
-            Err(error) => {
-                read.refused.insert(repo.clone(), error);
-            }
-        }
-    }
-    read.items = inventory.verifying;
-    read
-}
-
 /// Baseline row kind of each GitHub item an outside author wrote, reported
 /// once while it stays open ([`issue_items`]).
 pub const UNJUDGED_ROW: &str = "verifying-unjudged";
@@ -2261,11 +2234,10 @@ fn issue_items(
     repos: &[String],
     inventory: &mut Inventory,
     closed: &mut ClosedPulls,
-    mut watch: Option<(&Baseline, &mut Produced)>,
-) -> Result<BTreeMap<String, String>> {
+    (baseline, produced): (&Baseline, &mut Produced),
+) -> Result<()> {
     let mut verdicts = BTreeMap::new();
     let mut unjudged = BTreeSet::new();
-    let mut unread = BTreeMap::new();
     for repo in repos {
         let path = format!("repos/{repo}/issues?state=open");
         let Some(issues) = gh.list::<IssueText>("verifying-issues", &path)? else {
@@ -2304,15 +2276,12 @@ fn issue_items(
             .collect();
         let mut landed =
             indexed_landings(gh, std::slice::from_ref(repo), &candidates, closed, false)?;
-        if let Some((_, produced)) = watch.as_mut() {
-            landed.note_failures(produced);
-        }
+        landed.note_failures(produced);
         for (key, fleet, issue) in open {
             let id = format!("{repo}#{}", issue.number);
             let cause = landed.unread.remove(&key);
-            if fleet && let Some(cause) = &cause {
+            if fleet && cause.is_some() {
                 inventory.merge_unread.insert(id.clone());
-                unread.insert(id.clone(), cause.clone());
             }
             let (Some(merged), Nullable::Present(description)) =
                 (landed.hits.remove(&key), issue.body)
@@ -2324,9 +2293,7 @@ fn issue_items(
                 continue;
             };
             if !fleet {
-                if let Some((baseline, produced)) = watch.as_mut()
-                    && baseline.get(UNJUDGED_ROW, &id).is_none()
-                {
+                if baseline.get(UNJUDGED_ROW, &id).is_none() {
                     produced
                         .events
                         .push(Event::VerifyingUnjudged { id: id.clone() });
@@ -2354,17 +2321,15 @@ fn issue_items(
             });
         }
     }
-    if let Some((baseline, produced)) = watch {
-        for identity in baseline.identities(UNJUDGED_ROW) {
-            if !unjudged.contains(&identity) {
-                produced.changes.push(Change::Clear {
-                    kind: UNJUDGED_ROW.to_owned(),
-                    identity,
-                });
-            }
+    for identity in baseline.identities(UNJUDGED_ROW) {
+        if !unjudged.contains(&identity) {
+            produced.changes.push(Change::Clear {
+                kind: UNJUDGED_ROW.to_owned(),
+                identity,
+            });
         }
     }
-    Ok(unread)
+    Ok(())
 }
 
 /// The search endpoint read whole: the first page judged against the
@@ -2521,71 +2486,6 @@ pub(super) fn report_merges(
     }
     rows.sort_by_key(|row| row.at);
     Ok(rows)
-}
-
-/// Each unrecorded item's own open or merged pull requests as `<repo>#<n>`
-/// keys, in repository order then number order. The open list also finds
-/// pull requests that name the item outside its head branch. The branch
-/// read finds open and merged pull requests together, without a time floor.
-/// An open list failure affects every item. A branch failure affects its item.
-pub(super) fn report_pulls(
-    gh: &Gh,
-    repos: &[String],
-    lanes: &[Lane],
-    items: &BTreeMap<&str, &Lane>,
-) -> Result<BTreeMap<String, Result<Vec<String>>>> {
-    let mut own: BTreeMap<_, _> = items
-        .keys()
-        .map(|&item| (item.to_owned(), Ok(Vec::new())))
-        .collect();
-    for repo in repos {
-        let owner = repo.split('/').next().unwrap_or(repo);
-        let path = format!("repos/{repo}/pulls?state=open");
-        let Some(pulls) = gh.list::<Pull>("report-open", &path)? else {
-            return Err(refused(
-                "github-read-failed",
-                &[("read", "report-open"), ("path", &path)],
-            ));
-        };
-        let mut numbers: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
-        for lane in lanes
-            .iter()
-            .filter(|lane| items.contains_key(lane.item.as_str()))
-        {
-            let pr = recorded(lane)
-                .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
-                .map(|(_, number)| number);
-            for pull in &pulls {
-                if lane_own(pull, &lane.item, owner, pr) {
-                    numbers.entry(&lane.item).or_default().insert(pull.number);
-                }
-            }
-        }
-        for (item, result) in &mut own {
-            let Ok(keys) = result else { continue };
-            let lane = items[item.as_str()];
-            if !report_lane_in_repo(lane, recorded(lane).as_ref(), repo) {
-                continue;
-            }
-            let pulls = match branch_pulls(gh, repo, item, "all", "report-head") {
-                Ok(pulls) => pulls,
-                Err(cause) => {
-                    *result = Err(cause);
-                    continue;
-                }
-            };
-            let mut numbers = numbers.remove(item.as_str()).unwrap_or_default();
-            for pull in pulls {
-                if (pull.state == "open" || merged_at(&pull, None).is_some())
-                    && lane_own(&pull, item, owner, None)
-                {
-                    numbers.insert(pull.number);
-                }
-            }
-            keys.extend(numbers.into_iter().map(|number| format!("{repo}#{number}")));
-        }
-    }
-    Ok(own)
 }
 
 /// Whether `workflow` is absent from `repo`, proved by a complete,

@@ -163,7 +163,7 @@ Write times in the person's time zone with am or pm. Do not use a `Z` stamp.
 - Report changed rules, guidance or directives after their commit is pushed.
 - Name each changed file once as `repo/folder/file.md`, linked to `https://github.com/OWNER/REPO/blob/COMMIT/path#heading` at the pushed commit.
 - Write a Slack file comment in standard Markdown, as for a message. The slack package converts it to Slack mrkdwn when it posts the file.
-- Write the report summary's file comment in mrkdwn under the [Summary template](reports.md#summary-template).
+- Send a report's Markdown attachment with one plain sentence under [Reports](reports.md#reports).
 - Check the report summary's format yourself; `orch-runtime report write` does not check it.
 
 ## Slack messages

@@ -878,23 +878,17 @@ For the overseer, the watch tells the owner on its next pass, once per unread st
 
 `EVENT report-due reason=[minutes|issues] since=[UTC] [landed=[N]]`: the status report is due. While the same due stands with no report sent, the watch prints the line again each `ORCH_REPORT_EVERY_MINUTES`; with `ORCH_REPORT_EVERY_MINUTES=0`, once.
 
-1. Read `repos` from `oversee-watch.flags` beside `[OVERSEE_STATE]`. Run `.agents/skills/orch/scripts/orch-runtime report render --state [OVERSEE_STATE] --repo [REPO]` with one `--repo` per recorded value, in order.
-   - It reads the `ORCH_CONNECTED_REPOS` repositories after them.
-   - The rendered body is the report's whole read of the fleet.
-   - Read a record from its home by item only where a row needs explaining, and print no state file.
-2. Write the work's outcomes to `[PATH]` with the communication skill's [summary template](../../communication/references/reports.md#summary-template).
-   - For a Linear team, include the [Triage Blocked line](heartbeat-audit.md#progress-report).
-3. Run `.agents/skills/orch/scripts/orch-runtime report write --state [OVERSEE_STATE] --repo [REPO] --summary-file [PATH]` with the same values.
-4. Give the chat the summary in `[PATH]`.
-   - Never paste the reply's `result.body` into the chat: the rendered body stays in the report file at `result.path`, which the owner's notice attaches.
-   - `write` sends the summary to the owner as the report's notice: never send it as a separate notice.
+1. Read `repos` from `oversee-watch.flags` beside `[OVERSEE_STATE]`. Gather the evidence and write the Markdown summary under [Status report](communication-modes.md#status-report). For a Linear team, include material [Triage delays](heartbeat-audit.md#progress-report).
+2. Run `.agents/skills/orch/scripts/orch-runtime report write --state [OVERSEE_STATE] --repo [REPO] --summary-file [PATH]` with one `--repo` per recorded value, in order.
+3. Share the saved report file at `result.path` in chat with one plain sentence. The writer's owner notice attaches that same file with one plain sentence as its caption.
 
-During `ORCH_REPORT_QUIET_HOURS`, in `ORCH_OWNER_TIME_ZONE`, `write` writes the file and sends no notice. The first due report after the window is the morning brief. Its summary covers the work since the last report sent to the owner, including overnight merges. Decisions needed and critical notices go out at any hour.
+During `ORCH_REPORT_QUIET_HOURS`, in `ORCH_OWNER_TIME_ZONE`, `write` writes the file and sends no notice. The first due report after the window is the morning brief. Its summary covers the work since the [owner cutoff](communication-modes.md#status-report), including overnight merges. Decisions needed and critical notices go out at any hour.
 
 A refused `write`:
 
 - A failed notice send: fix the cause. Then run the same `write` with the same summary within the same UTC minute, which sends the notice once ([communication-modes.md § Status report](communication-modes.md#status-report)).
-- `report-unjudged cause=report-exists`: past that minute, or with another summary. Send the notice by hand: `lane-mail notice --item overseer --to owner --attach [FILE] --file [SUMMARY_PATH]`, with `[FILE]` the report's path.
+- `report-unjudged cause=report-exists`: check whether the owner already received the file. For an undelivered report, open the file and confirm it contains the full Markdown report in the current format and that its information is still current. Outside quiet hours, send it with `lane-mail notice --item overseer --to owner --attach [FILE] --file [CAPTION_PATH]`. Put one plain sentence identifying the report by its date and time in `[CAPTION_PATH]`. For an older format or stale information, prepare a fresh summary and write a new report in the next UTC minute.
+- `report-unjudged cause=legacy-report-attempt`: the prior writer prepared this attempt before the report format changed. Write a fresh report in the next UTC minute.
 - `report-unjudged cause=summary-stale ask=[ID]`: the summary cites a closed owner ask. Summarize again against `lane-mail pending --item overseer --to owner`, and run the same `write`.
 - Any other refusal names its cause on its first stderr line. Fix it and run the report again. Where it stands, tell the owner the report is blocked and why.
 
@@ -906,7 +900,7 @@ Before judging launch holds, run [§ Reconcile answered owner asks](#reconcile-a
 
 1. The open pull request lines carry no arm or queue state.
    - Each line gives `idle=` in seconds since GitHub's `updated_at`, and `lane=` and `item=` from the last matching fleet record. `lane=none` means no match. `unread` and `ambiguous` require a fresh reading before judging ownership or age.
-   - `open-pr-idle [OWNER/REPO]#[N] idle=[SECONDS]s lane=[STATUS] item=[ITEM|-] [cause=lane-ended]` names a pull request with at least 12 hours since its last update and no active owning lane. `cause=lane-ended` preserves the running record's status while showing its session ended. Blocked in the report cites the heartbeat that read it.
+   - `open-pr-idle [OWNER/REPO]#[N] idle=[SECONDS]s lane=[STATUS] item=[ITEM|-] [cause=lane-ended]` names a pull request with at least 12 hours since its last update and no active owning lane. `cause=lane-ended` preserves the running record's status while showing its session ended.
    - For each `open-pr-idle` line, re-read the pull request's open, ready, arm and queue state and the owning lane's current session and holds in this pass. Resolve `lane=ambiguous` before changing any lane. Leave an active running or preparing lane to its owner. For an armed or queued pull request, judge the existing merge attempt through § `pr-watch` and record what holds it. Follow [oversee-lanes.md § Parking a merge wait](oversee-lanes.md#parking-a-merge-wait) for a dependency park, `bot-fix` for security updates and § `pr-watch` for consumer refresh.
    - For a pull request still idle and without a worker or an active hold, relaunch an owned lane through [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch), cut the remaining scope or close the pull request if the item permits it, or send one owner ask naming the blocker and the decision needed. Reuse an open ask. Record the action and cause for the status report.
    - `open-prs empty` records an empty list. `open-prs unread` means the repository's list could not be read. `watch-repo-recovered repo=[OWNER/REPO] source=origin` on startup stderr and the first heartbeat records recovery from an omitted repository.
@@ -994,7 +988,7 @@ A fix, take-over or closure follows only the owner's answer to its one ask, neve
    - Send one ask under [communication-modes.md § Owner asks](communication-modes.md#owner-asks) with its recommended option.
    - For an issue covered by Linear sync, wait for the verified mirror and its bound Triage analysis before sending this ask. The Triage handler resumes it when the mirror appears.
    - Its file names the contribution, the pull request head, the findings, the recommendation's reason, and every changed path an agent loads or a lane executes (`AGENTS.md`, `.agents/`, `hooks/`, `kendex*.toml`, `build.rs`, `.github/workflows/`).
-   - The report's Waiting on you section, the relay and a successor read `lane-mail pending --item overseer --to owner`.
+   - Report preparation, the relay and a successor read `lane-mail pending --item overseer --to owner`.
    - Record the ask and head in the fleet log.
 
    A pull request's ask offers four options and an issue's two, since merge-as-is and request-changes act only on a pull request. A pull request in any watched repository but the first gets only request-changes and close, both run with `--repo [REPO]`; every other option runs from the first repository's checkout:

@@ -127,25 +127,25 @@ A session that starts with no item to work, no handoff file, no owner note and n
 
 ## Status report
 
-1. Apply [§ Handoff](#handoff)'s hold check and count the items whose hold dropped as ready. Then apply [oversee.md § 2](../workflows/oversee.md#2-select-work).
-2. Read the report the runtime renders: `.agents/skills/orch/scripts/orch-runtime report render --state [FLEET] --repo [OWNER/REPO]`, one `--repo` per repository.
-3. Write the owner's summary to a file under communication's [reports](../../communication/references/reports.md), in the owner's selected format below. Format its questions under [Waiting on you](../../communication/references/reports.md#waiting-on-you).
-4. Publish: `.agents/skills/orch/scripts/orch-runtime report write --state [FLEET] --repo [OWNER/REPO] --summary-file [FILE]`. Add `--succession` for a handover report. Keep the reply's `result.path` and `result.notice_id` with the report's receipt.
+Use this preparation for scheduled, requested, stop and handover reports.
 
-Repeat a failed write with the same summary within the same UTC minute, the minute the report's name carries. Every other refused `write` and its remedy: [oversee-events.md, `report-due`](oversee-events.md#report-due).
+1. While the fleet is continuing, apply [§ Handoff](#handoff)'s hold check and count items whose hold dropped as ready. Then apply [oversee.md § 2](../workflows/oversee.md#2-select-work). For the report, read the fleet's `standing[]` rows with `holds_launches` set. Exclude dated holds whose end has passed and event-based holds whose end has been confirmed. Read the source named by each event. An `until lifted` hold stands while its row is current. Explain material active holds and any failed end read that affects a decision.
+2. Read outcomes since the owner cutoff below. Cover the watched repositories and those in `ORCH_CONNECTED_REPOS`. Read fleet records and [lane status](oversee-reads.md#bounded-lane-reads) for significant outcomes and delays. Use the fleet's `launched_at` to find every running or preparing worker past 3.5 hours. Read its current status and what is being done about the delay. Read the current tracker issue and acceptance evidence for each outcome you include. Verify every claimed merge on GitHub.
+3. Read `lane-mail pending --item overseer --to owner` and the owner's recent replies. Give the cause if the owner mailbox cannot be read. Use the [report settings](settings.md#reports) to give the next scheduled delivery time, allowing for quiet hours. Write the summary as standard Markdown in the configured reader mode under communication's [Reports](../../communication/references/reports.md#reports). Put each listed ask's mailbox ID beside its link in a Markdown comment such as `<!-- ASK_ID -->` so the writer can check whether the ask is still current.
+4. Choose delivery by what prompted the report.
+   - For the schedule, handover or a stop report delivered to the owner, run `.agents/skills/orch/scripts/orch-runtime report write --state [FLEET] --repo [OWNER/REPO] --summary-file [FILE]` with one `--repo` per watched repository. Pass the written summary alone so the writer can append the figures. Add `--succession` for a handover report. Keep `result.path` and `result.notice_id` with the receipt.
+   - For a pane request or a chat-only stop, [save the full report](#save-a-report) and share the file in the pane with one plain sentence.
+   - For an owner request from Slack, including `/report`, read `lane-mail events --item overseer` for a notice already answering this request with an attachment. If one stands, keep its receipt. Otherwise, [save the full report](#save-a-report). Re-read pending owner asks before sending. If an ask changed, update the file and reset its modification time to the Numbers window end. Write one plain sentence naming the attachment by its dated filename in `[CAPTION_PATH]`, such as `The attachment 12-04-06-37.md contains the report you requested.` Then send it with `lane-mail notice --item overseer --to owner --ref [REQUEST_ID] --attach [REPORT_PATH] --file [CAPTION_PATH]`. If the mailbox refuses repeated text, read the notice it names. Accept that notice as the receipt only when it matches both the request and attachment. For another notice, use distinct wording that still names the attachment and retry the same file. The request's envelope ID lets the relay deliver a `/report` answer during a Jarvis hold. Share at most one line naming the post in the pane.
 
-The owner's selected format, which overrides communication's shared summary sections for this report:
+The writer saves the summary, Numbers and provider headroom in one Markdown file. Numbers counts issues opened, marked done and cancelled across all Linear teams. Marked done and cancelled count status entries. The writer gives each incomplete count a plain cause. Repeat a failed scheduled write with the same summary within the same UTC minute. Other refusals and their remedies are under [report-due](oversee-events.md#report-due).
 
-- Keep the three opening quote blocks separate, then put Numbers before Completed.
-- Under Numbers, give the created, verified and cancelled counts across all Linear teams since the previous owner report, each with its source and window. Follow the missing-cell rule in [Reports](../../communication/references/reports.md#reports).
-  - Verified counts the issues that entered a completed status, and cancelled those that entered a canceled or duplicate status.
-  - Numbers carries no merged count. Completed lists each merge read from GitHub.
-- Then give the post-merge checks waiting, the active workers and the workers past 3.5 hours. Follow the plain item-line rule in [Summary shape](../../communication/references/reports.md#summary-shape).
-  - When Technical is on, show the worker's identity and keep the issue's stage age separate from the job's duration.
-- Continue with Completed, In progress, Blocked, the linked Issues created, Waiting on you, per-account Headroom remaining, the self-analysis and Next report, in that order.
-- Each Bad line names its fix in that bullet.
-- Show a reserved ask as answered when its resolution stands, and keep it pending until it closes.
-- Escapes counts a merged pull request once, in the week of its first finding within 14 days of the merge. A finding is a revert subject, or a bug issue's plain or bold `Regressed-by: #N` line. A source citation alone is no finding. An unread source leaves Escapes unread.
+The owner cutoff is the newest report file's modification time among reports attached to a confirmed owner notice. The writer preserves that time across a retry. For the first report use the earliest recorded lane launch. With no receipt and no recorded launch, the render starts its window at the current time. Use that cutoff for the written outcomes and Numbers. The latest saved report file sets the overseer's timed cadence, including a quiet or chat-only report.
+
+### Save a report
+
+1. Run `.agents/skills/orch/scripts/orch-runtime report render --state [FLEET] --repo [OWNER/REPO]` with one `--repo` per watched repository. Append the Markdown from `result.body` after the written summary, with a blank line between them.
+2. Run `.agents/skills/orch/scripts/orch-runtime state progress-report-path` and save the complete file to `result.path`. If a file or delivery attempt already owns that path, use the next UTC minute's path.
+3. For a file that will be sent as an owner attachment, set its modification time to the UTC end of the Numbers window with `TZ=UTC touch -t YYYYMMDDhhmm.SS -- PATH` before sending. The owner receipt makes that cutoff the next report's start.
 
 ## Owner-only verification
 
@@ -184,14 +184,14 @@ Progress reports and scheduled messages go to every open text medium (Slack and 
   - The quiet hours and the morning brief after them: [oversee-events.md, `report-due`](oversee-events.md#report-due). The brief takes communication's [summary shape](../../communication/references/reports.md#summary-shape).
 - A reply on Slack shows in the chat as at most one line naming the post.
 - Only these message classes go to Slack, for every overseer.
-- The `report-due` summary ([oversee-events.md § Event kinds](oversee-events.md#event-kinds)) reaches Slack only as the report file's comment, and reaches the chat as its text ([oversee-events.md, `report-due`](oversee-events.md#report-due) step 4). The report file keeps [§ Status report](#status-report) and carries no summary. The chat never carries the rendered body.
+- For progress reports, share the Markdown file and one plain sentence under [report-due](oversee-events.md#report-due).
 - Deliver an image with `slack post --file [IMAGE_PATH]`, adding `--thread TS` for a reply.
 
 ### Thread delivery
 
 - Give each answered owner message its own notice and `--ref`, and word it under communication's [thread rule](../../communication/references/messages.md#medium-and-threads).
 - Answer a note typed in the pane in the pane only.
-- Answer a Slack-delivered mailbox note with `lane-mail notice --item overseer --to owner --ref [DIRECTIVE_ID] --file [PATH]`. The pane shows at most one line naming the Slack post. A directive carrying `thread_ts` takes this notice, which keeps the reply in its thread.
+- Answer a Slack request for a report under [Status report](#status-report). Answer other Slack-delivered mailbox notes with `lane-mail notice --item overseer --to owner --ref [DIRECTIVE_ID] --file [PATH]`. The pane shows at most one line naming the Slack post. A directive carrying `thread_ts` takes this notice, which keeps the reply in its thread.
 - Reply to a `slack post` text with `--thread TS`.
 - An owner's typed yes, and a voice request, follow [§ Voice requests](#voice-requests).
 - On the first delivery to a reader generation, the Slack relay delivers the whole owner and app thread up to the note in `parent.thread`. Later deliveries carry only the messages since that generation's mark. Every delivery leaves out other users' messages, and answers already delivered one by one to that generation.
@@ -221,7 +221,7 @@ Read communication's [voice wording](../../communication/references/voice.md) be
 
 ## Handoff
 
-Every hold in the handoff, the report's Next row or a lane's state names its items and an open owner ask id, or a blocking pull request or tracker item. At each start, read the named ask from `lane-mail pending --item overseer --to owner` and the named blocker from GitHub or the live tracker. Drop a hold with no id, a resolved or absent ask, or a blocker whose live state is terminal. Count its items as ready, then apply [oversee.md § 2](../workflows/oversee.md#2-select-work).
+Every hold in the handoff or a lane's state names its items and an open owner ask id, or a blocking pull request or tracker item. At each start, read the named ask from `lane-mail pending --item overseer --to owner` and the named blocker from GitHub or the live tracker. Drop a hold with no id, a resolved or absent ask, or a blocker whose live state is terminal. Count its items as ready, then apply [oversee.md § 2](../workflows/oversee.md#2-select-work).
 
 The installed snapshot has this shape. The writer generates the Start here line.
 
@@ -284,8 +284,8 @@ This file's stance is not copied into a handoff.
 A standing instruction:
 
 1. When the owner gives it, write the row to a file with the harness file tool. `id` is the owner note's id; `end` is a date, an event or `until lifted`. `orch-runtime` stamps `at` where the row has none.
-   - Set `holds_launches` to `true` on an instruction that holds launches. The status report lists such a row under Blocked until its end.
-   - Write a date `end` as `YYYY-MM-DDThh:mm:ssZ`. The report drops a hold whose `end` in that form has passed, and keeps one whose `end` is an event or `until lifted`.
+   - Set `holds_launches` to `true` on an instruction that holds launches. [Status report](#status-report) judges those holds before describing a delay.
+   - Write a date `end` as `YYYY-MM-DDThh:mm:ssZ`.
 2. Append it with `.agents/skills/orch/scripts/orch-runtime state standing add --fleet [FILE]`. The text never crosses argv.
 3. A successor lifts elapsed dated instructions and reads the remaining ids and ends at [takeover](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff).
 4. To lift an instruction by ruling, read the current array with `.agents/skills/orch/scripts/orch-runtime state get --fleet /standing`. Write the remaining rows to a file as one array. Run `.agents/skills/orch/scripts/orch-runtime state standing lift --fleet [FILE]`, which replaces the array and records the lift as one `ruling` row in the same write.

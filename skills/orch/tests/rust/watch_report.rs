@@ -1646,8 +1646,8 @@ fn the_heartbeat_body_says_unread_for_every_list_no_duty_has_read() {
 }
 
 #[test]
-fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
-    if !isolated_row("heartbeat_and_report_name_idle_pull_requests_with_their_last_lane") {
+fn heartbeat_names_idle_pull_requests_with_their_last_lane() {
+    if !isolated_row("heartbeat_names_idle_pull_requests_with_their_last_lane") {
         return;
     }
     let world = World::new();
@@ -1811,13 +1811,6 @@ fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
     });
     let mut baseline = Baseline::default();
     let clock = FakeClock::new();
-    let report = world.report_context();
-    let initial = report::render(&report, now).unwrap();
-    assert!(
-        section(&initial, "Blocked")
-            .contains("- Unread open pull requests; source: heartbeat; no completed reading."),
-        "{initial}"
-    );
     baseline.apply(watch::Change::Set {
         kind: "lane-exited".into(),
         identity: "KEN-10".into(),
@@ -1825,9 +1818,6 @@ fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
     });
     let run = pass(Duty::Heartbeat, &mut heartbeat, &mut baseline, &clock, now).unwrap();
     let log = rendered(&run);
-    baseline.store(&world.paths().baseline).unwrap();
-    let body = report::render(&report, now + 60).unwrap();
-    let blocked = section(&body, "Blocked");
     for (number, branch, title, _, age, status, item, idle) in cases {
         let cause = if number == 10 {
             " cause=lane-ended"
@@ -1849,13 +1839,6 @@ fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
             usize::from(idle),
             "{log:?}"
         );
-        assert_eq!(
-            blocked.contains(&format!(
-                "- {key}; source: heartbeat; as of 2026-10-02T00:00:00Z."
-            )),
-            idle,
-            "{blocked}"
-        );
     }
     assert_eq!(
         lines(&world.path().join("gh.log"))
@@ -1875,11 +1858,6 @@ fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
     )
     .unwrap();
     assert!(rendered(&run).contains(&"owner/repo\topen-prs empty".to_owned()));
-    baseline.store(&world.paths().baseline).unwrap();
-    fleet["lanes"] = json!([]);
-    world.write_fleet(&fleet);
-    let body = report::render(&report, now + 241).unwrap();
-    assert!(section(&body, "Blocked").starts_with("- None;"), "{body}");
 }
 
 /// One listing record as the recorded accounts world wrote it: `-` for
@@ -3962,7 +3940,8 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         String::from_utf8_lossy(&notice.stderr)
     );
     let summary = world.path().join("summary.txt");
-    std::fs::write(&summary, "Work completed.\nWaiting on you: Nothing.\n").unwrap();
+    let written_summary = "> **Overall:** Work completed.\n\n## Waiting on you\n\nNothing.";
+    std::fs::write(&summary, format!("{written_summary}\n")).unwrap();
     let night = epoch("2026-10-01T09:00:00Z");
     let morning = epoch("2026-10-01T14:00:00Z");
     let night_report = report::write(&ctx, night, &summary, false).unwrap();
@@ -4014,13 +3993,13 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     assert_eq!(notice.attach.as_deref(), sent["path"].as_str());
     assert_eq!(
         notice.text.as_deref(),
-        Some("Work completed.\nWaiting on you: Nothing.")
+        Some("The progress report for Oct 1, 2026 at 7:00 am PDT is attached.")
     );
     assert_eq!(report::due(&ctx, morning + 60, None).unwrap(), None);
     let body = sent["body"].as_str().unwrap();
-    assert!(body.contains(
-        "Issues created: The Linear request failed; source: Linear, all teams; window: 2026-10-01T06:00:00Z"
-    ));
+    assert!(body.starts_with(&format!("{written_summary}\n\n## Numbers\n")));
+    assert!(body.contains("Linear counts these issues across all teams from 2026-10-01T06:00:00Z to 2026-10-01T14:00:00Z."));
+    assert!(body.contains("- Issues opened: The tool that reads Linear stopped with an error."));
     assert_eq!(
         std::fs::read_to_string(sent["path"].as_str().unwrap()).unwrap(),
         body
@@ -4048,10 +4027,6 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     assert_eq!(
         std::fs::read_to_string(sent["path"].as_str().unwrap()).unwrap(),
         body
-    );
-    assert!(
-        !body.contains("Work completed."),
-        "the summary is the notice's alone"
     );
     // A summary that is missing or holds nothing refuses before any read.
     let later = morning + 120;
@@ -4133,9 +4108,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     assert_eq!(mail.events(world.path()).unwrap().len(), sent_before);
     std::fs::write(&summary, format!("Waiting on you: {open}.\n")).unwrap();
     report::write(&ctx, named, &summary, false).unwrap();
-    // ORCH_REPORT=off silences due alone: a handover write still writes,
-    // under its succession name, its notice the summary less its trailing
-    // blank lines.
+    // ORCH_REPORT=off silences due alone. A handover still has a file and caption.
     let mut off = world.report_context();
     set_report(&mut off, report::ENABLED_KEY, "off");
     std::fs::write(&summary, "The overseer hands over.\n\n\n").unwrap();
@@ -4152,7 +4125,16 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         .iter()
         .find(|e| e.attach.as_deref() == handed["path"].as_str())
         .unwrap();
-    assert_eq!(notice.text.as_deref(), Some("The overseer hands over."));
+    assert_eq!(
+        notice.text.as_deref(),
+        Some("The handover report for Oct 1, 2026 at 7:02 am PDT is attached.")
+    );
+    assert!(
+        handed["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("The overseer hands over.\n\n## Numbers\n")
+    );
     let notices = mail
         .events(world.path())
         .unwrap()
@@ -4205,7 +4187,6 @@ fn report_quiet_boundaries_wrap_and_session_cadence_uses_sent_files() {
         ("ORCH_REPORT_EVERY_MINUTES", "01"),
         ("ORCH_REPORT_EVERY_MINUTES", "+5"),
         ("ORCH_REPORT_QUIET_HOURS", "+1-7"),
-        ("ORCH_REPORT_UPCOMING", "-1"),
         ("ORCH_REPORT_QUIET_HOURS", "07-23"),
         ("ORCH_REPORT", "maybe"),
         ("ORCH_REPORT", ""),
@@ -4474,488 +4455,6 @@ fn cycle_recorder_applies_consumer_policy_and_keeps_landing_facts_when_it_is_unr
     }
 }
 
-#[test]
-fn report_render_reads_real_git_and_linear_formatters_and_names_its_window() {
-    let world = World::new();
-    let _ = world.report_context();
-    let actual = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scripts = world.path().join(".agents/skills/orch/scripts");
-    std::fs::create_dir_all(&scripts).unwrap();
-    std::os::unix::fs::symlink(
-        actual
-            .join("orch/scripts/resolve-base-branch")
-            .canonicalize()
-            .unwrap(),
-        scripts.join("resolve-base-branch"),
-    )
-    .unwrap();
-    github_skill_under(world.path());
-    let origin = world.path().join("source");
-    std::fs::create_dir(&origin).unwrap();
-    let git = |root: &Path, args: &[&str], at: Option<&str>| {
-        let mut cmd = program("git");
-        cmd.arg("-C").arg(root).args(args);
-        if let Some(at) = at {
-            cmd.env("GIT_AUTHOR_DATE", at).env("GIT_COMMITTER_DATE", at);
-        }
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git(&origin, &["init", "--quiet", "-b", "trunk"], None);
-    git(&origin, &["config", "gc.auto", "0"], None);
-    git(&origin, &["config", "maintenance.auto", "false"], None);
-    for (at, subject) in [
-        ("2026-09-01T09:00:00Z", "Ship the earlier experiment (#48)"),
-        ("2026-09-07T09:00:00Z", "Revert #48 (#49)"),
-    ] {
-        git(
-            &origin,
-            &["commit", "--quiet", "--allow-empty", "-m", subject],
-            Some(at),
-        );
-    }
-    git(
-        &origin,
-        &[
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "Ship the report (#50)",
-        ],
-        Some("2026-09-29T10:00:00Z"),
-    );
-    git(
-        &origin,
-        &[
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "More work (#52)",
-        ],
-        Some("2026-09-29T10:30:00Z"),
-    );
-    git(&origin, &["checkout", "--quiet", "-b", "side"], None);
-    git(
-        &origin,
-        &["commit", "--quiet", "--allow-empty", "-m", "Revert #52"],
-        Some("2026-09-29T11:00:00Z"),
-    );
-    git(&origin, &["checkout", "--quiet", "trunk"], None);
-    git(
-        &origin,
-        &[
-            "merge",
-            "--quiet",
-            "--no-ff",
-            "side",
-            "-m",
-            "Merge pull request #53 from owner/side",
-        ],
-        Some("2026-09-29T11:30:00Z"),
-    );
-    git(
-        world.path(),
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-        None,
-    );
-    git(world.path(), &["fetch", "--quiet", "origin"], None);
-    git(
-        world.path(),
-        &["remote", "set-head", "origin", "trunk"],
-        None,
-    );
-    git(
-        &origin,
-        &[
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "Revert #50 (#51)",
-        ],
-        Some("2026-09-29T12:00:00Z"),
-    );
-    // Last week's merge and its revert: the count's last week, whatever
-    // week this run falls in.
-    let now = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let week = now - (now + 604_800 - 345_600) % 604_800;
-    let last = week - 604_800;
-    for (at, subject) in [
-        (last + 3600, "Last week's work (#60)"),
-        (last + 7200, "Revert #60 (#61)"),
-    ] {
-        git(
-            &origin,
-            &["commit", "--quiet", "--allow-empty", "-m", subject],
-            Some(&clock::iso_utc(at)),
-        );
-    }
-    let linear = world.path().join("report-linear");
-    let formatter = actual
-        .join("linear/scripts/lib/formatters.sh")
-        .canonicalize()
-        .unwrap();
-    let script = format!(
-        r#"#!/bin/bash
-set -euo pipefail
-source '{}'
-printf '%s\n' "$*" >> '{}'
-mode=ok
-[ ! -f '{}' ] || mode="$(cat '{}')"
-case "$mode:$1 $2" in
-  fail:'labels list') exit 1 ;;
-  object:'labels list') echo '{{"issues": []}}' ;;
-  nobug:'labels list') format_labels_list '{{"issueLabels":{{"nodes":[{{"id":"feature","name":"feature"}}]}}}}' ;;
-  *:'labels list') format_labels_list '{{"issueLabels":{{"nodes":[{{"id":"bug","name":"Bug"}},{{"id":"bug2","name":"bug"}},{{"id":"feature","name":"feature"}}]}}}}' ;;
-  bugs:'issues list') echo '{{}}' ;;
-  undated:'issues list') echo '[{{"description":"Regressed-by: #50"}}]' ;;
-  *:'issues list') format_issues_list '{{"issues":{{"nodes":[]}}}}' ;;
-  *) exit 1 ;;
-esac
-"#,
-        formatter.display(),
-        world.path().join("report-linear.args").display(),
-        world.path().join("report-linear.mode").display(),
-        world.path().join("report-linear.mode").display()
-    );
-    write_executable(&linear, script);
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":"2026-09-29T06:00:00Z"}],"launch_queue":["KEN-1","KEN-2"]}));
-    world.plant("gh.json", &json!({}));
-    // The owner asks as the mailbox writes them: a reserved one past its
-    // deadline, one before it, one the owner answered, a recommended one
-    // with a deadline and a two-line text, and two with confirmed ask issues.
-    let owner_box = world.path().join("tmp/lane-mail/overseer");
-    std::fs::create_dir_all(&owner_box).unwrap();
-    let ask = |id: &str, extra: Value| {
-        let mut row = json!({"id":id,"kind":"ask","at":"2026-09-21T13:00:00Z","from":"overseer:repo","to":"owner","options":["yes","no"],"wait":60});
-        for (k, v) in extra.as_object().unwrap() {
-            row[k] = v.clone();
-        }
-        row.to_string()
-    };
-    let rows = [
-        ask("1790000000-0-c", json!({"text":"Cut 2.0.0?","reserved":true,"deadline":"2026-09-21T14:13:20Z"})),
-        ask("1790000000-0-d", json!({"text":"Delete the bucket?","reserved":true,"deadline":"2099-01-01T00:00:00Z"})),
-        ask("1790000000-0-e", json!({"text":"Sign the lease?","reserved":true,"deadline":"2026-09-21T14:13:20Z"})),
-        ask("1790000000-0-f", json!({"text":"Merge the pricing change?\nIt is small.","recommend":"yes","deadline":"2099-01-01T00:00:00Z"})),
-        ask("1790000000-0-g", json!({"text":"First tracker ask","recommend":"yes","deadline":"2099-01-01T00:00:00Z","issue":"KEN-7"})),
-        json!({"kind":"owner-projection","at":"2026-09-21T13:00:01Z","re":"1790000000-0-g","projection":{
-            "key":"00000001-0000-4000-8000-000000000001","binding":{"issue_id":"00000001-0000-4000-8000-000000000001","identifier":"OWNER-1","url":"https://linear.app/test/issue/OWNER-1"}
-        }}).to_string(),
-        ask("1790000000-0-h", json!({"text":"Second tracker ask","recommend":"yes","deadline":"2099-01-01T00:00:00Z","issue":"KEN-8"})),
-        json!({"kind":"owner-projection","at":"2026-09-21T13:00:01Z","re":"1790000000-0-h","projection":{
-            "key":"00000002-0000-4000-8000-000000000002","binding":{"issue_id":"00000002-0000-4000-8000-000000000002","identifier":"OWNER-2","url":"https://linear.app/test/issue/OWNER-2"}
-        }}).to_string(),
-    ];
-    std::fs::write(owner_box.join("to-overseer.jsonl"), rows.join("\n") + "\n").unwrap();
-    std::fs::write(
-        owner_box.join("to-lane.jsonl"),
-        json!({"id":"1790000000-1-a","kind":"answer","at":"2026-09-21T13:30:00Z","from":"owner","re":"1790000000-0-e","by":"text","closes":false,"text":"wait"}).to_string() + "\n",
-    )
-    .unwrap();
-    // `named`: gh names the checkout's repository there, or names none. The
-    // environment's GH_REPO names one either way, for other commands, and
-    // is never the checkout's.
-    let render_with = |cwd: &Path, named: bool, comparison: Option<&str>| {
-        let view = if named {
-            json!({"repo view": {"text": "owner/repo\n"}})
-        } else {
-            json!({})
-        };
-        world.plant("gh.json", &view);
-        let mut cmd = isolated();
-        cmd.current_dir(cwd)
-            .arg("--state-dir")
-            .arg(world.path())
-            .args([
-                "report",
-                "render",
-                "--repo",
-                "owner/repo",
-                "--credential-selected",
-            ])
-            .arg("--state")
-            .arg(world.fleet_path())
-            .env("PATH", tool_path(&[world.path()]))
-            .env("HOME", world.path().join("home"))
-            .env("LINEAR_TEAM", "kendex")
-            .env("COMMUNICATION_TECHNICAL", "on")
-            .env("GH_FAKE_REPLIES", world.path().join("gh.json"))
-            .env("GH_FAKE_LOG", world.path().join("gh.args"))
-            .env("OVERSEE_WATCH_TRACKER", &linear)
-            .env("LANE_MAIL_CLI", world.real_report_mail());
-        if let Some(comparison) = comparison {
-            cmd.env("ORCH_REPORT_ESCAPE_WEEK", comparison);
-        }
-        cmd.env("GH_REPO", "owner/repo");
-        let output = cmd.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-        reply["result"]["body"].as_str().unwrap().to_owned()
-    };
-    let render = |cwd: &Path, named: bool| render_with(cwd, named, Some("2026-09-28"));
-    let body = render(world.path(), true);
-    let body = body.as_str();
-    assert!(
-        body.contains("Escapes: this week 0, last week 1, week of 2026-09-28 1"),
-        "{body}"
-    );
-    for line in [
-        "- 2 on the tracker: [OWNER-1](https://linear.app/test/issue/OWNER-1), [OWNER-2](https://linear.app/test/issue/OWNER-2).\n",
-        "- Cut 2.0.0? (reserved, no default; overdue since 2026-09-21T14:13:20Z).\n",
-        "- Delete the bucket? (reserved, no default; due 2099-01-01T00:00:00Z).\n",
-        "- Sign the lease? (reserved, answered, awaiting close).\n",
-        "- Merge the pricing change? It is small. (recommended yes; defaults to it after 2099-01-01T00:00:00Z).\n",
-    ] {
-        assert!(body.contains(line), "{line}\n{body}");
-    }
-    assert!(!body.contains("First tracker ask"), "{body}");
-    let reads = std::fs::read_to_string(world.path().join("report-linear.args")).unwrap();
-    for label in ["--label Bug ", "--label bug "] {
-        assert!(reads.contains(&format!("issues list {label}")), "{reads}");
-    }
-    let from = (week - 5 * 604_800).min(1_790_553_600) - 1_209_600;
-    let days = (now - from) / 86_400 + 2;
-    assert!(
-        reads.contains(&format!("--created-since {days}d ")),
-        "{reads}"
-    );
-    // Each source that cannot be read names its cause, in the released words.
-    let mode = world.path().join("report-linear.mode");
-    let escapes = |body: &str| {
-        body.lines()
-            .find(|l| l.starts_with("Escapes: "))
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let earlier = epoch("2026-09-07T00:00:00Z");
-    assert_eq!(
-        escapes(&render_with(world.path(), true, Some("2026-09-07"))),
-        "Escapes: this week 0, last week 1, week of 2026-09-07 1"
-    );
-    let expanded_reads = std::fs::read_to_string(world.path().join("report-linear.args")).unwrap();
-    let from = (week - 5 * 604_800).min(earlier) - 1_209_600;
-    let days = (now - from) / 86_400 + 2;
-    assert!(expanded_reads[reads.len()..].contains(&format!("--created-since {days}d ")));
-    for comparison in [Some("2099-01-05"), Some(""), None] {
-        assert_eq!(
-            escapes(&render_with(world.path(), true, comparison)),
-            "Escapes: this week 0, last week 1",
-        );
-    }
-    let mut ctx = world.report_context();
-    for date in ["2026-09-29", "2026-02-30"] {
-        set_report(&mut ctx, "ORCH_REPORT_ESCAPE_WEEK", date);
-        let error = report::render(&ctx, now).unwrap_err();
-        assert_eq!(error.key(), "settings-invalid");
-        assert!(
-            error
-                .fields()
-                .iter()
-                .any(|(field, value)| field == "key" && value == "ORCH_REPORT_ESCAPE_WEEK")
-        );
-    }
-    for (written, cause) in [
-        ("fail", "Linear read failed"),
-        ("object", "the Linear label list did not parse"),
-        ("nobug", "no Linear label named bug"),
-        ("bugs", "the bug list did not parse"),
-        ("undated", "the git log or the bug list did not parse"),
-    ] {
-        std::fs::write(&mode, written).unwrap();
-        assert_eq!(
-            escapes(&render(world.path(), true)),
-            format!("Escapes: unread ({cause})")
-        );
-    }
-    std::fs::remove_file(&mode).unwrap();
-    let linear_at = linear.with_extension("moved");
-    std::fs::rename(&linear, &linear_at).unwrap();
-    assert_eq!(
-        escapes(&render(world.path(), true)),
-        "Escapes: unread (no Linear CLI)"
-    );
-    std::fs::rename(&linear_at, &linear).unwrap();
-    assert_eq!(
-        escapes(&render(world.path(), false)),
-        "Escapes: unread (the repository's owner/name did not resolve)"
-    );
-    // A project that is no checkout, one with no origin, and one whose
-    // origin's fetch writes no remote-tracking branch.
-    let elsewhere = tempfile::tempdir().unwrap();
-    let project = |name: &str, git_init: bool| {
-        let dir = elsewhere.path().join(name);
-        let scripts = dir.join(".agents/skills/orch/scripts");
-        std::fs::create_dir_all(&scripts).unwrap();
-        std::os::unix::fs::symlink(
-            actual
-                .join("orch/scripts/resolve-base-branch")
-                .canonicalize()
-                .unwrap(),
-            scripts.join("resolve-base-branch"),
-        )
-        .unwrap();
-        if git_init {
-            git(&dir, &["init", "--quiet", "-b", "main"], None);
-            git(&dir, &["config", "gc.auto", "0"], None);
-        }
-        dir
-    };
-    let plain = project("plain-project", false);
-    assert_eq!(
-        escapes(&render(&plain, true)),
-        "Escapes: unread (the base branch did not resolve)"
-    );
-    let unfetched = project("unfetched-project", true);
-    assert_eq!(
-        escapes(&render(&unfetched, true)),
-        "Escapes: unread (git fetch origin main failed)"
-    );
-    let source = world.path().join("main-source");
-    std::fs::create_dir(&source).unwrap();
-    git(&source, &["init", "--quiet", "-b", "main"], None);
-    git(&source, &["config", "gc.auto", "0"], None);
-    git(
-        &source,
-        &["commit", "--quiet", "--allow-empty", "-m", "base"],
-        Some("2026-09-29T10:00:00Z"),
-    );
-    let untracked = project("untracked-project", true);
-    git(
-        &untracked,
-        &["config", "remote.origin.url", source.to_str().unwrap()],
-        None,
-    );
-    assert_eq!(
-        escapes(&render(&untracked, true)),
-        "Escapes: unread (git log origin/main failed)"
-    );
-    // A partial clone whose remote-tracking tip is missing on disk, its
-    // promisor origin a local file:// URL that holds it: origin's main is
-    // another commit and no fetch refspec moves the tracking ref, so the
-    // fetch answers and the log alone needs the missing tip. A git that
-    // knows the fence reads the unread line; one that does not reads as it
-    // does without it.
-    let partial_origin = world.path().join("partial-origin");
-    std::fs::create_dir(&partial_origin).unwrap();
-    git(&partial_origin, &["init", "--quiet", "-b", "history"], None);
-    for (key, value) in [
-        ("gc.auto", "0"),
-        ("uploadpack.allowFilter", "true"),
-        ("uploadpack.allowAnySHA1InWant", "true"),
-    ] {
-        git(&partial_origin, &["config", key, value], None);
-    }
-    let at = clock::iso_utc(last + 3600);
-    for subject in ["Work (#70)", "Revert #70 (#71)"] {
-        git(
-            &partial_origin,
-            &["commit", "--quiet", "--allow-empty", "-m", subject],
-            Some(&at),
-        );
-    }
-    git(
-        &partial_origin,
-        &["checkout", "--quiet", "--orphan", "main"],
-        None,
-    );
-    git(
-        &partial_origin,
-        &["commit", "--quiet", "--allow-empty", "-m", "elsewhere"],
-        Some(&at),
-    );
-    let partial = project("partial-project", true);
-    github_skill_under(&partial);
-    git(
-        &partial,
-        &[
-            "-c",
-            "fetch.unpackLimit=100000",
-            "fetch",
-            "--quiet",
-            partial_origin.to_str().unwrap(),
-            "history",
-        ],
-        None,
-    );
-    git(
-        &partial,
-        &["update-ref", "refs/remotes/origin/main", "FETCH_HEAD"],
-        None,
-    );
-    let tip = program("git")
-        .arg("-C")
-        .arg(&partial)
-        .args(["rev-parse", "refs/remotes/origin/main"])
-        .output()
-        .unwrap();
-    let tip = String::from_utf8(tip.stdout).unwrap();
-    let tip = tip.trim();
-    let promisor = format!("file://{}", partial_origin.display());
-    for (key, value) in [
-        ("remote.origin.url", promisor.as_str()),
-        ("core.repositoryformatversion", "1"),
-        ("extensions.partialClone", "origin"),
-        ("remote.origin.promisor", "true"),
-        ("remote.origin.partialclonefilter", "blob:none"),
-    ] {
-        git(&partial, &["config", key, value], None);
-    }
-    std::fs::remove_file(partial.join(".git/objects").join(&tip[..2]).join(&tip[2..])).unwrap();
-    let fenced = program("git")
-        .args(["--no-lazy-fetch", "version"])
-        .output()
-        .unwrap()
-        .status
-        .success();
-    let line = escapes(&render(&partial, true));
-    if fenced {
-        assert_eq!(line, "Escapes: unread (git log origin/main failed)");
-    } else {
-        assert!(line.starts_with("Escapes: this week "), "{line}");
-    }
-    assert!(
-        body.contains("- Queued KEN-2: launch admission pending."),
-        "{body}"
-    );
-    assert!(!body.contains("- Queued KEN-1:"), "{body}");
-    assert!(
-        body.contains("Issues created: 0; source: Linear, all teams; window: 2026-09-29T06:00:00Z"),
-        "{body}"
-    );
-    for line in [
-        r#"Post-merge checks waiting: unread (refused tracker-list-failed: [("read", "statuses"), ("exit", "exit status: 1"), ("cause", "")]); source: the tracker duty's verifying read; as of "#,
-        "Blocked\n```\n\n- Unread open pull requests; source: heartbeat; no completed reading.",
-        "Linked issues created\n```\n\n- None; source: Linear, all teams; window: 2026-09-29T06:00:00Z to ",
-    ] {
-        assert!(body.contains(line), "{line}\n{body}");
-    }
-    assert!(
-        std::fs::read_to_string(world.path().join("report-linear.args"))
-            .unwrap()
-            .contains("issues list --label Bug --created-since")
-    );
-    assert!(
-        std::fs::read_to_string(world.path().join("report-linear.args"))
-            .unwrap()
-            .contains("--team kendex")
-    );
-    assert_eq!(body.matches("> **").count(), 3);
-}
-
 /// The body `report render` prints for the world's fleet, run through the
 /// binary with `tracker` as its tracker CLI and `extra` over the
 /// environment; a render that exits nonzero fails the row.
@@ -4964,31 +4463,26 @@ fn render_body(world: &World, tracker: &Path, extra: &[(&str, String)]) -> Strin
 }
 
 fn render_read(world: &World, tracker: &Path, extra: &[(&str, String)]) -> (String, String) {
+    let bin = ladder_world(world);
     let output = isolated()
         .current_dir(world.path())
         .arg("--state-dir")
         .arg(world.path())
-        .args([
-            "report",
-            "render",
-            "--repo",
-            "owner/repo",
-            "--credential-selected",
-        ])
+        .args(["report", "render", "--repo", "owner/repo"])
         .arg("--state")
         .arg(world.fleet_path())
-        .env("PATH", tool_path(&[world.path()]))
+        .env("PATH", tool_path(&[bin.as_path(), world.path()]))
         .env("HOME", world.path().join("home"))
+        .env("GH_TOKEN", "revoked")
         .env("LINEAR_TEAM", "kendex")
         .env("COMMUNICATION_TECHNICAL", "on")
-        .env("GH_FAKE_REPLIES", world.path().join("gh.json"))
-        .env("GH_FAKE_LOG", world.path().join("gh.args"))
         .env("OVERSEE_WATCH_TRACKER", tracker)
         .env("LANE_MAIL_CLI", world.real_report_mail())
         .envs(extra.iter().map(|(k, v)| (*k, v)))
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!world.path().join("token-gh.calls").exists());
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     (
         reply["result"]["body"].as_str().unwrap().to_owned(),
@@ -4996,22 +4490,6 @@ fn render_read(world: &World, tracker: &Path, extra: &[(&str, String)]) -> (Stri
     )
 }
 
-/// The text of the body's section `name`, up to the next section.
-fn section<'a>(body: &'a str, name: &str) -> &'a str {
-    let start = format!("```\n{name}\n```\n\n");
-    let rest = body.split_once(&start).map_or("", |(_, rest)| rest);
-    rest.split_once("\n```\n").map_or(rest, |(text, _)| text)
-}
-
-/// Each Numbers count reads one list of every team's issues from the
-/// window's start, through the real tracker CLI over a curl that answers
-/// those reads alone: created by creation, verified by entry into a
-/// completed status and cancelled by entry into a canceled one, each a count
-/// over its own pages and teams that leaves out an issue dated past the
-/// render, and no merged row, since the tracker dates no merge. The linked
-/// section lists the created issues linked to a fleet item of any status by
-/// parent, blocks, blocked by or related. Every count and the linked section
-/// explain the missing results when the reads fail or the CLI is missing.
 #[test]
 fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
     let world = World::new();
@@ -5029,7 +4507,6 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
         {"item":"KEN-1","status":"done","launched_at":"2026-09-29T06:00:00Z"},
         {"item":"KEN-2","status":"parked","launched_at":"2026-09-29T07:00:00Z"}
     ]}));
-    world.plant("gh.json", &json!({}));
     let connection =
         |nodes: Value| json!({"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":nodes});
     let other = |id: &str| json!({"id":format!("uuid-{id}"),"identifier":id,"title":"Fixture text","state":{"name":"Todo","type":"unstarted"}});
@@ -5124,38 +4601,24 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
     plant(200);
     let linear = tracker.join("linear");
     let body = render_body(&world, &linear, &[]);
-    let window = "window: 2026-09-29T06:00:00Z to ";
-    for line in [
-        format!("- Issues created: 4; source: Linear, all teams; {window}"),
-        format!("- Issues verified: 2; source: Linear, all teams; {window}"),
-        format!("- Issues cancelled: 1; source: Linear, all teams; {window}"),
-    ] {
-        assert!(body.contains(&line), "{line}\n{body}");
-    }
-    assert!(!body.contains("Issues merged"), "{body}");
-    assert_eq!(
-        section(&body, "Linked issues created"),
-        concat!(
-            r"- **[\[KEN-31\]](https://linear.app/fixture/KEN-31)** Fixture KEN-31; links KEN-1 (parent).",
-            "\n  - Why: Readers can find the original decision.\n",
-            r"- **[\[FLT-32\]](https://linear.app/fixture/FLT-32)** Fixture FLT-32; links KEN-2 (blocks).",
-            "\n  - Why: The update restores access to shared records.\n",
-            r"- **[\[KEN-33\]](https://linear.app/fixture/KEN-33)** Fixture KEN-33; links KEN-2 (blocked by), KEN-1 (related).",
-            "\n  - Why: Workers can reuse the first review.\n"
+    let (source, sections) = body
+        .strip_prefix("## Numbers\n\n")
+        .unwrap()
+        .split_once("\n\n")
+        .unwrap();
+    assert!(
+        source.starts_with(
+            "Linear counts these issues across all teams from 2026-09-29T06:00:00Z to "
         ),
-        "{body}"
+        "{source}"
     );
-    // The Verifying list's read asks for the team first, which this curl
-    // refuses; every other request is a window read's.
+    assert_eq!(
+        sections.split_once("\n\n").unwrap().0,
+        "- Issues opened: 4\n- Issues marked done: 2\n- Issues cancelled: 1"
+    );
     let requests: Vec<Value> = lines(&tracker.join("linear-created.log"))
         .iter()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|r| {
-            !r["payload"]["query"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("query GetTeam(")
-        })
         .collect();
     let mut accepted: Vec<String> = requests
         .iter()
@@ -5183,1379 +4646,208 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
     // A tracker answering 5xx and a missing CLI explain different gaps.
     plant(500);
     let missing_counts = |body: &str, reason: &str| {
-        for name in ["created", "verified", "cancelled"] {
+        for name in ["opened", "marked done", "cancelled"] {
             assert!(
-                body.contains(&format!(
-                    "- Issues {name}: {reason}; source: Linear, all teams; {window}"
-                )),
-                "{name}\n{body}"
+                body.contains(&format!("- Issues {name}: {reason}\n")),
+                "{body}"
             );
         }
-        let linked = section(body, "Linked issues created");
-        assert!(
-            linked.starts_with(&format!("- {reason}; source: Linear, all teams; {window}"))
-                && linked.lines().count() == 1,
-            "{body}"
-        );
     };
     missing_counts(
         &render_body(&world, &linear, &[]),
-        "The Linear request failed",
+        "The tool that reads Linear stopped with an error.",
     );
     std::fs::rename(&linear, tracker.join("linear.moved")).unwrap();
     missing_counts(
         &render_body(&world, &linear, &[]),
-        "The Linear reader is unavailable",
+        "The report could not start the tool that reads Linear.",
     );
 }
 
-/// The verb's process runs no tracker duty, so its render reads the
-/// Verifying list through the duty's own list read for the configured team:
-/// the Verifying item is listed, the item in another open state is not.
 #[test]
-fn report_render_lists_the_verifying_items_its_own_tracker_read_finds() {
+fn report_count_failures_keep_all_rows_and_explain_each_cause() {
     let world = World::new();
     let _ = world.report_context();
-    world.plant("gh.json", &json!({}));
-    let item = |id: &str, state: &str| {
-        json!({"id": id, "title": id, "description": "", "in_pr_bundle": false, "priority": 2,
-            "state": state, "state_type": "started", "parent_id": "",
-            "created_at": "2026-09-20T00:00:00Z", "blocked_by_open": [], "blocked_by": [],
-            "blocked_by_launch": [], "labels": []})
-    };
-    world.plant(
-        "linear.json",
-        &json!({
-            "statuses list": {"body": [
-                {"name": "In Progress", "type": "started"}, {"name": "Verifying", "type": "started"},
-                {"name": "Done", "type": "completed"}
-            ]},
-            "issues list": {"body": [item("KEN-21", "Verifying"), item("KEN-22", "In Progress")]},
-            "issues bulk-get": {"body": {"issues": {"nodes": [
-                {"identifier": "KEN-21", "state": {"type": "started"}, "children": {"nodes": []}},
-                {"identifier": "KEN-22", "state": {"type": "started"}, "children": {"nodes": []}}
-            ]}}}
-        }),
-    );
-    let body = render_body(&world, &world.path().join("linear"), &[]);
-    let line = body
-        .lines()
-        .find(|l| l.starts_with("Post-merge "))
-        .unwrap_or_default();
-    assert!(
-        line.starts_with("Post-merge items waiting: 1; source: tracker duty; read at "),
-        "{body}"
-    );
-    assert!(
-        body.contains(
-            "- KEN-21: post-merge checks; issue stage age=unread (no stage-entry reader, as of "
-        ),
-        "{body}"
-    );
-    assert!(!body.contains("- KEN-22: post-merge"), "{body}");
-    assert!(
-        lines(&world.path().join("linear.log"))
-            .contains(&"statuses list --team kendex --format=safe".to_owned())
-    );
-    let quota = r#"{"code":"RATELIMITED","quota":{"limit":"requests","status":"future","reset":"2099-01-01T00:00:00Z","reset_epoch":4070908800}}"#;
     let linear = world.path().join("linear");
-    world.plant(
-        "linear.json",
-        &json!({
-            "issues list":{"exit":1,"stderr":quota},
-            "statuses list":{"exit":1,"stderr":quota}
-        }),
-    );
-    for (team, reason) in [
-        ("", "The report needs a Linear team"),
-        ("kendex", "Linear reached its usage limit"),
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":[
+        {"item":"KEN-1","status":"done","launched_at":"2026-09-29T06:00:00Z"}
+    ]}));
+    let quota = r#"{"code":"RATELIMITED","quota":{"limit":"requests","status":"future","reset":"2099-01-01T00:00:00Z","reset_epoch":4070908800}}"#;
+    for (read, cause, key) in [
+        (
+            json!({"exit":1, "stderr":quota}),
+            "Linear refused the read because its request limit was reached.",
+            "tracker-quota",
+        ),
+        (
+            json!({"body":[{"created_at":"2026-10-01T06:00:00.123Z","completed_at":"2026-10-01T06:00:00.123Z","canceled_at":"2026-10-01T06:00:00.123Z"},{"created_at":"yesterday","completed_at":"yesterday","canceled_at":"yesterday"}]}),
+            "The report could not read the dated records from Linear.",
+            "unparsed",
+        ),
     ] {
-        let (body, diagnostics) = render_read(
-            &world,
-            &linear,
-            &[
-                ("COMMUNICATION_TECHNICAL", "off".to_owned()),
-                ("LINEAR_TEAM", team.to_owned()),
-            ],
-        );
-        let numbers = section(&body, "Numbers");
-        assert!(
-            numbers.contains(&format!("Post-merge items waiting: {reason}.")),
-            "{numbers}"
-        );
-        for count in ["created", "verified", "cancelled"] {
+        world.plant("linear.json", &json!({"issues list":read}));
+        let (body, diagnostics) = render_read(&world, &linear, &[]);
+        for (name, old_key) in [
+            ("opened", "created"),
+            ("marked done", "verified"),
+            ("cancelled", "cancelled"),
+        ] {
             assert!(
-                numbers.contains(&format!(
-                    "Issues {count} in this report period: Linear reached its usage limit."
-                )),
-                "{numbers}"
+                body.contains(&format!("- Issues {name}: {cause}\n")),
+                "{body}"
             );
-            assert!(diagnostics.contains(&format!("report-{count}-unread cause=tracker-quota status=future reset=2099-01-01T00:00:00Z limit=requests")), "{diagnostics}");
+            assert!(
+                diagnostics.contains(&format!("report-{old_key}-unread cause={key}")),
+                "{diagnostics}"
+            );
         }
-        assert!(
-            section(&body, "Linked issues created").contains("Linear reached its usage limit.")
-        );
     }
-    let technical = render_body(&world, &linear, &[]);
-    assert!(technical.contains("Post-merge checks waiting: unread (tracker-quota status=future reset=2099-01-01T00:00:00Z limit=requests)"), "{technical}");
-    world.plant(
-        "linear.json",
-        &json!({"statuses list":{"exit":1,"stderr":"Fixture failure"}}),
-    );
-    let plain = render_body(
-        &world,
+}
+
+#[test]
+fn report_keeps_confirmed_counts_when_one_linear_read_hits_a_quota() {
+    let world = World::new();
+    let _ = world.report_context();
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":[
+        {"item":"KEN-1","status":"done","launched_at":"2026-09-29T06:00:00Z"}
+    ]}));
+    let linear = world.path().join("mixed-linear");
+    write_executable(
         &linear,
-        &[("COMMUNICATION_TECHNICAL", "off".to_owned())],
-    );
-    assert!(
-        section(&plain, "Numbers")
-            .contains("Post-merge items waiting: The Linear list request failed."),
-        "{plain}"
-    );
-}
-
-#[test]
-fn report_applies_reader_mode_to_item_lines_and_account_room() {
-    if !isolated_row("report_applies_reader_mode_to_item_lines_and_account_room") {
-        return;
-    }
-    let world = World::new();
-    let mut ctx = world.report_context();
-    let now = epoch("2026-10-01T14:00:00Z");
-    let mut reads = world.plant_accounts(
-        None,
-        &[
-            account_record("claude", "local", "ok room 60 2026-10-05T00:00:00Z"),
-            account_record("claude2", "local", "ok room 75 2026-10-05T00:00:00Z"),
-        ],
-        now,
-    );
-    reads.push((
-        "AGENT_RUNTIME_ACCOUNT_ALIASES".to_owned(),
-        "claude=shared,claude2=shared".to_owned(),
-    ));
-    reads.push(("ORCH_OVERSEER_LANES".to_owned(), "1".to_owned()));
-    ctx.settings = world.settings_with(&reads);
-    ctx.settings.lane_mail_cli = world.real_report_mail();
-    let check = |id, summary, trigger| {
-        verifying_item(
-            id,
-            "2",
-            &format!(
-                "{summary}\n\n## Done when\n\n- [ ] Post-merge: Check the result; Where: the progress report; Why after merge: needs the integrated change; Trigger: {trigger}; Deadline: 2026-10-07T14:00:00Z"
-            ),
-            false,
-        )
-    };
-    let mut waiting = check(
-        "KEN-11",
-        "> **Story:** Questions look the same in Slack and in Jarvis. The package supplies one rendering and shares row fields.",
-        "merge",
-    );
-    waiting.blocked_by_open = vec!["KEN-9".to_owned()];
-    ctx.shared = shared_with(vec![
-        check(
-            "KEN-3",
-            "> **Story:** A notice gives readers the date of the next update.",
-            "merge",
-        ),
-        check(
-            "KEN-6",
-            "> **Story:** Today a settings file carries a retired key. After this change it names gpt-6.2-sol and carries no retired key.",
-            "2026-10-05T14:00:00Z",
-        ),
-        waiting,
-        verifying_item(
-            "KEN-23",
-            "2",
-            "> **Story:** Readers can reopen their work.\n\n## Done when\n\n- [ ] Finish the branch work.",
-            false,
-        ),
-        // Story from KEN-5331.
-        check(
-            "KEN-24",
-            "> **Story:** Every hosted Pi lane on the Copilot pool. Today its launch puts each Copilot credential that models.json names into the lane's tmux session by running `tmux set-environment -t PANE NAME VALUE`, so the token's value sits in that command's argv while it runs. After the change, the value reaches tmux through no command line. A process-list reader or a command-line collector on the host never sees it.",
-            "merge",
-        ),
-        // Story from KEN-5284.
-        check(
-            "KEN-25",
-            "> **Story:** Checks from October and November that need the orch rebuild failed or could not be read, because their fix moved into the rebuild. This item holds those readings: six on the control VM's load and process rate, one on the UI review signal for vg pull requests (from KEN-4228), one on test cost in lane reviews (from KEN-4048), and the CI goal's validation-time reading (from KEN-5064). They are taken after the rebuild lands, so their old items can close.",
-            "merge",
-        ),
-        check(
-            "KEN-26",
-            "> **Story:** The orch rebuild merged on 2026-11-20 (kendex#6614). It moved decisions behind explicit owners. What remains is acceptance: readings, boxes and handoffs.",
-            "merge",
-        ),
-        // Settings defaults Story from KEN-5899.
-        check(
-            "KEN-27",
-            "> **Story:** The settings audit of 2026-11-18 compared every repository's committed TOML with the package defaults. Nine repositories and the Jarvis home have landed their sections. kendex-web has applied two findings through KEN-5262 and still holds the rest, listed below. After this change, kendex-web's `kendex.settings.toml` and `kendex.toml` carry only the values that differ from today's package defaults, and each remaining finding is applied or rejected with its reason.",
-            "merge",
-        ),
-    ]);
-    // The tracker forms behind the three fallbacks in the owner's report.
-    let regressions = [
-        (
-            "KEN-6133",
-            r##"Symptom: on host home (vgshell's overseer), two automatic overseer transfers to a Copilot successor opened a window that stayed up and ended `successor-not-ready`, state `unjudged`, cause `no-marker`. Latest: intent request-transfer:overseer:43:1796113537904284554-7446 at 08:25 UTC on 2026-12-01 (reported by Jarvis, note 1796113768). The old controller kept the mailbox, so the hand-over never happened."##,
-            "The old controller kept the mailbox, so the hand-over never happened",
-        ),
-        (
-            "KEN-6121",
-            r##"> **Story:** On `home` at 05:19Z on 2026-12-01, the VGS Jarvis console's Needs you tab showed "Your asks are unavailable. The ask list could not be read", and Refresh failed the same way. `jarvis-session owner-asks list --home ~/dev/jarvis --view active` on `home` failed too: its read of the control VM's mailbox over ssh (`ssh admin@vg-control ... sudo -n -H -u overseer -- bash -l -c 'cd && bash -s'`) reached its deadline, while `ssh admin@vg-control echo ok` answered. At 05:13Z the same asks rendered on jarvis-mbp. After this change, the owner's open questions show in his console on `home`, and a read that cannot finish names the step that ran out of time.
-
-> **Why this matters:** The owner cannot see or answer his open questions from VGS on `home`. VGS-2791's check had to move to 2026-12-02 because of it."##,
-            "a read that cannot finish names the step that ran out of time",
-        ),
-        (
-            "KEN-6117",
-            r##"> **Story:** Today an overseer whose account reaches its headroom mark stops and asks for a start by hand when the successor walk finds no other account, even when the binding window resets minutes later. Between 04:53Z and 05:01Z on 2026-12-01, the overseers of fleet, kendex, hyprtrade, hyprtrade-io, vgshell and vsys, all on 9claude, stopped at the five-hour mark; the window reset at 05:00Z, and their panes stayed alive with context room. After this change, an overseer at the mark with no successor reads the binding window's reset time: when the reset is near and its own context has room, it stops starting work, waits for the reset and continues in the same session; it asks for a start by hand only when the reset is far or its context is full.
-
-> **Why this matters:** Running workers had no overseer for about ten minutes, and without Jarvis's note each repository would have stayed stopped until a person started it again."##,
-            "when the reset is near and its own context has room, it stops starting work, waits for the reset and continues in the same session",
-        ),
-    ];
-    ctx.shared
-        .lock()
-        .unwrap()
-        .tracker
-        .as_mut()
-        .unwrap()
-        .verifying
-        .extend(regressions.map(|(id, opening, _)| check(id, opening, "merge")));
-    use tracker::OpenHold;
-    ctx.shared
-        .lock()
-        .unwrap()
-        .tracker
-        .as_mut()
-        .unwrap()
-        .open
-        .extend([
-            ("KEN-1".to_owned(), OpenHold::Unblocked),
-            ("KEN-2".to_owned(), OpenHold::Unblocked),
-            ("KEN-5".to_owned(), OpenHold::Unblocked),
-            ("KEN-9".to_owned(), OpenHold::Unblocked),
-            ("KEN-18".to_owned(), OpenHold::Unblocked),
-            ("KEN-21".to_owned(), OpenHold::Relation),
-            ("KEN-22".to_owned(), OpenHold::Label),
-        ]);
-    set_report(&mut ctx, report::UPCOMING_KEY, "9");
-    let since = "2026-10-01T06:00:00Z";
-    let host = named_host(world.path(), "report-provider");
-    let active_lane = |item| {
-        json!({"item": item, "status": "preparing", "launched_at": since,
-        "harness": "codex", "kind": "ssh", "host": host, "repo":"owner/repo" })
-    };
-    let mut active_with_pull = active_lane("old-1");
-    active_with_pull["pending_pr"] = json!({"repo": "owner/repo", "pr": 41});
-    let mut running_github = active_lane("issue-44");
-    running_github["status"] = json!("running");
-    running_github["mail_root"] = json!(world.path());
-    // The hosted worker's empty mailbox is a separate reader from status.
-    let mail = world.path().join("report-mail");
-    write_executable(
-        &mail,
-        format!(
-            "#!/bin/sh\n[ \"$1 $2 $3\" = 'pending --item issue-44' ] && exit 0\nexec '{}' \"$@\"\n",
-            ctx.settings.lane_mail_cli.display()
-        ),
-    );
-    ctx.settings.lane_mail_cli = mail;
-    world.plant("lane-host.json", &json!({
-        "capabilities":{"stdout":"kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=none\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb"},
-        "status --item old-1 --harness codex":{"stdout":"running"},
-        "capture --item old-1":{"stdout":"› Continue the task.\n\nWorking (7s • esc to interrupt)"},
-        "status --item verify-KEN-3-box-1 --harness codex":{"stdout":"running"},
-        "capture --item verify-KEN-3-box-1":{"stdout":"› Continue the task.\n\nWorking (7s • esc to interrupt)"},
-        "status --item verify-gh-abc-42-box-1 --harness codex":{"stdout":"running"},
-        "capture --item verify-gh-abc-42-box-1":{"stdout":"› Continue the task.\n\nWorking (7s • esc to interrupt)"},
-        "status --item KEN-8 --harness codex":{"stdout":"running"},
-        "capture --item KEN-8":{"stdout":"› Continue the task.\n\n▲ Selected model is at capacity. Try again later.\n\n› Ask Codex to do anything"},
-        "status --item KEN-16 --harness codex":{"stdout":"running"},
-        "capture --item KEN-16":{"stdout":"■ {\"detail\":\"Bad Request\"}\n› Ask Codex to do anything"},
-        "status --item issue-44 --harness codex":{"stdout":"running"},
-        "capture --item issue-44":{"stdout":"› Continue the task.\n\nWorking (7s • esc to interrupt)"}
-    }));
-    world.write_fleet(&json!({
-        "issue_id": "oversee", "launch_queue": ["KEN-4", "KEN-5", "KEN-17", "KEN-18", "KEN-21", "KEN-22", "issue-43", "KEN-2", "KEN-28"],
-        "lanes": [
-            active_with_pull, active_lane("verify-KEN-3-box-1"),
-            active_lane("verify-gh-abc-42-box-1"), active_lane("KEN-8"), active_lane("KEN-16"),
-            running_github,
-            {"item":"issue-45", "status":"running", "harness":"codex", "mail_root":world.path(), "repo":"owner/repo"},
-            {"item": "KEN-2", "status": "done", "launched_at": since},
-            {"item": "KEN-7", "status": "parked", "parked": {"hold": true}},
-            {"item": "KEN-9", "status": "done", "cycle": {"pr": 61, "repo":"dependency/repo"}},
-            {"item": "KEN-10", "status": "parked", "parked": {"until_pr": 61, "until_repo":"dependency/repo"}},
-            {"item": "KEN-12", "status": "parked", "parked": {"pr": 61, "repo":"owner/repo"}},
-            {"item": "KEN-13", "status": "stopped"},
-            {"item": "KEN-28", "status": "stopped"},
-            {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"ask": "owner-question"}},
-            {"item": "issue-46", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"until_pr": 61,"until_repo":"dependency/repo"}},
-            {"item": "issue-47", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"until_pr": 61,"until_repo":"dependency/repo"}}
-        ],
-        "standing": [{"id":"hold","holds_launches":true,"end":"until lifted",
-            "text":"Waiting on /private/settings.toml."}],
-        "fleet_log": [
-            {"item":"CC-3","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=CC-3 commit=abcdef4"},
-            {"item":"KEN-11","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=KEN-11 commit=abcdef3"},
-            {"item":"KEN-2","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=KEN-2 commit=abcdef1"},
-            {"item":"KEN-2","at":"2026-10-01T08:00:00Z","kind":"cycle","text":"cycle item=KEN-2 commit=abcdef2"}
-        ]
-    }));
-    let mut baseline = Baseline::default();
-    for (kind, identity, value) in [
-        (
-            "open-pr-idle",
-            "fleet",
-            json!([
-                now,
-                [
-                    "owner/repo#42 idle=43201s lane=parked item=issue-42",
-                    "owner/repo#61 idle=43201s lane=parked item=KEN-12",
-                    "owner/repo#76 idle=43201s lane=none item=-",
-                    "owner/repo#77 idle=43201s lane=ambiguous item=-",
-                    "Unread open pull requests for private/repo",
-                    "broken reading of an open pull request"
-                ]
-            ])
-            .to_string(),
-        ),
-        (
-            "launch-queue-file-wait",
-            "KEN-17",
-            format!("{} /private/settings.toml", now - 600),
-        ),
-        (
-            "launch-queue-file-wait",
-            "KEN-4",
-            format!("{} /private/settings.toml", now - 600),
-        ),
-        (
-            "terminal-close",
-            "KEN-13",
-            "refused|close-failed|retry required".to_owned(),
-        ),
-    ] {
-        baseline.apply(watch::Change::Set {
-            kind: kind.to_owned(),
-            identity: identity.to_owned(),
-            value,
-        });
-    }
-    baseline.store(&world.paths().baseline).unwrap();
-
-    let issue = |id, story| {
-        json!({"identifier": id, "url": format!("https://linear.app/test/issue/{id}"),
-            "title": "Synthetic engineering title", "description": story,
-            "state": {"type": "started"}, "inverseRelations": {"nodes": []}, "labels": {"nodes": []}})
-    };
-    let created = json!([{
-        "id": "KEN-4", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-4",
-        "description": "> **Story:** Readers can find their saved settings.\n\n> **Why this matters:** They can get back to work\n> without setting up the app again. It improves onboarding too.",
-        "created_at": "2026-10-01T08:00:00Z",
-        "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
-        "blocked_by_launch": ["KEN-9"], "completed_at": "", "canceled_at": ""
-    }, {
-        "id": "KEN-18", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-18",
-        "description": "> **Story:** People can reuse saved filters.",
-        "created_at": "2026-10-01T08:00:00Z",
-        "parent_id": "", "blocks": ["old-1"], "blocked_by": ["KEN-3"], "related": [],
-        "blocked_by_open": ["KEN-3"], "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
-    }, {
-        "id": "KEN-22", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-22",
-        "description": "> **Story:** Readers can save search results.",
-        "created_at": "2026-10-01T08:00:00Z",
-        "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
-        "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
-    }, {
-        "id": "KEN-6121", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-6121",
-        "description": regressions[1].1,
-        "created_at": "2026-10-01T08:00:00Z",
-        "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
-        "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
-    }, {
-        "id": "KEN-34", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-34",
-        "description": "> **Story:** Wire the `report_output` field.\n\n> **Why this matters:** Readers can compare the reports they received.",
-        "created_at": "2026-10-01T08:00:00Z",
-        "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
-        "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
-    }]);
-    let prerequisite = issue(
-        "KEN-9",
-        "> **Story:** A delegate can bring an overseer's question to the owner, then return the reply by hand. The new route presents the original question and returns the answer to the mailbox where it started. The owner sees only questions that still need an action from them.",
-    );
-    let mut outside_window = issue("KEN-21", "> **Story:** Readers can search past answers.");
-    outside_window["inverseRelations"] = json!({"nodes":[{"type":"blocks","issue":prerequisite}]});
-    world.plant("linear.json", &json!({"issues list": {"body": created},
-    "issues get": {"body": {"id":"CC-3", "state_type":"started", "launch_policy":{"verifying":true},
-        "description":"## Done when\n- [x] Branch work\n  Evidence: merged\n- [ ] Post-merge: Check the published feed; Where: feed; Why after merge: needs deployment; Trigger: merge; Deadline: +24h"}},
-    "issues bulk-get": {"body": {
-        "refs": {"OLD-1": "KEN-1", "KEN-2":"KEN-2","KEN-3":"KEN-3","KEN-5":"KEN-5","KEN-6":"KEN-6","KEN-7":"KEN-7","KEN-8":"KEN-8","KEN-9":"KEN-9","KEN-10":"KEN-10","KEN-11":"KEN-11","KEN-12":"KEN-12","KEN-13":"KEN-13","KEN-16":"KEN-16","KEN-17":"KEN-17","KEN-21":"KEN-21","KEN-23":"KEN-23","KEN-24":"KEN-24","KEN-25":"KEN-25","KEN-26":"KEN-26","KEN-27":"KEN-27"},
-        "issues": {"nodes": [
-            issue("KEN-1", "**Brad, what you do:** Answer on this item.\n\n> **Story:** Icons were fuzzy. After this\n> change the icons look sharp at every screen scale."),
-            issue("KEN-2", "> **Story:** Readers can find their saved reports. Only a checklist and handoffs remain."),
-            issue("KEN-3", "> **Story:** The replacement source contains a different outcome."),
-            issue("KEN-5", "No Story has been written."),
-            issue("KEN-6", ""),
-            issue("KEN-7", "> **Story:** Saved choices persist."),
-            issue("KEN-8", "> **Story:** Readers can see recent activity."),
-            prerequisite,
-            issue("KEN-10", "> **Story:** Sign-in stays active."),
-            issue("KEN-11", ""),
-            issue("KEN-12", "> **Story:** Saved messages appear first."),
-            issue("KEN-13", "> **Story:** Readers can open their subscriptions."),
-            issue("KEN-16", "> **Story:** Messages appear in order."),
-            issue("KEN-17", "> **Story:** The app restores the last view."),
-            outside_window,
-            issue("KEN-23", ""), issue("KEN-24", ""), issue("KEN-25", ""), issue("KEN-26", ""), issue("KEN-27", "")
-        ]}
-    }}}));
-    world.plant("gh.json", &json!({
-        (report_closed_page("owner/repo", 1)): {"body": []},
-        (report_closed_page("dependency/repo", 1)): {"body": []},
-        "graphql": {"body": {"data": {"repository(owner:\"owner\", name:\"repo\")": {"issue(number:42)": {
-            "url": "https://github.com/owner/repo/issues/42",
-            "body": "> **Story:** The app keeps a user's saved choices.", "labels(first:100)": null
-        }, "issue(number:43)": {
-            "url": "https://github.com/owner/repo/issues/43",
-            "body": "> **Story:** Readers can export their saved choices.", "labels(first:100)": null
-        }, "issue(number:44)": {
-            "url": "https://github.com/owner/repo/issues/44",
-            "body": "> **Story:** Readers can reorder saved choices.", "labels(first:100)": null
-        }, "issue(number:45)": null, "issue(number:46)": {
-            "url": "https://github.com/owner/repo/issues/46",
-            "body": "> **Story:** Readers can group their saved choices.",
-            "labels(first:100)": {"nodes": [{"name": "blocked"}], "pageInfo": {"hasNextPage": false}}
-        }, "issue(number:47)": {
-            "url": "https://github.com/owner/repo/issues/47",
-            "body": "> **Story:** Readers can archive their saved choices.", "labels(first:100)": null
-        }}}}}
-    }));
-    let plain = report::render(&ctx, now).unwrap();
-    let (_, workers) = plain.split_once("\nActive workers:\n").unwrap();
-    let (active, rest) = workers.split_once("\nWorkers past 3.5 hours:\n").unwrap();
-    let (past, _) = rest.split_once("```\nCompleted").unwrap();
-    let verifying = plain
-        .split_once("\nPost-merge items waiting:")
-        .unwrap()
-        .1
-        .split_once("\nActive workers:")
-        .unwrap()
-        .0;
-    for (id, _, outcome) in regressions {
-        assert!(
-            verifying.lines().any(|line| line.contains(id)
-                && line.contains(&format!(
-                    "{outcome} _(the change has been integrated and final checks are pending)_"
-                ))),
-            "{id}: {verifying}"
-        );
-    }
-    let progress = section(&plain, "In progress");
-    let blocked = section(&plain, "Blocked");
-    let created_lines = section(&plain, "Linked issues created");
-    assert!(
-        created_lines.contains(concat!(
-            "- [KEN-4](https://linear.app/test/issue/KEN-4) Readers can find their saved settings _(opened since the last report and relates to current work)_.\n",
-            "  - Why: They can get back to work without setting up the app again.\n",
-        )),
-        "{created_lines}"
-    );
-    assert!(created_lines.contains(concat!(
-        "- [KEN-6121](https://linear.app/test/issue/KEN-6121) a read that cannot finish names the step that ran out of time _(opened since the last report and relates to current work)_.\n",
-        "  - Why: The owner cannot see or answer his open questions from VGS on home.\n",
-    )), "{created_lines}");
-    assert!(created_lines.contains(concat!(
-        "- [KEN-34](https://linear.app/test/issue/KEN-34) opened since the last report and relates to current work.\n",
-        "  - Why: Readers can compare the reports they received.\n",
-    )), "{created_lines}");
-    let check_line = |section: &str, words: &str| {
-        assert!(
-            section.lines().any(|line| line.contains(words)),
-            "{words}: {section}"
-        )
-    };
-    for (body, standing) in [
-        (active, "work is underway"),
-        (
-            past,
-            "work continues and the reason it is taking longer is unavailable",
-        ),
-        (progress, "work is underway"),
-    ] {
-        check_line(
-            body,
-            &format!(
-                "[old-1](https://linear.app/test/issue/KEN-1) the icons look sharp at every screen scale _({standing})_"
-            ),
-        );
-    }
-    check_line(
-        active,
-        "A notice gives readers the date of the next update _(checking whether the change works)_",
-    );
-    check_line(
-        active,
-        "The app keeps a user's saved choices _(checking whether the change works)_",
-    );
-    check_line(
-        verifying,
-        "A notice gives readers the date of the next update _(the change has been integrated and final checks are pending)_",
-    );
-    check_line(
-        verifying,
-        "The Story is too technical to give a plain outcome _(waiting for the scheduled time to check the change)_",
-    );
-    check_line(
-        verifying,
-        "Questions look the same in Slack and in Jarvis _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and the change has been integrated and final checks are pending)_",
-    );
-    check_line(
-        progress,
-        "Readers can find their saved settings _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and waiting for a worker slot to open)_",
-    );
-    check_line(
-        progress,
-        "The expected benefit is unavailable _(waiting for a worker slot to open)_",
-    );
-    check_line(
-        progress,
-        "People can reuse saved filters _(waiting for a worker slot to open)_",
-    );
-    for id in ["KEN-2", "KEN-28"] {
-        assert!(progress.lines().any(|line| line.contains(id) && line.contains("waiting for a worker slot to open")), "{progress}");
-    }
-    for (id, benefit) in [
-        (
-            "KEN-23",
-            "Readers can reopen their work _(the final checklist needs correction",
-        ),
-        (
-            "KEN-24",
-            "The credential value reaches tmux through no command line",
-        ),
-        (
-            "KEN-25",
-            "The readings are taken after the rebuild lands, so their old items can close",
-        ),
-        (
-            "KEN-26",
-            "The Story is too technical to give a plain outcome",
-        ),
-        (
-            "KEN-27",
-            "kendex-web's settings carry only the values that differ from today's package defaults",
-        ),
-    ] {
-        check_line(
-            verifying,
-            &format!("[{id}](https://linear.app/test/issue/{id}) {benefit}"),
-        );
-    }
-    for text in [
-        "Readers can save search results _(the issue was marked blocked and the reason is unavailable and waiting for a worker slot to open)_",
-        "[KEN-21](https://linear.app/test/issue/KEN-21) Readers can search past answers _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and waiting for a worker slot to open)_",
-        "[issue-43](https://github.com/owner/repo/issues/43) Readers can export their saved choices _(waiting for a worker slot to open)_",
-        "Readers can group their saved choices _(the issue was marked blocked and the reason is unavailable)_",
-        "Readers can archive their saved choices _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” to be integrated and the current tracker hold could not be checked)_",
-        "The app keeps a user's saved choices _(waiting for the owner's answer before work can continue)_",
-        "Saved choices persist _(on hold until the overseer restarts the work)_",
-        "Sign-in stays active _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” to be integrated)_",
-        "Readers can open their subscriptions _(paused because closing the finished work failed)_",
-        "The app restores the last view _(waiting for a worker slot to open)_",
-        "Readers can see recent activity _(paused because the provider has no capacity)_",
-        "Messages appear in order _(paused because the provider did not complete the request)_",
-    ] {
-        check_line(progress, text);
-        check_line(blocked, text);
-    }
-    check_line(
-        progress,
-        "[issue-44](https://github.com/owner/repo/issues/44) Readers can reorder saved choices _(whether another change is blocking the work could not be read)_",
-    );
-    assert!(!blocked.contains("issue-44"), "{blocked}");
-    check_line(
-        blocked,
-        "issue-45 The issue details could not be read _(whether work is blocked is unavailable)_",
-    );
-    for item_section in [progress, blocked] {
-        check_line(
-            item_section,
-            "Saved messages appear first _(waiting for its change to be integrated and no worker was active when the submission last showed a delay)_",
-        );
-    }
-    assert!(!blocked.contains("without an assigned worker"), "{blocked}");
-    check_line(
-        blocked,
-        "Submitted changes waiting without a known worker: 2.",
-    );
-    check_line(blocked, "Some stalled work could not be checked.");
-    check_line(
-        blocked,
-        "New work is on hold and a plain reason is unavailable.",
-    );
-    let completed = section(&plain, "Completed");
-    assert!(!completed.contains("KEN-11"), "{completed}");
-    assert!(!completed.contains("CC-3"), "{completed}");
-    check_line(
-        verifying,
-        "CC-3 The issue details could not be read _(the change has been integrated and final checks are pending)_",
-    );
-    check_line(
-        completed,
-        "Readers can find their saved reports _(the change has been integrated)_",
-    );
-    assert_eq!(
-        completed
-            .matches("Readers can find their saved reports")
-            .count(),
-        1,
-        "{plain}"
-    );
-    let room = section(&plain, "Headroom remaining");
-    for label in [
-        "shared 1:",
-        "shared 2:",
-        "60% of usage remains",
-        "75% of usage remains",
-    ] {
-        check_line(room, label);
-    }
-    for engineering in [
-        "Synthetic engineering title",
-        "config_dir=",
-        "review_rounds=",
-        "stage age=",
-        "Icons were fuzzy",
-        "verify-KEN-",
-        "verify-gh-",
-        "/private/settings.toml",
-        "private/repo",
-        "gpt-6.2-sol",
-        "Only a checklist and handoffs remain",
-        "Every hosted Pi lane",
-        "models.json",
-        "failed or could not be read",
-        "then return the reply by hand",
-        "another change needs the same files",
-        "replacement source",
-        "after release",
-    ] {
-        assert!(!plain.contains(engineering), "{engineering}: {plain}");
-    }
-    let batches: Vec<_> = lines(&world.path().join("linear.log"))
-        .into_iter()
-        .filter(|line| line.starts_with("issues bulk-get "))
-        .collect();
-    assert_eq!(
-        batches,
-        [
-            "issues bulk-get CC-3 KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-6117 KEN-6133 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
-        ]
-    );
-
-    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
-    assert_eq!(report::render(&ctx, now).unwrap(), plain);
-    set_report(&mut ctx, report::QUIET_HOURS_KEY, "0-23");
-    set_report(&mut ctx, report::ZONE_KEY, "UTC");
-    std::fs::create_dir_all(&ctx.settings.store.progress_report_dir).unwrap();
-    let summary = world.path().join("summary.md");
-    std::fs::write(
-        &summary,
-        "> **What's going well:** Readers have their saved reports.\n",
-    )
-    .unwrap();
-    let written = report::write(&ctx, now, &summary, true).unwrap();
-    let path = Path::new(written["path"].as_str().unwrap());
-    assert!(
-        path.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .ends_with("-succession.md")
-    );
-    assert_eq!(std::fs::read_to_string(path).unwrap(), plain);
-    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "on");
-    let technical = report::render(&ctx, now).unwrap();
-    assert!(technical.contains("issue stage age=unread"), "{technical}");
-    assert!(technical.contains("Rounds: review_rounds="), "{technical}");
-    assert!(
-        section(&technical, "Completed").contains("- KEN-2: direct push."),
-        "{technical}"
-    );
-    assert!(
-        section(&technical, "Headroom remaining").contains("config_dir="),
-        "{technical}"
-    );
-    assert!(technical.contains("Status: working"), "{technical}");
-    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
-    world.plant("linear.json", &json!({"issues list":{"body":created},"issues bulk-get":{"exit":1, "stderr":"Issues not read"}}));
-    let unread = report::render(&ctx, now).unwrap();
-    check_line(
-        section(&unread, "In progress"),
-        "old-1 The issue details could not be read _(whether another change is blocking the work could not be read)_",
-    );
-    check_line(
-        section(&unread, "Blocked"),
-        "old-1 The issue details could not be read",
-    );
-    assert!(
-        !section(&unread, "Blocked").contains("Nothing is blocking"),
-        "{unread}"
-    );
-    check_line(
-        section(&unread, "Linked issues created"),
-        "[KEN-4](https://linear.app/test/issue/KEN-4) Readers can find their saved settings",
-    );
-    assert!(
-        unread.contains("A notice gives readers the date of the next update"),
-        "{unread}"
-    );
-    ctx.shared
-        .lock()
-        .unwrap()
-        .tracker
-        .as_mut()
-        .unwrap()
-        .open
-        .insert("KEN-10".to_owned(), OpenHold::Label);
-    ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
-    let no_parser = report::render(&ctx, now).unwrap();
-    assert!(no_parser.contains("A notice gives readers the date of the next update _(the final checklist could not be read)_"), "{no_parser}");
-    check_line(
-        section(&no_parser, "Blocked"),
-        "KEN-10 The issue details could not be read _(the issue was marked blocked and the reason is unavailable)_",
-    );
-    check_line(
-        &no_parser,
-        "Questions look the same in Slack and in Jarvis _(waiting for a change it depends on and the final checklist could not be read)_",
-    );
-    assert!(
-        !section(&no_parser, "Completed").contains("KEN-11"),
-        "{no_parser}"
-    );
-    ctx.shared = Default::default();
-    ctx.settings.linear_team = Some("KEN".to_owned());
-    let no_inventory = report::render(&ctx, now).unwrap();
-    let completed = section(&no_inventory, "Completed");
-    assert!(!completed.contains("KEN-11"), "{completed}");
-    check_line(
-        completed,
-        "The list of completed Linear items could not be checked.",
-    );
-}
-
-#[test]
-fn report_uses_live_admission_for_queued_waits() {
-    if !isolated_row("report_uses_live_admission_for_queued_waits") {
-        return;
-    }
-    let world = World::new();
-    let mut ctx = world.report_context();
-    let packages = world.path().join(".agents/skills");
-    std::fs::create_dir_all(&packages).unwrap();
-    std::os::unix::fs::symlink(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../github")
-            .canonicalize()
-            .unwrap(),
-        packages.join("github"),
-    )
-    .unwrap();
-    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
-    ctx.shared = shared_with(Vec::new());
-    ctx.shared
-        .lock()
-        .unwrap()
-        .tracker
-        .as_mut()
-        .unwrap()
-        .open
-        .insert("KEN-2".to_owned(), tracker::OpenHold::Relation);
-    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-1", "KEN-2", "KEN-8"]}));
-    let tracker = world.path().join("queue-linear");
-    write_executable(
-        &tracker,
-        r#"#!/bin/bash
-here="$(dirname "$0")"
-case "$*" in
-  'issues get KEN-1 '*)
-    printf '%s\n' '{"id":"KEN-1","state":"Todo","state_type":"unstarted","parent_id":"KEN-3","blocked_by_launch":[],"launch_policy":{"blocked_label":"blocked","verifying":false}}' ;;
-  'issues get KEN-3 '*)
-    printf '%s\n' '{"id":"KEN-3","parent_id":"","blocked_by_launch":["KEN-4"]}' ;;
-  'issues get KEN-2 '*) echo "tracker unavailable" >&2; exit 1 ;;
-  'issues get KEN-8 '*)
-    printf '%s\n' '{"id":"KEN-8","state":"Done","state_type":"completed","blocked_by_launch":[]}' ;;
-  *) exec "$here/linear" "$@" ;;
+        r#"#!/bin/sh
+case "$1 $2 $3" in
+    "issues list --created-since") printf '%s\n' '[{"created_at":"2026-10-01T06:00:00.123Z"}]' ;;
+    "issues list --completed-since")
+        printf '{"code":"RATELIMITED","quota":{"limit":"%s","status":"missing","reset":"unavailable"}}\n' "$REPORT_QUOTA_LIMIT" >&2
+        exit 1
+        ;;
+    "issues list --canceled-since") printf '%s\n' '[]' ;;
+    *) exit 64 ;;
 esac
 "#,
     );
-    ctx.settings.reads.tracker_cli = tracker;
-    world.plant(
-        "linear.json",
-        &json!({
-            "teams get":{"body":{"key":"KEN"}},
-            "issues list":{"body":[]},
-            "issues bulk-get":{"body":{"issues":{"nodes":[{
-                "identifier":"KEN-4", "state":{"type":"unstarted"},
-                "description":"> **Story:** Readers keep their saved filters."
-            }]}}}
-        }),
-    );
-    world.plant(
-        "gh.json",
-        &json!({(report_closed_page("owner/repo", 1)): {"body": []}}),
-    );
-    let body = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
-    for section in [section(&body, "In progress"), section(&body, "Blocked")] {
-        assert!(section.contains("KEN-1 The issue details could not be read _(waiting for the change that delivers “Readers keep their saved filters”)_"), "{section}");
-        assert!(section.contains("KEN-2 The issue details could not be read _(waiting for a change it depends on and whether the work can start could not be read)_"), "{section}");
-    }
-    assert!(section(&body, "In progress").contains("KEN-8 The issue details could not be read _(the issue has ended and can no longer start)_"), "{body}");
-    assert!(!section(&body, "Blocked").contains("KEN-8"), "{body}");
-    ctx.settings.lane_cap = world
-        .settings_with(&[("ORCH_OVERSEER_LANES".to_owned(), "invalid".to_owned())])
-        .lane_cap;
-    let unread = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
-    assert!(section(&unread, "Blocked").contains("KEN-2 The issue details could not be read _(waiting for a change it depends on and the current queue admission could not be read)_"), "{unread}");
-}
-
-/// Blocked reads none only when every active lane's status was judged and
-/// no lane is blocked: a lane whose status read settles nothing, or refuses,
-/// is named unread, alone or beside a post-PR stop, and none is never
-/// printed then.
-#[test]
-fn report_blocked_reads_none_only_when_every_active_lane_was_read() {
-    let world = World::new();
-    let _ = world.report_context();
-    completed_empty_heartbeat(&world);
-    world.plant("gh.json", &json!({}));
-    let server = Server::start(world.path(), "fleet");
-    let pane = server.open_window("gh-2", world.path(), "bash --norc --noprofile");
-    let root = world.path().display().to_string();
-    let running = |item: &str, launch: Value| {
-        json!({"item":item,"status":"running","harness":"claude","window":"gh-2",
-            "launched_at":"2026-09-29T06:00:00Z","mail_root":root,"launch":launch})
-    };
-    let judged = running("KEN-2", json!({"pane":pane,"server":server.pid}));
-    let tmux = [
-        ("TMUX", format!("{},0,0", server.socket.display())),
-        ("AGENT_RUNTIME_TMUX_SESSION", server.session.clone()),
-    ];
-    let tracker = world.path().join("linear");
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[judged.clone()]}));
-    let body = render_body(&world, &tracker, &tmux);
-    assert!(
-        body.contains("- KEN-2: Running; ") && body.contains("\n  - Status: exited; stage: "),
-        "{body}"
-    );
-    let blocked = section(&body, "Blocked");
-    assert!(
-        blocked.starts_with(
-            "- None; source: lane status of every active lane, each lane's post-PR stop and the standing launch holds; as of "
-        ) && blocked.lines().count() == 1,
-        "{body}"
-    );
-    // A lane whose status settles nothing and one whose read refuses: each
-    // named unread, with no blocker found and no none; then beside the
-    // post-PR stop the judged lane's item state holds from its current
-    // session.
-    let mut lanes = vec![
-        judged,
-        running("KEN-3", json!({})),
-        running("KEN-4", json!({})),
-        running("KEN-4", json!({})),
-    ];
-    let since: u64 = 1_769_700_000;
-    let standing = json!({"name": "review-round-cap", "gate": "review",
-        "remaining": ["one unresolved review thread", "CI red"], "at": since + 60});
-    for stop in [false, true] {
-        if stop {
-            lanes[0]["session_since"] = json!(agent_runtime::clock::iso_utc(since));
-            std::fs::create_dir_all(world.path().join("tmp")).unwrap();
-            std::fs::write(
-                support::item_record(&world.path().join("tmp"), "KEN-2"),
-                json!({ "post_pr_stop": standing }).to_string(),
-            )
-            .unwrap();
-        }
-        world.write_fleet(&json!({"issue_id":"oversee","lanes":lanes}));
-        let body = render_body(&world, &tracker, &tmux);
-        let mut blocked: Vec<&str> = section(&body, "Blocked").lines().collect();
-        if stop {
-            assert_eq!(
-                blocked.first(),
-                Some(
-                    &"- KEN-2 waits on a stopped review gate, review-round-cap: one unresolved review thread; CI red"
-                ),
-                "{body}"
-            );
-            blocked.remove(0);
-        }
-        assert_eq!(blocked.len(), 2, "{body}");
-        assert!(
-            blocked[0].starts_with(
-                "- Unread for KEN-3: unjudged (pane-unrecorded); source: lane status; as of "
-            ),
-            "{body}"
-        );
-        assert!(
-            blocked[1].starts_with("- Unread for KEN-4: ")
-                && blocked[1].contains("lane-ambiguous")
-                && blocked[1].contains("; source: lane status; as of "),
-            "{body}"
-        );
-    }
-    std::fs::write(
-        support::item_record(&world.path().join("tmp"), "KEN-2"),
-        json!({"post_pr_stop": {"name": "disarm-unconfirmed", "gate": "merge",
-            "remaining": ["private/config.toml"], "at": since + 60}})
-        .to_string(),
-    )
-    .unwrap();
-    let body = render_body(
-        &world,
-        &tracker,
-        &[
-            tmux[0].clone(),
-            tmux[1].clone(),
-            ("COMMUNICATION_TECHNICAL", "off".to_owned()),
-        ],
-    );
-    assert!(
-        section(&body, "Blocked")
-            .contains("the change can still merge while no worker is watching"),
-        "{body}"
-    );
-    assert!(!body.contains("private/config.toml"), "{body}");
-}
-
-fn completed_empty_heartbeat(world: &World) {
-    let mut baseline = Baseline::default();
-    baseline.apply(watch::Change::Set {
-        kind: "open-pr-idle".into(),
-        identity: "fleet".into(),
-        value: json!([epoch("2026-10-01T12:00:00Z"), []]).to_string(),
-    });
-    baseline.store(&world.paths().baseline).unwrap();
-}
-
-#[test]
-fn report_blocked_names_a_post_pr_stop_whose_item_cannot_be_read() {
-    let world = World::new();
-    let _ = world.report_context();
-    world.plant("gh.json", &json!({}));
-    let server = Server::start(world.path(), "fleet");
-    let pane = server.open_window("gh-2", world.path(), "bash --norc --noprofile");
-    let state = world.path().join("tmp");
-    std::fs::create_dir_all(&state).unwrap();
-    std::fs::write(support::item_record(&state, "KEN-2"), "{").unwrap();
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[{
-        "item":"KEN-2","status":"running","harness":"claude","window":"gh-2",
-        "launched_at":"2026-09-29T06:00:00Z","session_since":"2026-09-29T06:00:00Z",
-        "mail_root":world.path(),"launch":{"pane":pane,"server":server.pid}
-    }]}));
-    let body = render_body(
-        &world,
-        &world.path().join("linear"),
-        &[
-            ("TMUX", format!("{},0,0", server.socket.display())),
-            ("AGENT_RUNTIME_TMUX_SESSION", server.session.clone()),
-        ],
-    );
-    let blocked = section(&body, "Blocked").trim();
-    assert!(
-        blocked.contains("- Unread for KEN-2: post_pr_stop unread; source: lane status; as of "),
-        "{blocked}"
-    );
-}
-
-/// A lane the watch holds over its landing or its close is listed under In
-/// progress with the hold's cause, whatever its status but done: the
-/// tracker duty's `terminal-close` row, held or refused, and an open
-/// `close-resources` intent. A stopped lane with no hold, or whose close
-/// ended, stays unlisted, and so does a done lane under a stale row.
-#[test]
-fn report_lists_a_lane_held_over_its_landing_or_close_with_its_cause() {
-    let world = World::new();
-    world.plant(
-        "gh.json",
-        &json!({
-            "repos/owner/repo/pulls?state=closed&head=owner%3Aken-11&per_page=100&page=1":
-                {"exit": 1, "stderr": "HTTP 500"},
-            "repos/owner/repo/pulls?state=open&per_page=100&page=1": {"body": []},
-            "repos/owner/repo/pulls?state=all&head=owner%3Aken-11&per_page=100&page=1": {"body": []},
-            "repos/owner/repo/pulls?state=all&head=owner%3Aken-12&per_page=100&page=1": {"body": []}
-        }),
-    );
-    let lane = |item: &str, status: &str| json!({"item":item,"status":status,"launched_at":"2026-09-29T06:00:00Z"});
-    let close = |item: &str, outcome: &str| {
-        json!({"id":format!("close-{item}"),"op":"close-resources","target":item,
-            "created_at":"2026-09-30T06:00:00Z","outcome":outcome,
-            "observation":{"host_close":"unanswered","cause":"ssh exit 255"}})
-    };
-    let mut parked = lane("KEN-13", "parked");
-    parked["parked"] = json!({"pr": 7});
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[
-        lane("KEN-11", "stopped"), lane("KEN-12", "stopped"), parked,
-        lane("KEN-14", "stopped"), lane("KEN-15", "done")
-    ],"intents":[close("KEN-13", "unconfirmed"), close("KEN-14", "confirmed")]}));
-    let ctx = world.report_context();
-    world.plant(
-        "linear.json",
-        &json!({
-            "statuses list": {"body": [{"name": "In Progress", "type": "started"}]},
-            "issues list": {"body": []},
-            "issues bulk-get": {"body": {"issues": {"nodes": [
-                {"identifier": "KEN-11", "state": {"type": "canceled"}},
-                {"identifier": "KEN-12", "state": {"type": "started"}},
-                {"identifier": "KEN-13", "state": {"type": "started"}},
-                {"identifier": "KEN-14", "state": {"type": "started"}}
-            ]}}}
-        }),
-    );
-    let mut settings = ctx.settings.clone();
-    settings.linear_team = Some("kendex".to_owned());
-    settings.reach = Some(agent_runtime::effects::Reach {
-        mail_program: world.real_report_mail(),
-        mail_root: world.path().to_owned(),
-        notice_to: agent_runtime::effects::NoticeAudience::Owner,
-        socket: Some(world.path().join("no-server")),
-    });
-    let mut duty = tracker::body(tracker::Context {
-        fleet: ctx.fleet.clone(),
-        settings,
-        since: None,
-        gh: ctx.gh.clone(),
-        repos: ctx.repos.clone(),
-        locking: Locking::FLOCK,
-        nonce: 7,
-        owner: None,
-        shared: ctx.shared.clone(),
-    });
-    let now = epoch("2026-10-01T14:00:00Z");
-    let mut baseline = Baseline::default();
-    let produced = pass(
-        Duty::Tracker,
-        &mut duty,
-        &mut baseline,
-        &FakeClock::new(),
-        now,
-    )
-    .unwrap();
-    assert_eq!(produced.failed, None);
-    let landing = baseline
-        .get(tracker::TERMINAL_CLOSE_ROW, "KEN-11")
-        .unwrap()
-        .to_owned();
-    for (item, value) in [
+    for (limit, cause) in [
         (
-            "KEN-12",
-            "canceled|2026-09-29T06:00:00Z|close-failed cause=boxes-unsettled",
+            "complexity",
+            "Linear refused the read because the limit on how much work queries can do was reached.",
         ),
-        ("KEN-15", landing.as_str()),
+        (
+            "endpoint",
+            "Linear refused the read because the limit for this type of request was reached.",
+        ),
+        (
+            "unknown",
+            "Linear refused the read because a usage limit was reached.",
+        ),
     ] {
-        baseline.apply(watch::Change::Set {
-            kind: tracker::TERMINAL_CLOSE_ROW.to_owned(),
-            identity: item.to_owned(),
-            value: value.to_owned(),
-        });
-    }
-    baseline
-        .store(&Paths::of(&ctx.fleet).unwrap().baseline)
-        .unwrap();
-    let body = report::render(&ctx, now).unwrap();
-    let listed: Vec<&str> = section(&body, "In progress")
-        .lines()
-        .filter(|l| l.starts_with("- KEN-"))
-        .collect();
-    assert!(
-        listed.first().is_some_and(|row| row.starts_with(
-            "- KEN-11: Stopped, no pull request; held: landing unrecorded (merged-unread "
-        )),
-        "{body}"
-    );
-    assert_eq!(
-        listed[1..],
-        [
-            "- KEN-12: Stopped, no pull request; held: close refused (close-failed cause=boxes-unsettled).",
-            "- KEN-13: Parked, #7; held: close unconfirmed (host_close=unanswered cause=ssh exit 255).",
-        ],
-        "{body}"
-    );
-}
-
-/// A running lane's context line names the gap its turn end recorded where
-/// no reading stands, and says unrecorded where no record stands.
-#[test]
-fn report_names_the_gap_a_lanes_context_record_carries() {
-    let world = World::new();
-    let root = world.path().display().to_string();
-    let running = |item: &str| {
-        json!({"item":item,"status":"running","harness":"copilot","session_id":"s1",
-            "launched_at":"2026-10-01T06:00:00Z","mail_root":root})
-    };
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[running("KEN-7"), running("KEN-8")]}));
-    let mailbox = world.path().join("tmp/lane-mail/KEN-7");
-    std::fs::create_dir_all(&mailbox).unwrap();
-    std::fs::write(
-        mailbox.join("context.json"),
-        json!({"harness":"copilot","tokens":null,"window":null,"session_id":"s1",
-            "gap":"context-unmeasurable","at":"2026-10-01T13:00:00Z"})
-        .to_string(),
-    )
-    .unwrap();
-    let ctx = world.report_context();
-    let body = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
-    let context = |item: &str| {
-        body.split(&format!("- {item}: "))
-            .nth(1)
-            .and_then(|lane| lane.lines().find(|l| l.starts_with("  - Context: ")))
-            .unwrap_or_default()
-            .to_owned()
-    };
-    assert_eq!(
-        [context("KEN-7"), context("KEN-8")],
-        [
-            "  - Context: gap=context-unmeasurable standing=Current.",
-            "  - Context: unrecorded."
-        ],
-        "{body}"
-    );
-}
-
-#[test]
-fn report_in_progress_names_open_and_merged_pull_requests() {
-    let world = World::new();
-    let root = world.path().display().to_string();
-    let running = |item: &str, extra: Value| {
-        let mut lane = json!({"item":item,"status":"running","harness":"claude",
-            "launched_at":"2026-10-01T06:00:00Z","mail_root":root});
-        lane.as_object_mut()
+        let (body, diagnostics) =
+            render_read(&world, &linear, &[("REPORT_QUOTA_LIMIT", limit.to_owned())]);
+        let (_, sections) = body
+            .strip_prefix("## Numbers\n\n")
             .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        lane
-    };
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[
-        {"item":"KEN-21","status":"done","launched_at":"2026-09-30T06:00:00Z"},
-        running("KEN-21", json!({})),
-        running("KEN-22", json!({})),
-        running("KEN-23", json!({})),
-        running("KEN-24", json!({"pending_pr": {"pr": 40, "repo": "owner/repo", "head": "abc"}})),
-        running("KEN-25", json!({"repo": "Lane/Repo"})),
-        running("KEN-4933", json!({})),
-        running("KEN-5544", json!({})),
-        running("issue-42", json!({"tracker": "github", "repo": "Owner/Repo"}))
-    ]}));
-    let open = |repo: &str, number: u64, branch: &str, title: &str| {
-        let owner = repo.split('/').next().unwrap();
-        json!({"number":number,"state":"open","title":title,"body":"","merged_at":null,
-            "merge_commit_sha":null,"author_association":"NONE",
-            "base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,
-            "head":{"sha":"0000000000000000000000000000000000000000","ref":branch,
-                "repo":{"full_name":repo,"owner":{"login":owner,"type":"User"}}}})
-    };
-    let key = |repo: &str| format!("repos/{repo}/pulls?state=open&per_page=100&page=1");
-    let head = |repo: &str, branch: &str| {
-        let owner = repo.split('/').next().unwrap();
-        format!("repos/{repo}/pulls?state=all&head={owner}%3A{branch}&per_page=100&page=1")
-    };
-    let mut planted = json!({});
-    for repo in ["owner/repo", "other/repo", "lane/repo"] {
-        for branch in [
-            "ken-21", "ken-22", "ken-23", "ken-25", "ken-4933", "ken-5544",
-        ] {
-            planted[head(repo, branch)] = json!({"body": []});
-        }
+            .split_once("\n\n")
+            .unwrap();
+        assert_eq!(
+            sections.split_once("\n\n").unwrap().0,
+            format!("- Issues opened: 1\n- Issues marked done: {cause}\n- Issues cancelled: 0")
+        );
+        assert!(
+            diagnostics.contains(&format!(
+                "report-verified-unread cause=tracker-quota status=missing reset=unavailable limit={limit}"
+            )),
+            "{diagnostics}"
+        );
     }
-    planted[key("owner/repo")] = json!({"body": [
-        open("owner/repo", 33, "ken-99", "fix(KEN-99): a stranger's work"),
-        open("owner/repo", 32, "claude/side", "feat(KEN-22): the report rows"),
-        open("owner/repo", 31, "ken-21", "Report the rows")
-    ]});
-    planted[key("other/repo")] =
-        json!({"body": [open("other/repo", 31, "ken-21", "Ship the consumer")]});
-    planted[key("lane/repo")] = json!({"body": [open("lane/repo", 51, "ken-25", "Wire the lane")]});
-    planted[head("owner/repo", "ken-21")] =
-        json!({"body": [open("owner/repo", 31, "ken-21", "Report the rows")]});
-    // KEN-4933 had no recorded pull request. Its #6793 was open at report
-    // time. A branch read must find it even when the open list omits it.
-    planted[head("owner/repo", "ken-4933")] =
-        json!({"body": [open("owner/repo", 6793, "ken-4933", "Ship the changes")]});
-    let mut closed = open("owner/repo", 6827, "ken-5544", "Abandoned attempt");
-    closed["state"] = json!("closed");
-    let mut merged = open("owner/repo", 6828, "ken-5544", "Ship the fixes");
-    merged["state"] = json!("closed");
-    merged["merged_at"] = json!("2026-09-29T20:02:00Z");
-    planted[head("owner/repo", "ken-5544")] = json!({"body": [closed, merged]});
-    planted[head("owner/repo", "issue-42")] =
-        json!({"body": [open("owner/repo", 42, "issue-42", "Own issue")]});
-    let mut other_issue = open("other/repo", 52, "issue-42", "Connected repo issue");
-    other_issue["state"] = json!("closed");
-    other_issue["merged_at"] = json!("2026-09-29T20:02:00Z");
-    planted[head("other/repo", "issue-42")] = json!({"body": [other_issue]});
+}
+
+#[test]
+fn report_uses_one_headroom_line_per_provider_and_represents_unread_accounts() {
+    if !isolated_row("report_uses_one_headroom_line_per_provider_and_represents_unread_accounts") {
+        return;
+    }
+    let world = World::new();
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":[]}));
     let mut ctx = world.report_context();
-    ctx.settings.reads.connected_repos = vec!["other/repo".to_owned()];
     let now = epoch("2026-10-01T14:00:00Z");
-    let rows = |planted: &Value| -> (Vec<String>, String) {
-        world.plant("gh.json", planted);
-        let body = report::render(&ctx, now).unwrap();
-        let rows = section(&body, "In progress")
-            .lines()
-            .filter(|l| l.starts_with("- KEN-") || l.starts_with("- issue-"))
-            .map(str::to_owned)
-            .collect();
-        (rows, body)
-    };
-    let (listed, body) = rows(&planted);
-    assert!(body.contains("window: 2026-09-30T06:00:00Z to"), "{body}");
-    assert_eq!(
-        listed,
-        [
-            "- KEN-21: Running, owner/repo#31, other/repo#31.",
-            "- KEN-22: Running, owner/repo#32.",
-            "- KEN-23: Running, no pull request.",
-            "- KEN-24: Running, owner/repo#40.",
-            "- KEN-25: Running, lane/repo#51.",
-            "- KEN-4933: Running, owner/repo#6793.",
-            "- KEN-5544: Running, owner/repo#6828.",
-            "- issue-42: Running, owner/repo#42."
-        ],
-        "{body}"
-    );
-    // The lane's repository, which neither `--repo` nor the connected list
-    // names, refused, then answered 404.
-    let mut refused = planted.clone();
-    refused[key("lane/repo")] = json!({"exit": 1, "stderr": "HTTP 500"});
-    let mut absent = planted.clone();
-    absent.as_object_mut().unwrap().remove(&key("lane/repo"));
-    for unread in [refused, absent] {
-        let (listed, body) = rows(&unread);
-        assert_eq!(listed.len(), 8, "{body}");
-        for row in listed.iter().filter(|row| !row.starts_with("- KEN-24:")) {
-            assert!(
-                row.contains(": Running, pull request unread (") && row.contains("report-open"),
-                "{body}"
+    let local_ok = "ok room 60 2026-10-05T00:00:00Z";
+    let second_ok = "ok room 74 2026-10-05T00:00:00Z";
+    let mut codex = account_record("codex-private", "local", "unreachable unmeasured - -");
+    codex["harness"] = json!("codex");
+    let mut pi = account_record("pi-private", "host", "unreachable unmeasured - -");
+    pi["harness"] = json!("pi");
+    let provider_dir = world.path().join("provider-copy");
+    std::os::unix::fs::symlink(world.home_dir("claude-private"), &provider_dir).unwrap();
+    for (local_reading, provider_reading, second_reading, expected) in [
+        (
+            local_ok,
+            "rate_limited room 20 2026-10-05T00:00:00Z",
+            second_ok,
+            "- Claude: 47% remaining on average (2 accounts), using saved readings where refreshes were rate limited.",
+        ),
+        (
+            local_ok,
+            "unreachable unmeasured - -",
+            second_ok,
+            "- Claude: 67% remaining on average (2 accounts).",
+        ),
+        (
+            local_ok,
+            "rate_limited unmeasured - -",
+            second_ok,
+            "- Claude: 67% remaining on average (2 accounts).",
+        ),
+        (
+            "rate_limited room 36 2026-10-05T00:00:00Z",
+            "unreachable unmeasured - -",
+            second_ok,
+            "- Claude: 55% remaining on average (2 accounts), using saved readings where refreshes were rate limited.",
+        ),
+        (
+            local_ok,
+            "ok room 20 2026-10-05T00:00:00Z",
+            "unreachable unmeasured - -",
+            "- Claude: usage could not be read for 1 of 2 accounts.",
+        ),
+    ] {
+        let mut first = account_record("claude-private", "local", local_reading);
+        let cached_local_refusal = first["status"] == "rate_limited";
+        if cached_local_refusal {
+            // Let the normal cache expire while the 429 can still use the saved figure.
+            first["usage_age_s"] = json!(120);
+        }
+        let mut provider = account_record("claude-hosted", "host", provider_reading);
+        provider["config_dir"] = json!(provider_dir);
+        let second = account_record("claude-private2", "local", second_reading);
+        let mut reads = plant_accounts(
+            world.path(),
+            world.path(),
+            Some("fleet-vm"),
+            &[first, provider, second, codex.clone(), pi.clone()],
+            now,
+        );
+        if cached_local_refusal {
+            reads.push(("AGENT_RUNTIME_USAGE_TTL".to_owned(), "60".to_owned()));
+        }
+        ctx.settings = world.settings_with(&reads);
+        ctx.settings.lane_mail_cli = world.real_report_mail();
+        for technical in ["off", "on"] {
+            set_report(&mut ctx, "COMMUNICATION_TECHNICAL", technical);
+            let body = report::render(&ctx, now).unwrap();
+            assert_eq!(
+                body.split_once("## Headroom remaining\n\n")
+                    .unwrap()
+                    .1
+                    .lines()
+                    .collect::<Vec<_>>(),
+                [
+                    expected,
+                    "- Codex: usage could not be read for 1 of 1 account.",
+                    "- Pi: usage could not be read for 1 of 1 account.",
+                ],
+                "local={local_reading}, provider={provider_reading}\n{body}"
             );
         }
-        assert_eq!(listed[3], "- KEN-24: Running, owner/repo#40.", "{body}");
     }
-    let mut refused_head = planted;
-    refused_head[head("owner/repo", "ken-4933")] = json!({"exit": 1, "stderr": "HTTP 500"});
-    let (after_refusal, body) = rows(&refused_head);
-    assert_eq!(after_refusal.len(), listed.len(), "{body}");
-    assert_eq!(
-        after_refusal[6], "- KEN-5544: Running, owner/repo#6828.",
-        "{body}"
-    );
-    assert_eq!(after_refusal[..5], listed[..5], "{body}");
-    assert!(
-        after_refusal[5].starts_with("- KEN-4933: Running, pull request unread (")
-            && after_refusal[5].contains("report-head"),
-        "{body}"
-    );
-    assert_eq!(after_refusal[7], listed[7], "{body}");
-}
-
-/// Blocked names each standing row that holds launches while its end has
-/// not come: one held until lifted, one until an event and one whose end
-/// time is ahead, never one whose end time has passed nor an instruction
-/// that holds no launch; a mark that is not a boolean is named unread; and
-/// none is printed only where nothing holds.
-#[test]
-fn report_blocked_names_each_standing_launch_hold_in_force() {
-    let world = World::new();
-    completed_empty_heartbeat(&world);
-    let row = |id: &str, end: &str, holds: Value| {
-        let mut row = json!({"at":"2026-10-01T06:00:00Z","id":id,"scope":"fleet","end":end,
-            "text":format!("hold launches for {id}")});
-        if !holds.is_null() {
-            row["holds_launches"] = holds;
-        }
-        row
-    };
-    let ctx = world.report_context();
-    let now = epoch("2026-10-01T14:00:00Z");
-    let blocked = |standing: Value| -> Vec<String> {
-        world.write_fleet(&json!({"issue_id":"oversee","lanes":[],"standing":standing}));
-        let body = report::render(&ctx, now).unwrap();
-        section(&body, "Blocked")
-            .lines()
-            .filter(|l| l.starts_with("- "))
-            .map(str::to_owned)
-            .collect()
-    };
-    let lines = blocked(json!([
-        row("n-1", "until lifted", json!(true)),
-        row("n-2", "KEN-5429 merges", json!(true)),
-        row("n-3", "2026-10-02T00:00:00Z", json!(true)),
-        row("n-4", "2026-10-01T13:59:59Z", json!(true)),
-        row("n-5", "until lifted", json!(false)),
-        row("n-6", "until lifted", Value::Null),
-        row("n-7", "until lifted", json!("yes"))
-    ]));
-    assert_eq!(
-        lines[..3],
-        [
-            "- Standing launch hold n-1: hold launches for n-1; end: until lifted; since 2026-10-01T06:00:00Z.",
-            "- Standing launch hold n-2: hold launches for n-2; end: KEN-5429 merges; since 2026-10-01T06:00:00Z.",
-            "- Standing launch hold n-3: hold launches for n-3; end: 2026-10-02T00:00:00Z; since 2026-10-01T06:00:00Z.",
-        ],
-        "{lines:?}"
-    );
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    assert!(
-        lines[3].starts_with("- Unread standing row n-7: holds_launches is \"yes\"; "),
-        "{lines:?}"
-    );
-    let lines = blocked(json!([
-        row("n-4", "2026-10-01T13:59:59Z", json!(true)),
-        row("n-5", "until lifted", json!(false))
-    ]));
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].starts_with("- None; "), "{lines:?}");
-}
-
-/// A fleet named by `--state` has its lanes' facts read from its own record,
-/// and a lane with no checkout on this disk counts the item record beside
-/// that fleet, never the configured fleet's of the same key.
-#[test]
-fn report_reads_lane_facts_of_the_fleet_its_state_names() {
-    let world = World::new();
-    let other = world.path().join("other");
-    std::fs::create_dir(&other).unwrap();
-    let fleet = other.join(FLEET_FILE_NAME);
-    std::fs::write(
-        &fleet,
-        json!({"issue_id":"oversee","triaged":[],"launch_queue":[],"fleet_log":[],"lanes":[
-            {"item":"KEN-6","status":"preparing","harness":"claude","launched_at":"2026-10-01T06:00:00Z"}
-        ]})
-        .to_string(),
-    )
-    .unwrap();
-    for (dir, rounds) in [(other.as_path(), 2), (world.path(), 7)] {
-        std::fs::write(
-            support::item_record(dir, "KEN-6"),
-            json!({"rereview_cycles":rounds,"restacks":1,"stages":[]}).to_string(),
-        )
-        .unwrap();
-    }
-    let mut ctx = world.report_context();
-    ctx.fleet = fleet;
-    let body = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
-    let worker = body
-        .split("- KEN-6: Preparing; ")
-        .nth(1)
-        .unwrap_or_default();
-    assert!(worker.contains("\n  - Status: unjudged; stage: "), "{body}");
-    assert!(
-        worker.contains("\n  - Rounds: review_rounds=2 fix_receipts=0 "),
-        "{body}"
-    );
-    assert!(!body.contains("Lane facts: unread"), "{body}");
 }
 
 #[test]
@@ -6616,7 +4908,7 @@ fn report_notice_reads_its_attachment_after_a_lost_reply_and_retries_a_refused_s
         assert!(
             report::render(&ctx, now + 60)
                 .unwrap()
-                .contains("window: 2026-10-01T14:00:00Z to"),
+                .contains("from 2026-10-01T14:00:00Z to"),
             "{mode}"
         );
         assert_eq!(
@@ -6669,32 +4961,11 @@ fn report_due_counts_distinct_direct_push_items_and_preserves_a_capped_old_windo
         report::due(&ctx, now, None).unwrap().as_deref(),
         Some("report-due reason=issues since=2026-09-01T06:00:00Z landed=1")
     );
-    assert!(
-        report::render(&ctx, now)
-            .unwrap()
-            .contains("`Next report: after 2 distinct landed items`")
-    );
     set_report(&mut ctx, report::ENABLED_KEY, "off");
     assert_eq!(report::due(&ctx, now, None).unwrap(), None);
-    assert!(
-        report::render(&ctx, now)
-            .unwrap()
-            .contains("`Next report: cadence disabled`")
-    );
     set_report(&mut ctx, report::ENABLED_KEY, "on");
     set_report(&mut ctx, report::ISSUES_KEY, "0");
     assert_eq!(report::due(&ctx, now, None).unwrap(), None);
-    let body = report::render(&ctx, now).unwrap();
-    assert!(body.contains("`Next report: cadence disabled`"));
-    assert!(body.contains("\nUse 1: none\n"), "{body}");
-    assert!(
-        body.contains("```\nWaiting on you\n```\n\n- Nothing.\n"),
-        "{body}"
-    );
-    assert!(
-        body.contains("Earlier merges not listed; GitHub window starts 2026-09-25T14:00:00Z."),
-        "{body}"
-    );
     // The minutes trigger alone: due at its interval, not a second short.
     let one = |launched: u64| json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":clock::iso_utc(launched)}]});
     set_report(&mut ctx, report::MINUTES_KEY, "120");
@@ -6743,13 +5014,6 @@ fn report_due_counts_distinct_direct_push_items_and_preserves_a_capped_old_windo
         report::due(&ctx, now, None).unwrap_err().fields(),
         vec![("cause".to_owned(), "cycle-time".to_owned())]
     );
-    let mut stamped = fleet("2026-10-02T06:00:00Z", Vec::new());
-    stamped["fleet_log"] = json!([{"kind":"use1","at":"yesterday","outcome":"fallback"}]);
-    world.write_fleet(&stamped);
-    assert_eq!(
-        report::render(&ctx, now).unwrap_err().fields(),
-        vec![("cause".to_owned(), "use1-time".to_owned())]
-    );
     // A landing before the marker counts for nothing; past the lookback
     // no landing is no due.
     world.write_fleet(&fleet(
@@ -6760,20 +5024,6 @@ fn report_due_counts_distinct_direct_push_items_and_preserves_a_capped_old_windo
     set_report(&mut ctx, report::ISSUES_KEY, "2");
     world.write_fleet(&fleet("2026-09-01T06:00:00Z", Vec::new()));
     assert_eq!(report::due(&ctx, now, None).unwrap(), None);
-    // ORCH_REPORT_UPCOMING caps the queued lines.
-    set_report(&mut ctx, report::UPCOMING_KEY, "2");
-    world.write_fleet(
-        &json!({"issue_id":"oversee","launch_queue":["KEN-1","KEN-7","KEN-8","KEN-9"],
-        "lanes":[{"item":"KEN-1","status":"done","launched_at":"2026-10-02T06:00:00Z"}]}),
-    );
-    let body = report::render(&ctx, now).unwrap();
-    assert!(
-        body.contains(
-            "- Queued KEN-7: launch admission pending.\n- Queued KEN-8: launch admission pending.\n"
-        ),
-        "{body}"
-    );
-    assert!(!body.contains("- Queued KEN-9:"), "{body}");
     // The due count is unread if the closed pull list fails or is malformed.
     ctx.repos = vec!["owner/repo".to_owned()];
     let closed = report_closed_page("owner/repo", 1);
@@ -6819,12 +5069,13 @@ fn report_closed_page(repo: &str, page: usize) -> String {
 }
 
 #[test]
-fn report_completed_reads_the_lanes_own_repository() {
-    if !isolated_row("report_completed_reads_the_lanes_own_repository") {
+fn report_due_counts_merges_from_the_lanes_repository() {
+    if !isolated_row("report_due_counts_merges_from_the_lanes_repository") {
         return;
     }
     let world = World::new();
     let mut ctx = world.report_context();
+    set_report(&mut ctx, report::ISSUES_KEY, "1");
     ctx.settings.reads.connected_repos = vec!["other/repo".to_owned()];
     let now = epoch("2026-10-01T14:00:00Z");
     let mut planted = json!({});
@@ -6855,323 +5106,48 @@ fn report_completed_reads_the_lanes_own_repository() {
             {"item":"issue-42","tracker":"github","status":"done","repo":github_repo,"cycle":cycle,
                 "launched_at":"2026-10-01T06:00:00Z"}
         ]}));
-        let body = report::render(&ctx, now).unwrap();
-        let completed = section(&body, "Completed");
-        let pull =
-            "fix(KEN-25): Wire the lane ([lane/repo#51](https://github.com/lane/repo/pull/51)).";
-        assert!(
-            completed.contains(&format!("- KEN-25: {pull}")),
-            "{completed}"
-        );
+        let landed = if matches_issue { 2 } else { 1 };
         assert_eq!(
-            completed.contains(&format!("- issue-42: {pull}")),
-            matches_issue,
-            "lane repo {github_repo:?}, PR repo {recorded_repo:?}: {completed}"
+            report::due(&ctx, now, None).unwrap().as_deref(),
+            Some(
+                format!("report-due reason=issues since=2026-10-01T06:00:00Z landed={landed}")
+                    .as_str()
+            ),
+            "lane repo {github_repo:?}, PR repo {recorded_repo:?}"
         );
     }
 
     planted.as_object_mut().unwrap().remove(&lane_closed);
     world.plant("gh.json", &planted);
-    let body = report::render(&ctx, now).unwrap();
-    let completed = section(&body, "Completed");
-    assert!(
-        completed.starts_with("- Unread; source: GitHub; cause: ")
-            && completed.contains("github-read-failed")
-            && completed.contains("repos/lane/repo/pulls?state=closed"),
-        "{completed}"
-    );
-    assert!(
-        !completed.contains("None recorded in the window"),
-        "{completed}"
+    assert_eq!(
+        report::due(&ctx, now, None).unwrap_err().key(),
+        "github-read-failed"
     );
 }
 
 #[test]
-fn report_keeps_github_final_checks_outside_completed() {
-    if !isolated_row("report_keeps_github_final_checks_outside_completed") {
-        return;
-    }
-    let world = World::new();
-    let mut ctx = world.report_context();
-    let now = epoch("2026-10-01T14:00:00Z");
-    ctx.shared = shared_with(Vec::new());
-    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[
-        {"item":"issue-7", "tracker":"github", "status":"done", "repo":"other/repo",
-         "launched_at":"2026-10-01T06:00:00Z"},
-        {"item":"issue-8", "tracker":"github", "status":"done", "repo":"other/repo",
-         "launched_at":"2026-10-01T06:00:00Z"}
-    ]}));
-    let pulls: Vec<_> = [7, 8].into_iter().map(|number| json!({
-        "number":number,"state":"closed","title":"Merged work","body":"",
-        "merged_at":"2026-10-01T07:00:00Z","merge_commit_sha":null,"author_association":"NONE",
-        "base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,
-        "head":{"sha":"0000000000000000000000000000000000000000","ref":format!("issue-{number}"),
-            "repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}
-    })).collect();
-    let checklist = "> **Story:** Readers can export their reports.\n\n## Done when\n- [ ] Branch work lands\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release other/repo v*; Deadline: +24h\n";
-    let inventory = "repos/other/repo/issues?state=open&per_page=100&page=1";
-    let mut newer = json!({"number":7,"state":"open","created_at":"2026-10-01T06:00:00Z",
-        "author_association":"OWNER","user":null,"body":checklist});
-    let mut github = json!({
-        (report_closed_page("owner/repo", 1)): {"body":[]},
-        (report_closed_page("other/repo", 1)): {"body":pulls},
-        "repos/owner/repo/issues?state=open&per_page=100&page=1": {"exit":1,"stderr":"upstream verification unavailable"},
-        (inventory): {"body":[newer]},
-        "graphql": {"body":{"data":{"repository(owner:\"other\", name:\"repo\")": {
-            "issue(number:7)":{"url":"https://github.com/other/repo/issues/7","labels(first:100)":null,
-            "body":checklist},
-            "issue(number:8)":{"url":"https://github.com/other/repo/issues/8","labels(first:100)":null,
-            "body":"> **Story:** Readers keep their filters.\n\n## Done when\n- [ ] Branch work lands\n"}
-        }}}}
-    });
-    world.plant("gh.json", &github);
-    let waiting = |body: &str| {
-        body.split_once("\nPost-merge items waiting:")
-            .unwrap()
-            .1
-            .split_once("\nActive workers:")
-            .unwrap()
-            .0
-            .to_owned()
-    };
-    let body = report::render(&ctx, now).unwrap();
-    let pending =
-        "[issue-7](https://github.com/other/repo/issues/7) Readers can export their reports";
-    assert!(
-        waiting(&body).contains(&format!(
-            "{pending} _(the final checks follow the release)_"
-        )),
-        "{body}"
-    );
-    let completed = section(&body, "Completed");
-    assert!(!completed.contains("issue-7"), "{completed}");
-    assert!(
-        completed.contains(
-            "[issue-8](https://github.com/other/repo/issues/8) Readers keep their filters"
-        ),
-        "{completed}"
-    );
-    let later = report::render(&ctx, now + 7 * 24 * 60 * 60).unwrap();
-    assert!(
-        waiting(&later).contains(&format!(
-            "{pending} _(the final checks follow the release)_"
-        )),
-        "{later}"
-    );
-    assert!(!section(&later, "Completed").contains("issue-7"), "{later}");
-    assert!(
-        waiting(&later).contains("Some GitHub final checks could not be read."),
-        "{later}"
-    );
-
-    let mut partial = github.clone();
-    let first_page = report_closed_page("other/repo", 1);
-    let mut covered = pulls[0].clone();
-    covered["updated_at"] = json!("2026-10-01T10:00:00Z");
-    let mut visible = vec![covered.clone()];
-    for number in 100..199 {
-        covered["number"] = json!(number);
-        covered["head"]["ref"] = json!("unrelated");
-        covered["merged_at"] = json!("2026-10-01T03:00:00Z");
-        covered["updated_at"] = json!("2026-10-01T04:00:00Z");
-        visible.push(covered.clone());
-    }
-    partial[&first_page] = json!({"body":visible});
-    let older_page = report_closed_page("other/repo", 2);
-    partial[&older_page] = json!({"exit":1,"stderr":"gh: HTTP 502"});
-    let mut older = newer.clone();
-    older["number"] = json!(9);
-    older["created_at"] = json!("2026-10-01T02:00:00Z");
-    partial[inventory] = json!({"body":[newer, older]});
-    partial["graphql"]["body"]["data"]["repository(owner:\"other\", name:\"repo\")"]["issue(number:9)"] =
-        Value::Null;
-    world.plant("gh.json", &partial);
-    let partial = report::render(&ctx, now + 7 * 24 * 60 * 60).unwrap();
-
-    let mut clear = github.clone();
-    newer["body"] = json!(
-        checklist
-            .replace(
-                "[ ] Branch work lands",
-                "[x] Branch work lands\n  Evidence: the change landed"
-            )
-            .replace("[ ] Post-merge:", "[x] Post-merge:")
-            + "  Evidence: release v1.0 contains the change\n"
-    );
-    clear[inventory] = json!({"body":[newer]});
-    world.plant("gh.json", &clear);
-    let clear = report::render(&ctx, now).unwrap();
-    let partial_wait = waiting(&partial);
-    let after_clear = waiting(&clear);
-    let expected = [
-        ("proved newer wait", partial_wait.contains(&format!("{pending} _(the final checks follow the release)_"))),
-        ("older item unread", partial_wait.contains("issue-9 The issue details could not be read _(the final checklist could not be read)_")),
-        ("checked item no longer waiting", !after_clear.contains("issue-7")),
-        ("checked item counted zero", after_clear.starts_with(" 0.\n")),
-        ("checked item completed", section(&clear, "Completed").contains(&format!("{pending} _(the change has been integrated)_"))),
-    ];
-    let missing: Vec<_> = expected
-        .into_iter()
-        .filter_map(|(name, ok)| (!ok).then_some(name))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "{missing:?}\nPartial history:\n{partial}\nClear checklist:\n{clear}"
-    );
-    world.plant("gh.json", &github);
-
-    ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
-    let unread = report::render(&ctx, now).unwrap();
-    assert!(
-        waiting(&unread).contains(&format!(
-            "{pending} _(the final checklist could not be read)_"
-        )),
-        "{unread}"
-    );
-    assert!(
-        !section(&unread, "Completed").contains("issue-7"),
-        "{unread}"
-    );
-    assert!(
-        section(&unread, "Completed").contains("issue-8"),
-        "{unread}"
-    );
-
-    ctx.settings.reads.tracker_cli = world.path().join("linear");
-    github[inventory]["body"][0]["body"] =
-        json!(checklist.replace("release other/repo", "release foreign/repo"));
-    world.plant("gh.json", &github);
-    let invalid = report::render(&ctx, now).unwrap();
-    assert!(
-        waiting(&invalid).contains(&format!(
-            "{pending} _(the final checklist needs correction before it can be checked)_"
-        )),
-        "{invalid}"
-    );
-    assert!(
-        !section(&invalid, "Completed").contains("issue-7"),
-        "{invalid}"
-    );
-}
-
-#[test]
-fn report_places_done_linear_items_from_the_checklist() {
-    if !isolated_row("report_places_done_linear_items_from_the_checklist") {
-        return;
-    }
-    let world = World::new();
-    let mut ctx = world.report_context();
-    ctx.shared = shared_with(Vec::new());
-    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
-    let since = "2026-10-01T06:00:00Z";
-    let merged = "2026-10-01T07:00:00Z";
-    let now = epoch("2026-10-01T14:00:00Z");
-    let items = ["KEN-7", "CC-8"];
-    let lanes: Vec<_> = items.iter().map(|id| json!({
-        "item": id, "tracker": "linear", "status": "done", "repo": "owner/repo", "launched_at": since,
-    })).collect();
-    let pulls: Vec<_> = items.iter().enumerate().map(|(index, id)| json!({
-        "number": index + 1, "state":"closed", "title":"Merged work", "body":"",
-        "merged_at": merged,"merge_commit_sha":null,"author_association":"NONE",
-        "base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,
-        "head":{"sha":"0000000000000000000000000000000000000000","ref":id.to_ascii_lowercase(),
-            "repo":{"full_name":"owner/repo","owner":{"login":"owner","type":"User"}}}
-    })).collect();
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":lanes}));
-    world.plant(
-        "gh.json",
-        &json!({
-            (report_closed_page("owner/repo", 1)): {"body":pulls},
-            "repos/owner/repo/issues?state=open&per_page=100&page=1": {"body":[]},
-        }),
-    );
-    let parser_unread = world.path().join("unread-checklist");
-    write_executable(
-        &parser_unread,
-        r#"#!/bin/bash
-if [ "$1" = done-when ]; then echo 'checklist parser unavailable' >&2; exit 1; fi
-exec "$(dirname "$0")/linear" "$@"
-"#,
-    );
-    let pending = "## Done when\n- [x] Branch work\n  Evidence: merged\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release owner/repo v*; Deadline: +24h\n";
-    let clear = pending.replace("[ ] Post-merge:", "[x] Post-merge:")
-        + "  Evidence: release v1.0 contains the change\n";
-    let mut failures = Vec::new();
-    for (label, contents, parser, wait) in [
-        (
-            "pending",
-            pending,
-            world.path().join("linear"),
-            Some("the final checks follow the release"),
-        ),
-        ("clear", &clear, world.path().join("linear"), None),
-        (
-            "unread",
-            pending,
-            parser_unread,
-            Some("the final checklist could not be read"),
-        ),
-    ] {
-        world.plant(
-            "linear.json",
-            &json!({
-                "issues list":{"body":[]},
-                "issues bulk-get":{"body":{"issues":{"nodes":[{
-                    "identifier":"KEN-7", "state":{"type":"completed"}, "description":contents,
-                }]}}},
-                "issues get":{"body":{"id":"CC-8", "state_type":"completed",
-                    "launch_policy":{"verifying":false}, "description":contents}},
-            }),
-        );
-        ctx.settings.reads.tracker_cli = parser;
-        let body = report::render(&ctx, now).unwrap();
-        let waiting = body
-            .split_once("\nPost-merge items waiting:")
-            .unwrap()
-            .1
-            .split_once("\nActive workers:")
-            .unwrap()
-            .0;
-        let completed = section(&body, "Completed");
-        for id in items {
-            let line = waiting.lines().find(|line| line.contains(id));
-            if completed.contains(id) != wait.is_none()
-                || line.is_some() != wait.is_some()
-                || wait.is_some_and(|reason| !line.is_some_and(|line| line.contains(reason)))
-            {
-                failures.push(format!("{label} {id}\n{waiting}\n{completed}"));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
+fn report_due_counts_only_owned_merges_inside_the_window() {
     let world = World::new();
     let root = world.path().display().to_string();
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[
         {"item":"KEN-1","status":"done","launched_at":"2026-10-01T06:00:00Z"},
+        {"item":"KEN-3","status":"done","launched_at":"2026-10-01T06:00:00Z"},
+        {"item":"KEN-4","status":"done","launched_at":"2026-10-01T06:00:00Z"},
         {"item":"KEN-5","status":"done","launched_at":"2026-10-01T06:00:00Z"},
+        {"item":"KEN-21","status":"done","launched_at":"2026-10-01T06:00:00Z"},
+        {"item":"KEN-22","status":"done","launched_at":"2026-10-01T06:00:00Z"},
         {"item":"KEN-20","status":"done","launched_at":"2026-10-01T06:00:00Z","cycle":{"pr":13,"repo":"Owner/Repo"}},
         {"item":"KEN-5","status":"parked","launched_at":"2026-10-01T06:00:00Z","parked":{"pr":14,"head":"abc","repo":"Owner/Repo","at":"2026-10-01T06:30:00Z"}},
         {"item":"KEN-6","status":"running","launched_at":"2026-10-01T06:00:00Z","mail_root":root,"pending_pr":{"pr":15,"head":"def"}},
         {"item":"KEN-7","status":"running","launched_at":"2026-10-01T06:00:00Z","mail_root":root}
-    ],"fleet_log":[
-        {"kind":"use1","at":"2026-10-01T06:00:00Z","outcome":"declined-unchanged"},
-        {"kind":"use1","at":"2026-10-01T07:00:00Z","outcome":"fallback"},
-        {"kind":"use1","at":"2026-10-01T08:00:00Z","outcome":"new-value"},
-        {"kind":"use1","at":"2026-10-01T14:00:00Z","outcome":"fallback"},
-        {"kind":"cycle","item":"KEN-1","at":"2026-10-01T06:00:00Z","text":"cycle item=KEN-1 commit=abcdef1"}
     ]}));
     let pull = |number, branch, owner: &str, at| json!({"body":{"number":number,"state":"closed","title":"Report actual completed work","body":"","merged_at":at,"merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":branch,"repo":{"full_name":format!("{owner}/repo"),"owner":{"login":owner,"type":"User"}}}}});
     let closed = report_closed_page("owner/repo", 1);
     let mut planted = json!({
         "repos/owner/repo/pulls/1": pull(1,"ken-1","owner","2026-10-01T07:00:00Z"),
         "repos/owner/repo/pulls/2": pull(2,"other","owner","2026-10-01T08:00:00Z"),
-        "repos/owner/repo/pulls/3": pull(3,"ken-1","fork","2026-10-01T08:00:00Z"),
-        "repos/owner/repo/pulls/4": pull(4,"ken-1","owner","2026-10-01T14:00:00Z")
+        "repos/owner/repo/pulls/3": pull(3,"ken-3","fork","2026-10-01T08:00:00Z"),
+        "repos/owner/repo/pulls/4": pull(4,"ken-4","owner","2026-10-01T14:00:00Z")
     });
     // A cloud session's branch names no item: its pull request is the
     // item's by the title's conventional-commit scope or a Closes line, and
@@ -7182,7 +5158,7 @@ fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
         (
             5,
             "claude/fix-a",
-            "fix(KEN-1): a",
+            "fix(KEN-21): a",
             "",
             "2026-10-01T09:00:00Z",
         ),
@@ -7190,7 +5166,7 @@ fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
             6,
             "claude/fix-b",
             "chore: b",
-            "## Completed Issues\r\n- Closes KEN-1 - b\r\n",
+            "## Completed Issues\r\n- Closes KEN-22 - b\r\n",
             "2026-10-01T09:05:00Z",
         ),
         (
@@ -7255,7 +5231,7 @@ fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
     owner_pulls.sort_by(|a, b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()));
     planted[&closed] = json!({"body": owner_pulls});
     planted["repos/other/repo/pulls/14"] = json!({"body":{"number":14,"state":"closed","title":"Another repository's 14","body":"","merged_at":"2026-10-01T10:05:00Z","merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"claude/x","repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}}});
-    planted["repos/other/repo/pulls/31"] = json!({"body":{"number":31,"state":"closed","title":"Ship the consumer","body":"","merged_at":"2026-10-01T10:00:00Z","merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"ken-1","repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}}});
+    planted["repos/other/repo/pulls/31"] = json!({"body":{"number":31,"state":"closed","title":"Ship the consumer","body":"","merged_at":"2026-10-01T10:00:00Z","merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"ken-31","repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}}});
     planted[report_closed_page("other/repo", 1)] = json!({"body": [
         planted["repos/other/repo/pulls/14"]["body"], planted["repos/other/repo/pulls/31"]["body"],
     ]});
@@ -7268,81 +5244,23 @@ fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
     world.plant("gh.json", &planted);
     let mut ctx = world.report_context();
     ctx.settings.reads.connected_repos = vec!["Other/Repo".to_owned(), "OWNER/repo".to_owned()];
-    ctx.shared = shared_with(vec![verifying_item("KEN-1", "1", "", false)]);
-    // KEN-6 waits on an ask it put in its mailbox; KEN-7's mailbox cannot be
-    // read, its cursor past every line its box holds.
-    let ask = world.path().join("ask.txt");
-    std::fs::write(&ask, "Which schema?").unwrap();
-    let asked = program(world.real_report_mail())
-        .current_dir(world.path())
-        .args(["ask", "--item", "KEN-6", "--file"])
-        .arg(&ask)
-        .output()
-        .unwrap();
-    assert!(
-        asked.status.success(),
-        "{}",
-        String::from_utf8_lossy(&asked.stderr)
-    );
-    let box7 = world.path().join("tmp/lane-mail/KEN-7");
-    std::fs::create_dir_all(&box7).unwrap();
-    std::fs::write(box7.join("to-lane.jsonl"), "").unwrap();
-    std::fs::write(box7.join("to-lane.cursor"), "3\n").unwrap();
+    set_report(&mut ctx, report::ISSUES_KEY, "1");
     let now = epoch("2026-10-01T14:00:00Z");
-    let body = report::render(&ctx, now).unwrap();
-    assert!(
-        body.contains("- KEN-1: direct push; Verifying.\n- KEN-1: Report actual completed work ([owner/repo#1](https://github.com/owner/repo/pull/1)); Verifying.\n"),
-        "{body}"
-    );
-    assert!(
-        body.contains(
-            "Use 1: approved-on-rerequest=0 fallback=1 declined-unchanged=1 unrecognized=1"
-        ),
-        "{body}"
-    );
-    for line in [
-        "- KEN-5: Parked, owner/repo#14.\n",
-        "- KEN-6: Running, #15.\n",
-        "- KEN-7: Running, no pull request.\n",
-        "- KEN-6 waits on the overseer to answer: Which schema?.\n",
-        "- KEN-7 mailbox unreadable (mail-read=KEN-7): lane-mail: mail-read-failed=KEN-7 cursor=missed.\n",
-    ] {
-        assert!(body.contains(line), "{line}\n{body}");
-    }
-    assert!(
-        body.contains("- KEN-1: Ship the consumer ([other/repo#31](https://github.com/other/repo/pull/31)); Verifying.\n"),
-        "{body}"
-    );
-    let log = std::fs::read_to_string(world.path().join("gh.log")).unwrap_or_default();
-    let listed = |repo: &str| {
-        log.lines()
-            .filter(|line| line.contains(&report_closed_page(repo, 1)))
-            .count()
-    };
     assert_eq!(
-        (listed("owner/repo"), listed("other/repo")),
-        (1, 1),
-        "{log}"
+        report::due(&ctx, now, None).unwrap().as_deref(),
+        Some("report-due reason=issues since=2026-10-01T06:00:00Z landed=5")
     );
-    assert!(!log.contains(&report_closed_page("owner/repo", 2)), "{log}");
-    assert!(!log.contains("search/issues"), "{log}");
-    let worker = body.split("- KEN-6: Running; ").nth(1).unwrap_or_default();
-    assert!(worker.contains("\n  - Status: "), "{body}");
-    assert!(worker.contains("\n  - Rounds: review_rounds="), "{body}");
-    for number in [2, 3, 4, 7, 8, 9, 10, 11, 12] {
-        assert!(!body.contains(&format!("[owner/repo#{number}]")), "{body}");
+    let log = std::fs::read_to_string(world.path().join("gh.log")).unwrap();
+    for repo in ["owner/repo", "other/repo"] {
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains(&report_closed_page(repo, 1)))
+                .count(),
+            1
+        );
+        assert!(!log.contains(&report_closed_page(repo, 2)), "{log}");
     }
-    for line in [
-        "- KEN-1: fix(KEN-1): a ([owner/repo#5]",
-        "- KEN-1: chore: b ([owner/repo#6]",
-        "- KEN-5: e ([owner/repo#14]",
-        "- KEN-20: f ([owner/repo#13]",
-    ] {
-        assert!(body.contains(line), "{line}\n{body}");
-    }
-    assert!(!body.contains("[other/repo#14]"), "{body}");
-    // A full first page makes the second page necessary. A refusal there
-    // invalidates the window rather than publishing a partial completion list.
+    // A failed later page invalidates the window rather than counting a prefix.
     let mut full: Vec<_> = (100..200)
         .map(|n| pull(n, "other", "owner", "2026-10-01T07:00:00Z")["body"].clone())
         .collect();
@@ -7351,113 +5269,73 @@ fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
     let second = report_closed_page("owner/repo", 2);
     planted[&second] = json!({"exit": 1, "stderr": "gh: HTTP 502"});
     world.plant("gh.json", &planted);
-    let body = report::render(&ctx, now).unwrap();
-    let completed = section(&body, "Completed");
-    assert!(
-        completed.contains("github-read-failed")
-            && completed.contains(&second)
-            && completed.contains("HTTP 502"),
-        "{completed}"
-    );
-    assert!(!completed.contains("[owner/repo#5]"), "{completed}");
-    // An overseer box whose owner asks cannot be listed, and a fleet record
-    // that cannot be read, refuse the render.
-    let real = ctx.settings.lane_mail_cli.clone();
-    let refusing = world.path().join("report-mail-unlisted");
-    write_executable(
-        &refusing,
-        format!(
-            "#!/bin/sh\nif [ \"$1 $3\" = 'pending overseer' ]; then\n  echo 'lane-mail: mail-read-failed=overseer' >&2\n  exit 2\nfi\nexec '{}' \"$@\"\n",
-            real.display()
-        ),
-    );
-    ctx.settings.lane_mail_cli = refusing;
-    assert!(report::render(&ctx, now).is_err());
-    ctx.settings.lane_mail_cli = real.clone();
-    // A running lane whose record names no mailbox refuses; so does one
-    // whose mailbox read refuses with any line but its own host's or box's
-    // under status 2: a crash, a global refusal, another item's, a longer
-    // item's, another key.
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-8","status":"running","launched_at":"2026-10-01T06:00:00Z"}]}));
-    assert!(report::render(&ctx, now).is_err());
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-8","status":"running","launched_at":"2026-10-01T06:00:00Z","mail_root":root}]}));
-    let unread = world.path().join("report-mail-lane-refused");
-    for (status, line) in [
-        (1, "host-unreachable=KEN-8 state=unknown"),
-        (2, "root-unresolved=/w/KEN-8"),
-        (2, "host-unreachable=KEN-9 state=unknown"),
-        (2, "mail-read-failed=KEN-80"),
-        (2, "item-case-variant=KEN-8"),
-    ] {
-        write_executable(
-            &unread,
-            format!(
-                "#!/bin/sh\nif [ \"$1 $3\" = 'pending KEN-8' ]; then\n  echo 'lane-mail: {line}' >&2\n  exit {status}\nfi\nexec '{}' \"$@\"\n",
-                real.display()
-            ),
-        );
-        ctx.settings.lane_mail_cli = unread.clone();
-        assert!(report::render(&ctx, now).is_err(), "{status} {line}");
-    }
-    ctx.settings.lane_mail_cli = real;
-    // A running claude-cloud lane has no mailbox to read: it renders.
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-9","status":"running","kind":"claude-cloud","launched_at":"2026-10-01T06:00:00Z"}]}));
-    assert!(report::render(&ctx, now).is_ok());
-    std::fs::write(world.fleet_path(), "{\"lanes\": [").unwrap();
-    assert!(report::render(&ctx, now).is_err());
+    let error = report::due(&ctx, now, None).unwrap_err();
+    assert_eq!(error.key(), "github-read-failed");
+    assert!(error.to_string().contains(&second), "{error}");
 }
 
 #[test]
 fn report_write_binds_a_relative_summary_before_the_mailbox_changes_directory() {
-    let world = World::new();
-    let _ = world.report_context();
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[]}));
-    let caller = world.path().join("caller");
-    std::fs::create_dir(&caller).unwrap();
-    std::fs::write(
-        caller.join("summary.txt"),
-        "Report from the caller directory.",
-    )
-    .unwrap();
-    let out = isolated()
-        .current_dir(&caller)
-        .arg("--state-dir")
-        .arg(world.path())
-        .args([
-            "report",
-            "write",
-            "--repo",
-            "owner/repo",
-            "--summary-file",
-            "summary.txt",
-            "--credential-selected",
-        ])
-        .arg("--state")
-        .arg(world.fleet_path())
-        .env("HOME", world.path().join("home"))
-        .env("LANE_MAIL_CLI", world.real_report_mail())
-        .env("ORCH_REPORT_QUIET_HOURS", "")
-        .env("ORCH_OWNER_TIME_ZONE", "UTC")
-        .output()
+    for technical in ["off", "on"] {
+        let world = World::new();
+        let _ = world.report_context();
+        let bin = ladder_world(&world);
+        world.write_fleet(&json!({"issue_id":"oversee","lanes":[]}));
+        let caller = world.path().join("caller");
+        std::fs::create_dir(&caller).unwrap();
+        std::fs::write(
+            caller.join("summary.txt"),
+            "Report from the caller directory.",
+        )
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(reply["result"]["notice_id"].as_str().is_some(), "{reply}");
-    let events = orch_runtime::mailbox::Mailbox::new(world.real_report_mail())
-        .events(world.path())
-        .unwrap();
-    let notice = events
-        .iter()
-        .find(|e| e.attach.as_deref() == reply["result"]["path"].as_str())
-        .unwrap();
-    assert_eq!(
-        notice.text.as_deref(),
-        Some("Report from the caller directory.")
-    );
+        let out = isolated()
+            .current_dir(&caller)
+            .arg("--state-dir")
+            .arg(world.path())
+            .args([
+                "report",
+                "write",
+                "--repo",
+                "owner/repo",
+                "--summary-file",
+                "summary.txt",
+            ])
+            .arg("--state")
+            .arg(world.fleet_path())
+            .env("PATH", tool_path(&[bin.as_path()]))
+            .env("HOME", world.path().join("home"))
+            .env("GH_TOKEN", "revoked")
+            .env("LANE_MAIL_CLI", world.real_report_mail())
+            .env("COMMUNICATION_TECHNICAL", technical)
+            .env("ORCH_REPORT_QUIET_HOURS", "")
+            .env("ORCH_OWNER_TIME_ZONE", "UTC")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!world.path().join("token-gh.calls").exists());
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(reply["result"]["notice_id"].as_str().is_some(), "{reply}");
+        let events = orch_runtime::mailbox::Mailbox::new(world.real_report_mail())
+            .events(world.path())
+            .unwrap();
+        let notice = events
+            .iter()
+            .find(|e| e.attach.as_deref() == reply["result"]["path"].as_str())
+            .unwrap();
+        let caption = notice.text.as_deref().unwrap();
+        assert_eq!(caption.lines().count(), 1);
+        assert!(
+            caption.starts_with("The progress report for ") && caption.ends_with(" is attached."),
+            "{caption}"
+        );
+        let attached = std::fs::read_to_string(reply["result"]["path"].as_str().unwrap()).unwrap();
+        assert_eq!(reply["result"]["body"].as_str(), Some(attached.as_str()));
+        assert!(attached.starts_with("Report from the caller directory.\n\n## Numbers\n"));
+    }
 }
 
 /// The real github skill's scripts under the world's project, so the CLI's
@@ -7465,6 +5343,10 @@ fn report_write_binds_a_relative_summary_before_the_mailbox_changes_directory() 
 /// logs each call to `token-gh.calls` and answers by the token it is given:
 /// `good` reads, any other token is refused as GitHub refuses a revoked one.
 fn ladder_world(world: &World) -> PathBuf {
+    let bin = world.path().join("token-gh");
+    if bin.is_dir() {
+        return bin;
+    }
     let actual = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let skill = world.path().join(".agents/skills/github");
     std::fs::create_dir_all(&skill).unwrap();
@@ -7473,7 +5355,6 @@ fn ladder_world(world: &World) -> PathBuf {
         skill.join("scripts"),
     )
     .unwrap();
-    let bin = world.path().join("token-gh");
     std::fs::create_dir(&bin).unwrap();
     write_executable(
         &bin.join("gh"),
@@ -7484,72 +5365,6 @@ fn ladder_world(world: &World) -> PathBuf {
         ),
     );
     bin
-}
-
-/// The standalone render reads GitHub under the github skill's credential
-/// ladder, never under a stale inherited token alone: with `GH_TOKEN`
-/// revoked and no keyring, the project's `GH_BOT_TOKEN` reads Completed;
-/// with no credential working, the render refuses `auth-failed`. `gh`
-/// answers by the token it is given, as GitHub answers a revoked one.
-#[test]
-fn report_render_reads_github_under_the_credential_ladder() {
-    let world = World::new();
-    let _ = world.report_context();
-    let bin = ladder_world(&world);
-    let now = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let launched = clock::iso_utc(now - 3600);
-    world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":launched}]}));
-    let closed = report_closed_page("owner/repo", 1);
-    let mut planted = json!({"repos/owner/repo/pulls/1": {"body":{"number":1,"state":"closed","title":"Ship the ladder","body":"","merged_at":clock::iso_utc(now - 60),"merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"ken-1","repo":{"full_name":"owner/repo","owner":{"login":"owner","type":"User"}}}}}});
-    planted[closed] = json!({"body": [planted["repos/owner/repo/pulls/1"]["body"]]});
-    world.plant("gh.json", &planted);
-    let render = |bot: Option<&str>| {
-        let mut cmd = isolated();
-        cmd.current_dir(world.path())
-            .arg("--state-dir")
-            .arg(world.path())
-            .args(["report", "render", "--repo", "owner/repo"])
-            .arg("--state")
-            .arg(world.fleet_path())
-            .env("PATH", tool_path(&[bin.as_path()]))
-            .env("HOME", world.path().join("home"))
-            .env("GH_TOKEN", "revoked")
-            .env("COMMUNICATION_TECHNICAL", "on")
-            .env("GH_FAKE_REPLIES", world.path().join("gh.json"))
-            .env("GH_FAKE_LOG", world.path().join("gh.args"))
-            .env("LANE_MAIL_CLI", world.real_report_mail());
-        if let Some(token) = bot {
-            cmd.env("GH_BOT_TOKEN", token);
-        }
-        let out = cmd.output().unwrap();
-        let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
-            panic!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            )
-        });
-        (out.status.success(), reply)
-    };
-    let (ok, reply) = render(Some("good"));
-    assert!(ok, "{reply}");
-    let body = reply["result"]["body"].as_str().unwrap();
-    assert!(
-        body.contains("- KEN-1: Ship the ladder ([owner/repo#1]"),
-        "{body}"
-    );
-    let (ok, reply) = render(None);
-    assert!(!ok, "{reply}");
-    assert_eq!(reply["refusal"]["key"], "auth-failed", "{reply}");
-    // A project without the github skill has no ladder to run: the render
-    // refuses on the ladder that never started.
-    std::fs::remove_file(world.path().join(".agents/skills/github/scripts")).unwrap();
-    let (ok, reply) = render(Some("good"));
-    assert!(!ok, "{reply}");
-    assert_eq!(reply["refusal"]["key"], "not-started", "{reply}");
 }
 
 /// A session's due reads the fleet record it names and no other: with the
@@ -7912,6 +5727,54 @@ fn report_retry_reads_the_box_before_it_sends_again() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "notice\n");
 }
 
+#[test]
+fn report_refuses_a_same_minute_legacy_attempt_without_sending_its_incomplete_file() {
+    let world = World::new();
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":[]}));
+    let ctx = world.report_context();
+    let now = epoch("2026-10-01T14:00:00Z");
+    let summary = world.path().join("summary.md");
+    let legacy_summary = "The report is ready.";
+    std::fs::write(&summary, legacy_summary).unwrap();
+    let dir = &ctx.settings.store.progress_report_dir;
+    std::fs::create_dir_all(dir).unwrap();
+    let report = dir.join("10-01-14-00.md");
+    let legacy_body = "Numbers only.";
+    std::fs::write(&report, legacy_body).unwrap();
+    let attempt = report.with_extension("notice.json");
+    let record = json!({"summary":legacy_summary,"body":legacy_body,"state":"attempted","at":now});
+    std::fs::write(&attempt, record.to_string()).unwrap();
+
+    for text in [legacy_summary, "New report summary."] {
+        std::fs::write(&summary, text).unwrap();
+        let refused = report::write(&ctx, now + 1, &summary, false).unwrap_err();
+        assert_eq!(
+            refused.fields(),
+            vec![("cause".to_owned(), "legacy-report-attempt".to_owned())]
+        );
+    }
+    std::fs::write(&summary, legacy_summary).unwrap();
+    assert!(
+        orch_runtime::mailbox::Mailbox::new(ctx.settings.lane_mail_cli.clone())
+            .events(world.path())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), legacy_body);
+    assert_eq!(
+        std::fs::read_to_string(&attempt).unwrap(),
+        record.to_string()
+    );
+    let next = report::write(&ctx, now + 60, &summary, false).unwrap();
+    assert!(next["notice_id"].as_str().is_some());
+    assert!(
+        next["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("The report is ready.\n\n## Numbers\n")
+    );
+}
+
 /// The attempt record serves its own report alone: a delivered write keeps
 /// none, and a failed write's record left at a minute is no attempt of the
 /// write a year later at that minute, which writes and sends its own body.
@@ -7958,12 +5821,9 @@ fn report_attempt_records_end_with_their_report() {
         !attempt.exists(),
         "the delivered write keeps no attempt record"
     );
-    // The same summary again inside the box's day window: the report is
-    // written and the notice refused, the owner already holding its text.
-    let again = report::write(&ctx, year + 120, &summary, false).unwrap_err();
-    assert!(
-        again.to_string().contains("owner-notice-repeated"),
-        "{again}"
-    );
+    // A second report with the same summary within the mailbox's day
+    // window still delivers its own attachment and dated caption.
+    let again = report::write(&ctx, year + 120, &summary, false).unwrap();
+    assert_ne!(again["notice_id"], written["notice_id"]);
     assert!(dir.join("10-01-14-02.md").exists());
 }

@@ -159,13 +159,13 @@ Load each named section with `jarvis-section` before the step that acts on it.
    - Follow Handoff replacement before converting an older handoff.
    - Run the consumer's registered checks from its standing instructions.
    - Record their results at their owning tracker items.
-5. Write the summary using communication's report template.
+5. Prepare the complete Markdown report using communication's report template.
    - Follow the consumer's report format and delivery settings.
-6. Write the report to the `result.path` of `.agents/skills/orch/scripts/orch-runtime state progress-report-path`.
+6. Save the complete Markdown report at `PATH`, the `result.path` of `.agents/skills/orch/scripts/orch-runtime state progress-report-path`.
 7. Set the completed file's modification time to the retained collection cutoff with `TZ=UTC touch -t YYYYMMDDhhmm.SS -- PATH` before the first send.
-8. Send it once through `.agents/skills/mailbox/scripts/lane-mail notice --item overseer --to owner --attach PATH --file SUMMARY`.
+8. Write one plain sentence identifying the report by date and time in a separate `CAPTION` file. Send the report once through `.agents/skills/mailbox/scripts/lane-mail notice --item overseer --to owner --attach PATH --file CAPTION`.
    - Keep the file and its modification time unchanged on a failed send.
-   - Retry that same attachment.
+   - Retry with the same attachment and caption.
    - Do not claim delivery without the writer's receipt.
    - Do not advance coverage without the writer's receipt.
    - Record an unresolved send as open work before waiting or handing over.
