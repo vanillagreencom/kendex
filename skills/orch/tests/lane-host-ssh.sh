@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Inputs: skills/agent-runtime/runtime/, skills/agent-runtime/scripts/, skills/github/,
+# Inputs: skills/agent-runtime/runtime/, skills/agent-runtime/scripts/, skills/commit-guards/scripts/, skills/github/,
 # skills/linear/, skills/mailbox/scripts/, skills/worktree/scripts/,
 # skills/orch/scripts/lane-host-worker.
 # lib/lane-host-ssh-tests.py copies or runs these from paths it builds on

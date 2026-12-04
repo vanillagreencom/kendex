@@ -47,7 +47,8 @@ use agent_runtime::effects::{
     Bootstrap, EffectOutcome, Identity, JobHandle, Operation, SidecarRead, Signalled, Word, job,
 };
 use agent_runtime::intent::{EffectOp, Intent, LaunchIdentity, Owner, PrincipalKeys, Role};
-use agent_runtime::journal::{OutcomeWritten, Progress};
+use agent_runtime::journal::{OutcomeWritten, Progress, RecordOutcome};
+use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Locking};
 
 pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, WorktreeRelease};
@@ -613,7 +614,90 @@ pub(super) enum CloseStep {
 #[derive(Default)]
 struct CloseFailures(BTreeMap<CloseStep, Map<String, Value>>);
 
+/// This request member is carried in memory from the freshly failed step to
+/// the fleet outcome arm. It must never enter the saved observation.
+pub(crate) const FRESH_PRESERVE_REFUSAL: &str = "fresh_preserve_refusal";
+
+fn preservation_failure(item: &str, step: CloseStep, fields: &Map<String, Value>) -> bool {
+    if step == CloseStep::Preserve {
+        return true;
+    }
+    if provider_close_unanswered(fields) {
+        return false;
+    }
+    let Some(cause) = fields.get("cause").and_then(Value::as_str) else {
+        return false;
+    };
+    let mut words = cause
+        .strip_prefix("lane-host-ssh: ")
+        .unwrap_or(cause)
+        .split_whitespace();
+    step == CloseStep::ProviderClose
+        && matches!(
+            words.next(),
+            Some("close-preserve-failed" | "close-preserve-branch-failed")
+        )
+        && words.next().and_then(|word| word.strip_prefix("item=")) == Some(item)
+}
+
+/// A keep can replace a full close held solely on preservation. Read the
+/// same normalized steps as the close effect, including older flat replies.
+pub(crate) fn preservation_held(item: &str, observation: Option<&Value>) -> Result<bool> {
+    if observation.is_some_and(|prior| prior.get("mail_power_restore").is_some()) {
+        return Ok(false);
+    }
+    let CloseFailures(failures) = CloseFailures::read(observation, false)?;
+    Ok(failures.len() == 1
+        && failures
+            .iter()
+            .any(|(&step, fields)| preservation_failure(item, step, fields)))
+}
+
+/// A retry retires all earlier preservation failures and their flat
+/// projections. Reconcile reads the cleaned step map before dispatch.
+pub(crate) fn retire_preserve_refusal(item: &str, observation: &mut Value) -> Result<bool> {
+    let mut failures = CloseFailures::read(Some(observation), false)?;
+    let Some(observation) = observation.as_object_mut() else {
+        return Ok(false);
+    };
+    let mut retired = false;
+    failures.0.retain(|&step, fields| {
+        if !preservation_failure(item, step, fields) {
+            return true;
+        }
+        retired = true;
+        for (field, value) in fields {
+            if observation.get(field) == Some(value) {
+                observation.remove(field);
+            }
+        }
+        false
+    });
+    if retired {
+        observation.insert(
+            "close_failures".to_owned(),
+            serde_json::to_value(failures.0)?,
+        );
+    }
+    Ok(retired)
+}
+
+fn provider_close_unanswered(fields: &Map<String, Value>) -> bool {
+    fields.get("host_close").and_then(Value::as_str) == Some("unanswered")
+}
+
+/// Whether a provider teardown could still be in progress across retries.
+pub(crate) fn provider_close_pending(observation: Option<&Value>) -> Result<bool> {
+    Ok(CloseFailures::read(observation, false)?.provider_close_pending())
+}
+
 impl CloseFailures {
+    fn provider_close_pending(&self) -> bool {
+        self.0
+            .get(&CloseStep::ProviderClose)
+            .is_some_and(provider_close_unanswered)
+    }
+
     fn read(prior: Option<&Value>, done: bool) -> Result<Self> {
         let Some(prior) = prior else {
             return Ok(Self::default());
@@ -1079,10 +1163,19 @@ impl<'a> LaneOperation<'a> {
         &mut self,
         step: CloseStep,
         observation: &mut Value,
-        fields: Value,
+        mut fields: Value,
     ) {
+        // The engine's signal also covers earlier archival and stopping.
+        // Only an unanswered provider close can still tear down the disk.
+        let pending = self.failures.provider_close_pending();
+        if matches!(step, CloseStep::Preserve | CloseStep::ProviderClose) && !pending {
+            observation[FRESH_PRESERVE_REFUSAL] = json!(true);
+        }
         for (key, value) in fields.as_object().expect("close step fields are an object") {
             observation[key] = value.clone();
+        }
+        if step == CloseStep::ProviderClose && pending {
+            fields["host_close"] = json!("unanswered");
         }
         self.record_close_failure(step, fields);
     }
@@ -1495,10 +1588,72 @@ impl<'a> LaneOperation<'a> {
         };
         self.close_step_answered(CloseStep::Preserve);
         let _signalled = self.engine.signal()?;
+        let pending = self.failures.provider_close_pending();
+        self.record_provider_close_dispatch()?;
         self.reads.invalidate_sandbox();
-        Ok(HostCloseDispatch::Provider(hosted::close(
-            &scripts, host, &lane.item, merged, preserve, proof,
-        )))
+        let answer = hosted::close(&scripts, host, &lane.item, merged, preserve, proof);
+        match &answer {
+            Ok(_) => self.close_step_answered(CloseStep::ProviderClose),
+            // A failed dispatch or a non-protocol failure cannot answer for
+            // an earlier command. The current command's failure is recorded.
+            Err(hosted::Asked::Failed(_)) if !pending => {
+                self.close_step_answered(CloseStep::ProviderClose);
+            }
+            Err(_) => {}
+        }
+        Ok(HostCloseDispatch::Provider(answer))
+    }
+
+    /// Save the unanswered receipt under this owner before sending the
+    /// command. An interrupted caller may leave its provider running.
+    fn record_provider_close_dispatch(&mut self) -> Result<()> {
+        let intent = read_intent(self.run.engine.path, self.engine.intent_id())?;
+        let mut observation = match intent.observation {
+            Some(Value::Object(fields)) => fields,
+            _ => Map::new(),
+        };
+        self.record_close_failure(
+            CloseStep::ProviderClose,
+            json!({"host_close": "unanswered"}),
+        );
+        observation.insert(
+            "close_failures".to_owned(),
+            serde_json::to_value(&self.failures.0)?,
+        );
+        let applied = apply_lane_store(
+            self.run,
+            &Request::RecordOutcome(Box::new(RecordOutcome {
+                intent_id: intent.id.clone(),
+                outcome: Outcome::Unconfirmed,
+                observation: Some(Value::Object(observation)),
+                while_owner: self.while_owner.clone(),
+                principal_keys: Some(self.keys()),
+                set_revision: intent.obligations.as_ref().map(|set| set.revision),
+                launch: None,
+                session_id: None,
+                server_start: None,
+                server_socket: None,
+                window: None,
+                home: None,
+                watch: None,
+                members: Map::new(),
+                notice: None,
+            })),
+        )?;
+        let Report::RecordOutcome(recorded) = applied.report else {
+            unreachable!("record-outcome returns its own report")
+        };
+        if recorded.intent.owner != self.while_owner
+            || recorded.intent.outcome != Outcome::Unconfirmed
+        {
+            return Err(agent_runtime::Error::IntentOpen {
+                intent: intent.id,
+                op: intent.op.word(),
+                target: intent.target,
+            }
+            .into());
+        }
+        Ok(())
     }
 
     pub(super) fn host_status(
@@ -1757,6 +1912,12 @@ pub(super) fn apply_outcome(run: &Run, outcome: EffectOutcome) -> Result<Outcome
         |wire| {
             wire.principal_keys = Some(keys);
             if let Some(observation) = wire.observation.as_mut() {
+                if let Some(fields) = observation.as_object_mut()
+                    && let Some(fresh) = fields.remove(FRESH_PRESERVE_REFUSAL)
+                {
+                    wire.members
+                        .insert(FRESH_PRESERVE_REFUSAL.to_owned(), fresh);
+                }
                 for key in ["remaining", "untouched"] {
                     if let Some(Value::Array(held)) = observation.get_mut(key) {
                         held.extend(rows.iter().cloned());
@@ -2098,6 +2259,127 @@ mod tests {
             nonce: 77,
             owner: None,
         }
+    }
+
+    #[test]
+    fn a_terminal_close_can_archive_then_give_way_after_a_preserve_prerequisite_refusal() {
+        let mut w = Detached::new();
+        assert!(
+            crate::validate::git(
+                &w.own,
+                "fixture-init",
+                &["init", "--quiet"],
+                &mut String::new()
+            )
+            .unwrap()
+            .is_some()
+        );
+        w.settings.archive_root =
+            crate::archive::ArchiveRoot::Configured(w._dir.path().join("archives"));
+        let item_path = crate::state::item_path(&w.settings.state_dir, ITEM);
+        std::fs::create_dir_all(item_path.parent().unwrap()).unwrap();
+        std::fs::write(&item_path, crate::state::fixtures::ITEM).unwrap();
+        let provider = w.own.join("provider");
+        let dispatched = w.own.join("dispatched");
+        crate::write_executable(
+            &provider,
+            format!(
+                "#!/bin/sh\ncase $1 in\n  capabilities) printf '%s\\n' 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=local';;\n  list) printf 'owner/repo/{ITEM}\\tstopped\\tfixture\\tfixture\\n';;\n  close) touch '{}'; exit 1;;\n  *) exit 2;;\nesac\n",
+                dispatched.display()
+            ),
+        );
+        crate::write_executable(
+            &w.reach().mail_program,
+            "#!/bin/sh\n[ \"$1\" = drain ] || exit 2\nprintf '%s\\n' 'count=0 first=none' 'receipts cursor=0 count=0 first=none'\n",
+        );
+        std::fs::write(
+            &w.path,
+            serde_json::to_vec(&json!({
+                "intents": [],
+                "fleet_log": [],
+                "lanes": [{
+                    "item": ITEM, "status": "stopped", "sandbox": "standing", "harness": "claude",
+                    "kind": "ssh", "host": provider, "mail_root": w.lane, "viewer": false,
+                    "session_since": "2026-01-29T15:00:00Z", "touched": [],
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let watch = agent_runtime::journal::Env::system().unwrap();
+        let live_owner = watch.owner.clone().expect("the watch process is live");
+        let close = |request: Value, env: &agent_runtime::journal::Env| {
+            let request = serde_json::from_value(request).unwrap();
+            let applied = apply_request(&w.path, &request, env, Locking::FLOCK).unwrap();
+            let effect = super::super::live_effect(&applied.report).unwrap();
+            let run = super::super::Run {
+                close_reads: CloseReads::default(),
+                engine: super::super::engine_run(
+                    &w.path,
+                    &w.settings,
+                    w.reach(),
+                    env,
+                    Locking::FLOCK,
+                    &agent_runtime::clock::SystemClock,
+                ),
+                settings: &w.settings,
+            };
+            let super::super::Effected::Recorded(result) =
+                super::super::run_effect(&run, &request, effect).unwrap()
+            else {
+                panic!("the close ran in the requester");
+            };
+            let Report::RecordOutcome(recorded) = result.report else {
+                panic!("the close recorded an outcome");
+            };
+            recorded.intent
+        };
+
+        let full = close(
+            json!({
+                "op": "close-owned-resources", "item": ITEM,
+                "terminal": {"verdict": "canceled", "source": "tracker"},
+            }),
+            &watch,
+        );
+        assert_eq!(full.outcome, Outcome::Unconfirmed);
+        assert!(full.obligations.as_ref().unwrap().signalled);
+        let observation = full.observation.as_ref().unwrap();
+        assert_eq!(observation["item_files"], "removed", "{observation}");
+        assert!(Path::new(observation["archive"].as_str().unwrap()).is_file());
+        assert!(!item_path.exists());
+        assert_eq!(
+            observation["cause"],
+            format!("host-preserve-branch-unsupported item={ITEM} sandbox=stopped")
+        );
+        assert!(!dispatched.exists());
+
+        let overseer = agent_runtime::journal::Env {
+            owner: Some(Owner {
+                pid: u64::MAX,
+                start: live_owner.start.clone(),
+            }),
+            nonce: watch.nonce + 1,
+            ..watch
+        };
+        assert!(matches!(
+            agent_runtime::effects::owner(&Intent {
+                owner: Some(live_owner),
+                ..full
+            }),
+            Reading::Live(_)
+        ));
+        let kept = close(
+            json!({
+                "op": "close-owned-resources", "item": ITEM,
+                "no_landing": {"reason": "restart-recovery", "source": "overseer"},
+            }),
+            &overseer,
+        );
+        assert_eq!(kept.outcome, Outcome::Confirmed);
+        assert!(w.lane.is_dir());
+        assert!(!dispatched.exists());
     }
 
     #[test]

@@ -49,9 +49,13 @@ def ssh_environment():
     return {name: value for name, value in os.environ.items() if name not in LINEAR_CREDENTIALS}
 
 
+def notice_line(key, **values):
+    return "lane-host-ssh: " + key + "".join(f" {k}={v}" for k, v in values.items())
+
+
 def notice(key, **values):
     """Print a stable diagnostic without file contents or credentials."""
-    print("lane-host-ssh: " + key + "".join(f" {k}={v}" for k, v in values.items()), file=sys.stderr)
+    print(notice_line(key, **values), file=sys.stderr)
 
 
 def remote_command(row, script, *args):
@@ -99,14 +103,21 @@ def refusal_of(report):
     return (lines[-1] if lines else "none"), None
 
 
-def step_failed(key, report, fix, **values):
+def step_failed(key, report, fix, *, guard_tail=False, **values):
     """End a failed step's stderr with the line the runtime records as the
     call's cause (the last one carrying fix=): KEY and VALUES, the step's
     refusal as cause=, and the refusal's own fix=, else FIX. A fix= line an
     earlier step printed, or the routine output that preceded the refusal,
     is therefore never what the runtime records."""
     refusal, own = refusal_of(report)
-    notice(key, **values, cause=refusal, fix=own or fix)
+    fix = own or fix
+    if guard_tail:
+        # The orch hosted close records at most 2048 UTF-8 bytes of this line.
+        overhead = notice_line(key, **values, cause=refusal + " detail=", fix=fix)
+        detail = preserve_guard_tail(report, 2048 - len(overhead.encode("utf-8")))
+        if detail:
+            refusal += " detail=" + detail
+    notice(key, **values, cause=refusal, fix=fix)
 
 
 def relay(report):
@@ -701,6 +712,43 @@ def preserve_branch(row, path, item):
             probe.stderr.splitlines().count(b"worktree-command-unknown: preserve-branch") == 1):
         return legacy_preserve_branch(row, path, item)
     return probe
+
+
+def preserve_guard_tail(report, budget):
+    """Keep the latest hook diagnostics from the end of worktree's push output."""
+    if not re.search(rb"^worktree-push-hook-rejected: ", report, re.M):
+        return None
+    git_prefix = b"  git: "
+    lines = [line[len(git_prefix):].decode("utf-8", errors="replace")
+             for line in report.splitlines() if line.startswith(git_prefix)]
+    # The guard's keyed diagnostics precede its indented explanations and
+    # result summaries. Give those diagnostics room before filling the tail.
+    def diagnostic(line):
+        return re.match(r"^[\w-]+: ", line) and not re.match(r"^[\w-]+: result=", line)
+
+    selected = []
+    for actionable in (True, False):
+        for index in range(len(lines) - 1, -1, -1):
+            line = lines[index]
+            if not line.strip() or line.startswith("error: failed to push some refs to "):
+                continue
+            if bool(diagnostic(line)) != actionable:
+                continue
+            encoded = line.encode("utf-8")
+            if actionable and not selected and len(encoded) > budget:
+                elision = " … "
+                room = budget - len(elision.encode("utf-8"))
+                if room < 2:
+                    return ""
+                head = room // 2
+                tail = room - head
+                line = (encoded[:head].decode("utf-8", errors="ignore") + elision
+                        + encoded[-tail:].decode("utf-8", errors="ignore"))
+            size = len(line.encode("utf-8")) + (len(" | ") if selected else 0)
+            if size <= budget:
+                selected.append((index, line))
+                budget -= size
+    return " | ".join(line for _, line in sorted(selected))
 
 
 # The worktree command's exit for a reuse that handed the tree back, set up, on
@@ -2265,7 +2313,8 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"], path,
             if preserved.returncode or not valid_receipt:
                 report = preserved.stderr if preserved.returncode else b"worktree-preserve-receipt-invalid: missing or inconsistent receipt"
                 step_failed("close-preserve-branch-failed", report,
-                            "repair branch preservation on the host and retry close", item=args.item)
+                            "repair branch preservation on the host and retry close", item=args.item,
+                            guard_tail=True)
                 notice("close-refused", path=path)
                 raise SystemExit(3)
             keep_branch = dispositions != [b"merged"]
