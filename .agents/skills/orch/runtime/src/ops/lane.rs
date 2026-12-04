@@ -1852,6 +1852,9 @@ pub(super) fn launch_lane(
                 record::array_mut(path, doc, "fleet_log")?.push(row);
             }
             let lane = lane_doc_mut(path, doc, index)?;
+            if relaunch.is_some() {
+                lanes[index].migrate_paths(lane)?;
+            }
             // A new phase takes its admission's checkout. A retained lane
             // at the same root keeps the anchor from before it ran.
             if relaunch.is_none()
@@ -2652,9 +2655,9 @@ pub(super) fn park_lane(
             status: lane.status,
         }),
         LaneStatus::Stopped if r.owed => {
-            let lane = lane_doc_mut(path, doc, index)?;
-            record::set(lane, state::SANDBOX, state::STANDING);
-            record::set(lane, state::PARK_OWED, serde_json::to_value(r.owed_mark())?);
+            let row = lane_doc_mut(path, doc, index)?;
+            record::set(row, state::SANDBOX, state::STANDING);
+            record::set(row, state::PARK_OWED, serde_json::to_value(r.owed_mark())?);
             Ok(LaneParked {
                 lane: lane_at(path, doc, index)?,
                 parked_now: false,
@@ -2683,14 +2686,14 @@ pub(super) fn park_lane(
             if let Some(ask) = &r.ask {
                 parked.insert("ask".to_owned(), Value::from(ask.as_str()));
             }
-            let lane = lane_doc_mut(path, doc, index)?;
-            record::set(lane, "status", LaneStatus::Parked.word());
-            record::set(lane, "parked", Value::Object(parked));
-            sandbox_ended(lane);
-            record::delete(lane, "pending_pr");
-            end_wall_transfer(lane);
+            let row = lane_doc_mut(path, doc, index)?;
+            record::set(row, "status", LaneStatus::Parked.word());
+            record::set(row, "parked", Value::Object(parked));
+            sandbox_ended(row);
+            record::delete(row, "pending_pr");
+            end_wall_transfer(row);
             if let Some(reservation) = &r.reservation {
-                record::set(lane, "reservation", serde_json::to_value(reservation)?);
+                record::set(row, "reservation", serde_json::to_value(reservation)?);
             }
             Ok(LaneParked {
                 lane: lane_at(path, doc, index)?,

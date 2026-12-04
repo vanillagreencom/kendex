@@ -11,10 +11,8 @@
 //! A stopped or parked lane that yields can record additions before its
 //! relaunch, whose holder check then uses the updated set.
 //!
-//! A Location or brief can name `.agents` or `.agents/skills`, with or
-//! without a trailing slash, beside paths under `skills/`. That claims the
-//! render of each source path. With no `skills/` path to render, it claims
-//! the whole installed skills directory, as a render-engine change might.
+//! A Location or brief can refer to named skills' renders in prose. A
+//! standalone render-root path claims the whole catalog tree.
 //!
 //! | Holder's lane reads (`occupancy::lane_charge`) | Judgement |
 //! |---|---|
@@ -101,14 +99,14 @@ use super::{lane_at, lane_doc_mut, lanes};
 use crate::error::{Error, Result};
 use crate::settings::{Delivery, Settings};
 use crate::state::{
-    self, Carried, Lane, LaneMembers, LaneStatus, NarrowedPaths, Record, StageKind,
+    self, Carried, CheckoutProjection, Lane, LaneMembers, LanePaths, LaneStatus, NarrowedPaths,
+    PATHS_ADMITTED_AT, PathInput, Record, StageKind,
 };
 use crate::verify::wire::{Nullable, Pull, PullFile};
 use crate::verify::{Answer, Gh};
 use crate::watch::security;
 use agent_runtime::journal::{Env, intents};
 
-const PATHS_ADMITTED_AT: &str = "paths_admitted_at";
 const NARROWED_PUBLICATION: &str = "paths_narrowed_publication";
 
 /// The item as its tracker reports it: the body the Location paths are
@@ -650,7 +648,7 @@ pub(super) enum Launch<'r> {
     First(&'r Path),
     /// A recorded lane's relaunch, bound on its own ([`bound`]): it carries
     /// its own record's work, so it never joins another lane.
-    Relaunch(&'r [String]),
+    Relaunch(PathSet<'r>),
     /// Paths a running lane adds, bound when it was admitted.
     Added,
     /// Paths recorded for a stopped or parked lane while it yields.
@@ -673,6 +671,7 @@ pub(super) struct Judged {
     /// The paths the lane holds, including available test companions on a
     /// first writing launch. A read-only lane holds none.
     pub touched: Vec<String>,
+    checkout_paths: Vec<String>,
     /// The sources' paths the tier classifies, whatever the lane writes.
     classified: Vec<String>,
     /// Available test companions awaiting the first launch's or carrier's tier.
@@ -693,12 +692,18 @@ impl Judged {
         if let Some(tier) = tier {
             // The launch arm takes the widest class of its path inputs.
             // If the batch is too wide, retain the paths that fit on their own.
-            match wider_cycle(item, tier, &self.companions, dir, host) {
+            match wider_cycle(
+                item,
+                tier,
+                &LanePaths::identities(&self.companions),
+                dir,
+                host,
+            ) {
                 Ok(None) => {}
                 Ok(Some(_)) if self.companions.len() > 1 => {
                     self.companions.retain(|path| {
                         matches!(
-                            wider_cycle(item, tier, std::slice::from_ref(path), dir, host),
+                            wider_cycle(item, tier, &[LanePaths::canonical(path)], dir, host),
                             Ok(None)
                         )
                     });
@@ -707,7 +712,8 @@ impl Judged {
             }
         }
         if !self.companions.is_empty() {
-            self.touched = union(&self.touched, &self.companions);
+            self.checkout_paths = union(&self.checkout_paths, &self.companions);
+            self.touched = LanePaths::identities(&self.checkout_paths);
             self.companions.clear();
         }
     }
@@ -1076,6 +1082,7 @@ pub(super) fn is_location_line(line: &str) -> bool {
         .starts_with(':')
 }
 
+#[derive(Clone, Copy)]
 enum PathSource {
     Location,
     Brief,
@@ -1102,9 +1109,9 @@ fn do_not_edit(before: &str, after: &str) -> bool {
             .is_some_and(|clause| clause.trim().eq_ignore_ascii_case("do not edit it"))
 }
 
-/// The backticked tokens of `text` holding no whitespace, each less a
-/// `:N` or `:N-M` line suffix. In a brief, omit a do-not-edit mention.
-fn ticks(text: &str, source: PathSource) -> Vec<String> {
+/// Backticked path tokens less any line suffix. Location lists with
+/// whitespace reach the path reader for a pattern diagnostic.
+fn ticks(text: &str, source: PathSource) -> Vec<(&str, bool)> {
     let mut found = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('`') {
@@ -1115,13 +1122,33 @@ fn ticks(text: &str, source: PathSource) -> Vec<String> {
         };
         let token = &after[..close];
         rest = &after[close + 1..];
+        let location_list = matches!(source, PathSource::Location)
+            && token.split_once('{').is_some_and(|(prefix, rest)| {
+                rest.contains(',')
+                    && prefix.chars().all(|ch| {
+                        ch.is_ascii_alphanumeric()
+                            || matches!(ch, '/' | '.' | '_' | '-' | '[' | ']')
+                    })
+            });
         if token.is_empty()
-            || token.chars().any(char::is_whitespace)
+            || (token.chars().any(char::is_whitespace) && !location_list)
             || (matches!(source, PathSource::Brief) && do_not_edit(before, rest))
         {
             continue;
         }
-        found.push(without_line_suffix(token).to_owned());
+        let introducer = before
+            .split_whitespace()
+            .next_back()
+            .map(|word| word.trim_start_matches('('));
+        let reference = matches!(
+            introducer,
+            Some("its" | "their" | "the" | "and" | "with" | "plus")
+        ) && rest
+            .trim_start()
+            .split(|ch: char| !ch.is_ascii_alphabetic() && ch != '-')
+            .next()
+            .is_some_and(|word| matches!(word, "render" | "renders"));
+        found.push((without_line_suffix(token), reference));
     }
     found
 }
@@ -1145,77 +1172,96 @@ fn without_line_suffix(token: &str) -> &str {
 
 /// The paths the body's Location lines name, each line read by
 /// [`named_paths`]. A Location line naming no path is unread (`location`).
-fn location_paths(body: &str) -> std::result::Result<Vec<String>, &'static str> {
+fn location_checkout(body: &str, root: Option<&Path>) -> std::result::Result<Vec<String>, String> {
     let mut located = false;
     let mut paths = Vec::new();
     for line in body.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if is_location_line(line) {
             located = true;
-            paths.extend(named_paths(line, PathSource::Location));
+            paths.extend(named_paths(line, PathSource::Location, root)?);
         }
     }
     if located && paths.is_empty() {
-        return Err("location");
+        return Err("location".to_owned());
     }
-    Ok(paths)
+    Ok(LanePaths::combine(paths))
 }
 
-/// Where a source catalog's `skills/` tree renders in the checkout that
-/// installs it.
-const SKILLS_SOURCE: &str = "skills/";
-const SKILLS_RENDER: &str = ".agents/skills/";
+fn location_paths(body: &str, root: Option<&Path>) -> std::result::Result<Vec<String>, String> {
+    Ok(LanePaths::identities(&location_checkout(body, root)?))
+}
 
 /// The paths `text` names: its backticked tokens that read as a path
 /// ([`is_path`]). Item text names files in prose beside flags and function
 /// names, so the form is the rule; the touched set reaches change-scope
 /// as `--path` values, which refuses one that reads as an option.
-fn named_paths(text: &str, source: PathSource) -> Vec<String> {
-    let mut paths: Vec<String> = ticks(text, source)
-        .into_iter()
-        .filter(|t| is_path(t))
-        .map(|t| {
-            // Match the raw token so `.agents/**` still reserves its folder.
-            if matches!(t.as_str(), ".agents" | ".agents/") {
-                SKILLS_RENDER.to_owned()
-            } else {
-                reserved(&t)
-            }
-        })
-        .collect();
-    let is_render_root = |p: &str| p.trim_end_matches('/') == SKILLS_RENDER.trim_end_matches('/');
-    if paths.iter().any(|p| is_render_root(p)) {
-        let mut renders: Vec<String> = paths
-            .iter()
-            .filter_map(|p| p.strip_prefix(SKILLS_SOURCE))
-            .map(|rest| format!("{SKILLS_RENDER}{rest}"))
-            .collect();
-        if renders.is_empty() {
-            renders.push(SKILLS_RENDER.to_owned());
+fn named_paths(
+    text: &str,
+    source: PathSource,
+    root: Option<&Path>,
+) -> std::result::Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    let mut render_reference = false;
+    for (token, reference) in ticks(text, source) {
+        if !is_path(token) {
+            continue;
         }
-        paths.retain(|p| !is_render_root(p));
-        paths.extend(renders);
+        let parts = token.split('/').filter(|part| !matches!(*part, "" | "."));
+        let input = match source {
+            PathSource::Brief
+                if parts
+                    .clone()
+                    .next()
+                    .is_some_and(|part| part.contains(['*', '?'])) =>
+            {
+                continue;
+            }
+            PathSource::Brief => PathInput::Brief,
+            PathSource::Location => PathInput::Location,
+        };
+        let path = LanePaths::read_checkout_one(token, root, input)?;
+        let render_root = parts.clone().eq([".agents", "skills"]);
+        let bare_agents = parts.eq([".agents"]);
+        if reference && (render_root || bare_agents) {
+            render_reference = true;
+        } else if bare_agents {
+            paths.push(format!("{}/", LanePaths::RENDERS));
+        } else {
+            paths.extend(path);
+        }
     }
-    paths
+    if render_reference {
+        let renders: Vec<_> = paths
+            .iter()
+            .filter_map(|path| LanePaths::render(path))
+            .collect();
+        if renders.is_empty()
+            && !paths
+                .iter()
+                .any(|path| LanePaths::physical_covers(LanePaths::RENDERS, path))
+        {
+            paths.push(format!("{}/", LanePaths::RENDERS));
+        } else {
+            paths.extend(renders);
+        }
+    }
+    Ok(paths)
 }
 
 /// Whether a backticked token reads as a path: one holding a `/`, less a
 /// URL, or a file name with an extension (`Cargo.lock`, `.gitignore`), and
-/// never an option word or a pattern wild from its first part, which has
-/// no folder to reserve ([`reserved`]).
+/// never an option word.
 fn is_path(token: &str) -> bool {
     if token.starts_with('-') || token.contains("://") {
-        return false;
-    }
-    if token.split('/').next().is_some_and(is_wild) {
         return false;
     }
     if token.contains('/') {
         return true;
     }
-    let name_chars = token
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@'));
+    let name_chars = token.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@' | '{' | '}' | ',')
+    });
     let extension = token.rsplit_once('.').is_some_and(|(_, ext)| {
         ext.starts_with(|c: char| c.is_ascii_alphabetic())
             && ext.chars().all(|c| c.is_ascii_alphanumeric())
@@ -1223,29 +1269,10 @@ fn is_path(token: &str) -> bool {
     name_chars && extension
 }
 
-/// A reservation names files and folders, and overlap is judged on the
-/// names alone ([`meets`]), so a pattern such as `scripts/rows/*.sh` read
-/// as a name would hold no file it matches. A path token holding a
-/// wildcard reserves the folder above its first wildcard part, which holds
-/// every file the pattern can match.
-fn reserved(token: &str) -> String {
-    let parts: Vec<&str> = token.split('/').collect();
-    match parts.iter().position(|part| is_wild(part)) {
-        Some(at) => format!("{}/", parts[..at].join("/")),
-        None => token.to_owned(),
-    }
-}
-
-/// `[` is no wildcard here: frameworks put it in real file names
-/// (`app/[slug]/page.tsx`), which stay exact names.
-fn is_wild(part: &str) -> bool {
-    part.contains(['*', '?'])
-}
-
 /// The touched set: the body's Location paths, the brief's edit paths, the
 /// range's changed paths and the paths added, `changelog.d/` left out in
 /// either spelling, read in `root`, the checkout it is recorded for
-/// ([`folders`]). The admission judges holders over it and the tier
+/// ([`LanePaths::read`]). The admission judges holders over it and the tier
 /// classifies it, so both read one set from the same inputs. A Location
 /// line naming no path is unread (`location`).
 pub(super) fn touched(
@@ -1254,18 +1281,30 @@ pub(super) fn touched(
     brief: Option<&str>,
     range: &[String],
     added: &[String],
-) -> std::result::Result<Vec<String>, &'static str> {
-    let mut touched: BTreeSet<String> = BTreeSet::new();
+) -> std::result::Result<Vec<String>, String> {
+    Ok(LanePaths::identities(&checkout_touched(
+        root, body, brief, range, added,
+    )?))
+}
+
+fn checkout_touched(
+    root: Option<&Path>,
+    body: Option<&str>,
+    brief: Option<&str>,
+    range: &[String],
+    added: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    let mut touched = Vec::new();
     if let Some(body) = body {
-        touched.extend(location_paths(body)?);
+        touched.extend(location_checkout(body, root)?);
     }
     if let Some(brief) = brief {
-        touched.extend(named_paths(brief, PathSource::Brief));
+        touched.extend(named_paths(brief, PathSource::Brief, root)?);
     }
-    touched.extend(range.iter().chain(added).cloned());
-    touched.retain(|p| !p.is_empty() && !covers(UNCOUNTED_PREFIX, p));
-    let touched: Vec<String> = touched.into_iter().collect();
-    Ok(folders(root, &touched))
+    touched.extend(LanePaths::read_checkout(range, root, PathInput::Request)?);
+    touched.extend(LanePaths::read_checkout(added, root, PathInput::Request)?);
+    touched.retain(|p| !covers(UNCOUNTED_PREFIX, p));
+    Ok(LanePaths::combine(touched))
 }
 
 /// Whether `a` and `b` name one file: the same path, or one a path under
@@ -1280,35 +1319,14 @@ fn meets(a: &str, b: &str) -> bool {
 /// Whether an in-scope entry `scope` covers `file`: the same path, or
 /// `file` under it, by [`meets`]'s string rule.
 fn covers(scope: &str, file: &str) -> bool {
-    let (scope, file) = (scope.trim_end_matches('/'), file.trim_end_matches('/'));
-    file == scope
-        || file
-            .strip_prefix(scope)
-            .is_some_and(|rest| rest.starts_with('/'))
+    LanePaths::covers(scope, file)
 }
 
-/// `entries` as an admitted set records them, sorted and once each: an
-/// entry naming a folder in `root`, the checkout it is recorded for, ends
-/// in `/`, the spelling a dev round reads as covering the paths under it
-/// and the tier classifies. A file, a symlink (a pull request's files name
-/// one at its own path, whatever it points at), or a path naming nothing
-/// there or whose metadata cannot be read, stays as written. Matching
-/// never needs it: [`meets`] reads either spelling as the folder.
-fn folders(root: Option<&Path>, entries: &[String]) -> Vec<String> {
-    let is_folder =
-        |root: &Path, e: &str| std::fs::symlink_metadata(root.join(e)).is_ok_and(|m| m.is_dir());
-    let folder = |e: &String| match root {
-        Some(root) if !e.is_empty() && !e.ends_with('/') && is_folder(root, e) => format!("{e}/"),
-        _ => e.clone(),
-    };
-    let set: BTreeSet<String> = entries.iter().map(folder).collect();
-    set.into_iter().collect()
-}
-
-#[derive(Clone, Copy)]
-struct PathSet<'a> {
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PathSet<'a> {
     include: &'a [String],
     exclude: &'a [String],
+    unresolved: &'a [String],
 }
 
 impl<'a> PathSet<'a> {
@@ -1316,6 +1334,7 @@ impl<'a> PathSet<'a> {
         Self {
             include,
             exclude: &[],
+            unresolved: &[],
         }
     }
 
@@ -1325,14 +1344,20 @@ impl<'a> PathSet<'a> {
 
     // A separately admitted descendant can restore part of a release.
     fn excludes(self, entry: &str, file: &str) -> bool {
-        self.exclusions()
-            .any(|e| covers(e, file) && (!covers(e, entry) || covers(entry, e)))
+        LanePaths::excluded(entry, file, self.exclude, covers)
     }
 
     fn covers(self, file: &str) -> bool {
+        self.entries().any(|(entry, unresolved)| {
+            covers(entry, file) && (unresolved || !self.excludes(entry, file))
+        })
+    }
+
+    fn entries(self) -> impl Iterator<Item = (&'a str, bool)> {
         self.include
             .iter()
-            .any(|entry| covers(entry, file) && !self.excludes(entry, file))
+            .map(|entry| (entry.as_str(), false))
+            .chain(self.unresolved.iter().map(|entry| (entry.as_str(), true)))
     }
 }
 
@@ -1341,12 +1366,27 @@ impl<'a> From<&'a Lane> for PathSet<'a> {
         Self {
             include: lane.touched_paths().unwrap_or_default(),
             exclude: lane.touched_excluded().unwrap_or_default(),
+            unresolved: &[],
+        }
+    }
+}
+
+impl<'a> PathSet<'a> {
+    fn overlap(lane: &'a Lane) -> Self {
+        Self {
+            unresolved: lane.unresolved_paths(),
+            ..Self::from(lane)
         }
     }
 }
 
 fn shared_name<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
-    meets(a, b).then_some(if b.len() > a.len() { b } else { a })
+    match (covers(a, b), covers(b, a)) {
+        (true, false) => Some(b),
+        (false, true) => Some(a),
+        (true, true) => Some(if b.ends_with('/') { b } else { a }),
+        (false, false) => None,
+    }
 }
 
 /// The paths `a` and `b` share outside the scope and any prior hold, each
@@ -1355,12 +1395,12 @@ fn shared_name<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
 /// descendants should the name later become a directory.
 fn shared(a: PathSet, b: PathSet, scope: &[String], prior: Option<PathSet>) -> Vec<String> {
     let mut files = BTreeSet::new();
-    for x in a.include {
-        for y in b.include {
+    for (x, unresolved_x) in a.entries() {
+        for (y, unresolved_y) in b.entries() {
             if !covers(UNCOUNTED_PREFIX, y)
                 && let Some(file) = shared_name(x, y)
-                && !a.excludes(x, file)
-                && !b.excludes(y, file)
+                && (unresolved_x || !a.excludes(x, file))
+                && (unresolved_y || !b.excludes(y, file))
                 && !scope.iter().any(|s| covers(s, file))
                 && !prior.is_some_and(|held| held.covers(file))
             {
@@ -1368,7 +1408,7 @@ fn shared(a: PathSet, b: PathSet, scope: &[String], prior: Option<PathSet>) -> V
             }
         }
     }
-    files.into_iter().collect()
+    LanePaths::combine(files)
 }
 
 fn rust_test_companions(paths: &[String], scope: &[String]) -> Vec<String> {
@@ -1379,7 +1419,9 @@ fn rust_test_companions(paths: &[String], scope: &[String]) -> Vec<String> {
         .flat_map(|stem| [format!("{stem}_tests.rs"), format!("{stem}_tests/")])
         .filter(|test| {
             !paths.iter().any(|path| covers(path, test))
-                && !scope.iter().any(|append_only| meets(append_only, test))
+                && !scope
+                    .iter()
+                    .any(|append_only| meets(append_only, &LanePaths::canonical(test)))
         })
         .collect()
 }
@@ -1387,7 +1429,7 @@ fn rust_test_companions(paths: &[String], scope: &[String]) -> Vec<String> {
 fn omit_held_companions(companions: &mut Vec<String>, held: PathSet, prior: Option<PathSet>) {
     companions.retain(|path| {
         shared(
-            PathSet::included(std::slice::from_ref(path)),
+            PathSet::included(&[LanePaths::canonical(path)]),
             held,
             &[],
             prior,
@@ -1582,7 +1624,13 @@ fn branch_judged(
         || (reads.branch)(&reads.clis, lane),
     )
     .map_err(refused)?;
-    if shared(touched, PathSet::included(&change.files), in_scope, None).is_empty() {
+    let files = LanePaths::read(&change.files, None, PathInput::Git).map_err(|cause| {
+        refused(BranchUnread {
+            cause,
+            branch: Some(change.branch.clone()),
+        })
+    })?;
+    if shared(touched, PathSet::included(&files), in_scope, None).is_empty() {
         return Err(refused(BranchUnread {
             cause: format!("worktree-unproved head={}", change.head),
             branch: Some(change.branch.clone()),
@@ -1841,9 +1889,9 @@ pub(super) fn relaunch_held(
     };
     let read;
     let paths = match (record.touched_paths(), item.as_ref()) {
-        (Some(_), _) => PathSet::from(record),
+        (Some(_), _) => PathSet::overlap(record),
         (None, Some(item)) if !record.read_only => {
-            read = location_paths(&item.item.body).map_err(|c| unreadable("location", c.into()))?;
+            read = location_paths(&item.item.body, None).map_err(|c| unreadable("location", c))?;
             if read.is_empty() {
                 return Err(unreadable("location", "location-unnamed".to_owned()));
             }
@@ -1860,7 +1908,7 @@ pub(super) fn relaunch_held(
         scope_range: None,
         in_scope: record.in_scope.as_deref().unwrap_or_default(),
         paths: paths.include,
-        launch: Launch::Relaunch(paths.exclude),
+        launch: Launch::Relaunch(paths),
         read_only: record.read_only,
         heartbeat,
         alert_verdicts: &[],
@@ -1987,7 +2035,6 @@ pub(super) fn judge(
                 None => {}
             }
         }
-        location_paths(&description).map_err(|c| unreadable("location", c.into()))?;
         body = Some(description);
     }
     let brief = a
@@ -2015,35 +2062,42 @@ pub(super) fn judge(
         range_paths = (reads.range_paths)(&reads.clis, dir, range)
             .map_err(|c| unreadable("classification", c))?;
     }
-    let classified = touched(
-        a.checkout(),
-        body.as_deref(),
-        brief.as_deref(),
-        &range_paths,
-        a.paths,
-    )
-    .map_err(|c| unreadable("location", c.into()))?;
+    let checkout_paths = if matches!(a.launch, Launch::Relaunch(_)) {
+        a.paths.to_vec()
+    } else {
+        checkout_touched(
+            a.checkout().or(a.repo_dir),
+            body.as_deref(),
+            brief.as_deref(),
+            &range_paths,
+            a.paths,
+        )
+        .map_err(|cause| unreadable("location", cause))?
+    };
+    let classified = LanePaths::identities(&checkout_paths);
     let touched = if a.read_only {
         Vec::new()
     } else {
         classified.clone()
     };
-    let in_scope: Vec<String> = a
-        .in_scope
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let checkout_paths = if a.read_only {
+        Vec::new()
+    } else {
+        checkout_paths
+    };
+    let in_scope = if matches!(a.launch, Launch::First(_)) {
+        LanePaths::read(a.in_scope, a.checkout(), PathInput::Request)
+            .map_err(|cause| unreadable("in-scope", cause))?
+    } else {
+        a.in_scope.to_vec()
+    };
     let candidate = match a.launch {
-        Launch::Relaunch(exclude) => PathSet {
-            include: &touched,
-            exclude,
-        },
+        Launch::Relaunch(paths) => paths,
         Launch::First(_) | Launch::Added => PathSet::included(&touched),
         Launch::BeforeRelaunch => {
             return Ok(Judged {
                 touched,
+                checkout_paths,
                 classified,
                 companions: Vec::new(),
                 in_scope,
@@ -2055,7 +2109,7 @@ pub(super) fn judge(
     // An inferred path may be held without changing the launch's explicit
     // overlap judgement. Keep it out of the candidate's required set.
     let mut companions = if matches!(a.launch, Launch::First(_)) {
-        rust_test_companions(&touched, &in_scope)
+        rust_test_companions(&checkout_paths, &in_scope)
     } else {
         Vec::new()
     };
@@ -2100,7 +2154,7 @@ pub(super) fn judge(
         };
         let read;
         let held = match lane.touched_paths() {
-            Some(_) => PathSet::from(lane),
+            Some(_) => PathSet::overlap(lane),
             None => {
                 let tracker = lane.tracker.as_deref().ok_or_else(|| {
                     holder_unreadable(&lane.item, "touched", "tracker-unnamed".to_owned())
@@ -2121,8 +2175,8 @@ pub(super) fn judge(
                     lane.repo.as_deref(),
                 )
                 .map_err(|c| holder_unreadable(&lane.item, "touched", c))?;
-                read = location_paths(&item.item.body)
-                    .map_err(|c| holder_unreadable(&lane.item, "touched", c.to_owned()))?;
+                read = location_paths(&item.item.body, None)
+                    .map_err(|c| holder_unreadable(&lane.item, "touched", c))?;
                 PathSet::included(&read)
             }
         };
@@ -2312,6 +2366,14 @@ pub(super) fn judge(
                         read: "files",
                         cause,
                     })?;
+                    let files = LanePaths::read(&files, None, PathInput::Git).map_err(|cause| {
+                        Error::HoldersUnreadable {
+                            item: a.item.to_owned(),
+                            repo: repo.clone(),
+                            read: "files",
+                            cause,
+                        }
+                    })?;
                     let held = PathSet::included(&files);
                     omit_held_companions(&mut companions, held, covered);
                     if let Some(file) = shared(candidate, held, &in_scope, covered)
@@ -2333,6 +2395,7 @@ pub(super) fn judge(
     }
     Ok(Judged {
         touched,
+        checkout_paths,
         classified,
         companions,
         in_scope,
@@ -2463,12 +2526,7 @@ fn pull_owner<'a, 'l>(
 
 /// `a` and `b` as one sorted set.
 fn union(a: &[String], b: &[String]) -> Vec<String> {
-    a.iter()
-        .chain(b)
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    LanePaths::combine(a.iter().chain(b).cloned())
 }
 
 /// Write a launch's judgement onto the lane record at `index`: the set it
@@ -2476,9 +2534,19 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 /// [`state::UNBOUNDED`] included.
 pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Judged) -> Result<()> {
     let lane = lane_doc_mut(path, doc, index)?;
-    set_paths(lane, &judged.touched, None)?;
+    set_paths(
+        lane,
+        &judged.touched,
+        None,
+        NarrowedPaths {
+            include: judged.checkout_paths.clone(),
+            exclude: Vec::new(),
+        },
+    )?;
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
     record::delete(lane, state::UNBOUNDED);
+    record::delete(lane, PATHS_ADMITTED_AT);
+    Lane::write_shared_paths(lane, &Default::default())?;
     Ok(())
 }
 
@@ -2486,16 +2554,15 @@ pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Jud
 /// addition preserves that fact since the added paths alone would bound
 /// its own item's work by paths no judge read for it.
 fn update_paths(
-    path: &Path,
-    doc: &mut Document,
-    index: usize,
+    lane: &mut Document,
     standing: &Lane,
     touched: &[String],
     excluded: Option<&[String]>,
     in_scope: &[String],
+    checkout: NarrowedPaths,
 ) -> Result<()> {
-    let lane = lane_doc_mut(path, doc, index)?;
-    set_paths(lane, touched, excluded)?;
+    standing.migrate_paths(lane)?;
+    set_paths(lane, touched, excluded, checkout)?;
     record::set(lane, "in_scope", serde_json::to_value(in_scope)?);
     if standing.admitted_paths().is_none() {
         record::set(lane, state::UNBOUNDED, true);
@@ -2503,7 +2570,12 @@ fn update_paths(
     Ok(())
 }
 
-fn set_paths(lane: &mut Document, touched: &[String], excluded: Option<&[String]>) -> Result<()> {
+fn set_paths(
+    lane: &mut Document,
+    touched: &[String],
+    excluded: Option<&[String]>,
+    checkout: NarrowedPaths,
+) -> Result<()> {
     record::set(lane, "touched", serde_json::to_value(touched)?);
     if let Some(excluded) = excluded {
         record::set(
@@ -2513,6 +2585,27 @@ fn set_paths(lane: &mut Document, touched: &[String], excluded: Option<&[String]
         );
     } else {
         record::delete(lane, state::TOUCHED_EXCLUDED);
+    }
+    Lane::write_checkout_paths(lane, touched, excluded.unwrap_or_default(), checkout)
+}
+
+fn write_carried(
+    doc: &mut Document,
+    mut rows: Vec<Carried>,
+    include: &[String],
+    in_scope: &[String],
+) -> Result<()> {
+    if rows.is_empty() {
+        record::delete(doc, "carried");
+    } else {
+        for row in &mut rows {
+            let checkout = NarrowedPaths {
+                include: row.checkout_paths().to_vec(),
+                exclude: row.checkout_exclusions(),
+            };
+            row.align_paths(include, in_scope, checkout);
+        }
+        record::set(doc, "carried", serde_json::to_value(rows)?);
     }
     Ok(())
 }
@@ -2530,6 +2623,17 @@ fn widened(standing: &Lane, added: &[String]) -> (Vec<String>, Option<Vec<String
     (include, exclude)
 }
 
+fn widened_checkout(standing: &Lane, added: &[String]) -> NarrowedPaths {
+    let mut checkout = standing.checkout_bound();
+    checkout.include = union(&checkout.include, added);
+    checkout.exclude.retain(|file| {
+        !added
+            .iter()
+            .any(|entry| LanePaths::physical_covers(entry, file))
+    });
+    checkout
+}
+
 /// The widened paths that a join may record at the holder's current tier.
 pub(super) struct CheckedJoin<'a> {
     index: usize,
@@ -2540,6 +2644,7 @@ pub(super) struct CheckedJoin<'a> {
     /// The candidate's own judged entries, which its carried row names
     /// where the holder's own item does not hold them.
     candidate: Vec<String>,
+    candidate_checkout: Vec<String>,
     /// The candidate's own `in_scope` entries.
     candidate_scope: Vec<String>,
 }
@@ -2654,6 +2759,7 @@ fn check_join<'a>(
         excluded,
         in_scope,
         candidate: judged.touched,
+        candidate_checkout: judged.checkout_paths,
         candidate_scope: judged.in_scope,
     })
 }
@@ -2675,6 +2781,7 @@ pub(super) fn join(
         excluded,
         in_scope,
         candidate,
+        candidate_checkout,
         candidate_scope,
     } = checked;
     let rows = &holder.carried;
@@ -2687,7 +2794,12 @@ pub(super) fn join(
             candidate
                 .iter()
                 .filter(|entry| {
-                    !held.contains(entry) || rows.iter().any(|c| c.holds(entry) == Some(true))
+                    !LanePaths::contains(held, entry)
+                        || rows.iter().any(|c| c.holds(entry) == Some(true))
+                        || candidate_checkout.iter().any(|name| {
+                            LanePaths::name(&LanePaths::canonical(name)) == LanePaths::name(entry)
+                                && !LanePaths::contains(holder.checkout_paths(), name)
+                        })
                 })
                 .cloned()
                 .collect::<Vec<_>>(),
@@ -2706,17 +2818,61 @@ pub(super) fn join(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let lifted_checkout = LanePaths::combine(
+        holder
+            .checkout_bound()
+            .exclude
+            .into_iter()
+            .chain(rows.iter().flat_map(Carried::checkout_exclusions))
+            .filter(|file| {
+                candidate_checkout
+                    .iter()
+                    .any(|entry| LanePaths::physical_covers(entry, file))
+            }),
+    );
     let own_scope = holder.in_scope.as_deref().unwrap_or_default();
     let scope: Vec<String> = candidate_scope
         .iter()
         .filter(|entry| {
-            !own_scope.contains(entry) || rows.iter().any(|c| c.in_scope.contains(entry))
+            !LanePaths::contains(own_scope, entry)
+                || rows.iter().any(|c| LanePaths::contains(&c.in_scope, entry))
         })
         .cloned()
         .collect();
     let mut carried = rows.clone();
+    let brought_checkout = candidate_checkout
+        .iter()
+        .filter(|name| {
+            brought
+                .as_ref()
+                .is_some_and(|paths| LanePaths::contains(paths, &LanePaths::canonical(name)))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut shared = holder.shared_paths().clone();
+    if let (Some(held), Some(brought)) = (holder.touched_paths(), &brought) {
+        shared.touched = LanePaths::combine(
+            shared.touched.into_iter().chain(
+                brought
+                    .iter()
+                    .filter(|entry| LanePaths::contains(held, entry) && holder.own_path(entry))
+                    .cloned(),
+            ),
+        );
+        let checkout = brought_checkout.iter().filter(|name| {
+            LanePaths::contains(holder.checkout_paths(), name)
+                && rows
+                    .iter()
+                    .all(|row| !LanePaths::contains(row.checkout_paths(), name))
+        });
+        shared.checkout = LanePaths::combine(shared.checkout.into_iter().chain(checkout.cloned()));
+    }
     let at = match carried.iter_mut().find(|c| c.item == a.item) {
         Some(row) => {
+            row.checkout_paths = Some(CheckoutProjection::Bound(NarrowedPaths {
+                include: union(row.checkout_paths(), &brought_checkout),
+                exclude: union(&row.checkout_exclusions(), &lifted_checkout),
+            }));
             if let (Some(paths), Some(brought)) = (row.paths.as_mut(), brought) {
                 *paths = union(paths, &brought);
             }
@@ -2732,24 +2888,29 @@ pub(super) fn join(
                 repo: a.repo.map(str::to_owned),
                 at: at.clone(),
                 paths: brought,
+                checkout_paths: Some(CheckoutProjection::Bound(NarrowedPaths {
+                    include: brought_checkout,
+                    exclude: lifted_checkout,
+                })),
                 exclusions: lifted,
                 in_scope: scope,
             });
             at
         }
     };
+    let lane = lane_doc_mut(path, doc, index)?;
+    let checkout = widened_checkout(holder, &candidate_checkout);
     update_paths(
-        path,
-        doc,
-        index,
+        lane,
         holder,
         &touched,
         excluded.as_deref(),
         &in_scope,
+        checkout,
     )?;
-    let lane = lane_doc_mut(path, doc, index)?;
     stamp_admitted_paths(lane, &candidate, env)?;
-    record::set(lane, "carried", serde_json::to_value(&carried)?);
+    Lane::write_shared_paths(lane, &shared)?;
+    write_carried(lane, carried, &touched, &in_scope)?;
     let widened = lane_at(path, doc, index)?;
     tell(
         path,
@@ -2817,55 +2978,85 @@ fn unjoin(
             return Err(refused("blocks-carried", &[("blocked", staying)]));
         }
     }
-    let holds = |entry: &str| rest.iter().any(|c| c.holds(entry) == Some(true));
-    let released: Vec<&String> = row
-        .paths
-        .iter()
-        .flatten()
-        .filter(|entry| !holds(entry))
-        .collect();
+    let keeps =
+        |entry: &str| lane.own_path(entry) || rest.iter().any(|c| c.holds(entry) == Some(true));
     let set = PathSet::from(lane);
     let include: Vec<String> = set
         .include
         .iter()
-        .filter(|entry| !released.contains(entry))
+        .filter(|entry| row.holds(entry) != Some(true) || keeps(entry))
         .cloned()
         .collect();
-    let restored = row
-        .exclusions
-        .iter()
-        .filter(|file| !rest.iter().any(|c| c.exclusions.contains(file)));
-    let exclude = lane.touched_excluded().map(|excluded| {
-        excluded
-            .iter()
-            .chain(restored)
-            .filter(|file| include.iter().any(|entry| covers(entry, file)))
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-    });
     let in_scope: Vec<String> = lane
         .in_scope
         .iter()
         .flatten()
         .filter(|entry| {
-            !row.in_scope.contains(entry) || rest.iter().any(|c| c.in_scope.contains(entry))
+            !LanePaths::contains(&row.in_scope, entry)
+                || LanePaths::contains(&lane.shared_paths().in_scope, entry)
+                || rest.iter().any(|c| LanePaths::contains(&c.in_scope, entry))
         })
         .cloned()
         .collect();
     let lane_doc = lane_doc_mut(path, doc, index)?;
+    lane.migrate_paths(lane_doc)?;
     if lane.touched_paths().is_some() {
-        set_paths(lane_doc, &include, exclude.as_deref())?;
+        let checkout_include = lane
+            .checkout_paths()
+            .iter()
+            .filter(|entry| {
+                LanePaths::contains(&include, &LanePaths::canonical(entry))
+                    && (!LanePaths::contains(row.checkout_paths(), entry)
+                        || LanePaths::contains(&lane.shared_paths().checkout, entry)
+                        || rest
+                            .iter()
+                            .any(|c| LanePaths::contains(c.checkout_paths(), entry)))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let remaining_lifts =
+            LanePaths::combine(rest.iter().flat_map(Carried::checkout_exclusions));
+        let checkout_exclude = LanePaths::combine(
+            lane.checkout_bound()
+                .exclude
+                .into_iter()
+                .chain(
+                    row.checkout_exclusions()
+                        .into_iter()
+                        .filter(|file| !LanePaths::contains(&remaining_lifts, file)),
+                )
+                .filter(|file| {
+                    checkout_include
+                        .iter()
+                        .any(|entry| LanePaths::physical_covers(entry, file))
+                }),
+        );
+        let checkout = NarrowedPaths {
+            include: checkout_include,
+            exclude: checkout_exclude,
+        };
+        let exclude = lane
+            .touched_excluded()
+            .map(|_| LanePaths::canonical_exclusions(&include, &checkout));
+        set_paths(lane_doc, &include, exclude.as_deref(), checkout)?;
     }
     if lane.in_scope.is_some() {
         record::set(lane_doc, "in_scope", serde_json::to_value(&in_scope)?);
     }
-    if rest.is_empty() {
-        record::delete(lane_doc, "carried");
-    } else {
-        record::set(lane_doc, "carried", serde_json::to_value(&rest)?);
-    }
+    retain_admission_stamps(lane_doc, &include);
+    let mut shared = lane.shared_paths().clone();
+    shared
+        .touched
+        .retain(|entry| rest.iter().any(|c| c.holds(entry) == Some(true)));
+    shared
+        .in_scope
+        .retain(|entry| rest.iter().any(|c| LanePaths::contains(&c.in_scope, entry)));
+    shared.checkout.retain(|entry| {
+        rest.iter()
+            .any(|c| LanePaths::contains(c.checkout_paths(), entry))
+    });
+    Lane::write_shared_paths(lane_doc, &shared)?;
+    write_carried(lane_doc, rest, &include, &in_scope)?;
     let narrowed = lane_at(path, doc, index)?;
     tell(
         path,
@@ -3066,10 +3257,22 @@ fn admitted_at(extra: &Document) -> Result<BTreeMap<String, u64>> {
 fn stamp_admitted_paths(lane: &mut Document, added: &[String], env: &Env) -> Result<()> {
     if !added.is_empty() {
         let mut at = admitted_at(lane)?;
-        at.extend(added.iter().map(|path| (path.clone(), env.now_secs)));
+        for path in added {
+            let stamp = at.entry(LanePaths::name(path).to_owned()).or_default();
+            *stamp = (*stamp).max(env.now_secs);
+        }
         record::set(lane, PATHS_ADMITTED_AT, serde_json::to_value(at)?);
     }
     Ok(())
+}
+
+fn retain_admission_stamps(lane: &mut Document, include: &[String]) {
+    if let Some(stamps) = lane
+        .get_mut(PATHS_ADMITTED_AT)
+        .and_then(Value::as_object_mut)
+    {
+        stamps.retain(|entry, _| LanePaths::contains(include, entry));
+    }
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -3228,7 +3431,9 @@ fn closed_edit_round(path: &Path, doc: &Document, push: &BranchPublication) -> H
 
 struct PublishedPaths {
     include: Vec<String>,
-    own: BTreeSet<String>,
+    materialized: Vec<String>,
+    own: Vec<String>,
+    own_checkout: Vec<String>,
 }
 
 struct PublishedHold<'a> {
@@ -3343,8 +3548,23 @@ fn hosted_publication_ref(
 fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<PublishedPaths>> {
     let set = PathSet::from(lane);
     let admitted_at = admitted_at(&lane.extra)?;
-    let mut keep = BTreeSet::new();
-    let mut own = BTreeSet::new();
+    let mut keep = Vec::new();
+    let mut materialized = Vec::new();
+    let mut own = lane.shared_paths().touched.clone();
+    let mut own_checkout = lane.shared_paths().checkout.clone();
+    let checkout = lane.checkout_bound();
+    let carrier_checkout: Vec<_> = lane
+        .checkout_paths()
+        .iter()
+        .filter(|entry| {
+            LanePaths::contains(&lane.shared_paths().checkout, entry)
+                || lane
+                    .carried
+                    .iter()
+                    .all(|row| !LanePaths::contains(row.checkout_paths(), entry))
+        })
+        .cloned()
+        .collect();
     // An unattributed legacy row leaves the standing hold intact.
     for carried in &lane.carried {
         let Some(paths) = &carried.paths else {
@@ -3355,9 +3575,21 @@ fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<
     keep.extend(
         set.include
             .iter()
-            .filter(|path| admitted_at.get(*path).is_some_and(|stamp| *stamp >= at))
+            .filter(|path| {
+                LanePaths::is_legacy_list(path) || {
+                    admitted_at
+                        .get(LanePaths::name(path))
+                        .is_some_and(|stamp| *stamp >= at)
+                }
+            })
             .cloned(),
     );
+    let files = LanePaths::read(&files, None, PathInput::Git).map_err(|cause| {
+        Error::from(agent_runtime::Error::refused(
+            "publication-path",
+            &[("cause", &cause)],
+        ))
+    })?;
     for file in files {
         let mut covering = set
             .include
@@ -3366,19 +3598,36 @@ fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<
         if let Some(first) = covering.next() {
             // Materializing the lane's own folder must preserve its claim
             // if a joined item happened to hold the exact file as well.
-            if std::iter::once(first).chain(covering).any(|entry| {
-                lane.carried
-                    .iter()
-                    .all(|row| row.holds(entry) == Some(false))
-            }) {
-                own.insert(file.clone());
+            // An already recorded literal is safe to attribute without
+            // interpreting the braces or introducing a new spelling.
+            if !LanePaths::contains(set.include, &file) {
+                LanePaths::read_one(&file, None, PathInput::Request).map_err(|cause| {
+                    Error::from(agent_runtime::Error::refused(
+                        "publication-path",
+                        &[("cause", &cause)],
+                    ))
+                })?;
             }
-            keep.insert(file);
+            if std::iter::once(first)
+                .chain(covering)
+                .any(|entry| lane.own_path(entry))
+            {
+                own.push(file.clone());
+                own_checkout.extend(LanePaths::project(
+                    &file,
+                    &carrier_checkout,
+                    &checkout.exclude,
+                ));
+            }
+            materialized.push(file.clone());
+            keep.push(file);
         }
     }
     Ok(Some(PublishedPaths {
-        include: keep.into_iter().collect(),
-        own,
+        include: LanePaths::combine(keep),
+        materialized: LanePaths::combine(materialized),
+        own: LanePaths::combine(own),
+        own_checkout: LanePaths::combine(own_checkout),
     }))
 }
 
@@ -3618,21 +3867,28 @@ fn narrow(
             if removed.is_empty() {
                 return Err(refused("paths-empty"));
             }
-            for name in *removed {
-                if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
-                    return Err(Error::from(agent_runtime::Error::refused(
-                        "admit-narrow",
-                        &[
-                            ("item", item),
-                            ("cause", "path-not-normalized"),
-                            ("file", name),
-                        ],
-                    )));
+            let include = standing
+                .and_then(|(_, lane)| lane.touched_paths())
+                .unwrap_or_default();
+            let mut paths = Vec::new();
+            for path in *removed {
+                let literal = LanePaths::read_one(path, None, PathInput::Stored)
+                    .map_err(|cause| refused(&cause))?;
+                if literal
+                    .iter()
+                    .all(|path| LanePaths::contains(include, path))
+                {
+                    paths.extend(literal);
+                } else {
+                    paths.extend(
+                        LanePaths::read_one(path, None, PathInput::Release)
+                            .map_err(|cause| refused(&cause))?,
+                    );
                 }
             }
-            *removed
+            LanePaths::combine(paths)
         }
-        Narrowing::Published(_) => &[],
+        Narrowing::Published(_) => Vec::new(),
     };
     let (index, lane) = standing.ok_or_else(|| refused("lane-missing"))?;
     if lane.status != LaneStatus::Running
@@ -3660,13 +3916,13 @@ fn narrow(
     // or another carried item still needs: entries nest, so two rows can
     // admit one file through different entries.
     if !lane.carried.is_empty() {
-        for name in removed {
+        for name in &removed {
             let mut sole = None;
             let changed = include.iter().filter(|entry| {
                 shared_name(entry, name).is_some_and(|file| !set.excludes(entry, file))
             });
             for entry in changed {
-                let alone = match (holder(&lane.carried, entry), sole) {
+                let alone = match (holder(lane, entry), sole) {
                     (Holder::Row(row), None) => {
                         sole = Some(row);
                         true
@@ -3683,8 +3939,8 @@ fn narrow(
             }
         }
     }
-    let (include, own) = match narrowing {
-        Narrowing::Published(paths) => (paths.include.clone(), Some(&paths.own)),
+    let (include, published) = match narrowing {
+        Narrowing::Published(paths) => (paths.include.clone(), Some(paths)),
         Narrowing::Remove { .. } => (
             include
                 .iter()
@@ -3694,41 +3950,121 @@ fn narrow(
             None,
         ),
     };
-    let exclude = set
-        .exclusions()
-        .chain(removed.iter().map(String::as_str))
-        .filter(|file| include.iter().any(|entry| covers(entry, file)))
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
     let lane_doc = lane_doc_mut(path, doc, index)?;
-    set_paths(lane_doc, &include, Some(&exclude))?;
-    if let Some(admitted_at) = lane_doc
-        .get_mut(PATHS_ADMITTED_AT)
-        .and_then(Value::as_object_mut)
-    {
-        admitted_at.retain(|entry, _| include.contains(entry));
-    }
+    lane.migrate_paths(lane_doc)?;
+    let previous_checkout = lane.checkout_bound();
+    let checkout = NarrowedPaths {
+        include: LanePaths::combine(
+            previous_checkout
+                .include
+                .iter()
+                .filter(|path| LanePaths::contains(&include, &LanePaths::canonical(path)))
+                .cloned()
+                .chain(
+                    published
+                        .into_iter()
+                        .flat_map(|paths| &paths.materialized)
+                        .flat_map(|path| {
+                            LanePaths::project(
+                                path,
+                                &previous_checkout.include,
+                                &previous_checkout.exclude,
+                            )
+                        }),
+                ),
+        ),
+        exclude: LanePaths::combine(
+            previous_checkout
+                .exclude
+                .iter()
+                .cloned()
+                .chain(LanePaths::checkout_exclusions(&removed))
+                .filter(|file| {
+                    include
+                        .iter()
+                        .any(|entry| covers(entry, &LanePaths::canonical(file)))
+                }),
+        ),
+    };
+    let exclude = LanePaths::canonical_exclusions(&include, &checkout);
+    set_paths(lane_doc, &include, Some(&exclude), checkout.clone())?;
+    retain_admission_stamps(lane_doc, &include);
     // A released entry leaves its row, and a release the narrowing makes
     // again is no longer one the row's join holds lifted.
     if !lane.carried.is_empty() {
         let mut carried = lane.carried.clone();
         for row in &mut carried {
+            let prior_row_checkout = row.checkout_paths().to_vec();
+            let materialized: Vec<_> = published
+                .into_iter()
+                .flat_map(|paths| &paths.materialized)
+                .filter(|path| {
+                    row.paths
+                        .iter()
+                        .flatten()
+                        .any(|entry| covers(entry, path) && !set.excludes(entry, path))
+                })
+                .cloned()
+                .collect();
+            let row_checkout = LanePaths::combine(
+                prior_row_checkout
+                    .iter()
+                    .filter(|path| LanePaths::contains(&include, &LanePaths::canonical(path)))
+                    .cloned()
+                    .chain(materialized.iter().flat_map(|path| {
+                        LanePaths::project(path, &prior_row_checkout, &previous_checkout.exclude)
+                    })),
+            );
+            let mut row_exclude = row.checkout_exclusions();
+            row_exclude.retain(|file| {
+                !LanePaths::contains(&checkout.exclude, file)
+                    && !published.is_some_and(|paths| {
+                        LanePaths::contains(&paths.materialized, &LanePaths::canonical(file))
+                            && LanePaths::contains(&paths.own_checkout, file)
+                    })
+                    && include
+                        .iter()
+                        .any(|entry| covers(entry, &LanePaths::canonical(file)))
+            });
+            row.checkout_paths = Some(CheckoutProjection::Bound(NarrowedPaths {
+                include: row_checkout,
+                exclude: row_exclude,
+            }));
             if let Some(paths) = row.paths.as_mut() {
-                paths.retain(|entry| {
-                    include.contains(entry) && !own.is_some_and(|own| own.contains(entry))
-                });
+                paths.retain(|entry| LanePaths::contains(&include, entry));
+                *paths = union(paths, &materialized);
             }
             row.exclusions.retain(|file| {
-                !own.is_some_and(|own| own.contains(file))
-                    && !exclude.contains(file)
+                !LanePaths::contains(&exclude, file)
+                    && !published.is_some_and(|paths| {
+                        LanePaths::contains(&paths.materialized, file)
+                            && LanePaths::contains(&paths.own, file)
+                    })
                     && include.iter().any(|entry| covers(entry, file))
             });
         }
-        record::set(lane_doc, "carried", serde_json::to_value(&carried)?);
+        let mut shared = lane.shared_paths().clone();
+        if let Some(paths) = published {
+            shared.touched = union(&shared.touched, &paths.own);
+            shared.checkout = union(&shared.checkout, &paths.own_checkout);
+        }
+        shared
+            .touched
+            .retain(|entry| carried.iter().any(|row| row.holds(entry) == Some(true)));
+        shared.checkout.retain(|entry| {
+            carried
+                .iter()
+                .any(|row| LanePaths::contains(row.checkout_paths(), entry))
+        });
+        Lane::write_shared_paths(lane_doc, &shared)?;
+        write_carried(
+            lane_doc,
+            carried,
+            &include,
+            lane.in_scope.as_deref().unwrap_or_default(),
+        )?;
     }
-    Ok(NarrowedPaths { include, exclude })
+    Ok(checkout)
 }
 
 /// Who holds one entry of a lane's set: its own item where no carried row
@@ -3741,9 +4077,12 @@ enum Holder {
     Unclear,
 }
 
-fn holder(carried: &[Carried], entry: &str) -> Holder {
+fn holder(lane: &Lane, entry: &str) -> Holder {
+    if LanePaths::contains(&lane.shared_paths().touched, entry) {
+        return Holder::Unclear;
+    }
     let mut held = None;
-    for (index, row) in carried.iter().enumerate() {
+    for (index, row) in lane.carried.iter().enumerate() {
         match (row.holds(entry), held) {
             (None, _) | (Some(true), Some(_)) => return Holder::Unclear,
             (Some(true), None) => held = Some(index),
@@ -3756,7 +4095,7 @@ fn holder(carried: &[Carried], entry: &str) -> Holder {
 fn recorded_paths(path: &Path, doc: &Document, index: usize) -> Result<PathsAdmitted> {
     let lane = lane_at(path, doc, index)?;
     Ok(PathsAdmitted {
-        touched: lane.touched_paths().unwrap_or_default().to_vec(),
+        touched: lane.checkout_paths().to_vec(),
         admitted_paths: lane.narrowed_paths(),
         in_scope: lane.in_scope.clone().unwrap_or_default(),
         lane: Some(Box::new(lane)),
@@ -3847,7 +4186,13 @@ pub(super) fn admit_paths(
     let standing_scope = position
         .and_then(|i| lanes[i].in_scope.clone())
         .unwrap_or_default();
-    let in_scope = union(&standing_scope, &r.in_scope);
+    let requested_scope = LanePaths::read(&r.in_scope, r.repo_dir.as_deref(), PathInput::Request)
+        .map_err(|cause| Error::TouchedUnreadable {
+        item: r.item.clone(),
+        read: "in-scope",
+        cause,
+    })?;
+    let in_scope = union(&standing_scope, &requested_scope);
     let judged = judge(
         path,
         &lanes,
@@ -3873,45 +4218,88 @@ pub(super) fn admit_paths(
     let Some(index) = position else {
         return Ok(PathsAdmitted {
             lane: None,
-            touched: judged.touched,
+            touched: judged.checkout_paths,
             admitted_paths: None,
             in_scope: judged.in_scope,
             recorded: false,
         });
     };
     let standing = &lanes[index];
-    let added = folders(
+    let added_checkout = LanePaths::read_checkout(
+        &judged.checkout_paths,
         standing.mail_root.as_deref().map(Path::new),
-        &judged.touched,
-    );
+        PathInput::Request,
+    )
+    .map_err(|cause| Error::TouchedUnreadable {
+        item: r.item.clone(),
+        read: "paths",
+        cause,
+    })?;
+    let added = LanePaths::identities(&added_checkout);
     let (touched, excluded) = widened(standing, &added);
+    // An addition by the carrier also claims an entry a carried item
+    // already owns. Keep both attributions for release and unjoin.
+    let mut carried = standing.carried.clone();
+    let mut shared = standing.shared_paths().clone();
+    shared.touched = LanePaths::combine(
+        shared.touched.into_iter().chain(
+            added
+                .iter()
+                .filter(|entry| carried.iter().any(|row| row.holds(entry) == Some(true)))
+                .cloned(),
+        ),
+    );
+    shared.in_scope = LanePaths::combine(
+        shared.in_scope.into_iter().chain(
+            requested_scope
+                .iter()
+                .filter(|entry| {
+                    carried
+                        .iter()
+                        .any(|row| LanePaths::contains(&row.in_scope, entry))
+                })
+                .cloned(),
+        ),
+    );
+    shared.checkout = LanePaths::combine(
+        shared.checkout.into_iter().chain(
+            added_checkout
+                .iter()
+                .filter(|entry| {
+                    carried
+                        .iter()
+                        .any(|row| LanePaths::contains(row.checkout_paths(), entry))
+                })
+                .cloned(),
+        ),
+    );
+    for row in &mut carried {
+        let mut lifts = row.checkout_exclusions();
+        lifts.retain(|file| {
+            !added_checkout
+                .iter()
+                .any(|entry| LanePaths::physical_covers(entry, file))
+        });
+        row.checkout_paths = Some(CheckoutProjection::Bound(NarrowedPaths {
+            include: row.checkout_paths().to_vec(),
+            exclude: lifts,
+        }));
+        row.exclusions
+            .retain(|file| !added.iter().any(|entry| covers(entry, file)));
+    }
+    let lane = lane_doc_mut(path, doc, index)?;
+    let checkout = widened_checkout(standing, &added_checkout);
     update_paths(
-        path,
-        doc,
-        index,
+        lane,
         standing,
         &touched,
         excluded.as_deref(),
         &judged.in_scope,
+        checkout,
     )?;
-    // The request names the lane's own item, so what it adds is its own
-    // item's too: no unjoin or release of a row takes an entry it adds,
-    // restores a release one of them covers, or drops an in-scope entry it
-    // names.
-    let mut carried = standing.carried.clone();
-    for row in &mut carried {
-        if let Some(paths) = row.paths.as_mut() {
-            paths.retain(|entry| !added.contains(entry));
-        }
-        row.exclusions
-            .retain(|file| !added.iter().any(|entry| covers(entry, file)));
-        row.in_scope.retain(|entry| !r.in_scope.contains(entry));
-    }
-    let lane = lane_doc_mut(path, doc, index)?;
     stamp_admitted_paths(lane, &added, env)?;
-    if carried != standing.carried {
-        record::set(lane, "carried", serde_json::to_value(&carried)?);
-    }
+    Lane::write_shared_paths(lane, &shared)?;
+    write_carried(lane, carried, &touched, &judged.in_scope)?;
     recorded_paths(path, doc, index)
 }
 
@@ -4158,7 +4546,7 @@ fn triage_launch(
             || *number == 0
             || ask.is_empty()
             || answer.is_empty()
-            || !location_paths(body).is_ok_and(|paths| !paths.is_empty()) =>
+            || !location_paths(body, None).is_ok_and(|paths| !paths.is_empty()) =>
         {
             return Err("triage-approved-scope-unverified".to_owned());
         }
@@ -4914,7 +5302,7 @@ mod tests {
 
     #[test]
     fn location_lines_are_read_into_their_paths() {
-        let rows: [(&str, std::result::Result<Vec<&str>, &str>); 12] = [
+        let rows: [(&str, std::result::Result<Vec<&str>, &str>); 14] = [
             ("**Location**: `src/a.sh`", Ok(vec!["src/a.sh"])),
             (
                 "**Location**: `skills/x/a.rs` (`location_paths`, the `--overseer` flag)",
@@ -4926,18 +5314,20 @@ mod tests {
             ),
             (
                 "**Location**: `Cargo.toml` (`[workspace.dependencies]`), `Cargo.lock`",
-                Ok(vec!["Cargo.toml", "Cargo.lock"]),
+                Ok(vec!["Cargo.lock", "Cargo.toml"]),
             ),
             (
                 "**Location**: `skills/a/SKILL.md` (Tests), `skills/b/x.md`, `src/c.rs`, \
                  with their `.agents/skills` renders.",
-                Ok(vec![
-                    "skills/a/SKILL.md",
-                    "skills/b/x.md",
-                    "src/c.rs",
-                    ".agents/skills/a/SKILL.md",
-                    ".agents/skills/b/x.md",
-                ]),
+                Ok(vec!["skills/a/SKILL.md", "skills/b/x.md", "src/c.rs"]),
+            ),
+            (
+                "**Location**: `skills/a/SKILL.md` (and the `.agents/skills` render)",
+                Ok(vec!["skills/a/SKILL.md"]),
+            ),
+            (
+                "**Location**: `skills/a/SKILL.md` plus `.agents/skills/` renders",
+                Ok(vec!["skills/a/SKILL.md"]),
             ),
             (
                 "* **Location**: `src/a.sh` (the gate)",
@@ -4955,8 +5345,10 @@ mod tests {
         ];
         for (body, expected) in rows {
             assert_eq!(
-                location_paths(body),
-                expected.map(|v| v.into_iter().map(str::to_owned).collect()),
+                location_paths(body, None),
+                expected
+                    .map(|v| v.into_iter().map(str::to_owned).collect())
+                    .map_err(str::to_owned),
                 "{body:?}"
             );
         }
@@ -4968,7 +5360,7 @@ mod tests {
             ("", &[]),
             // A pattern reserves the folder above its first wildcard part.
             (
-                "`scripts/smoke/rows/*.sh`, `src/**/t.rs`, `ui/a?/b`, `**/x.rs`, `*/y`",
+                "`scripts/smoke/rows/*.sh`, `src/**/t.rs`, `ui/a?/b`",
                 &["scripts/smoke/rows/", "src/", "ui/"],
             ),
             // A bracket part is a real name, not a pattern.
@@ -5017,11 +5409,16 @@ mod tests {
         ];
         for (text, expected) in rows {
             assert_eq!(
-                named_paths(text, PathSource::Location),
+                named_paths(text, PathSource::Location, None).unwrap(),
                 expected,
                 "{text:?}"
             );
         }
+        let brief = r#"Amend `src/path.rs`. The request `{"item": "KEN-1", "paths": ["src/a.rs"]}` and `fn f() { x/y }` describe `**/tests/**`."#;
+        assert_eq!(
+            named_paths(brief, PathSource::Brief, None).unwrap(),
+            ["src/path.rs"]
+        );
     }
 
     #[test]
@@ -5037,6 +5434,7 @@ mod tests {
             (s(&["src/a.sh"]), s(&["src/"]), s(&[]), s(&["src/a.sh"])),
             (s(&["src/"]), s(&["src/a.sh"]), s(&[]), s(&["src/a.sh"])),
             (s(&["src/a.sh"]), s(&["src/b.sh"]), s(&[]), s(&[])),
+            (s(&[".agents/"]), s(&["skills/x"]), s(&[]), s(&["skills/x"])),
             // A folder entry meets by its string, with or without its `/`:
             // a folder on a lane's host alone, a submodule's gitlink a pull
             // request names bare, a file a branch replaced with a folder.
@@ -5113,6 +5511,176 @@ mod tests {
                     .include,
                 expected,
                 "push attempt at {at}",
+            );
+        }
+    }
+
+    #[test]
+    fn publication_matches_aliases_and_keeps_git_braces_literal() {
+        let lane = serde_json::from_value(json!({
+            "item": "KEN-H",
+            "status": "running",
+            "touched": [".agents/skills/a/", "./skills/a/pending.sh"],
+            "paths_admitted_at": {"./skills/a/pending.sh": 9, ".agents/skills/a/pending.sh": 20},
+        }))
+        .unwrap();
+        let published = publication_paths(&lane, 15, vec![".agents/skills/a/{id}.sh".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            published.include,
+            ["skills/a/pending.sh", "skills/a/{id}.sh"]
+        );
+        let refusal = publication_paths(&lane, 15, vec![".agents/skills/a/{a,b}.sh".into()])
+            .err()
+            .unwrap();
+        assert_eq!(refusal.key(), "publication-path");
+        assert!(
+            refusal
+                .fields()
+                .iter()
+                .any(|(key, value)| key == "cause" && value.starts_with("path-brace-ambiguous "))
+        );
+    }
+
+    #[test]
+    fn publication_attributes_materialized_checkout_paths_to_their_owners() {
+        let path = fleet_path();
+        let mut doc = json!({"lanes": [{
+            "item": "KEN-H", "status": "running", "surface": "tmux", "tier": "standard",
+            "touched": ["skills/a/"],
+            "touched_checkout": [".agents/skills/a/", "skills/a/"],
+            "carrier_shared": {"touched": ["skills/a/"]},
+            "carried": [{"item": "KEN-J", "at": "2026-01-29T15:01:00Z",
+                "paths": ["skills/a/"], "checkout_paths": [".agents/skills/a/"]}],
+        }]})
+        .as_object()
+        .unwrap()
+        .clone();
+        let lane = lane_at(&path, &doc, 0).unwrap();
+        let published = publication_paths(&lane, 15, vec!["skills/a/changed.sh".into()])
+            .unwrap()
+            .unwrap();
+        narrow(
+            &path,
+            &mut doc,
+            Some((0, &lane)),
+            "KEN-H",
+            Narrowing::Published(&published),
+        )
+        .unwrap();
+        let narrowed = lane_at(&path, &doc, 0).unwrap();
+        assert_eq!(
+            narrowed.carried[0].checkout_paths(),
+            [".agents/skills/a/", ".agents/skills/a/changed.sh"]
+        );
+        assert!(narrowed.own_path("skills/a/changed.sh"));
+        assert!(narrowed.carried[0].holds("skills/a/changed.sh") == Some(true));
+        assert!(!LanePaths::contains(
+            &narrowed.shared_paths().checkout,
+            ".agents/skills/a/changed.sh"
+        ));
+    }
+
+    #[test]
+    fn publication_and_unjoin_keep_only_the_surviving_checkout_owners() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mail = dir.path().join("lane-mail");
+        std::fs::write(
+            &mail,
+            "#!/bin/sh\nprintf '%s\\n' 'lane-mail: sent item=KEN-H id=test monitor=none'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mail, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: dir.path().to_path_buf(),
+                common: dir.path().to_path_buf(),
+            },
+            &[("LANE_MAIL_CLI".into(), mail.into_os_string())],
+            &crate::settings::Flags {
+                state_dir: Some(dir.path().to_path_buf()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let host = Host {
+            accounts: Some(&settings),
+            ..host()
+        };
+        let request: AdmitPaths =
+            serde_json::from_value(json!({"item": "KEN-H", "unjoin": "KEN-J"})).unwrap();
+        let mut row = json!({"item": "KEN-J", "at": "2026-01-29T15:01:00Z"});
+        for (name, held, checkout, carried, lifted, changed, narrowed, surviving) in [
+            (
+                "retained",
+                vec!["skills/a/", "skills/a/entry.sh"],
+                vec![".agents/skills/a/", "skills/a/entry.sh"],
+                "skills/a/entry.sh",
+                vec![],
+                vec![],
+                vec!["skills/a/entry.sh"],
+                vec![],
+            ),
+            (
+                "legacy literal",
+                vec!["src/", "src/{a,b}.sh"],
+                vec!["src/", "src/{a,b}.sh"],
+                "src/{a,b}.sh",
+                vec![],
+                vec!["src/{a,b}.sh"],
+                vec!["src/{a,b}.sh"],
+                vec!["src/{a,b}.sh"],
+            ),
+            (
+                "published lift",
+                vec!["skills/", "skills/a/"],
+                vec!["skills/", "skills/a/"],
+                "skills/a/",
+                vec!["skills/a/x.sh"],
+                vec!["skills/a/x.sh"],
+                vec!["skills/a/", "skills/a/x.sh"],
+                vec!["skills/a/x.sh"],
+            ),
+        ] {
+            row["paths"] = json!([carried]);
+            row["exclusions"] = json!(lifted);
+            let mut doc = json!({"lanes": [{
+                "item": "KEN-H", "status": "running", "surface": "tmux", "tier": "standard",
+                "mail_root": dir.path(), "touched": held, "touched_checkout": checkout,
+                "touched_excluded": [], "carried": [row],
+            }]})
+            .as_object()
+            .unwrap()
+            .clone();
+            let lane = lane_at(&path, &doc, 0).unwrap();
+            let published =
+                publication_paths(&lane, 15, changed.into_iter().map(str::to_owned).collect())
+                    .unwrap()
+                    .unwrap();
+            let result = narrow(
+                &path,
+                &mut doc,
+                Some((0, &lane)),
+                "KEN-H",
+                Narrowing::Published(&published),
+            )
+            .unwrap();
+            assert_eq!(result.include, narrowed, "{name}");
+            let result = admit_paths(&path, &mut doc, &request, &env(), &host).unwrap();
+            let lane = result.lane.unwrap();
+            assert_eq!(lane.touched_paths().unwrap(), surviving, "{name}");
+            assert_eq!(lane.touched_excluded().unwrap(), [] as [&str; 0], "{name}");
+            assert_eq!(
+                result.admitted_paths.unwrap(),
+                NarrowedPaths {
+                    include: surviving.into_iter().map(str::to_owned).collect(),
+                    exclude: Vec::new(),
+                },
+                "{name}"
             );
         }
     }
@@ -5325,6 +5893,7 @@ mod tests {
             repo: None,
             at: env().iso(),
             paths: None,
+            checkout_paths: None,
             exclusions: Vec::new(),
             in_scope: Vec::new(),
         };
@@ -5365,6 +5934,7 @@ mod tests {
             repo: None,
             at: env().iso(),
             paths: paths.map(|p| p.iter().map(|e| (*e).to_owned()).collect()),
+            checkout_paths: None,
             exclusions: Vec::new(),
             in_scope: Vec::new(),
         };
@@ -5482,16 +6052,15 @@ mod tests {
             .unwrap()
             .lane
             .unwrap();
-        assert_eq!(lane.carried[0].paths.as_deref().unwrap(), ["notes/"]);
+        assert_eq!(lane.carried[0].paths.as_deref().unwrap(), ["notes/", "ui/"]);
         let release =
             serde_json::from_value(json!({"item": "KEN-H", "remove_paths": ["ui"]})).unwrap();
         let refusal = admit_paths(&path, &mut doc, &release, &env(), &host()).unwrap_err();
         assert_eq!(refusal.key(), "admit-narrow-joined-paths");
 
         // A release a row's join lifted that the lane's own addition covers,
-        // and an in-scope entry a row added that the lane names, are the
-        // lane's own too: they leave that row, and a row whose lists the
-        // addition does not reach keeps them.
+        // leaves that row. Re-admitting an in-scope entry keeps its
+        // attribution to both the carrier and the carried item.
         let mut lifted = attributed();
         lifted[0].exclusions = vec!["ui/x.rs".into()];
         lifted[0].in_scope = vec!["docs/log.md".into()];
@@ -5514,7 +6083,7 @@ mod tests {
         assert_eq!(
             lists,
             [
-                (&[][..], &[][..]),
+                (&[][..], &["docs/log.md".to_owned()][..]),
                 (
                     &["notes/a.md".to_owned()][..],
                     &["docs/other.md".to_owned()][..]
@@ -5540,6 +6109,7 @@ mod tests {
             repo: None,
             at: env().iso(),
             paths: paths.map(|p| p.iter().map(|e| (*e).to_owned()).collect()),
+            checkout_paths: None,
             exclusions: Vec::new(),
             in_scope: Vec::new(),
         };

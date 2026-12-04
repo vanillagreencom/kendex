@@ -371,11 +371,14 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `restart_closed` | The intent id of the `restart-recovery` close that left the lane `stopped` with no successor launch. |
 | `unstarted` | `true` on a hosted record whose first launch's `create` the provider acknowledged, a launch that then failed before it asked for its harness's start. |
 | `over_cap`, `reservation` | The over-cap reason a launch passed, and `{reason, until}`, a finite hold on the cap slot. |
-| `touched` | The array of included paths. |
+| `touched` | The array of included path identities. |
 | `touched_excluded` | The optional array of releases after narrowing. |
+| `touched_checkout` | Physical edit permissions that differ from the canonical path set. |
+| `carrier_shared` | Entries the carrier holds alongside a carried item, under `touched`, `in_scope` or `checkout`. |
+| `paths_admitted_at` | The last admission time in epoch seconds, keyed by path identity. |
 | `in_scope` | Append-only paths left out of the overlap judgement. |
 | `unbounded` | `true` where a widening kept the lane's original lack of a path bound. |
-| `carried` | `{item, tracker, repo, at, paths, exclusions, in_scope}` per item the admission joined to this lane. `paths` names the `touched` entries that item holds and the lane's own item does not. A row has none where the join could not tell them apart: one joined before rows named them, to a lane whose record kept no `touched` set, or beside such a row. `exclusions` names the lane's releases its entries lifted, and `in_scope` the `in_scope` entries it added. |
+| `carried` | `{item, tracker, repo, at, paths, checkout_paths, exclusions, in_scope}` per joined item. |
 | `obligation` | `{repo, item, parent_repo, parent_item}`, the item's original lineage. |
 | `tier`, `tier_inputs` | The tier the first launch's brief states, and `{estimate, delta, paths}`. |
 | `refresh`, `desktop`, `read_only` | `refresh` is `true` on a refresh lane. `desktop` is `true` where the overseer granted the owner's live display. `read_only` is `true` on a lane that changes no repository file. |
@@ -417,6 +420,9 @@ The members' rules, in the table's order:
 - `restart_closed`: on a `stopped` lane, `lane relaunch` sends the launch alone, and `jarvis-session resume` selects the lane beside the `running` ones ([lane-directive.md § Recovery relaunch](../references/lane-directive.md#recovery-relaunch)).
 - `reservation`: `reserve-lane` or `park-lane` writes it; a relaunch, `release-lane` and a confirmed close drop it.
 - `touched`, `in_scope`, `carried`: [lane-directive.md § Launch gate](../references/lane-directive.md#launch-gate) and [§ Caps](../references/lane-directive.md#caps) state the judgement.
+- The runtime records skill sources and their `.agents/skills` renders under the `skills/` name. It collapses repeated separators and dot components. A trailing slash marks a directory and does not change identity. The runtime reads older spellings before it reads ownership. A successful path change or relaunch rewrites the path fields together. Where aliases have admission timestamps, the latest time survives. A legacy comma-brace entry keeps its literal spelling and owner. Its possible alternatives block overlapping grants and give no edit permission. Release the entry by its stored spelling.
+- `touched_checkout` and `carried[].checkout_paths` can be arrays of physical includes or objects with physical `include` and `exclude` arrays. In the carried object, `exclude` records physical releases kept lifted by the carried item. Without an explicit physical exclusion array, the runtime reads the recorded release spellings as physical names. It keeps the canonical hold when either checkout spelling still grants the path. Adding a path lifts physical releases only under the checkout path granted.
+- A carried row attributes `paths`, lifted `exclusions` and append-only `in_scope` to its item for release and unjoin. The carrier's own entries can cover joined work without appearing in the carried row. Several rows can share any of these attributions. An absent `paths` array means its ownership is unknown.
 - `touched_excluded`: narrowing writes an array to mark the narrowed set. The array can be empty with or without paths left in `touched`. A relaunch keeps it. A fresh launch over a `done` record clears it. [lane-launch.md § Shared files](../references/lane-launch.md#shared-files) owns the command and its brief.
 - `unbounded`: a join or `admit-paths` writes it over a record that renders no `Admitted paths:` line, and while it stands the record renders none. A relaunch keeps it; a launch over a `done` record, judged afresh, removes it.
 - `obligation`: the parent pair is named together or null together.

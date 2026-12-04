@@ -102,6 +102,7 @@ use crate::settings::Settings;
 use crate::state::{self, Kind, Lane, Snapshot};
 use crate::watch::tracker::linear_identifier;
 use crate::watch::verifying::{ReadingKey, reading_key};
+use crate::watch::{claim, program};
 use agent_runtime::controller::ControllerAdopted;
 use agent_runtime::controller::transition::{
     self as controller, ControllerStarted, RequestTransfer, StartController, StopController,
@@ -538,6 +539,7 @@ fn apply_request(
         // committed row, so two contenders on one path are judged one after
         // the other; the state file's own lock is taken inside, by the write.
         return record::locked(&occupancy::launch_lock_base(path), locking, || {
+            require_current_watch(path)?;
             let applied = commit();
             if let (Request::LaunchLane(r), Err(refusal)) = (request, &applied)
                 && lane::held_for_capacity(refusal)
@@ -558,6 +560,55 @@ fn apply_request(
         });
     }
     commit()
+}
+
+/// A live predecessor can still narrow a hold with its own record format.
+/// Compare the claim while the lock excludes its publication write.
+fn require_current_watch(path: &Path) -> Result<()> {
+    let paths = claim::Paths::of(path)?;
+    let Some(standing) = claim::read(&paths)? else {
+        return Ok(());
+    };
+    match claim::read_live(&standing) {
+        agent_runtime::reading::Reading::Gone => return Ok(()),
+        agent_runtime::reading::Reading::Unreadable { cause } => {
+            return Err(crate::error::WatchError::ClaimUnreadable {
+                path: paths.pid,
+                pid: standing.pid,
+                cause: cause.to_owned(),
+            }
+            .into());
+        }
+        agent_runtime::reading::Reading::Live(_) => {}
+    }
+    let exe = std::env::current_exe()
+        .map_err(|error| agent_runtime::Error::io("exe", path.to_path_buf(), error))?;
+    let (Some(writer), Some(watch)) = (
+        program::key_of(&exe),
+        program::key_of(Path::new(&standing.script)),
+    ) else {
+        return Err(agent_runtime::Error::refused(
+            "fleet-watch-version-unreadable",
+            &[
+                ("pid", &standing.pid.to_string()),
+                ("route", "watch-replace-or-stop"),
+            ],
+        )
+        .into());
+    };
+    if writer != watch {
+        return Err(agent_runtime::Error::refused(
+            "fleet-watch-version-mismatch",
+            &[
+                ("pid", &standing.pid.to_string()),
+                ("watch", watch),
+                ("writer", writer),
+                ("route", "watch-replace-or-stop"),
+            ],
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn admit_launch_key(item: &str, tracker: Option<&str>) -> Result<()> {
