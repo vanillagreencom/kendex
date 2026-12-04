@@ -83,7 +83,8 @@ fi
 if [ ! -x "$binary" ] && jarvis_read "$@"; then
   builder="${key_lib%/lib/key.sh}/setup"
   if reader="$(agent_runtime_prepare_read "$binary" "$builder" "$runtime" orch-runtime)"; then
-    if [ "$reader" != "$binary" ]; then
+    # Fleet path callers use the reader's first stderr line as the refusal.
+    if [ "$reader" != "$binary" ] && [ "$1" != state ]; then
       printf 'orch-runtime-read: using-installed key=%s\n' "${reader##*-}" >&2
     fi
     shopt -s execfail

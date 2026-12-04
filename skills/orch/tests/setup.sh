@@ -283,16 +283,18 @@ if [ -f "$READ_GATE/started" ] && [ -L "$READ_CACHE/build/orch-runtime/$READ_KEY
 else
   fail 'the moved key owns the build while Cargo is held' "$OUT"
 fi
-while IFS=' ' read -r -a words; do
+READ_NOTICE="orch-runtime-read: using-installed key=$KEY"
+while IFS='|' read -r query notice; do
+  IFS=' ' read -r -a words <<<"$query"
   FIXTURE_READ_GENERATION="$FIXTURE_READ_GENERATION" PATH="$READ_GATE/bin:$PATH" \
     run "$READ_CACHE" bounded 4 "$MOVED_WRAPPER" "${words[@]}"
-  assert_eq "$RC|$OUT|$ERR" "0|installed-reader argv=${words[*]}|orch-runtime-read: using-installed key=$KEY" \
-    "the installed runtime answers ${words[*]} while the moved key builds" "$TMP_ROOT/err"
-done <<'READS'
-report due --session-start 1700000000
-report quiet --at 1700000000
-watch wall --file rows.jsonl --harness codex
-state path --fleet
+  assert_eq "$RC|$OUT|$ERR" "0|installed-reader argv=$query|$notice" \
+    "the installed runtime answers $query while the moved key builds" "$TMP_ROOT/err"
+done <<READS
+report due --session-start 1700000000|$READ_NOTICE
+report quiet --at 1700000000|$READ_NOTICE
+watch wall --file rows.jsonl --harness codex|$READ_NOTICE
+state path --fleet|
 READS
 FIXTURE_READ_GENERATION="$FIXTURE_READ_GENERATION" PATH="$READ_GATE/bin:$PATH" \
   run "$READ_CACHE" bounded 4 "$MOVED_WRAPPER" state init --fleet
