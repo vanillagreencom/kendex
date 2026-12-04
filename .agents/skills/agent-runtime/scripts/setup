@@ -448,6 +448,10 @@ check_sources() {
   fi
 }
 
+setup_step() {
+  agent_runtime_setup_step "$name-setup" "${key:-pending}" "$1"
+}
+
 compile_runtime() (
   # rustup applies the rust-toolchain.toml of the directory cargo runs in, a
   # consumer's among them, so the build names its own toolchain from the
@@ -457,7 +461,9 @@ compile_runtime() (
     [ -n "$need" ] && command -v rustup >/dev/null 2>&1; then
     toolchain=""
     answered=0
+    setup_step rustup-list
     for candidate in $(rustup toolchain list 2>/dev/null | awk '{ print $1 }'); do
+      setup_step "rustup-rustc-version:$candidate"
       have="$(rustup run "$candidate" rustc --version 2>/dev/null)" || continue
       answered=1
       have="${have#rustc }"
@@ -470,10 +476,12 @@ compile_runtime() (
     [ -n "$toolchain" ] || [ "$answered" -eq 0 ] || refuse toolchain-missing "rust-version=$need key=$key fix=rustup toolchain install $need"
     [ -z "$toolchain" ] || export RUSTUP_TOOLCHAIN="$toolchain"
   fi
+  setup_step verify-sources
   check_sources || return $?
   [ ! -L "$target" ] || refuse cache-unwritable "path=$target"
   mkdir -p -- "$target" || refuse cache-unwritable "path=$target"
   status=0
+  setup_step cargo
   CARGO_TARGET_DIR="$target" cargo "${cargo_args[@]}" \
     --manifest-path "$runtime/Cargo.toml" >/dev/null || status=$?
   [ "$status" -eq 0 ] || refuse build-failed "status=$status key=$key"
@@ -556,6 +564,7 @@ runtime="$(cd -- "$runtime_arg" 2>/dev/null && pwd -P)" || refuse runtime-missin
 . "$here/lib/key.sh"
 
 cache="$(agent_runtime_cache)"
+setup_step compute-key
 key="$(agent_runtime_key "$runtime")"
 binary="$cache/bin/$name-$key"
 builds="$cache/build/$name"
@@ -570,6 +579,7 @@ scratch=""
 placed() { printf '%s-setup: key=%s binary=%s\n' "$name" "$key" "$binary"; }
 
 clean_build() {
+  setup_step cleanup
   if [ -n "${scratch:-}" ]; then rm -rf -- "${scratch:?}"; fi
   release_claim
 }
@@ -737,12 +747,14 @@ if [ "$detach" -eq 1 ]; then
 fi
 
 if [ -x "$binary" ]; then
+  setup_step prune
   prune || :
   placed
   exit 0
 fi
 
 command -v cargo >/dev/null 2>&1 || refuse cargo-missing "key=$key"
+setup_step claim
 mkdir -p -- "$builds" || refuse cache-unwritable "path=$cache"
 # Foreground setup bounds its wait and refuses another builder's expired
 # claim. Once it owns the target, Cargo and cleanup have no deadline.
@@ -766,8 +778,10 @@ while :; do
   sleep 0.2
 done
 trap clean_build EXIT
+setup_step prune
 prune || :
 compile_runtime || exit 1
+setup_step publish
 build_scratch
 publish_runtime || exit 1
 placed

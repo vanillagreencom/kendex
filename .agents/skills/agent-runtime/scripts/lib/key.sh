@@ -325,6 +325,13 @@ agent_runtime_prepare() { # BINARY SETUP_PATH KEY
   return 69
 }
 
+# Opt-in tracing keeps the wrapper's normal stderr contract. Cumulative
+# times are relative to the shell running each wrapper or setup.
+agent_runtime_setup_step() { # COMPONENT KEY STEP
+  [ "${AGENT_RUNTIME_TRACE_SETUP:-0}" = 1 ] || return 0
+  printf '%s: setup-step key=%s step=%s elapsed_seconds=%s\n' "$1" "$2" "$3" "$SECONDS" >&2
+}
+
 # The job tries the published build, then setup where none was placed. It
 # has its own process group, so it survives a caller's group timeout. Relay
 # both streams to the caller's stderr while it reads. If that pipe closes,
@@ -333,7 +340,23 @@ agent_runtime_run_setup() { # BINARY SETUP_PATH
   set -m
   (
     trap '' HUP
-    { agent_runtime_fetch "$1" || [ -x "$1" ] || "$2"; } </dev/null 2>&1 | (
+    local binary="$1" setup="$2" entry="${1##*/}" key="${1##*-}" name log
+    name="${entry%-*}"
+    log="${binary%/bin/*}/build/$name/$key.log"
+    prepare() {
+      agent_runtime_setup_step "$name" "$key" fetch
+      if ! agent_runtime_fetch "$binary" && [ ! -x "$binary" ]; then
+        agent_runtime_setup_step "$name" "$key" setup
+        "$setup"
+      fi
+    }
+    {
+      if [ "${AGENT_RUNTIME_TRACE_SETUP:-0}" = 1 ] && mkdir -p -- "${log%/*}"; then
+        prepare 2>&1 | tee -a -- "$log"
+      else
+        prepare 2>&1
+      fi
+    } </dev/null | (
       # TOSTOP can stop this background writer at the caller's terminal.
       trap '' TTOU
       cat 2>/dev/null || cat >/dev/null

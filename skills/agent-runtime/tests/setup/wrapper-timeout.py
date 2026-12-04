@@ -14,15 +14,22 @@ import time
 # the fetch's six-second budget.
 CALLER_SECONDS = 2
 # How long the case waits for the fake build's start signal, and again for
-# its end. A setup that exits closes the pipe and ends the wait at once, so
-# the bound only ends a setup that hangs holding it. macos-latest runners
-# have taken more than ten seconds from the caller's deadline to the build's
-# start; this leaves several times that.
+# its end. A setup that exits closes the pipe and ends the wait at once.
 BUILD_SECONDS = 60
 
 
-def read_builder(fd, signal_name):
+def setup_log_lines(log):
+    try:
+        return log.read_text(errors="replace").splitlines()
+    except OSError as error:
+        return [f"setup log unreadable: {error}"]
+
+
+def read_builder(fd, signal_name, setup_log):
     if not select.select([fd], [], [], BUILD_SECONDS)[0]:
+        # The suite captures the exception on stderr and streams the trace.
+        print(f"setup log at fake build {signal_name} timeout: {setup_log}")
+        print("\n".join(setup_log_lines(setup_log)), flush=True)
         raise TimeoutError(f"no fake build {signal_name} within {BUILD_SECONDS}s")
     return os.read(fd, 1)
 
@@ -34,8 +41,14 @@ key = subprocess.check_output(
     text=True, timeout=10,
 ).strip()
 cache = scratch / "cache-timeout"
+name = wrapper.name
+setup_log = cache / "build" / name / f"{key}.log"
 gate_bin = scratch / "gate-bin"
 gate_bin.mkdir()
+# The compiler probes must see a fixture toolchain even on a cold runner.
+rustup = Path(__file__).resolve().with_name("rustup")
+for tool in ("rustup", "rustc"):
+    (gate_bin / tool).symlink_to(rustup)
 cargo = gate_bin / "cargo"
 cargo.write_text("""#!/usr/bin/env bash
 set -eu
@@ -58,6 +71,7 @@ ready, started = os.pipe()
 released, release = os.pipe()
 os.environ.update(
     AGENT_RUNTIME_CACHE=str(cache), SUITE_CARGO=shutil.which("cargo"),
+    AGENT_RUNTIME_TRACE_SETUP="1", FAKE_TOOLCHAINS="1.96.1",
     PATH=f"{gate_bin}{os.pathsep}{os.environ['PATH']}",
     BUILD_STARTED=str(started), BUILD_RELEASE=str(released),
     LISTING_STARTED=str(listing_started),
@@ -98,17 +112,20 @@ with subprocess.Popen(
         caller.stderr.close()
     # Setup starts only once the stalled listing gives up, after the caller.
     try:
-        if read_builder(ready, "start") != b"B":
+        if read_builder(ready, "start", setup_log) != b"B":
             sys.exit("setup ended without reaching the fake build")
     finally:
         os.close(release)
         # The started pipe closes when all descendants leave. It has no
         # reader for the wrapper's stderr and cannot keep that pipe alive.
-        while read_builder(ready, "end"):
+        while read_builder(ready, "end", setup_log):
             pass
         os.close(ready)
 
-name = wrapper.name
+for line in setup_log_lines(setup_log):
+    if ": setup-step " in line:
+        print(line)
+
 expected_line = f"{name}: setup-building key={key} run={wrapper.parent / 'setup'}"
 if first_line.split(b"\n", 1)[0].decode(errors="replace") != expected_line:
     sys.exit(f"stderr did not open with {expected_line!r} within the caller's bound: {first_line!r}")
