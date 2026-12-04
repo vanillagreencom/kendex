@@ -777,6 +777,12 @@ fn triage_uses_the_open_inventory_and_current_holds() {
         .collect();
     assert_eq!(lists.len(), 1, "{calls:?}");
     assert!(lists[0].contains(" --select owed "), "{calls:?}");
+    let (_, state_args) = lists[0].split_once(" --state ").unwrap();
+    let (states, _) = state_args.split_once(" --").unwrap();
+    assert!(
+        states.split(',').any(|state| state == "Triage"),
+        "{calls:?}"
+    );
     assert!(baseline.identities("triage").is_empty());
 
     world.write_fleet(&json!({"issue_id": "oversee"}));
@@ -806,17 +812,21 @@ fn triage_uses_the_open_inventory_and_current_holds() {
 /// input that calls for refreshing the slot.
 #[test]
 fn idle_tracker_pass_probes_and_refreshes_for_changes() {
+    const UPPER_TEAM: &str = "AABBCCDD-1122-3344-5566-AABBCCDDEEFF";
     let first = SINCE_EPOCH + 1000;
     let interval = 240;
     let heartbeat = interval * 3;
     for (trigger, elapsed) in [
         ("unchanged", interval),
+        ("uppercase-team", interval),
         ("owed", interval),
         ("triage", interval),
         ("running", interval),
         ("preparing", interval),
         ("parked", interval),
+        ("parked-stops", interval),
         ("stopped", interval),
+        ("connected", interval),
         ("intent", interval),
         ("dequeued", interval),
         ("freshness", heartbeat - interval + 1),
@@ -825,17 +835,46 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
         let mut world = World::new();
         world.linear("statuses list", statuses());
         world.linear("issues list", json!({"body": []}));
-        if trigger == "dequeued" {
-            world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-1"]}));
+        if matches!(trigger, "dequeued" | "parked-stops") {
+            let blockers: &[&str] = if trigger == "dequeued" {
+                &["EXT-7"]
+            } else {
+                &[]
+            };
             world.linear(
                 "issues list",
-                json!({"body": [item("KEN-1", "2026-08-16T00:00:00Z", "Todo", "unstarted", json!(2), &[])]}),
+                json!({"body": [item("KEN-1", "2026-08-16T00:00:00Z", "In Progress", "started", json!(2), blockers)]}),
             );
-            world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
-                {"identifier": "KEN-1", "state": {"type": "unstarted"}, "children": {"nodes": []}}
-            ]}}}));
+            world.linear(
+                "issues bulk-get",
+                json!({"body": {"issues": {"nodes": [
+                    {"identifier": "KEN-1", "state": {"type": "started"}, "children": {"nodes": []}}
+                ]}}}),
+            );
+            let fleet = if trigger == "dequeued" {
+                json!({"issue_id": "oversee", "launch_queue": ["KEN-1"]})
+            } else {
+                json!({"issue_id": "oversee", "lanes": [{"item": "KEN-1", "status": "parked"}]})
+            };
+            world.write_fleet(&fleet);
         }
-        let context = world.context(world.settings(&[]), None);
+        if trigger == "connected" {
+            world.write_fleet(
+                &json!({"issue_id": "oversee", "lanes": [{"item": "EXT-2", "status": "stopped"}]}),
+            );
+            world.linear(
+                "issues bulk-get",
+                json!({"body": {"issues": {"nodes": [
+                    {"identifier": "EXT-2", "state": {"type": "started"}, "children": {"nodes": []}}
+                ]}}}),
+            );
+        }
+        let team = if trigger == "uppercase-team" {
+            UPPER_TEAM
+        } else {
+            "kendex"
+        };
+        let context = world.context(world.settings(&[("LINEAR_TEAM", team)]), None);
         let shared = context.shared.clone();
         let mut body = tracker::body(context);
         let clock = FakeClock::new();
@@ -850,16 +889,21 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
 
         let initial = pass(&mut body, &mut baseline, &clock, first).unwrap();
         assert!(initial.events.is_empty(), "{trigger}");
-        assert_eq!(
-            shared.lock().unwrap().tracker.as_ref().unwrap().read_at,
-            first
-        );
+        {
+            let latest = shared.lock().unwrap();
+            let inventory = latest.tracker.as_ref().unwrap();
+            assert_eq!(inventory.read_at, first);
+            assert!(inventory.owed.is_empty());
+        }
         let initial_calls = world.linear_calls().len();
         let changed = matches!(trigger, "owed" | "triage");
         world.linear(
             "graphql TrackerIdleProbe",
             if trigger == "unread" {
                 json!({"body": {"teams": {"nodes": []}}})
+            } else if trigger == "connected" {
+                json!({"body": {"teams": {"nodes": [{"issues": {"nodes": []}}]},
+                    "stopped": {"nodes": [{"id": "ed7f72df-eab3-4a01-877a-7fa7c1c8296e"}]}}})
             } else {
                 let issues = if changed {
                     vec![json!({"id": "d2e9416f-19f3-4acf-a783-e705cd9b31a3"})]
@@ -908,12 +952,18 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
         if trigger == "dequeued" {
             world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": []}));
         }
+        if trigger == "parked-stops" {
+            world.write_fleet(
+                &json!({"issue_id": "oversee", "lanes": [{"item": "KEN-1", "status": "stopped"}]}),
+            );
+        }
 
         let now = first + elapsed;
         let next = pass(&mut body, &mut baseline, &clock, now).unwrap();
         let all_calls = world.linear_calls();
         let calls = &all_calls[initial_calls..];
-        if trigger == "unchanged" {
+        let unchanged = matches!(trigger, "unchanged" | "uppercase-team");
+        if unchanged {
             assert_eq!(calls.len(), 1, "{calls:?}");
         }
         let probe = calls
@@ -921,21 +971,53 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
             .is_some_and(|line| line.starts_with("graphql "));
         assert_eq!(
             probe,
-            matches!(trigger, "unchanged" | "owed" | "triage" | "unread"),
+            unchanged || matches!(trigger, "owed" | "triage" | "unread" | "connected"),
             "{trigger}: {calls:?}"
         );
         if probe {
-            let (_, variables) = calls[0].rsplit_once(" --variables ").unwrap();
+            let (query, variables) = calls[0].rsplit_once(" --variables ").unwrap();
+            let (_, fields) = query.split_once("teams(").unwrap();
+            let (team_args, fields) = fields.split_once(')').unwrap();
+            assert!(team_args.contains("filter: $team"), "{query}");
+            let (_, issue_args) = fields.split_once("issues(").unwrap();
+            let (issue_args, _) = issue_args.split_once(')').unwrap();
+            assert!(issue_args.contains("updatedAt: {gte: $since}"), "{query}");
+            assert!(issue_args.contains("first: 1"), "{query}");
+            assert!(issue_args.contains("includeArchived: true"), "{query}");
             let variables: Value = serde_json::from_str(variables).unwrap();
             assert_eq!(
                 variables["since"],
                 agent_runtime::clock::iso_utc(first),
                 "{trigger}"
             );
+            if trigger == "uppercase-team" {
+                assert_eq!(variables["team"], json!({"id": {"eq": UPPER_TEAM}}));
+            } else {
+                assert_eq!(
+                    variables["team"],
+                    json!({"or": [{"key": {"eq": team}}, {"name": {"eq": team}}]})
+                );
+            }
+            if trigger == "connected" {
+                let (_, args) = query.split_once("stopped: issues(").unwrap();
+                let (args, directive) = args.split_once(')').unwrap();
+                assert!(args.contains("id: {in: $refs}"), "{query}");
+                assert!(args.contains("updatedAt: {gte: $since}"), "{query}");
+                assert!(args.contains("first: 1"), "{query}");
+                assert!(directive.contains("@include(if: $checkStopped)"), "{query}");
+                assert_eq!(variables["refs"], json!(["EXT-2"]));
+                assert_eq!(variables["checkStopped"], true);
+                assert!(
+                    calls
+                        .iter()
+                        .any(|line| line.starts_with("issues bulk-get EXT-2 ")),
+                    "{calls:?}"
+                );
+            }
         }
         let latest = shared.lock().unwrap();
         let inventory = latest.tracker.as_ref().unwrap();
-        if trigger == "unchanged" {
+        if unchanged {
             assert_eq!(inventory.read_at, first);
         } else {
             assert!(
@@ -947,7 +1029,7 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
         assert!(now + interval - inventory.read_at <= heartbeat, "{trigger}");
         assert_eq!(
             inventory.owed.iter().any(|item| item.id == "KEN-1"),
-            matches!(trigger, "owed" | "dequeued"),
+            matches!(trigger, "owed" | "dequeued" | "parked-stops"),
             "{trigger}"
         );
         assert_eq!(
@@ -957,6 +1039,112 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
             trigger == "triage",
             "{trigger}"
         );
+    }
+}
+
+/// At an unchanged team cutoff, a newly closed GitHub holder still needs
+/// live Linear verdicts for its carried items. An unchanged later pass
+/// must preserve a standing refusal.
+#[test]
+fn a_stopped_mixed_lane_checks_its_linear_items_on_a_new_github_close() {
+    let clock = FakeClock::new();
+    let first = SINCE_EPOCH + 1000;
+    for refuse in [false, true] {
+        let mut world = World::new();
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": [{
+            "item": "issue-7", "tracker": "github", "repo": "owner/repo", "status": "stopped",
+            "carried": [{"item": "KEN-7", "tracker": "linear", "at": "2026-08-16T00:00:00Z"}]
+        }]}));
+        world.linear("statuses list", statuses());
+        world.linear("issues list", json!({"body": []}));
+        world.linear(
+            "issues bulk-get",
+            json!({"body": {"issues": {"nodes": [
+                {"identifier": "KEN-7", "state": {"type": "canceled"}, "children": {"nodes": []}}
+            ]}}}),
+        );
+        world.linear(
+            "graphql TrackerIdleProbe",
+            json!({"body": {
+                "teams": {"nodes": [{"issues": {"nodes": []}}]}, "stopped": {"nodes": []}
+            }}),
+        );
+        quiet_github(&mut world);
+        world.gh(
+            "repos/owner/repo/pulls?state=closed&head=owner%3Aissue-7&per_page=100&page=1",
+            json!({"body": []}),
+        );
+        world.gh("search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22issue-7%22%20in%3Atitle%2Cbody&per_page=100&page=1",
+            json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}));
+        let issue_path = "repos/owner/repo/issues/7";
+        let issue = |state| {
+            json!({"body": {"number": 7, "state": state,
+            "state_reason": "not_planned", "user": null, "author_association": "NONE"}})
+        };
+        world.gh(issue_path, issue("open"));
+        let settings = if refuse {
+            world.settings(&[("ORCH_LANE_CLOSE_SECS", "0")])
+        } else {
+            world.settings(&[])
+        };
+        let mut body = tracker::body(world.context(settings, None));
+        let mut baseline = Baseline {
+            cadences: Some(watch::baseline::Cadences {
+                mail_secs: 20,
+                interval_secs: 240,
+                max_loops: 25,
+            }),
+            ..Baseline::default()
+        };
+        assert!(
+            pass(&mut body, &mut baseline, &clock, first)
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        let initial_linear = world.linear_calls().len();
+        let initial_github = world
+            .gh_calls()
+            .iter()
+            .filter(|call| call.contains(issue_path))
+            .count();
+        world.gh(issue_path, issue("closed"));
+        let next = pass(&mut body, &mut baseline, &clock, first + 240).unwrap();
+        assert_eq!(
+            world
+                .gh_calls()
+                .iter()
+                .filter(|call| call.contains(issue_path))
+                .count(),
+            initial_github + 1
+        );
+        let calls = world.linear_calls();
+        assert!(
+            calls[initial_linear..]
+                .iter()
+                .any(|line| line.starts_with("issues bulk-get KEN-7 "))
+        );
+        if refuse {
+            assert!(
+                matches!(next.events.as_slice(), [Event::LaneCloseRefused { item }] if item == "issue-7")
+            );
+            let held = baseline
+                .get(tracker::TERMINAL_CLOSE_ROW, "issue-7")
+                .unwrap()
+                .to_owned();
+            let third = pass(&mut body, &mut baseline, &clock, first + 480).unwrap();
+            assert!(third.events.is_empty());
+            assert_eq!(world.linear_calls().len(), calls.len() + 1);
+            assert_eq!(
+                baseline.get(tracker::TERMINAL_CLOSE_ROW, "issue-7"),
+                Some(held.as_str())
+            );
+        } else {
+            assert!(
+                matches!(next.events.as_slice(), [Event::LaneClosed { item }] if item == "issue-7")
+            );
+            assert_eq!(world.fleet()["lanes"][0]["status"], "done");
+        }
     }
 }
 

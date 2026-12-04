@@ -120,14 +120,14 @@ pub enum OpenHold {
 }
 
 /// The latest results of the read duties; `None` until the first
-/// successful read of each. The tracker duty writes `tracker`, `triage`,
-/// `quota` and `terminal`, the GitHub duty `github`: one `Arc<Mutex>` both bodies
-/// hold, each writing its own members.
+/// successful read of each. The tracker and GitHub duties share one
+/// `Arc<Mutex>`, each writing the results of its own reads.
 #[derive(Debug, Default)]
 pub struct Latest {
     pub tracker: Option<TrackerInventory>,
     /// Triage IDs from the same read as `tracker`, before local holds.
     pub triage: Vec<String>,
+    pub fleet_inputs: FleetInventoryInputs,
     pub quota: Option<Quota>,
     /// The terminal state of every parked or stopped lane item the last
     /// tracker pass answered for, which the GitHub duty's parked-merged
@@ -137,6 +137,51 @@ pub struct Latest {
 }
 
 pub type Shared = Arc<Mutex<Latest>>;
+
+/// Local inputs to the shared inventory and its terminal reads.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FleetInventoryInputs {
+    queue: Vec<String>,
+    lanes: Vec<LaneInventoryInputs>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LaneInventoryInputs {
+    items: Vec<String>,
+    status: LaneStatus,
+    tracker: Option<String>,
+    repo: Option<String>,
+    linear_items: Vec<String>,
+    session_since: Option<String>,
+    host: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
+    delivery: Option<String>,
+}
+
+impl FleetInventoryInputs {
+    fn of(fleet: &FleetState) -> Self {
+        Self {
+            queue: fleet.launch_queue.clone(),
+            lanes: fleet
+                .lanes
+                .iter()
+                .map(|lane| LaneInventoryInputs {
+                    items: lane.item_keys().map(str::to_owned).collect(),
+                    status: lane.status,
+                    tracker: lane.tracker.clone(),
+                    repo: lane.repo.clone(),
+                    linear_items: terminal_items(lane).map(str::to_owned).collect(),
+                    session_since: lane.session_since.clone(),
+                    host: lane.host.clone(),
+                    harness: lane.harness.clone(),
+                    model: lane.model.clone(),
+                    delivery: lane_delivery(lane),
+                })
+                .collect(),
+        }
+    }
+}
 
 /// The owed states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -481,7 +526,12 @@ impl Linear<'_> {
         }
     }
 
-    fn changed_since(&self, team: &str, since: u64) -> Result<Answered<bool>> {
+    fn changed_since(
+        &self,
+        team: &str,
+        since: u64,
+        stopped: &BTreeSet<&str>,
+    ) -> Result<Answered<bool>> {
         #[derive(Deserialize)]
         struct Nodes<T> {
             nodes: Vec<T>,
@@ -493,15 +543,27 @@ impl Linear<'_> {
         #[derive(Deserialize)]
         struct Probe {
             teams: Nodes<Team>,
+            stopped: Option<Nodes<Value>>,
         }
 
-        const QUERY: &str = "query TrackerIdleProbe($team: TeamFilter!, $since: DateTimeOrDuration!) { teams(filter: $team, first: 2) { nodes { issues(filter: {updatedAt: {gte: $since}}, first: 1, includeArchived: true) { nodes { id } } } } }";
+        // The CLI's linear_issue_refs_read uses id.in for both identifiers
+        // and UUIDs. Known stopped lane items can be outside this team.
+        const QUERY: &str = concat!(
+            "query TrackerIdleProbe($team: TeamFilter!, $since: DateTimeOrDuration!, $refs: [ID!]!, $checkStopped: Boolean!) { ",
+            "teams(filter: $team, first: 2) { nodes { ",
+            "issues(filter: {updatedAt: {gte: $since}}, first: 1, includeArchived: true) { nodes { id } } } } ",
+            "stopped: issues(filter: {id: {in: $refs}, updatedAt: {gte: $since}}, first: 1, includeArchived: true) ",
+            "@include(if: $checkStopped) { nodes { id } } }"
+        );
         let filter = if linear_uuid(team) {
             serde_json::json!({"id": {"eq": team}})
         } else {
             serde_json::json!({"or": [{"key": {"eq": team}}, {"name": {"eq": team}}]})
         };
-        let variables = serde_json::json!({"team": filter, "since": clock::iso_utc(since)});
+        let variables = serde_json::json!({
+            "team": filter, "since": clock::iso_utc(since),
+            "refs": stopped, "checkStopped": !stopped.is_empty()
+        });
         let probe: Probe = quota!(self.json(
             "idle-probe",
             &[
@@ -512,9 +574,24 @@ impl Linear<'_> {
                 &variables.to_string()
             ]
         )?);
-        let unchanged =
-            matches!(probe.teams.nodes.as_slice(), [team] if team.issues.nodes.is_empty());
-        Ok(Answered::Value(!unchanged))
+        let [team] = probe.teams.nodes.as_slice() else {
+            return Err(invalid(
+                "idle-probe",
+                "team-count",
+                &probe.teams.nodes.len().to_string(),
+            ));
+        };
+        let stopped_changed = if stopped.is_empty() {
+            false
+        } else {
+            let read = probe
+                .stopped
+                .ok_or_else(|| invalid("idle-probe", "stopped", "missing"))?;
+            !read.nodes.is_empty()
+        };
+        Ok(Answered::Value(
+            !team.issues.nodes.is_empty() || stopped_changed,
+        ))
     }
 
     /// One call, its stdout decoded as `T`; an answer `T` cannot decode
@@ -796,14 +873,12 @@ pub(crate) fn linear_identifier(key: &str) -> bool {
 /// `linear_issue_refs`' `refs` form. It refuses the whole batch on any other
 /// key (`Not an issue identifier (TEAM-123) or UUID`).
 fn bulk_readable(key: &str) -> bool {
-    linear_identifier(key) || linear_uuid(key)
+    linear_identifier(key) || (linear_uuid(key) && !key.bytes().any(|b| b.is_ascii_uppercase()))
 }
 
 fn linear_uuid(key: &str) -> bool {
     key.split('-').map(str::len).eq([8, 4, 4, 4, 12])
-        && key
-            .bytes()
-            .all(|b| matches!(b, b'-' | b'0'..=b'9' | b'a'..=b'f'))
+        && key.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
 }
 
 /// The items a parked or stopped lane delivers that its terminal close
@@ -1238,6 +1313,8 @@ struct TrackerRead {
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     let fleet = load_fleet(&ctx.fleet)?;
+    let fleet_inputs = FleetInventoryInputs::of(&fleet);
+    let github_terminal = OnceCell::new();
     let mut produced = Produced::default();
     let linear = Linear {
         cli: &ctx.settings.reads.tracker_cli,
@@ -1264,7 +1341,15 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     let mut tracker = None;
     let mut owner = OwnerPass::default();
     if held.is_none() {
-        match read_tracker_if_needed(&linear, &fleet, ctx, tick, &mut owner) {
+        match read_tracker_if_needed(
+            &linear,
+            &fleet,
+            &fleet_inputs,
+            ctx,
+            tick,
+            &mut owner,
+            &github_terminal,
+        ) {
             Ok(Answered::Value(read)) => tracker = read,
             Ok(Answered::Quota(quota)) => {
                 // The one limit event: printed when the receipt is taken,
@@ -1316,9 +1401,11 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     // refused read leaves its item with no verdict, so no close, and is
     // the pass's partial failure, a per-item `lane-close-failed`; the
     // tracker's lines, rows and other closes stand.
-    let gh = github::handle(&ctx.gh);
     let mut failed = Vec::new();
-    for (item, read) in github::terminal_github(&gh, &fleet.lanes) {
+    let github_terminal = github_terminal
+        .into_inner()
+        .unwrap_or_else(|| github::terminal_github(&github::handle(&ctx.gh), &fleet.lanes));
+    for (item, read) in github_terminal {
         match read {
             Ok(state) => {
                 terminal.insert(item, state);
@@ -1352,6 +1439,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
         if let Some(read) = tracker {
             latest.tracker = Some(read.open.inventory);
             latest.triage = read.open.triage;
+            latest.fleet_inputs = fleet_inputs;
             latest.terminal = terminal;
         } else if held.is_none() && ctx.settings.linear_team.is_some() {
             // On a skipped Linear read, replace only the GitHub verdicts
@@ -1375,26 +1463,36 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
 fn read_tracker_if_needed(
     linear: &Linear,
     fleet: &FleetState,
+    fleet_inputs: &FleetInventoryInputs,
     ctx: &Context,
     tick: &Tick,
     owner: &mut OwnerPass,
+    github_terminal: &OnceCell<BTreeMap<String, Result<TerminalState>>>,
 ) -> Result<Answered<Option<TrackerRead>>> {
     if let Some(team) = ctx.settings.linear_team.as_deref()
-        && let Some(since) = idle_probe_cutoff(ctx, fleet, tick)
+        && let Some((since, stopped)) = idle_probe_cutoff(ctx, fleet, fleet_inputs, tick)
     {
-        match linear.changed_since(team, since) {
-            Ok(Answered::Value(false)) => {
+        match linear.changed_since(team, since, &stopped) {
+            Ok(Answered::Value(false)) if !mixed_terminal_moved(ctx, fleet, github_terminal) => {
                 quota!(reconcile_owner_tracker(ctx, tick, owner));
                 return Ok(Answered::Value(None));
             }
             Ok(Answered::Quota(quota)) => return Ok(Answered::Quota(quota)),
-            Ok(Answered::Value(true)) | Err(_) => {}
+            Ok(Answered::Value(_)) => {}
+            Err(cause) => {
+                let _ = writeln!(std::io::stderr(), "tracker-idle-probe-failed cause={cause}");
+            }
         }
     }
     read_tracker(linear, fleet, ctx, tick, owner)
 }
 
-fn idle_probe_cutoff(ctx: &Context, fleet: &FleetState, tick: &Tick) -> Option<u64> {
+fn idle_probe_cutoff<'a>(
+    ctx: &Context,
+    fleet: &'a FleetState,
+    fleet_inputs: &FleetInventoryInputs,
+    tick: &Tick,
+) -> Option<(u64, BTreeSet<&'a str>)> {
     if !fleet.intents.is_empty()
         || fleet
             .lanes
@@ -1405,8 +1503,7 @@ fn idle_probe_cutoff(ctx: &Context, fleet: &FleetState, tick: &Tick) -> Option<u
     }
     let cadence = tick.baseline.cadences.as_ref()?;
     let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
-    let inventory = latest.tracker.as_ref()?;
-    let since = inventory.read_at;
+    let since = latest.tracker.as_ref()?.read_at;
     // Keep the full read's watermark so periodic reads also catch changes
     // Linear cannot surface as an issue update, such as a deletion.
     let age_next_pass = tick
@@ -1416,31 +1513,56 @@ fn idle_probe_cutoff(ctx: &Context, fleet: &FleetState, tick: &Tick) -> Option<u
     let heartbeat = cadence
         .interval_secs
         .saturating_mul(u64::from(cadence.max_loops));
-    // A local hold can change without touching the Linear issue. A newly
-    // stopped lane or a close that must retry also needs fresh verdicts.
-    if age_next_pass > heartbeat
-        || !unblocked_items(&inventory.open, fleet).eq(inventory.open_unblocked.iter())
-        || fleet
-            .lanes
-            .iter()
-            .filter(|lane| lane.status == LaneStatus::Stopped)
-            .any(|lane| {
-                let retry_close = tick
-                    .baseline
-                    .get(TERMINAL_CLOSE_ROW, &lane.item)
-                    .is_some_and(|value| {
-                        held_close(value).is_some()
-                            || refused_close(value)
-                                .is_some_and(|(key, _)| key == SUPERSESSION_CLOSE_KEY)
-                    });
-                terminal_items(lane)
-                    .filter(|item| bulk_readable(item))
-                    .any(|item| retry_close || !latest.terminal.contains_key(item))
-            })
-    {
+    if age_next_pass > heartbeat || &latest.fleet_inputs != fleet_inputs {
         return None;
     }
-    Some(since)
+    let mut stopped = BTreeSet::new();
+    for lane in fleet
+        .lanes
+        .iter()
+        .filter(|lane| lane.status == LaneStatus::Stopped)
+    {
+        let retry_close = tick
+            .baseline
+            .get(TERMINAL_CLOSE_ROW, &lane.item)
+            .is_some_and(|value| {
+                held_close(value).is_some()
+                    || refused_close(value).is_some_and(|(key, _)| key == SUPERSESSION_CLOSE_KEY)
+            });
+        for item in terminal_items(lane) {
+            if retry_close || !bulk_readable(item) || !latest.terminal.contains_key(item) {
+                return None;
+            }
+            stopped.insert(item);
+        }
+    }
+    Some((since, stopped))
+}
+
+fn mixed_terminal_moved(
+    ctx: &Context,
+    fleet: &FleetState,
+    github_terminal: &OnceCell<BTreeMap<String, Result<TerminalState>>>,
+) -> bool {
+    let mut mixed = fleet
+        .lanes
+        .iter()
+        .filter(|lane| {
+            lane.status == LaneStatus::Stopped
+                && lane.tracker.as_deref() == Some("github")
+                && terminal_items(lane).next().is_some()
+        })
+        .peekable();
+    if mixed.peek().is_none() {
+        return false;
+    }
+    let github_terminal = github_terminal
+        .get_or_init(|| github::terminal_github(&github::handle(&ctx.gh), &fleet.lanes));
+    let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
+    mixed.any(|lane| {
+        matches!(github_terminal.get(&lane.item), Some(Ok(state))
+            if state.verdict().is_some() && latest.terminal.get(&lane.item) != Some(state))
+    })
 }
 
 fn completed_containers<'a>(
@@ -1756,15 +1878,6 @@ fn inventory_of(
         if record.is_some_and(|lane| lane.status.holds_queued_launch()) {
             continue;
         }
-        let delivery = record.and_then(|r| r.extra.get("cycle")).and_then(|cycle| {
-            let pr = cycle.get("pr").and_then(|v| v.as_u64());
-            let commit = cycle.get("commit").and_then(|v| v.as_str());
-            match (pr, commit) {
-                (Some(pr), None) => Some(format!("pr={pr}")),
-                (None, Some(commit)) => Some(format!("commit={commit}")),
-                (Some(_), Some(_)) | (None, None) => None,
-            }
-        });
         let text = |value: Option<&str>, none: &str| {
             value.filter(|v| !v.is_empty()).unwrap_or(none).to_owned()
         };
@@ -1776,12 +1889,23 @@ fn inventory_of(
             host: text(record.and_then(|r| r.host.as_deref()), "local"),
             harness: text(record.and_then(|r| r.harness.as_deref()), "-"),
             model: text(record.and_then(|r| r.model.as_deref()), "-"),
-            delivery,
+            delivery: record.and_then(lane_delivery),
         });
     }
     // The rows sorted by id.
     owed.sort_by(|a, b| a.id.cmp(&b.id));
-    let open_unblocked = unblocked_items(&open, fleet).cloned().collect();
+    let held: BTreeSet<&str> = fleet
+        .lanes
+        .iter()
+        .filter(|l| l.status != LaneStatus::Done)
+        .flat_map(Lane::item_keys)
+        .chain(fleet.launch_queue.iter().map(String::as_str))
+        .collect();
+    let open_unblocked = open
+        .iter()
+        .filter(|(id, hold)| **hold == OpenHold::Unblocked && !held.contains(id.as_str()))
+        .map(|(id, _)| id.clone())
+        .collect();
     TrackerInventory {
         read_at,
         owed,
@@ -1791,20 +1915,15 @@ fn inventory_of(
     }
 }
 
-fn unblocked_items<'a>(
-    open: &'a BTreeMap<String, OpenHold>,
-    fleet: &'a FleetState,
-) -> impl Iterator<Item = &'a String> {
-    let held: BTreeSet<&str> = fleet
-        .lanes
-        .iter()
-        .filter(|l| l.status != LaneStatus::Done)
-        .flat_map(Lane::item_keys)
-        .chain(fleet.launch_queue.iter().map(String::as_str))
-        .collect();
-    open.iter()
-        .filter(move |(id, hold)| **hold == OpenHold::Unblocked && !held.contains(id.as_str()))
-        .map(|(id, _)| id)
+fn lane_delivery(lane: &Lane) -> Option<String> {
+    let cycle = lane.extra.get("cycle")?;
+    let pr = cycle.get("pr").and_then(Value::as_u64);
+    let commit = cycle.get("commit").and_then(Value::as_str);
+    match (pr, commit) {
+        (Some(pr), None) => Some(format!("pr={pr}")),
+        (None, Some(commit)) => Some(format!("commit={commit}")),
+        (Some(_), Some(_)) | (None, None) => None,
+    }
 }
 
 /// Whether work no lane has begun can start, on the rows this read holds:
@@ -2026,6 +2145,14 @@ fn close_terminal_lanes(
         let Some(state) = terminal.get(&lane.item) else {
             continue;
         };
+        // A GitHub verdict alone cannot retry a mixed close or clear its
+        // refusal. A new terminal verdict triggers a live Linear read.
+        if supersessions.is_none()
+            && state.verdict().is_some()
+            && terminal_items(lane).next().is_some()
+        {
+            continue;
+        }
         // A lane delivers every item joined to it: it ends with the last of
         // them, and one this batch did not read ended holds it open.
         let carried_ended = lane.carried.iter().all(|c| {
