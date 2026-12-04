@@ -247,7 +247,7 @@ prune_before_cargo() {
   local cache="$TMP_ROOT/cache-prune-order" project="$TMP_ROOT/prune-project"
   local registry="$TMP_ROOT/prune-registry.json" hold="$TMP_ROOT/prune-cargo"
   local publish_hold="$TMP_ROOT/prune-publish"
-  local builds="$cache/build/agent-runtime" unused key pid status=0 before
+  local builds="$cache/build/agent-runtime" unused key pid status=0 before mode
   local FAKE_CARGO_LOG="$TMP_ROOT/prune-cargo.log"
   export FAKE_CARGO_LOG
   : >"$FAKE_CARGO_LOG"
@@ -281,23 +281,28 @@ prune_before_cargo() {
   wait "$pid" || status=$?
   assert_eq "$status|$(cat "$TMP_ROOT/prune-out")" '1|' 'prune order: Cargo fails without publishing a new binary'
 
-  # Fleet can install the desired binary ahead of setup. The next foreground
-  # call still has unused build output to remove.
+  # Fleet can install the desired binary ahead of setup while unused build
+  # output remains.
   key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
   cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$key"
-  cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$unused"
-  mkdir -p "$builds/$unused/release"
-  cp "$TMP_ROOT/unused-dep-info" "$builds/$unused/release/agent-runtime.d"
   before="$(calls)"
-  FAKE_KENDEX_REGISTRY="$registry" run "$cache" "$SETUP"
-  assert_eq "$RC|$OUT|$(calls)" "0|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key|$before" \
-    'prune order: a cached foreground setup returns the binary without Cargo'
-  if [ ! -e "$builds/$unused" ] && [ ! -e "$cache/bin/agent-runtime-$unused" ] &&
-    [ -x "$cache/bin/agent-runtime-$key" ] && [ -f "$builds/$key/.cargo/release/deps/object.rlib" ]; then
-    pass 'prune order: cached foreground setup retires the unused key and keeps the current key'
-  else
-    fail 'prune order: cached foreground setup retires the unused key and keeps the current key'
-  fi
+  for mode in foreground detached; do
+    cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$unused"
+    mkdir -p "$builds/$unused/release" "$builds/$unused/.cargo"
+    cp "$TMP_ROOT/unused-dep-info" "$builds/$unused/release/agent-runtime.d"
+    : >"$builds/$unused/.cargo/old-output"
+    set --
+    [ "$mode" != detached ] || set -- --detach
+    FAKE_KENDEX_REGISTRY="$registry" run "$cache" "$SETUP" "$@"
+    assert_eq "$RC|$OUT|$ERR|$(calls)" "0|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key||$before" \
+      "prune order: cached $mode setup returns the binary without Cargo"
+    if [ ! -e "$builds/$unused" ] && [ ! -e "$cache/bin/agent-runtime-$unused" ] &&
+      [ -x "$cache/bin/agent-runtime-$key" ] && [ -f "$builds/$key/.cargo/release/deps/object.rlib" ]; then
+      pass "prune order: cached $mode setup retires the unused key and keeps the current key"
+    else
+      fail "prune order: cached $mode setup retires the unused key and keeps the current key"
+    fi
+  done
 
   # A detached build can serve a read through an older binary while Cargo runs.
   rm -- "$cache/bin/agent-runtime-$key" "$hold.pid"
