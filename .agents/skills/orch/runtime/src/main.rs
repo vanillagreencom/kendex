@@ -1116,6 +1116,9 @@ enum StateOp {
     Inspect {
         #[command(flatten)]
         target: Target,
+        /// The start-controller proof for this Herdr core and local terminal.
+        #[arg(long, requires = "fleet", conflicts_with_all = ["start_controller_pane", "server", "socket"])]
+        start_controller_herdr: Option<String>,
         /// The start-controller proof for this tmux pane.
         #[arg(long, requires_all = ["fleet", "server", "socket"])]
         start_controller_pane: Option<String>,
@@ -3498,11 +3501,16 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
         }
         StateOp::Inspect {
             target,
+            start_controller_herdr,
             start_controller_pane,
             server,
             socket,
         } => {
             let path = path_of(&target);
+            if let Some(terminal) = start_controller_herdr {
+                let terminal = agent_runtime::host::HerdrTerminal::named(&terminal)?;
+                return state::inspect_start_herdr(&path, &store::read(&path)?, &terminal);
+            }
             if let (Some(pane), Some(server), Some(socket)) =
                 (start_controller_pane, server, socket)
             {
@@ -4069,20 +4077,12 @@ fn resume_controller(
     let mut settings = resolve_settings(flags)?;
     let path = target_path(target, &settings);
     let view = agent_runtime::effects::fleet_view(&path)?;
-    let herdr = view
-        .overseer
-        .as_ref()
-        .map(agent_runtime::controller::Overseer::herdr)
-        .transpose()?
-        .flatten()
-        .is_some();
-    let launch_host = if herdr {
-        LaunchHost::Herdr
-    } else {
-        LaunchHost::Tmux
-    };
+    let launch_host = view
+        .controller_reach()?
+        .bound_host()
+        .unwrap_or(LaunchHost::Tmux);
     settings.engine.launch_host = Judged::of(LAUNCH_HOST_KEY, Ok(launch_host));
-    if herdr {
+    if launch_host == LaunchHost::Herdr {
         settings.reach = Some(effects::watch_reach(&path, &settings)?);
     } else {
         settings = on_recorded_server(settings, view.overseer.as_ref())?;

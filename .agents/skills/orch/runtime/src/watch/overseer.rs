@@ -1971,10 +1971,7 @@ fn observe_controller_terminal(
             }
         }
         RecordHost::Herdr(binding) => {
-            let Some(screen) = binding
-                .controller_screen()
-                .map_err(|error| error.key().to_owned())?
-            else {
+            let Some(screen) = (pass.readers.controller_screen)(binding)? else {
                 return Ok((None, None));
             };
             let (rows, record_failure) = session_rows(record, pass);

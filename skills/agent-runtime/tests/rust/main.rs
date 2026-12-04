@@ -2304,6 +2304,30 @@ fn standalone_host_matrix_uses_each_harness_native_receipt() {
 #[test]
 #[cfg(unix)]
 fn mixed_controller_handover_waits_for_the_successors_native_answer() {
+    mixed_controller_handover(
+        &[
+            ("tmux", None),
+            ("hc", Some("refuse")),
+            ("hc", Some("drop")),
+            ("hc", Some("drop-ended")),
+            ("hc", Some("block")),
+            ("hc", Some("delayed-answer")),
+            ("tmux", Some("before-retire")),
+            ("hc", None),
+            ("tmux", Some("retired")),
+        ],
+        true,
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn herdr_handover_reconcile_keeps_its_predecessor_when_the_successor_ends() {
+    mixed_controller_handover(&[("hc", None), ("hc", Some("retirement-refused"))], false);
+}
+
+#[cfg(unix)]
+fn mixed_controller_handover(rows: &[(&str, Option<&str>)], stop_and_resume: bool) {
     use agent_runtime::{launch::shell_quote, session};
     use serde_json::{Value, json};
 
@@ -2322,19 +2346,7 @@ fn mixed_controller_handover_waits_for_the_successors_native_answer() {
     let read =
         || serde_json::from_str::<Value>(&std::fs::read_to_string(&record).unwrap()).unwrap();
 
-    for (index, (host, interruption)) in [
-        ("tmux", None),
-        ("hc", Some("refuse")),
-        ("hc", Some("drop")),
-        ("hc", Some("block")),
-        ("hc", None),
-        ("tmux", Some("before-retire")),
-        ("hc", None),
-        ("tmux", Some("retired")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, &(host, interruption)) in rows.iter().enumerate() {
         let cwd = root.join(format!("runner-{index}"));
         let home = cwd.join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -2368,6 +2380,17 @@ fn mixed_controller_handover_waits_for_the_successors_native_answer() {
             old["harness_pid"].as_u64().map(|pid| {
                 serde_json::from_value(json!({"pid":pid, "start":old["harness_start"]})).unwrap()
             });
+        let answer_gate = cwd.join("answer-gate");
+        let prompt_logged = cwd.join("prompt-logged");
+        let delayed_answer = if interruption == Some("delayed-answer") {
+            format!(
+                "touch {}\nfor ((n=0; n<400; n++)); do [ -f {} ] && break; sleep .02; done",
+                shell_quote(prompt_logged.to_str().unwrap()),
+                shell_quote(answer_gate.to_str().unwrap()),
+            )
+        } else {
+            String::new()
+        };
         let before_turn = prior.as_ref().map_or_else(String::new, |identity| {
             format!(
                 "{} process identity {} > {}",
@@ -2400,7 +2423,9 @@ cat {screen}
 while IFS= read -r line; do
     if [ "$line" = {line} ]; then
         {before_turn}
-        printf '%s\n' {prompt} {answer} >> "$file"
+        printf '%s\n' {prompt} >> "$file"
+        {delayed_answer}
+        printf '%s\n' {answer} >> "$file"
         cat {screen}
     fi
 done
@@ -2536,7 +2561,7 @@ done
             assert_eq!(state["controller"]["generation"], generation, "{state}");
             continue;
         }
-        if interruption == Some("drop") {
+        if matches!(interruption, Some("drop" | "drop-ended")) {
             let reply = relay.as_ref().unwrap().paused_reply();
             let address = reply["address"].as_str().unwrap();
             let opened = standalone_wait("the Herdr receipt registered the original", || {
@@ -2579,19 +2604,50 @@ done
             );
             std::fs::rename(&held, &receipt).unwrap();
 
-            let other = PrivateHerdr::start();
-            other.guard();
-            let unrelated = other.engine(&["run", "--json", "--bg", "--", "/bin/sleep", "30"]);
-            assert_eq!(unrelated["address"], address);
-            reconcile(&other);
-            assert_eq!(
-                read()["intents"][index]["observation"]["cause"],
-                "hc-core-mismatch"
-            );
-            let unrelated_pid = other.engine(&["get", "--json", address])["pid"].clone();
-            assert_ne!(unrelated_pid, opened["pid"]);
+            let other = if interruption == Some("drop") {
+                let other = PrivateHerdr::start();
+                other.guard();
+                let unrelated = other.engine(&["run", "--json", "--bg", "--", "/bin/sleep", "30"]);
+                assert_eq!(unrelated["address"], address);
+                reconcile(&other);
+                assert_eq!(
+                    read()["intents"][index]["observation"]["cause"],
+                    "hc-core-mismatch"
+                );
+                let unrelated_pid = other.engine(&["get", "--json", address])["pid"].clone();
+                assert_ne!(unrelated_pid, opened["pid"]);
+                Some((other, unrelated_pid))
+            } else {
+                None
+            };
 
-            reconcile(&core);
+            let replacement = if interruption == Some("drop-ended") {
+                kill_herdr_fixture_process(&core, &json!({"original":opened}), false);
+                let pid = standalone_wait("the guard replaced the receipted original", || {
+                    let detail = core.engine(&["get", "--json", address]);
+                    (detail["pid"].is_number() && detail["pid"] != opened["pid"])
+                        .then(|| detail["pid"].clone())
+                });
+                let retried = command(&core, false)
+                    .env("AGENT_RUNTIME_HOST", "fixture-invalid-host")
+                    .args(["controller", "transfer", "--request"])
+                    .arg(&request_file)
+                    .args([
+                        "--record",
+                        record.to_str().unwrap(),
+                        "--mail-program",
+                        mail.to_str().unwrap(),
+                        "--mail-root",
+                        root.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(retried.status.success(), "{}", isolation::stderr(&retried));
+                Some(pid)
+            } else {
+                reconcile(&core);
+                None
+            };
             let abandoned = read();
             assert_eq!(
                 abandoned["controller"]["generation"], generation,
@@ -2606,10 +2662,19 @@ done
                 json!([]),
                 "{abandoned}"
             );
-            assert_eq!(
-                other.engine(&["get", "--json", address])["pid"],
-                unrelated_pid
-            );
+            if let Some((other, unrelated_pid)) = other {
+                assert_eq!(
+                    other.engine(&["get", "--json", address])["pid"],
+                    unrelated_pid
+                );
+            }
+            if let Some(pid) = replacement {
+                assert_eq!(
+                    abandoned["intents"][index]["observation"]["cause"],
+                    "hc-program-lost"
+                );
+                assert_eq!(core.engine(&["get", "--json", address])["pid"], pid);
+            }
             let original = serde_json::from_value(opened).unwrap();
             assert!(matches!(
                 agent_runtime::process::still_runs(&original),
@@ -2624,6 +2689,104 @@ done
                 "the recovered but abandoned opener received input"
             );
             continue;
+        }
+        if interruption == Some("retirement-refused") {
+            let relay = relay.as_ref().unwrap();
+            relay.paused_reply();
+            let predecessor = old["herdr"]["terminal"]["address"].as_str().unwrap();
+            core.engine(&["label", "--json", predecessor, "kendex.launch="]);
+            relay.release();
+            let held = standalone_wait("the guarded stop was refused", || {
+                let state = read();
+                (state["intents"][index]["outcome"] == "unconfirmed").then_some(state)
+            });
+            let successor = held["intents"][index]["phase"]["herdr"]["terminal"]["address"]
+                .as_str()
+                .unwrap();
+            reconcile(&core);
+            assert_eq!(
+                read()["intents"][index]["observation"]["cause"],
+                "hc-adoption-label-missing"
+            );
+            assert_eq!(
+                read()["intents"][index]["observation"]["note"],
+                "predecessor-retirement-refused"
+            );
+            core.engine(&["kill", "--json", successor]);
+            core.engine(&["label", "--json", predecessor, "kendex.launch=1"]);
+            reconcile(&core);
+            let current = read();
+            assert_eq!(
+                current["intents"][index]["observation"]["cause"],
+                "hc-program-ended"
+            );
+            assert_eq!(current["intents"][index]["outcome"], "failed");
+            assert_eq!(
+                current["intents"][index]["obligations"]["standing"],
+                json!([])
+            );
+            assert_eq!(current["controller"]["generation"], generation);
+            assert!(matches!(
+                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
+                agent_runtime::reading::Reading::Live(_)
+            ));
+            continue;
+        }
+        if interruption == Some("delayed-answer") {
+            let relay = relay.as_ref().unwrap();
+            standalone_wait("the successor recorded the prompt", || {
+                prompt_logged.is_file().then_some(())
+            });
+            let methods = || std::fs::read_to_string(&relay.methods).unwrap();
+            let seen: std::collections::BTreeSet<String> = methods()
+                .lines()
+                .filter_map(|line| line.split_once(' ').map(|(id, _)| id.to_owned()))
+                .collect();
+            let polls = standalone_wait("the transfer polls for the delayed answer", || {
+                let traces = methods();
+                let mut gets = 0;
+                let calls: Vec<_> = traces
+                    .lines()
+                    .filter(|row| {
+                        row.split_once(' ')
+                            .is_some_and(|(id, _)| !seen.contains(id))
+                    })
+                    .scan((), |(), row| {
+                        if gets == 3 {
+                            return None;
+                        }
+                        gets += usize::from(row.ends_with(" terminal.get"));
+                        Some(row.to_owned())
+                    })
+                    .collect();
+                (gets == 3).then_some(calls)
+            });
+            assert!(
+                polls.iter().all(|call| !call.ends_with(" server.status")),
+                "{polls:?}"
+            );
+            assert_eq!(
+                polls.iter().filter(|call| call.ends_with(" hello")).count(),
+                polls
+                    .iter()
+                    .filter(|call| call.ends_with(" terminal.get"))
+                    .count()
+            );
+            std::fs::write(&answer_gate, "").unwrap();
+            let traces = methods();
+            let capture = traces
+                .lines()
+                .find(|call| call.ends_with(" terminal.read"))
+                .unwrap();
+            let connection = capture.split_once(' ').unwrap().0;
+            assert_eq!(
+                traces
+                    .lines()
+                    .filter(|call| { call.split_once(' ') == Some((connection, "terminal.get")) })
+                    .count(),
+                2,
+                "{traces}"
+            );
         }
         let interrupted_pane = if matches!(interruption, Some("before-retire" | "retired")) {
             relay.as_ref().unwrap().paused_reply();
@@ -2714,6 +2877,9 @@ done
                 agent_runtime::reading::Reading::Gone
             ));
         }
+    }
+    if !stop_and_resume {
+        return;
     }
     let retired = read()["controller"].clone();
     let cwd = PathBuf::from(retired["cwd"].as_str().unwrap());
@@ -2832,7 +2998,7 @@ if [ "${{AGENT_RUNTIME_MANAGED-}}" = 1 ] && [ "$1" = --first-start ] && [ "$2" =
     unset AGENT_RUNTIME_MANAGED
     exec "$@" 2>>"$HOME/guard-stderr"
 fi
-printf '%s\n' "$0" "${{AGENT_RUNTIME_MANAGED-unset}}" "$#" > {recovery}
+printf '%s\n' "$0" "${{AGENT_RUNTIME_MANAGED-unset}}" "$#" "$$" > {recovery}
 stty -echo
 if IFS= read -r line; then printf '%s\n' "$line" > {recovered_input}; fi
 exec sleep 60
@@ -2970,6 +3136,18 @@ done
         let turns = || session::user_texts_after(Harness::Claude, &transcript, 0).unwrap();
         assert_eq!(turns(), [opening_line]);
 
+        let wait_for_recovery = || {
+            standalone_wait("the original address has a fresh guard witness", || {
+                let recovered = detail();
+                let pid = recovered["pid"].as_u64()?;
+                if recovered["pid"] == saved["original"]["pid"] {
+                    return None;
+                }
+                let witness = std::fs::read_to_string(&recovery).ok()?;
+                let expected = format!("{}\n1\n0\n{pid}\n", guard.display());
+                (witness == expected).then_some(recovered)
+            })
+        };
         let relay = HerdrRelay::new(&cwd).unwrap();
         let deliver = |mode, line| {
             let output = relay
@@ -3006,16 +3184,13 @@ done
                 });
                 assert!(lost["pid"].is_null(), "{lost}");
             } else {
-                let expected = format!("{}\n1\n0\n", guard.display());
-                standalone_wait("the configured guard acknowledges program recovery", || {
-                    (std::fs::read_to_string(&recovery).ok()? == expected).then_some(())
-                });
-                assert_eq!(detail()["argv"], json!([guard]));
+                assert_eq!(wait_for_recovery()["argv"], json!([guard]));
             }
             relay.release();
             sending.join().unwrap()
         });
         assert_eq!(answer["result"]["delivery"], "unconfirmed", "{answer}");
+        assert_eq!(answer["result"]["cause"], "pane-gone", "{answer}");
         assert_eq!(answer["result"]["turns_before"], 1, "{answer}");
         assert_eq!(
             core.cli(&["controller", "status"], &record)["result"]["live"],
@@ -3035,6 +3210,7 @@ done
 
         if loss == "holder" {
             core.engine(&["server", "restart", "--json"]);
+            assert_eq!(wait_for_recovery()["argv"], json!([guard]));
         }
         let resume = core.cli(&["controller", "successor", "--resume"], &record);
         assert_eq!(resume["result"]["successor"]["resume"], id, "{resume}");
@@ -3095,6 +3271,7 @@ struct HerdrRelay {
     seen: PathBuf,
     release: PathBuf,
     sent: PathBuf,
+    methods: PathBuf,
 }
 
 #[cfg(unix)]
@@ -3121,6 +3298,20 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
         for line in sys.stdin.buffer:
             req = json.loads(line)
             method = req["method"]
+            if mode == "delayed-answer":
+                with Path(os.environ["FIXTURE_METHODS"]).open("a") as log:
+                    log.write(f"{os.getpid()} {method}\n")
+            if method == "terminal.get" and mode == "retirement-refused":
+                intent = json.loads(Path(os.environ["FIXTURE_RECORD"]).read_text())["intents"][-1]
+                if any(row.get("role") == "predecessor" for row in intent.get("obligations", {}).get("standing", [])):
+                    seen = Path(os.environ["FIXTURE_SEEN"])
+                    if not seen.exists():
+                        seen.write_text("{}")
+                        deadline = time.monotonic() + 8
+                        while not Path(os.environ["FIXTURE_RELEASE"]).exists():
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("fixture did not release retirement proof")
+                            time.sleep(0.01)
             if method == "terminal.run" and mode == "refuse":
                 sys.stdout.write(json.dumps({"jsonrpc":"2.0", "id":req["id"],
                     "error":{"code":-32000, "message":"no holder: fixture holder startup failed",
@@ -3145,7 +3336,7 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
             if method == "terminal.keys" and mode == "drop-key" and result is not None:
                 Path(os.environ["FIXTURE_SEEN"]).write_bytes(reply)
                 break
-            if method == "terminal.run" and mode in ("drop", "save-failed"):
+            if method == "terminal.run" and mode in ("drop", "drop-ended", "save-failed"):
                 with Path(os.environ["FIXTURE_SEEN"]).open("a") as seen:
                     seen.write(json.dumps(result) + "\n")
                 if mode == "save-failed":
@@ -3191,6 +3382,7 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
             seen: root.join("relay-reply.jsonl"),
             release: root.join("relay-release"),
             sent: root.join("relay-send.json"),
+            methods: root.join("relay-methods.log"),
         })
     }
 
@@ -3202,7 +3394,8 @@ with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PI
             .env("FIXTURE_REPLY", mode)
             .env("FIXTURE_SEEN", &self.seen)
             .env("FIXTURE_RELEASE", &self.release)
-            .env("FIXTURE_SENT", &self.sent);
+            .env("FIXTURE_SENT", &self.sent)
+            .env("FIXTURE_METHODS", &self.methods);
         command
     }
 
