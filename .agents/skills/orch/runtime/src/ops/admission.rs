@@ -2087,7 +2087,7 @@ pub(super) fn relaunch_held(
     };
     let a = Admission {
         item: &record.item,
-        tracker: None,
+        tracker,
         repo,
         brief_file: None,
         repo_dir: None,
@@ -2130,7 +2130,10 @@ pub(super) fn judge(
     let mut body = None;
     let mut blocked = None;
     let mut approved = None;
-    if let Some(tracker) = a.tracker {
+    // `relaunch_held` owns the tracker reads for relaunch.
+    if let Some(tracker) = a.tracker
+        && !matches!(a.launch, Launch::Relaunch(_))
+    {
         require_tracker_read(a.heartbeat, tracker, "item")?;
         let reads = reads("item")?;
         let observed = item_observation(reads, a.heartbeat, tracker, a.item, a.repo)
@@ -5402,7 +5405,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         const REPO: &str = "vanillagreencom/kendex";
-        const ITEM: &str = "KEN-5878";
         const FILE: &str = "skills/agent-runtime/README.md";
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -5410,8 +5412,8 @@ mod tests {
         let gh = root.join("gh");
         // Replay #7724 while open, retaining the body line and the changed
         // file that triggered the refusal. Omit the other changed files.
-        let pull = json!({
-            "number": 7724, "state": "open", "body": "Refs KEN-5878\n",
+        let mut pull = json!({
+            "number": 7724, "state": "open",
             "title": "feat(KEN-5878): support standalone and adopted Herdr sessions",
             "changed_files": 1, "merged_at": null, "merge_commit_sha": null,
             "head": {"ref": "ken-5878-part1", "sha": "3be29eb015c298ad76cac3b205651a40e0470e5b",
@@ -5419,25 +5421,23 @@ mod tests {
             "base": {"ref": "main", "sha": "base"},
             "author_association": "NONE", "user": null,
         });
+        let resolver = root.join("resolver.sh");
         std::fs::write(
-            &gh,
-            format!(
-                r#"#!/bin/sh
-case "$2" in
-  'repos/{REPO}/pulls?state=open&per_page=100&page=1') printf '%s\n' '[{pull}]' ;;
-  'repos/{REPO}/pulls/7724') printf '%s\n' '{pull}' ;;
-  'repos/{REPO}/pulls/7724/files?per_page=100&page=1') printf '%s\n' '[{{"filename":"{FILE}"}}]' ;;
-  *) exit 1 ;;
-esac
-"#,
-            ),
+            &resolver,
+            format!("kendex_github_resolve_gh_repo() {{ printf '%s\\n' '{REPO}'; }}\n"),
         )
         .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tracker_reads = Rc::new(std::cell::Cell::new(0));
         let mut host = host();
         let reads = host.admission.as_mut().unwrap();
-        reads.clis.gh = gh;
+        reads.clis.gh = gh.clone();
+        reads.clis.resolver = resolver;
         reads.pulls = Box::new(read_open_pulls);
+        let item_reads = Rc::clone(&tracker_reads);
+        reads.item = Box::new(move |_, _, _, _| {
+            item_reads.set(item_reads.get() + 1);
+            body(&format!("`{FILE}`"))
+        });
 
         let paths = [FILE.to_owned()];
         let request = |item| Admission {
@@ -5445,10 +5445,6 @@ esac
             launch: Launch::First(&root),
             ..admission(item, &paths)
         };
-        let refused = judge(&path, &[], &[], &request("KEN-6266"), &env(), &host).unwrap_err();
-        assert!(matches!(refused, Error::LaunchOverlap { file, holder, .. }
-            if file == FILE && holder == "#7724"));
-
         // A retained-record relaunch reads a competing narrowed lane's PRs.
         let mut narrowed = holder("KEN-H", "stopped", 11, Some(vec![]));
         narrowed.repo = Some(REPO.into());
@@ -5458,19 +5454,53 @@ esac
         narrowed
             .extra
             .insert("pending_pr".into(), json!({"pr": 7724, "repo": REPO}));
-        let record = holder(ITEM, "stopped", 12, Some(vec![FILE]));
-        let lanes = [narrowed, record];
-        let judged = judge_launch(
-            &path,
-            &lanes,
-            &[],
-            &request(ITEM),
-            Some(&lanes[1]),
-            &env(),
-            &host,
-        )
-        .unwrap();
-        assert!(matches!(judged, LaunchJudgement::Relaunch(_)));
+
+        // GitHub publication uses `Refs #N` for an issue with post-merge checks.
+        for (tracker, item, reference, expected_reads) in [
+            ("linear", "KEN-5878", "KEN-5878", 1),
+            ("github", "issue-7", "#7", 0),
+        ] {
+            pull["body"] = json!(format!("Refs {reference}\n"));
+            std::fs::write(
+                &gh,
+                format!(
+                    r#"#!/bin/sh
+case "$2" in
+  'repos/{REPO}/pulls?state=open&per_page=100&page=1') printf '%s\n' '[{pull}]' ;;
+  'repos/{REPO}/pulls/7724') printf '%s\n' '{pull}' ;;
+  'repos/{REPO}/pulls/7724/files?per_page=100&page=1') printf '%s\n' '[{{"filename":"{FILE}"}}]' ;;
+  *) exit 1 ;;
+esac
+"#,
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let refused = judge(&path, &[], &[], &request("KEN-6266"), &env(), &host).unwrap_err();
+            assert!(matches!(refused, Error::LaunchOverlap { file, holder, .. }
+                if file == FILE && holder == "#7724"));
+
+            let mut record = holder(item, "stopped", 12, Some(vec![FILE]));
+            record.tracker = Some(tracker.into());
+            let lanes = [narrowed.clone(), record];
+            tracker_reads.set(0);
+            let judged = judge_launch(
+                &path,
+                &lanes,
+                &[],
+                &Admission {
+                    tracker: None,
+                    ..request(item)
+                },
+                Some(&lanes[1]),
+                &env(),
+                &host,
+            )
+            .unwrap_or_else(|err| panic!("{tracker} relaunch: {err:?}"));
+            assert!(matches!(judged, LaunchJudgement::Relaunch(_)));
+            assert_eq!(tracker_reads.get(), expected_reads, "{tracker} relaunch");
+        }
     }
 
     #[test]
