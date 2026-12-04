@@ -1552,7 +1552,7 @@ signal.sigwait({signal.SIGTERM})
         the report without the worktree command's Error: mark, and one
         leaves the lock session's stderr uncaptured."""
         original = self.script.read_text()
-        controls = (("setup", "    notice(key, **values, cause=refusal, fix=own or fix)\n",
+        controls = (("setup", "    notice(key, **values, cause=refusal, fix=fix)\n",
                      "    notice(key, **values, cause=refusal)\n"),
                     ("worktree-remove", '    re.compile(rb"^(worktree-[a-z0-9-]+: [^\\n]*)\\n  Error: ", re.M),\n', ""),
                     ("ssh-refused", "stdout=subprocess.PIPE, stderr=self.errors,", "stdout=subprocess.PIPE,"))
@@ -4904,7 +4904,7 @@ fi
         self.assertTrue(elision, cause)
         self.assertIn("byte-ceiling: oversized=z-00-", head)
         self.assertIn("/oversized.bin:2048:2:1", tail)
-        self.assertNotIn("�", head + tail)
+        self.assertNotIn("\uFFFD", head + tail)
         self.assertTrue(path.is_dir())
 
     def test_an_interrupted_preservation_retry_cannot_give_way_to_a_keep_close(self):
