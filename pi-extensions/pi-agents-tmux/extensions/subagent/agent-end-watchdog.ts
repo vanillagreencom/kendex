@@ -55,6 +55,7 @@ export interface OnAgentEndArgs {
 	runtimeRoot: string;
 	agentName: string;
 	taskId: string;
+	recoveryOutboxFor?: (outboxFile: string) => string;
 }
 
 export type OnAgentEndOutcome =
@@ -115,7 +116,7 @@ export function createAgentEndWatchdog(deps: AgentEndWatchdogDeps): AgentEndWatc
 			if (fired.has(taskId)) return { fired: false, skipped: "already-fired" };
 			const payload = buildSyntheticOutbox(agentName, taskId);
 			try {
-				await deps.writeSyntheticOutbox(outboxFile, payload);
+				await deps.writeSyntheticOutbox(args.recoveryOutboxFor?.(outboxFile) ?? outboxFile, payload);
 			} catch (err) {
 				// Another writer published the outbox before our exclusive link.
 				const code = (err as NodeJS.ErrnoException)?.code;
@@ -226,7 +227,6 @@ export function defaultScheduleAfter(delayMs: number, fn: () => void): { cancel:
 }
 
 export async function _atomicWriteSyntheticOutboxFallback(outboxFile: string, payload: SyntheticOutboxPayload): Promise<void> {
-	// Exposed for tests that need a replacing write. Production code should use
-	// defaultWriteSyntheticOutbox so a racing complete_subagent always wins.
+	// Tests that need to replace a file can use this writer. Production recovery publishes exclusively.
 	await atomicWriteFile(outboxFile, `${JSON.stringify(payload, null, "\t")}\n`);
 }

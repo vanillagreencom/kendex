@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { spyOn } from "bun:test";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, promises as fs, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 import * as watchdog from "../extensions/subagent/agent-end-watchdog.js";
@@ -33,6 +33,19 @@ function snapshot(record: PaneTaskRecord | undefined, repo: string): string {
 
 const hasSnapshot = (record: PaneTaskRecord | undefined) => Boolean(record?.cwdSnapshot);
 const diag = (record: PaneTaskRecord | undefined, needle: string) => `diag(${needle})=${record?.diagnostics?.some((d) => d.includes(needle)) ?? false}`;
+
+const followUp = { triggerTurn: true, deliverAs: "followUp" };
+
+function recordParentWakeups() {
+	const wakeups: Array<{ taskId: string; status: string; options: unknown }> = [];
+	const parent = {
+		...fakePi([]),
+		sendMessage(message: { details: PaneCompletionMessageDetails }, options: unknown) {
+			for (const detail of message.details.completions) wakeups.push({ taskId: detail.taskId, status: detail.status, options });
+		},
+	};
+	return { parent, wakeups };
+}
 
 type Entry = (runtimeRoot: string, repo: string) => Promise<{ own: string; persisted: PaneTaskRecord | undefined }>;
 
@@ -155,6 +168,7 @@ test("an inbox task that settles without completion wakes its parent", { timeout
 	const ctx = fakeCtx(harness);
 	const root = runtimeDirForContext(ctx);
 	const taskId = "restack";
+	const canonicalOutbox = outboxPath(root, taskId);
 	const handlers: NonNullable<Parameters<typeof installExtension>[1]>["handlers"] = new Map();
 	const checks: Array<() => void> = [];
 	const schedule = spyOn(watchdog, "defaultScheduleAfter").mockImplementation((_delay, check) => {
@@ -162,13 +176,22 @@ test("an inbox task that settles without completion wakes its parent", { timeout
 		return { cancel() {} };
 	});
 	const delivery = Promise.withResolvers<void>();
+	let completeChild: (() => Promise<unknown>) | undefined;
 	try {
 		await seedPaneTask(root, undefined, taskId, { status: "queued" });
 		const inbox = inboxDir(root, "rust");
 		mkdirSync(inbox, { recursive: true });
 		writeFileSync(join(inbox, `${taskId}.md`), "Resolve the restack conflicts.");
 		await withoutRealIntervals(async () => {
-			const start = await installExtension(harness, { handlers, sendUserMessage: async () => delivery.resolve() });
+			const start = await installExtension(harness, {
+				handlers,
+				sendUserMessage: async () => delivery.resolve(),
+				registerTool: (tool) => {
+					if (tool.name === "complete_subagent") {
+						completeChild = () => tool.execute("finish-restack", { status: "completed", summary: "Restacked" }, undefined, undefined, ctx);
+					}
+				},
+			});
 			await start({}, ctx);
 		});
 		await delivery.promise;
@@ -178,19 +201,42 @@ test("an inbox task that settles without completion wakes its parent", { timeout
 		checks[0]();
 		await waitForTaskRecord(root, taskId, (record) => record?.diagnostics?.some((entry) => entry.includes(watchdog.WATCHDOG_REASON)) === true);
 
-		const emitted: Emitted = [];
-		const wakeups: Array<{ taskId: string; status: string; triggerTurn: boolean }> = [];
-		const parent = {
-			...fakePi(emitted),
-			sendMessage(message: { details: PaneCompletionMessageDetails }, options: { triggerTurn: boolean }) {
-				for (const detail of message.details.completions) wakeups.push({ taskId: detail.taskId, status: detail.status, triggerTurn: options.triggerTurn });
-			},
-		};
+		// The 3.5.2 collector discovers only .json files in this directory.
+		assert.deepEqual(readdirSync(dirname(canonicalOutbox)).filter((file) => file.endsWith(".json")), []);
+		const { parent, wakeups } = recordParentWakeups();
 		assert.equal(await pollPaneCompletions(root, parent, true), 1);
 		assert.equal(await pollPaneCompletions(root, parent, true), 0);
-		assert.deepEqual(wakeups, [{ taskId, status: "needs_completion", triggerTurn: true }]);
+		assert.deepEqual(wakeups, [{ taskId, status: "needs_completion", options: followUp }]);
 		assert.ok(existsSync(join(processingDir(root, "rust"), `${taskId}.md`)));
-		assert.equal((await readTaskRegistry(root))[taskId]?.outboxFile, outboxPath(root, taskId));
+		assert.equal((await readTaskRegistry(root))[taskId]?.outboxFile, canonicalOutbox);
+
+		const publishCompletion = completeChild;
+		assert.ok(publishCompletion);
+		await watchdog.defaultWriteSyntheticOutbox(canonicalOutbox, watchdog.buildSyntheticOutbox("rust", taskId));
+		const readFile = fs.readFile;
+		const openedRecovery = spyOn(fs, "readFile").mockImplementation(async (...args) => {
+			if (args[0] !== canonicalOutbox) return readFile(...args);
+			const handle = await fs.open(canonicalOutbox, "r");
+			try {
+				await publishCompletion();
+				return await handle.readFile("utf-8");
+			} finally {
+				await handle.close();
+			}
+		});
+		try {
+			assert.equal(await pollPaneCompletions(root, parent, true), 1);
+		} finally {
+			openedRecovery.mockRestore();
+		}
+		assert.equal(await pollPaneCompletions(root, parent, true), 0);
+		assert.deepEqual(wakeups, [
+			{ taskId, status: "needs_completion", options: followUp },
+			{ taskId, status: "completed", options: followUp },
+		]);
+		const persisted = (await readTaskRegistry(root))[taskId];
+		assert.equal(persisted.status, "completed");
+		assert.equal(JSON.parse(readFileSync(persisted.completionArchivePath!, "utf8")).status, "completed");
 	} finally {
 		for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
 		schedule.mockRestore();
@@ -205,8 +251,7 @@ for (const order of ["recovery collected first", "real completion already presen
 		const record = await seedPaneTask(root, tempGitRepo(), taskId);
 		const real = { agent: "rust", taskId, status: "completed", summary: "Restack completed" };
 		const recoveryFile = settledRecoveryOutboxPath(outboxPath(root, taskId));
-		const emitted: Emitted = [];
-		const parent = fakePi(emitted);
+		const { parent, wakeups } = recordParentWakeups();
 		await watchdog.defaultWriteSyntheticOutbox(recoveryFile, watchdog.buildSyntheticOutbox("rust", taskId));
 		if (order === "recovery collected first") {
 			assert.equal(await pollPaneCompletions(root, parent, true), 1);
@@ -220,6 +265,8 @@ for (const order of ["recovery collected first", "real completion already presen
 		assert.equal(persisted.outboxFile, record.outboxFile);
 		assert.equal(existsSync(recoveryFile), false);
 		assert.deepEqual(JSON.parse(readFileSync(persisted.completionArchivePath!, "utf8")), real);
+		const expected = order === "recovery collected first" ? ["needs_completion", "completed"] : ["completed"];
+		assert.deepEqual(wakeups, expected.map((status) => ({ taskId, status, options: followUp })));
 	});
 }
 

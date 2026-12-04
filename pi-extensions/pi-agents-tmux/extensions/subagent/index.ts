@@ -37,7 +37,7 @@ import {
 	cycleAgentDashboard,
 	normalizeAgentDashboardVisibility,
 } from "./dashboard-visibility.js";
-import { atomicWriteFile, isFileLockTimeoutError } from "./file-lock.js";
+import { isFileLockTimeoutError } from "./file-lock.js";
 import { registerSettledHandler } from "./settled-handler.js";
 import {
 	addArtifactPathSection,
@@ -556,7 +556,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		outboxExists: defaultOutboxExists,
 		isPaneIdle: async (_root, agentName) => !rateLimitWatchdog.isAwaitingRetry(agentName) && lastChildLifecycleCtx?.isIdle() === true,
-		writeSyntheticOutbox: (outboxFile, payload) => defaultWriteSyntheticOutbox(settledRecoveryOutboxPath(outboxFile), payload),
+		writeSyntheticOutbox: defaultWriteSyntheticOutbox,
 		markFired: async (runtimeRoot, agentName, taskId, payload) => {
 			await markTaskNeedsCompletion(runtimeRoot, agentName, taskId, {
 				diagnostic: `${payload.summary} (reason: ${WATCHDOG_REASON})`,
@@ -1310,7 +1310,9 @@ export default function (pi: ExtensionAPI) {
 				validation: params.validation ?? [],
 				...(params.notes ? { notes: params.notes } : {}),
 			};
-			await atomicWriteFile(outboxFile, JSON.stringify(completion, null, 2));
+			// An older parent may already have the canonical recovery outbox open.
+			await fs.promises.mkdir(path.dirname(outboxFile), { recursive: true, mode: 0o700 });
+			await fs.promises.writeFile(outboxFile, JSON.stringify(completion, null, 2), { encoding: "utf-8", mode: 0o600 });
 			rateLimitWatchdog.cancel(childAgentName);
 			pendingChildCompletion = { agent: childAgentName, taskId, status: params.status, outboxFile };
 			return {
@@ -1570,7 +1572,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (!pendingMatches && !manualCompletionOk) {
-				agentEndWatchdog.onAgentEnd({ runtimeRoot, agentName: childAgentName, taskId });
+				agentEndWatchdog.onAgentEnd({ runtimeRoot, agentName: childAgentName, taskId, recoveryOutboxFor: settledRecoveryOutboxPath });
 				const updatedNeedsCompletion = await markTaskNeedsCompletion(runtimeRoot, childAgentName, taskId, {
 					diagnostic: missingDiagnostic,
 					outboxFile,

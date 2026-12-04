@@ -104,7 +104,8 @@ What the package does for a consumer is [README.md](README.md). The calling rule
   - A `session_compact` followed by an empty `agent_end` on the post-compact slice is classified `compact-then-empty` and reported `needs_completion`.
   - The two paths are mutually exclusive, retry first.
 - Pi's `agent_settled` event is the lifecycle boundary for background children and for the missing-completion watchdog (`extensions/subagent/agent-end-watchdog.ts::createAgentEndWatchdog`, `settled-handler.ts`), because unlike `agent_end` it waits out retries, compaction retries and queued continuations.
-  - The watchdog writes a synthetic `needs_completion` outbox with `O_EXCL` after `KENDEX_AGENT_END_WATCHDOG_GRACE_SEC` so a real `complete_subagent` always wins.
+  - After `KENDEX_AGENT_END_WATCHDOG_GRACE_SEC`, the watchdog can publish `needs_completion` without replacing an existing file. Inbox recovery uses `<task>.needs-completion` because older parents only read `.json` outboxes. Bridge recovery and the idle-stall watchdog use the canonical `.json` path.
+  - The parent collects canonical files before inbox recovery. A later `complete_subagent` can replace the recoverable state and wake the parent again.
   - `KENDEX_AGENT_END_WATCHDOG=0` disables it.
 - A settled background child gets a short grace for print-mode shutdown.
   - Activity in that window cancels the shutdown and restores the original timeout deadline.

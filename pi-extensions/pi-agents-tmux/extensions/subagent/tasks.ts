@@ -652,10 +652,10 @@ export async function archiveCompletion(runtimeRoot: string, agentName: string, 
 	return archivedPath;
 }
 
-const SETTLED_RECOVERY_OUTBOX_SUFFIX = ".needs-completion.json";
+const SETTLED_RECOVERY_OUTBOX_SUFFIX = ".needs-completion";
 
 export function settledRecoveryOutboxPath(outboxFile: string): string {
-	// Recovery and complete_subagent may publish while the parent collects either file.
+	// Older collectors scan only .json files and deduplicate both outcomes by task ID.
 	return path.join(path.dirname(outboxFile), path.basename(outboxFile, ".json") + SETTLED_RECOVERY_OUTBOX_SUFFIX);
 }
 
@@ -771,12 +771,17 @@ async function ensureCompletionOutboxRetrySource(filePath: string, archivePath: 
 	}
 }
 
-async function persistCompletionArchivePath(runtimeRoot: string, taskId: string, archivePath: string, updatedAt: string): Promise<PaneTaskRegistry> {
+async function persistCompletionArchivePath(
+	runtimeRoot: string,
+	completion: Pick<PaneCompletionDetails, "taskId" | "agent" | "status" | "sourcePath">,
+	archivePath: string,
+	updatedAt: string,
+): Promise<PaneTaskRegistry> {
 	return updateTaskRegistry(runtimeRoot, (records) => {
-		const existing = records[taskId];
-		if (!existing || (!isTaskTurnFinished(existing.status))) return;
-		if (archivePath.endsWith(SETTLED_RECOVERY_OUTBOX_SUFFIX) && isTerminalTaskStatus(existing.status)) return;
-		records[taskId] = {
+		const existing = records[completion.taskId];
+		if (!existing || !isTaskTurnFinished(existing.status) || existing.completionArchivePath) return;
+		if (existing.completionSourcePath !== completion.sourcePath || existing.agent !== completion.agent || existing.status !== completion.status) return;
+		records[completion.taskId] = {
 			...existing,
 			completionArchivePath: archivePath,
 			updatedAt,
@@ -813,7 +818,9 @@ async function pollPaneCompletionsUnlocked(runtimeRoot: string, pi: ExtensionAPI
 		const dir = path.join(root, agentDir.name);
 		let files: string[];
 		try {
-			files = (await fs.promises.readdir(dir)).filter((file) => file.endsWith(".json")).sort();
+			const entries = (await fs.promises.readdir(dir)).sort();
+			files = entries.filter((file) => file.endsWith(".json"));
+			files.push(...entries.filter((file) => file.endsWith(SETTLED_RECOVERY_OUTBOX_SUFFIX)));
 		} catch {
 			continue;
 		}
@@ -834,6 +841,7 @@ async function pollPaneCompletionsUnlocked(runtimeRoot: string, pi: ExtensionAPI
 				const taskId = completion.taskId || completionTaskIdFromPath(filePath);
 				const existing = tasks[taskId];
 				const completionStatus = normalizePaneTaskStatus(completion.status);
+				const archivedCompletion = { taskId, agent: agentName, status: completionStatus, sourcePath: filePath };
 				const dedupKey = `${paneCompletionDedupKey(runtimeRoot, agentName, taskId)}\0${isTerminalTaskStatus(completionStatus)}`;
 				const alreadyEmitted = emittedPaneCompletionKeys.has(dedupKey)
 					|| isPersistedCompletionDuplicate(existing, agentName, completionStatus, settledRecovery);
@@ -842,7 +850,7 @@ async function pollPaneCompletionsUnlocked(runtimeRoot: string, pi: ExtensionAPI
 						const archivePath = await archiveCompletion(runtimeRoot, agentName, filePath);
 						await afterCompletionArchiveForTests?.({ archivePath, filePath, runtimeRoot, taskId });
 						try {
-							tasks = await persistCompletionArchivePath(runtimeRoot, taskId, archivePath, new Date().toISOString());
+							tasks = await persistCompletionArchivePath(runtimeRoot, archivedCompletion, archivePath, new Date().toISOString());
 						} catch (error) {
 							await ensureCompletionOutboxRetrySource(filePath, archivePath, completion, error);
 							if (isFileLockTimeoutError(error)) warnCompletionRetryableLock(filePath, error);
@@ -889,7 +897,7 @@ async function pollPaneCompletionsUnlocked(runtimeRoot: string, pi: ExtensionAPI
 						const archivePath = await archiveCompletion(runtimeRoot, agentName, filePath);
 						await afterCompletionArchiveForTests?.({ archivePath, filePath, runtimeRoot, taskId: detail.taskId });
 						try {
-							tasks = await persistCompletionArchivePath(runtimeRoot, detail.taskId, archivePath, new Date().toISOString());
+							tasks = await persistCompletionArchivePath(runtimeRoot, detail, archivePath, new Date().toISOString());
 						} catch (error) {
 							await ensureCompletionOutboxRetrySource(filePath, archivePath, completion, error);
 							if (isFileLockTimeoutError(error)) warnCompletionRetryableLock(filePath, error);
@@ -906,7 +914,7 @@ async function pollPaneCompletionsUnlocked(runtimeRoot: string, pi: ExtensionAPI
 					detail = { ...detail, archivePath };
 					await afterCompletionArchiveForTests?.({ archivePath, filePath, runtimeRoot, taskId: detail.taskId });
 					try {
-						tasks = await persistCompletionArchivePath(runtimeRoot, detail.taskId, archivePath, detail.completedAt);
+						tasks = await persistCompletionArchivePath(runtimeRoot, detail, archivePath, detail.completedAt);
 					} catch (error) {
 						await ensureCompletionOutboxRetrySource(filePath, archivePath, completion, error);
 						detail = { ...detail, archivePath: undefined };
