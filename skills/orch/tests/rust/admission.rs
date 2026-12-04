@@ -2532,10 +2532,30 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     );
     assert!(text.contains("for KEN-L."), "{text}");
 
-    let out = fleet.op_with(&request, &cap);
-    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
-    assert_eq!(fleet.lane("KEN-H")["carried"], lane["carried"]);
-    assert_eq!(inbox(&root, "KEN-H").len(), 1, "a repeated join lands once");
+    // Old shared-path joins have this same carried row, even without a
+    // blocker on the tracker. A retry with an updated brief adds no work.
+    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
+    std::fs::write(&brief, "Change `src/a.sh` and `src/new.sh`.\n").unwrap();
+    let before_retry = std::fs::read(fleet.fleet_path()).unwrap();
+    let no_mail = fleet.dir.path().join("unavailable-mail-cli");
+    let out = fleet.op_with(
+        &request,
+        &[cap[0], ("LANE_MAIL_CLI", no_mail.to_str().unwrap())],
+    );
+    assert_eq!(joined_or_launched(&reply(&out)), report, "{}", stderr(&out));
+    assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before_retry);
+    assert_eq!(inbox(&root, "KEN-H"), told);
+
+    for (field, other) in [("tracker", "github"), ("repo", "owner/other")] {
+        let mut different = lane.clone();
+        different["carried"][0][field] = json!(other);
+        fleet.write_lanes(vec![different]);
+        let before = fleet.fleet();
+        assert_eq!(refusal(&fleet.op_with(&request, &cap)).0, "launch-overlap");
+        assert_eq!(fleet.fleet(), before);
+        assert_eq!(inbox(&root, "KEN-H"), told);
+    }
+    fleet.write_lanes(vec![lane.clone()]);
 
     fleet.item_under_at("KEN-T", "", &["KEN-H"], "`src/a.sh`");
     std::fs::write(
@@ -2623,15 +2643,10 @@ fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_b
     );
 }
 
-/// A join names on its carried row the entries it brought that the
-/// holder's own item does not hold, the holder's releases it lifted and the
-/// in-scope entries it added; a second item joining through those entries
-/// names them too, including inferred Rust test companions. Handing the
-/// first back keeps what the second still holds. Handing the second back
-/// takes the rest off the holder and puts
-/// the lifted release back, each time telling the holder its set. An item
-/// the holder does not carry is refused, nothing written. The first item,
-/// still depending on the holder, joins it again and its lane is told again.
+/// The first join records the paths, release and scope it brings. The
+/// second join shares paths with it, including inferred test companions.
+/// Each unjoin removes the departing item's scope and returns a lifted
+/// release once no remaining item needs it. The first item joins again.
 /// The second launches its own lane after its blocker resolves.
 #[test]
 fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane() {
@@ -2639,6 +2654,15 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     fleet.init_fleet();
     let root = fleet.checkout("h", None);
     let mut harness = Owned::sleep();
+    let shared_paths = json!(["ui/x.sh", "web/b.rs", "web/b_tests.rs", "web/b_tests/"]);
+    let widened = json!([
+        "src/a.sh",
+        "ui/",
+        "ui/x.sh",
+        "web/b.rs",
+        "web/b_tests.rs",
+        "web/b_tests/"
+    ]);
     let mut held = holder(
         "KEN-H",
         "running",
@@ -2648,10 +2672,6 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     held["mail_root"] = json!(root.display().to_string());
     held["tier"] = json!("standard");
     held["touched_excluded"] = json!(["ui/x.sh"]);
-    // KEN-L joined once already, through `src/a.sh` alone.
-    held["carried"] = json!([
-        {"item": "KEN-L", "tracker": "linear", "at": "2026-01-01T00:00:00Z", "paths": []}
-    ]);
     fleet.write_lanes(vec![held]);
     fleet.item("KEN-H", "`src/a.sh`", 0, &[]);
     fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
@@ -2692,15 +2712,6 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     assert!(told(1).starts_with("joined item=KEN-L holder=KEN-H"));
     assert_eq!(joined(&second), "joined");
     let lane = fleet.lane("KEN-H");
-    let shared_paths = json!(["ui/x.sh", "web/b.rs", "web/b_tests.rs", "web/b_tests/"]);
-    let widened = json!([
-        "src/a.sh",
-        "ui/",
-        "ui/x.sh",
-        "web/b.rs",
-        "web/b_tests.rs",
-        "web/b_tests/"
-    ]);
     assert_eq!(
         (
             &lane["touched"],
@@ -2711,7 +2722,6 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         "{lane}"
     );
     let rows = lane["carried"].as_array().unwrap();
-    assert_eq!(rows[0]["at"], "2026-01-01T00:00:00Z", "{lane}");
     for (row, item, scope) in [
         (&rows[0], "KEN-L", json!(["docs/log.md"])),
         (&rows[1], "KEN-N", Value::Null),
@@ -2721,7 +2731,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         assert_eq!(row["exclusions"], json!(["ui/x.sh"]), "{lane}");
         assert_eq!(row["in_scope"], scope, "{lane}");
     }
-    told(2);
+    assert!(told(2).starts_with("joined item=KEN-N holder=KEN-H"));
 
     let before = fleet.fleet();
     let (key, fields) = refusal(&fleet.admit(&json!({"item": "KEN-H", "unjoin": "KEN-Z"})));
@@ -2769,8 +2779,11 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     assert!(told(4).starts_with("unjoined item=KEN-N holder=KEN-H"));
 
     first["brief_file"] = json!(brief("KEN-L", "Change `src/a.sh` for KEN-L.\n"));
+    first["in_scope"] = json!([]);
     assert_eq!(joined(&first), "joined");
-    assert!(told(5).starts_with("joined item=KEN-L holder=KEN-H"));
+    let lane = fleet.lane("KEN-H");
+    assert_eq!(lane["carried"][0]["item"], "KEN-L");
+    assert_eq!(lane["carried"][0]["paths"], json!([]));
 
     fleet.item("KEN-N", "`web/b.rs`", 0, &[]);
     assert_ne!(joined(&second), "joined");

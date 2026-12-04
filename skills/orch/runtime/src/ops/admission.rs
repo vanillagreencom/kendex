@@ -18,7 +18,7 @@
 //!
 //! | Holder's lane reads (`occupancy::lane_charge`) | Judgement |
 //! |---|---|
-//! | `live`, `wake` or `preparing`, before its review | a shared path blocks: `launch-overlap holder=<item>`; a first launch can join a lane that carries all its launch blockers where [`join_checkout`] allows |
+//! | Local `live`, `wake` or `preparing`, before its review | A shared path alone gives `launch-overlap holder=<item>`. A first launch can join the sole carrier of its launch blockers where [`join_checkout`] allows, including on the carrier's own hold. |
 //! | `live`, `wake` or `preparing`, in its review | blocks: `launch-overlap holder=<item>`; under `ORCH_DELIVERY=push-base` a first launch, or a relaunch beside a holder on this host, passes, nothing recorded: the publication takes the order |
 //! | `unknown`: an unreadable identity, or an in-flight record with none | blocks: `holder-unreadable read=identity` |
 //! | `reservation`, or no charge: a stopped, parked or gone holder | yields: nothing is recorded |
@@ -1407,10 +1407,9 @@ fn omit_held_companions(companions: &mut Vec<String>, held: PathSet, prior: Opti
     });
 }
 
-/// Whether a holder record belongs to the request's repository: both name
-/// the same one, case apart, or neither names one, the fleet's own.
-fn same_repo(lane: &Lane, repo: Option<&str>) -> bool {
-    match (lane.repo.as_deref(), repo) {
+/// Both must name the same repository, case apart, or both use the fleet's.
+fn same_repo(held: Option<&str>, repo: Option<&str>) -> bool {
+    match (held, repo) {
         (None, None) => true,
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         (None, Some(_)) | (Some(_), None) => false,
@@ -1476,7 +1475,7 @@ fn holder_branch(fleet: &Path, holder: &str) -> Result<Option<String>> {
 /// request's repository, not `done`, and not `read_only`, which ships
 /// neither its own change nor a joined one's.
 fn holds(lane: &Lane, repo: Option<&str>) -> bool {
-    lane.status != LaneStatus::Done && !lane.read_only && same_repo(lane, repo)
+    lane.status != LaneStatus::Done && !lane.read_only && same_repo(lane.repo.as_deref(), repo)
 }
 
 /// The one lane that [`holds`] and carries every launch blocker, as its
@@ -1936,8 +1935,10 @@ pub(super) fn judge(
             }) {
                 Err(Error::LaunchBlocked { item, blockers }) if a.checkout().is_some() => {
                     match carrier(lanes, &blockers, a.repo) {
-                        Some(index) => blocked = Some((index, blockers)),
-                        None => return Err(Error::LaunchBlocked { item, blockers }),
+                        Some(index) if !lanes[index].carries(a.item) => {
+                            blocked = Some((index, blockers));
+                        }
+                        _ => return Err(Error::LaunchBlocked { item, blockers }),
                     }
                 }
                 other => other?,
@@ -2433,7 +2434,7 @@ struct PullOwner<'a> {
 }
 
 fn pr_owner_in_repo(lane: &Lane, repo: Option<&str>) -> bool {
-    lane.status != LaneStatus::Done && same_repo(lane, repo)
+    lane.status != LaneStatus::Done && same_repo(lane.repo.as_deref(), repo)
 }
 
 fn owns_narrowed_hold(lane: &Lane, item: &str) -> bool {
@@ -2539,18 +2540,17 @@ fn widened(standing: &Lane, added: &[String]) -> (Vec<String>, Option<Vec<String
     (include, exclude)
 }
 
-/// The widened paths that a join may record at the holder's current tier.
-pub(super) struct CheckedJoin<'a> {
-    index: usize,
-    holder: &'a Lane,
-    touched: Vec<String>,
-    excluded: Option<Vec<String>>,
-    in_scope: Vec<String>,
-    /// The candidate's own judged entries, which its carried row names
-    /// where the holder's own item does not hold them.
-    candidate: Vec<String>,
-    /// The candidate's own `in_scope` entries.
-    candidate_scope: Vec<String>,
+pub(super) enum CheckedJoin<'a> {
+    Settled(&'a Lane),
+    New {
+        index: usize,
+        holder: &'a Lane,
+        touched: Vec<String>,
+        excluded: Option<Vec<String>>,
+        in_scope: Vec<String>,
+        candidate: Vec<String>,
+        candidate_scope: Vec<String>,
+    },
 }
 
 pub(super) enum LaunchJudgement<'a> {
@@ -2618,6 +2618,26 @@ pub(super) fn judge_launch<'a>(
         )?;
         return Ok(LaunchJudgement::Relaunch(common));
     }
+    // The persisted carried row confirms delivery. The queue already skips
+    // carried items, so only a locked launch can recover this reply.
+    if !a.read_only && a.heartbeat.is_none() {
+        let mut carriers = lanes.iter().filter(|lane| {
+            holds(lane, a.repo)
+                && unreachable(lane).is_none()
+                && lane.carried.iter().any(|row| {
+                    row.item == a.item
+                        && row.tracker.as_deref() == a.tracker
+                        && same_repo(row.repo.as_deref(), a.repo)
+                })
+                && matches!(holding(lane, intents, env, host), Holding::Live)
+        });
+        if let (Some(holder), None) = (carriers.next(), carriers.next()) {
+            let checkout = a.checkout().expect("a launch has a checkout");
+            bound(path, a, checkout, host)?;
+            join_checkout(path, a.item, checkout, holder, intents)?;
+            return Ok(LaunchJudgement::Join(CheckedJoin::Settled(holder)));
+        }
+    }
     let judged = judge(path, lanes, intents, a, env, host)?;
     match judged.join.as_ref().map(|join| join.holder) {
         Some(index) => check_join(a, judged, index, &lanes[index], host).map(LaunchJudgement::Join),
@@ -2656,7 +2676,7 @@ fn check_join<'a>(
         holder.in_scope.as_deref().unwrap_or_default(),
         &judged.in_scope,
     );
-    Ok(CheckedJoin {
+    Ok(CheckedJoin::New {
         index,
         holder,
         touched,
@@ -2667,8 +2687,8 @@ fn check_join<'a>(
     })
 }
 
-/// Record the checked join under the launch lock and tell the holder once
-/// through its own mailbox. Answers the holder's record as written.
+/// Return the carrier's record. A new join records the assignment and
+/// delivers the candidate's brief under the launch lock.
 pub(super) fn join(
     path: &Path,
     doc: &mut Document,
@@ -2677,15 +2697,26 @@ pub(super) fn join(
     env: &Env,
     host: &Host,
 ) -> Result<Lane> {
-    let CheckedJoin {
-        index,
-        holder,
-        touched,
-        excluded,
-        in_scope,
-        candidate,
-        candidate_scope,
-    } = checked;
+    let (index, holder, touched, excluded, in_scope, candidate, candidate_scope) = match checked {
+        CheckedJoin::Settled(holder) => return Ok(holder.clone()),
+        CheckedJoin::New {
+            index,
+            holder,
+            touched,
+            excluded,
+            in_scope,
+            candidate,
+            candidate_scope,
+        } => (
+            index,
+            holder,
+            touched,
+            excluded,
+            in_scope,
+            candidate,
+            candidate_scope,
+        ),
+    };
     let rows = &holder.carried;
     // The holder's own entries are those no row names. A holder whose record
     // keeps no set was judged on its item's Location, which the record does
@@ -2724,29 +2755,16 @@ pub(super) fn join(
         .cloned()
         .collect();
     let mut carried = rows.clone();
-    let at = match carried.iter_mut().find(|c| c.item == a.item) {
-        Some(row) => {
-            if let (Some(paths), Some(brought)) = (row.paths.as_mut(), brought) {
-                *paths = union(paths, &brought);
-            }
-            row.exclusions = union(&row.exclusions, &lifted);
-            row.in_scope = union(&row.in_scope, &scope);
-            row.at.clone()
-        }
-        None => {
-            let at = env.iso();
-            carried.push(Carried {
-                item: a.item.to_owned(),
-                tracker: a.tracker.map(str::to_owned),
-                repo: a.repo.map(str::to_owned),
-                at: at.clone(),
-                paths: brought,
-                exclusions: lifted,
-                in_scope: scope,
-            });
-            at
-        }
-    };
+    let at = env.iso();
+    carried.push(Carried {
+        item: a.item.to_owned(),
+        tracker: a.tracker.map(str::to_owned),
+        repo: a.repo.map(str::to_owned),
+        at: at.clone(),
+        paths: brought,
+        exclusions: lifted,
+        in_scope: scope,
+    });
     update_paths(
         path,
         doc,
@@ -2956,11 +2974,11 @@ impl NoticeKind {
 /// `<join|unjoin>-<item>@<launched_at>/<at>`, `at` being the carried row's
 /// join stamp. The key lives as long as one join on the record that carries
 /// the candidate: a relaunch keeps the record's `launched_at` and its
-/// `carried`, so a repeated join lands once, while the mailbox at the root
-/// outlives a record retention drops, so a fresh record's join is a new
-/// delivery, and a join after an unjoin writes a new row and stamp. An
-/// unjoin waits on its lane's confirmation, so a join and the next one of
-/// the same item never share a second. The directive opens with
+/// `carried`. The mailbox at the root outlives a record retention drops,
+/// so a fresh record's join is a new delivery. A join after an unjoin
+/// writes a new row and stamp. An unjoin waits on its lane's confirmation,
+/// so a join and the next one of the same item never share a second.
+/// The directive opens with
 /// `joined item=<item> holder=<holder>` or `unjoined ...`, then the
 /// holder's changed `Admitted paths:` line where it renders one, which
 /// replaces the set its next dev round is delegated, so that round asks
