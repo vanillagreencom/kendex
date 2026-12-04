@@ -1866,6 +1866,41 @@ fn unjoin_restores_only_the_lifted_legacy_source_release() {
 }
 
 #[test]
+fn widening_a_running_lane_returns_the_in_place_skill_edit_bound() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let root = fleet.checkout("holder", None);
+    let render = ".agents/skills/a/notes.md";
+    std::fs::create_dir_all(root.join(".agents/skills/a")).unwrap();
+    std::fs::write(root.join(render), "# Notes\n").unwrap();
+    git(&root, &["add", "--", render]);
+    assert!(!root.join("skills").exists());
+
+    let harness = Owned::sleep();
+    let mut lane = holder("KEN-H", "running", Some(&harness), Some(&["other.sh"]));
+    lane["mail_root"] = json!(root);
+    lane["tracker"] = Value::Null;
+    lane["tier"] = json!("standard");
+    lane["surface"] = json!("tmux");
+    fleet.write_lanes(vec![lane]);
+
+    let out = fleet.admit(&json!({"item": "KEN-H", "paths": [render], "in_scope": [render]}));
+    let reply = reply(&out);
+    assert_eq!(reply["ok"], true, "{}", stderr(&out));
+    let record = fleet.lane("KEN-H");
+    assert_eq!(record["touched"], json!(["other.sh", "skills/a/notes.md"]));
+    assert_eq!(record["in_scope"], json!(["skills/a/notes.md"]));
+    assert_eq!(reply["result"]["lane"]["touched"], record["touched"]);
+    assert_eq!(reply["result"]["touched"], json!([render, "other.sh"]));
+    assert!(record.get("touched_excluded").is_none());
+    // This object is what the overseer forwards on the Admitted paths line.
+    assert_eq!(
+        reply["result"]["admitted_paths"],
+        json!({"include": [render, "other.sh"], "exclude": []})
+    );
+}
+
+#[test]
 fn checkout_release_stays_separate_from_ownership_on_widen_and_unjoin() {
     let fleet = Fleet::new();
     fleet.init_fleet();
@@ -1892,9 +1927,12 @@ fn checkout_release_stays_separate_from_ownership_on_widen_and_unjoin() {
         json!(["skills/a/", "skills/b/notes.md"])
     );
     assert_eq!(widened["lane"]["in_scope"], json!(["skills/b/notes.md"]));
-    assert!(widened.get("admitted_paths").is_none());
+    assert_eq!(
+        widened["admitted_paths"],
+        json!({"include": [notes, "skills/a/"], "exclude": []})
+    );
     let scope_only = ask(json!({"item": "KEN-H", "in_scope": [".agents/skills/b/extra.md"]}));
-    assert_eq!(scope_only["touched"], widened["touched"]);
+    assert_eq!(scope_only["admitted_paths"], widened["admitted_paths"]);
 
     let source = "skills/a/entry.sh";
     let render = ".agents/skills/a/entry.sh";

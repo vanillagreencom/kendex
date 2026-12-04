@@ -797,7 +797,7 @@ impl Carried {
     }
 }
 
-/// The bounded path set a narrowed lane forwards to its dev rounds.
+/// The checkout edit bound, with releases when the lane has any.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarrowedPaths {
     pub include: Vec<String>,
@@ -1517,13 +1517,9 @@ impl Lane {
         self.extra.get(LAUNCH_ATTEMPT)?.as_str()
     }
 
-    /// The line naming the paths the admission judged the lane to touch,
-    /// its `touched`, which every message that opens or changes the lane's
-    /// work carries: the lane renders the set into each dev delegation, so
-    /// a round asks for a path outside it before any edit, and the record
-    /// stays the one place the set is kept. A read-only lane writes no
-    /// path, and a record with no set, or one whose sources named none,
-    /// gives a round no judged path to bound it by ([`UNBOUNDED`]).
+    /// The checkout edit bound for a brief or directive. It uses physical
+    /// paths so a dev round can compare them with its repository edits.
+    /// Read-only and unbounded lanes get no line ([`UNBOUNDED`]).
     pub fn admitted_line(&self) -> Option<String> {
         self.admitted_paths()?;
         let set = match self.narrowed_paths() {

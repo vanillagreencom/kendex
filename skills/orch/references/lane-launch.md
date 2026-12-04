@@ -74,14 +74,14 @@ A directed change's run comes back as the item [directed-change.md § Escape](di
 - Before retrying a standalone launch, check that the launch blockers have cleared and that any active path holds permit the launch.
 - Under `ORCH_DELIVERY=push-base`, a first launch passes a holder in its review.
 - A `github` item's own pull request is no holder against it.
-- The lane record keeps its included entries as `touched`, its scope as `in_scope` and its excluded entries after narrowing as `touched_excluded`.
-- A local or hosted lane's opening brief carries the record's set as one `Admitted paths:` line, ahead of the closing lines [lane-directive.md § Brief file](lane-directive.md#brief-file) lists. That section's item 1 says which records render the line. A `joined` directive carries the holder's widened set the same way, under the same rule ([lane-directive.md § A joined launch](lane-directive.md#a-joined-launch)). Each dev round the lane delegates carries the set ([dev-start.md § 2](../workflows/dev-start.md#2-delegate)).
+- The lane record's `touched`, `in_scope` and `touched_excluded` use canonical names for ownership and scope checks. Use physical checkout paths for the lane's edit bound.
+- A local or hosted lane's opening brief carries its checkout edit bound as one `Admitted paths:` line, ahead of the closing lines [lane-directive.md § Brief file](lane-directive.md#brief-file) lists. That section's item 1 says which records render the line. A `joined` directive carries the holder's widened set the same way, under the same rule ([lane-directive.md § A joined launch](lane-directive.md#a-joined-launch)). Each dev round the lane delegates carries the set ([dev-start.md § 2](../workflows/dev-start.md#2-delegate)).
 
 A running lane that asks for a path outside its admitted set meets the same judge. One ask lists every path a round needs.
 
 1. Write an `admit-paths` request, `{"item": "[ITEM_KEY]", "paths": ["[PATH]"]}`, with every asked path, with the harness file tool, and run it.
-2. Read the widened set in `result.admitted_paths` when present, else `result.touched`. A refusal names its key in `refusal.key`.
-3. Answer the lane's ask with the entire set as an `Admitted paths:` line, or with the refusal.
+2. Read `result.admitted_paths`. A bounded lane's reply contains its complete checkout edit bound as an object with `include` and `exclude`, even when there are no exclusions. A refusal names its key in `refusal.key`.
+3. Answer the lane's ask with the entire `result.admitted_paths` object as an `Admitted paths:` line. If the field is absent, the reply supplies no edit bound. Answer a refusal with its key.
 
 Narrowing is available to a bounded mailbox lane running the `small` or `standard` workflow on the tmux surface, including hosted tmux. The overseer and lane use the narrowing-capable runtime and dev instructions.
 

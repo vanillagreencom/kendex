@@ -607,9 +607,9 @@ impl AdmitPaths {
 pub struct PathsAdmitted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<Box<Lane>>,
-    /// The resulting touched set.
+    /// Checkout includes retained for callers that read the older reply.
     pub touched: Vec<String>,
-    /// The narrowed set to forward to the lane when this field is present.
+    /// The complete checkout edit bound to forward to a bounded lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted_paths: Option<NarrowedPaths>,
     pub in_scope: Vec<String>,
@@ -4283,7 +4283,7 @@ fn recorded_paths(path: &Path, doc: &Document, index: usize) -> Result<PathsAdmi
     let lane = lane_at(path, doc, index)?;
     Ok(PathsAdmitted {
         touched: lane.checkout_paths().to_vec(),
-        admitted_paths: lane.narrowed_paths(),
+        admitted_paths: lane.admitted_paths().map(|_| lane.checkout_bound()),
         in_scope: lane.in_scope.clone().unwrap_or_default(),
         lane: Some(Box::new(lane)),
         recorded: true,
