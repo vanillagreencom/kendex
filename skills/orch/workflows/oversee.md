@@ -35,7 +35,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
 - `[OVERSEE_STATE]` is the path `state path` prints; `[OVERSEE_STATE_DIR]` is its directory.
 - `AGENT_RUNTIME_HOST` selects the host for a new controller. Use `hc` to open on Herdr with the guarded entry configured on that core. See the agent-runtime README's Herdr host setup.
 - A tmux controller opens in the first session of: the request's `session`, `AGENT_RUNTIME_TMUX_SESSION`, the opener's own session, the session the fleet's lanes open in.
-- On a tmux controller record's `server_socket`, the start starts a gone server with that session, or makes the session in a server that stands there without it. On any other socket, a standing server must already hold the session. [lane-directive.md § Tmux session](../references/lane-directive.md#tmux-session) states both cases.
+- A launch into tmux can start a missing server or create a missing session on the fleet's recorded `server_socket`, including one retained by a Herdr controller. On any other socket, a standing server must already hold the session. [lane-directive.md § Tmux session](../references/lane-directive.md#tmux-session) states both cases.
 
 1. Resolve the fleet state. Initialize it where `.result.exists` is false.
 

@@ -11486,6 +11486,16 @@ fn a_dead_herdr_controller_resumes_its_recorded_session_without_a_tmux_socket() 
             assert!(result["start"].is_null(), "{result}");
         }
     }
+    let named = format!("{core_id}/{address}");
+    let unrelated = program(agent_runtime())
+        .env("HC_SOCKET", "/unavailable")
+        .args(["controller", "status", "--record"])
+        .arg(&state)
+        .args(["--herdr-terminal", named.as_str()])
+        .output()
+        .unwrap();
+    assert!(!unrelated.status.success(), "{}", reply(&unrelated));
+    assert_eq!(reply(&unrelated)["refusal"]["key"], "hc-caller-unproved");
     core.run(&["send", address, "prove resumed caller"]);
     let proof = wait_reply(&proof, SETTLE, || resumed.to_string());
     assert_eq!(proof["ok"], true, "{proof}");

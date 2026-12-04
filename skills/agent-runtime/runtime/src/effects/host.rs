@@ -128,7 +128,6 @@ impl WindowClose {
 #[must_use]
 #[derive(Debug)]
 pub struct Stopped {
-    identity: Identity,
     answer: Stop,
 }
 
@@ -1148,21 +1147,28 @@ impl Operation<'_> {
         binding.require_retirement_target()
     }
 
-    /// Return the exact predecessor handles when the successor has ended
-    /// and this attempt never authorized a stop of the predecessor.
-    pub(crate) fn return_herdr_predecessor(
-        &mut self,
-        binding: &host::HerdrController,
-    ) -> Result<()> {
-        debug_assert!(!self.herdr_retirement_authorized(binding));
-        self.discharge(Discharge::Process {
-            identity: binding.foreground.clone(),
-            end: ProcessEnd::NotSignalled,
-        })?;
-        self.discharge(Discharge::HerdrTerminal {
-            binding: binding.clone(),
-            disposition: "not-signalled",
-        })
+    /// Return the predecessor's handles after a first stop became unsafe.
+    pub(crate) fn return_unstopped_predecessor(&mut self, overseer: &Overseer) -> Result<()> {
+        debug_assert!(!self.predecessor_may_have_signalled());
+        if let Some(identity) = predecessor_identity(overseer) {
+            self.discharge(Discharge::Process {
+                identity,
+                end: ProcessEnd::NotSignalled,
+            })?;
+        }
+        if let Some(binding) = overseer.herdr()? {
+            self.discharge(Discharge::HerdrTerminal {
+                binding,
+                disposition: "not-signalled",
+            })?;
+        }
+        if let Some(pane) = self.overseer_pane_key(overseer) {
+            self.discharge(Discharge::Pane {
+                pane,
+                end: PaneEnd::NotSignalled,
+            })?;
+        }
+        Ok(())
     }
 
     /// Recheck the exact adopted target immediately before the existing
@@ -1185,7 +1191,7 @@ impl Operation<'_> {
         if let Err(error) = self.verify_adopted_foreground(binding) {
             return Ok(Err(error.key()));
         }
-        self.stop_process_with_retirement(token, owns, true).map(Ok)
+        self.stop_predecessor(token, owns).map(Ok)
     }
 
     /// Read every standing `Process` and `Pid` obligation by its own key
@@ -1754,16 +1760,7 @@ impl Operation<'_> {
         else {
             return Ok(false);
         };
-        self.discharge(Discharge::Process {
-            identity: stopped.identity.clone(),
-            end: ProcessEnd::NotSignalled,
-        })?;
-        if let Some(key) = self.overseer_pane_key(overseer) {
-            self.discharge(Discharge::Pane {
-                pane: key,
-                end: PaneEnd::NotSignalled,
-            })?;
-        }
+        self.return_unstopped_predecessor(overseer)?;
         Ok(true)
     }
 
@@ -1933,20 +1930,29 @@ impl Operation<'_> {
         self.stop_process_with_retirement(target, owns, false)
     }
 
+    pub(crate) fn stop_predecessor(
+        &mut self,
+        target: Standing<Identity>,
+        owns: &dyn Fn(&str) -> bool,
+    ) -> Result<Stopped> {
+        self.stop_process_with_retirement(target, owns, true)
+    }
+
     fn stop_process_with_retirement(
         &mut self,
         target: Standing<Identity>,
         owns: &dyn Fn(&str) -> bool,
-        herdr_retirement: bool,
+        predecessor: bool,
     ) -> Result<Stopped> {
         self.check_process_token(&target)?;
         let id = target.key().clone();
         let grace = self.run.close_grace.get()?;
-        if herdr_retirement {
-            self.obligations.mark_herdr_retirement();
-        }
+        let previous = predecessor.then(|| self.obligations.begin_predecessor_stop());
         self.write_signal()?;
         let answer = process::stop_tree(&id, owns, grace)?;
+        if let Some(previous) = previous {
+            self.obligations.finish_predecessor_stop(previous, &answer);
+        }
         match &answer {
             Stop::IdentityStale => {
                 self.note_stale(&id)?;
@@ -1961,10 +1967,7 @@ impl Operation<'_> {
                 })?;
             }
         }
-        Ok(Stopped {
-            identity: id,
-            answer,
-        })
+        Ok(Stopped { answer })
     }
 
     /// already over. `Some(cause)` where one outlived its grace or could not
