@@ -530,9 +530,33 @@ exec '{worktree}' "$@"
                 );
                 assert!(!legacy.with_extension("send").exists());
                 assert!(repo.remote("ken-1").is_empty());
+
+                let broken = repo.root.join("bin/worktree-without-support");
+                std::fs::copy(worktree_cli(), &broken).unwrap();
+                let refused = repo.op_env(
+                    "KEN-1",
+                    &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+                    &[("WORKTREE_CLI", broken.to_str().unwrap())],
+                );
+                assert_eq!(exit(&refused), Some(1), "{}", stderr(&refused));
+                let diagnostic = stderr(&refused);
+                assert!(
+                    diagnostic.contains("worktree-shared-check-unread"),
+                    "{diagnostic}"
+                );
+                assert!(diagnostic.contains("exit status: 1"), "{diagnostic}");
+                assert!(
+                    diagnostic.contains("worktree-message-library:"),
+                    "{diagnostic}"
+                );
+                assert!(
+                    diagnostic.contains("recovery=fix-links-from-main"),
+                    "{diagnostic}"
+                );
+                assert!(repo.remote("ken-1").is_empty());
             }
             if !same_lines && !noise_conflict {
-                // The cloud launcher gives its session the recorded branch.
+                // The cloud launcher gives its session the lowercase item branch.
                 // There is no provider filesystem to read, or local checkout.
                 lanes[1]["host"] = "claude-cloud".into();
                 lanes[1]["kind"] = "claude-cloud".into();
@@ -625,6 +649,13 @@ exec '{worktree}' "$@"
         git(&peer, &["push", "-q", "origin", "ken-2"]);
         gitlink(&repo.wt, &own_link);
         assert!(git(&repo.wt, &["diff", "--name-only", "main...ken-2"]).is_empty());
+        let older_route = repo.record_path("KEN-2");
+        fs::create_dir_all(older_route.parent().unwrap()).unwrap();
+        fs::write(
+            older_route,
+            json!({"issue_id": "KEN-2", "branch": "previous-custom"}).to_string(),
+        )
+        .unwrap();
         fs::write(
             record::fleet_path(&repo.state),
             json!({"lanes": [

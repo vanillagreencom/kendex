@@ -3648,6 +3648,32 @@ pub(crate) fn confirmed_session_root<'a>(lane: &Lane, intents: &'a [Intent]) -> 
         .filter(|root| !root.is_empty())
 }
 
+/// A recovered root can be reused within a pass while its launch still owns it.
+pub(super) fn same_mailbox_root(
+    observed: &Lane,
+    current: &Lane,
+    intents: &[Intent],
+    root: &Path,
+) -> bool {
+    if current.launch != observed.launch
+        || current.session_since != observed.session_since
+        || current.harness != observed.harness
+    {
+        return false;
+    }
+    if let Ok(recorded) = mail_root(current) {
+        return Path::new(recorded) == root;
+    }
+    needs_mail_root(observed)
+        && confirmed_session(current, intents).is_some_and(|opened| {
+            opened
+                .hosted_mail_root
+                .as_deref()
+                .filter(|recorded| !recorded.is_empty())
+                .is_none_or(|recorded| Path::new(recorded) == root)
+        })
+}
+
 fn confirmed_session<'a>(
     lane: &Lane,
     intents: &'a [Intent],

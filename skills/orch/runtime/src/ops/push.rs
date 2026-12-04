@@ -918,7 +918,11 @@ fn check_shared(
                     _ => shared_unread(item, "read-publication-destination-identity"),
                 })?;
                 for endpoint in &send.repositories {
-                    match crate::repo::public_endpoint(&resolver, endpoint) {
+                    match crate::repo::public_endpoint(
+                        &resolver,
+                        endpoint,
+                        crate::repo::EndpointHost::Checkout,
+                    ) {
                         Ok(candidate) if candidate.eq_ignore_ascii_case(&repo) => {}
                         Ok(_) | Err(crate::repo::Unread::Unresolved) => {
                             return Err(shared_unread(item, "push-destination-unbound"));
@@ -1786,10 +1790,23 @@ fn require_shared_check(cli: &Path, cwd: &Path, item: &str) -> Result<()> {
         READ,
     )
     .map_err(|error| shared_unread(item, error.key()))?;
-    if help.status.success()
-        && host::stdout_text(&help)
+    if !help.status.success() {
+        let stderr = host::stderr_text(&help);
+        let repair = stderr
             .lines()
-            .any(|line| line == "Managed attempt capability: shared-check-v1.")
+            .find(|line| {
+                line.starts_with("worktree-message-library: path=")
+                    && line.ends_with(" recovery=fix-links-from-main")
+            })
+            .unwrap_or_default();
+        return Err(shared_unread(
+            item,
+            format!("worktree-shared-check-unread: {} {repair}", help.status).trim_end(),
+        ));
+    }
+    if host::stdout_text(&help)
+        .lines()
+        .any(|line| line == "Managed attempt capability: shared-check-v1.")
     {
         return Ok(());
     }

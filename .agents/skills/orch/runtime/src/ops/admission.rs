@@ -1627,8 +1627,12 @@ pub(crate) fn shared_publication_evidence(
         if let Holding::Unknown(cause) = live {
             return Err(unread(&lane.item, &cause));
         }
-        let branch =
-            holder_branch(fleet, &lane.item)?.unwrap_or_else(|| lane.item.to_ascii_lowercase());
+        // A cloud launch claims the lowercase item branch on each fresh launch.
+        let branch = if lane.session_channel() {
+            lane.item.to_ascii_lowercase()
+        } else {
+            holder_branch(fleet, &lane.item)?.unwrap_or_else(|| lane.item.to_ascii_lowercase())
+        };
         let reference = format!("refs/heads/{branch}");
         if let Some((reference, head)) =
             read_tip(lane, &reference, &intents).map_err(|cause| unread(&lane.item, &cause))?
@@ -3705,8 +3709,9 @@ fn hosted_publication_ref(
         crate::watch::github::handle(gh).adding_env(vec![("GH_HOST".into(), "github.com".into())]);
     let branch = crate::verify::segment(branch);
     for destination in destinations {
-        let repo = crate::repo::public_endpoint(resolver, destination)
-            .map_err(|cause| format!("hosted push destination: {cause}"))?;
+        let repo =
+            crate::repo::public_endpoint(resolver, destination, crate::repo::EndpointHost::Remote)
+                .map_err(|cause| format!("hosted push destination: {cause}"))?;
         let path = format!("repos/{repo}/git/ref/heads/{branch}");
         let remote: GitReference = gh
             .object("publication-ref", &path)

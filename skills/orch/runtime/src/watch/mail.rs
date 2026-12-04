@@ -632,22 +632,6 @@ fn publication_time_left(stamp: Option<&str>, wall: u64, interval: Duration) -> 
         .map(|left| left.min(PUBLICATION_WAIT))
 }
 
-fn publication_mailbox_matches(
-    publisher: &Lane,
-    drain: &Drain,
-    host: &str,
-    request: &PublicationRequest,
-) -> bool {
-    publisher.status == LaneStatus::Running
-        && !publisher.read_only
-        && publisher.mail_host() == Some(host)
-        && super::hosted::mail_root(publisher).is_ok_and(|root| Path::new(root) == drain.root)
-        && publisher
-            .repo
-            .as_deref()
-            .is_some_and(|repo| repo.eq_ignore_ascii_case(&request.repo))
-}
-
 fn pushed_holder_tip(
     scripts: &Path,
     gh: &super::github::BudgetedReader<'_>,
@@ -990,6 +974,7 @@ impl MailDuty {
             .extend(ended::stale_stops(tick.baseline, &fleet));
         let mut local = Vec::new();
         let mut hosted = Vec::new();
+        let mut hosted_lanes = BTreeMap::new();
         let scripts = super::overseer::scripts_dir(&self.config.common_root);
         let hosts = super::hosted::Hosts::read(
             &scripts,
@@ -998,7 +983,8 @@ impl MailDuty {
                 .iter()
                 .filter(|lane| super::hosted::needs_mail_root(lane)),
         );
-        for lane in &fleet.lanes {
+        for observed in &fleet.lanes {
+            let lane = observed;
             let rooted;
             let lane = if super::hosted::needs_mail_root(lane) {
                 match hosts.of(lane).and_then(|caps| {
@@ -1022,14 +1008,16 @@ impl MailDuty {
                     let cursor = MailCursor::parse(tick.baseline.get(LANE_MAIL, &drain.item));
                     drain.after = cursor.announced;
                     match host {
-                        Some(host) => hosted.push((drain, host)),
+                        Some(host) => {
+                            hosted_lanes.insert(observed.item.as_str(), observed);
+                            hosted.push((drain, host));
+                        }
                         None => local.push(drain),
                     }
                 }
                 Err(e) => turn.refuse(&lane.item, e),
             }
         }
-        drop(fleet);
         let mut read: Vec<(Drain, Drained, Option<String>)> = self
             .drain_local(&local, turn)
             .into_iter()
@@ -1098,8 +1086,9 @@ impl MailDuty {
                 continue;
             };
             let publication_retry = host.is_some_and(|host| {
+                let observed = hosted_lanes[lane.item.as_str()];
                 turn.route_publications(&lane.item, &mut drained.envelopes, |envelope| {
-                    self.answer_publication(tick, &scripts, &lane, &host, envelope)
+                    self.answer_publication(tick, &scripts, &lane, &host, observed, envelope)
                 })
             });
             self.lane_turn(
@@ -1131,6 +1120,7 @@ impl MailDuty {
         scripts: &Path,
         drain: &Drain,
         host: &str,
+        observed: &Lane,
         envelope: &Envelope,
     ) -> Result<bool> {
         let Some(request) = PublicationRequest::of(&drain.item, envelope) else {
@@ -1167,12 +1157,14 @@ impl MailDuty {
             &drain.item,
             &Env::system()?,
             |publisher, scoped, intents| {
-                let rooted = super::hosted::publication_root(publisher, intents, remaining)
-                    .map_err(|cause| unread_publication(format!("publisher-mail-root: {cause}")))?;
-                // A root can fail recovery independently of the earlier drain.
-                super::hosted::mail_root(&rooted)
-                    .map_err(|cause| unread_publication(format!("publisher-mail-root: {cause}")))?;
-                mailbox_verified = publication_mailbox_matches(&rooted, drain, host, &request);
+                mailbox_verified = publisher.status == LaneStatus::Running
+                    && !publisher.read_only
+                    && publisher.mail_host() == Some(host)
+                    && publisher
+                        .repo
+                        .as_deref()
+                        .is_some_and(|repo| repo.eq_ignore_ascii_case(&request.repo))
+                    && super::hosted::same_mailbox_root(observed, publisher, intents, &drain.root);
                 if !mailbox_verified {
                     return Err(crate::Error::Artifact {
                         key: "publication-mailbox-mismatch",
@@ -1180,7 +1172,7 @@ impl MailDuty {
                     });
                 }
                 if scoped {
-                    self.verify_publication(scripts, host, &rooted, &request, remaining)?;
+                    self.verify_publication(scripts, host, &drain.root, &request, remaining)?;
                 }
                 Ok(())
             },
@@ -1234,15 +1226,17 @@ impl MailDuty {
         &self,
         scripts: &Path,
         host: &str,
-        publisher: &Lane,
+        root: &Path,
         request: &PublicationRequest,
         remaining: impl Fn() -> Option<Duration>,
     ) -> Result<()> {
-        let root = super::hosted::mail_root(publisher).map_err(unread_publication)?;
+        let root = root
+            .to_str()
+            .ok_or_else(|| unread_publication("publisher-mail-root-invalid"))?;
         let attached = super::hosted::worktree_head_evidence_bounded(
             scripts,
             host,
-            &publisher.item,
+            &request.item,
             root,
             false,
             remaining,
@@ -1250,7 +1244,7 @@ impl MailDuty {
         .map_err(unread_publication)?
         .ok_or_else(|| unread_publication("publisher-head-detached"))?;
         if attached.head != request.head
-            || holder_branch(&self.config.fleet, &publisher.item)?
+            || holder_branch(&self.config.fleet, &request.item)?
                 .is_some_and(|branch| branch != attached.branch)
         {
             return Err(unread_publication("publisher-head-mismatch"));

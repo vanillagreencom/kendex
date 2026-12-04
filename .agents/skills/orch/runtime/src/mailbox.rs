@@ -61,7 +61,7 @@ const DIRECTIVE_SEND: &str = "lane-mail: directive-send item=";
 /// The keyed line's prefix.
 const KEYED: &str = "lane-mail: ";
 
-/// The watch can spend up to this long gathering evidence in one mail turn.
+/// The maximum evidence lookup time per scoped publication request.
 pub(crate) const PUBLICATION_WAIT: Duration = Duration::from_secs(120);
 
 /// Allow one scheduled mail turn in addition to the evidence lookup.
@@ -1927,8 +1927,33 @@ mod tests {
         clippy::disallowed_methods,
         reason = "fixture for the installed lane-mail cursor interface"
     )]
-    fn publication_wait_leaves_the_lane_inbox_unread() {
+    fn publication_wait_leaves_the_lane_inbox_unread_and_covers_the_mail_cadence() {
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+        use std::time::{Instant, SystemTime};
+
+        struct CadenceClock {
+            start: Instant,
+            reply: std::path::PathBuf,
+            ready: Mutex<bool>,
+        }
+
+        impl Clock for CadenceClock {
+            fn now(&self) -> Instant {
+                self.start + Duration::from_secs(if *self.ready.lock().unwrap() { 180 } else { 0 })
+            }
+
+            fn wall(&self) -> SystemTime {
+                unreachable!("the publisher wait uses monotonic time")
+            }
+
+            fn sleep(&self, _: Duration) {
+                let mut ready = self.ready.lock().unwrap();
+                assert!(!*ready);
+                std::fs::write(&self.reply, "").unwrap();
+                *ready = true;
+            }
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("lane-mail");
@@ -1941,6 +1966,12 @@ case "$1" in
   inbox)
     if [ -e "$root/cursor-moved" ]; then
       printf 'count=2 first=halt\n'
+    elif [ -e "$root/wait-for-cadence" ]; then
+      if [ -e "$root/reply-ready" ]; then
+        cat "$root/cadence-inbox"
+      else
+        printf 'count=0 first=\n'
+      fi
     else
       cat "$root/inbox"
     fi
@@ -1969,16 +2000,17 @@ esac
         std::fs::write(dir.path().join("answer"), answer.to_string()).unwrap();
 
         let mail = Mailbox::new(script);
+        let request = PublicationRequest::new(
+            "KEN-1",
+            "owner/repo",
+            "refs/heads/ken-1",
+            &"a".repeat(40),
+            PublicationTransport::Branch,
+        );
         let refused = mail
             .request_shared_publication(
                 dir.path(),
-                &PublicationRequest::new(
-                    "KEN-1",
-                    "owner/repo",
-                    "refs/heads/ken-1",
-                    &"a".repeat(40),
-                    PublicationTransport::Branch,
-                ),
+                &request,
                 Duration::ZERO,
                 &agent_runtime::clock::SystemClock,
             )
@@ -1994,5 +2026,25 @@ esac
                 .collect::<Vec<_>>(),
             ["halt", "answer"]
         );
+
+        std::fs::write(
+            dir.path().join("cadence-inbox"),
+            format!("count=1 first=answer\n{answer_row}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("wait-for-cadence"), "").unwrap();
+        let clock = CadenceClock {
+            start: agent_runtime::clock::SystemClock.now(),
+            reply: dir.path().join("reply-ready"),
+            ready: Mutex::new(false),
+        };
+        let evidence = mail
+            .request_shared_publication(dir.path(), &request, Duration::from_secs(180), &clock)
+            .unwrap();
+        assert!(
+            evidence.scope.is_empty() && evidence.paths.is_none() && evidence.holders.is_empty()
+        );
+        assert_eq!(clock.now() - clock.start, Duration::from_secs(180));
+        assert!(!dir.path().join("cursor-moved").exists());
     }
 }

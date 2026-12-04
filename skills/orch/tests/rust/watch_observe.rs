@@ -7686,11 +7686,30 @@ fn a_hosted_publication_reply_includes_the_live_holders_pushed_tip() {
     );
     let _publisher = ssh.lead("KEN-1", "claude");
     let _holder = ssh.lead("KEN-2", "claude");
+    let unscoped = ssh.lane_root("KEN-3");
+    let transport = ssh.tools.join("ssh");
+    let original_transport = transport.with_extension("real");
+    std::fs::rename(&transport, &original_transport).unwrap();
+    // The legacy provider read verifies the live group's working directory.
+    // Give the fixture lead the same working directory as a real launch.
+    write_executable(
+        &transport,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = -t ]; then
+  set -- "$1" "$2" "$3" "cd -- '{root}' && $4"
+fi
+exec '{original}' "$@"
+"#,
+            root = unscoped.display(),
+            original = original_transport.display()
+        ),
+    );
     let _unscoped = ssh.lead("KEN-3", "claude");
+    std::fs::rename(&original_transport, &transport).unwrap();
     let _slow = ssh.lead("KEN-4", "claude");
     let publisher = ssh.lane_root("KEN-1");
     let peer = ssh.lane_root("KEN-2");
-    let unscoped = ssh.lane_root("KEN-3");
     let slow = ssh.lane_root("KEN-4");
     let git = |dir: &Path, args: &[&str]| {
         let out = program("git").current_dir(dir).args(args).output().unwrap();
@@ -7747,11 +7766,11 @@ fn a_hosted_publication_reply_includes_the_live_holders_pushed_tip() {
         lane["touched"] = json!(["shared.rs"]);
         lane
     });
-    // Only the co-holder names the shared scope. Both boxes lack the
-    // recorded root; their current launch proofs supply it.
+    // Only the co-holder names the shared scope. The unscoped publisher
+    // has a legacy launch proof and recovers its root from the provider.
     lanes[1]["in_scope"] = json!(["shared.rs"]);
     let opened_at = "2026-01-29T15:20:00Z";
-    let intents = lanes[..2]
+    let intents = lanes[..3]
         .iter_mut()
         .enumerate()
         .map(|(n, lane)| {
@@ -7767,7 +7786,8 @@ fn a_hosted_publication_reply_includes_the_live_holders_pushed_tip() {
                 "created_at": opened_at, "outcome": "confirmed", "phase": {
                     "phase":"window-opened", "pane": pane, "server": server.pid,
                     "server_start": server.start, "socket": server.socket, "since_ms": 0,
-                    "identity": {"pid": 123, "start":"ticks:4"}, "hosted_mail_root": root,
+                    "identity": {"pid": 123, "start":"ticks:4"},
+                    "hosted_mail_root": if n == 2 { Value::Null } else { root },
                 }
             })
         })
@@ -8031,6 +8051,15 @@ exec '{}' "$@"
     let result: Value = serde_json::from_str(answer["text"].as_str().unwrap()).unwrap();
     assert_eq!(result["holders"], json!([]));
     assert_eq!(result["head"], ordinary["head"]);
+    let calls = ssh.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|line| line.ends_with("status --item KEN-3 --harness claude --worktree"))
+            .count(),
+        1,
+        "the pass recovers the legacy root once: {calls:?}"
+    );
     assert!(!publisher_holds_peer());
     let late_answers =
         std::fs::read_to_string(late_mailbox.join("to-lane.jsonl")).unwrap_or_default();
@@ -8040,7 +8069,7 @@ exec '{}' "$@"
         ssh.clone_of("KEN-4").display()
     );
     assert!(
-        !ssh.calls().iter().any(|line| line.ends_with(&next_read)),
+        !calls.iter().any(|line| line.ends_with(&next_read)),
         "unexpected provider read after the deadline"
     );
 }
