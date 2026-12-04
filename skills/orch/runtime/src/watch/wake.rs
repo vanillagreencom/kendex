@@ -107,7 +107,9 @@ use super::{Body, Event, Produced, Runner, Tick, context};
 use crate::error::{Error, Result, WatchError};
 use crate::mailbox::{DATA_RULE, Mailbox};
 pub use crate::ops::wake::OVERSEER_TARGET;
-use crate::ops::wake::{OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord};
+use crate::ops::wake::{
+    HerdrWake, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord, WakeTarget,
+};
 use crate::schedule::Duty;
 use crate::settings::Settings;
 use crate::state::{self, FleetState, Lane, LaneStatus, Record};
@@ -384,22 +386,22 @@ fn delivered(target: &str, resume: Option<String>) -> Option<Event> {
 /// The owner's alert for an overseer left idle with its mail unread, in
 /// the shape of `context::alert_text`: what stands unread, why no wake
 /// reached it, what the owner can do.
-fn alert_text(pane: &str, unread: &str, said: &Event) -> String {
+fn alert_text(place: &str, unread: &str, said: &Event) -> String {
     let why = said.render();
     let why = why.strip_prefix("EVENT ").unwrap_or(&why);
     let line = line_for(OVERSEER_TARGET);
     format!(
-        "{why}: the overseer in pane {pane} is idle with mail past its read cursor that has no recorded reply, newest unread={unread}, and the watch could not wake it, so nothing acts on that mail until a turn runs in that pane. Type one line into pane {pane}, such as: {line} The remedy for this line is under idle-unread in the orch skill's references/oversee-events.md.\n"
+        "{why}: the overseer in {place} is idle with mail past its read cursor that has no recorded reply, newest unread={unread}, and the watch could not wake it, so nothing acts on that mail until a turn runs there. Type one line into {place}, such as: {line} The remedy for this line is under idle-unread in the orch skill's references/oversee-events.md.\n"
     )
 }
 
 /// The owner's alert for an overseer left idle with watch lines past its
 /// last follow and no follow running.
-fn follow_alert_text(pane: &str, said: &Event) -> String {
+fn follow_alert_text(place: &str, said: &Event) -> String {
     let why = said.render();
     let why = why.strip_prefix("EVENT ").unwrap_or(&why);
     format!(
-        "{why}: the overseer in pane {pane} is idle, the fleet watch log has lines past its last follow and no follow runs, and the watch could not wake it, so nothing acts on those lines until a turn runs in that pane. Type one line into pane {pane} that asks it to handle each numbered line of the fleet watch log from its next unhandled line and re-arm its follow. The remedy for this line is under wake-limit in the orch skill's references/oversee-events.md.\n"
+        "{why}: the overseer in {place} is idle, the fleet watch log has lines past its last follow and no follow runs, and the watch could not wake it, so nothing acts on those lines until a turn runs there. Type one line into {place} that asks it to handle each numbered line of the fleet watch log from its next unhandled line and re-arm its follow. The remedy for this line is under wake-limit in the orch skill's references/oversee-events.md.\n"
     )
 }
 
@@ -410,10 +412,8 @@ fn follow_alert_text(pane: &str, said: &Event) -> String {
 struct Target {
     name: String,
     harness: Harness,
-    pane: String,
-    server: u64,
-    server_start: Option<u64>,
-    socket: PathBuf,
+    key: WakeTarget,
+    socket: Option<PathBuf>,
     identity: Option<(u64, String)>,
     home: Option<PathBuf>,
     cwd: PathBuf,
@@ -430,6 +430,20 @@ enum RowsRoot {
 }
 
 impl Target {
+    fn stands_for(&self, mark: &WakeMark, unread: &str) -> bool {
+        match &self.key {
+            WakeTarget::Tmux { pane, server, .. } => mark.stands_for(unread, pane, *server),
+            WakeTarget::Herdr { .. } => mark.unread == unread && self.key == mark.target,
+        }
+    }
+
+    fn address(&self) -> (&'static str, &str) {
+        match &self.key {
+            WakeTarget::Tmux { pane, .. } => ("pane", pane),
+            WakeTarget::Herdr { herdr } => ("terminal", herdr.binding.terminal.address.as_str()),
+        }
+    }
+
     /// The same resolved lane and root policy own cursor and receipt reads.
     fn session_rows(&self, scripts: &Path) -> Option<hosted::Answer<hosted::SessionRows>> {
         let caps = self.prompt_rows.as_ref()?;
@@ -638,11 +652,7 @@ fn retain_receipt(
     let mark = standing?;
     let item = &target.name;
     let resume = resume_receipt(item, mark)?;
-    if resume.rows_root(lane) != RowsRoot::Confirmed
-        || mark.pane != target.pane
-        || mark.server != target.server
-        || mark.server_start != target.server_start
-    {
+    if resume.rows_root(lane) != RowsRoot::Confirmed || mark.target != target.key {
         return None;
     }
     let key = RetiredReceipt {
@@ -673,9 +683,7 @@ fn bound_retired_receipts(
             if retired.item != item
                 || retired.through.is_some()
                 || mark.line_digest != sending.line_digest
-                || mark.pane != sending.pane
-                || mark.server != sending.server
-                || mark.server_start != sending.server_start
+                || mark.target != sending.target
             {
                 return None;
             }
@@ -719,10 +727,12 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
     Some(Target {
         name: lane.item.clone(),
         harness,
-        pane: launch.pane.clone()?,
-        server: launch.server?,
-        server_start: launch.server_start,
-        socket: socket.to_path_buf(),
+        key: WakeTarget::Tmux {
+            pane: launch.pane.clone()?,
+            server: launch.server?,
+            server_start: launch.server_start,
+        },
+        socket: Some(socket.to_path_buf()),
         identity,
         home,
         cwd: PathBuf::from(lane.mail_root.as_deref()?),
@@ -735,7 +745,11 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
 
 /// The overseer as a target: the session record's pane, server, harness
 /// identity, home and directory, as the launchers wrote them, on `socket`.
-fn overseer_target(overseer: &Overseer, socket: &Path) -> Option<Target> {
+fn overseer_target(
+    overseer: &Overseer,
+    herdr: Option<agent_runtime::host::HerdrController>,
+    socket: Option<PathBuf>,
+) -> Option<Target> {
     let extra = &overseer.extra;
     let text = |key: &str| extra.get(key).and_then(Value::as_str);
     let harness = Harness::parse(text("harness")?)?;
@@ -746,13 +760,25 @@ fn overseer_target(overseer: &Overseer, socket: &Path) -> Option<Target> {
         (Some(pid), Some(start)) => Some((pid, start.to_owned())),
         (None, _) | (Some(_), None) => None,
     };
+    let key = match herdr {
+        Some(binding) => WakeTarget::Herdr {
+            herdr: HerdrWake {
+                binding,
+                generation: overseer.generation?,
+                lookup: overseer.native_lookup()?,
+            },
+        },
+        None => WakeTarget::Tmux {
+            pane: text("pane")?.to_owned(),
+            server: extra.get("server").and_then(u64_of)?,
+            server_start: extra.get("server_start").and_then(u64_of),
+        },
+    };
     Some(Target {
         name: OVERSEER_TARGET.to_owned(),
         harness,
-        pane: text("pane")?.to_owned(),
-        server: extra.get("server").and_then(u64_of)?,
-        server_start: extra.get("server_start").and_then(u64_of),
-        socket: socket.to_path_buf(),
+        key,
+        socket,
         identity,
         home: text("home").map(PathBuf::from),
         cwd: PathBuf::from(text("cwd")?),
@@ -971,13 +997,19 @@ pub fn press_key(settings: &Settings, fleet_path: &Path, item: &str, key: &str) 
     }))
 }
 
-/// The refusals that leave the pane untouched, which the duty leaves for
-/// its next pass; any other refusal is the call itself failing.
-const PANE_REFUSALS: [&str; 4] = [
+/// Target proofs that refused before typing. The wake can retry its read
+/// on the next pass. Other failures are reported as delivery errors.
+const TARGET_REFUSALS: &[&str] = &[
     "deliver-refused",
     "pane-gone",
     "pane-unreadable",
     "paste-unsent",
+    "hc-adoption-binding-missing",
+    "hc-adoption-binding-moved",
+    "hc-adoption-label-missing",
+    "hc-address-mismatch",
+    "hc-core-mismatch",
+    "hc-program-mismatch",
 ];
 
 /// Register the wake duty on `runner` for the fleet state at `fleet`, as
@@ -1034,6 +1066,21 @@ impl Wake {
         })
     }
 
+    fn controller_target(&self, fleet: &FleetState) -> Result<Option<Target>> {
+        let Some(overseer) = fleet.overseer.as_ref().filter(|overseer| {
+            overseer.extra.get("off").is_none_or(Value::is_null)
+                && !fleet
+                    .intents
+                    .iter()
+                    .any(|i| i.open() && i.op.on_controller())
+        }) else {
+            return Ok(None);
+        };
+        let herdr = overseer.herdr()?;
+        let socket = herdr.is_none().then(|| self.socket(fleet)).transpose()?;
+        Ok(overseer_target(overseer, herdr, socket))
+    }
+
     fn unread_and_resumes(&self, tick: &Tick) -> Result<Produced> {
         let mut produced = Produced::default();
         let rows = |kind: &str| -> Vec<(String, String)> {
@@ -1071,7 +1118,17 @@ impl Wake {
         let Some(fleet) = load_fleet(&self.fleet)? else {
             return Ok(produced);
         };
-        let socket = self.socket(&fleet)?;
+        let needs_lane_socket = !pending.is_empty()
+            || unread
+                .iter()
+                .chain(&resumes)
+                .any(|(name, _)| name != OVERSEER_TARGET);
+        let socket = needs_lane_socket.then(|| self.socket(&fleet)).transpose()?;
+        let lane_socket = || {
+            socket
+                .as_deref()
+                .expect("lane requests resolve their socket")
+        };
         let scripts = super::overseer::scripts_dir(&self.settings.roots.project);
         // Each host's line is shared by new sends and open receipt reads
         // in this pass.
@@ -1089,9 +1146,8 @@ impl Wake {
                 lane.item == *item
                     && lane.status == LaneStatus::Running
                     && lane.launch.as_ref().is_some_and(|launch| {
-                        launch.pane.as_deref() == Some(mark.pane.as_str())
-                            && launch.server == Some(mark.server)
-                            && launch.server_start == mark.server_start
+                        mark.target
+                            .tmux(launch.pane.as_deref(), launch.server, launch.server_start)
                     })
             }) else {
                 if RetiredReceipt::from_key(&key).is_some() {
@@ -1123,7 +1179,7 @@ impl Wake {
                     lane,
                     &fleet.intents,
                     rows_root,
-                    &socket,
+                    lane_socket(),
                     caps,
                     &mut roots,
                 )?;
@@ -1169,28 +1225,28 @@ impl Wake {
                         })
                     });
                 if !ordinary_pending
-                    && self.restack(lane, &resume, &socket, tick, &mut record, &mut produced)?
+                    && self.restack(
+                        lane,
+                        &resume,
+                        lane_socket(),
+                        tick,
+                        &mut record,
+                        &mut produced,
+                    )?
                 {
                     provider_resumes.insert(item.to_owned());
                 }
                 continue;
             }
             if name == OVERSEER_TARGET {
-                let Some(overseer) = fleet.overseer.as_ref().filter(|o| {
-                    o.extra.get("off").is_none_or(Value::is_null)
-                        && !fleet
-                            .intents
-                            .iter()
-                            .any(|i| i.open() && i.op.on_controller())
-                }) else {
+                let Some(target) = self.controller_target(&fleet)? else {
                     continue;
                 };
-                let Some(target) = overseer_target(overseer, &socket) else {
+                // The current wall producer names a tmux pane on its server.
+                let WakeTarget::Tmux { pane, server, .. } = &target.key else {
                     continue;
                 };
-                // The controller duty asks a wall's resume only on a reading
-                // of its account with room, so no account is read again here.
-                let session = format!("{} {}", target.server, target.pane);
+                let session = format!("{server} {pane}");
                 if resume_cause(&row, &session).is_none() {
                     continue;
                 }
@@ -1239,7 +1295,7 @@ impl Wake {
                         lane,
                         &fleet.intents,
                         resume.rows_root(lane),
-                        &socket,
+                        lane_socket(),
                         caps,
                         &mut roots,
                     );
@@ -1274,7 +1330,7 @@ impl Wake {
                     lane,
                     &fleet.intents,
                     rows_root,
-                    &socket,
+                    lane_socket(),
                     caps,
                     &mut roots,
                 ) else {
@@ -1344,10 +1400,7 @@ impl Wake {
                 continue;
             }
             let target = if name == OVERSEER_TARGET {
-                fleet
-                    .overseer
-                    .as_ref()
-                    .and_then(|o| overseer_target(o, &socket))
+                self.controller_target(&fleet)?
             } else {
                 let Some(lane) = fleet.lanes.iter().find(|l| l.item == name) else {
                     continue;
@@ -1361,7 +1414,7 @@ impl Wake {
                     lane,
                     &fleet.intents,
                     RowsRoot::Recorded,
-                    &socket,
+                    lane_socket(),
                     caps,
                     &mut roots,
                 );
@@ -1413,10 +1466,7 @@ impl Wake {
             .filter(|mark| mark.resume.as_deref() == Some(resume.row.as_str()))
             .cloned()
         {
-            if mark.pane == target.pane
-                && mark.server == target.server
-                && mark.server_start == target.server_start
-            {
+            if mark.target == target.key {
                 self.repeat(&target, mark, Some(RESTACK_CAUSE), record, produced)?;
             }
             return Ok(false);
@@ -1479,7 +1529,7 @@ impl Wake {
         produced: &mut Produced,
     ) -> Result<()> {
         if let Some(mark) = record.get(&target.name)
-            && mark.stands_for(unread, &target.pane, target.server)
+            && target.stands_for(mark, unread)
         {
             self.repeat(target, mark.clone(), None, record, produced)
         } else {
@@ -1775,7 +1825,7 @@ impl Wake {
         if handoff["standing"].as_str() != Some("none") {
             return Ok(());
         }
-        let Some(target) = overseer_target(overseer, &self.socket(&fleet)?) else {
+        let Some(target) = self.controller_target(&fleet)? else {
             return Ok(());
         };
         let target = Target {
@@ -1783,7 +1833,7 @@ impl Wake {
             ..target
         };
         match record.get(FOLLOW_TARGET) {
-            Some(mark) if mark.stands_for("", &target.pane, target.server) => {
+            Some(mark) if target.stands_for(mark, "") => {
                 self.repeat(&target, mark.clone(), None, &mut record, produced)
             }
             Some(_) | None => self.follow_first(&target, &follow.start, now, &mut record, produced),
@@ -1806,9 +1856,7 @@ impl Wake {
         let standing = record.get(&name).cloned();
         let line = follow_line(start);
         let mut mark = WakeMark {
-            pane: target.pane.clone(),
-            server: target.server,
-            server_start: target.server_start,
+            target: target.key.clone(),
             unread: String::new(),
             turns_before: 0,
             line_digest: line_digest(&line),
@@ -1878,17 +1926,19 @@ impl Wake {
         let Some(said) = unwoken(&target.name, mark.outcome.as_ref()) else {
             return Ok(());
         };
+        let (kind, id) = target.address();
+        let place = format!("{kind} {id}");
         let (file, text, fields) = if target.name == FOLLOW_TARGET {
             (
                 FOLLOW_ALERT_FILE,
-                follow_alert_text(&target.pane, &said),
-                format!("pane={} target={FOLLOW_TARGET}", target.pane),
+                follow_alert_text(&place, &said),
+                format!("{kind}={id} target={FOLLOW_TARGET}"),
             )
         } else {
             (
                 ALERT_FILE,
-                alert_text(&target.pane, &mark.unread, &said),
-                format!("pane={} unread={}", target.pane, mark.unread),
+                alert_text(&place, &mark.unread, &said),
+                format!("{kind}={id} unread={}", mark.unread),
             )
         };
         match owner_alert::send(&self.settings, file, &text) {
@@ -1925,9 +1975,7 @@ impl Wake {
         let standing = record.get(&key).cloned();
         let line = resume.map_or_else(|| line_for(&name), |r| r.line(&name));
         let mut mark = WakeMark {
-            pane: target.pane.clone(),
-            server: target.server,
-            server_start: target.server_start,
+            target: target.key.clone(),
             unread: unread.to_owned(),
             turns_before: 0,
             line_digest: line_digest(&line),
@@ -2003,7 +2051,7 @@ impl Wake {
             }
             Route::Send { lane, .. } => {
                 match (
-                    super::lanes::judge(&self.settings, lane, Some(&target.socket), None),
+                    super::lanes::judge(&self.settings, lane, target.socket.as_deref(), None),
                     provider_stop,
                 ) {
                     (LaneState::Idle { .. }, _) => Read::Idle { turns: 0 },
@@ -2341,20 +2389,58 @@ impl Wake {
     }
 
     fn target_args(&self, target: &Target, room: bool) -> Result<Vec<String>> {
+        let (pane, server, server_start) = match &target.key {
+            WakeTarget::Herdr { herdr } => {
+                let binding =
+                    serde_json::to_string(&herdr.binding).map_err(|error| Error::Artifact {
+                        key: "wake-binding-encode",
+                        cause: error.to_string(),
+                    })?;
+                let lookup = &herdr.lookup;
+                let encoded_lookup =
+                    serde_json::to_string(lookup).map_err(|error| Error::Artifact {
+                        key: "wake-lookup-encode",
+                        cause: error.to_string(),
+                    })?;
+                return Ok(vec![
+                    "deliver".to_owned(),
+                    "--controller-record".to_owned(),
+                    self.fleet.display().to_string(),
+                    "--controller-generation".to_owned(),
+                    herdr.generation.to_string(),
+                    "--controller-binding".to_owned(),
+                    binding,
+                    "--controller-lookup".to_owned(),
+                    encoded_lookup,
+                    "--session-id".to_owned(),
+                    lookup.session_id.clone(),
+                ]);
+            }
+            WakeTarget::Tmux {
+                pane,
+                server,
+                server_start,
+            } => (pane, server, server_start),
+        };
         let mut args = vec![
             "deliver".to_owned(),
             "--harness".to_owned(),
             target.harness.name().to_owned(),
             "--socket".to_owned(),
-            target.socket.display().to_string(),
+            target
+                .socket
+                .as_ref()
+                .expect("tmux target resolved its socket")
+                .display()
+                .to_string(),
             "--server-pid".to_owned(),
-            target.server.to_string(),
+            server.to_string(),
             "--pane".to_owned(),
-            target.pane.clone(),
+            pane.clone(),
             "--cwd".to_owned(),
             target.cwd.display().to_string(),
         ];
-        if let Some(start) = target.server_start {
+        if let Some(start) = server_start {
             args.extend(["--server-start".to_owned(), start.to_string()]);
         }
         match target.route {
@@ -2450,7 +2536,7 @@ impl Wake {
             .and_then(|r| r.get("key"))
             .and_then(Value::as_str)
             .ok_or_else(|| protocol_error("neither a result nor a refusal", &reply))?;
-        if PANE_REFUSALS.contains(&key) {
+        if TARGET_REFUSALS.contains(&key) {
             return Ok(Answer::Refused);
         }
         Err(protocol_error("refused", &reply))

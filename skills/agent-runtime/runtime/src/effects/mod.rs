@@ -61,6 +61,7 @@ pub mod job;
 mod obligations;
 pub mod prepare;
 mod receipt;
+pub use receipt::HerdrReceipt;
 #[cfg(test)]
 mod testing;
 mod window;
@@ -83,9 +84,9 @@ pub use host::{
     Binding, Delivery, Foreground, ProcessRead, Proof, SessionFloor, WindowClose, adopt_controller,
     default_home, fixed_file, fixed_id_file, heal_controller, owner,
 };
+pub use host::{CallerHost, caller_host, herdr_caller, process_var, register_controller};
 pub use host::{Observed, fleet_sockets, overseer_socket, proof_of, server_at};
 pub use host::{poll_until, server_home, session_owner};
-pub use host::{process_var, register_controller};
 pub use job::{Claimant, Companion};
 pub use obligations::{EffectOutcome, Published, Wire, Word};
 pub use obligations::{JobHandle, SidecarRead};
@@ -471,7 +472,7 @@ impl<'a> Operation<'a> {
                 obligations
             }
             Bootstrap::Predecessor => match read_overseer(run.path) {
-                Ok(overseer) => Obligations::of_overseer(&overseer),
+                Ok(overseer) => Obligations::of_overseer(&overseer)?,
                 Err(_) => Obligations::of_phase(None, Role::Predecessor, None),
             },
         })
@@ -553,13 +554,13 @@ impl<'a> Operation<'a> {
     /// Whether the predecessor's handles the overseer record names were
     /// acquired by this intent: retirement begun, on this run or an earlier
     /// one.
-    pub fn retirement_begun(&self, overseer: &Overseer) -> bool {
-        let handles = Obligations::of_overseer(overseer);
+    pub fn retirement_begun(&self, overseer: &Overseer) -> Result<bool> {
+        let handles = Obligations::of_overseer(overseer)?;
         let record = self.obligations.record();
-        handles
+        Ok(handles
             .record()
             .standing_obligations()
-            .any(|handle| record.holds(handle))
+            .any(|handle| record.holds(handle)))
     }
 
     /// Write the intent's progress: the phase where it stands and the set as it
@@ -671,7 +672,7 @@ impl<'a> Operation<'a> {
     /// at the start of its retirement: written
     /// before the stop or the close that follows.
     pub fn begin_retirement(&mut self, overseer: &Overseer) -> Result<()> {
-        self.obligations.extend(Obligations::of_overseer(overseer));
+        self.obligations.extend(Obligations::of_overseer(overseer)?);
         self.write()
     }
 
@@ -995,6 +996,9 @@ impl EffectOutcome {
 /// writer wrote it through jq's `--arg`, and a number where the runtime
 /// wrote it. Both are read.
 pub fn predecessor_identity(overseer: &Overseer) -> Option<Identity> {
+    if let Some(binding) = overseer.herdr().ok().flatten() {
+        return Some(binding.foreground);
+    }
     let pid = overseer.extra.get("harness_pid").and_then(pid_value)?;
     let start = overseer
         .extra

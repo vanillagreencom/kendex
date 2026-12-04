@@ -9,9 +9,11 @@ use serde_json::{Value, json};
 use super::Recorded;
 use crate::accounts::wall::canon;
 use crate::controller::{
-    AdoptController, AdoptionRead, ControllerAdopted, MEMBER, Overseer, record_home_mode,
+    AdoptController, AdoptionHostRead, AdoptionRead, ControllerAdopted, HERDR_BINDING, MEMBER,
+    Overseer, record_home_mode,
 };
 use crate::error::{Error, Result};
+use crate::intent::Intent;
 use crate::journal::{self, intents};
 use crate::record::{self, Document, Locking};
 use crate::settings::Judged;
@@ -27,6 +29,7 @@ pub(super) fn apply_adoption(
     path: &Path,
     r: &AdoptController,
     read: &Recorded<AdoptionRead>,
+    expected: Option<&Overseer>,
     account_state: &Judged<PathBuf>,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
@@ -34,6 +37,11 @@ pub(super) fn apply_adoption(
     let read_doc = record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
         path: path.to_path_buf(),
     })?;
+    if matches!(read.evidence().host, AdoptionHostRead::Herdr(_))
+        && record::field::<Overseer>(path, &read_doc, MEMBER)?.as_ref() != expected
+    {
+        return Err(Error::refused("hc-adoption-predecessor-moved", &[]));
+    }
     let mut doc = read_doc.clone();
     let adopted = adopt_controller(path, &mut doc, r, read.evidence())?;
     let adopted_record: Option<Overseer> = record::field(path, &doc, MEMBER)?;
@@ -54,6 +62,17 @@ pub(super) fn apply_adoption(
     Ok(adopted)
 }
 
+pub(super) fn refuse_open(intents: &[Intent]) -> Result<()> {
+    if let Some(intent) = intents.iter().find(|i| i.open() && i.op.on_controller()) {
+        return Err(Error::IntentOpen {
+            intent: intent.id.clone(),
+            op: intent.op.word(),
+            target: intent.target.clone(),
+        });
+    }
+    Ok(())
+}
+
 /// The record a hand-opened controller's adoption writes, or heals. The
 /// same pane on the same server keeps its record and its
 /// generation: every launch field the request names replaces the recorded
@@ -72,14 +91,7 @@ fn adopt_controller(
     r: &AdoptController,
     read: &AdoptionRead,
 ) -> Result<ControllerAdopted> {
-    let intents = intents(path, doc)?;
-    if let Some(intent) = intents.iter().find(|i| i.open() && i.op.on_controller()) {
-        return Err(Error::IntentOpen {
-            intent: intent.id.clone(),
-            op: intent.op.word(),
-            target: intent.target.clone(),
-        });
-    }
+    refuse_open(&intents(path, doc)?)?;
     let current: Option<Overseer> = record::field(path, doc, MEMBER)?;
     let prior_generation = current.as_ref().and_then(|o| o.generation).unwrap_or(0);
     let home = match &read.home {
@@ -92,8 +104,17 @@ fn adopt_controller(
         let record = record::object_mut(path, doc, MEMBER)?;
         let generation = prior_generation.max(1);
         record::set(record, "generation", generation);
-        record::set(record, "server_start", read.server_start);
-        record::set(record, "server_socket", read.socket.as_str());
+        if let AdoptionHostRead::Tmux {
+            server_start,
+            socket,
+            ..
+        } = &read.host
+        {
+            record::set(record, "server_start", *server_start);
+            record::set(record, "server_socket", socket.as_str());
+            record::set(record, "harness_pid", read.identity.pid);
+            record::set(record, "harness_start", read.identity.start.as_str());
+        }
         record::set(record, "harness", r.harness.as_str());
         for (key, value) in [
             ("account", &r.account),
@@ -109,8 +130,6 @@ fn adopt_controller(
         }
         record_home_mode(record, home_mode);
         record::set(record, "session_id", json!(r.session_id));
-        record::set(record, "harness_pid", read.identity.pid);
-        record::set(record, "harness_start", read.identity.start.as_str());
         for (key, value) in adopted_posture(path, r)? {
             record::set(record, key, value);
         }
@@ -137,17 +156,9 @@ fn adopt_controller(
     }
     let generation = prior_generation + 1;
     let mut record = json!({
-        "runtime": "tmux",
         "generation": generation,
-        "server": read.server.to_string(),
-        "server_start": read.server_start,
-        "server_socket": read.socket,
-        "pane": r.pane,
-        "window": read.window,
         "session_rows": rows,
         "session_id": r.session_id,
-        "harness_pid": read.identity.pid,
-        "harness_start": read.identity.start,
         "harness": r.harness,
         "account": r.account,
         "home": home,
@@ -155,6 +166,27 @@ fn adopt_controller(
         "effort": r.effort,
         "cwd": r.cwd,
     });
+    match &read.host {
+        AdoptionHostRead::Tmux {
+            server,
+            server_start,
+            socket,
+            window,
+        } => {
+            record["runtime"] = json!("tmux");
+            record["server"] = json!(server.to_string());
+            record["server_start"] = json!(server_start);
+            record["server_socket"] = json!(socket);
+            record["pane"] = json!(r.pane);
+            record["window"] = json!(window);
+            record["harness_pid"] = json!(read.identity.pid);
+            record["harness_start"] = json!(read.identity.start);
+        }
+        AdoptionHostRead::Herdr(binding) => {
+            record["runtime"] = json!("herdr");
+            record[HERDR_BINDING] = json!(binding);
+        }
+    }
     for (key, value) in adopted_posture(path, r)? {
         record[key] = value;
     }
@@ -220,6 +252,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
         let request = AdoptController {
             pane: "%7".into(),
+            terminal: None,
             socket: None,
             harness: "claude".into(),
             session_id: None,
@@ -238,15 +271,17 @@ mod tests {
                 pid: 5151,
                 start: "ticks:5151".into(),
             },
-            server: 41020,
-            server_start: 1_769_590_000,
-            socket: "/tmp/tmux-1000/default".into(),
-            window: "@3".into(),
+            host: AdoptionHostRead::Tmux {
+                server: 41020,
+                server_start: 1_769_590_000,
+                socket: "/tmp/tmux-1000/default".into(),
+                window: "@3".into(),
+            },
             same: true,
         });
         let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
         assert!(
-            apply_adoption(&path, &request, &read, &seats, LOCK)
+            apply_adoption(&path, &request, &read, None, &seats, LOCK)
                 .unwrap()
                 .healed
         );
@@ -264,6 +299,7 @@ mod tests {
         let path = dir.path().join(record::FLEET_FILE_NAME);
         let request = AdoptController {
             pane: "%7".into(),
+            terminal: None,
             socket: None,
             harness: "claude".into(),
             session_id: Some("fresh-session".into()),
@@ -283,10 +319,12 @@ mod tests {
                     pid: 5151,
                     start: "ticks:5151".into(),
                 },
-                server: 41020,
-                server_start: 1_769_590_000,
-                socket: "/tmp/tmux-1000/default".into(),
-                window: "@3".into(),
+                host: AdoptionHostRead::Tmux {
+                    server: 41020,
+                    server_start: 1_769_590_000,
+                    socket: "/tmp/tmux-1000/default".into(),
+                    window: "@3".into(),
+                },
                 same,
             })
         };
@@ -301,7 +339,7 @@ mod tests {
         );
         fs::write(&path, &healed_from).unwrap();
         let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
-        let a = apply_adoption(&path, &request, &read(true), &seats, LOCK).unwrap();
+        let a = apply_adoption(&path, &request, &read(true), None, &seats, LOCK).unwrap();
         assert!(a.healed);
         assert_eq!(a.generation, 3);
         // The adopted controller's seat is on the account its record names,
@@ -340,14 +378,14 @@ mod tests {
             model: None,
             ..request.clone()
         };
-        apply_adoption(&path, &bare, &read(true), &seats, LOCK).unwrap();
+        apply_adoption(&path, &bare, &read(true), None, &seats, LOCK).unwrap();
         let after = object(&path)[MEMBER].clone();
         assert_eq!(after["model"], json!("claude-opus-5-5"), "kept");
         assert_eq!(after["session_id"], Value::Null, "cleared");
         // Replace: another session's record goes, the new one is written
         // at the next generation with the request's identity.
         fs::write(&path, super::super::testing::FLEET).unwrap();
-        let a = apply_adoption(&path, &request, &read(false), &seats, LOCK).unwrap();
+        let a = apply_adoption(&path, &request, &read(false), None, &seats, LOCK).unwrap();
         assert!(!a.healed);
         assert_eq!(a.generation, 4);
         let after = object(&path)[MEMBER].clone();
@@ -381,7 +419,7 @@ mod tests {
             "outcome": "not-started"
         }]);
         fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
-        let err = apply_adoption(&path, &request, &read(false), &seats, LOCK).unwrap_err();
+        let err = apply_adoption(&path, &request, &read(false), None, &seats, LOCK).unwrap_err();
         assert_eq!(err.key(), "intent-open");
     }
 }

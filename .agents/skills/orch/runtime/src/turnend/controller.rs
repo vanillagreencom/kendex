@@ -37,6 +37,12 @@ const CONTEXT_TOLD: &str = "context-told";
 /// overseer's record still names it; any other session meets nothing here.
 pub(super) fn turn_end(turn: &mut Turn, lane: &Lane, vars: &Vars, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
+    if role.herdr.is_some() {
+        if let Binding::Bound(controller) = &role.binding {
+            super::wake::check(turn, vars, lane, payload, &controller.fleet)?;
+        }
+        return rows::session_row(turn, vars, lane, payload);
+    }
     let Some(key) = &role.key else {
         return Ok(());
     };

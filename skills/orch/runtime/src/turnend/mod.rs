@@ -159,6 +159,8 @@ struct Vars {
     /// The socket `$TMUX` names, its first field.
     tmux_socket: Option<PathBuf>,
     tmux_pane: Option<String>,
+    herdr_terminal: bool,
+    managed_herdr: Option<String>,
     pi_dir: Option<PathBuf>,
     /// The command line's word on the private env file the settings read.
     private_env: bool,
@@ -183,6 +185,10 @@ impl Vars {
                 PathBuf::from(tmux.split(',').next().unwrap_or_default())
             }),
             tmux_pane: set("TMUX_PANE").map(|pane| pane.to_string_lossy().into_owned()),
+            herdr_terminal: std::env::var_os("HC_TERMINAL_ID").is_some()
+                || std::env::var_os("HC_TERMINAL_SOCKET").is_some(),
+            managed_herdr: set(agent_runtime::host::HERDR_TERMINAL_VAR)
+                .and_then(|value| value.into_string().ok()),
             pi_dir: set("PI_CODING_AGENT_DIR").map(PathBuf::from),
             private_env,
         }

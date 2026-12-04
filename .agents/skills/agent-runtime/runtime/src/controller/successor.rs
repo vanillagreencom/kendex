@@ -714,6 +714,9 @@ fn controller_record(path: &Path) -> Result<Option<Record>> {
         return Ok(None);
     };
     let overseer: Option<Overseer> = record::field(path, &doc, MEMBER)?;
+    if let Some(overseer) = &overseer {
+        overseer.require_tmux_actions()?;
+    }
     Ok(Record::read(overseer.as_ref()))
 }
 

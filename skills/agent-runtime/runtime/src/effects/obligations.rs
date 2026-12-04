@@ -186,6 +186,10 @@ pub(super) enum Discharge {
         pane: PaneRef,
         end: PaneEnd,
     },
+    HerdrTerminal {
+        binding: crate::host::HerdrController,
+        disposition: &'static str,
+    },
     /// The window possibly opened on the server is gone with the server.
     Window {
         server: u64,
@@ -211,6 +215,9 @@ impl Discharge {
             Discharge::Process { identity, .. } => Obligation::Process(identity.clone()),
             Discharge::Pid { pid, .. } => Obligation::Pid { pid: *pid },
             Discharge::Pane { pane, .. } => pane.obligation(),
+            Discharge::HerdrTerminal { binding, .. } => Obligation::HerdrTerminal {
+                binding: binding.clone(),
+            },
             Discharge::Window {
                 server,
                 server_start,
@@ -394,8 +401,13 @@ impl Obligations {
     /// What the overseer record names, under the predecessor role: its pane
     /// on its server, with the server's start where recorded, else the pane
     /// unaddressable, and the harness identity it recorded.
-    pub(super) fn of_overseer(overseer: &Overseer) -> Obligations {
+    pub(super) fn of_overseer(overseer: &Overseer) -> Result<Obligations> {
         let mut standing = Vec::new();
+        if let Some(binding) = overseer.herdr()? {
+            standing.push(Obligation::Process(binding.foreground.clone()));
+            standing.push(Obligation::HerdrTerminal { binding });
+            return Ok(Obligations::of(standing, Role::Predecessor, None));
+        }
         match (
             overseer.extra.get("pane").and_then(Value::as_str),
             overseer.extra.get("server").and_then(pid_value),
@@ -413,7 +425,7 @@ impl Obligations {
         if let Some(identity) = predecessor_identity(overseer) {
             standing.push(Obligation::Process(identity));
         }
-        Obligations::of(standing, Role::Predecessor, None)
+        Ok(Obligations::of(standing, Role::Predecessor, None))
     }
 
     /// A handle acquired or read on the way, under `role`, the harness kind
@@ -534,6 +546,7 @@ impl Obligations {
             | Obligation::Pid { .. }
             | Obligation::PaneUnaddressed { .. }
             | Obligation::Window { .. }
+            | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
             | Obligation::JobSidecar { .. }
             | Obligation::JobUnit { .. }
@@ -573,6 +586,7 @@ impl Obligations {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
                 | Obligation::JobUnit { .. }
@@ -591,6 +605,7 @@ impl Obligations {
             | Obligation::Pane { .. }
             | Obligation::PaneUnaddressed { .. }
             | Obligation::Window { .. }
+            | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
             | Obligation::JobSidecar { .. }
             | Obligation::JobUnit { .. }
@@ -630,6 +645,7 @@ impl Obligations {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
                 | Obligation::JobUnit { .. }
@@ -649,6 +665,7 @@ impl Obligations {
             Obligation::Pane { .. }
             | Obligation::PaneUnaddressed { .. }
             | Obligation::Window { .. }
+            | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
             | Obligation::JobSidecar { .. }
             | Obligation::JobUnit { .. }
@@ -681,6 +698,7 @@ impl Obligations {
             | Obligation::Pid { .. }
             | Obligation::PaneUnaddressed { .. }
             | Obligation::Window { .. }
+            | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
             | Obligation::JobSidecar { .. }
             | Obligation::JobUnit { .. }
@@ -718,6 +736,7 @@ impl Obligations {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::Window { .. }
+                | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
                 | Obligation::JobUnit { .. }
@@ -765,6 +784,7 @@ impl Obligations {
                 PaneEnd::NotSignalled => Ok("not-signalled".to_owned()),
                 PaneEnd::ReturnedForRecovery => Ok("returned-for-recovery".to_owned()),
             },
+            Discharge::HerdrTerminal { disposition, .. } => Ok(disposition.to_owned()),
             Discharge::Window { .. } => Ok("server-gone".to_owned()),
             Discharge::Receipt(end) => match end {
                 ReceiptEnd::Absent => Ok("receipt-absent".to_owned()),
@@ -858,6 +878,19 @@ impl Obligations {
         )
     }
 
+    pub(super) fn herdr_terminals(&self) -> Vec<crate::host::HerdrController> {
+        self.record
+            .standing_obligations()
+            .filter_map(|obligation| {
+                if let Obligation::HerdrTerminal { binding } = obligation {
+                    Some(binding.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn record(&self) -> &ObligationRecord {
         &self.record
     }
@@ -900,6 +933,10 @@ fn observation_value(obligation: &Obligation) -> Value {
             server,
             server_start,
         } => json!({"kind": "window", "server": server, "server_start": server_start}),
+        Obligation::HerdrTerminal { binding } => json!({
+            "kind": "herdr-terminal",
+            "binding": binding,
+        }),
         Obligation::Receipt => json!({"kind": "receipt"}),
         Obligation::JobSidecar { .. } => json!({"kind": "job", "job": "possibly-started"}),
         Obligation::JobUnit { unit } => json!({"kind": "job", "unit": unit}),

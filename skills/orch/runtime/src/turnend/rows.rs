@@ -26,11 +26,16 @@ use super::{Arm, Flow, Turn, Vars};
 /// and the subagent checks, so those checks cannot hide an unavailable key.
 pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
-    let Some(key) = &role.key else {
-        if let Some(cause) = &role.unkeyed {
-            turn.note(&Said::RowsUnwritten(lane.root.clone()), cause);
+    let key = match (&role.key, &role.herdr, role.managed_herdr.as_deref()) {
+        (_, _, Some(address)) => SessionKey::ManagedHerdr(address),
+        (Some(key), _, None) => SessionKey::Tmux(key),
+        (None, Some(binding), None) => SessionKey::Herdr(binding),
+        (None, None, None) => {
+            if let Some(cause) = &role.unkeyed {
+                turn.note(&Said::RowsUnwritten(lane.root.clone()), cause);
+            }
+            return Ok(());
         }
-        return Ok(());
     };
     let event = match &turn.arm {
         Some(Arm::Row { event }) => event.clone(),
@@ -53,17 +58,28 @@ pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &P
         account: &account(turn.harness, vars),
         at: wall_secs(),
     };
-    written.session(turn, lane, payload, rows::top_level_here(key.server));
+    let top_level = match key {
+        SessionKey::Tmux(key) => rows::top_level_here(key.server),
+        SessionKey::Herdr(_) | SessionKey::ManagedHerdr(_) => Ok(true),
+    };
+    written.session(turn, lane, payload, top_level);
     Ok(())
 }
 
 /// One session row's facts past the role: the key, the event its arm
 /// names, the account and the time.
 struct Written<'a> {
-    key: &'a Key,
+    key: SessionKey<'a>,
     event: &'a str,
     account: &'a str,
     at: u64,
+}
+
+#[derive(Clone, Copy)]
+enum SessionKey<'a> {
+    Tmux(&'a Key),
+    Herdr(&'a agent_runtime::host::HerdrController),
+    ManagedHerdr(&'a str),
 }
 
 impl Written<'_> {
@@ -121,7 +137,16 @@ impl Written<'_> {
                 message: text(payload, "last_assistant_message"),
             },
         };
-        let file = rows::session_file(&dir, self.key.server, &self.key.pane);
+        let file = match self.key {
+            SessionKey::Tmux(key) => rows::session_file(&dir, key.server, &key.pane),
+            SessionKey::Herdr(binding) => rows::herdr_session_file(&dir, binding),
+            SessionKey::ManagedHerdr(address) => {
+                match rows::managed_herdr_session_file(&dir, address) {
+                    Ok(file) => file,
+                    Err(error) => return turn.note(&unwritten, error.key()),
+                }
+            }
+        };
         let at_ms = (turn.harness == Harness::Copilot && event == "Stop")
             .then(|| copilot_stop_time(payload))
             .flatten();
@@ -320,7 +345,7 @@ mod tests {
             pane: "%5".to_owned(),
         };
         let written = Written {
-            key: &key,
+            key: SessionKey::Tmux(&key),
             event: "SessionStart",
             account: "/h/.copilot",
             at: 3,

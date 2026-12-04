@@ -6,7 +6,7 @@ A command and Rust library that starts one AI coding-agent session, watches it, 
 
 - Turns one launch request into the command line for Claude Code, Codex, Copilot CLI or Pi.
 - Records which process each session runs, and stops exactly that process tree.
-- Runs the session in a tmux pane on a private server, which it confirms before every read and write.
+- Runs the session on tmux by default. Standalone launches can also use a guarded Herdr terminal.
 - Runs a worker's session in a sandbox on Linux.
 - Tells whether a session is idle, working, asking, stopped by an account limit or exited, and says so when it cannot tell.
 - Finds the session file each harness writes for a working directory.
@@ -37,7 +37,7 @@ kendex add vanillagreencom/kendex --skill agent-runtime
 
 ## How it works
 
-You write a small JSON file. It names the harness, the folder, how far the harness may act without asking, and the file that holds the first instruction. The runtime opens a window on a tmux server, starts the harness there and records what it started. Later commands read that record. They paste new work only while the session waits, and they stop only the process the runtime started. A worker's file can also name the folders the worker may change. On Linux, that session can change nothing else.
+You write a small JSON file that names the harness, the folder, how far the harness may act without asking and the file that holds the first instruction. The runtime opens a terminal, starts the harness there and records what it started. Later commands read that record. They deliver new work only while the session waits and stop only the process the runtime started. A worker's file can also name the folders the worker may change. On Linux, that session can change nothing else.
 
 ## Harnesses
 
@@ -68,6 +68,7 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 
 - For Codex, `plan` is the plan name reported by Codex and `available_full_resets` is the number of saved resets for its usage limits. Each field is `null` when the usage data omits it.
 - For Claude, `extra_usage` reports the monthly spending allowance separately from cloud `credits`. It is `null` when the usage data omits it. The object carries `is_enabled`, `monthly_limit`, `used_credits`, `utilization` as a percentage, `currency` and `decimal_places`. The amounts use the currency scale reported by Claude. Missing members are `null`.
+- For Copilot, `credits_used` reports the response's raw monthly consumption and `credits.granted` reports the monthly entitlement. `credits.token_based_billing` gives the reported billing flag. `credits.unit` is `AIC` for token-based billing, `requests` for request-based billing, or `null` when the response gives no readable billing flag. Readable counts remain available when the response omits `remaining`. For unlimited quota, `credits.unlimited` is `true`.
 
 ## Setup
 
@@ -79,6 +80,7 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 | Setting | What it changes |
 | --- | --- |
 | `AGENT_RUNTIME_ACCOUNT_DIRS` | The account folders a launch may pick from, separated by `:`. |
+| `AGENT_RUNTIME_HOST` | The standalone launch host. Use `tmux` (default) or `hc`. |
 | `AGENT_RUNTIME_LAUNCH_PERMISSION` | Whether a launch runs unattended or keeps the harness's own prompts. |
 | `AGENT_RUNTIME_HARNESS_BINARIES` | Where a harness is installed when it is not on `PATH`, as `harness=/absolute/path` pairs. |
 | `AGENT_RUNTIME_ACCOUNT_STATE_DIR` | Where account usage and limit records live: an absolute or `~/` path. |
@@ -91,7 +93,19 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 - A hand-over's, an orch local lane's or `agent-runtime launch`'s launch on a declared account exports the file's text as `CLAUDE_CODE_OAUTH_TOKEN`. An orch cloud session exports no file and signs in by its account's stored login.
 - A launch on a named Claude account, a Pi `pi-claude/` seat among them, clears the Claude credentials its window inherits, so it signs in as that account alone.
 - A hand-over's, an orch local lane's or `agent-runtime launch`'s launch on an account holding no sign-in refuses `successor-not-signed-in` before any window opens.
-- Declare `AGENT_RUNTIME_ACCOUNT_TOKEN_FILES` in `kendex.settings.toml` `[env]`, `.env.local` or the tmux server's environment, which every new session inherits.
+- Declare `AGENT_RUNTIME_ACCOUNT_TOKEN_FILES` in `kendex.settings.toml` `[env]` or `.env.local` for Herdr launches. Tmux sessions also inherit the tmux server's environment and can take the mapping from there.
+
+### Herdr host setup
+
+Set `AGENT_RUNTIME_HOST=hc` for standalone launches and run Herdr 0.1.21 or later. Configure the core's `shell` list with the guarded entry installed by [Fleet provisioning](https://linear.app/vanillagreen/issue/FLT-1889) or [owner provisioning](https://linear.app/vanillagreen/issue/BRAD-362).
+
+Keep that entry in the core's configuration while its managed terminals may recover, including through Herdr updates and rollbacks.
+
+For a confined first start, put the effective core socket in a dedicated directory owned by the core's user with mode `0700`. Keep only sockets in that directory. The worker hides the directory after mounting its grants, so a remapped seat grant must leave it outside the worker's view.
+
+- A managed launch sets `AGENT_RUNTIME_MANAGED`. Any set value identifies a managed terminal. The entry removes the mark before it runs the harness.
+- On first start the configured words are followed by `--first-start --` and the launch arguments. On recovery the core runs the configured words alone. The guard holds a recovered managed terminal without opening a shell.
+- The `kendex.launch` label also tells the guard to hold the terminal without opening a shell. It is the label reserved for controller adoption.
 
 ## Licence
 

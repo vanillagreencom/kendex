@@ -541,6 +541,7 @@ pub fn request_transfer(
 ) -> Result<TransferRequested> {
     pending_harness(&r.successor)?;
     let current = overseer(path, doc)?;
+    current.require_tmux_actions()?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
     let intents = intents(path, doc)?;
@@ -618,6 +619,9 @@ pub fn start_controller(
 ) -> Result<ControllerStarted> {
     pending_harness(&r.controller)?;
     let current: Option<Overseer> = record::field(path, doc, MEMBER)?;
+    if let Some(current) = &current {
+        current.require_tmux_actions()?;
+    }
     let generation = current.as_ref().and_then(|o| o.generation).unwrap_or(0);
     let target = overseer_target(generation);
     let intents = intents(path, doc)?;
@@ -653,6 +657,7 @@ pub fn stop_controller(
     env: &Env,
 ) -> Result<StopRequested> {
     let current = overseer(path, doc)?;
+    current.herdr()?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
     let intents = intents(path, doc)?;

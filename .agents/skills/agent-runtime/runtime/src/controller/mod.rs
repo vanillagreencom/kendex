@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::harness::Harness;
 use crate::launch::Permission;
 use crate::process::Identity;
 
@@ -174,6 +175,67 @@ pub struct Overseer {
     pub extra: Map<String, Value>,
 }
 
+/// The journal's Herdr binding. Legacy tmux fields remain readable by
+/// their existing owners; a malformed new binding must refuse.
+pub const HERDR_BINDING: &str = "herdr";
+
+/// The effective inputs to the native transcript resolver. A delivery
+/// cursor belongs to this lookup, even when re-adoption keeps the terminal,
+/// generation and native id the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeLookup {
+    pub harness: Harness,
+    pub home: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub session_id: String,
+}
+
+impl Overseer {
+    pub fn native_lookup(&self) -> Option<NativeLookup> {
+        let word = |key| self.extra.get(key).and_then(Value::as_str);
+        let harness = Harness::parse(word("harness")?)?;
+        let cwd = word("cwd").filter(|cwd| !cwd.is_empty())?.into();
+        let session_id = self
+            .session_id
+            .as_ref()
+            .filter(|id| !id.is_empty())?
+            .clone();
+        let home = word("home")
+            .map(PathBuf::from)
+            .or_else(|| crate::session::default_home(harness));
+        Some(NativeLookup {
+            harness,
+            home,
+            cwd,
+            session_id,
+        })
+    }
+
+    pub fn herdr(&self) -> crate::Result<Option<crate::host::HerdrController>> {
+        let invalid = || crate::Error::refused("hc-adoption-record-invalid", &[]);
+        match self.extra.get(HERDR_BINDING) {
+            Some(value) => serde_json::from_value(value.clone())
+                .map(Some)
+                .map_err(|_| invalid()),
+            None if self.extra.get("runtime").and_then(Value::as_str) == Some("herdr") => {
+                Err(invalid())
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn require_tmux_actions(&self) -> crate::Result<()> {
+        if self.herdr()?.is_some() {
+            Err(crate::Error::refused(
+                "hc-controller-operation-unsupported",
+                &[],
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// The fleet watch the controller record carries as `overseer.watch`:
 /// the job identity the launcher recorded for the watch a
 /// start launched (`runner=systemd` with its unit, or `runner=setsid` with
@@ -235,7 +297,10 @@ impl TransferCause {
 /// effects, never taken from the caller.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdoptController {
+    #[serde(default)]
     pub pane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<crate::host::HerdrAddress>,
     #[serde(default)]
     pub socket: Option<PathBuf>,
     pub harness: String,
@@ -275,13 +340,21 @@ pub struct AdoptionRead {
     /// A Claude process's home and whether it names it, where read or
     /// vouched for; `None` records the request's home with no mode.
     pub home: Option<crate::effects::prepare::Kept>,
-    pub server: u64,
-    pub server_start: u64,
-    pub socket: String,
-    pub window: String,
+    pub host: AdoptionHostRead,
     /// Whether the record already names this pane on this server:
     /// the record is healed, not replaced.
     pub same: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdoptionHostRead {
+    Tmux {
+        server: u64,
+        server_start: u64,
+        socket: String,
+        window: String,
+    },
+    Herdr(crate::host::HerdrController),
 }
 
 /// A controller bound.

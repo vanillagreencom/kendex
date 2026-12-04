@@ -87,10 +87,8 @@ pub enum WakeOutcome {
 /// wake replaces its mark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeMark {
-    pub pane: String,
-    pub server: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_start: Option<u64>,
+    #[serde(flatten)]
+    pub target: WakeTarget,
     pub unread: String,
     /// A local user-turn count, or a hosted rows file's complete-line count;
     /// [`ROWS_CURSOR_UNREAD`] where the hosted read before sending failed.
@@ -105,11 +103,49 @@ pub struct WakeMark {
     pub resume: Option<String>,
 }
 
+/// The receipt owns one terminal, with the original tmux fields kept
+/// flat for historical marks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WakeTarget {
+    Herdr {
+        herdr: HerdrWake,
+    },
+    Tmux {
+        pane: String,
+        server: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_start: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrWake {
+    pub binding: agent_runtime::host::HerdrController,
+    pub generation: u64,
+    pub lookup: agent_runtime::controller::NativeLookup,
+}
+
+impl WakeTarget {
+    pub(crate) fn tmux(
+        &self,
+        pane: Option<&str>,
+        server: Option<u64>,
+        server_start: Option<u64>,
+    ) -> bool {
+        matches!(self, Self::Tmux {pane: id, server: pid, server_start: start}
+            if Some(id.as_str()) == pane && Some(*pid) == server && *start == server_start)
+    }
+}
+
 impl WakeMark {
     /// Whether this mark is the one for `unread` on the pane `pane` at
     /// `server`: the same unread state typed into the same place.
     pub fn stands_for(&self, unread: &str, pane: &str, server: u64) -> bool {
-        self.unread == unread && self.pane == pane && self.server == server
+        self.unread == unread
+            && matches!(&self.target, WakeTarget::Tmux {
+            pane: id, server: pid, ..
+        } if id == pane && *pid == server)
     }
 }
 
@@ -151,9 +187,11 @@ mod tests {
 
     fn mark(unread: &str, outcome: Option<WakeOutcome>) -> WakeMark {
         WakeMark {
-            pane: "%3".to_owned(),
-            server: 42,
-            server_start: Some(7),
+            target: WakeTarget::Tmux {
+                pane: "%3".to_owned(),
+                server: 42,
+                server_start: Some(7),
+            },
             unread: unread.to_owned(),
             turns_before: 2,
             line_digest: 0,
@@ -195,6 +233,18 @@ mod tests {
         assert!(!held.stands_for("m-1", "%3", 42), "an earlier unread state");
         assert!(!held.stands_for("m-2", "%4", 42), "another pane");
         assert!(!held.stands_for("m-2", "%3", 43), "another server");
+        let legacy = r#"{"marks":{"KEN-1":{"pane":"%3","server":42,"unread":"m-2","turns_before":2,"line_digest":0,"at":1769700000}}}"#;
+        let legacy: WakeRecord = serde_json::from_str(legacy).unwrap();
+        let mark = legacy.get("KEN-1").unwrap();
+        assert!(mark.stands_for("m-2", "%3", 42));
+        assert_eq!(
+            mark.target,
+            WakeTarget::Tmux {
+                pane: "%3".into(),
+                server: 42,
+                server_start: None
+            }
+        );
         let bytes = serde_json::to_vec(&record).unwrap();
         let read: WakeRecord = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(read, record);

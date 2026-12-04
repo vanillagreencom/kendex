@@ -50,8 +50,9 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    .agents/skills/orch/scripts/orch-runtime state path --fleet
    ```
 
-2. A session opened by hand registers itself from its own pane, so the hooks and the watch know it is the overseer.
-   - The register reads the session's launch identity from the SessionStart row its harness wrote, else from its pane.
+2. A session opened by hand registers itself from its own tmux pane or Herdr terminal, so the hooks and the watch know it is the overseer.
+   - Registration reads the launch identity from the harness's SessionStart row or the running foreground process.
+   - On Herdr, install and configure the guarded entry for the selected core before registering or adopting. See the agent-runtime README's Herdr host setup. The runtime proves the `kendex.launch` label before it publishes the binding.
    - It then reads the account, model, effort and permission words of the running harness process, and records the controller.
    - It creates an absent fleet state first.
    - Add `--account [DIR]` where neither the rows nor the environment name the account, as for a Copilot controller whose pane hides it.
@@ -61,14 +62,18 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    .agents/skills/orch/scripts/orch-runtime register --fleet
    ```
 
-3. Adopt a controller in another pane to record it.
-   - Name the pane and its harness.
-   - Add `--socket`, `--session-id`, `--home`, `--model`, `--effort`, `--cwd` or `--account` where known.
-   - The runtime reads the process identity from the pane.
+3. Adopt a controller in another terminal to record it.
+   - Name its tmux pane or the local Herdr address on the selected core, and its harness.
+   - Add `--socket` for a tmux server. Add `--session-id`, `--home`, `--model`, `--effort`, `--cwd` or `--account` where known.
+   - The runtime proves the foreground process identity. Herdr adoption without `--cwd` reads the foreground process's working directory and refuses if the read is unavailable.
    - `--request [REQUEST_FILE]` replaces the flags with a file written with the harness file tool; that file can also carry `permission`, `extra_args` and `session_rows`.
 
    ```bash
    .agents/skills/agent-runtime/scripts/agent-runtime controller adopt --record [OVERSEE_STATE] --pane [PANE] --harness [HARNESS] --cwd [DIR]
+   ```
+
+   ```bash
+   .agents/skills/agent-runtime/scripts/agent-runtime controller adopt --record [OVERSEE_STATE] --terminal [ADDRESS] --harness [HARNESS]
    ```
 
 4. For the fleet's first controller, save the walk's choice.

@@ -806,6 +806,28 @@ fn env_word(name: &str, value: &str) -> String {
 }
 
 impl LaunchCommand {
+    /// The launch preparation runs as argv inside the host's first-start
+    /// guard. Herdr supplies the local terminal id only after spawning it.
+    /// Keep the same grant, secret-file and brief handling as the tmux line.
+    pub(crate) fn herdr_argv(&self, core_id: &str) -> [String; 3] {
+        let terminal = crate::host::HERDR_TERMINAL_VAR;
+        let core_id = shell_quote(core_id);
+        let mut script = format!(
+            "export {terminal}={core_id}/\"${{HC_TERMINAL_ID:?}}\" && unset CLAUDE_CODE_CHILD_SESSION || exit 1\n"
+        );
+        if let Some(Confinement::Confined { wrapper }) = &self.confinement {
+            script.push_str(&wrapper.herdr_socket_directory_check());
+            script.push_str(&format!(
+                " || {{ herdr_launch_receipt socket-directory-unsafe || exit 1; exit {}; }}\n",
+                crate::host::HERDR_SOCKET_REFUSAL_EXIT
+            ));
+        }
+        let line = self.shell_line_for(Some(terminal));
+        script.push_str("herdr_launch_receipt opened && ");
+        script.push_str(&line);
+        ["/bin/sh".into(), "-c".into(), script]
+    }
+
     /// The one-line shell form a pane runs: `cd DIR && exec env -u ...
     /// NAME=VALUE ... PROGRAM ARGS`, with the brief read from its file at
     /// run time. The shell is replaced, so the pane lives exactly as long
@@ -821,6 +843,10 @@ impl LaunchCommand {
     /// harness through the environment alone; a name it sets is left out of
     /// the `env` words, since `env -u` would clear what the export set.
     pub fn shell_line(&self) -> String {
+        self.shell_line_for(None)
+    }
+
+    fn shell_line_for(&self, terminal_var: Option<&str>) -> String {
         let mut line = String::new();
         line.push_str("cd ");
         line.push_str(&shell_quote(&self.cwd.display().to_string()));
@@ -854,7 +880,9 @@ impl LaunchCommand {
             ));
         }
         let set = |name: &str| {
-            wrapper.is_some_and(|w| w.env.iter().any(|(n, _)| n == name))
+            terminal_var == Some(name)
+                || (terminal_var.is_some() && name == "CLAUDE_CODE_CHILD_SESSION")
+                || wrapper.is_some_and(|w| w.env.iter().any(|(n, _)| n == name))
                 || self.env_files.contains_key(name)
         };
         let env_remove: Vec<&String> = self.env_remove.iter().filter(|n| !set(n)).collect();
@@ -875,7 +903,11 @@ impl LaunchCommand {
         }
         if let Some(wrapper) = wrapper {
             line.push_str(&shell_quote(&wrapper.program));
-            for word in &wrapper.words {
+            for (index, word) in wrapper.words.iter().enumerate() {
+                if terminal_var.is_some() && index + 1 == wrapper.words.len() {
+                    // The mask follows every grant that could expose the directory.
+                    line.push_str(crate::confine::Wrapper::HERDR_SOCKET_MASK);
+                }
                 line.push(' ');
                 line.push_str(&word.shell());
             }

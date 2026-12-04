@@ -84,7 +84,7 @@ Four causes need more:
 
 - **`overseer-absent`, or owner-note's `no-overseer`**:
   - With mailbox alone, offer the [directive install](#install).
-  - With orch, the agent's session must run `orch-runtime register --fleet` in its own tmux pane.
+  - With orch, run `orch-runtime register --fleet` from the session's own tmux pane or Herdr terminal. Herdr requires the core's configured guarded entry.
   - For a hosted session, offer [Control host setup](#control-host-setup) first.
 - **owner-note's `no-reader`**: the recorded overseer is not live. Offer registration, or a fleet launch in the intended checkout.
 - **owner-note's `reader-unjudged`**: report its `cause=`. Do not treat it as a stopped overseer.

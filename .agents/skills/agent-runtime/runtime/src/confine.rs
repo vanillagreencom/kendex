@@ -24,6 +24,9 @@ use crate::harness::Harness;
 /// the tree.
 pub const CONFINED_VAR: &str = "AGENT_RUNTIME_CONFINED";
 
+/// First-start refusal whose receipt can release a Herdr launch reservation.
+pub const HERDR_SOCKET_DIRECTORY_UNSAFE: &str = "hc-socket-directory-unsafe";
+
 /// Whether this process runs inside the wrapper. There [`linux_words`]
 /// hide the user's runtime folder, and with it the user manager's socket:
 /// no `systemctl --user` call answers.
@@ -363,6 +366,49 @@ pub struct Wrapper {
     pub file: PathBuf,
     /// The grants as JSON, the file's one line.
     pub text: String,
+}
+
+impl Wrapper {
+    /// The core sets the effective endpoint at spawn. Resolve and inspect it
+    /// there, where socket overrides and the core's own environment agree.
+    pub(crate) fn herdr_socket_directory_check(&self) -> String {
+        let grants: Grants = serde_json::from_str(&self.text).expect("the wrapper encoded grants");
+        let mut check = String::from(
+            r#"herdr_socket_dir() {
+  case ${HC_TERMINAL_SOCKET-} in /*) ;; *) return 1 ;; esac
+  socket_dir=$(realpath -e -- "${HC_TERMINAL_SOCKET%/*}") &&
+    [ -O "$socket_dir" ] && [ "$(stat -c %a -- "$socket_dir")" = 700 ] &&
+    [ -S "$HC_TERMINAL_SOCKET" ] && [ ! -L "$HC_TERMINAL_SOCKET" ] || return 1
+  for entry in "$socket_dir"/* "$socket_dir"/.[!.]* "$socket_dir"/..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+      [ -S "$entry" ] && [ ! -L "$entry" ] || return 1
+    fi
+  done
+  for source do
+    source=$(realpath -e -- "$source") || return 1
+    case $source/ in "$socket_dir/"*) return 1 ;; esac
+    case $socket_dir/ in "${source%/}/"*) return 1 ;; esac
+  done
+}
+herdr_socket_dir"#,
+        );
+        // A remapped grant can expose another view of the same directory.
+        for mount in grants.seat_mounts {
+            if mount.source != mount.destination {
+                check.push(' ');
+                check.push_str(&crate::launch::shell_quote(
+                    &mount.source.display().to_string(),
+                ));
+            }
+        }
+        check
+    }
+
+    pub(crate) const HERDR_SOCKET_MASK: &str = concat!(
+        " --tmpfs \"$socket_dir\"",
+        " --setenv HC_SOCKET /dev/null/herdr.sock",
+        " --unsetenv HC_TERMINAL_SOCKET",
+    );
 }
 
 /// What a launch that names grants runs under.

@@ -140,6 +140,37 @@ pub fn status(
     })
 }
 
+/// Read the adopted Herdr binding so a hook can compare its native identity
+/// before making a live caller check or attempting a repair.
+pub fn herdr_record(path: &Path) -> Result<Option<(Value, host::HerdrController)>> {
+    let Some(doc) = record::read_document(path)? else {
+        return Ok(None);
+    };
+    let Some(member) = record::field::<Value>(path, &doc, MEMBER)? else {
+        return Ok(None);
+    };
+    if member.get("off").is_some_and(|off| !off.is_null()) {
+        return Ok(None);
+    }
+    let overseer: Overseer =
+        serde_json::from_value(member.clone()).map_err(|source| Error::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(overseer.herdr()?.map(|binding| (member, binding)))
+}
+
+/// Observe the Herdr controller from the record the caller already read.
+pub fn observe_herdr(overseer: &Overseer) -> Result<Option<bool>> {
+    let Some(binding) = overseer.herdr()? else {
+        return Ok(None);
+    };
+    if overseer.extra.get("off").is_some_and(|off| !off.is_null()) {
+        return Ok(Some(false));
+    }
+    binding.live().map(Some)
+}
+
 /// A record value as the shell writers compare it: a string as it is, a
 /// number in decimal, anything else empty.
 fn text(value: &Value) -> String {
@@ -182,6 +213,9 @@ fn caller_start(overseer: &Overseer, caller: &CallerKey) -> Option<u64> {
 /// either way.
 fn live(overseer: &Overseer, settings: &EngineSettings, named: Option<&Path>) -> Result<bool> {
     let unreadable = |cause: &str| Error::refused("controller-unreadable", &[("cause", cause)]);
+    if let Some(live) = observe_herdr(overseer).map_err(|error| unreadable(error.key()))? {
+        return Ok(live);
+    }
     if let Some(identity) = predecessor_identity(overseer) {
         return match process::still_runs(&identity) {
             Reading::Live(_) => Ok(true),
