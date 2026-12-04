@@ -46,6 +46,7 @@ type Failure = { code?: string; message: string };
 interface WorldOpts {
 	enabled?: boolean;
 	record?: PaneTaskRecord["status"] | "no-status" | "no-outbox" | "none" | "throws";
+	collected?: boolean;
 	paneIdle?: boolean;
 	writeFails?: Failure;
 	markFails?: Failure;
@@ -104,6 +105,7 @@ function world(opts: WorldOpts = {}, create = createAgentEndWatchdog): World {
 			if (record === "throws") throw new Error("registry unreadable");
 			if (record === "none") return undefined;
 			const rec: PaneTaskRecord = { agent: AGENT, createdAt: "2026-05-15T00:00:00.000Z", outboxFile, status: record as PaneTaskRecord["status"], task: "Plan.", taskId: TASK };
+			if (opts.collected) rec.completedAt = rec.createdAt;
 			if (record === "no-status") delete (rec as Partial<PaneTaskRecord>).status;
 			if (record === "no-outbox") {
 				rec.status = "running";
@@ -283,7 +285,8 @@ const rows: Array<[string, WorldOpts, Step[], string]> = [
 	["a queued task is active", { record: "queued" }, [check], `fired fired=true pending=false timers=0 probes=r1o1i1 +writes=[${SYNTHETIC}] +marked=[${TASK}] disk=synthetic`],
 	["a blocked task is terminal", { record: "blocked" }, [check], "skip:task-terminal fired=false pending=false timers=0 probes=r1o0i0 +writes=[] +marked=[] disk=absent"],
 	["a failed task is terminal", { record: "failed" }, [check], "skip:task-terminal fired=false pending=false timers=0 probes=r1o0i0 +writes=[] +marked=[] disk=absent"],
-	["a task already needing completion is terminal", { record: "needs_completion" }, [check], "skip:task-terminal fired=false pending=false timers=0 probes=r1o0i0 +writes=[] +marked=[] disk=absent"],
+	["a task marked locally still needs an outbox", { record: "needs_completion" }, [check], `fired fired=true pending=false timers=0 probes=r1o1i1 +writes=[${SYNTHETIC}] +marked=[${TASK}] disk=synthetic`],
+	["a collected recovery needs no second outbox", { record: "needs_completion", collected: true }, [check], "skip:task-terminal fired=false pending=false timers=0 probes=r1o0i0 +writes=[] +marked=[] disk=absent"],
 	["a task of unknown status is active", { record: "unknown" }, [check], `fired fired=true pending=false timers=0 probes=r1o1i1 +writes=[${SYNTHETIC}] +marked=[${TASK}] disk=synthetic`],
 	["a record without an outbox path is written at the computed one", { record: "no-outbox" }, [check], `fired fired=true pending=false timers=0 probes=r1o1i1 +writes=[${SYNTHETIC}] +marked=[${TASK}] disk=absent default=synthetic`],
 	["an outbox already on disk", {}, [realCompletion, check], ["real-completion fired=false pending=false timers=0 probes=r0o0i0 +writes=[] +marked=[] disk=real(real completion)", "skip:outbox-present fired=false pending=false timers=0 probes=r1o1i0 +writes=[] +marked=[] disk=real(real completion)"].join("\n")],
@@ -372,7 +375,7 @@ for (const status of ["stopped", "refused"] as const) test(`settled watchdog exc
 });
 
 test("control: settled watchdog probes a stopped task", async () => {
-	const mutant = await importRuntimeCopy("agent-end-watchdog.ts", '!isTaskActive(record.status)', 'false && !isTaskActive(record.status)') as typeof import("../extensions/subagent/agent-end-watchdog.js");
+	const mutant = await importRuntimeCopy("agent-end-watchdog.ts", 'isTerminalTaskStatus(record.status) || record.completedAt', '(false && isTerminalTaskStatus(record.status)) || record.completedAt') as typeof import("../extensions/subagent/agent-end-watchdog.js");
 	const w = world({ record: "stopped" }, mutant.createAgentEndWatchdog);
 	await w.watchdog.checkNow({ runtimeRoot: w.runtimeRoot, agentName: AGENT, taskId: TASK });
 	assert.throws(() => assert.deepEqual(w.probes, { record: 1, outbox: 0, idle: 0 }), assert.AssertionError);

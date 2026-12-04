@@ -1,4 +1,4 @@
-import { isTaskActive } from "./outcomes.js";
+import { isTerminalTaskStatus } from "./outcomes.js";
 /**
  * Settled-run missing-completion watchdog.
  *
@@ -20,6 +20,7 @@ import { isTaskActive } from "./outcomes.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteFile } from "./file-lock.js";
+import { randomHex } from "./random.js";
 import type { PaneCompletion, PaneTaskRecord } from "./types.js";
 
 export const WATCHDOG_REASON = "turn-ended-without-complete-subagent" as const;
@@ -54,6 +55,7 @@ export interface OnAgentEndArgs {
 	runtimeRoot: string;
 	agentName: string;
 	taskId: string;
+	recoveryOutboxFor?: (outboxFile: string) => string;
 }
 
 export type OnAgentEndOutcome =
@@ -103,7 +105,10 @@ export function createAgentEndWatchdog(deps: AgentEndWatchdogDeps): AgentEndWatc
 		try {
 			const record = await deps.readTaskRecord(runtimeRoot, taskId);
 			if (!record) return { fired: false, skipped: "no-record" };
-			if (!isTaskActive(record.status)) return { fired: false, skipped: "task-terminal" };
+			// A local needs_completion mark is visible before the parent collects an outbox.
+			if (isTerminalTaskStatus(record.status) || record.completedAt || record.completionArchivePath) {
+				return { fired: false, skipped: "task-terminal" };
+			}
 			const outboxFile = record.outboxFile ?? deps.outboxPathFor(runtimeRoot, agentName, taskId);
 			if (await deps.outboxExists(outboxFile)) return { fired: false, skipped: "outbox-present" };
 			const idle = await deps.isPaneIdle(runtimeRoot, agentName);
@@ -111,13 +116,9 @@ export function createAgentEndWatchdog(deps: AgentEndWatchdogDeps): AgentEndWatc
 			if (fired.has(taskId)) return { fired: false, skipped: "already-fired" };
 			const payload = buildSyntheticOutbox(agentName, taskId);
 			try {
-				await deps.writeSyntheticOutbox(outboxFile, payload);
+				await deps.writeSyntheticOutbox(args.recoveryOutboxFor?.(outboxFile) ?? outboxFile, payload);
 			} catch (err) {
-				// EEXIST means a real complete_subagent (or a peer watchdog) raced
-				// us and won — that is the entire point of the O_EXCL writer, so
-				// treat it as healthy outbox-present and stay quiet. Only log
-				// when something genuinely went wrong (permission denied, disk
-				// full, etc.).
+				// Another writer published the outbox before our exclusive link.
 				const code = (err as NodeJS.ErrnoException)?.code;
 				if (code === "EEXIST") return { fired: false, skipped: "outbox-present" };
 				const message = (err as Error)?.message ?? String(err);
@@ -191,27 +192,19 @@ export function watchdogGraceMsFromEnv(env: NodeJS.ProcessEnv = process.env): nu
 }
 
 export async function defaultWriteSyntheticOutbox(outboxFile: string, payload: SyntheticOutboxPayload): Promise<void> {
-	// Atomic create-if-missing so a real complete_subagent racing the watchdog
-	// always wins. O_EXCL guarantees we never overwrite an existing outbox; the
-	// final rename in atomicWriteFile is the linearization point for readers.
+	// Publish only complete JSON and leave any existing outbox untouched.
 	await fs.promises.mkdir(path.dirname(outboxFile), { recursive: true, mode: 0o700 });
+	const tempFile = `${outboxFile}.tmp.${process.pid}.${randomHex(8)}`;
+	const handle = await fs.promises.open(tempFile, "wx", 0o600);
 	try {
-		const handle = await fs.promises.open(outboxFile, "wx", 0o600);
-		await handle.writeFile(`${JSON.stringify(payload, null, "\t")}\n`, { encoding: "utf-8" });
-		await handle.close();
-		return;
-	} catch (err) {
-		const code = (err as NodeJS.ErrnoException)?.code;
-		if (code === "EEXIST") {
-			// Preserve the ErrnoException shape so runCheck can detect the race
-			// via err.code and treat it as healthy outbox-present (no warn-log).
-			const raceErr: NodeJS.ErrnoException = new Error(
-				`outbox already exists at ${outboxFile}; refusing to overwrite`,
-			);
-			raceErr.code = "EEXIST";
-			throw raceErr;
+		try {
+			await handle.writeFile(`${JSON.stringify(payload, null, "\t")}\n`, { encoding: "utf-8" });
+		} finally {
+			await handle.close();
 		}
-		throw err;
+		await fs.promises.link(tempFile, outboxFile);
+	} finally {
+		await fs.promises.rm(tempFile, { force: true }).catch(() => undefined);
 	}
 }
 
@@ -224,11 +217,6 @@ export async function defaultOutboxExists(outboxFile: string): Promise<boolean> 
 	}
 }
 
-/**
- * Build a watchdog wired against real fs + the existing task registry, using
- * the package's atomicWriteFile when an O_EXCL create is not strictly required
- * (the wx open above is the actual race-safe path).
- */
 export function defaultScheduleAfter(delayMs: number, fn: () => void): { cancel: () => void } {
 	const handle = setTimeout(fn, delayMs);
 	return {
@@ -239,7 +227,6 @@ export function defaultScheduleAfter(delayMs: number, fn: () => void): { cancel:
 }
 
 export async function _atomicWriteSyntheticOutboxFallback(outboxFile: string, payload: SyntheticOutboxPayload): Promise<void> {
-	// Exposed for tests that need a non-O_EXCL write. Production code should use
-	// defaultWriteSyntheticOutbox so a racing complete_subagent always wins.
+	// Tests that need to replace a file can use this writer. Production recovery publishes exclusively.
 	await atomicWriteFile(outboxFile, `${JSON.stringify(payload, null, "\t")}\n`);
 }

@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 3.5.3
+
+- When a pane agent finishes a turn without filing a completion, Pi wakes the parent with `needs_completion`. The child can still file its result for the same task.
+
 ### 3.5.2
 
 - Pi pane agents inherit their lane's `ORCH_STATE_DIR`. Agents in linked worktrees can write hand-over receipts to the lane's workflow state without passing `--state-dir`.
