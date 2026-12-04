@@ -3103,6 +3103,61 @@ fn hosted_lane(item: &str) -> Value {
     })
 }
 
+/// The stopped record a provider close with `keep-sandbox` leaves.
+fn kept_sandbox(item: &str) -> Value {
+    let mut lane = hosted_lane(item);
+    lane["status"] = json!("stopped");
+    lane["sandbox"] = json!("standing");
+    lane
+}
+
+#[test]
+fn a_fresh_launch_reads_kept_sandbox_power_once_per_provider() {
+    let mut fleet = Fleet::hosted(2);
+    fleet.write_lanes(vec![kept_sandbox("KEN-1"), kept_sandbox("KEN-2")]);
+    fleet.answer(
+        "LIST",
+        "o/r/KEN-1\tstopped\t1h\tlane-one\no/r/KEN-2\tstarted\t1h\tlane-two",
+    );
+
+    let answer = reply(&fleet.op(&launch("KEN-3", fleet.state_dir())));
+    let admission = &answer["result"]["persisted"]["report"]["admission"];
+    assert_eq!(
+        admission,
+        &json!({
+            "cap": 2,
+            "occupancy": 1,
+            "charges": [{"source": "lane", "item": "KEN-2", "reason": "sandbox"}]
+        }),
+        "{answer}"
+    );
+    assert_eq!(fleet.provider_calls(), ["list"]);
+}
+
+#[test]
+fn a_launch_joining_a_running_lane_skips_the_provider_capacity_read() {
+    let mut fleet = Fleet::hosted(2);
+    let harness = Owned::sleep();
+    let checkout = fleet.state_dir().join("checkout");
+    git_checkout(&checkout);
+    let mut holder = record("KEN-2", "running", Some(&harness), &checkout);
+    holder["pending_pr"] = Value::Null;
+    holder["touched"] = json!(["src/shared.sh"]);
+    fleet.write_lanes(vec![kept_sandbox("KEN-1"), holder]);
+    fleet.answer("LIST", "o/r/KEN-1\tstarted\t1h\tlane-one");
+    let brief = fleet.state_dir().join("brief.md");
+    std::fs::write(&brief, "Change `src/shared.sh`.\n").unwrap();
+    let mut request = launch("KEN-3", &checkout);
+    request["brief_file"] = json!(brief);
+
+    let answer = reply(&fleet.op(&request));
+    let report = &answer["result"]["report"];
+    assert_eq!(report["op"], "joined", "{answer}");
+    assert_eq!(report["holder"], "KEN-2", "{answer}");
+    let calls = fleet.provider_calls();
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
 /// The provider calls a close of a running KEN-1 no pane carries makes on
 /// its item's terminal verdict, the provider's close last.
 const RUNNING_CLOSE: [&str; 3] = [
