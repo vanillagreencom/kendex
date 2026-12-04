@@ -53,19 +53,23 @@ A directed change's run comes back as the item [directed-change.md § Escape](di
 - On surfaces 2 and 3, judge the same rule yourself.
 - The touched set starts with the item's Location paths, the paths the brief names, the change-scope paths in the requested range and the paths the request adds.
 - A first writing launch can also admit `X_tests.rs` and `X_tests/` beside an admitted Rust module `X.rs`, including companions that do not exist yet. A module name ending in `_tests` generates no further companions.
-- The launch admits each companion that fits the selected tier and lies outside the request's append-only scope and any hold by an unowned open pull request or a lane the launch does not join. A joined item uses its carrier's recorded tier and can share companions with other items on that carrier.
-- A path the request's `in_scope` names as an append-only addition holds nothing.
+- The launch admits each companion that fits the selected tier and lies outside the request's `in_scope` paths and any hold by an unowned open pull request or a lane the launch does not join. A joined item uses its carrier's recorded tier and can share companions with other items on that carrier.
+- Admit a path through the ordinary touched-path inputs. The request may also name it in `in_scope` to omit it from the overlap refusal.
+- After the transport resolves the commit for delivery, `record-push` reads the pushed tips of live co-holders in the same repository. The publishing checkout trial-merges the tips in that snapshot that change a shared `in_scope` path. `push-shared-conflict` names the conflicting path and co-holder. `push-shared-evidence-unread` holds the send when a required read or trial fails.
+- A send with shared-path scope also needs each effective push destination to match the repository that supplied the pushed tips.
+- For a hosted publisher, the watch's mail duty reads scope and holds from the fleet record. The duty resolves hosted branches through their provider and reads pushed tips from GitHub. The publishing checkout runs the trial.
 - A `read_only` launch touches nothing, and its lane holds nothing ([lane-directive.md § A read-only launch](lane-directive.md#a-read-only-launch)).
 - The launch judges a holder by its lane's liveness:
 
 | The holder's lane | The launch |
 |---|---|
-| Local, running or preparing, before its review | A shared path alone refuses `launch-overlap` naming the `file` and the `holder`. |
-| Running or preparing, in its review | Refuses `launch-overlap` naming the `file` and the `holder` |
+| Local, running or preparing, before its review | A shared path alone refuses `launch-overlap`. |
+| Running or preparing, in its review | Refuses `launch-overlap`. |
 | Stopped, parked or gone | Proceeds and records nothing |
 | Unreadable | Refuses `holder-unreadable` |
 
 - A joined launch's reply's `.result.report` reads `op` `joined` with the `holder`. Send nothing after it.
+- A `launch-overlap` refusal puts every shared path and its holder in the `overlaps` entry of `refusal.fields`. Decode its string value as a JSON array of objects with `file` and `holder` keys. The `file` and `holder` entries still name the first pair.
 - [Lane directive § A joined launch](lane-directive.md#a-joined-launch) gives the carrier eligibility rules for a blocker-backed join. [Lane directive § Before anything is written](lane-directive.md#before-anything-is-written) gives the retry conditions for a hosted holder.
 - Before retrying a standalone launch, check that the launch blockers have cleared and that any active path holds permit the launch.
 - Under `ORCH_DELIVERY=push-base`, a first launch passes a holder in its review.

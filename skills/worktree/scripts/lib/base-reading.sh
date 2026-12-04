@@ -69,13 +69,27 @@ base_policy_read() { # WT BRANCH
 #   clean      MERGE_TRIAL_TREE names the tree the merge wrote
 #   conflicts  the merge conflicts
 #   failed     the trial could not run
-# GIT... is the git command the trial runs as, such as `git -C WT`. Both
-# base_reading and the worktree script's origin-branch release ask here.
-merge_trial() { # OURS THEIRS GIT...
+# GIT... is the git command the trial runs as, such as `git -C WT`.
+# With --paths, stream Git's NUL-delimited output instead of setting
+# MERGE_TRIAL_TREE. The caller still checks MERGE_TRIAL before reading it.
+# https://git-scm.com/docs/git-merge-tree/2.41.0#_output
+merge_trial() { # OURS THEIRS [--paths] GIT...
   local ours="$1" theirs="$2" out="" rc=0
   shift 2
   MERGE_TRIAL_TREE=""
-  out="$("$@" merge-tree --write-tree "$ours" "$theirs" 2>/dev/null)" || rc=$?
+  local -a options=(--write-tree)
+  local paths=false
+  if [[ "$1" == --paths ]]; then
+    paths=true
+    options+=(-z --name-only)
+    shift
+  fi
+  set -- "$@" merge-tree "${options[@]}" "$ours" "$theirs"
+  if [[ "$paths" == true ]]; then
+    "$@" || rc=$?
+  else
+    out="$("$@" 2>/dev/null)" || rc=$?
+  fi
   case "$rc" in
     0) MERGE_TRIAL=clean; MERGE_TRIAL_TREE="${out%%$'\n'*}" ;;
     1) MERGE_TRIAL=conflicts ;;

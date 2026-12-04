@@ -6,7 +6,7 @@
 //! and every holder of a shared path judged by its lane's liveness through
 //! the occupancy identity reads, never by its status word.
 //! A first writing launch also admits Rust test companions that fit its
-//! tier and overlap neither another lane's hold nor append-only scope.
+//! tier and overlap neither another lane's hold nor a path in scope.
 //! A joined item takes its carrier's tier and can share its companions.
 //! A stopped or parked lane that yields can record additions before its
 //! relaunch, whose holder check then uses the updated set.
@@ -1421,7 +1421,7 @@ fn rust_test_companions(paths: &[String], scope: &[String]) -> Vec<String> {
             !paths.iter().any(|path| covers(path, test))
                 && !scope
                     .iter()
-                    .any(|append_only| meets(append_only, &LanePaths::canonical(test)))
+                    .any(|entry| meets(entry, &LanePaths::canonical(test)))
         })
         .collect()
 }
@@ -1490,7 +1490,7 @@ fn holding(lane: &Lane, intents: &[Intent], env: &Env, host: &Host) -> Holding {
     clippy::disallowed_methods,
     reason = "the admission's one read of a holder's item state, for the branch its obligation names; nothing is written"
 )]
-fn holder_branch(fleet: &Path, holder: &str) -> Result<Option<String>> {
+pub(crate) fn holder_branch(fleet: &Path, holder: &str) -> Result<Option<String>> {
     let dir = fleet.parent().unwrap_or(Path::new(""));
     let Some(snapshot) = state::load(&state::item_path(dir, holder))? else {
         return Ok(None);
@@ -1508,6 +1508,152 @@ fn holder_branch(fleet: &Path, holder: &str) -> Result<Option<String>> {
 /// neither its own change nor a joined one's.
 fn holds(lane: &Lane, repo: Option<&str>) -> bool {
     lane.status != LaneStatus::Done && !lane.read_only && same_repo(lane, repo)
+}
+
+/// Admission evidence that can travel to a hosted publisher without Git objects.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SharedPublicationEvidence {
+    pub(crate) scope: Vec<String>,
+    pub(crate) paths: Option<NarrowedPaths>,
+    pub(crate) holders: Vec<SharedPublicationHolder>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SharedPublicationHolder {
+    pub(crate) item: String,
+    #[serde(rename = "ref")]
+    pub(crate) reference: String,
+    pub(crate) head: String,
+    pub(crate) paths: NarrowedPaths,
+}
+
+impl SharedPublicationEvidence {
+    /// Decide on the path inside Git's conflict record, retaining the physical
+    /// spelling in the refusal and using admission's identity for coverage.
+    pub(crate) fn includes(&self, holder: &SharedPublicationHolder, file: &str) -> bool {
+        let file = LanePaths::canonical(file);
+        let holds = |paths: &NarrowedPaths| {
+            PathSet {
+                include: &paths.include,
+                exclude: &paths.exclude,
+                unresolved: &[],
+            }
+            .covers(&file)
+        };
+        !covers(UNCOUNTED_PREFIX, &file)
+            && self.scope.iter().any(|scope| covers(scope, &file))
+            && self.paths.as_ref().is_some_and(holds)
+            && holds(&holder.paths)
+    }
+}
+
+fn publication_path_set(lane: &Lane) -> Option<NarrowedPaths> {
+    Some(NarrowedPaths {
+        include: lane.touched_paths()?.to_vec(),
+        exclude: lane.touched_excluded().unwrap_or_default().to_vec(),
+    })
+}
+
+/// Read the publisher's present scope and every live lane holding it. The
+/// caller obtains pushed tips from the repository, never from worktree HEAD.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "publication uses the current fleet snapshot and admission's local liveness reader"
+)]
+pub(crate) fn shared_publication_evidence(
+    fleet: &Path,
+    item: &str,
+    env: &Env,
+    verify_publisher: impl FnOnce(&Lane, bool) -> Result<()>,
+    mut read_tip: impl FnMut(&Lane, &str) -> std::result::Result<Option<(String, String)>, String>,
+) -> Result<Option<SharedPublicationEvidence>> {
+    let Some(snapshot) = state::load(fleet)? else {
+        return Ok(None);
+    };
+    let lanes = lanes(fleet, &snapshot.doc)?;
+    let Some(publisher) = lanes.iter().find(|lane| lane.item == item) else {
+        return Ok(None);
+    };
+    let scope = publisher.in_scope.as_deref().unwrap_or_default();
+    verify_publisher(publisher, !scope.is_empty())?;
+    if scope.is_empty() {
+        return Ok(Some(SharedPublicationEvidence::default()));
+    }
+    let unread = |holder: &str, cause: &str| {
+        Error::from(agent_runtime::Error::refused(
+            "push-shared-evidence-unread",
+            &[("item", item), ("holder", holder), ("cause", cause)],
+        ))
+    };
+    let paths =
+        publication_path_set(publisher).ok_or_else(|| unread(item, "touched-unrecorded"))?;
+    let publisher_holds = PathSet::overlap(publisher);
+    if unresolved_publication_overlap(scope, publisher_holds, publisher) {
+        return Err(unread(item, "unresolved-scoped-hold"));
+    }
+    let scope = shared(PathSet::included(scope), publisher_holds, &[], None);
+    if scope.is_empty() {
+        return Ok(Some(SharedPublicationEvidence::default()));
+    }
+    let intents = intents(fleet, &snapshot.doc)?;
+    let host = Host::kernel();
+    let mut holders = Vec::new();
+    for lane in lanes
+        .iter()
+        .filter(|lane| lane.item != item && holds(lane, publisher.repo.as_deref()))
+    {
+        let live = holding(lane, &intents, env, &host);
+        if matches!(live, Holding::Yields) {
+            continue;
+        }
+        let held =
+            publication_path_set(lane).ok_or_else(|| unread(&lane.item, "touched-unrecorded"))?;
+        if !publication_overlap(&scope, publisher_holds, PathSet::overlap(lane)) {
+            continue;
+        }
+        if let Holding::Unknown(cause) = live {
+            return Err(unread(&lane.item, &cause));
+        }
+        let branch =
+            holder_branch(fleet, &lane.item)?.unwrap_or_else(|| lane.item.to_ascii_lowercase());
+        let reference = format!("refs/heads/{branch}");
+        if let Some((reference, head)) =
+            read_tip(lane, &reference).map_err(|cause| unread(&lane.item, &cause))?
+        {
+            if unresolved_publication_overlap(&scope, publisher_holds, lane) {
+                return Err(unread(&lane.item, "unresolved-scoped-hold"));
+            }
+            holders.push(SharedPublicationHolder {
+                item: lane.item.clone(),
+                reference,
+                head,
+                paths: held,
+            });
+        }
+    }
+    Ok(Some(SharedPublicationEvidence {
+        scope,
+        paths: Some(paths),
+        holders,
+    }))
+}
+
+fn publication_overlap(scope: &[String], publisher: PathSet<'_>, holder: PathSet<'_>) -> bool {
+    // Each candidate keeps both original sets for exclusions and narrower
+    // re-admissions when a scope entry names a descendant of their overlap.
+    shared(publisher, holder, &[], None)
+        .iter()
+        .any(|candidate| {
+            scope.iter().any(|scope| {
+                shared_name(candidate, scope).is_some_and(|path| {
+                    !covers(UNCOUNTED_PREFIX, path) && publisher.covers(path) && holder.covers(path)
+                })
+            })
+        })
+}
+
+fn unresolved_publication_overlap(scope: &[String], publisher: PathSet<'_>, lane: &Lane) -> bool {
+    publication_overlap(scope, publisher, PathSet::included(lane.unresolved_paths()))
 }
 
 /// The one lane that [`holds`] and carries every launch blocker, as its
@@ -2135,6 +2281,7 @@ pub(super) fn judge(
             read,
             cause,
         };
+    let mut overlaps = Vec::new();
     let mut live_narrowed_holders = BTreeSet::new();
     for (index, lane) in lanes.iter().enumerate().filter(|_| !touched.is_empty()) {
         if lane.item == a.item || !holds(lane, a.repo) {
@@ -2214,11 +2361,7 @@ pub(super) fn judge(
             omit_held_companions(&mut companions, held, None);
             continue;
         }
-        return Err(Error::LaunchOverlap {
-            item: a.item.to_owned(),
-            file: file.clone(),
-            holder: lane.item.clone(),
-        });
+        overlaps.extend(paths.into_iter().map(|file| (file, lane.item.clone())));
     }
     let check_unowned = a.checkout().is_some() && !touched.is_empty();
     let check_narrowed = !touched.is_empty()
@@ -2376,19 +2519,23 @@ pub(super) fn judge(
                     })?;
                     let held = PathSet::included(&files);
                     omit_held_companions(&mut companions, held, covered);
-                    if let Some(file) = shared(candidate, held, &in_scope, covered)
-                        .into_iter()
-                        .next()
-                    {
-                        return Err(Error::LaunchOverlap {
-                            item: a.item.to_owned(),
-                            file,
-                            holder: format!("#{}", pull.number),
-                        });
-                    }
+                    let holder = format!("#{}", pull.number);
+                    overlaps.extend(
+                        shared(candidate, held, &in_scope, covered)
+                            .into_iter()
+                            .map(|file| (file, holder.clone())),
+                    );
                 }
             }
         }
+    }
+    if let Some((file, holder)) = overlaps.first() {
+        return Err(Error::LaunchOverlap {
+            item: a.item.to_owned(),
+            file: file.clone(),
+            holder: holder.clone(),
+            overlaps,
+        });
     }
     if let (Some(join), Some(checkout)) = (&join, a.checkout()) {
         join_checkout(path, a.item, checkout, &lanes[join.holder], intents)?;
@@ -3515,19 +3662,8 @@ fn hosted_publication_ref(
         crate::watch::github::handle(gh).adding_env(vec![("GH_HOST".into(), "github.com".into())]);
     let branch = crate::verify::segment(branch);
     for destination in destinations {
-        let repo = [
-            "https://github.com/",
-            "git@github.com:",
-            "ssh://git@github.com/",
-            "ssh://git@ssh.github.com:443/",
-        ]
-        .iter()
-        .find_map(|prefix| destination.strip_prefix(prefix))
-        .ok_or_else(|| "unsupported hosted push destination".to_owned())?;
-        let repo = repo.strip_suffix('/').unwrap_or(repo);
-        let repo = repo.strip_suffix(".git").unwrap_or(repo);
-        crate::verify::validate_repo(repo)
-            .map_err(|_| "invalid hosted push destination".to_owned())?;
+        let repo = public_push_repo(destination)
+            .ok_or_else(|| "unsupported hosted push destination".to_owned())?;
         let path = format!("repos/{repo}/git/ref/heads/{branch}");
         let remote: GitReference = gh
             .object("publication-ref", &path)
@@ -3543,6 +3679,21 @@ fn hosted_publication_ref(
         }
     }
     Ok(true)
+}
+
+/// The public GitHub repository identified by an effective Git push URL.
+pub(super) fn public_push_repo(destination: &str) -> Option<&str> {
+    let repo = [
+        "https://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "ssh://git@ssh.github.com:443/",
+    ]
+    .iter()
+    .find_map(|prefix| destination.strip_prefix(prefix))?;
+    let repo = repo.strip_suffix('/').unwrap_or(repo);
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    crate::verify::validate_repo(repo).is_ok().then_some(repo)
 }
 
 fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<PublishedPaths>> {
@@ -6395,6 +6546,116 @@ mod tests {
             &planted.host(&planted.still_runs()),
         );
         assert!(judged.is_ok(), "a done lane holds nothing: {judged:?}");
+    }
+
+    #[test]
+    fn admit_refusal_lists_every_shared_file_and_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let lanes = [
+            holder("KEN-A", "running", 11, Some(vec!["src/a.rs", "src/b.rs"])),
+            holder("KEN-B", "running", 12, Some(vec!["src/c.rs"])),
+        ];
+        let mut doc = object(&path);
+        record::set(&mut doc, "lanes", json!(lanes));
+        let host = Host {
+            still_runs: &|id| Reading::Live(id.clone()),
+            ..Host::kernel()
+        };
+        let request = serde_json::from_value(json!({
+            "item": "KEN-C", "paths": ["src/c.rs", "src/a.rs", "src/b.rs"],
+        }))
+        .unwrap();
+        let err = admit_paths(&path, &mut doc, &request, &env(), &host).unwrap_err();
+        assert_eq!(err.key(), "launch-overlap");
+        let fields: BTreeMap<_, _> = err.fields().into_iter().collect();
+        assert_eq!(fields["file"], "src/a.rs");
+        assert_eq!(fields["holder"], "KEN-A");
+        let overlaps: Value = serde_json::from_str(&fields["overlaps"]).unwrap();
+        assert_eq!(
+            overlaps,
+            json!([
+                {"file": "src/a.rs", "holder": "KEN-A"},
+                {"file": "src/b.rs", "holder": "KEN-A"},
+                {"file": "src/c.rs", "holder": "KEN-B"},
+            ])
+        );
+    }
+
+    #[test]
+    fn shared_publication_holds_a_pushed_unresolved_legacy_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mut world = object(&path);
+        record::set(
+            &mut world,
+            "lanes",
+            json!([
+                {"item":"KEN-1", "status":"running", "touched":["src/b.sh"], "in_scope":["src/b.sh"]},
+                {"item":"KEN-2", "status":"running", "host":"fixture-provider", "touched":["src/{a,b}.sh"]},
+            ]),
+        );
+        std::fs::write(&path, serde_json::to_vec(&world).unwrap()).unwrap();
+        let read = |pushed: bool| {
+            shared_publication_evidence(
+                &path,
+                "KEN-1",
+                &env(),
+                |_, _| Ok(()),
+                |lane, reference| {
+                    assert_eq!(lane.item, "KEN-2");
+                    Ok(pushed.then(|| (reference.to_owned(), "a".repeat(40))))
+                },
+            )
+        };
+        assert!(read(false).unwrap().unwrap().holders.is_empty());
+        let refused = read(true).unwrap_err();
+        assert_eq!(refused.key(), "push-shared-evidence-unread");
+        assert!(
+            refused
+                .fields()
+                .contains(&("holder".into(), "KEN-2".into()))
+        );
+        assert!(
+            refused
+                .fields()
+                .contains(&("cause".into(), "unresolved-scoped-hold".into()))
+        );
+    }
+
+    #[test]
+    fn shared_publication_reads_tips_only_for_effective_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mut world = object(&path);
+        record::set(
+            &mut world,
+            "lanes",
+            json!([
+                {"item":"KEN-1", "status":"running", "touched":["src/", "src/reopened/keep.rs"],
+                 "touched_excluded":["src/future.rs", "src/reopened/"], "in_scope":["src/"]},
+                {"item":"KEN-2", "status":"running", "host":"fixture-provider", "touched":["src/future.rs"]},
+                {"item":"KEN-3", "status":"running", "host":"fixture-provider", "touched":["src/reopened/"]},
+            ]),
+        );
+        std::fs::write(&path, serde_json::to_vec(&world).unwrap()).unwrap();
+        let evidence = shared_publication_evidence(
+            &path,
+            "KEN-1",
+            &env(),
+            |_, _| Ok(()),
+            |lane, reference| {
+                assert_eq!(lane.item, "KEN-3", "the released file needs no tip read");
+                Ok(Some((reference.to_owned(), "a".repeat(40))))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let [holder] = evidence.holders.as_slice() else {
+            panic!("missing re-admitted path holder");
+        };
+        assert!(evidence.includes(holder, "src/reopened/keep.rs"));
+        assert!(!evidence.includes(holder, "src/reopened/other.rs"));
     }
 
     /// A relaunch meets a running local holder of one of its record's exact

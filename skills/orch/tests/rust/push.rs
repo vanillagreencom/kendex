@@ -307,6 +307,9 @@ impl Repo {
             "land-and-kill" => format!("'{real}' \"$@\" || exit $?; {kill}"),
             "land-and-fail" => format!("'{real}' \"$@\" || exit $?; exit 128"),
             "read-fail" | "hold-status-fail" => "exit 128".to_owned(),
+            "trial-fail" => {
+                "printf 'fatal: refusing to merge unrelated histories\n' >&2; exit 128".to_owned()
+            }
             _ => unreachable!(),
         };
         let unread = if matches!(behaviour, "land-and-fail" | "read-fail") {
@@ -317,6 +320,7 @@ impl Repo {
         let operation = match behaviour {
             "kill-preparing" => "fetch",
             "hold-status-fail" => "--no-optional-locks",
+            "trial-fail" => "merge-tree",
             _ => "push",
         };
         write_executable(
@@ -358,6 +362,273 @@ fn exit(out: &Output) -> Option<i32> {
 
 mod push {
     use super::*;
+
+    #[test]
+    fn shared_publication_uses_pushed_tips_and_holds_only_conflicting_scoped_paths() {
+        use agent_runtime::{process, reading::Reading, record};
+
+        let Reading::Live(identity) = process::identity(std::process::id()) else {
+            panic!("fixture process identity unreadable");
+        };
+        let shared_file = "shared.rs";
+        let base = "fn first() { old_first(); }\n\n// between\n\nfn second() { old_second(); }\n";
+        for (same_lines, noise_conflict) in [(true, true), (false, true), (false, false)] {
+            let repo = Repo::new("KEN-1", "");
+            repo.link_agents();
+            commit(&repo.main, "noise", "base\n", "base noise");
+            let base_oid = commit(&repo.main, shared_file, base, "base shared file");
+            git(&repo.main, &["push", "-q", "origin", "main"]);
+            git(&repo.wt, &["rebase", "main"]);
+            let created = program(worktree_cli())
+                .args(["create", "KEN-2"])
+                .env("PATH", tool_path(&[&repo.root.join("bin")]))
+                .current_dir(&repo.main)
+                .output()
+                .unwrap();
+            assert!(created.status.success(), "{}", stderr(&created));
+            let peer = PathBuf::from(
+                String::from_utf8(created.stdout)
+                    .unwrap()
+                    .lines()
+                    .last()
+                    .unwrap(),
+            );
+            repo.record(json!({}));
+            fs::write(
+                repo.record_path("KEN-2"),
+                json!({"issue_id": "KEN-2", "worktree": peer, "branch": "ken-2"}).to_string(),
+            )
+            .unwrap();
+            let lane = |item: &str, worktree: &Path| {
+                json!({
+                    "item": item, "status": "running", "mail_root": worktree,
+                    "launch": {"pane": "%1", "server": 1, "pid": identity.pid, "start": identity.start},
+                    "touched": [shared_file, "noise"], "in_scope": [shared_file],
+                })
+            };
+            fs::write(
+                record::fleet_path(&repo.state),
+                json!({"lanes": [lane("KEN-1", &repo.wt), lane("KEN-2", &peer)]}).to_string(),
+            )
+            .unwrap();
+
+            if noise_conflict {
+                commit(&peer, "noise", "first publication\n", "peer noise");
+            }
+            let peer_head = commit(
+                &peer,
+                shared_file,
+                &base.replace("old_first", "peer_first"),
+                "peer first function",
+            );
+            if noise_conflict {
+                commit(&repo.wt, "noise", "second publication\n", "publisher noise");
+            }
+            let own = if same_lines {
+                base.replace("old_first", "own_first")
+            } else {
+                base.replace("old_second", "own_second")
+            };
+            let own_head = commit(&repo.wt, shared_file, &own, "publisher function");
+            if same_lines {
+                let alternate = repo.root.join("alternate.git");
+                let destination = alternate.to_str().unwrap();
+                git(&repo.root, &["init", "-q", "--bare", destination]);
+                git(&alternate, &["config", "gc.auto", "0"]);
+                git(&alternate, &["config", "maintenance.auto", "false"]);
+                git(&peer, &["push", "-q", destination, "HEAD:refs/heads/ken-2"]);
+                git(
+                    &repo.wt,
+                    &["remote", "set-url", "--push", "origin", destination],
+                );
+                let refused = repo.push("branch");
+                assert_eq!(exit(&refused), Some(1), "{}", stderr(&refused));
+                assert!(
+                    result(&refused)["push"]["stderr"]
+                        .as_str()
+                        .unwrap()
+                        .lines()
+                        .any(|line| line.starts_with("push-shared-evidence-unread:")
+                            && line.contains("cause=\"push-destination-unbound\""))
+                );
+                assert!(git(&alternate, &["for-each-ref", "refs/heads/ken-1"]).is_empty());
+                git(&repo.wt, &["config", "--unset", "remote.origin.pushurl"]);
+            }
+            let first = repo.op_env(
+                "KEN-2",
+                &json!({"op": "record-push", "mode": "branch", "worktree": peer}),
+                &[],
+            );
+            assert!(first.status.success(), "{}", stderr(&first));
+            assert_eq!(repo.remote("ken-2"), peer_head);
+            // A stale tracking ref must not hide the pushed co-holder tip.
+            git(
+                &repo.wt,
+                &["update-ref", "refs/remotes/origin/ken-2", &base_oid],
+            );
+
+            if !same_lines && noise_conflict {
+                let refused = repo.op_env(
+                    "KEN-1",
+                    &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+                    &[("PATH", &repo.planted_git("trial-fail"))],
+                );
+                assert_eq!(exit(&refused), Some(1));
+                assert!(
+                    result(&refused)["push"]["stderr"]
+                        .as_str()
+                        .unwrap()
+                        .lines()
+                        .any(|line| line.starts_with("push-shared-evidence-unread:")
+                            && line.contains("cause=\"shared-trial-failed: unrelated-histories"))
+                );
+                assert!(repo.remote("ken-1").is_empty());
+            }
+
+            let second = repo.push("branch");
+            let result = result(&second);
+            if same_lines {
+                assert_eq!(exit(&second), Some(1), "{result}");
+                assert_eq!(result["attempt"]["outcome"], "not-landed");
+                let diagnostic = result["push"]["stderr"].as_str().unwrap();
+                assert!(
+                    diagnostic
+                        .lines()
+                        .any(|line| line.starts_with("push-shared-conflict:")
+                            && line.contains("file=\"shared.rs\"")
+                            && line.contains("holder=\"KEN-2\"")),
+                    "{result}"
+                );
+                assert!(repo.remote("ken-1").is_empty());
+            } else {
+                assert_eq!(exit(&second), Some(0), "{result}");
+                assert_eq!(repo.remote("ken-1"), own_head);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hosted_publish_fetches_the_bound_peer_and_holds_its_conflict() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        repo.record(json!({}));
+        let shared = "shared.rs";
+        commit(&repo.main, shared, "fn first() { old(); }\n", "shared base");
+        git(&repo.main, &["push", "-q", "origin", "main"]);
+        git(&repo.wt, &["rebase", "main"]);
+        let origin = repo.root.join("origin.git");
+        let peer = repo.root.join("peer");
+        git(
+            &repo.root,
+            &[
+                "clone",
+                "-q",
+                "--branch",
+                "main",
+                origin.to_str().unwrap(),
+                peer.to_str().unwrap(),
+            ],
+        );
+        git(&peer, &["config", "gc.auto", "0"]);
+        git(&peer, &["config", "maintenance.auto", "false"]);
+        let peer_oid = commit(
+            &peer,
+            shared,
+            "fn first() { peer(); }\n",
+            "pushed peer line",
+        );
+        git(&peer, &["push", "-q", "origin", "HEAD:refs/heads/ken-2"]);
+        let own = commit(
+            &repo.wt,
+            shared,
+            "fn first() { own(); }\n",
+            "publisher line",
+        );
+        let has_peer = || {
+            program("git")
+                .current_dir(&repo.wt)
+                .args(["cat-file", "-e", &peer_oid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!has_peer());
+
+        let marker = repo.main.join(".git/lane-launch/ken-1.json");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(marker, json!({"runtime": support::binary()}).to_string()).unwrap();
+        let url = "https://github.com/o/r.git";
+        git(&repo.main, &["remote", "set-url", "origin", url]);
+        // Plant only the transport. Git's repository identity and branch
+        // reads run against the real checkout configuration.
+        let native_git = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(native_git.status.success());
+        let native_git = agent_runtime::host::stdout_text(&native_git);
+        let bin = repo.root.join("bin");
+        write_executable(
+            &bin.join("git"),
+            format!(
+                r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    fetch|ls-remote|push) exec '{native_git}' -c 'url.{origin}.insteadOf={url}' "$@" ;;
+    get-url) break ;;
+  esac
+done
+exec '{native_git}' "$@"
+"#,
+                origin = origin.display()
+            ),
+        );
+        let fixture = bin.join("publication-mail");
+        write_executable(
+            &fixture,
+            format!(
+                r#"#!/bin/sh
+root=${{0%/*}}
+case "$1" in
+  ask) cat "$5" > "$root/ask.json" || exit 1; printf 'id=hosted-ask\n' ;;
+  inbox)
+    test "$6" = --peek || exit 2
+    printf 'count=1 first=reply\n'
+    jq -c --arg head '{peer_oid}' '. + {{scope:["shared.rs"], paths:{{include:["shared.rs"],exclude:[]}},
+      holders:[{{item:"KEN-2",ref:"refs/heads/ken-2",head:$head,paths:{{include:["shared.rs"],exclude:[]}}}}]}}
+      | {{id:"reply",kind:"answer",re:"hosted-ask",text:tostring}}' "$root/ask.json" ;;
+  *) exit 2 ;;
+esac
+"#
+            ),
+        );
+        let refused = repo.op_env(
+            "KEN-1",
+            &json!({"op":"record-push","mode":"branch","worktree":repo.wt}),
+            &[("LANE_MAIL_CLI", fixture.to_str().unwrap())],
+        );
+        let answer = result(&refused);
+        assert_eq!(exit(&refused), Some(1), "{answer}");
+        assert!(
+            answer["push"]["stderr"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| {
+                    line.starts_with("push-shared-conflict:")
+                        && line.contains("file=\"shared.rs\"")
+                        && line.contains("holder=\"KEN-2\"")
+                }),
+            "{answer}"
+        );
+        let ask: Value = serde_json::from_slice(&fs::read(bin.join("ask.json")).unwrap()).unwrap();
+        assert_eq!(ask["head"], own);
+        assert_eq!(ask["repo"], "o/r");
+        assert_eq!(ask["ref"], "refs/heads/ken-1");
+        assert!(has_peer());
+        assert!(git(&origin, &["for-each-ref", "refs/heads/ken-1"]).is_empty());
+    }
 
     fn marked_round(repo: &Repo, base: &str) -> String {
         result(&repo.op(json!({
