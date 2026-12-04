@@ -3,12 +3,14 @@
 
 import argparse
 import base64
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import stat
@@ -40,6 +42,7 @@ RUNTIME_REFUSALS = {
     "confinement-unavailable", "exec-failed", "group-live", "group-shared", "group-unmade",
     "group-unread", "io-failed", "json-invalid", "process-failed", "record-shape",
     "worker-checkout-path", "worker-image-path", "worker-record-path", "worker-status-pipe", "worker-view-arguments",
+    "worker-network-unavailable",
 }
 TASK_START_REFUSALS = RUNTIME_REFUSALS | {"task-start-failed", "checkout-missing", "checkout-untrusted", "record-untrusted"}
 
@@ -152,6 +155,523 @@ def status_frame(pipe):
         if isinstance(frame, dict):
             return frame
     return {}
+
+
+NETWORK_ROOT = Path("/run/kendex-worker-network")
+NETWORK_TIMEOUT = 25
+NETWORK_RELEASE = b"worker-network-release-v1\n"
+FLEET_VERDICTS = ("systemd_independent", "forbidden_paths", "encrypted_dns", "github_tls", "model_tls")
+VIEW_VERDICTS = ("mounts", "sockets", "descriptors", "environment")
+NET_NS = 0x40000000
+USER_NS = 0x10000000
+
+
+def network_refusal(cause):
+    return Refusal("worker-network-unavailable", cause)
+
+
+def protected_network_path(path, *, directory=False):
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise network_refusal("protected-path")
+    for ancestor in path.parents:
+        entry = ancestor.lstat()
+        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid or entry.st_mode & 0o022:
+            raise network_refusal("protected-path")
+    entry = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(entry.st_mode) or entry.st_uid or entry.st_mode & 0o022:
+        raise network_refusal("protected-path")
+
+
+def network_json(path):
+    # Fleet's worker_open_protected and worker_read_protected contract.
+    protected_network_path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        entry = os.fstat(source.fileno())
+        if not stat.S_ISREG(entry.st_mode) or entry.st_uid or entry.st_mode & 0o022:
+            raise network_refusal("protected-path")
+        raw = source.read(1024 * 1024 + 1)
+    try:
+        value = json.loads(raw)
+        if len(raw) > 1024 * 1024 or not isinstance(value, dict):
+            raise ValueError
+        return value
+    except ValueError:
+        raise network_refusal("protected-json") from None
+
+
+def fleet_qualification(proof, policy, image):
+    return (proof.get("policy") == policy and proof.get("image") == image
+            and all(proof.get(field) is True for field in FLEET_VERDICTS))
+
+
+def network_word(word):
+    return isinstance(word, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", word)
+
+
+def network_id(number):
+    return type(number) is int and 0 < number < 2**32 - 1
+
+
+def object_identity(entry):
+    return {"dev": entry.st_dev, "ino": entry.st_ino}
+
+
+def kernel_call(name, *args):
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if getattr(libc, name)(*args) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def close_other_fds(keep):
+    for word in os.listdir("/proc/self/fd"):
+        fd = int(word)
+        if fd > 2 and fd not in keep:
+            try:
+                os.close(fd)
+            except OSError as error:
+                # The directory descriptor from listdir has already closed.
+                if error.errno != errno.EBADF:
+                    raise
+
+
+def network_file(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".network-", delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(staged, path)
+            folder = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def system_tool(program, *args, timeout=4):
+    # The trusted launcher owns the environment and uses absolute system tools.
+    result = subprocess.run([program, *args], env=installed_environment(),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    if result.returncode:
+        raise network_refusal("unit-command")
+    return result.stdout
+
+
+def unit_status(unit):
+    properties = ("Id", "ActiveState", "SubState", "InvocationID", "MainPID", "ControlGroup", "Restart", "Type")
+    raw = system_tool("/usr/bin/systemctl", "--system", "--no-pager",
+                      "--property=" + ",".join(properties), "show", "--", unit)
+    try:
+        entries = dict(line.split("=", 1) for line in raw.decode("ascii").splitlines())
+    except ValueError:
+        raise network_refusal("unit-contract") from None
+    if (entries.keys() != set(properties) or entries["Id"] != unit
+            or entries["Restart"] != "no" or entries["Type"] not in ("simple", "exec")):
+        raise network_refusal("unit-contract")
+    return entries
+
+
+def read_fleet_ready(raw, unit, invocation, supervisor, probe):
+    event = "fleet: worker-network-probe-ready " if probe else "fleet: worker-network-ready "
+    keys = ("policy", "assignment", "image", "userns", "netns", "transport_pid")
+    matched = None
+    for line in raw.splitlines(keepends=True):
+        if not line.endswith(b"\n"):
+            raise network_refusal("fleet-readiness")
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise network_refusal("fleet-readiness") from None
+        if not isinstance(row, dict):
+            raise network_refusal("fleet-readiness")
+        message = row.get("MESSAGE")
+        if not isinstance(message, str) or not message.startswith(event):
+            continue
+        # systemd.journal-fields(7) assigns these from the actual sender.
+        # _LINE_BREAK denotes a stdout record without a complete newline.
+        if (row.get("_SYSTEMD_UNIT") != unit or row.get("_SYSTEMD_INVOCATION_ID") != invocation
+                or row.get("_TRANSPORT") != "stdout" or row.get("_PID") != str(supervisor)
+                or row.get("_UID") != "0" or "_LINE_BREAK" in row or matched is not None):
+            raise network_refusal("fleet-readiness")
+        words = message[len(event):].split(" ")
+        if len(words) != len(keys) or any(not word.startswith(key + "=") for key, word in zip(keys, words)):
+            raise network_refusal("fleet-readiness")
+        fields = dict(word.split("=", 1) for word in words)
+        if (not all(network_word(fields[key]) for key in keys[:3])
+                or not all(re.fullmatch(r"[1-9][0-9]{0,19}", fields[key]) for key in keys[3:])):
+            raise network_refusal("fleet-readiness")
+        matched = fields
+    return matched
+
+
+def process_poll(*fds, timeout=None):
+    poll = select.poll()
+    for fd in fds:
+        poll.register(fd, select.POLLIN)
+    return [fd for fd, _ in poll.poll(None if timeout is None else int(timeout * 1000))]
+
+
+def process_metadata(pid):
+    lines = (Path("/proc") / str(pid) / "status").read_text().splitlines()
+    return dict(line.split(":", 1) for line in lines)
+
+
+def cgroup(pid):
+    return (Path("/proc") / str(pid) / "cgroup").read_text().strip()
+
+
+def verify_transport(pid, supervisor, binding, userns, host_net, group):
+    directory = Path("/proc") / str(pid)
+    entry = process_metadata(pid)
+    if (entry.get("PPid", "").split() != [str(supervisor)]
+            or entry.get("Uid", "").split() != [str(binding["transport_uid"])] * 4
+            or entry.get("Gid", "").split() != [str(binding["transport_gid"])] * 4
+            or entry.get("Groups", "unreadable").split()
+            or object_identity((directory / "ns/user").stat()) != userns
+            or object_identity((directory / "ns/net").stat()) != host_net
+            or cgroup(pid) != f"0::{group}"):
+        raise network_refusal("transport-identity")
+
+
+class WorkerNetwork:
+    """Root-side launcher state. The provider lease stays with the worker."""
+
+    def __init__(self, args):
+        if (not sys.platform.startswith("linux") or os.getuid() or os.geteuid()
+                or args.verb != "exec" or args.fleet_export is None):
+            raise network_refusal("enrollment")
+        self.probe = args.worker_network_probe
+        self.enrollment_path = args.worker_network
+        self.enrollment = network_json(self.enrollment_path)
+        try:
+            self.policy_path = Path(self.enrollment["policy"])
+            self.qualification_path = Path(self.enrollment["qualification"])
+            image = self.enrollment["image"]
+            if (args.image != Path(self.enrollment["image_root"])
+                    or args.bwrap != Path(self.enrollment["bwrap"])
+                    or args.agent_runtime != Path(self.enrollment["agent_runtime"])):
+                raise network_refusal("enrollment")
+            self.gate = self.image_program(args.image, self.enrollment["gate_program"])
+            self.probe_program = (self.image_program(args.image, self.enrollment["probe_program"])
+                                  if self.probe else None)
+        except (KeyError, TypeError):
+            raise network_refusal("enrollment") from None
+        self.policy = network_json(self.policy_path)
+        unit = self.policy.get("unit")
+        if not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", unit):
+            raise network_refusal("enrollment")
+        self.unit = unit
+        self.state = NETWORK_ROOT / unit
+        self.plan = self.state / "launch.env"
+        self.proof_path = self.state / "worker-proof.json"
+        self.qualification = None if self.probe else network_json(self.qualification_path)
+        policy = "qualification-pending" if self.probe else self.qualification.get("policy")
+        if (not network_word(image) or not network_word(policy)
+                or (not self.probe and not fleet_qualification(self.qualification, policy, image))):
+            raise network_refusal("fleet-qualification")
+        keys = ("worker_uid", "worker_gid", "transport_uid", "transport_gid")
+        ids = {key: self.policy.get(key) for key in keys}
+        if (not all(network_id(number) for number in ids.values()) or ids["worker_uid"] != args.uid
+                or ids["worker_uid"] == ids["transport_uid"] or ids["worker_gid"] == ids["transport_gid"]):
+            raise network_refusal("worker-credentials")
+        launcher = Path(__file__).resolve(strict=True)
+        protected_network_path(launcher)
+        for program in (args.agent_runtime, args.bwrap):
+            protected_network_path(program)
+        revision = hashlib.sha256(launcher.read_bytes()).hexdigest()
+        self.binding = {"assignment": args.assignment.lower(), "policy": policy, "image": image,
+                        "launcher": revision, **ids}
+        self.host_net = object_identity(Path("/proc/self/ns/net").stat())
+
+    @staticmethod
+    def image_program(image, word):
+        program = Path(word)
+        if not program.is_absolute() or len(program.parts) < 2 or ".." in program.parts:
+            raise network_refusal("gate-program")
+        protected_network_path(image, directory=True)
+        protected_network_path(image / program.relative_to("/"))
+        return str(program)
+
+    def make_namespaces(self, paths):
+        report_read, report_write = os.pipe()
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(report_read)
+                os.setgroups([])
+                uid, gid = self.binding["transport_uid"], self.binding["transport_gid"]
+                os.setresgid(gid, gid, gid)
+                os.setresuid(uid, uid, uid)
+                kernel_call("unshare", USER_NS | NET_NS)
+                Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1\n")
+                Path("/proc/self/setgroups").write_text("deny\n")
+                Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1\n")
+                # Hold the namespaces until the root parent has opened them.
+                os.write(report_write, b"1")
+                signal.pause()
+            except OSError:
+                pass
+            os._exit(1)
+        os.close(report_write)
+        try:
+            if not process_poll(report_read, timeout=4) or os.read(report_read, 1) != b"1":
+                raise network_refusal("namespace-create")
+            for path in paths:
+                path.touch(mode=0o444, exist_ok=False)
+                kernel_call("mount", os.fsencode(f"/proc/{child}/ns/{path.name}"),
+                            os.fsencode(path), None, 4096, None)  # MS_BIND
+        finally:
+            os.close(report_read)
+            # The unreaped child still owns its PID.
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+
+    def watch_cleanup(self, deadline_read, launcher_pidfd, lease, paths):
+        try:
+            os.setsid()
+            close_other_fds({deadline_read, launcher_pidfd, lease})
+            with open(os.devnull, "r+b") as null:
+                for fd in (0, 1, 2):
+                    os.dup2(null.fileno(), fd)
+            process_poll(deadline_read, launcher_pidfd)
+            # The unit must consume a fresh EnvironmentFile at each start.
+            # Removing it before stop also closes a concurrent pending start.
+            self.plan.unlink(missing_ok=True)
+            system_tool("/usr/bin/systemctl", "stop", "--system", "--", self.unit, timeout=8)
+            for path in paths:
+                if path.exists():
+                    try:
+                        kernel_call("umount2", os.fsencode(path), 0)
+                    except OSError as error:
+                        if error.errno != errno.EINVAL:
+                            raise
+                    path.unlink()
+            paths[0].parent.rmdir()
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+
+    def plan_unit(self, paths):
+        # Installed existing unit:
+        # EnvironmentFile=/run/kendex-worker-network/<unit>/launch.env
+        # ExecStart=<protected Fleet command> worker-network --policy ${KDX_POLICY}
+        #     ${KDX_VERB} --netns ${KDX_NETNS} --userns ${KDX_USERNS}
+        #     --assignment ${KDX_ASSIGNMENT} --image ${KDX_IMAGE} $KDX_QUALIFICATION
+        # StandardOutput=journal; Restart=no; Type=exec (or simple).
+        # systemd.service(5) expands the standalone $KDX_QUALIFICATION
+        # into zero or two arguments. Enrollment path words omit quoting.
+        user, net = paths
+        if any(not re.fullmatch(r"/[A-Za-z0-9_./@+-]+", str(path))
+               for path in (self.policy_path, self.qualification_path, user, net)):
+            raise network_refusal("unit-path")
+        env = {
+            "KDX_POLICY": self.policy_path, "KDX_VERB": "qualify" if self.probe else "run",
+            "KDX_NETNS": net, "KDX_USERNS": user, "KDX_ASSIGNMENT": self.binding["assignment"],
+            "KDX_IMAGE": self.binding["image"], "KDX_QUALIFICATION":
+                "" if self.probe else f"--qualification {self.qualification_path}",
+        }
+        network_file(self.plan, "".join(f'{key}="{value}"\n' for key, value in env.items()).encode("ascii"))
+
+    def gate_proof(self, read_fd, child_fd, identities):
+        readable = process_poll(read_fd, child_fd, timeout=NETWORK_TIMEOUT)
+        if read_fd not in readable or child_fd in readable:
+            raise network_refusal("view-unconfirmed")
+        # The gate emits exactly one bounded atomic frame before waiting.
+        data = os.read(read_fd, STARTUP_REPLY_LIMIT + 1)
+        try:
+            if len(data) > STARTUP_REPLY_LIMIT or not data.endswith(b"\n"):
+                raise ValueError
+            proof = json.loads(data)
+        except ValueError:
+            raise network_refusal("view-unconfirmed") from None
+        expected = self.expected_proof(identities)
+        if proof != expected or any(proof[field] is not True for field in VIEW_VERDICTS):
+            raise network_refusal("view-unconfirmed")
+        network_file(self.proof_path, json.dumps(proof, sort_keys=True).encode("ascii"))
+
+    def expected_proof(self, identities):
+        return {"protocol": "worker-view-proof-v1", **self.binding, **identities,
+                **dict.fromkeys(VIEW_VERDICTS, True)}
+
+    def wait_ready(self, previous, child_fd, identities, stack):
+        current = unit_status(self.unit)
+        invocation = current["InvocationID"]
+        group = current["ControlGroup"]
+        if (invocation == previous or not re.fullmatch(r"[a-f0-9]{32}", invocation)
+                or invocation == "0" * 32 or current["ActiveState"] != "active"
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", current["MainPID"])):
+            raise network_refusal("fleet-supervisor")
+        if not group.startswith("/") or group == "/":
+            raise network_refusal("unit-cgroup")
+        worker_group = cgroup("self")
+        if not worker_group.startswith("0::/") or (
+            worker_group == f"0::{group}" or worker_group.startswith(f"0::{group}/")
+        ):
+            raise network_refusal("unit-cgroup")
+        supervisor = int(current["MainPID"])
+        supervisor_fd = os.pidfd_open(supervisor)
+        stack.callback(os.close, supervisor_fd)
+        if unit_status(self.unit) != current or cgroup(supervisor) != f"0::{group}":
+            raise network_refusal("transport-replaced")
+        self.plan.unlink()
+        deadline = time.monotonic() + NETWORK_TIMEOUT
+        while time.monotonic() < deadline and not process_poll(child_fd, supervisor_fd, timeout=0.05):
+            journal = system_tool("/usr/bin/journalctl", "--no-pager", "--quiet", "--output=json",
+                                  "-n", "64", f"_SYSTEMD_UNIT={self.unit}",
+                                  f"_SYSTEMD_INVOCATION_ID={invocation}")
+            ready = read_fleet_ready(journal, self.unit, invocation, supervisor, self.probe)
+            if ready is None:
+                continue
+            expected = {"assignment": self.binding["assignment"], "image": self.binding["image"],
+                        **{name: str(entry["ino"]) for name, entry in identities.items()}}
+            if not self.probe:
+                expected["policy"] = self.binding["policy"]
+            if any(ready[field] != value for field, value in expected.items()):
+                raise network_refusal("fleet-readiness")
+            transport = int(ready["transport_pid"])
+            if transport >= 2**31:
+                raise network_refusal("transport-identity")
+            transport_fd = os.pidfd_open(transport)
+            stack.callback(os.close, transport_fd)
+            processes = (supervisor_fd, transport_fd)
+            if process_poll(child_fd, *processes, timeout=0):
+                raise network_refusal("transport-exited")
+            verify_transport(transport, supervisor, self.binding, identities["userns"], self.host_net, group)
+            if (unit_status(self.unit) != current or cgroup(supervisor) != f"0::{group}"
+                    or process_poll(child_fd, *processes, timeout=0)):
+                raise network_refusal("transport-replaced")
+            return ready, processes
+        raise network_refusal("fleet-not-ready")
+
+    def recheck_proofs(self, paths, identities, ready):
+        expected = self.expected_proof(identities)
+        if (network_json(self.proof_path) != expected or network_json(self.policy_path) != self.policy
+                or network_json(self.enrollment_path) != self.enrollment
+                or [object_identity(path.stat()) for path in paths] != [identities["userns"], identities["netns"]]):
+            raise network_refusal("proof-changed")
+        if self.probe:
+            expected["policy"] = ready["policy"]
+            network_file(self.proof_path, json.dumps(expected, sort_keys=True).encode("ascii"))
+        elif not fleet_qualification(network_json(self.qualification_path), ready["policy"], self.binding["image"]):
+            raise network_refusal("fleet-qualification")
+
+    def start_worker(self, args, command, descriptors, child_fds, parent_pid):
+        try:
+            close_other_fds(child_fds)
+            kernel_call("setns", descriptors["net_fd"], NET_NS)
+            uid, gid = self.binding["worker_uid"], self.binding["worker_gid"]
+            os.setgroups([])
+            os.setresgid(gid, gid, gid)
+            os.setresuid(uid, uid, uid)
+            kernel_call("prctl", 1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+            if os.getppid() != parent_pid:
+                raise network_refusal("launcher-exited")
+            args.network_grant = {"binding": self.binding, "gate_program": self.gate, **descriptors}
+            operate(args, [self.probe_program] if self.probe else command, True)
+        except (OSError, Refusal):
+            os._exit(1)
+        os._exit(1)
+
+    def run(self, args, command):
+        from contextlib import ExitStack
+
+        NETWORK_ROOT.mkdir(mode=0o755, exist_ok=True)
+        protected_network_path(NETWORK_ROOT, directory=True)
+        self.state.mkdir(mode=0o755, exist_ok=True)
+        protected_network_path(self.state, directory=True)
+        with ExitStack() as stack:
+            lease = os.open(self.state / "lease", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+            stack.callback(os.close, lease)
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise network_refusal("unit-busy") from None
+            previous = unit_status(self.unit)
+            if previous["ActiveState"] != "inactive" or self.plan.exists():
+                raise network_refusal("unit-busy")
+            generation = Path(tempfile.mkdtemp(dir=self.state, prefix="assignment-"))
+            generation.chmod(0o755)
+            paths = [generation / "user", generation / "net"]
+            watch_read, watch_write = os.pipe()
+            owner = os.pidfd_open(os.getpid())
+            try:
+                watchdog = os.fork()
+            except OSError:
+                os.close(watch_read)
+                os.close(watch_write)
+                os.close(owner)
+                generation.rmdir()
+                raise
+            if watchdog == 0:
+                self.watch_cleanup(watch_read, owner, lease, paths)
+            os.close(watch_read)
+            os.close(owner)
+            wake_watchdog = os.fdopen(watch_write, "wb", buffering=0)
+            stack.callback(self.finish_watchdog, wake_watchdog, watchdog)
+            self.make_namespaces(paths)
+            user_fd, net_fd = (os.open(path, os.O_RDONLY | os.O_NOFOLLOW) for path in paths)
+            for fd in (user_fd, net_fd):
+                stack.callback(os.close, fd)
+            identities = {"netns": object_identity(os.fstat(net_fd)), "userns": object_identity(os.fstat(user_fd))}
+            if identities["netns"] == self.host_net:
+                raise network_refusal("namespace-identity")
+            descriptors = {"net_fd": net_fd, "user_fd": user_fd}
+            proof_read, descriptors["proof_fd"] = os.pipe()
+            descriptors["release_fd"], release_write = os.pipe()
+            parent_pid = os.getpid()
+            try:
+                child = os.fork()
+            except OSError:
+                for fd in (proof_read, release_write, descriptors["proof_fd"], descriptors["release_fd"]):
+                    os.close(fd)
+                raise
+            if child == 0:
+                self.start_worker(args, command, descriptors, set(descriptors.values()), parent_pid)
+            os.close(descriptors["proof_fd"])
+            os.close(descriptors["release_fd"])
+            stack.callback(os.close, proof_read)
+            stack.callback(self.finish_worker, child)
+            # Request route teardown before waiting for a killed workload.
+            stack.callback(wake_watchdog.close)
+            with os.fdopen(release_write, "wb", buffering=0) as release:
+                child_fd = os.pidfd_open(child)
+                stack.callback(os.close, child_fd)
+                self.gate_proof(proof_read, child_fd, identities)
+                self.plan_unit(paths)
+                system_tool("/usr/bin/systemctl", "start", "--system", "--", self.unit)
+                ready, processes = self.wait_ready(previous["InvocationID"], child_fd, identities, stack)
+                self.recheck_proofs(paths, identities, ready)
+                if process_poll(child_fd, *processes, timeout=0):
+                    raise network_refusal("transport-exited")
+                if release.write(NETWORK_RELEASE) != len(NETWORK_RELEASE):
+                    raise network_refusal("release")
+            if child_fd not in process_poll(child_fd, *processes):
+                raise network_refusal("transport-exited")
+            # WNOWAIT keeps the child identity reserved for finish_worker.
+            result = os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+            return result.si_status if result.si_code == os.CLD_EXITED else 128 + result.si_status
+
+    @staticmethod
+    def finish_worker(child):
+        # Even an already-exited child retains its PID until this wait.
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+
+    @staticmethod
+    def finish_watchdog(wake_watchdog, watchdog):
+        wake_watchdog.close()
+        _, status = os.waitpid(watchdog, 0)
+        if status:
+            raise network_refusal("unit-stop-unconfirmed")
 
 
 def immutable_directory(path, worker_uid, refusal):
@@ -283,6 +803,7 @@ class Assignment:
         self.generation = args.assignment.lower()
         self.repo = args.repo.lower()
         self.uid = args.uid
+        self.network_grant = getattr(args, "network_grant", None)
         self.fleet = FleetGrant(args, self.repo) if args.fleet_export is not None else None
         self.git = trusted_program(args.git, self.root)
         self.runtime = trusted_program(args.agent_runtime, self.root)
@@ -302,7 +823,7 @@ class Assignment:
         record = self.read_record(self.record)
         # FLT-2013 owns bound workload activation. A caller omitting the
         # enrollment flags must not start an existing Fleet assignment either.
-        if launching and (self.fleet is not None or record is not None and "github" in record):
+        if launching and self.network_grant is None and (self.fleet is not None or record is not None and "github" in record):
             raise Refusal("worker-mode-disabled")
         if record is None:
             return None
@@ -472,6 +993,8 @@ class Assignment:
                 "--worker-view", bwrap, image, self.checkout]
         if status_fd is not None:
             argv.extend(("--worker-status-fd", str(status_fd)))
+        if self.network_grant is not None:
+            argv.extend(("--worker-network", json.dumps(self.network_grant, separators=(",", ":"))))
         return [*argv, "--", *command]
 
     def exec(self, phase, bwrap, image, command):
@@ -484,6 +1007,9 @@ class Assignment:
         # The existing process owner records the group before exec drops
         # the lease. The workload itself must never inherit it.
         os.set_inheritable(self.root_fd, True)
+        if self.network_grant is not None:
+            for key in ("net_fd", "user_fd", "proof_fd", "release_fd"):
+                os.set_inheritable(self.network_grant[key], True)
         os.execve(self.runtime, argv, installed_environment())
 
     def task_launch(self, phase, args):
@@ -703,6 +1229,10 @@ def main():
     parser.add_argument("--image", type=Path, help="enrolled read-only runtime image for exec")
     parser.add_argument("--task-program", type=Path, help="enrolled task launcher inside the runtime image")
     parser.add_argument("--provider", help="pinned provider identity for a bound task")
+    parser.add_argument("--worker-network", type=Path,
+                        help="root-owned Fleet route enrollment for foreground exec")
+    parser.add_argument("--worker-network-probe", action="store_true",
+                        help="run the enrolled image's trusted Fleet qualification probe")
     parser.add_argument("verb", choices=("create", "status", "exec", "stop", "close",
                                          "task-launch", "task-status", "task-result", "task-close"))
     parser.add_argument("--item", required=True)
@@ -711,7 +1241,18 @@ def main():
     boundary = words.index("--") if "--" in words else len(words)
     args = parser.parse_args(words[:boundary])
     try:
+        if args.worker_network is not None:
+            command = words[boundary + 1:]
+            if (args.bwrap is None or args.image is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", args.assignment)
+                    or (args.worker_network_probe and boundary != len(words))
+                    or (not args.worker_network_probe and not command)):
+                raise network_refusal("enrollment")
+            sys.exit(WorkerNetwork(args).run(args, command))
+        if args.worker_network_probe:
+            raise network_refusal("enrollment")
         operate(args, words[boundary + 1:], boundary != len(words))
+    except subprocess.TimeoutExpired:
+        report_refusal(args, network_refusal("unit-timeout"))
     except OSError as error:
         report_refusal(args, Refusal("operation-failed", type(error).__name__))
     except Refusal as error:
