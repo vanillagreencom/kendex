@@ -472,10 +472,9 @@ impl CloseOwnedResources {
 }
 
 /// A close of kind `asked` over the open intent on `item` refuses
-/// `close-kind-differs` where that intent is a close of another kind: the
-/// reconcile a repeated close takes runs the open intent's effect, so a keep
-/// over an open full close would close the sandbox it asks to keep. The
-/// open close is asked again as itself, or its outcome recorded, first.
+/// `close-kind-differs` in the `close-lane` preflight, which can retry the
+/// open intent's teardown plan. `close-owned-resources` judges the preserve
+/// handoff in its own transition before persisting a keep intent.
 pub(crate) fn refuse_other_close(
     path: &Path,
     intents: &[Intent],
@@ -493,12 +492,84 @@ pub(crate) fn refuse_other_close(
     if open == asked {
         return Ok(());
     }
-    Err(Error::CloseKindDiffers {
-        item: item.to_owned(),
+    Err(close_kind_differs(intent, open, asked))
+}
+
+fn close_kind_differs(intent: &Intent, open: CloseKind, asked: CloseKind) -> Error {
+    Error::CloseKindDiffers {
+        item: intent.target.clone(),
         intent: intent.id.clone(),
         open: open.word(),
         asked: asked.word(),
-    })
+    }
+}
+
+/// Preservation can refuse before dispatch or at the provider's close. The
+/// latter shares the provider-close step with other refusals, so require the
+/// provider's preservation receipt for this item (orch/schemas/lane-host.md).
+fn preserve_close_held(intent: &Intent) -> bool {
+    let Some(observation) = intent.observation.as_ref() else {
+        return false;
+    };
+    if intent.outcome != Outcome::Unconfirmed || observation.get("mail_power_restore").is_some() {
+        return false;
+    }
+    let provider_preserve = |cause: &Value| {
+        let Some(cause) = cause.as_str() else {
+            return false;
+        };
+        let mut fields = cause
+            .strip_prefix("lane-host-ssh: ")
+            .unwrap_or(cause)
+            .split_whitespace();
+        matches!(
+            fields.next(),
+            Some("close-preserve-failed" | "close-preserve-branch-failed")
+        ) && fields.next().and_then(|field| field.strip_prefix("item=")) == Some(&intent.target)
+    };
+    match observation.get("close_failures") {
+        Some(Value::Object(failures)) if failures.len() == 1 => {
+            failures.contains_key("preserve")
+                || failures
+                    .get("provider-close")
+                    .is_some_and(|refusal| provider_preserve(&refusal["cause"]))
+        }
+        // Older provider refusals recorded the cause directly.
+        None => observation["host_close"] == "refused" && provider_preserve(&observation["cause"]),
+        Some(_) => false,
+    }
+}
+
+/// A foreground retry can still tear down the sandbox after the prior
+/// caller has gone. Record the retry's owner before its effect, so a keep
+/// can only retire the old intent before or after that retry.
+fn own_close_retry(path: &Path, doc: &mut Document, intent: &mut Intent, env: &Env) -> Result<()> {
+    let owner = env
+        .owner
+        .as_ref()
+        .ok_or(agent_runtime::Error::OwnerUnreadable {
+            op: EffectOp::CloseResources.word(),
+        })?;
+    if intent.owner.as_ref() == Some(owner) {
+        return Ok(());
+    }
+    if !matches!(agent_runtime::effects::owner(intent), Reading::Gone) {
+        return Err(agent_runtime::Error::IntentOpen {
+            intent: intent.id.clone(),
+            op: intent.op.word(),
+            target: intent.target.clone(),
+        }
+        .into());
+    }
+    let (index, _) = journal::find_intent(path, doc, &intent.id)?;
+    let rows = record::array_mut(path, doc, "intents")?;
+    record::set(
+        record::element_mut(path, rows, index, "intents")?,
+        "owner",
+        serde_json::to_value(owner)?,
+    );
+    intent.owner = Some(owner.clone());
+    Ok(())
 }
 
 /// The reading an ended close rests on.
@@ -2344,16 +2415,45 @@ pub(super) fn close_owned_resources(
             item: r.item.clone(),
         });
     }
-    let open = journal::intents_matching(path, doc, Intent::open)?;
-    refuse_other_close(path, &open, &r.item, r.kind())?;
+    let mut open = journal::intents_matching(path, doc, Intent::open)?;
+    let mut superseded = None;
     match open_intent(&open, EffectOp::CloseResources, &r.item)? {
         Standing::Clear => {}
         Standing::Same(mut intent) => {
-            update_close_on_repeat(path, doc, &mut intent, r, &lane)?;
-            return Ok(CloseRequested {
-                lane,
-                effect: Effect::Reconciled { intent },
-            });
+            let asked = r.kind();
+            let kind = CloseKind::of(LaneMembers::of(path, &intent)?.close.as_ref());
+            if asked == kind {
+                update_close_on_repeat(path, doc, &mut intent, r, &lane)?;
+                if kind == CloseKind::Full && lane.provider_hosted() {
+                    own_close_retry(path, doc, &mut intent, env)?;
+                }
+                return Ok(CloseRequested {
+                    lane,
+                    effect: Effect::Reconciled { intent },
+                });
+            }
+            if kind != CloseKind::Full
+                || asked != CloseKind::Keep
+                || !lane.provider_hosted()
+                || !preserve_close_held(&intent)
+                || LaneObligationRecord::of(path, &intent)?
+                    .is_some_and(|owed| owed.mail_power.is_some())
+            {
+                return Err(close_kind_differs(&intent, kind, asked));
+            }
+            if (intent.owner != env.owner
+                && !matches!(agent_runtime::effects::owner(&intent), Reading::Gone))
+                || !matches!(
+                    intent_lane(path, doc, &intent, None)?,
+                    IntentTarget::Current { .. }
+                )
+            {
+                return Err(close_kind_differs(&intent, kind, asked));
+            }
+            // Judge the recovery admission against the intents the handoff
+            // will leave standing. Both writes commit in the same snapshot.
+            open.retain(|other| other.id != intent.id);
+            superseded = Some(intent);
         }
         Standing::Supersedable(intent) => {
             if r.identity
@@ -2422,6 +2522,33 @@ pub(super) fn close_owned_resources(
         )?;
     }
     let mut intent = new_intent(EffectOp::CloseResources, &r.item, env)?;
+    if let Some(prior) = superseded {
+        let mut observation = prior.observation.unwrap_or_default();
+        observation["superseded_by"] = json!(intent.id);
+        super::fleet_transition(
+            path,
+            doc,
+            &super::Request::RecordOutcome(Box::new(RecordOutcome {
+                intent_id: prior.id,
+                outcome: Outcome::Failed,
+                launch: None,
+                session_id: None,
+                server_start: None,
+                server_socket: None,
+                window: None,
+                home: None,
+                watch: None,
+                members: Map::new(),
+                observation: Some(observation),
+                while_owner: prior.owner,
+                principal_keys: None,
+                notice: None,
+                set_revision: prior.obligations.map(|owed| owed.revision),
+            })),
+            env,
+            None,
+        )?;
+    }
     reserve_wall_slot(
         path,
         doc,
@@ -5071,6 +5198,66 @@ mod tests {
         let err = run(&path, &keep).unwrap_err();
         assert_eq!(err.key(), "close-kind-differs");
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn only_a_preserve_hold_can_give_way_to_a_keep_and_relaunch() {
+        let item = "KEN-H";
+        let mut row = record(item, "stopped", None);
+        row["host"] = json!("provider");
+        row["kind"] = json!("ssh");
+        let keep: Request = serde_json::from_value(json!({
+            "op": "close-owned-resources", "item": item,
+            "no_landing": {"reason": "restart-recovery", "source": "overseer"},
+        }))
+        .unwrap();
+        let mut launch = launch_fields(item);
+        launch.host = Some("provider".into());
+        let launch = Request::LaunchLane(Box::new(launch));
+
+        for (failure, cause, eligible) in [
+            (
+                "provider-close",
+                "close-preserve-failed item=KEN-H cause=push-refused fix=repair",
+                true,
+            ),
+            (
+                "provider-close",
+                "close-proof-changed item=KEN-H fix=ownership",
+                false,
+            ),
+            (
+                "provider-close",
+                "close-preserve-failed item=KEN-OTHER fix=repair",
+                false,
+            ),
+            ("stop", "close-preserve-failed item=KEN-H fix=repair", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            fleet_with(&path, std::slice::from_ref(&row));
+            let full = intend(&path, &close(item));
+            let Request::RecordOutcome(mut held) = outcome(&full, Outcome::Unconfirmed) else {
+                unreachable!();
+            };
+            held.observation = Some(json!({"close_failures": {failure: {"cause": cause}}}));
+            run(&path, &Request::RecordOutcome(held)).unwrap();
+            let before = object(&path);
+            assert_eq!(run(&path, &launch).unwrap_err().key(), "intent-open");
+            let result = run(&path, &keep);
+            if eligible {
+                let keep = intent_id(&result.unwrap());
+                let fleet = fleet(&path);
+                assert_eq!(fleet.intents[0].outcome, Outcome::Failed);
+                assert_eq!(fleet.intents[1].id, keep);
+                run(&path, &outcome(&keep, Outcome::Confirmed)).unwrap();
+                assert_eq!(lane(&path, item).restart_closed(), Some(keep.as_str()));
+                run(&path, &launch).unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().key(), "close-kind-differs");
+                assert_eq!(object(&path), before);
+            }
+        }
     }
 
     #[test]

@@ -4806,6 +4806,62 @@ fi
         self.assert_preservation_refused(path, head, b"worktree-push-ref-rejected:")
         self.assertEqual(self.git(self.source, "rev-parse", "--verify", "refs/heads/test-1").strip(), diverged.encode())
 
+    def test_a_guard_refusal_keeps_the_disk_and_can_give_way_to_a_keep_close(self):
+        path, _ = self.preservation_host()
+        clone = Path(self.row["clone"])
+        with (path / "kendex.settings.toml").open("a") as settings:
+            settings.write('COMMIT_GUARDS_CHECKS = "byte-ceiling"\nCOMMIT_GUARDS_BYTE_CEILING_KB = "1"\n')
+        for number in range(30):
+            (path / f"large-{number:02}.bin").write_bytes(b"\0" * 2048)
+        self.git(path, "add", "--", "kendex.settings.toml", *sorted(p.name for p in path.glob("large-*.bin")))
+        self.git(path, "commit", "-qm", "add oversized artifacts")
+        head = self.git(path, "rev-parse", "HEAD")
+        guard = PACKAGE.parent / "commit-guards/scripts/pre-push"
+        self.executable(clone / ".git/hooks/pre-push", f'#!/bin/sh\nexec {shlex.quote(str(guard))} "$@"\n')
+
+        # Commit-guards' final file error comes after more rows than
+        # fit the provider refusal. Git invokes the installed hook on push.
+        guard_error = b"byte-ceiling: oversized=large-29.bin"
+        reply = self.call("close", "--item", "TEST-1", "--preserve-branch")
+        cause = recorded_cause(reply.stderr)
+        self.assertEqual(reply.returncode, 3, reply.stderr)
+        self.assertEqual(reply.stdout, b"")
+        self.assertIn(guard_error, cause, reply.stderr)
+        self.assertNotIn(b"byte-ceiling: oversized=large-00.bin", cause)
+        self.assertLessEqual(len(cause), 2048)
+
+        fleet = self.root / "workflow-state-oversee.json"
+        lane = dict(item="TEST-1", status="stopped", sandbox="standing", harness="claude", kind="ssh",
+                    host=str(self.script), mail_root=str(path), session_since="2026-01-29T15:00:00Z",
+                    touched=[], viewer=True)
+        fleet.write_text(json.dumps(dict(lanes=[lane], intents=[], fleet_log=[])))
+        env = {**self.env, "LANE_MAIL_CLI": str(clone / ".agents/skills/mailbox/scripts/lane-mail"),
+               "TMUX": str(self.root / "tmux.sock")}
+
+        def close(**fields):
+            request = dict(op="close-owned-resources", item="TEST-1", **fields)
+            result = subprocess.run([str(self.runtime_binary()), "op", "--fleet", "--state-dir", str(self.root),
+                                     "--effect-exit", "--request-json", json.dumps(request)],
+                                    cwd=self.root, env=env, capture_output=True, timeout=60)
+            return result, json.loads(fleet.read_text())
+
+        held, state = close()
+        self.assertEqual(held.returncode, 75, (held.stdout, held.stderr))
+        full = state["intents"][0]
+        self.assertIn(guard_error.decode(), full["observation"]["cause"])
+        kept, state = close(no_landing=dict(reason="restart-recovery", source="overseer", interrupt=False))
+        self.assertEqual(kept.returncode, 0, (kept.stdout, kept.stderr))
+        full, keep = state["intents"]
+        self.assertEqual(full["outcome"], "failed")
+        self.assertEqual(full["observation"]["superseded_by"], keep["id"])
+        self.assertEqual(keep["outcome"], "confirmed")
+        self.assertEqual(state["lanes"][0]["status"], "stopped")
+        self.assertEqual(state["lanes"][0]["sandbox"], "standing")
+        self.assertEqual(self.git(path, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(path, "status", "--porcelain"), b"")
+        self.assertEqual((clone / ".git/lane-host-item").read_text(), "TEST-1\n")
+        self.assertEqual(self.git(self.source, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1"), b"")
+
     def archive_root_contract(self, expected, **env):
         self.assertEqual(self.create().returncode, 0)
         worktree = Path(self.row["clone"] + "-worktree")
