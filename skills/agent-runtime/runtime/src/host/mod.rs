@@ -8,6 +8,44 @@
 
 mod tmux;
 
+/// Whether a paste failure proves that the input was never written.
+pub fn paste_was_unsent(error: &Error) -> bool {
+    if matches!(
+        error.key(),
+        "paste-unsent"
+            | "hc-input-blocked"
+            | "hc-input-unsent"
+            | "hc-program-mismatch"
+            | "hc-foreground-mismatch"
+            | "hc-adoption-label-missing"
+            | "hc-adoption-binding-moved"
+            | "hc-adoption-binding-missing"
+            | "hc-core-mismatch"
+            | "hc-address-mismatch"
+            | "hc-terminal-not-found"
+            | "hc-entry-missing"
+            | "hc-entry-unreadable"
+            | "hc-entry-ineligible"
+            | "hc-config-origin-unreadable"
+    ) {
+        return true;
+    }
+    // A tmux command can fail in its after-paste hook even after writing
+    // the text. Only failure to start or connect proves the paste unsent.
+    matches!(
+        error,
+        Error::NotStarted {
+            program: "tmux",
+            operation: "paste-buffer",
+            ..
+        }
+    ) || matches!(
+        error,
+        Error::Refused { key: "tmux-server-absent", fields }
+            if fields.iter().any(|(name, value)| name == "operation" && value == "paste-buffer")
+    )
+}
+
 // The engine speaks JSON-RPC over the standard streams of `hc connect`.
 // Keep that wire format inside the host boundary.
 mod herdr {
@@ -211,6 +249,7 @@ mod herdr {
                     json!({
                         "argv": entry, "cwd": cwd, "keep": true, "no_parent": true,
                         "no_notify": true, "env": {MANAGED_VAR: "1"},
+                        "labels": {LAUNCH_LABEL: ADOPTED_VALUE},
                     }),
                 )?;
                 Ok(TerminalRef {
@@ -373,6 +412,68 @@ mod herdr {
             }
         }
 
+        /// The recorded original still occupies the exact guarded terminal.
+        /// The launch label is durable from the opener's own terminal.run.
+        pub(crate) fn managed_live(&self, original: &Identity) -> Result<bool> {
+            with_connection(Some(&self.core), |rpc, core| {
+                let detail = match self.detail_on(rpc) {
+                    Ok(detail) => detail,
+                    Err(error) if error.key() == "hc-terminal-not-found" => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                match detail.program(original.pid) {
+                    Program::Exited { .. } | Program::Stopped | Program::Lost => return Ok(false),
+                    Program::Unreadable => {
+                        return Err(Error::refused("hc-program-unreadable", &[]));
+                    }
+                    Program::Live => {}
+                }
+                match process::still_runs(original) {
+                    Reading::Gone => return Ok(false),
+                    Reading::Unreadable { cause } => {
+                        return Err(Error::refused("hc-program-unreadable", &[("cause", cause)]));
+                    }
+                    Reading::Live(_) => {}
+                }
+                guarded_entry(rpc, &core)?;
+                require_label(&detail)?;
+                Ok(true)
+            })
+        }
+
+        pub(crate) fn original_retirement(&self, original: &Identity) -> Result<Retirement> {
+            with_connection(Some(&self.core), |rpc, _| {
+                self.read_original_retirement(rpc, original)
+            })
+        }
+
+        fn read_original_retirement(
+            &self,
+            rpc: &mut Rpc,
+            original: &Identity,
+        ) -> Result<Retirement> {
+            let detail = match self.detail_on(rpc) {
+                Ok(detail) => Some(detail),
+                Err(error) if error.key() == "hc-terminal-not-found" => None,
+                Err(error) => return Err(error),
+            };
+            let program = detail.as_ref().map(|detail| detail.program(original.pid));
+            if matches!(program, Some(Program::Unreadable)) {
+                return Err(Error::refused("hc-program-unreadable", &[]));
+            }
+            if ended(original)? {
+                return Ok(if detail.is_some() {
+                    Retirement::OriginalEnded
+                } else {
+                    Retirement::TerminalAbsent
+                });
+            }
+            if !matches!(program, Some(Program::Live)) {
+                return Err(Error::refused("hc-terminal-disposition-unproven", &[]));
+            }
+            Ok(Retirement::Standing)
+        }
+
         fn detail_on(&self, rpc: &mut Rpc) -> Result<Detail> {
             let detail: Detail = rpc.call("terminal.get", json!({"terminal": self.address}))?;
             if detail.address == self.address {
@@ -479,17 +580,18 @@ mod herdr {
         }
 
         pub fn capture(&self) -> Result<String> {
+            with_connection(Some(&self.core), |rpc, _| self.capture_on(rpc))
+        }
+
+        fn capture_on(&self, rpc: &mut Rpc) -> Result<String> {
             #[derive(Deserialize)]
             struct Screen {
                 text: String,
             }
             // terminal.read with no history reads the visible screen without
             // scrolling a full-screen app to reconstruct its history.
-            with_connection(Some(&self.core), |rpc, _| {
-                let screen: Screen =
-                    rpc.call("terminal.read", json!({"terminal": self.address}))?;
-                Ok(screen.text)
-            })
+            let screen: Screen = rpc.call("terminal.read", json!({"terminal": self.address}))?;
+            Ok(screen.text)
         }
     }
 
@@ -522,38 +624,13 @@ mod herdr {
         /// original shell and a recovered program are both left in place.
         pub(crate) fn retirement(&self) -> Result<Retirement> {
             with_connection(Some(&self.terminal.core), |rpc, _| {
-                let detail = match self.terminal.detail_on(rpc) {
-                    Ok(detail) => Some(detail),
-                    Err(error) if error.key() == "hc-terminal-not-found" => None,
-                    Err(error) => return Err(error),
-                };
-                let gone = |identity: &Identity| match process::still_runs(identity) {
-                    Reading::Live(_) => Ok(false),
-                    Reading::Gone => Ok(true),
-                    Reading::Unreadable { cause } => {
-                        Err(Error::refused("hc-program-unreadable", &[("cause", cause)]))
-                    }
-                };
-                let program = detail
-                    .as_ref()
-                    .map(|detail| detail.program(self.original.pid));
-                if matches!(program, Some(Program::Unreadable)) {
-                    return Err(Error::refused("hc-program-unreadable", &[]));
-                }
-                if gone(&self.original)? {
-                    return Ok(if detail.is_some() {
-                        Retirement::OriginalEnded
-                    } else {
-                        Retirement::TerminalAbsent
-                    });
-                }
-                if !matches!(program, Some(Program::Live)) {
-                    return Err(Error::refused("hc-terminal-disposition-unproven", &[]));
-                }
-                if gone(&self.foreground)? {
+                let disposition = self
+                    .terminal
+                    .read_original_retirement(rpc, &self.original)?;
+                if matches!(disposition, Retirement::Standing) && ended(&self.foreground)? {
                     Ok(Retirement::ForegroundEnded)
                 } else {
-                    Ok(Retirement::Standing)
+                    Ok(disposition)
                 }
             })
         }
@@ -565,6 +642,37 @@ mod herdr {
                 guarded_entry(rpc, &core)?;
                 require_label(&self.require_foreground(rpc)?)
             })
+        }
+
+        /// Read a controller's screen only while its exact guarded foreground
+        /// holds the recorded terminal. Proved retirement has no screen.
+        pub fn controller_screen(&self) -> Result<Option<String>> {
+            with_connection(Some(&self.terminal.core), |rpc, core| {
+                let disposition = self
+                    .terminal
+                    .read_original_retirement(rpc, &self.original)?;
+                if !matches!(disposition, Retirement::Standing) || ended(&self.foreground)? {
+                    return Ok(None);
+                }
+                guarded_entry(rpc, &core)?;
+                require_label(&self.require_foreground(rpc)?)?;
+                let screen = self.terminal.capture_on(rpc)?;
+                require_label(&self.require_foreground(rpc)?)?;
+                Ok(Some(screen))
+            })
+        }
+
+        /// Bind a confined local hook to the already published foreground.
+        /// The hook may read its process ancestry without reaching the core.
+        pub fn serves_hook(&self, owns: &dyn Fn(&str) -> bool) -> Result<bool> {
+            if ended(&self.foreground)? {
+                return Ok(false);
+            }
+            let served =
+                crate::rows::served_by_here(self.foreground.pid, owns).map_err(|unread| {
+                    Error::refused("hc-hook-ancestry-unread", &[("cause", unread.cause)])
+                })?;
+            Ok(served && !ended(&self.foreground)?)
         }
 
         /// Whether the same adopted process still holds this guarded
@@ -599,6 +707,16 @@ mod herdr {
                 require_label(&detail)?;
                 Ok(true)
             })
+        }
+    }
+
+    fn ended(identity: &Identity) -> Result<bool> {
+        match process::still_runs(identity) {
+            Reading::Live(_) => Ok(false),
+            Reading::Gone => Ok(true),
+            Reading::Unreadable { cause } => {
+                Err(Error::refused("hc-program-unreadable", &[("cause", cause)]))
+            }
         }
     }
 
@@ -893,7 +1011,23 @@ mod herdr {
                 "hc-launch-refused"
             }
             ("terminal.send", "blocked") => "hc-input-blocked",
-            ("terminal.send", "finished" | "unavailable" | "not_found") => "hc-input-unsent",
+            ("terminal.send", "finished" | "not_found") => "hc-input-unsent",
+            // Herdr 0.1.21–0.1.22 check_program and settle refuse these
+            // before type_in writes input. Other unavailable replies may
+            // follow a paste and must wait for its native receipt.
+            ("terminal.send", "unavailable")
+                if (message.ends_with(" is lost, waiting for its new shell")
+                    && hint == "retry after the restarted event")
+                    || message
+                        .strip_suffix(" is still starting: its output has not settled")
+                        .is_some_and(|address| {
+                            hint.strip_prefix("nothing was typed; check hc read ")
+                                .and_then(|tail| tail.strip_suffix(", then retry"))
+                                == Some(address)
+                        }) =>
+            {
+                "hc-input-unsent"
+            }
             ("terminal.keys", "invalid_params" | "finished" | "not_found") => "hc-input-unsent",
             ("terminal.keys", _) => "hc-key-unconfirmed",
             ("hello", "unsupported_generation") => "hc-generation-unsupported",
@@ -994,6 +1128,35 @@ mod herdr {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn unavailable_send_only_proves_no_paste_for_the_known_pre_input_refusals() {
+            for (message, hint, expected) in [
+                (
+                    "t7 is lost, waiting for its new shell",
+                    "retry after the restarted event",
+                    "hc-input-unsent",
+                ),
+                (
+                    "t7 is still starting: its output has not settled",
+                    "nothing was typed; check hc read t7, then retry",
+                    "hc-input-unsent",
+                ),
+                (
+                    "t7 is still starting: its output has not settled",
+                    "nothing was typed; check hc read t8, then retry",
+                    "hc-request-refused",
+                ),
+                ("request unavailable", "", "hc-request-refused"),
+            ] {
+                let key = refusal_key("terminal.send", "unavailable", message, hint);
+                assert_eq!(key, expected, "{message}");
+                assert_eq!(
+                    super::super::paste_was_unsent(&Error::refused(key, &[])),
+                    expected == "hc-input-unsent"
+                );
+            }
+        }
 
         #[test]
         fn checked_herdr_connection_refuses_without_issuing_the_request() {

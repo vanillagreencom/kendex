@@ -28,7 +28,8 @@ use agent_runtime::effects::HerdrReceipt;
 use agent_runtime::error::{Error, Result};
 use agent_runtime::harness::{self, Harness};
 use agent_runtime::host::{self, Close, PaneFields};
-use agent_runtime::journal::Env;
+use agent_runtime::intent::Phase;
+use agent_runtime::journal::{self, Env};
 use agent_runtime::launch::{self, LaunchIntent};
 use agent_runtime::observe::{self, ProcessReading, State};
 use agent_runtime::process::{self, Identity};
@@ -45,7 +46,7 @@ use agent_runtime::trust;
 const RECORD_VERSION: u64 = 2;
 // scripts/lib/key.sh also reads this declaration. Change it when the
 // controller status command, record shape or identity proof is incompatible.
-const READ_COMPATIBILITY: &str = "3";
+const READ_COMPATIBILITY: &str = "4";
 
 #[derive(Parser)]
 #[command(
@@ -407,6 +408,7 @@ enum ControllerOp {
         /// record's.
         #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
         cwd: Option<PathBuf>,
+        /// The recorded tmux pane or the Herdr core/local-terminal pair.
         #[arg(long)]
         predecessor: Option<String>,
         #[arg(long, requires = "predecessor", conflicts_with = "recover", value_parser = mark_kind)]
@@ -694,27 +696,45 @@ impl ReachArgs {
     /// any intent, job or server: `mailbox-unnamed` naming the missing flag,
     /// `tmux-server-unnamed` where neither the call nor the record names a
     /// server.
-    fn named(self, path: &Path, allow_herdr: bool) -> Result<agent_runtime::effects::Reach> {
+    fn named(
+        self,
+        path: &Path,
+        allow_bound_herdr: bool,
+        opening_herdr: bool,
+    ) -> Result<agent_runtime::effects::Reach> {
         let missing = |field: &str| Error::refused("mailbox-unnamed", &[("field", field)]);
         let mail_program = self.mail_program.ok_or_else(|| missing("mail_program"))?;
         let mail_root = self.mail_root.ok_or_else(|| missing("mail_root"))?;
         let socket = match self.socket {
             Some(socket) => Some(socket),
+            None if opening_herdr => None,
             None => {
-                let controller = record::read_document(path)?
-                    .map(|doc| {
-                        record::field::<controller::Overseer>(path, &doc, controller::MEMBER)
-                    })
-                    .transpose()?
-                    .flatten();
-                match controller {
-                    Some(overseer) if allow_herdr && overseer.herdr()?.is_some() => None,
-                    controller => Some(
-                        controller
-                            .as_ref()
-                            .and_then(agent_runtime::effects::overseer_socket)
-                            .ok_or_else(|| Error::refused("tmux-server-unnamed", &[]))?,
-                    ),
+                let unnamed = || Error::refused("tmux-server-unnamed", &[]);
+                let doc = record::read_document(path)?.ok_or_else(unnamed)?;
+                let controller: Option<controller::Overseer> =
+                    record::field(path, &doc, controller::MEMBER)?;
+                let saved_socket = controller
+                    .as_ref()
+                    .and_then(agent_runtime::effects::overseer_socket);
+                let bound_herdr = allow_bound_herdr
+                    && controller
+                        .as_ref()
+                        .map(controller::Overseer::herdr)
+                        .transpose()?
+                        .flatten()
+                        .is_some();
+                if saved_socket.is_some()
+                    || bound_herdr
+                    || !journal::intents_matching(path, &doc, |intent| {
+                        intent.open()
+                            && intent.op.on_controller()
+                            && intent.phase.as_ref().is_some_and(Phase::uses_herdr)
+                    })?
+                    .is_empty()
+                {
+                    saved_socket
+                } else {
+                    return Err(unnamed());
                 }
             }
         };
@@ -2455,43 +2475,6 @@ enum DeliveryInput<'a> {
     Digest(u32),
 }
 
-fn paste_was_unsent(error: &Error) -> bool {
-    if matches!(
-        error.key(),
-        "paste-unsent"
-            | "hc-input-blocked"
-            | "hc-input-unsent"
-            | "hc-program-mismatch"
-            | "hc-foreground-mismatch"
-            | "hc-adoption-label-missing"
-            | "hc-adoption-binding-moved"
-            | "hc-adoption-binding-missing"
-            | "hc-core-mismatch"
-            | "hc-address-mismatch"
-            | "hc-terminal-not-found"
-            | "hc-entry-missing"
-            | "hc-entry-unreadable"
-            | "hc-entry-ineligible"
-            | "hc-config-origin-unreadable"
-    ) {
-        return true;
-    }
-    // A tmux command can fail in its after-paste hook even after writing
-    // the text. Only failure to start or connect proves the paste unsent.
-    matches!(
-        error,
-        Error::NotStarted {
-            program: "tmux",
-            operation: "paste-buffer",
-            ..
-        }
-    ) || matches!(
-        error,
-        Error::Refused { key: "tmux-server-absent", fields }
-            if fields.iter().any(|(name, value)| name == "operation" && value == "paste-buffer")
-    )
-}
-
 struct PendingTranscript<'a> {
     home: &'a Path,
     cwd: &'a Path,
@@ -2677,7 +2660,7 @@ fn deliver(
         turns_before: before,
     };
     if let Err(error) = pasted {
-        if paste_was_unsent(&error) {
+        if host::paste_was_unsent(&error) {
             if error.key() == "paste-unsent" {
                 return Err(error);
             }
@@ -3929,7 +3912,11 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record, false)?;
+            let reach = reach.named(
+                &record,
+                false,
+                loaded.engine.launch_host.get()? == agent_runtime::settings::LaunchHost::Herdr,
+            )?;
             let r = Request::StartController(Box::new(request_file(&request)?));
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -3941,7 +3928,11 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record, false)?;
+            let reach = reach.named(
+                &record,
+                false,
+                loaded.engine.launch_host.get()? == agent_runtime::settings::LaunchHost::Herdr,
+            )?;
             let r = Request::RequestTransfer(Box::new(request_file(&request)?));
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -3952,7 +3943,15 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record, true)?;
+            let reach = reach.named(
+                &record,
+                true,
+                loaded
+                    .engine
+                    .launch_host
+                    .get()
+                    .is_ok_and(|host| host == agent_runtime::settings::LaunchHost::Herdr),
+            )?;
             let r = Request::StopController(controller::transition::StopController {});
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -4022,7 +4021,15 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             })
         }
         ControllerOp::Reconcile { record, reach } => {
-            let reach = reach.named(&record, true)?;
+            let reach = reach.named(
+                &record,
+                true,
+                loaded
+                    .engine
+                    .launch_host
+                    .get()
+                    .is_ok_and(|host| host == agent_runtime::settings::LaunchHost::Herdr),
+            )?;
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
             let reconciled = controller::run::reconcile(&run)?;
@@ -4121,7 +4128,15 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             intent,
             reach,
         } => {
-            let reach = reach.named(&record, true)?;
+            let reach = reach.named(
+                &record,
+                true,
+                loaded
+                    .engine
+                    .launch_host
+                    .get()
+                    .is_ok_and(|host| host == agent_runtime::settings::LaunchHost::Herdr),
+            )?;
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
             let recorded = controller::run::run_job(&run, &intent)?;
@@ -4182,6 +4197,52 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_herdr_opening_keeps_its_reach_when_new_launches_switch_to_tmux() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = record::fleet_path(dir.path());
+        let opener = || ReachArgs {
+            mail_program: Some(dir.path().join("lane-mail")),
+            mail_root: Some(dir.path().to_path_buf()),
+            notice_to: agent_runtime::effects::NoticeAudience::Owner,
+            socket: None,
+        };
+        let mut intent = journal::new_intent(
+            agent_runtime::intent::EffectOp::StartController,
+            &controller::transition::overseer_target(0),
+            &Env::system().unwrap(),
+        )
+        .unwrap();
+        intent.phase = Some(
+            serde_json::from_value(json!({
+                "phase": "opening",
+                "since_ms": 3,
+                "herdr": {"core": {"id": "saved-core"}, "asked": {"token": "123-4"}},
+            }))
+            .unwrap(),
+        );
+        std::fs::write(&fleet, json!({"intents": [intent]}).to_string()).unwrap();
+        let reach = opener().named(&fleet, true, false).unwrap();
+        assert_eq!(reach.mail_root, dir.path());
+        assert!(reach.socket.is_none());
+
+        intent.outcome = Outcome::Failed;
+        std::fs::write(&fleet, json!({"intents": [intent]}).to_string()).unwrap();
+        assert_eq!(
+            opener().named(&fleet, true, false).unwrap_err().key(),
+            "tmux-server-unnamed"
+        );
+
+        let mut row = serde_json::to_value(&intent).unwrap();
+        row["phase"]["herdr"] = Value::Null;
+        std::fs::write(&fleet, json!({"intents": [row]}).to_string()).unwrap();
+        assert!(
+            matches!(opener().named(&fleet, true, false), Err(Error::RecordShape { field, .. }) if field == "intents")
+        );
+    }
 
     #[test]
     fn a_first_delivery_follows_the_id_to_the_transcript_its_writer_creates() {

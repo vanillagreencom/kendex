@@ -4,7 +4,7 @@
 //! opened, the failure notice an intent makes and why a reconcile closed it,
 //! in the shape the fleet record holds them.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use crate::controller::TransferCause;
@@ -22,21 +22,76 @@ pub const OWNER_LIVE: &str = "owner-live";
 /// [`OWNER_LIVE`] does.
 pub const OWNER_UNREAD: &str = "owner-unreadable";
 
-/// A lane's launch identity `{pane, server, server_start, pid, start}`.
-/// `server_start` keys the pane on the tmux server's pid and start where
-/// known; a record can carry no server start.
+/// Select a journal host without changing the flat tmux wire shape. Once a
+/// record names Herdr, a malformed identity cannot fall back to tmux.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum TerminalHost<T, H> {
+    Tmux(T),
+    Herdr { herdr: H },
+}
+
+impl<'de, T: DeserializeOwned, H: DeserializeOwned> Deserialize<'de> for TerminalHost<T, H> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut fields = Map::<String, Value>::deserialize(deserializer)?;
+        if let Some(herdr) = fields.remove("herdr") {
+            if [
+                "pane",
+                "server",
+                "server_start",
+                "server_process_start",
+                "socket",
+                "idle_shell",
+                "adopted",
+                "asked",
+            ]
+            .iter()
+            .any(|key| fields.contains_key(*key))
+            {
+                return Err(serde::de::Error::custom(
+                    "Herdr identity also names tmux fields",
+                ));
+            }
+            serde_json::from_value(herdr)
+                .map(|herdr| Self::Herdr { herdr })
+                .map_err(serde::de::Error::custom)
+        } else {
+            serde_json::from_value(Value::Object(fields))
+                .map(Self::Tmux)
+                .map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+impl<T, H> TerminalHost<T, H> {
+    pub fn tmux(&self) -> Option<&T> {
+        match self {
+            Self::Tmux(tmux) => Some(tmux),
+            Self::Herdr { .. } => None,
+        }
+    }
+}
+
+/// Published terminal and harness identity. The tmux server start is
+/// optional on records written before it was available.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchIdentity {
+    #[serde(flatten)]
+    pub host: TerminalHost<TmuxLaunch, HerdrOpened>,
+    #[serde(default)]
+    pub pid: Option<u64>,
+    #[serde(default)]
+    pub start: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TmuxLaunch {
     #[serde(default)]
     pub pane: Option<String>,
     #[serde(default)]
     pub server: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_start: Option<u64>,
-    #[serde(default)]
-    pub pid: Option<u64>,
-    #[serde(default)]
-    pub start: Option<String>,
 }
 
 /// The process that persisted an intent: its pid and start, read through
@@ -169,11 +224,8 @@ impl EffectOp {
 /// recorded is never adopted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Opening {
-    pub server: u64,
-    pub server_start: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_process_start: Option<String>,
-    pub socket: String,
+    #[serde(flatten)]
+    pub host: TerminalHost<TmuxOpening, HerdrOpening>,
     pub since_ms: u64,
     /// The last line position in the local Claude lane's rows at launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +236,28 @@ pub struct Opening {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub baseline: Vec<String>,
+    /// The home the runner's native sessions are read under, as its launch
+    /// prepared it: every reconcile reads the runner there, never a home
+    /// resolved again in its own process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// The launch named no home: an accountless Claude launch on its
+    /// implicit default config dir, which a resume repeats.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home_implicit: bool,
+    /// The provider's worktree from the launch reply, when the client opens
+    /// a local window for a hosted lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_mail_root: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TmuxOpening {
+    pub server: u64,
+    pub server_start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_process_start: Option<String>,
+    pub socket: String,
     /// The pane the effect's own `new-window` created, recorded before the
     /// launch line is typed into it; `None` until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,32 +284,37 @@ pub struct Opening {
     /// `asked` names a window possibly opened, and one without it nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
-    /// The home the runner's native sessions are read under, as its launch
-    /// prepared it: every reconcile reads the runner there, never a home
-    /// resolved again in its own process.
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrOpening {
+    pub core: crate::host::HerdrCore,
+    /// A committed reservation. Its absence proves this opening was never asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home: Option<String>,
-    /// The launch named no home: an accountless Claude launch on its
-    /// implicit default config dir, which a resume repeats.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub home_implicit: bool,
-    /// The provider's worktree from the launch reply, when the client opens
-    /// a local window for a hosted lane.
+    pub asked: Option<HerdrAttempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrAttempt {
+    pub token: String,
+    /// The exact local address from a successful RPC, where one answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hosted_mail_root: Option<String>,
+    pub acknowledged: Option<crate::host::HerdrAddress>,
 }
 
 impl Opening {
-    /// The [`OpenedPane`] this opening becomes once its window is found: the
-    /// recorded server and floor with the pane, and the
-    /// identity the pane's receipt proved where a reconcile adopted it.
-    pub fn into_opened(&self, pane: String, identity: Option<Identity>) -> OpenedPane {
+    /// The recorded tmux server and launch metadata, available on tmux openings.
+    pub fn tmux(&self) -> Option<&TmuxOpening> {
+        self.host.tmux()
+    }
+
+    pub fn opened(
+        &self,
+        host: TerminalHost<TmuxOpened, HerdrOpened>,
+        identity: Option<Identity>,
+    ) -> OpenedPane {
         OpenedPane {
-            pane,
-            server: self.server,
-            server_start: self.server_start,
-            server_process_start: self.server_process_start.clone(),
-            socket: self.socket.clone(),
+            host,
             since_ms: self.since_ms,
             session_rows_at_launch: self.session_rows_at_launch,
             brief: self.brief.clone(),
@@ -244,7 +323,6 @@ impl Opening {
             identity,
             home: self.home.clone(),
             home_implicit: self.home_implicit,
-            idle_shell: self.idle_shell.clone(),
             hosted_mail_root: self.hosted_mail_root.clone(),
         }
     }
@@ -259,17 +337,10 @@ impl Opening {
 /// server process still runs is unobservable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenedPane {
-    pub pane: String,
+    #[serde(flatten)]
+    pub host: TerminalHost<TmuxOpened, HerdrOpened>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_mail_root: Option<String>,
-    pub server: u64,
-    pub server_start: u64,
-    /// The server process's start as the one identity reader records it,
-    /// read when the window opened, so a socket that stops answering can be
-    /// told from a server that is gone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_process_start: Option<String>,
-    pub socket: String,
     /// Milliseconds since the epoch just before the window opened: the
     /// floor a native session must be created above to be this launch's.
     pub since_ms: u64,
@@ -304,10 +375,50 @@ pub struct OpenedPane {
     /// The launch named no home ([`Opening::home_implicit`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub home_implicit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TmuxOpened {
+    pub pane: String,
+    pub server: u64,
+    pub server_start: u64,
+    /// The server process's start as the one identity reader records it,
+    /// read when the window opened, so a socket that stops answering can be
+    /// told from a server that is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_process_start: Option<String>,
+    pub socket: String,
     /// The session's idle shell the publication closes
-    /// ([`Opening::idle_shell`]).
+    /// ([`TmuxOpening::idle_shell`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_shell: Option<String>,
+}
+
+impl TmuxOpening {
+    pub fn opened(&self, pane: String) -> TerminalHost<TmuxOpened, HerdrOpened> {
+        TerminalHost::Tmux(TmuxOpened {
+            pane,
+            server: self.server,
+            server_start: self.server_start,
+            server_process_start: self.server_process_start.clone(),
+            socket: self.socket.clone(),
+            idle_shell: self.idle_shell.clone(),
+        })
+    }
+}
+
+/// The exact terminal proved by one managed opening's receipt. Its
+/// foreground is read separately by the same readiness judge used for tmux.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrOpened {
+    pub terminal: crate::host::HerdrTerminal,
+    pub original: Identity,
+}
+
+impl OpenedPane {
+    pub fn tmux(&self) -> Option<&TmuxOpened> {
+        self.host.tmux()
+    }
 }
 
 /// The runner's own native session file, bound once, before the brief is
@@ -396,6 +507,20 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// Whether this phase has reserved or opened a terminal on Herdr.
+    pub fn uses_herdr(&self) -> bool {
+        match self {
+            Self::Opening { opening } => matches!(opening.host, TerminalHost::Herdr { .. }),
+            Self::WindowOpened { opened }
+            | Self::Delivering { opened, .. }
+            | Self::Delivered { opened, .. }
+            | Self::IdentityRead { opened, .. } => {
+                matches!(opened.host, TerminalHost::Herdr { .. })
+            }
+            Self::CloudCreate { .. } | Self::Preparing { .. } => false,
+        }
+    }
+
     /// The pane a phase names, or `None` at `opening`, before a window
     /// exists.
     pub fn opened(&self) -> Option<&OpenedPane> {
@@ -428,6 +553,13 @@ pub enum Obligation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_start: Option<u64>,
     },
+    /// A guarded opening whose call could have run on this exact core.
+    HerdrOpen {
+        core: crate::host::HerdrCore,
+        attempt: String,
+    },
+    /// An opened terminal and its receipt-proved original program.
+    HerdrProgram { opened: HerdrOpened },
     /// The adopted controller's foreground relation on its recorded Herdr terminal.
     HerdrTerminal {
         binding: crate::host::HerdrController,
@@ -549,14 +681,19 @@ pub fn launch_obligations(launch: Option<&LaunchIdentity>) -> Vec<Obligation> {
         return Vec::new();
     };
     let mut named = Vec::new();
-    match (&launch.pane, launch.server) {
-        (Some(pane), Some(server)) => named.push(Obligation::Pane {
-            pane: pane.clone(),
-            server,
-            server_start: launch.server_start,
+    match &launch.host {
+        TerminalHost::Tmux(tmux) => match (&tmux.pane, tmux.server) {
+            (Some(pane), Some(server)) => named.push(Obligation::Pane {
+                pane: pane.clone(),
+                server,
+                server_start: tmux.server_start,
+            }),
+            (Some(pane), None) => named.push(Obligation::PaneUnaddressed { pane: pane.clone() }),
+            (None, Some(_) | None) => {}
+        },
+        TerminalHost::Herdr { herdr } => named.push(Obligation::HerdrProgram {
+            opened: herdr.clone(),
         }),
-        (Some(pane), None) => named.push(Obligation::PaneUnaddressed { pane: pane.clone() }),
-        (None, Some(_) | None) => {}
     }
     match (
         launch.pid.and_then(|pid| u32::try_from(pid).ok()),
@@ -654,6 +791,8 @@ impl ObligationRecord {
                 Obligation::Process(_)
                 | Obligation::Pid { .. }
                 | Obligation::Pane { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::PaneUnaddressed { .. } => true,
                 Obligation::Window { .. }
@@ -776,5 +915,42 @@ impl Intent {
             Outcome::NotStarted | Outcome::Unconfirmed => true,
             Outcome::Confirmed | Outcome::Failed => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod terminal_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn journal_terminal_wire_keeps_flat_tmux_records_and_rejects_mixed_hosts() {
+        let old = json!({"pane":"%7","server":42,"pid":31,"start":"ticks:81"});
+        let launch: LaunchIdentity = serde_json::from_value(old.clone()).unwrap();
+        assert!(launch.host.tmux().unwrap().server_start.is_none());
+        assert_eq!(serde_json::to_value(launch).unwrap(), old);
+
+        let old = json!({"server":42,"server_start":21,"socket":"/var/tmux","since_ms":3,
+            "pane":"%7","adopted":true,"asked":true,"idle_shell":"%1"});
+        let opening: Opening = serde_json::from_value(old.clone()).unwrap();
+        let tmux = opening.tmux().unwrap();
+        assert!(tmux.adopted);
+        assert_eq!(serde_json::to_value(&opening).unwrap(), old);
+
+        let opened = opening.opened(tmux.opened("%7".into()), None);
+        let old = json!({"server":42,"server_start":21,"socket":"/var/tmux","since_ms":3,
+            "pane":"%7","idle_shell":"%1"});
+        assert_eq!(serde_json::to_value(&opened).unwrap(), old);
+        assert_eq!(serde_json::from_value::<OpenedPane>(old).unwrap(), opened);
+
+        let herdr = json!({"since_ms":3,"herdr":{"core":{"id":"core-a"},
+            "asked":{"token":"123-4","acknowledged":"t1"}}});
+        let opening: Opening = serde_json::from_value(herdr.clone()).unwrap();
+        assert!(opening.tmux().is_none());
+        assert_eq!(serde_json::to_value(opening).unwrap(), herdr);
+        assert!(serde_json::from_value::<LaunchIdentity>(json!({"herdr":null})).is_err());
+        let mut mixed = herdr;
+        mixed["pane"] = json!("%7");
+        assert!(serde_json::from_value::<Opening>(mixed).is_err());
     }
 }

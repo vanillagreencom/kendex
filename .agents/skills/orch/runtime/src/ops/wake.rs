@@ -127,6 +127,31 @@ pub struct HerdrWake {
 }
 
 impl WakeTarget {
+    pub(crate) fn controller_herdr(
+        controller: &agent_runtime::controller::Overseer,
+        binding: agent_runtime::host::HerdrController,
+    ) -> Option<Self> {
+        Some(Self::Herdr {
+            herdr: HerdrWake {
+                binding,
+                generation: controller.generation?,
+                lookup: controller.native_lookup()?,
+            },
+        })
+    }
+
+    /// A pending resume belongs to the same immutable binding and native
+    /// lookup as the saved delivery receipt. Keep the old tmux row key.
+    pub(crate) fn controller_resume_key(&self) -> String {
+        match self {
+            Self::Tmux { pane, server, .. } => format!("{server} {pane}"),
+            Self::Herdr { herdr } => format!(
+                "herdr:{}",
+                serde_json::to_string(herdr).expect("a Herdr wake identity is JSON data"),
+            ),
+        }
+    }
+
     pub(crate) fn tmux(
         &self,
         pane: Option<&str>,

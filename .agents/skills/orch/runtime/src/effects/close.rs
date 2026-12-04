@@ -1787,7 +1787,12 @@ impl Close<'_> {
     /// a hosted Pi pane between turns among them; a read that fails, the
     /// provider's status or its capture, refuses `pane-read-failed`.
     fn await_exit(&self, processes: Option<u32>) -> Result<()> {
-        let pane = self.lane.launch.as_ref().and_then(|l| l.pane.clone());
+        let pane = self
+            .lane
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.host.tmux())
+            .and_then(|tmux| tmux.pane.as_deref());
         if pane.is_none() && self.caps.pane != PaneKind::Verb {
             return Ok(());
         }
@@ -1824,7 +1829,7 @@ impl Close<'_> {
         }
         let harness = self.who.harness.as_deref().unwrap_or("unknown");
         let count = processes.map(|p| p.to_string()).unwrap_or_default();
-        let pane = pane.as_deref().unwrap_or("");
+        let pane = pane.unwrap_or("");
         Err(refused(
             "exit-timeout",
             &[

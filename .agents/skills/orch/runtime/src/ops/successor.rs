@@ -225,7 +225,7 @@ pub fn successor(
     if mark == Some(MarkKind::Headroom)
         && let Some(standing) = fleet.as_ref().and_then(|fleet| fleet.overseer.as_ref())
         && let Some(record) = Record::read(Some(standing))
-        && Some(record.pane.as_str()) == predecessor
+        && Some(record.predecessor_name().as_str()) == predecessor
         && record.harness == Some(Harness::Claude)
         && serde_json::to_value(record.expected()).ok().as_ref() == Some(&reply["expected"])
         && let Some(reading) = reset_context(settings, &record, standing, now)
@@ -258,7 +258,7 @@ fn reset_context(
     let context::Owned::Own(reading) = context::own(
         &path,
         record.session_rows.as_deref(),
-        &record.pane_key(),
+        &record.terminal_key(),
         record.harness,
     ) else {
         return None;

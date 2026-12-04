@@ -9,7 +9,7 @@
 //! here detached and whose harness is confirmed through the provider. Every
 //! host read and write here goes through [`Operation`] or the one runner.
 
-use agent_runtime::intent::LaunchIdentity;
+use agent_runtime::intent::{LaunchIdentity, TerminalHost, TmuxLaunch};
 use agent_runtime::record;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -828,13 +828,23 @@ fn lane_words(intent: &mut LaunchIntent, cwd: &Path, attempt: &str) {
 /// start travels with the pane, so the lane's pane key carries it.
 fn with_pane(opened: &OpenedPane, outcome: EffectOutcome) -> EffectOutcome {
     let mut outcome = outcome;
-    outcome.annotate("pane", json!(opened.pane));
-    outcome.annotate("server", json!(opened.server));
+    let host = match &opened.host {
+        TerminalHost::Tmux(tmux) => {
+            outcome.annotate("pane", json!(tmux.pane));
+            outcome.annotate("server", json!(tmux.server));
+            TerminalHost::Tmux(TmuxLaunch {
+                pane: Some(tmux.pane.clone()),
+                server: Some(tmux.server),
+                server_start: Some(tmux.server_start),
+            })
+        }
+        TerminalHost::Herdr { herdr } => TerminalHost::Herdr {
+            herdr: herdr.clone(),
+        },
+    };
     outcome.with_wire(Wire {
         launch: Some(LaunchIdentity {
-            pane: Some(opened.pane.clone()),
-            server: Some(opened.server),
-            server_start: Some(opened.server_start),
+            host,
             pid: None,
             start: None,
         }),
@@ -1124,7 +1134,8 @@ fn open_and_confirm(
             return Ok(outcome);
         }
     };
-    let mut opened = opening.into_opened(pane.id.clone(), None);
+    let tmux = opening.tmux().expect("a lane window uses a tmux opening");
+    let mut opened = opening.opened(tmux.opened(pane.id.clone()), None);
     // The window exists and the line is typed: the window-opened phase is
     // recorded before the wait, the receipt standing until it is read.
     operation.record_phase(Phase::WindowOpened {
@@ -2041,9 +2052,11 @@ fn detached_launch(
         match operation.publish_pane(Published::Target, &pane, observation.clone())? {
             Ok(outcome) => outcome.with_wire(Wire {
                 launch: Some(LaunchIdentity {
-                    pane: Some(pane.id.clone()),
-                    server: Some(u64::from(pane.server.pid)),
-                    server_start: Some(pane.server.start),
+                    host: TerminalHost::Tmux(TmuxLaunch {
+                        pane: Some(pane.id.clone()),
+                        server: Some(u64::from(pane.server.pid)),
+                        server_start: Some(pane.server.start),
+                    }),
                     pid: None,
                     start: None,
                 }),
@@ -2596,7 +2609,8 @@ fn launch_outcome(
 ) -> Result<EffectOutcome> {
     Ok(match polled {
         Polled::Ready { identity } => {
-            let mut observation = json!({"pane": opened.pane, "server": opened.server});
+            let tmux = opened.tmux().expect("a lane window uses a tmux opening");
+            let mut observation = json!({"pane": tmux.pane, "server": tmux.server});
             // The id the launch fixed, else the one lead session that
             // appeared for the cwd since the window opened, under the
             // account home or the harness's default home. Zero or several
@@ -2675,13 +2689,16 @@ fn launch_outcome(
             match operation.publish(Published::Target, opened, &identity, observation.clone())? {
                 Ok(outcome) => outcome.with_wire(Wire {
                     launch: Some(LaunchIdentity {
-                        pane: Some(opened.pane.clone()),
-                        server: Some(opened.server),
-                        server_start: Some(opened.server_start),
+                        host: TerminalHost::Tmux(TmuxLaunch {
+                            pane: Some(tmux.pane.clone()),
+                            server: Some(tmux.server),
+                            server_start: Some(tmux.server_start),
+                        }),
                         pid: Some(wire_identity.pid as u64),
                         start: Some(wire_identity.start.clone()),
                     }),
                     session_id,
+                    server_socket: Some(tmux.socket.clone()),
                     window: Some(format!("{tmux_session}:{item}")),
                     home: opened.home.clone(),
                     members,
@@ -2814,12 +2831,16 @@ fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
                 identity,
                 registered,
             } => {
-                let opened = opening.into_opened(pane.id.clone(), Some(identity));
+                let tmux = opening
+                    .tmux()
+                    .expect("a recovered tmux pane has a tmux opening");
+                let opened = opening.opened(tmux.opened(pane.id.clone()), Some(identity));
                 operation.record_phase(Phase::WindowOpened {
                     opened: opened.clone(),
                 })?;
                 (opened, Some(registered))
             }
+            Recovered::Herdr { opened } => (*opened, None),
             Recovered::Pending { note, cause } => {
                 let mut outcome =
                     operation.hold(opening_observation("launch", note, cause.as_deref()));
@@ -2864,6 +2885,14 @@ fn judge_opened(
     item: &str,
     opened: &OpenedPane,
 ) -> Result<EffectOutcome> {
+    if opened.tmux().is_none() {
+        // Managed Herdr opens are controller effects. Hold inconsistent lane
+        // records with their captured obligations so a close can recover them.
+        return Ok(operation.hold(json!({
+            "reconcile": "launch",
+            "cause": "lane-terminal-host-mismatch",
+        })));
+    }
     let pane = match operation.observe_pane(opened)? {
         Observed::Unobservable { cause } => {
             return Ok(launch_pane_unconfirmed(

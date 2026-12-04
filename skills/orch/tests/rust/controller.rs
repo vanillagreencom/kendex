@@ -2796,49 +2796,73 @@ fn register_runner(server: &Server) -> Runner {
     runner
 }
 
+struct PrivateHerdrController {
+    root: std::path::PathBuf,
+}
+
+const HERDR_CONTROLLER_GUARD: &str = "#!/bin/sh\nif [ \"${AGENT_RUNTIME_MANAGED+x}\" = x ] && [ \"$1\" = --first-start ] && [ \"$2\" = -- ]; then\n  shift 2\n  unset AGENT_RUNTIME_MANAGED\n  umask 027\n  exec \"$@\"\nfi\nexec sleep 60\n";
+
+impl PrivateHerdrController {
+    fn available() -> bool {
+        std::process::Command::new("hc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    fn hc(&self, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("hc")
+            .args(args)
+            .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_RUNTIME_DIR", &self.root)
+            .env("HC_SOCKET", self.root.join("hc.sock"))
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output()
+            .unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        let output = self.hc(args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        output
+    }
+
+    fn start(root: std::path::PathBuf, shell: &str) -> Self {
+        let core = Self { root };
+        let config = core.root.join("config/herdr-core");
+        let guard = core.root.join(".local/bin/agent-terminal-shell");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(guard.parent().unwrap()).unwrap();
+        write_executable(&guard, shell);
+        std::fs::write(
+            config.join("config.toml"),
+            format!("shell = {}\nnotes = false\n", json!([guard])),
+        )
+        .unwrap();
+        core.run(&["server", "start"]);
+        core
+    }
+}
+
+impl Drop for PrivateHerdrController {
+    fn drop(&mut self) {
+        let _ = self.hc(&["server", "stop"]);
+    }
+}
+
 #[test]
 fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Output};
 
-    if !Command::new("hc")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
+    if !PrivateHerdrController::available() {
         return;
-    }
-    struct Core {
-        root: std::path::PathBuf,
-    }
-    impl Core {
-        fn hc(&self, args: &[&str]) -> Output {
-            Command::new("hc")
-                .args(args)
-                .env("HOME", &self.root)
-                .env("XDG_CONFIG_HOME", self.root.join("config"))
-                .env("XDG_DATA_HOME", self.root.join("data"))
-                .env("XDG_CACHE_HOME", self.root.join("cache"))
-                .env("XDG_STATE_HOME", self.root.join("state"))
-                .env("XDG_RUNTIME_DIR", &self.root)
-                .env("HC_SOCKET", self.root.join("hc.sock"))
-                .env_remove("HC_TERMINAL_ID")
-                .env_remove("HC_TERMINAL_SOCKET")
-                .env_remove("TMUX")
-                .env_remove("TMUX_PANE")
-                .output()
-                .unwrap()
-        }
-        fn run(&self, args: &[&str]) -> Output {
-            let output = self.hc(args);
-            assert!(output.status.success(), "{}", stderr(&output));
-            output
-        }
-    }
-    impl Drop for Core {
-        fn drop(&mut self) {
-            let _ = self.hc(&["server", "stop"]);
-        }
     }
     let write_executable = |path: &Path, script: &str| {
         std::fs::write(path, script).unwrap();
@@ -2853,25 +2877,26 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         let dir = project.join("tmp/lane-mail/overseer");
         std::fs::create_dir_all(&hooks).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
-        let core = Core {
-            root: parent.path().join("hc"),
-        };
-        let config = core.root.join("config/herdr-core");
-        let guard = core.root.join(".local/bin/agent-terminal-shell");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::create_dir_all(guard.parent().unwrap()).unwrap();
-        write_executable(&guard, "#!/bin/sh\nexec sleep 30\n");
-        std::fs::write(
-            config.join("config.toml"),
-            format!("shell = {}\n", json!([guard])),
-        )
-        .unwrap();
-        core.run(&["server", "start"]);
+        let core =
+            PrivateHerdrController::start(parent.path().join("hc"), "#!/bin/sh\nexec sleep 30\n");
+        let config = core.root.join("config/herdr-core/config.toml");
 
         let harness = project.join("claude");
         let registration = project.join("registration.json");
         let fleet = project.join("workflow-state-oversee.json");
         let gate = project.join("run-heal");
+        let wrong_entry = core.root.join("agent-terminal-shell");
+        write_executable(&wrong_entry, "#!/bin/sh\nexit 0\n");
+        let wrong_config = format!("shell = {}\n", json!([wrong_entry]));
+        let scenarios = [
+            ("", "hc-entry-missing"),
+            ("shell = [", "hc-entry-unreadable"),
+            ("shell = ['/bin/sh']\n", "hc-entry-ineligible"),
+            (&wrong_config, "hc-entry-ineligible"),
+        ];
+        let admission = project.join("admission");
+        std::fs::create_dir(&admission).unwrap();
+        let original_config = std::fs::read(&config).unwrap();
         let turn_reply = project.join("turn-stderr");
         let finished = project.join("turn-finished");
         let halt_connects = project.join("halt-connects");
@@ -2924,6 +2949,8 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
                 claim::Written::Claimed
             );
         }
+        let managed_gate = project.join("run-managed-row");
+        let managed_result = project.join("managed-row-done");
         let hook_payload = project.join("hook.json");
         std::fs::write(
             &hook_payload,
@@ -2973,7 +3000,7 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         let orch = binary();
         let shell = |path: &Path| format!("'{}'", path.display());
         let script = format!(
-            "#!/bin/bash\n{stale_tmux}\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload} 2>{turn_reply}\nprobe() {{ : >\"$2\"; PATH={tools}:\"$PATH\" FIXTURE_CONNECTS=\"$2\" {orch} turn-end --hook-dir {hook_dir} \"$1\" <{payload}; }}\nprobe halt {halt_connects}\nprobe deliver {deliver_connects}\n: >{finished}\nexec sleep 30\n",
+            "#!/bin/bash\n{stale_tmux}\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\nfor row in {admission_rows}; do\n  while [ ! -f {admission}/\"$row.ready\" ]; do sleep 0.02; done\n  {orch} register --fleet >{admission}/\"$row.pending\"\n  mv {admission}/\"$row.pending\" {admission}/\"$row.json\"\ndone\nwhile [ ! -f {admission}/eligible ]; do sleep 0.02; done\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload} 2>{turn_reply}\nprobe() {{ : >\"$2\"; PATH={tools}:\"$PATH\" FIXTURE_CONNECTS=\"$2\" {orch} turn-end --hook-dir {hook_dir} \"$1\" <{payload}; }}\nprobe halt {halt_connects}\nprobe deliver {deliver_connects}\n: >{finished}\nwhile [ ! -f {managed_gate} ]; do sleep 0.02; done\nread -r AGENT_RUNTIME_TERMINAL <{managed_gate}\nexport AGENT_RUNTIME_TERMINAL AGENT_RUNTIME_LAUNCH_AGENT=controller HC_SOCKET=/dev/null/herdr-unreachable.sock\nunset TMUX TMUX_PANE HC_TERMINAL_ID HC_TERMINAL_SOCKET\n{orch} turn-end --hook-dir {hook_dir} row StopFailure <{payload} >{managed_result}\nexec sleep 30\n",
             project = shell(&project),
             home = shell(&project.join("home")),
             harness = shell(&harness),
@@ -2981,6 +3008,8 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
             hook_dir = shell(&hooks),
             payload = shell(&hook_payload),
             first = if start_row_first { "row" } else { ":" },
+            admission = shell(&admission),
+            admission_rows = if start_row_first { "0 1 2 3" } else { "" },
             registration = shell(&registration),
             gate = shell(&gate),
             mail = shell(&mail),
@@ -2989,6 +3018,8 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
             tools = shell(&tools),
             halt_connects = shell(&halt_connects),
             deliver_connects = shell(&deliver_connects),
+            managed_gate = shell(&managed_gate),
+            managed_result = shell(&managed_result),
         );
         write_executable(&harness, &script);
         let out = core.run(&[
@@ -3004,6 +3035,30 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         ]);
         let terminal: Value = serde_json::from_slice(&out.stdout).unwrap();
         let address = terminal["address"].as_str().unwrap();
+        if start_row_first {
+            let initial_fleet = std::fs::read(&fleet).unwrap();
+            for (index, (entry, key)) in scenarios.into_iter().enumerate() {
+                std::fs::write(&config, entry).unwrap();
+                std::fs::write(admission.join(format!("{index}.ready")), "").unwrap();
+                let refusal = wait_reply(
+                    &admission.join(format!("{index}.json")),
+                    Duration::from_secs(10),
+                    || stderr(&core.hc(&["read", address])),
+                );
+                assert_eq!(refusal["refusal"]["key"], key, "{refusal}");
+                assert_eq!(
+                    refusal["refusal"]["fields"],
+                    json!([["provisioning", "FLT-1889/BRAD-362"]]),
+                    "{refusal}"
+                );
+                assert_eq!(std::fs::read(&fleet).unwrap(), initial_fleet);
+                let detail: Value =
+                    serde_json::from_slice(&core.run(&["get", "--json", address]).stdout).unwrap();
+                assert!(detail["labels"]["kendex.launch"].is_null(), "{detail}");
+            }
+            std::fs::write(&config, original_config).unwrap();
+        }
+        std::fs::write(admission.join("eligible"), "").unwrap();
         let registered = wait_reply(&registration, Duration::from_secs(10), || {
             stderr(&core.hc(&["read", address]))
         });
@@ -3058,6 +3113,59 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
                     .contains("--peek")
             );
         }
+
+        let binding: agent_runtime::host::HerdrController =
+            serde_json::from_value(controller()["herdr"].clone()).unwrap();
+        let key = format!(
+            "{}/{}",
+            binding.terminal.core.id(),
+            binding.terminal.address.as_str()
+        );
+        let events = agent_runtime::rows::herdr_session_file(&dir, &binding);
+        let previous = std::fs::read_to_string(&events).unwrap_or_default();
+        std::fs::write(&managed_gate, format!("{key}\n")).unwrap();
+        wait_until(
+            "confined-style hook writes to the exact binding's rows",
+            SETTLE,
+            || {
+                std::fs::read_to_string(&events).is_ok_and(|rows| {
+                    rows.strip_prefix(&previous)
+                        .is_some_and(|added| added.contains("StopFailure"))
+                })
+            },
+        );
+        assert!(managed_result.is_file());
+        let bound_rows = std::fs::read(&events).unwrap();
+
+        let mut unrelated = isolated();
+        runner.apply_env(&mut unrelated);
+        let attempted = unrelated
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env(agent_runtime::host::HERDR_TERMINAL_VAR, &key)
+            .env(agent_runtime::launch::LAUNCH_AGENT_VAR, "controller")
+            .env("HC_SOCKET", "/dev/null/herdr-unreachable.sock")
+            .env("CLAUDE_CONFIG_DIR", project.join("home"))
+            .env("CLAUDE_PROJECT_DIR", &project)
+            .current_dir(&project)
+            .args([
+                "turn-end",
+                "--hook-dir",
+                hooks.to_str().unwrap(),
+                "row",
+                "StopFailure",
+            ])
+            .stdin(std::fs::File::open(&hook_payload).unwrap())
+            .output()
+            .unwrap();
+        assert!(attempted.status.success(), "{}", stderr(&attempted));
+        assert_eq!(
+            std::fs::read(&events).unwrap(),
+            bound_rows,
+            "the inherited key alone cannot write bound rows"
+        );
 
         let socket = core.root.join("hc.sock");
         let config = core.root.join("config");
@@ -8755,6 +8863,117 @@ fn run_hook(
 
 const MODEL_SWITCHED: &str = "lane-mail-check: model-switched=fable observed=claude-sonnet-5-5";
 
+#[test]
+fn a_herdr_controllers_model_switch_publishes_the_successor_and_retains_fleet_tmux_reach() {
+    use agent_runtime::launch::shell_quote;
+
+    if !PrivateHerdrController::available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let root = runner.state_dir().canonicalize().unwrap();
+    let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
+    let socket = core.root.join("hc.sock");
+    let hooks = root.join(".claude/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let payload = root.join("model-switch.json");
+    let result = root.join("model-switch-result");
+    let diagnostic = root.join("model-switch-stderr");
+    let harness = root.join("claude");
+    let shell = |path: &Path| shell_quote(path.to_str().unwrap());
+    let trigger = "while IFS= read -r line; do\n";
+    let stub = std::fs::read_to_string(stub("stub-confirm")).unwrap();
+    assert_eq!(stub.matches(trigger).count(), 1);
+    write_executable(
+        &harness,
+        stub.replace(
+            trigger,
+            &format!(
+                "{trigger}  if [ \"$line\" = 'switch model now' ]; then\n    AGENT_RUNTIME_HOST=hc HC_SOCKET={socket} ORCH_STATE_DIR={root} AGENT_RUNTIME_HARNESS_BINARIES=claude={harness} LANE_MAIL_CLI={mail} {orch} --no-private-env turn-end --hook-dir {hooks} <{payload} >{result} 2>{diagnostic}\n    continue\n  fi\n",
+                socket = shell(&socket),
+                root = shell(&root),
+                mail = shell(lane_mail()),
+                harness = shell(&harness),
+                orch = shell(&binary()),
+                hooks = shell(&hooks),
+                payload = shell(&payload),
+                result = shell(&result),
+                diagnostic = shell(&diagnostic),
+            ),
+        ),
+    );
+
+    let fleet_socket = server.socket.to_str().unwrap();
+    let mut fleet = runner.fleet();
+    fleet["controller"] = json!({"server_socket": fleet_socket});
+    runner.write_fleet(&fleet);
+    let mut launch = pending(&root);
+    launch["model"] = json!("fable");
+    let started = runner.op_fleet_env(
+        &json!({"op": "start-controller", "controller": launch}),
+        &[
+            ("AGENT_RUNTIME_HOST", "hc"),
+            ("HC_SOCKET", socket.to_str().unwrap()),
+            (
+                "AGENT_RUNTIME_HARNESS_BINARIES",
+                &format!("claude={}", harness.display()),
+            ),
+        ],
+    );
+    let outcome = effect_report(&started);
+    assert_eq!(outcome["intent"]["outcome"], "confirmed", "{outcome}");
+    let predecessor = runner.fleet()["controller"].clone();
+    let generation = predecessor["generation"].as_u64().unwrap();
+    let address = predecessor["herdr"]["terminal"]["address"]
+        .as_str()
+        .unwrap();
+    std::fs::write(
+        &payload,
+        json!({
+            "hook_event_name": "PostModelSwitch",
+            "session_id": predecessor["session_id"],
+            "to_model": "claude-sonnet-5-5",
+            "cwd": root,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    core.run(&["send", address, "switch model now"]);
+    wait_until(
+        "model recovery is admitted or the hook replies",
+        SETTLE,
+        || {
+            runner.fleet()["intents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|intent| intent["op"] == "request-transfer")
+                || std::fs::metadata(&result).is_ok_and(|meta| meta.len() > 0)
+        },
+    );
+    assert!(
+        runner.fleet()["intents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|intent| intent["op"] == "request-transfer"),
+        "stdout: {:?}\nstderr: {:?}",
+        std::fs::read_to_string(&result),
+        std::fs::read_to_string(&diagnostic),
+    );
+    recovered(&runner, &root, generation, "fable", &predecessor["account"]);
+    let successor = runner.fleet()["controller"].clone();
+    assert_eq!(successor["server_socket"], fleet_socket);
+    assert_eq!(
+        successor["herdr"]["terminal"]["core"],
+        predecessor["herdr"]["terminal"]["core"]
+    );
+    assert_ne!(successor["herdr"]["terminal"]["address"], address);
+}
+
 /// The recovery the real hook asked after a model switch, followed to its
 /// settled outcome: the transfer of generation `generation` confirmed, the
 /// successor published on the model the predecessor was launched with
@@ -9962,6 +10181,138 @@ fn resume_controller_resumes_the_recorded_session_on_its_own_server_and_watch() 
     ] {
         assert!(watch.windows(2).any(|w| w == pair), "{pair:?}: {watch:?}");
     }
+}
+
+#[test]
+fn a_herdr_fleet_keeps_the_socket_of_its_first_confirmed_tmux_lane() {
+    if !PrivateHerdrController::available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first = Server::start(dir.path(), "fleet");
+    let alternate = tempfile::tempdir_in(dir.path()).unwrap();
+    let second = Server::start(alternate.path(), "fleet");
+    let runner = suite_runner(&first, "stub-confirm");
+    runner.init_fleet();
+    let root = runner.state_dir().canonicalize().unwrap();
+    let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
+    let socket = core.root.join("hc.sock");
+    let start = runner.op_fleet_env(
+        &json!({"op": "start-controller", "controller": pending(&root)}),
+        &[
+            ("AGENT_RUNTIME_HOST", "hc"),
+            ("HC_SOCKET", socket.to_str().unwrap()),
+            ("TMUX", ""),
+        ],
+    );
+    let started = effect_report(&start);
+    assert_eq!(started["intent"]["outcome"], "confirmed", "{started}");
+    let controller = runner.fleet()["controller"].clone();
+    assert!(controller.get("server_socket").is_none(), "{controller}");
+
+    for (item, server) in [("KEN-1", &first), ("KEN-2", &second)] {
+        let env = format!("{},0,0", server.socket.display());
+        let launched =
+            effect_report(&runner.op_fleet_env(&launch_request(item, &root), &[("TMUX", &env)]));
+        assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+        assert_eq!(launched["lane"]["launch"]["server"], server.pid);
+        let after = runner.fleet()["controller"].clone();
+        assert_eq!(after["server_socket"], json!(first.socket), "{after}");
+        assert_eq!(after["herdr"], controller["herdr"]);
+    }
+}
+
+#[test]
+fn a_dead_herdr_controller_resumes_its_recorded_session_without_a_tmux_socket() {
+    use orch_runtime::watch::claim;
+
+    if !PrivateHerdrController::available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let root = runner.state_dir().canonicalize().unwrap();
+    plant_followed_base(&root);
+    let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
+    let socket = core.root.join("hc.sock");
+    let state = agent_runtime::record::fleet_path(&root);
+    let start = runner.op_fleet_env(
+        &json!({"op": "start-controller", "controller": pending(&root)}),
+        &[
+            ("AGENT_RUNTIME_HOST", "hc"),
+            ("HC_SOCKET", socket.to_str().unwrap()),
+            ("TMUX", ""),
+        ],
+    );
+    let started = effect_report(&start);
+    assert_eq!(started["intent"]["outcome"], "confirmed", "{started}");
+    let before = runner.fleet()["controller"].clone();
+    assert!(before.get("server_socket").is_none(), "{before}");
+
+    let watch = Owned::sleep();
+    let agent_runtime::reading::Reading::Live(identity) =
+        agent_runtime::process::identity(watch.pid())
+    else {
+        panic!("watch fixture did not start");
+    };
+    let paths = claim::Paths::of(&state).unwrap();
+    assert_eq!(
+        claim::write(
+            &paths,
+            &claim::Record {
+                identity: &identity,
+                pane: "",
+                origin: "fixture",
+                script: "fixture",
+                cwd: root.to_str().unwrap(),
+                cleanup: None,
+            },
+        )
+        .unwrap(),
+        claim::Written::Claimed
+    );
+    std::fs::write(
+        &paths.flags,
+        serde_json::to_vec(&claim::StartFlags {
+            interval: 240,
+            max_loops: 25,
+            since: None,
+            repos: vec!["acme/one".to_owned()],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let address = before["herdr"]["terminal"]["address"].as_str().unwrap();
+    core.run(&["kill", address]);
+    let resume = runner.run_in(
+        &root,
+        &["resume-controller", "--fleet"],
+        &[
+            ("AGENT_RUNTIME_HOST", "tmux"),
+            ("HC_SOCKET", socket.to_str().unwrap()),
+            ("TMUX", ""),
+        ],
+    );
+    assert!(
+        resume.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&resume.stdout),
+        stderr(&resume),
+    );
+    let resumed = runner.fleet()["controller"].clone();
+    assert_eq!(
+        resumed["generation"],
+        before["generation"].as_u64().unwrap() + 1
+    );
+    assert_eq!(resumed["session_id"], before["session_id"]);
+    assert_eq!(
+        resumed["herdr"]["terminal"]["core"],
+        before["herdr"]["terminal"]["core"]
+    );
+    assert_ne!(resumed["herdr"]["terminal"]["address"], address);
+    assert!(resumed.get("server_socket").is_none(), "{resumed}");
 }
 
 /// The checkout a resume starts from, by what stands before it.
