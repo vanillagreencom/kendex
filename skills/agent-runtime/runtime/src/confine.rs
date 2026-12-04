@@ -172,6 +172,758 @@ impl WorkerView<'_> {
     }
 }
 
+/// Enrollment inputs from lane-host-worker. Paths and descriptors belong
+/// to the same privileged launch, before any assignment command can run.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "the non-Linux launch refuses before consuming the Linux contract"
+    )
+)]
+pub struct WorkerNetwork {
+    binding: WorkerNetworkBinding,
+    net_fd: i32,
+    user_fd: i32,
+    proof_fd: i32,
+    release_fd: i32,
+    gate_program: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerNetworkBinding {
+    assignment: String,
+    policy: String,
+    launcher: String,
+    image: String,
+    worker_uid: u32,
+    worker_gid: u32,
+    transport_uid: u32,
+    transport_gid: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+struct WorkerObject {
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+struct WorkerPipe {
+    fd: i32,
+    object: WorkerObject,
+}
+
+/// Internal handoff to the existing runtime executable in the image.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerGate {
+    binding: WorkerNetworkBinding,
+    netns: WorkerObject,
+    userns: WorkerObject,
+    outer_ns: [WorkerObject; 4],
+    image_root: WorkerObject,
+    checkout: WorkerObject,
+    streams: [WorkerObject; 3],
+    proof: WorkerPipe,
+    release: WorkerPipe,
+}
+
+impl std::str::FromStr for WorkerNetwork {
+    type Err = Error;
+
+    fn from_str(json: &str) -> Result<Self> {
+        serde_json::from_str(json).map_err(|_| worker_network_refusal("contract"))
+    }
+}
+
+impl std::str::FromStr for WorkerGate {
+    type Err = Error;
+
+    fn from_str(json: &str) -> Result<Self> {
+        serde_json::from_str(json).map_err(|_| worker_network_refusal("gate-contract"))
+    }
+}
+
+fn worker_network_refusal(cause: &'static str) -> Error {
+    Error::refused("worker-network-unavailable", &[("cause", cause)])
+}
+
+#[cfg(not(target_os = "linux"))]
+impl WorkerView<'_> {
+    pub fn network_command(
+        &self,
+        _record: &Path,
+        _argv: &[OsString],
+        _network: WorkerNetwork,
+    ) -> Result<(Vec<OsString>, [std::fs::File; 2])> {
+        Err(unavailable("worker-linux-required", None))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl WorkerGate {
+    pub fn exec(self, _argv: &[OsString]) -> Error {
+        unavailable("worker-linux-required", None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "inspect and carry Linux file and namespace descriptors"
+)]
+mod worker_network {
+    use super::{
+        CONFINED_VAR, WorkerGate, WorkerNetwork, WorkerObject, WorkerPipe, WorkerView,
+        worker_close_on_exec, worker_network_refusal as refuse,
+    };
+    use crate::error::{Error, Result};
+    use std::collections::BTreeSet;
+    use std::ffi::{OsString, c_int};
+    use std::fs::{self, File, Metadata, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const OTHER_NAMESPACES: [&str; 4] = ["user", "pid", "ipc", "mnt"];
+    const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
+    const RELEASE: &[u8] = b"worker-network-release-v1\n";
+
+    fn object(entry: &Metadata) -> WorkerObject {
+        WorkerObject {
+            dev: entry.dev(),
+            ino: entry.ino(),
+        }
+    }
+
+    fn path_object(path: impl AsRef<Path>) -> Result<WorkerObject> {
+        fs::metadata(path)
+            .map(|entry| object(&entry))
+            .map_err(|_| refuse("view-identity"))
+    }
+
+    fn namespaces() -> Result<[WorkerObject; 4]> {
+        let [user, pid, ipc, mnt] =
+            OTHER_NAMESPACES.map(|name| path_object(format!("/proc/self/ns/{name}")));
+        Ok([user?, pid?, ipc?, mnt?])
+    }
+
+    fn fd_path(fd: i32) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{fd}"))
+    }
+
+    fn duplicate(fd: i32) -> Result<File> {
+        if fd <= 2 {
+            return Err(refuse("contract-descriptor"));
+        }
+        // SAFETY: fcntl takes scalar arguments and creates a new owned fd.
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if copy < 0 {
+            return Err(refuse("contract-descriptor"));
+        }
+        // SAFETY: successful F_DUPFD_CLOEXEC returned a live, uniquely owned fd.
+        Ok(unsafe { File::from_raw_fd(copy) })
+    }
+
+    fn flags(fd: i32) -> io::Result<i32> {
+        // SAFETY: F_GETFL takes scalar arguments and fails for a closed fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(flags)
+    }
+
+    fn pipe(fd: i32, mode: i32) -> Result<WorkerObject> {
+        let entry = fs::metadata(fd_path(fd)).map_err(|_| refuse("pipe"))?;
+        let target = fs::read_link(fd_path(fd)).map_err(|_| refuse("pipe"))?;
+        if !entry.file_type().is_fifo()
+            || target.as_os_str() != OsString::from(format!("pipe:[{}]", entry.ino()))
+            || flags(fd).map_err(|_| refuse("pipe"))? & libc::O_ACCMODE != mode
+        {
+            return Err(refuse("pipe"));
+        }
+        Ok(object(&entry))
+    }
+
+    fn stream(fd: i32, mode: i32) -> Result<WorkerObject> {
+        let entry = fs::metadata(fd_path(fd)).map_err(|_| refuse("stream"))?;
+        if entry.file_type().is_char_device() && entry.rdev() == libc::makedev(1, 3) {
+            let access =
+                flags(fd).map_err(|_| refuse("stream"))? & (libc::O_PATH | libc::O_ACCMODE);
+            if access == mode || access == libc::O_RDWR {
+                return Ok(object(&entry));
+            }
+        }
+        pipe(fd, mode).map_err(|_| refuse("stream"))
+    }
+
+    fn streams() -> Result<[WorkerObject; 3]> {
+        Ok([
+            stream(0, libc::O_RDONLY)?,
+            stream(1, libc::O_WRONLY)?,
+            stream(2, libc::O_WRONLY)?,
+        ])
+    }
+
+    fn namespace_object(file: &File, kind: c_int) -> Result<WorkerObject> {
+        // SAFETY: NS_GET_NSTYPE (linux/nsfs.h) reads the type of the live fd.
+        if unsafe { libc::ioctl(file.as_raw_fd(), 0xB703) } != kind {
+            return Err(refuse("namespace-type"));
+        }
+        file.metadata()
+            .map(|entry| object(&entry))
+            .map_err(|_| refuse("namespace-identity"))
+    }
+
+    fn owning_namespace(net: &File) -> Result<File> {
+        // SAFETY: NS_GET_USERNS takes no pointer and returns a new owned fd.
+        let fd = unsafe { libc::ioctl(net.as_raw_fd(), 0xB701) };
+        if fd < 0 {
+            return Err(refuse("namespace-owner"));
+        }
+        // SAFETY: successful NS_GET_USERNS returned a live, uniquely owned fd.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    impl WorkerView<'_> {
+        /// Only lane-host-worker supplies this contract, after joining the
+        /// pinned network. Retain its gate pipe copies through group lead.
+        pub fn network_command(
+            &self,
+            record: &Path,
+            argv: &[OsString],
+            network: WorkerNetwork,
+        ) -> Result<(Vec<OsString>, [File; 2])> {
+            let mut args = self.command(record, &[])?;
+            let WorkerNetwork {
+                binding,
+                net_fd,
+                user_fd,
+                proof_fd,
+                release_fd,
+                gate_program,
+            } = network;
+            // SAFETY: UID/GID reads take no arguments and touch no caller memory.
+            let (uid, euid, gid, egid) = unsafe {
+                (
+                    libc::getuid(),
+                    libc::geteuid(),
+                    libc::getgid(),
+                    libc::getegid(),
+                )
+            };
+            if uid == 0
+                || gid == 0
+                || (uid, gid) != (euid, egid)
+                || (uid, gid) != (binding.worker_uid, binding.worker_gid)
+                || binding.transport_uid == 0
+                || binding.transport_gid == 0
+                || binding.transport_uid == uid
+                || binding.transport_gid == gid
+            {
+                return Err(refuse("worker-credentials"));
+            }
+            let net = duplicate(net_fd)?;
+            let user = duplicate(user_fd)?;
+            let netns = namespace_object(&net, libc::CLONE_NEWNET)?;
+            let userns = namespace_object(&user, libc::CLONE_NEWUSER)?;
+            if path_object("/proc/self/ns/net")? != netns
+                || namespace_object(&owning_namespace(&net)?, libc::CLONE_NEWUSER)? != userns
+            {
+                return Err(refuse("namespace-identity"));
+            }
+
+            let relative = gate_program
+                .strip_prefix("/")
+                .map_err(|_| refuse("gate-program"))?;
+            let host_gate = self.image.join(relative);
+            if !matches!(relative.components().next(), Some(Component::Normal(root))
+                if !["workspace", "dev", "proc", "run", "tmp"].iter().any(|name| root == *name))
+                || !relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                || host_gate.canonicalize().ok().as_deref() != Some(host_gate.as_path())
+                || !super::executable(&host_gate)
+            {
+                return Err(refuse("gate-program"));
+            }
+
+            let proof = duplicate(proof_fd)?;
+            let release = duplicate(release_fd)?;
+            let gate = WorkerGate {
+                binding,
+                netns,
+                userns,
+                outer_ns: namespaces()?,
+                image_root: path_object(self.image)?,
+                checkout: path_object(self.checkout)?,
+                streams: streams()?,
+                proof: WorkerPipe {
+                    fd: proof.as_raw_fd(),
+                    object: pipe(proof.as_raw_fd(), libc::O_WRONLY)?,
+                },
+                release: WorkerPipe {
+                    fd: release.as_raw_fd(),
+                    object: pipe(release.as_raw_fd(), libc::O_RDONLY)?,
+                },
+            };
+            gate.check_pipes()?;
+            let contract = serde_json::to_string(&gate).map_err(|_| refuse("gate-contract"))?;
+            worker_close_on_exec()?;
+            for fd in [gate.proof.fd, gate.release.fd] {
+                // SAFETY: the matching File owns fd until group lead completes.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
+                    return Err(refuse("gate-descriptors"));
+                }
+            }
+            // The joined network replaces only the disconnected network option.
+            args.retain(|word| word != "--unshare-net");
+            args.extend([
+                gate_program.into_os_string(),
+                "process".into(),
+                "worker-gate".into(),
+                contract.into(),
+                "--".into(),
+            ]);
+            args.extend_from_slice(argv);
+            Ok((args, [proof, release]))
+        }
+    }
+
+    const DEVICES: [(&str, u32, u32); 7] = [
+        ("/dev/null", 1, 3),
+        ("/dev/zero", 1, 5),
+        ("/dev/full", 1, 7),
+        ("/dev/random", 1, 8),
+        ("/dev/urandom", 1, 9),
+        ("/dev/tty", 5, 0),
+        ("/dev/pts/ptmx", 5, 2),
+    ];
+
+    // Bubblewrap's --dev and --proc create these subordinate mounts, as
+    // specified by v0.9.0 bubblewrap.c setup_newroot. Any other mount in
+    // the recursive binds would extend the worker's enrolled view.
+    fn mount_layout(table: &[u8]) -> Result<()> {
+        let expected: [&[u8]; 7] = [
+            b"/",
+            b"/workspace",
+            b"/dev",
+            b"/dev/pts",
+            b"/proc",
+            b"/run",
+            b"/tmp",
+        ];
+        let mut seen = BTreeSet::new();
+        for line in table
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();
+            let Some(separator) = fields.iter().position(|field| *field == b"-") else {
+                return Err(refuse("mount-table"));
+            };
+            if separator < 6 || fields.len() != separator + 4 {
+                return Err(refuse("mount-table"));
+            }
+            let [device, root, point, options] = [fields[2], fields[3], fields[4], fields[5]];
+            let kind = fields[separator + 1];
+            let option = |name: &[u8]| {
+                options
+                    .split(|byte| *byte == b',')
+                    .any(|value| value == name)
+            };
+            let allowed = match point {
+                b"/" => option(b"ro"),
+                b"/workspace" => option(b"rw"),
+                b"/dev" | b"/run" | b"/tmp" => kind == b"tmpfs" && root == b"/",
+                b"/dev/pts" => kind == b"devpts" && root == b"/",
+                b"/proc" => kind == b"proc" && root == b"/",
+                b"/proc/sys" | b"/proc/sysrq-trigger" | b"/proc/irq" | b"/proc/bus" => {
+                    kind == b"proc"
+                        && option(b"ro")
+                        && root == &point[b"/proc".len()..]
+                        && table.split(|byte| *byte == b'\n').any(|row| {
+                            let mut fields = row.split(|byte| *byte == b' ');
+                            fields.nth(2) == Some(device) && fields.nth(1) == Some(b"/proc")
+                        })
+                }
+                _ => DEVICES[..6]
+                    .iter()
+                    .any(|(path, _, _)| point == path.as_bytes()),
+            };
+            if !allowed || !seen.insert(point) {
+                return Err(refuse("mount-layout"));
+            }
+        }
+        if !expected.iter().all(|point| seen.contains(point)) {
+            return Err(refuse("mount-layout"));
+        }
+        Ok(())
+    }
+
+    fn inspect_tree(path: &Path) -> Result<()> {
+        let root = open_entry(path)?;
+        let mut directories = vec![(path.to_path_buf(), directory_entries(&root)?, root)];
+        while let Some((directory, entries, _pinned)) = directories.last_mut() {
+            let Some(entry) = entries.next() else {
+                directories.pop();
+                continue;
+            };
+            let entry = entry.map_err(|_| refuse("file-inventory"))?;
+            let name = entry.file_name();
+            let logical = directory.join(&name);
+            if directory == Path::new("/")
+                && ["/proc", "/workspace", "/dev", "/run", "/tmp"]
+                    .iter()
+                    .any(|skip| logical == Path::new(skip))
+            {
+                continue;
+            }
+            // Access the entry relative to the pinned directory and do not
+            // follow its final component, even if it changes during the walk.
+            let file = open_entry(&entry.path())?;
+            let metadata = file.metadata().map_err(|_| refuse("file-inventory"))?;
+            let kind = metadata.file_type();
+            if kind.is_dir() {
+                directories.push((logical, directory_entries(&file)?, file));
+            } else if !(kind.is_file()
+                || kind.is_symlink()
+                || kind.is_char_device()
+                    && DEVICES.iter().any(|(path, major, minor)| {
+                        logical == Path::new(path)
+                            && metadata.rdev() == libc::makedev(*major, *minor)
+                    }))
+            {
+                return Err(refuse("special-file"));
+            }
+        }
+        Ok(())
+    }
+
+    fn open_entry(path: &Path) -> Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| refuse("file-inventory"))
+    }
+
+    fn directory_entries(file: &File) -> Result<fs::ReadDir> {
+        fs::read_dir(fd_path(file.as_raw_fd())).map_err(|_| refuse("file-inventory"))
+    }
+
+    fn descriptor_layout(allowed: [i32; 2]) -> Result<()> {
+        let mut fds = Vec::new();
+        for entry in fs::read_dir("/proc/self/fd").map_err(|_| refuse("descriptor-inventory"))? {
+            let entry = entry.map_err(|_| refuse("descriptor-inventory"))?;
+            let fd = entry
+                .file_name()
+                .to_str()
+                .and_then(|text| text.parse::<i32>().ok())
+                .ok_or_else(|| refuse("descriptor-inventory"))?;
+            if fd > 2 && !allowed.contains(&fd) {
+                fds.push(fd);
+            }
+        }
+        for fd in fds {
+            // The read_dir descriptor is already closed. Everything else
+            // still present here would cross the workload boundary.
+            if !flags(fd).is_err_and(|error| error.raw_os_error() == Some(libc::EBADF)) {
+                return Err(refuse("inherited-descriptor"));
+            }
+        }
+        Ok(())
+    }
+
+    fn environment() -> Result<()> {
+        let expected = [
+            ("HOME", "/tmp"),
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            ("XDG_RUNTIME_DIR", "/run"),
+            (CONFINED_VAR, "1"),
+        ];
+        let pwd = std::env::var_os("PWD");
+        if std::env::vars_os().count() != expected.len() + usize::from(pwd.is_some())
+            || pwd.is_some_and(|value| value != "/workspace")
+            || expected
+                .iter()
+                .any(|(name, value)| std::env::var_os(name).as_deref() != Some(value.as_ref()))
+            || std::env::current_dir().ok().as_deref() != Some(Path::new("/workspace"))
+        {
+            return Err(refuse("environment"));
+        }
+        let run = fs::symlink_metadata("/run").map_err(|_| refuse("private-runtime"))?;
+        // SAFETY: geteuid takes no arguments and touches no caller memory.
+        if !run.is_dir() || run.uid() != unsafe { libc::geteuid() } || run.mode() & 0o777 != 0o700 {
+            return Err(refuse("private-runtime"));
+        }
+        Ok(())
+    }
+
+    fn safe_exec_credentials() -> Result<()> {
+        let status =
+            fs::read_to_string("/proc/self/status").map_err(|_| refuse("worker-credentials"))?;
+        for (field, expected) in [
+            ("CapInh:", "0000000000000000"),
+            ("CapPrm:", "0000000000000000"),
+            ("CapEff:", "0000000000000000"),
+            ("CapAmb:", "0000000000000000"),
+            ("NoNewPrivs:", "1"),
+        ] {
+            if !status.lines().any(|line| {
+                line.strip_prefix(field)
+                    .is_some_and(|value| value.trim() == expected)
+            }) {
+                return Err(refuse("worker-credentials"));
+            }
+        }
+        Ok(())
+    }
+
+    fn checked_unix_inventory() -> Result<()> {
+        let table = fs::read_to_string("/proc/net/unix").map_err(|_| refuse("unix-sockets"))?;
+        let mut rows = table.lines();
+        if !rows.next().is_some_and(|line| {
+            line.split_whitespace().eq([
+                "Num", "RefCount", "Protocol", "Flags", "Type", "St", "Inode", "Path",
+            ])
+        }) || rows.next().is_some()
+        {
+            return Err(refuse("unix-sockets"));
+        }
+        Ok(())
+    }
+
+    fn wait_release(mut pipe: &File, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut record = [0; RELEASE.len() + 1];
+        let mut filled = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(refuse("release-timeout"));
+            }
+            let mut reader = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: reader is initialized and uniquely borrowed and poll
+            // only writes its revents field for this one descriptor.
+            let polled = unsafe { libc::poll(&mut reader, 1, remaining.as_millis().max(1) as i32) };
+            if polled < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if polled <= 0 || reader.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(refuse(if polled == 0 {
+                    "release-timeout"
+                } else {
+                    "release"
+                }));
+            }
+            match pipe.read(&mut record[filled..]) {
+                Ok(0) if &record[..filled] == RELEASE => return Ok(()),
+                Ok(0) => return Err(refuse("release")),
+                Ok(count) => {
+                    filled += count;
+                    if !RELEASE.starts_with(&record[..filled]) {
+                        return Err(refuse("release"));
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => return Err(refuse("release")),
+            }
+        }
+    }
+
+    impl WorkerGate {
+        fn check_pipes(&self) -> Result<()> {
+            if self.proof.fd <= 2
+                || self.release.fd <= 2
+                || self.proof.object == self.release.object
+                || self.streams.contains(&self.proof.object)
+                || self.streams.contains(&self.release.object)
+                || pipe(self.proof.fd, libc::O_WRONLY)? != self.proof.object
+                || pipe(self.release.fd, libc::O_RDONLY)? != self.release.object
+            {
+                return Err(refuse("gate-descriptors"));
+            }
+            Ok(())
+        }
+
+        fn checked_view(&self) -> Result<()> {
+            let actual = namespaces()?;
+            if path_object("/proc/self/ns/net")? != self.netns
+                || actual[0] == self.userns
+                || actual
+                    .iter()
+                    .zip(self.outer_ns)
+                    .any(|(inside, outside)| *inside == outside)
+                || path_object("/")? != self.image_root
+                || path_object("/workspace")? != self.checkout
+            {
+                return Err(refuse("view-identity"));
+            }
+            mount_layout(&fs::read("/proc/self/mountinfo").map_err(|_| refuse("mount-table"))?)?;
+            for path in ["/", "/workspace", "/dev", "/run", "/tmp"] {
+                inspect_tree(Path::new(path))?;
+            }
+            environment()?;
+            safe_exec_credentials()?;
+            checked_unix_inventory()?;
+            if streams()? != self.streams {
+                return Err(refuse("stream-identity"));
+            }
+            descriptor_layout([self.proof.fd, self.release.fd])?;
+            self.check_pipes()
+        }
+
+        fn hold(&self) -> Result<()> {
+            self.checked_view()?;
+            worker_close_on_exec()?;
+            // SAFETY: checked_view established two distinct, open inherited
+            // fds in the single-threaded gate. File takes ownership of them.
+            let (mut proof, release) = unsafe {
+                (
+                    File::from_raw_fd(self.proof.fd),
+                    File::from_raw_fd(self.release.fd),
+                )
+            };
+            // SAFETY: proof is owned here and fcntl receives only scalars.
+            if unsafe { libc::fcntl(proof.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                return Err(refuse("proof-pipe"));
+            }
+            let mut record = serde_json::to_value(&self.binding).map_err(|_| refuse("proof"))?;
+            record["protocol"] = "worker-view-proof-v1".into();
+            record["netns"] = serde_json::to_value(self.netns).map_err(|_| refuse("proof"))?;
+            record["userns"] = serde_json::to_value(self.userns).map_err(|_| refuse("proof"))?;
+            for check in ["mounts", "sockets", "descriptors", "environment"] {
+                record[check] = true.into();
+            }
+            let mut line = serde_json::to_vec(&record).map_err(|_| refuse("proof"))?;
+            line.push(b'\n');
+            if line.len() > libc::PIPE_BUF {
+                return Err(refuse("proof"));
+            }
+            proof.write_all(&line).map_err(|_| refuse("proof-pipe"))?;
+            wait_release(&release, RELEASE_TIMEOUT)?;
+            // The transport starts while the workload is held. Recheck the
+            // worker view before exec and drop both controls on every path.
+            self.checked_view()
+        }
+
+        /// Enter the workload only on the launcher's explicit release.
+        pub fn exec(self, argv: &[OsString]) -> Error {
+            let Some((program, args)) = argv.split_first() else {
+                return refuse("gate-command");
+            };
+            if let Err(error) = self.hold() {
+                return error;
+            }
+            Error::io(
+                "exec worker workload",
+                Path::new(program),
+                crate::host::exec(program, args, false),
+            )
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{RELEASE, descriptor_layout, inspect_tree, mount_layout, wait_release};
+        use crate::error::Error;
+        use std::fs::{self, File};
+        use std::io::{self, Write};
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        #[test]
+        fn only_an_explicit_complete_release_unblocks_the_gate() {
+            for (bytes, accepted) in [
+                (&[][..], false),
+                (&RELEASE[..RELEASE.len() - 1], false),
+                (b"worker-network-release-v2\n", false),
+                (b"worker-network-release-v1\nextra", false),
+                (RELEASE, true),
+            ] {
+                let (read, mut write) = io::pipe().unwrap();
+                write.write_all(bytes).unwrap();
+                drop(write);
+                let read = File::from(OwnedFd::from(read));
+                assert_eq!(
+                    wait_release(&read, Duration::from_secs(1)).is_ok(),
+                    accepted,
+                    "{bytes:?}"
+                );
+            }
+            let (read, _unreleased) = io::pipe().unwrap();
+            let read = File::from(OwnedFd::from(read));
+            assert!(matches!(
+                wait_release(&read, Duration::ZERO),
+                Err(Error::Refused { key: "worker-network-unavailable", fields })
+                    if fields.iter().any(|(key, value)| *key == "cause" && value == "release-timeout")
+            ));
+        }
+
+        #[test]
+        fn visible_socket_is_refused_and_symlinks_are_not_followed() {
+            let view = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let hidden_socket = outside.path().join("socket");
+            let _hidden = UnixListener::bind(&hidden_socket).unwrap();
+            std::os::unix::fs::symlink(outside.path(), view.path().join("link")).unwrap();
+            inspect_tree(view.path()).unwrap();
+            let visible_socket = view.path().join("socket");
+            let _visible = UnixListener::bind(&visible_socket).unwrap();
+            assert!(matches!(
+                inspect_tree(view.path()),
+                Err(Error::Refused { key: "worker-network-unavailable", fields })
+                    if fields.iter().any(|(key, value)| *key == "cause" && value == "special-file")
+            ));
+        }
+
+        #[test]
+        fn inherited_socket_descriptor_is_refused() {
+            let socket = std::os::unix::net::UnixStream::pair().unwrap();
+            assert!(socket.0.as_raw_fd() > 2);
+            assert!(matches!(
+                descriptor_layout([-1, -1]),
+                Err(Error::Refused { key: "worker-network-unavailable", fields })
+                    if fields.iter().any(|(key, value)| *key == "cause" && value == "inherited-descriptor")
+            ));
+        }
+
+        #[test]
+        fn additional_mounts_are_refused_even_under_a_valid_checkout_mount() {
+            let normal = b"10 0 8:1 /image / ro - ext4 /dev/mock rw\n\
+11 10 8:1 /tree /workspace rw - ext4 /dev/mock rw\n\
+12 10 0:1 / /dev rw - tmpfs tmpfs rw\n\
+13 12 0:2 / /dev/pts rw - devpts devpts rw\n\
+14 10 0:3 / /proc rw - proc proc rw\n\
+15 14 0:3 /sys /proc/sys ro - proc proc rw\n\
+16 10 0:4 / /tmp rw - tmpfs tmpfs rw\n\
+17 10 0:5 / /run rw - tmpfs tmpfs rw\n";
+            mount_layout(normal).unwrap();
+            let mut planted = normal.to_vec();
+            planted.extend_from_slice(b"18 11 8:1 /run /workspace/hidden rw - ext4 /dev/mock rw\n");
+            assert!(mount_layout(&planted).is_err());
+            assert!(mount_layout(&fs::read("/proc/self/mountinfo").unwrap()).is_err());
+        }
+    }
+}
+
 fn worker_directory(path: &Path) -> bool {
     path.is_absolute() && path.is_dir() && path.canonicalize().ok().as_deref() == Some(path)
 }

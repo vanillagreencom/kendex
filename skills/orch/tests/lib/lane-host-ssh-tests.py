@@ -5,6 +5,7 @@ close, and list, which reads the inventory every verb reads first.
 """
 import json
 import base64
+from contextlib import ExitStack
 import hashlib
 import os
 from pathlib import Path
@@ -26,6 +27,169 @@ import unittest
 from unittest import mock
 
 PACKAGE = Path(__file__).resolve().parents[2]
+
+
+class WorkerNetworkTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.entry = runpy.run_path(str(PACKAGE / "scripts/lane-host-worker"))
+
+    def test_fleet_readiness_is_complete_and_from_the_claimed_invocation(self):
+        invocation = "a" * 32
+        peer = {"_SYSTEMD_UNIT": "test.service", "_SYSTEMD_INVOCATION_ID": invocation,
+                "_PID": "12", "_UID": "0", "_TRANSPORT": "stdout"}
+        fields = "policy=policy assignment=current image=image userns=14 netns=15 transport_pid=16"
+        ready = {**peer, "MESSAGE": f"fleet: worker-network-ready {fields}"}
+        probe = {**peer, "MESSAGE": f"fleet: worker-network-probe-ready {fields}"}
+
+        def read(*rows, suffix=b"\n", qualifying=False):
+            data = b"\n".join(json.dumps(row).encode() for row in rows) + suffix
+            return self.entry["read_fleet_ready"](data, "test.service", invocation, 12, qualifying)
+
+        self.assertEqual(read(ready)["transport_pid"], "16")
+        self.assertIsNone(read(probe))
+        self.assertEqual(read(probe, qualifying=True)["assignment"], "current")
+        for rows, suffix in [
+            ((ready,), b""),
+            (({**ready, "_LINE_BREAK": "eof"},), b"\n"),
+            (({**ready, "_SYSTEMD_INVOCATION_ID": "b" * 32},), b"\n"),
+            (({**ready, "_PID": "17"},), b"\n"),
+            (({**ready, "MESSAGE": ready["MESSAGE"].replace(" transport_pid=16", "")},), b"\n"),
+            ((ready, ready), b"\n"),
+        ]:
+            with self.subTest(rows=rows, suffix=suffix):
+                with self.assertRaises(self.entry["Refusal"]) as error:
+                    read(*rows, suffix=suffix)
+                self.assertEqual(error.exception.cause, "fleet-readiness")
+
+    def test_a_stale_kendex_or_fleet_proof_refuses_release(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        launcher.probe = False
+        launcher.binding = {"assignment": "current", "image": "image", "policy": "policy"}
+        launcher.proof_path, launcher.enrollment_path = Path("proof"), Path("enrollment")
+        launcher.policy_path, launcher.qualification_path = Path("policy"), Path("qualification")
+        launcher.enrollment, launcher.policy = {"enrolled": True}, {"unit": "test.service"}
+        ns_stat = [SimpleNamespace(st_dev=1, st_ino=14), SimpleNamespace(st_dev=1, st_ino=15)]
+        identities = {"userns": {"dev": 1, "ino": 14}, "netns": {"dev": 1, "ino": 15}}
+        paths = [mock.Mock(**{"stat.return_value": entry}) for entry in ns_stat]
+        kendex = {"protocol": "worker-view-proof-v1", **launcher.binding, **identities,
+                  "mounts": True, "sockets": True, "descriptors": True, "environment": True}
+        fleet = {"policy": "policy", "image": "image", "systemd_independent": True,
+                 "forbidden_paths": True, "encrypted_dns": True, "github_tls": True, "model_tls": True}
+        records = {launcher.enrollment_path: launcher.enrollment, launcher.proof_path: kendex,
+                   launcher.policy_path: launcher.policy, launcher.qualification_path: fleet}
+        ready = {"policy": "policy"}
+        with mock.patch.dict(launcher.recheck_proofs.__globals__, network_json=records.__getitem__):
+            launcher.recheck_proofs(paths, identities, ready)
+            for path, changed, cause in [
+                (launcher.proof_path, {**kendex, "netns": {"dev": 1, "ino": 16}}, "proof-changed"),
+                (launcher.qualification_path, {**fleet, "policy": "stale"}, "fleet-qualification"),
+                (launcher.qualification_path, {**fleet, "encrypted_dns": 1}, "fleet-qualification"),
+                (launcher.qualification_path, {}, "fleet-qualification"),
+            ]:
+                with self.subTest(path=path, cause=cause), mock.patch.dict(records, {path: changed}):
+                    with self.assertRaises(self.entry["Refusal"]) as error:
+                        launcher.recheck_proofs(paths, identities, ready)
+                    self.assertEqual(error.exception.cause, cause)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux process handles required")
+    def test_dead_transport_and_replaced_unit_cannot_authorize_release(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        launcher.unit, launcher.probe, launcher.plan = "test.service", False, mock.Mock()
+        launcher.binding = {"assignment": "current", "image": "image", "policy": "policy"}
+        launcher.host_net = {"dev": 1, "ino": 13}
+        identities = {"userns": {"dev": 1, "ino": 14}, "netns": {"dev": 1, "ino": 15}}
+        invocation = "a" * 32
+        status = {"InvocationID": invocation, "ControlGroup": "/test.service",
+                  "ActiveState": "active", "MainPID": str(os.getpid())}
+        with ExitStack() as fixture:
+            worker_fd, held = os.pipe()
+            fixture.callback(os.close, worker_fd)
+            fixture.callback(os.close, held)
+            for case in ("live", "dead", "replaced"):
+                with self.subTest(case=case), ExitStack() as attempt:
+                    child = attempt.enter_context(
+                        subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                         stdin=subprocess.PIPE)
+                    )
+                    if case == "dead":
+                        child.stdin.close()
+                        # Observe exit while retaining ownership of the child PID.
+                        dead_fd = os.pidfd_open(child.pid)
+                        attempt.callback(os.close, dead_fd)
+                        readable, _, _ = select.select([dead_fd], [], [], 4)
+                        self.assertTrue(readable, "transport fixture did not exit")
+                    ready = {"policy": "policy", "assignment": "current", "image": "image",
+                             "userns": "14", "netns": "15", "transport_pid": str(child.pid)}
+                    last = {**status, "InvocationID": "b" * 32} if case == "replaced" else status
+                    fake = {
+                        "unit_status": mock.Mock(side_effect=[status, status, last]),
+                        "cgroup": lambda pid: "0::/worker" if pid == "self" else "0::/test.service",
+                        "system_tool": mock.Mock(return_value=b""),
+                        "read_fleet_ready": mock.Mock(return_value=ready),
+                        "verify_transport": mock.Mock(),
+                    }
+                    with mock.patch.dict(launcher.wait_ready.__globals__, fake):
+                        if case == "live":
+                            accepted, processes = launcher.wait_ready("", worker_fd, identities, attempt)
+                            self.assertEqual(accepted, ready)
+                            self.assertEqual(len(processes), 2)
+                        else:
+                            with self.assertRaises(self.entry["Refusal"]) as error:
+                                launcher.wait_ready("", worker_fd, identities, attempt)
+                            expected = "transport-exited" if case == "dead" else "transport-replaced"
+                            self.assertEqual(error.exception.cause, expected)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux process handles required")
+    def test_cleanup_observes_launcher_death_while_the_wake_pipe_remains_open(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        launcher.unit = "test.service"
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        with ExitStack() as fixture:
+            root = Path(fixture.enter_context(tempfile.TemporaryDirectory(dir=scratch)))
+            launcher.plan = root / "launch.env"
+            launcher.plan.touch()
+            namespace = root / "generation"
+            namespace.mkdir()
+            paths = [namespace / "user", namespace / "net"]
+            stopped = root / "stopped"
+            lease = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            fixture.callback(os.close, lease)
+            read, held = os.pipe()
+            fixture.callback(os.close, read)
+            fixture.callback(os.close, held)
+            owner = fixture.enter_context(
+                subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                 stdin=subprocess.PIPE)
+            )
+            owner_fd = os.pidfd_open(owner.pid)
+            fixture.callback(os.close, owner_fd)
+
+            def unit_command(program, verb, *arguments, timeout):
+                if (program, verb, arguments) != ("/usr/bin/systemctl", "stop", ("--system", "--", launcher.unit)):
+                    raise AssertionError("watchdog did not stop its owned unit")
+                if launcher.plan.exists():
+                    raise AssertionError("the launch plan still authorizes a new start")
+                stopped.touch()
+
+            with mock.patch.dict(launcher.watch_cleanup.__globals__, system_tool=unit_command):
+                watcher = os.fork()
+                if watcher == 0:
+                    launcher.watch_cleanup(read, owner_fd, lease, paths)
+                try:
+                    waiter = os.pidfd_open(watcher)
+                    fixture.callback(os.close, waiter)
+                    owner.kill()
+                    owner.wait(timeout=4)
+                    readable, _, _ = select.select([waiter], [], [], 4)
+                    self.assertTrue(readable, "watchdog did not finish after the launcher exited")
+                    self.assertTrue(stopped.is_file())
+                    self.assertFalse(namespace.exists())
+                finally:
+                    # The watchdog remains this test's child even after exit.
+                    os.kill(watcher, signal.SIGKILL)
+                    os.waitpid(watcher, 0)
 
 
 def item_record(state_dir, item="TEST-1"):
