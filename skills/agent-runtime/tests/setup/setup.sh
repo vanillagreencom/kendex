@@ -489,6 +489,8 @@ source_drift() {
   local runtime="$project/skills/agent-runtime/runtime" key old_target cargo_group
   mkdir -p "${runtime%/*}"
   cp -R "$PKG/runtime" "$runtime"
+  # The process census also sees other suites and installed runtimes.
+  printf '// Private source-drift fixture %s\n' "${TMP_ROOT##*/}" >>"$runtime/src/lib.rs"
   printf '[{"folder":"%s","state":"ok","worktree":null}]\n' "$project" >"$registry"
   key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$runtime")"
   old_target="$cache/build/agent-runtime/$key"
