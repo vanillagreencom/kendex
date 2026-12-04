@@ -58,7 +58,7 @@ git -C [WORKTREE_PATH] fetch origin [BASE_BRANCH_FROM_PREVIOUS_COMMAND]
 
 Determine the tracker: `Issue:`/`Parent: ABC-123` → Linear; `GitHub Issue: OWNER/REPO#N` → GitHub; no reference → ad-hoc (delegation text is the source of truth; skip every tracker write).
 
-Linear only: activate the issue, or the parent alone if bundled (sub-issues activate individually in § 4):
+For Linear, activate the issue, or activate the parent alone for a bundle. § 4 activates sub-issues individually. A static SSH lane reads the issue first, then requests activation and the agent label through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes). A local lane runs the commands below.
 
 ```bash
 .agents/skills/linear/scripts/linear.sh issues activate [ISSUE_ID] --agent [AGENT_TYPE]
@@ -104,7 +104,7 @@ For a missing planning or research path in a brief, find it by the route the pro
 - Search prior decisions with `.agents/skills/decider/scripts/decisions search "[RELEVANT_KEYWORDS]"` and read the full decision file rather than the index summary.
 - Never implement an approach a decision explicitly rejects.
 - If the issue description contradicts a decision, report back with the reference.
-- Optimization work with no `baseline` label takes the label now, before any code change.
+- Optimization work with no `baseline` label takes the label now, before any code change. A static SSH lane requests the label through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes).
 
 **No change needed.** A Linear item whose description permits ending with no change, by a sentence such as "if no change is needed, record the comparison and make no commit", takes the no-change route when the comparison that sentence names finds no change needed:
 
@@ -118,7 +118,7 @@ Blocked → **§ 3**, then STOP. No change needed → § 9.1, then § 10. Clear 
 
 ### 2.4 Plan Approach
 
-- Linear only, when scope differs from the estimate: `.agents/skills/linear/scripts/linear.sh issues update [ISSUE_ID] --estimate N`, a relative size class from 1, smallest, through 5, largest (project-management references/filing.md § Estimate).
+- Linear only, when scope differs from the estimate: request the estimate change through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes) or, in a local lane, run `.agents/skills/linear/scripts/linear.sh issues update [ISSUE_ID] --estimate N`. Use a relative size class from 1, smallest, through 5, largest (project-management references/filing.md § Estimate).
 - **If bundled**: order sub-issues by dependency and overlap.
 - A delegation's `Admitted paths:` line bounds the paths the plan may change: check the plan against it under [dev SKILL.md § Round Contract](../SKILL.md#round-contract) before any edit. A path outside the set takes that section's steps 3 and 4, then STOP; § 3 does not apply.
 - A required command the delegation names runs in the shape orch's SKILL.md § Harness-Safe Shell admits. A command whose environment this session cannot satisfy is a blocker to report, never a license to run it under the wrong environment.
@@ -137,13 +137,13 @@ Confirm the delegated role against [dev § Implementer selection](../SKILL.md#im
 
 **Skip if** § 2.3 routed you to § 2.4. GitHub and ad-hoc work reports the blocker in the return message instead of writing tracker state.
 
-Linear only, when an existing issue blocks this one:
+When an existing Linear issue blocks this one, request the block and its relationship through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes), with the blocker and the prerequisite it owns. A local lane runs the command below.
 
 ```bash
 .agents/skills/linear/scripts/linear.sh issues block [ISSUE_ID] --by [BLOCKER_ID] --reason "Cannot proceed until [REASON]"
 ```
 
-When the prerequisite issue does not exist yet, label the issue `blocked` (`linear.sh issues update [ISSUE_ID] --labels "agent:[AGENT_TYPE],[COMPONENT],blocked"`), then write `tmp/blocked-[ISSUE_ID].md` and post it with `linear.sh comments create [ISSUE_ID] --body-file tmp/blocked-[ISSUE_ID].md`:
+When the prerequisite issue does not exist yet, request the `blocked` label through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes) or, in a local lane, run `linear.sh issues update [ISSUE_ID] --labels "agent:[AGENT_TYPE],[COMPONENT],blocked"`. Once confirmed, write `tmp/blocked-[ISSUE_ID].md` and post it with `linear.sh comments create [ISSUE_ID] --body-file tmp/blocked-[ISSUE_ID].md`:
 
 ```markdown
 [What stays stopped until the prerequisite lands, and what that delays for the person.]
@@ -167,13 +167,13 @@ BLOCKED: Cross-domain prerequisite needed.
 **Next**: Requesting orchestrator create prerequisite issue.
 ```
 
-Your return states the blocker, the domain and labels for the new issue, and that the description is ready for creation. When a blocker later resolves: `linear.sh issues unblock [ISSUE_ID]`.
+Your return states the blocker, the domain and labels for the new issue, and that the description is ready for creation. Once the blocker resolves, request unblocking through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes) with proof of resolution or, in a local lane, run `linear.sh issues unblock [ISSUE_ID]`.
 
 ---
 
 ## 4. Implement
 
-**If bundled**: each sub-issue is its own task through § 4-10. Work only the sub-issue named in the current task, activating it first with `linear.sh issues activate [SUB_ISSUE_ID] --agent [AGENT_TYPE]`.
+**If bundled**: each sub-issue is its own task through § 4-10. Work only the sub-issue named in the current task. Request its activation and agent label through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes) or, in a local lane, run `linear.sh issues activate [SUB_ISSUE_ID] --agent [AGENT_TYPE]`.
 
 ### 4.1 Verify Branch
 
@@ -189,7 +189,7 @@ Before writing a refusal, a validator, a lock, a retry, or a test, read [dev SKI
 
 - **Scope growing?** Report the discovered scope in § 9 for every tracker; never create issues here. Follow [skill-rules.md § Coordination](../../orch/references/skill-rules.md#coordination) for issue creation.
 - **Work outside scope?** Note it under Discovered Work in § 9.
-- **Need deeper research?** Add the `needs-research` label, pause, report.
+- **Need deeper research?** Add the `needs-research` label, pause, report. A static SSH lane requests the label through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes).
 
 For every callee whose call the change deletes, run `git grep -n -F --untracked --exclude-standard -e <callee> --`, then apply [code-quality § Cleanup](../../code-quality/SKILL.md#cleanup).
 
@@ -308,13 +308,13 @@ Always required. The summary carries the outcome only: what changed, each check 
 
 - On § 2.3's no-change route it holds the comparison: what was compared, against what, and the finding that no change is needed. The round writes no evidence file, and its Checks section holds one line, `none: no check ran (no-change route)`.
 - Write `tmp/completion-summary-[ISSUE_ID].md`, in a bundled round `tmp/completion-summary-[SUB_ISSUE_ID].md` for the current sub-issue. A single round's artifact carries it via `--summary-file` (§ 10).
-- A single round posts nothing: on Linear, orch's acceptance of the round posts this file to the issue as the item's one Completion Summary comment, with the screenshots § 10 names attached, and updates that comment on every later round.
-- A bundled round's acceptance posts no summary, since its request names no `summary_file`. So on Linear, post each sub-issue's summary yourself once its commit stands and its evidence file is attached: `linear.sh comments create [SUB_ISSUE_ID] --body-file tmp/completion-summary-[SUB_ISSUE_ID].md`, with one `--attach` per screenshot § 8 captured for it. § 11 posts the parent's.
+- A single round hands its summary and screenshot paths to [dev-start.md § Close The Round's Stages](../../orch/workflows/dev-start.md#close-the-rounds-stages). That step creates the item's one Linear Completion Summary and updates it on later rounds.
+- A bundled round's acceptance posts no summary, since its request names no `summary_file`. On Linear, post each sub-issue's summary once its commit stands and its evidence file is attached: `linear.sh comments create [SUB_ISSUE_ID] --body-file tmp/completion-summary-[SUB_ISSUE_ID].md`, with one `--attach` per screenshot § 8 captured for it. § 11 posts the parent's.
 - GitHub and ad-hoc rounds attach nothing. They return the summary to the orchestrator with the evidence file's sections appended after it.
 
 **Evidence file.** Write `tmp/evidence-[ISSUE_ID]-[DEV_ROUND_ID].md`, in a bundled round `tmp/evidence-[SUB_ISSUE_ID]-[DEV_ROUND_ID].md`, in the evidence template below. It holds each Done-when box's proof and the full Validation Routes record.
 
-- On Linear, attach it once its commit stands, in an attach-only call: `linear.sh issues update [ISSUE_ID] --attach tmp/evidence-[ISSUE_ID]-[DEV_ROUND_ID].md`, the sub-issue's ID and file in a bundled round.
+- On Linear, attach it once its commit stands. A static SSH lane asks for the attach-only operation through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes) with the evidence path and commit. A local lane runs `linear.sh issues update [ISSUE_ID] --attach tmp/evidence-[ISSUE_ID]-[DEV_ROUND_ID].md`. A bundled round uses the sub-issue's ID and file.
 - Each round attaches its own file. Earlier rounds' files stay on the item.
 - Put the URL of the returned `attachments[0]` in the summary's `**Evidence file**` line. On a GitHub or ad-hoc round, that line names the path with no link.
 - If the attach fails, stop the round with its diagnostic.
@@ -475,7 +475,7 @@ The writer refuses it where the item's description does not hold the sentence, H
 - A bundled Linear sub-issue stays In Progress through the dev round; make no tracker state write here.
 - Read its current description, tick each branch-provable Done-when box verified by this round, and add a nonblank indented `Evidence:` line directly below each ticked box.
 - The `Evidence:` line is one short line that names its proof: a commit, a run, a test name or the evidence file § 9.1 attached. The proof itself stays in that file.
-- Save the updated description under `tmp/` and run `linear.sh issues update [SUB_ISSUE_ID] --description-file [DESCRIPTION_FILE]` with no state flag.
+- Save the updated description under `tmp/`. A static SSH lane asks for a description-only update through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes) with the file and the live description revision it used. A local lane runs `linear.sh issues update [SUB_ISSUE_ID] --description-file [DESCRIPTION_FILE]` with no state flag.
 - Leave unproved boxes open.
 - Its proof also stays in its evidence file and the bundle artifact's `--item` result (§ 11).
 - Orch's merge-pr workflow § 5 alone owns the completion-time box selections, writes the `--evidence-file` its completion reads and completes the child at merge.
@@ -505,7 +505,7 @@ Summary: [ISSUE_ID] ✓
 
 1. **Aggregate QA signals across sub-issues** (including nested ones) into the bundle artifact's `--qa-label` flags, the union of every sub-issue's § 8 signals. No tracker mutation. The near-ceiling lines need no union: the writer's probe measures the whole branch, every sub-issue's commits included.
 
-2. **Post the parent summary** (Linear only), beside each sub-issue's own from § 9.1: write `tmp/bundle-summary-[PARENT_ID].md`, then `linear.sh comments create [PARENT_ID] --body-file tmp/bundle-summary-[PARENT_ID].md`, with one `--attach` per screenshot. Its Screenshots section is the union of the sub-issues' lists.
+2. **Post the parent summary** (Linear only), beside each sub-issue's own from § 9.1. Write `tmp/bundle-summary-[PARENT_ID].md` with the union of the sub-issues' screenshot lists, then run `linear.sh comments create [PARENT_ID] --body-file tmp/bundle-summary-[PARENT_ID].md`, with one `--attach` per screenshot.
 
    ```markdown
    ## Bundle Complete
