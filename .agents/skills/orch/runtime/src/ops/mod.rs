@@ -636,9 +636,6 @@ pub(crate) fn admit_launch_key(item: &str, tracker: Option<&str>) -> Result<()> 
 /// programs its duty needs ([`crate::ready`]), the keys its effect reads
 /// ([`judge_effect_settings`]), and the hand-over's own admission.
 pub fn admit(request: &Request, settings: &Settings) -> Result<()> {
-    if matches!(request, Request::RequestTransfer(_)) {
-        controller::admit_handover_host(settings.engine.launch_host.get()?)?;
-    }
     let duty = match request {
         Request::LaunchLane(r) => {
             admit_launch_key(&r.item, r.tracker.as_deref())?;
@@ -865,9 +862,12 @@ pub fn fleet_transition(
             path, doc, r,
         )?))),
         Request::RequestTransfer(r) => Ok(Report::RequestTransfer(Box::new(
-            controller::request_transfer_prepared(path, doc, r, env, |current| {
+            controller::request_transfer_routed(path, doc, r, env, |current| {
                 let Some(settings) = host().ok().and_then(|host| host.accounts) else {
-                    return Ok::<_, Error>((std::borrow::Cow::Borrowed(r), None));
+                    return Ok::<_, Error>((
+                        std::borrow::Cow::Borrowed(r),
+                        controller::TransferReach::default(),
+                    ));
                 };
                 let mut launch = request.clone();
                 successor::overseer_defaults(&mut launch, path)?;
@@ -879,12 +879,23 @@ pub fn fleet_transition(
                     &mut launch.successor,
                     &settings.launch,
                 )?;
+                let host = settings.engine.launch_host.get()?;
                 let socket = agent_runtime::effects::overseer_socket(current).or_else(|| {
-                    crate::effects::fleet_reach(settings)
-                        .ok()
-                        .and_then(|reach| reach.socket)
+                    settings
+                        .reach
+                        .as_ref()
+                        .and_then(|reach| reach.socket.clone())
                 });
-                Ok((std::borrow::Cow::Owned(*launch), socket))
+                let socket =
+                    if socket.is_none() && host == agent_runtime::settings::LaunchHost::Tmux {
+                        crate::effects::fleet_reach(settings)
+                            .ok()
+                            .and_then(|reach| reach.socket)
+                    } else {
+                        socket
+                    };
+                let reach = controller::TransferReach::resolve(host, socket)?;
+                Ok((std::borrow::Cow::Owned(*launch), reach))
             })?,
         ))),
         Request::StartController(r) => Ok(Report::StartController(Box::new(

@@ -425,6 +425,40 @@ fn controller_socket(overseer: &Overseer, named: Option<&Path>) -> crate::Result
         .ok_or_else(|| Error::refused("tmux-server-unnamed", &[]))
 }
 
+/// A Herdr successor can answer while its tmux predecessor's server is
+/// unreadable. Prove that the predecessor still holds the pane it owns
+/// before authorizing retirement.
+fn prove_tmux_transfer_foreground(
+    overseer: &Overseer,
+    socket: Option<&Path>,
+    identity: &Identity,
+    owns: &dyn Fn(&str) -> bool,
+) -> std::result::Result<(), &'static str> {
+    let (pid, pane) = overseer_pane(overseer).ok_or("pane-unrecorded")?;
+    let start = overseer
+        .extra
+        .get("server_start")
+        .and_then(pid_value)
+        .ok_or("server-start-unrecorded")?;
+    let socket = controller_socket(overseer, socket).map_err(|error| error.key())?;
+    let server = host::recorded_server(&socket, pid).map_err(|error| error.key())?;
+    if u64::from(server.pid) != pid || server.start != start {
+        return Err("server-replaced");
+    }
+    let pane_pid = match host::pane_fields(&server, &pane) {
+        Reading::Live(fields) => fields.pid,
+        Reading::Gone => return Err("pane-gone"),
+        Reading::Unreadable { cause } => return Err(cause),
+    };
+    match observe::foreground(pane_pid, owns, Some(identity)) {
+        ProcessReading::Harness {
+            identity: foreground,
+        } if foreground == *identity => Ok(()),
+        ProcessReading::Unread { cause } => Err(cause),
+        _ => Err("predecessor-foreground-mismatch"),
+    }
+}
+
 /// The proof for a predecessor whose record carries no identity:
 /// `exit.run.generation` equal to the record's generation, else the recorded
 /// pane read gone by exact id on the server the record names at its recorded
@@ -1080,6 +1114,7 @@ impl Operation<'_> {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
@@ -1187,6 +1222,7 @@ impl Operation<'_> {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
@@ -1363,7 +1399,8 @@ impl Operation<'_> {
             Err(error) => return Ok(error.key()),
         }
         Ok(match self.read_managed_retirement(herdr)? {
-            Ok(disposition) => disposition.word(),
+            Ok(host::HerdrRetirement::Standing) => "hc-program-standing",
+            Ok(_) => "gone",
             Err(cause) => cause,
         })
     }
@@ -1596,7 +1633,7 @@ impl Operation<'_> {
 
     /// Close the standing pane alone by exact id, as `close_window` closes
     /// its window.
-    pub(super) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
+    pub(crate) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
         let close = host::kill_pane(pane.key());
@@ -1778,6 +1815,9 @@ impl Operation<'_> {
 
     pub(crate) fn transfer_stop_binding_matches(&self, overseer: &Overseer) -> Result<bool> {
         let progress = self.obligations.transfer();
+        if self.obligations.record().herdr_transfer_predecessor() != overseer.herdr()?.as_ref() {
+            return Ok(false);
+        }
         if progress
             .predecessor
             .as_ref()
@@ -1810,6 +1850,40 @@ impl Operation<'_> {
         }
         let grace = self.run.close_grace.get()?;
         let mut progress = self.obligations.transfer();
+        if matches!(
+            self.phase().and_then(Phase::controller_host),
+            Some(crate::intent::ControllerPhaseHost::Herdr)
+        ) && overseer.herdr()?.is_none()
+        {
+            let cause = match process::still_runs(identity) {
+                Reading::Live(_) => prove_tmux_transfer_foreground(
+                    overseer,
+                    progress.socket.as_deref(),
+                    identity,
+                    owns,
+                )
+                .err(),
+                Reading::Unreadable { cause } => Some(cause),
+                Reading::Gone => {
+                    // Recheck the end with the existing exact identity reader.
+                    // A later live reading needs a new attempt with pane proof.
+                    self.begin_retirement(overseer)?;
+                    match self.read_process(identity)? {
+                        ProcessRead::Gone => return Ok(Stop::AlreadyGone),
+                        ProcessRead::Stale { .. } => return Ok(Stop::IdentityStale),
+                        ProcessRead::Live => Some("predecessor-end-recheck"),
+                        ProcessRead::Unreadable { cause } => Some(cause),
+                    }
+                }
+            };
+            if let Some(cause) = cause {
+                return Ok(Stop::Unreadable {
+                    pid: identity.pid,
+                    cause: cause.to_owned(),
+                    signalled: false,
+                });
+            }
+        }
         let guard = host::GroupGuard::start()
             .map_err(|error| error.to_string())
             .and_then(|guard| match process::identity(guard.process_id()) {
@@ -1851,7 +1925,19 @@ impl Operation<'_> {
         self.obligations.update_transfer(progress.clone());
         self.write_signal()?;
 
-        let answer = process::stop_tree_in(token.key(), owns, grace, Some(&guard))?;
+        let guard_proof = overseer
+            .herdr()?
+            .as_ref()
+            .map(|binding| self.verify_adopted_foreground(binding))
+            .transpose();
+        let answer = match guard_proof {
+            Ok(_) => process::stop_tree_in(token.key(), owns, grace, Some(&guard))?,
+            Err(error) => Stop::Unreadable {
+                pid: identity.pid,
+                cause: error.key().to_owned(),
+                signalled: false,
+            },
+        };
         // Keep the pipe armed on the normal path too. An unanswered helper
         // can leave another process in the group even after its call ends.
         drop(guard);

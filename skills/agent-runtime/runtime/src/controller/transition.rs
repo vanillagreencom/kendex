@@ -138,6 +138,8 @@ impl DeathCause {
 /// compares as `null`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Recovery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<PreparedRecovery>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub herdr: Value,
     #[serde(default)]
@@ -154,6 +156,14 @@ pub struct Recovery {
     pub cwd: Value,
     #[serde(default)]
     pub session_id: Value,
+}
+
+/// A switch the controller hook observed and the private body for its
+/// handoff. The transfer reserves the launch and records this check together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreparedRecovery {
+    pub check: super::model::Check,
+    pub handoff_body: PathBuf,
 }
 
 /// The launch fields a model recovery must match.
@@ -195,6 +205,18 @@ fn recovery_bound(record: &Document, recovery: &Recovery) -> std::result::Result
         .any(|key| &launch(key) != recovery.field(key))
     {
         return Err("launch-changed");
+    }
+    if let Some(prepared) = &recovery.prepared {
+        let check = &prepared.check;
+        return if check.outcome != "switched" {
+            Err("model-check-not-switched")
+        } else if recovery.session_id.as_str() != Some(check.session.as_str()) {
+            Err("model-check-session")
+        } else if record.get("model").and_then(Value::as_str) != Some(check.launched.as_str()) {
+            Err("model-check-identity")
+        } else {
+            Ok(())
+        };
     }
     let Some(check) = record.get("model_check").filter(|v| v.is_object()) else {
         return Err("model-check-missing");
@@ -329,7 +351,11 @@ pub fn admit_transfer(r: &RequestTransfer, settings: &ControllerSettings) -> Res
         return Err(Error::SuccessionOff);
     }
     brief_named(&r.successor, r.brief_file.as_deref())?;
-    if r.cause == TransferCause::Live {
+    let prepares_handoff = r
+        .recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.prepared.is_some());
+    if r.cause == TransferCause::Live && !prepares_handoff {
         handoff_current(r)?;
     }
     Ok(())
@@ -587,6 +613,26 @@ pub(crate) fn admit_handover_predecessor(overseer: &Overseer) -> Result<()> {
     Ok(())
 }
 
+/// Reach selected before a fresh transfer is dispatched to its job.
+#[derive(Default)]
+pub struct TransferReach {
+    socket: Option<PathBuf>,
+    core: Option<crate::host::HerdrCore>,
+}
+
+impl TransferReach {
+    pub fn resolve(host: LaunchHost, socket: Option<PathBuf>) -> Result<Self> {
+        let core = match host {
+            LaunchHost::Tmux if socket.is_none() => {
+                return Err(Error::refused("tmux-server-unnamed", &[]));
+            }
+            LaunchHost::Tmux => None,
+            LaunchHost::Herdr => Some(crate::host::HerdrCore::local_guarded()?),
+        };
+        Ok(Self { socket, core })
+    }
+}
+
 pub fn request_transfer(
     path: &Path,
     doc: &mut Document,
@@ -612,6 +658,26 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
         E,
     >,
 ) -> std::result::Result<TransferRequested, E> {
+    request_transfer_routed(path, doc, r, env, |current| {
+        admit_handover_predecessor(current)?;
+        let (ready, socket) = prepare(current)?;
+        Ok((ready, TransferReach { socket, core: None }))
+    })
+}
+
+/// Resolve any open intent before admitting a fresh launch on its selected host.
+pub fn request_transfer_routed<'a, E: From<Error>>(
+    path: &Path,
+    doc: &mut Document,
+    r: &'a RequestTransfer,
+    env: &Env,
+    prepare: impl FnOnce(
+        &Overseer,
+    ) -> std::result::Result<
+        (std::borrow::Cow<'a, RequestTransfer>, TransferReach),
+        E,
+    >,
+) -> std::result::Result<TransferRequested, E> {
     let current = overseer(path, doc)?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
@@ -625,8 +691,8 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
     }
     // An open operation on an earlier generation still owns its effects.
     no_other_controller_intent(&intents, EffectOp::RequestTransfer, &target)?;
-    admit_handover_predecessor(&current)?;
-    let (ready, resolved_socket) = prepare(&current)?;
+    let (ready, reach) = prepare(&current)?;
+    let predecessor = current.herdr()?;
     let r = ready.as_ref();
     pending_harness(&r.successor)?;
     refuse_off(path, &current)?;
@@ -669,18 +735,51 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
         }
         .into());
     }
+    let prepared = r
+        .recovery
+        .as_ref()
+        .and_then(|recovery| recovery.prepared.as_ref());
+    let expected_check = prepared.map(|prepared| (prepared, Value::Object(record.clone())));
     record::set(record, "pending", value(path, &r.successor)?);
+    if let Some((prepared, expected)) = expected_check {
+        let place = super::model::Place::Controller;
+        let result = super::model::record_model_check(
+            path,
+            doc,
+            &env.iso(),
+            &place,
+            &prepared.check,
+            &expected,
+        )?;
+        if result["result"] != "acquired" {
+            return Err(Error::RecoveryUnbound {
+                path: path.to_path_buf(),
+                cause: "model-check-unacquired",
+            }
+            .into());
+        }
+        super::model::start_model_recovery(path, doc, &place, &prepared.check.session)?;
+    }
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
-    let socket = resolved_socket.or_else(|| crate::effects::overseer_socket(&current));
+    let progress = TmuxTransfer {
+        socket: reach
+            .socket
+            .or_else(|| crate::effects::overseer_socket(&current)),
+        predecessor: crate::effects::predecessor_identity(&current),
+        ..TmuxTransfer::default()
+    };
+    let obligation = if predecessor.is_some() || reach.core.is_some() {
+        Obligation::HerdrTransfer {
+            progress,
+            predecessor,
+            successor_core: reach.core,
+        }
+    } else {
+        Obligation::TmuxTransfer { progress }
+    };
     intent.obligations = Some(ObligationRecord {
         standing: vec![Held {
-            obligation: Obligation::TmuxTransfer {
-                progress: TmuxTransfer {
-                    socket,
-                    predecessor: crate::effects::predecessor_identity(&current),
-                    ..TmuxTransfer::default()
-                },
-            },
+            obligation,
             role: Some(Role::Runner),
             harness: None,
         }],
@@ -1117,9 +1216,12 @@ pub fn outcome_arm(
     {
         // Keep older readers fenced until the same write that closes the
         // intent. They deserialize completed history as well as open rows.
-        obligations
-            .standing
-            .retain(|held| !matches!(held.obligation, Obligation::TmuxTransfer { .. }));
+        obligations.standing.retain(|held| {
+            !matches!(
+                held.obligation,
+                Obligation::TmuxTransfer { .. } | Obligation::HerdrTransfer { .. }
+            )
+        });
         let (index, _) = journal::find_intent(path, doc, &intent.id)?;
         let rows = record::array_mut(path, doc, "intents")?;
         let row = record::element_mut(path, rows, index, "intents")?;
@@ -1224,7 +1326,7 @@ pub enum Report {
     reason = "the controller requests' application of the journal's claim, progress and outcome transitions"
 )]
 pub fn transition(path: &Path, doc: &mut Document, request: &Request, env: &Env) -> Result<Report> {
-    transition_at(path, doc, request, env, None)
+    transition_at(path, doc, request, env, || Ok(TransferReach::default()))
 }
 
 fn transition_at(
@@ -1232,14 +1334,16 @@ fn transition_at(
     doc: &mut Document,
     request: &Request,
     env: &Env,
-    socket: Option<&Path>,
+    prepare: impl FnOnce() -> Result<TransferReach>,
 ) -> Result<Report> {
     Ok(match request {
-        Request::RequestTransfer(r) => Report::RequestTransfer(Box::new(
-            request_transfer_prepared(path, doc, r, env, |_| {
-                Ok::<_, Error>((std::borrow::Cow::Borrowed(r), socket.map(Path::to_path_buf)))
-            })?,
-        )),
+        Request::RequestTransfer(r) => Report::RequestTransfer(Box::new(request_transfer_routed(
+            path,
+            doc,
+            r,
+            env,
+            |_| Ok::<_, Error>((std::borrow::Cow::Borrowed(r), prepare()?)),
+        )?)),
         Request::StartController(r) => {
             Report::StartController(Box::new(start_controller(path, doc, r, env)?))
         }
@@ -1264,7 +1368,7 @@ fn transition_at(
 /// record another writer moved between the read and the store, so a claim
 /// that landed in the gap is answered with the claimant's state.
 pub fn apply(path: &Path, request: &Request, env: &Env, locking: Locking) -> Result<Report> {
-    apply_at(path, request, env, locking, None)
+    apply_at(path, request, env, locking, || Ok(TransferReach::default()))
 }
 
 pub(super) fn apply_at(
@@ -1272,9 +1376,9 @@ pub(super) fn apply_at(
     request: &Request,
     env: &Env,
     locking: Locking,
-    socket: Option<&Path>,
+    prepare: impl Fn() -> Result<TransferReach>,
 ) -> Result<Report> {
-    apply_interleaved_at(path, request, env, locking, socket, &|| {})
+    apply_interleaved_at(path, request, env, locking, prepare, &|| {})
 }
 
 /// [`apply`] with `between` run after the transition and before the store
@@ -1292,7 +1396,14 @@ pub(super) fn apply_interleaved(
     locking: Locking,
     between: &dyn Fn(),
 ) -> Result<Report> {
-    apply_interleaved_at(path, request, env, locking, None, between)
+    apply_interleaved_at(
+        path,
+        request,
+        env,
+        locking,
+        || Ok(TransferReach::default()),
+        between,
+    )
 }
 
 #[allow(
@@ -1304,12 +1415,12 @@ fn apply_interleaved_at(
     request: &Request,
     env: &Env,
     locking: Locking,
-    socket: Option<&Path>,
+    prepare: impl Fn() -> Result<TransferReach>,
     between: &dyn Fn(),
 ) -> Result<Report> {
     let commit = || {
         journal::commit(path, locking, between, |doc| {
-            transition_at(path, doc, request, env, socket)
+            transition_at(path, doc, request, env, &prepare)
         })
     };
     let reread = match request {
@@ -2563,6 +2674,7 @@ mod tests {
     /// The fixture record's launch fields that a recovery must match.
     fn bound_recovery() -> Recovery {
         Recovery {
+            prepared: None,
             herdr: Value::Null,
             server: json!("41020"),
             server_start: json!(1769590000),

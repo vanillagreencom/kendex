@@ -3963,7 +3963,6 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            controller::transition::admit_handover_host(loaded.engine.launch_host.get()?)?;
             let reach = reach.named(&record, None)?;
             let r = Request::RequestTransfer(Box::new(request_file(&request)?));
             let env = Env::system()?;

@@ -3418,6 +3418,46 @@ fn an_auth_walled_controller_moves_at_once_and_tells_the_owner_its_account_once(
     assert!(told[0].1.contains("/home/me/.eclaude"), "{}", told[0].1);
 }
 
+#[test]
+fn a_refused_auth_wall_move_leaves_no_owner_notice_or_transfer_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let (pane, _) = walled_overseer(dir.path(), &server, &fleet);
+    std::fs::write(
+        dir.path().join("session-rows.jsonl"),
+        "{\"harness\":\"claude\",\"event\":\"StopFailure\",\"error\":\"authentication_failed\",\"message\":\"Invalid API key\"}\n",
+    )
+    .unwrap();
+    let state = fleet.read();
+    let told = Cell::new(0);
+    let alert = |_: &str, _: &str| {
+        told.set(told.get() + 1);
+        Ok(())
+    };
+    overseer_driver!(server, fleet, reached, walk_b, readers, transfers, driver);
+    driver.alert = &alert;
+    driver.refusal = Some("hc-entry-ineligible");
+    let key = format!("{} {pane}", server.pid);
+
+    let refusal = (0..4).find_map(|_| driver.pass(&state).failed);
+    assert_eq!(
+        refusal.as_deref(),
+        Some("transfer-refused cause=hc-entry-ineligible")
+    );
+    assert_eq!(transfers.borrow().len(), 1);
+    assert_eq!(transfers.borrow()[0].cause, TransferCause::Walled);
+    assert_eq!(told.get(), 0);
+    assert_eq!(driver.baseline.get("overseer-notice", &key), None);
+    assert!(
+        driver
+            .baseline
+            .identities("overseer-notice-owed")
+            .is_empty()
+    );
+    assert_eq!(driver.baseline.get("overseer-transfer", &key), None);
+}
+
 /// A walled overseer the walk finds no successor for stays pending: it is
 /// walked again on each pass, nothing asked, and the owner is told once
 /// for the episode, the notice saying the walk answered none, an account

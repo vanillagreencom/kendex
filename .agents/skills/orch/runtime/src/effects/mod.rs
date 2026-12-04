@@ -451,6 +451,41 @@ pub fn run(
                 error: Box::new(error),
             })?;
         }
+        if let Request::RequestTransfer(prepared) = &launch
+            && let Some(recovery) = prepared
+                .recovery
+                .as_ref()
+                .and_then(|recovery| recovery.prepared.as_ref())
+        {
+            let handoff = prepared
+                .successor
+                .handoff
+                .as_deref()
+                .ok_or_else(|| refused("brief-missing", &[("field", "handoff")]))?;
+            let named = Path::new(handoff);
+            let snapshot = if named.is_absolute() {
+                named.to_path_buf()
+            } else {
+                let cwd = prepared
+                    .successor
+                    .cwd
+                    .as_deref()
+                    .ok_or_else(|| refused("cwd-missing", &[]))?;
+                Path::new(cwd).join(named)
+            };
+            crate::ops::successor::write_handoff(
+                settings,
+                path,
+                &recovery.handoff_body,
+                &snapshot,
+                true,
+                env,
+            )
+            .map_err(|error| Error::Persisted {
+                intent: intent.id.clone(),
+                error: Box::new(error),
+            })?;
+        }
         &launch
     } else {
         request
@@ -468,13 +503,14 @@ pub fn run(
         return Ok(None);
     };
     let recorded = recorded_controller_reach(path)?;
-    let (host, socket) = if !opening || matches!(effect, Effect::Reconciled { .. }) {
+    let (host, socket) = if !opening
+        || matches!(request, Request::RequestTransfer(_))
+        || matches!(effect, Effect::Reconciled { .. })
+    {
         (
             recorded.current_host().unwrap_or(LaunchHost::Tmux),
             recorded.current_socket(),
         )
-    } else if matches!(request, Request::RequestTransfer(_)) {
-        (LaunchHost::Tmux, recorded.fleet_socket())
     } else {
         (settings.engine.launch_host.get()?, recorded.fleet_socket())
     };

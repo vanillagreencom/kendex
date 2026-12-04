@@ -1315,6 +1315,7 @@ impl Operation<'_> {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
@@ -1384,6 +1385,7 @@ impl Operation<'_> {
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }
@@ -1446,6 +1448,7 @@ fn watch_job_of(job: &Obligation) -> WatchJob {
         | Obligation::Pane { .. }
         | Obligation::PaneUnaddressed { .. }
         | Obligation::TmuxTransfer { .. }
+        | Obligation::HerdrTransfer { .. }
         | Obligation::Window { .. }
         | Obligation::HerdrOpen { .. }
         | Obligation::HerdrProgram { .. }

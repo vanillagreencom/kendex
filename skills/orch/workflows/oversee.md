@@ -34,7 +34,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
 - `[DIR]` is the absolute checkout directory.
 - `[OVERSEE_STATE]` is the path `state path` prints; `[OVERSEE_STATE_DIR]` is its directory.
 - `AGENT_RUNTIME_HOST` selects the host for a controller start. Use `hc` to open on Herdr with the guarded entry configured on that core. See the agent-runtime README's Herdr host setup.
-- Controller transfers require both terminals to use tmux. Herdr handover waits for KEN-6279. To recover a Herdr controller whose original process has ended, use `resume-controller` in step 9.
+- Controller transfers read the predecessor on its recorded host and open the successor on the selected launch host. Reconcile an interrupted transfer through its existing intent. To resume a Herdr controller in its recorded native session, use `resume-controller` in step 9.
 - A tmux controller opens in the first session of: the request's `session`, `AGENT_RUNTIME_TMUX_SESSION`, the opener's own session, the session the fleet's lanes open in.
 - A launch into tmux can start a missing server or create a missing session on the fleet's recorded `server_socket`. On any other socket, a standing server must already hold the session. [lane-directive.md § Tmux session](../references/lane-directive.md#tmux-session) states both cases.
 

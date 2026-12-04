@@ -3950,6 +3950,7 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::HerdrTransfer { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::HerdrOpen { .. }
                 | Obligation::HerdrProgram { .. }

@@ -9955,101 +9955,446 @@ fn run_hook(
 const MODEL_SWITCHED: &str = "lane-mail-check: model-switched=fable observed=claude-sonnet-5-5";
 
 #[test]
-fn both_controller_entry_points_refuse_herdr_handovers_before_persisting() {
+fn a_fresh_unguarded_transfer_refuses_before_replaying_owed_notices() {
     if !PrivateHerdrController::available() {
         return;
     }
-    for (source, successor) in [("tmux", "hc"), ("hc", "tmux"), ("hc", "hc")] {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir().canonicalize().unwrap();
+    let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
+    let socket = core.root.join("hc.sock");
+    let started = runner.op_fleet_env(
+        &json!({"op": "start-controller", "controller": pending(&home)}),
+        &[("AGENT_RUNTIME_HOST", "tmux")],
+    );
+    assert_eq!(effect_report(&started)["intent"]["outcome"], "confirmed");
+    std::fs::write(
+        core.root.join("config/herdr-core/config.toml"),
+        "shell = [\"/bin/sh\"]\n",
+    )
+    .unwrap();
+    let mut fleet = runner.fleet();
+    fleet["intents"][0]["notice"] = json!({
+        "key": "fixture-owed",
+        "text": "notice owed by the older outcome",
+        "owner": "owed",
+    });
+    runner.write_fleet(&fleet);
+    let original = &fleet["controller"];
+    let generation = original["generation"].as_u64().unwrap();
+    let handoff = home.join("transfer-handoff.md");
+    std::fs::write(
+        &handoff,
+        format!("Start here: fixture generation={generation}\n"),
+    )
+    .unwrap();
+    let brief = home.join("transfer-brief.md");
+    std::fs::write(&brief, "Take the fleet.").unwrap();
+    let mut successor = pending(&home);
+    successor["handoff"] = json!(handoff);
+    let request = json!({
+        "op": "request-transfer",
+        "cause": "live",
+        "expected": original,
+        "successor": successor,
+        "brief_file": brief,
+    });
+    let record = agent_runtime::record::fleet_path(&home);
+    let before = std::fs::read(&record).unwrap();
+    let before_panes = server.panes();
+    let before_terminals = core.run(&["ls", "--json"]).stdout;
+    let orch = runner.op_fleet_env(
+        &request,
+        &[
+            ("AGENT_RUNTIME_HOST", "hc"),
+            ("HC_SOCKET", socket.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        reply(&orch)["refusal"]["key"],
+        "hc-entry-ineligible",
+        "{}",
+        stderr(&orch)
+    );
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+
+    let request_path = home.join("transfer-request.json");
+    std::fs::write(&request_path, request.to_string()).unwrap();
+    let mut launcher = program(agent_runtime());
+    runner.apply_env(&mut launcher);
+    let agent = launcher
+        .env("AGENT_RUNTIME_HOST", "hc")
+        .env("HC_SOCKET", socket)
+        .args(["controller", "transfer", "--record"])
+        .arg(&record)
+        .arg("--request")
+        .arg(request_path)
+        .arg("--mail-program")
+        .arg(lane_mail())
+        .arg("--mail-root")
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        reply(&agent)["refusal"]["key"],
+        "hc-entry-ineligible",
+        "{}",
+        stderr(&agent)
+    );
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+    assert_eq!(server.panes(), before_panes);
+    assert_eq!(core.run(&["ls", "--json"]).stdout, before_terminals);
+}
+
+#[test]
+fn a_cold_herdr_fleet_refuses_a_tmux_transfer_without_destination_reach() {
+    use agent_runtime::clock::SystemClock;
+    use agent_runtime::journal::Env;
+    use agent_runtime::record::Locking;
+    use agent_runtime::settings::Roots;
+    use orch_runtime::{settings, watch::overseer};
+
+    if !PrivateHerdrController::available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir().canonicalize().unwrap();
+    let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
+    let socket = core.root.join("hc.sock");
+    let started = runner.op_fleet_env(
+        &json!({"op": "start-controller", "controller": pending(&home)}),
+        &[
+            ("AGENT_RUNTIME_HOST", "hc"),
+            ("HC_SOCKET", socket.to_str().unwrap()),
+            ("TMUX", ""),
+        ],
+    );
+    assert_eq!(effect_report(&started)["intent"]["outcome"], "confirmed");
+    let controller = runner.fleet()["controller"].clone();
+    assert!(controller.get("server_socket").is_none(), "{controller}");
+    let handoff = home.join("transfer-handoff.md");
+    std::fs::write(
+        &handoff,
+        format!(
+            "Start here: fixture generation={}\n",
+            controller["generation"]
+        ),
+    )
+    .unwrap();
+    let mut request = request_for(&controller, &home, "live");
+    request["expected"] = controller;
+    request["successor"]["handoff"] = json!(handoff);
+    let request_file = home.join("transfer-request.json");
+    let brief = home.join("transfer-brief.md");
+    std::fs::write(&brief, "Take the fleet.").unwrap();
+    request["brief_file"] = json!(brief);
+    std::fs::write(&request_file, request.to_string()).unwrap();
+
+    let record = agent_runtime::record::fleet_path(&home);
+    let before = std::fs::read(&record).unwrap();
+    let before_terminals = core.run(&["ls", "--json"]).stdout;
+    let mut launcher = program(agent_runtime());
+    runner.apply_env(&mut launcher);
+    let agent = launcher
+        .env("AGENT_RUNTIME_HOST", "tmux")
+        .env("HC_SOCKET", &socket)
+        .env("TMUX", "")
+        .args(["controller", "transfer", "--record"])
+        .arg(&record)
+        .arg("--request")
+        .arg(request_file)
+        .arg("--mail-program")
+        .arg(lane_mail())
+        .arg("--mail-root")
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        reply(&agent)["refusal"]["key"],
+        "tmux-server-unnamed",
+        "{}",
+        stderr(&agent)
+    );
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+
+    let mut loaded = settings::load(
+        &Roots {
+            project: home.clone(),
+            common: home.clone(),
+        },
+        &[
+            (
+                "ORCH_AGENT_RUNTIME".into(),
+                agent_runtime().as_os_str().to_owned(),
+            ),
+            ("LANE_MAIL_CLI".into(), lane_mail().as_os_str().to_owned()),
+        ],
+        &settings::Flags {
+            state_dir: Some(home.clone()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    loaded.reach = Some(agent_runtime::effects::Reach {
+        mail_program: lane_mail().to_path_buf(),
+        mail_root: home,
+        socket: None,
+        notice_to: agent_runtime::effects::NoticeAudience::Overseer,
+    });
+    let err = overseer::run_transfer(
+        &record,
+        &loaded,
+        &Env::system().unwrap(),
+        Locking::FLOCK,
+        &SystemClock,
+        serde_json::from_value(request).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err.key(), "tmux-server-unnamed", "{err}");
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+    assert_eq!(core.run(&["ls", "--json"]).stdout, before_terminals);
+}
+
+#[test]
+fn a_mixed_host_transfer_recovers_on_both_sides_of_exact_retirement() {
+    use agent_runtime::process::{self, Identity};
+    use agent_runtime::reading::Reading;
+
+    if !PrivateHerdrController::available() {
+        return;
+    }
+    enum Interruption {
+        BeforeSignal,
+        AfterSignal,
+        UnreadableStart,
+    }
+    for (predecessor_host, successor_host, interruption) in [
+        ("tmux", "hc", Interruption::BeforeSignal),
+        ("tmux", "hc", Interruption::AfterSignal),
+        ("hc", "tmux", Interruption::BeforeSignal),
+        ("hc", "tmux", Interruption::AfterSignal),
+        ("tmux", "hc", Interruption::UnreadableStart),
+    ] {
+        let signal_before_loss = matches!(interruption, Interruption::AfterSignal);
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
-        let runner = suite_runner(&server, "stub-confirm");
+        let mut runner = suite_runner(&server, "stub-confirm");
         runner.init_fleet();
-        let root = runner.state_dir().canonicalize().unwrap();
+        let home = runner.state_dir().canonicalize().unwrap();
         let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
-        let socket = core.root.join("hc.sock");
-        let record = agent_runtime::record::fleet_path(&root);
-        let opened = runner.op_fleet_env(
-            &json!({"op": "start-controller", "controller": pending(&root)}),
+        let core_socket = core.root.join("hc.sock");
+        let source = runner.op_fleet_env(
+            &json!({"op": "start-controller", "controller": pending(&home)}),
             &[
-                ("AGENT_RUNTIME_HOST", source),
-                ("HC_SOCKET", socket.to_str().unwrap()),
+                ("AGENT_RUNTIME_HOST", predecessor_host),
+                ("HC_SOCKET", core_socket.to_str().unwrap()),
             ],
         );
-        let start = effect_report(&opened);
-        assert_eq!(start["intent"]["outcome"], "confirmed", "{start}");
-        let baseline = std::fs::read(&record).unwrap();
-        let current = runner.fleet()["controller"].clone();
-        assert_eq!(current.get("herdr").is_some(), source == "hc");
-        let request = root.join("transfer.json");
-        let mut transfer = request_for(&current, &root, "live");
-        let brief = root.join("transfer-brief.md");
-        let handoff = root.join("transfer-handoff.md");
-        std::fs::write(&brief, "Continue the fleet.\n").unwrap();
+        let started = effect_report(&source);
+        assert_eq!(started["intent"]["outcome"], "confirmed", "{started}");
+        let mut before = runner.fleet()["controller"].clone();
+        let generation = before["generation"].as_u64().unwrap();
+        let predecessor = Identity {
+            pid: before["harness_pid"].as_u64().unwrap() as u32,
+            start: before["harness_start"].as_str().unwrap().to_owned(),
+        };
+        let reading = || process::still_runs(&predecessor);
+        assert!(matches!(reading(), Reading::Live(_)), "{before}");
+        let sibling = before["pane"]
+            .as_str()
+            .filter(|_| predecessor_host == "tmux")
+            .map(|pane| split_sleep_sibling(&server, pane));
+        if matches!(interruption, Interruption::UnreadableStart) {
+            before["harness_start"] = json!("unreadable-start-form");
+            let mut fleet = runner.fleet();
+            fleet["controller"] = before.clone();
+            runner.write_fleet(&fleet);
+        }
+
+        let tools = dir.path().join("signal-tools");
+        std::fs::create_dir(&tools).unwrap();
+        let reached = dir.path().join("stop-reached");
+        let released = dir.path().join("release-stop");
+        let after_signal = dir.path().join("signal-sent");
+        let stop_reply = dir.path().join("stop-reply");
+        mkfifo(&stop_reply);
+        write_executable(
+            &tools.join("kill"),
+            format!(
+                "#!/bin/sh
+if [ \"$2\" != '{}' ]; then exec /bin/kill \"$@\"; fi
+: > '{}'
+while [ ! -f '{}' ]; do sleep 0.02; done
+/bin/kill \"$@\" || exit
+: > '{}'
+read -r unused < '{}'
+",
+                predecessor.pid,
+                reached.display(),
+                released.display(),
+                after_signal.display(),
+                stop_reply.display(),
+            ),
+        );
+        runner.tools = Some(tools);
+        let brief_text = "take the mixed host handover";
+        let brief = home.join("mixed-handover.md");
+        std::fs::write(&brief, brief_text).unwrap();
+        let handoff = home.join("mixed-handoff.md");
         std::fs::write(
             &handoff,
-            format!("Start here: generation={}\n", current["generation"]),
+            format!("Start here: fixture generation={generation}\n"),
         )
         .unwrap();
-        transfer["brief_file"] = json!(brief);
-        transfer["successor"]["handoff"] = json!(handoff);
-        transfer["expected"] = json!({
-            "herdr": current["herdr"], "server": current["server"], "server_start": current["server_start"],
-            "pane": current["pane"], "generation": current["generation"], "launch_line": current["launch_line"],
-            "cwd": current["cwd"], "session_id": current["session_id"], "pending": current["pending"],
+        let mut successor = pending(&home);
+        successor["handoff"] = json!(handoff);
+        let request = json!({
+            "op": "request-transfer",
+            "cause": "live",
+            "expected": before,
+            "successor": successor,
+            "brief_file": brief,
         });
-        std::fs::write(&request, transfer.to_string()).unwrap();
-        let before_herdr = core.run(&["ls", "--json"]).stdout;
-        let tmux_panes = || tmux(&server.socket, &["list-panes", "-a", "-F", "#{pane_id}"]).stdout;
-        let before_tmux = tmux_panes();
-        let orch = runner.run_in(
-            &root,
+        let handover = runner.transfer_started_env(
+            &request,
             &[
-                "op",
-                "--fleet",
-                "--effect-exit",
-                "--request",
-                request.to_str().unwrap(),
-            ],
-            &[
-                ("AGENT_RUNTIME_HOST", successor),
-                ("HC_SOCKET", socket.to_str().unwrap()),
+                ("AGENT_RUNTIME_HOST", successor_host),
+                ("HC_SOCKET", core_socket.to_str().unwrap()),
             ],
         );
-        let mut launcher = program(agent_runtime());
-        runner.apply_env(&mut launcher);
-        let agent = launcher
-            .env("AGENT_RUNTIME_HOST", successor)
-            .env("HC_SOCKET", &socket)
-            .args(["controller", "transfer", "--effect-exit", "--record"])
-            .arg(&record)
-            .arg("--request")
-            .arg(&request)
-            .arg("--mail-program")
-            .arg(lane_mail())
-            .arg("--mail-root")
-            .arg(&root)
-            .output()
-            .unwrap();
-        for output in [&orch, &agent] {
+        let intent_id = handover["intent"].as_str().unwrap();
+        if matches!(interruption, Interruption::UnreadableStart) {
+            let held = runner.wait_intent_settled(intent_id, SETTLE);
+            assert_eq!(held["outcome"], "unconfirmed", "{held}");
+            assert_eq!(held["phase"]["phase"], "delivered", "{held}");
+            assert_eq!(held["observation"]["stop"]["cause"], "start-form", "{held}");
+            assert_eq!(held["observation"]["stop"]["signalled"], false, "{held}");
+            let progress = remaining(&held["observation"], "herdr-transfer");
+            assert_eq!(progress["stop"]["state"], "unsent", "{held}");
+            assert!(progress["abort"].is_null(), "{held}");
+            let delivered: Identity =
+                serde_json::from_value(held["phase"]["identity"].clone()).unwrap();
             assert!(
-                !output.status.success(),
-                "{source} to {successor}: {}",
-                reply(output)
+                matches!(process::still_runs(&delivered), Reading::Live(_)),
+                "{held}"
             );
-            assert_eq!(reply(output)["refusal"]["key"], "herdr-handover-disabled");
-            assert!(
-                stderr(output).contains("Herdr handover waits for KEN-6279"),
-                "{}",
-                stderr(output)
+            assert!(!reached.exists());
+            assert!(matches!(reading(), Reading::Live(_)));
+            assert_eq!(runner.fleet()["controller"]["generation"], generation);
+            continue;
+        }
+        wait_until(
+            "the controller reached its exact predecessor signal",
+            SETTLE,
+            || reached.is_file(),
+        );
+        let pending = runner.fleet();
+        let intent = pending["intents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|intent| intent["id"] == intent_id)
+            .unwrap();
+        assert_eq!(pending["controller"]["generation"], generation);
+        assert!(matches!(reading(), Reading::Live(_)));
+        let phase = &intent["phase"];
+        assert_eq!(phase["phase"], "delivered", "{phase}");
+        let session = phase["session"]["session_id"].as_str().unwrap();
+        let transcript = Path::new(phase["session"]["file"].as_str().unwrap());
+        let rows: Vec<Value> = std::fs::read_to_string(transcript)
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row["type"] == "assistant"),
+            "{rows:?}"
+        );
+        assert_eq!(file_turns(transcript), [brief_text]);
+        if signal_before_loss {
+            std::fs::write(&released, "\n").unwrap();
+            wait_until(
+                "the exact predecessor ended before the stop reply",
+                SETTLE,
+                || after_signal.is_file() && matches!(reading(), Reading::Gone),
             );
         }
+        let held = runner.wait_intent_settled(intent_id, SETTLE);
+        assert_eq!(held["outcome"], "unconfirmed", "{held}");
+        assert_eq!(runner.fleet()["controller"]["generation"], generation);
+        assert_eq!(matches!(reading(), Reading::Gone), signal_before_loss);
+
+        runner.tools = None;
+        if predecessor_host == "tmux" && !signal_before_loss {
+            // The server and process keep running while the saved socket's
+            // pathname cannot be used. Replay can still prove the Herdr turn.
+            let hidden = dir.path().join("hidden-tmux.sock");
+            std::fs::rename(&server.socket, &hidden).unwrap();
+            let unread = runner.run_env(
+                &["reconcile", "--fleet"],
+                &[("HC_SOCKET", core_socket.to_str().unwrap())],
+            );
+            std::fs::rename(&hidden, &server.socket).unwrap();
+            let report = reply(&unread);
+            let intent = &report["result"]["reconciled"][0]["report"]["intent"];
+            assert_eq!(intent["outcome"], "unconfirmed", "{report}");
+            assert_eq!(
+                intent["observation"]["stop"]["cause"], "tmux-server-absent",
+                "{report}"
+            );
+            assert_eq!(
+                intent["observation"]["stop"]["signalled"], false,
+                "{report}"
+            );
+            assert!(matches!(reading(), Reading::Live(_)));
+            assert_eq!(runner.fleet()["controller"]["generation"], generation);
+        }
+        let decoy = Server::start(&dir.path().join("decoy-tmux"), "decoy");
+        let decoy_panes = decoy.panes();
+        let decoy_core =
+            PrivateHerdrController::start(dir.path().join("decoy-hc"), HERDR_CONTROLLER_GUARD);
+        let decoy_terminals = decoy_core.run(&["ls", "--json"]).stdout;
+        runner.env.extend([
+            ("AGENT_RUNTIME_HOST".to_owned(), predecessor_host.to_owned()),
+            ("TMUX".to_owned(), format!("{},0,0", decoy.socket.display())),
+            (
+                "HC_SOCKET".to_owned(),
+                decoy_core.root.join("hc.sock").display().to_string(),
+            ),
+        ]);
+        let refused = runner.reconcile_one();
+        assert_eq!(refused["intent"]["outcome"], "unconfirmed", "{refused}");
         assert_eq!(
-            std::fs::read(record).unwrap(),
-            baseline,
-            "{source} to {successor}"
+            refused["intent"]["observation"]["cause"], "hc-core-mismatch",
+            "{refused}"
         );
-        assert_eq!(core.run(&["ls", "--json"]).stdout, before_herdr);
-        assert_eq!(tmux_panes(), before_tmux);
+        assert_eq!(runner.fleet()["controller"]["generation"], generation);
+        assert_eq!(matches!(reading(), Reading::Gone), signal_before_loss);
+        assert_eq!(decoy_core.run(&["ls", "--json"]).stdout, decoy_terminals);
+
+        runner.env.last_mut().unwrap().1 = core_socket.display().to_string();
+        let recovered = runner.reconcile_one();
+        assert_eq!(recovered["intent"]["outcome"], "confirmed", "{recovered}");
+        let published = runner.fleet()["controller"].clone();
+        assert_eq!(published["generation"], generation + 1);
+        assert_eq!(published["session_id"], session);
+        assert_eq!(published["runtime"] == "herdr", successor_host == "hc");
+        assert!(matches!(reading(), Reading::Gone));
+        assert_eq!(file_turns(transcript), [brief_text]);
+        assert_eq!(decoy.panes(), decoy_panes);
+        if let Some((pane, pid)) = sibling {
+            assert!(server.panes().contains(&pane));
+            assert!(live(pid));
+        }
+        let repeated = runner.run(&["reconcile", "--fleet"]);
+        assert!(repeated.status.success(), "{}", stderr(&repeated));
+        assert_eq!(runner.fleet()["controller"], published);
     }
 }
 
@@ -10127,6 +10472,41 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
         stderr(launched.op())
     );
     let overseer = runner.fleet()["controller"].clone();
+    if PrivateHerdrController::available() {
+        let forbidden = PrivateHerdrController::start(
+            dir.path().join("unguarded-model-recovery"),
+            HERDR_CONTROLLER_GUARD,
+        );
+        std::fs::write(
+            forbidden.root.join("config/herdr-core/config.toml"),
+            "shell = [\"/bin/sh\"]\n",
+        )
+        .unwrap();
+        let mut request_env = launch.env.clone();
+        request_env.extend([
+            ("AGENT_RUNTIME_HOST".to_owned(), "hc".to_owned()),
+            (
+                "HC_SOCKET".to_owned(),
+                forbidden.root.join("hc.sock").display().to_string(),
+            ),
+        ]);
+        let before = runner.fleet();
+        let handoff = work.join("tmp/handoffs/OVERSEER-HANDOFF.md");
+        let prior_handoff = std::fs::read(&handoff).ok();
+        let (refused, check) = model_switch(&runner, &request_env, &account, &work, &overseer);
+        assert!(check.is_null(), "{check}");
+        assert!(
+            String::from_utf8_lossy(&refused.stdout).contains("hc-entry-ineligible"),
+            "{}\n{}",
+            String::from_utf8_lossy(&refused.stdout),
+            stderr(&refused)
+        );
+        let after = runner.fleet();
+        assert_eq!(before["controller"], after["controller"]);
+        assert_eq!(before["intents"], after["intents"]);
+        assert_eq!(before["fleet_log"], after["fleet_log"]);
+        assert_eq!(std::fs::read(handoff).ok(), prior_handoff);
+    }
     let (out, check) = model_switch(&runner, &launch.env, &account, &work, &overseer);
     assert_eq!(
         check["outcome"],

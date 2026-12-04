@@ -23,10 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use super::transition::{
-    PreLaunch, RequestTransfer, StartController, admit_handover_host, admit_handover_predecessor,
-    overseer_target,
-};
+use super::transition::{PreLaunch, RequestTransfer, StartController, overseer_target};
 use super::{Overseer, TransferCause};
 use crate::effects::Runner;
 use crate::effects::prepare::{
@@ -961,7 +958,16 @@ fn resolve_predecessor(
 ) -> Result<std::result::Result<Predecessor, (&'static str, Option<&'static str>)>> {
     if let Some(binding) = overseer.herdr()? {
         return Ok(match operation.read_herdr_retirement(&binding)? {
-            Ok(host::HerdrRetirement::Standing) => Err(("overseer-live", None)),
+            Ok(host::HerdrRetirement::Standing) if mode == Mode::Start => {
+                Err(("overseer-live", None))
+            }
+            Ok(host::HerdrRetirement::Standing) => {
+                match operation.verify_adopted_foreground(&binding) {
+                    Ok(()) => Ok(Predecessor::Identity(binding.foreground)),
+                    Err(error) => Err(("predecessor-unreadable", Some(error.key()))),
+                }
+            }
+            Ok(_) if live => Err(("predecessor-not-live", None)),
             Ok(disposition) => Ok(Predecessor::Absent {
                 by: disposition.word(),
             }),
@@ -1233,7 +1239,11 @@ fn succeed(
             json!({"retired": false, "note": "target-moved", "cause": "target-moved"}),
         ));
     }
-    admit_transfer_intent(mode, &overseer, &intent)?;
+    if mode == Mode::Transfer && !operation.transfer_stop_binding_matches(&overseer)? {
+        return Ok(operation.hold(json!({
+            "retired": false, "note": "predecessor-binding-changed",
+        })));
+    }
     // --- Preconditions, all before retirement. A failure here is `failed`,
     // the predecessor in control, no waiting runner opened. ---
     // What there is to retire: an identity, or nothing proven to run. An
@@ -1254,6 +1264,7 @@ fn succeed(
         return Ok(failed_before_retirement(operation, "pending-missing"));
     };
     let launch_host = match mode {
+        Mode::Transfer if intent.transfer_core().is_some() => LaunchHost::Herdr,
         Mode::Transfer => LaunchHost::Tmux,
         Mode::Start => match run.settings.engine.launch_host.get() {
             Ok(host) => host,
@@ -1410,10 +1421,12 @@ fn succeed(
             Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
         },
         None => {
-            let saved = if mode == Mode::Start && pending.resume.is_some() {
-                overseer.herdr()?.map(|binding| binding.terminal.core)
-            } else {
-                None
+            let saved = match mode {
+                Mode::Transfer => intent.transfer_core().cloned(),
+                Mode::Start if pending.resume.is_some() => {
+                    overseer.herdr()?.map(|binding| binding.terminal.core)
+                }
+                Mode::Start => None,
             };
             let core = match saved.map_or_else(crate::host::HerdrCore::local, Ok) {
                 Ok(core) => core,
@@ -1588,7 +1601,7 @@ fn succeed(
     let pane = if mode == Mode::Transfer {
         let retired = match &predecessor {
             Predecessor::Absent { by } => Some(*by),
-            Predecessor::Identity(_) | Predecessor::Herdr(_) => None,
+            Predecessor::Identity(_) => None,
         };
         match transfer_turn(
             &mut operation,
@@ -3237,19 +3250,6 @@ pub fn reconcile_transfer(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     Ok(outcome)
 }
 
-fn admit_transfer_intent(mode: Mode, overseer: &Overseer, intent: &Intent) -> Result<()> {
-    if mode == Mode::Transfer {
-        admit_handover_predecessor(overseer)?;
-        if matches!(
-            intent.phase.as_ref().and_then(Phase::controller_host),
-            Some(crate::intent::ControllerPhaseHost::Herdr)
-        ) {
-            admit_handover_host(LaunchHost::Herdr)?;
-        }
-    }
-    Ok(())
-}
-
 fn reconcile_transfer_with_deadline(
     run: &Run,
     intent: &Intent,
@@ -3258,7 +3258,6 @@ fn reconcile_transfer_with_deadline(
     let overseer = read_overseer(run.engine.path)?;
     let generation = overseer.generation.unwrap_or(0);
     let mode = Mode::of(intent.op);
-    admit_transfer_intent(mode, &overseer, intent)?;
     let mut operation = open(run, intent)?;
     // Every standing handle is read by its own key first.
     operation.read_standing(Some(&overseer))?;
@@ -3325,22 +3324,14 @@ fn reconcile_transfer_with_deadline(
         let observation = unbound_transfer_observation(generation, json!({}));
         return moved_target(operation, run, &overseer, observation);
     }
-    // Retirement is read, never asserted; a read that fails settles nothing,
-    // a record nothing resolves retires nothing: the runner, where one was
-    // opened, is abandoned below; one stale reading of the recorded pid holds
-    // until the second.
-    let mut stale = json!({});
-    let retirement = read_retirement(&mut operation, &overseer, mode, &mut stale)?;
-    if mode == Mode::Transfer
-        && let Some(recorded) = operation
-            .transfer()
-            .and_then(|transfer| transfer.predecessor)
-        && crate::effects::predecessor_identity(&overseer).as_ref() != Some(&recorded)
-    {
+    if mode == Mode::Transfer && !operation.transfer_stop_binding_matches(&overseer)? {
         return Ok(operation.hold(json!({
             "retired": false, "note": "predecessor-binding-changed",
         })));
     }
+    // Unread retirement cannot establish that the predecessor has ended.
+    let mut stale = json!({});
+    let retirement = read_retirement(&mut operation, &overseer, mode, &mut stale)?;
     if mode == Mode::Transfer
         && let Some(opened) = intent.phase.as_ref().and_then(Phase::opened)
     {
@@ -4269,7 +4260,19 @@ fn transfer_foreground(
                         (AccountRead::Unread { cause }, state) if !idle(&state) => {
                             TransferDecision::unread(cause)
                         }
-                        _ => TransferDecision::Ready(pane),
+                        _ => {
+                            if let Runner::Herdr(herdr) = &pane {
+                                let binding = host::HerdrController {
+                                    terminal: herdr.terminal.clone(),
+                                    original: herdr.original.clone(),
+                                    foreground: runner.clone(),
+                                };
+                                if let Err(error) = operation.verify_adopted_foreground(&binding) {
+                                    return Ok(TransferDecision::unread(error.key()));
+                                }
+                            }
+                            TransferDecision::Ready(pane)
+                        }
                     }
                 }
                 _ => TransferDecision::unread("successor-foreground-mismatch"),
@@ -4282,6 +4285,7 @@ fn transfer_binding_current(run: &Run, overseer: &Overseer, id: &Identity) -> Re
     let current = read_overseer(run.engine.path)?;
     Ok(current.generation == overseer.generation
         && crate::effects::predecessor_identity(&current).as_ref() == Some(id)
+        && current.herdr()? == overseer.herdr()?
         && ["pane", "server", "server_start", "server_socket"]
             .into_iter()
             .all(|key| current.extra.get(key) == overseer.extra.get(key)))
@@ -4390,6 +4394,12 @@ fn finish_transfer_abort(
                 Some(identity) if transfer_binding_current(run, overseer, &identity)? => {
                     match operation.read_process(&identity)? {
                         ProcessRead::Live => {
+                            if let Some(binding) = overseer.herdr()?
+                                && let Err(error) = operation.verify_adopted_foreground(&binding)
+                            {
+                                observation["predecessor"] = json!({"cause": error.key()});
+                                return Ok(operation.hold(observation).with_wire(wire));
+                            }
                             let now = operation.transfer_clock_ms();
                             let grace = u64::try_from(run.engine.close_grace.get()?.as_millis())
                                 .unwrap_or(u64::MAX);
