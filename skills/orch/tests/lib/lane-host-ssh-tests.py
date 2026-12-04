@@ -1151,10 +1151,17 @@ print(json.dumps(reply) + "___HTTP_CODE___" + str(status), end="")
                 self.assertEqual(private.read_bytes(), b"SECRET=private-fixture\n")
 
     def test_static_reuse_refreshes_legacy_linear_copy_through_directory_alias(self):
+        self.assert_legacy_linear_alias_refreshed(remove_declaration=False)
+
+    def test_static_reuse_retries_linear_copy_cleanup_after_rebase_removes_declaration(self):
+        self.assert_legacy_linear_alias_refreshed(remove_declaration=True)
+
+    def assert_legacy_linear_alias_refreshed(self, *, remove_declaration):
         self.real_worktree_source("ui/node_modules")
         self.fake_npm()
         settings = (self.source / "kendex.settings.toml").read_text()
-        self.seed_source("kendex.settings.toml", settings + 'WORKTREE_COPIES = "alias/.env.local"\n')
+        copy_settings = settings + 'WORKTREE_COPIES = "alias/.env.local"\n'
+        self.seed_source("kendex.settings.toml", copy_settings)
         ignored = (self.source / ".gitignore").read_text()
         self.seed_source(".gitignore", ignored + "alias\nui/node_modules/\n")
         self.seed_source("ui/package-lock.json", '{"lockfileVersion": 3}\n')
@@ -1174,12 +1181,38 @@ print(json.dumps(reply) + "___HTTP_CODE___" + str(status), end="")
         self.assertFalse(private.is_symlink())
         self.assertEqual(private.read_bytes(), legacy)
 
+        # Fail after rebase and before reading the old copy. A fresh attempt
+        # has neither the old clone declaration nor the old worktree one.
+        if remove_declaration:
+            self.seed_source("kendex.settings.toml", settings)
+            git = self.bin / "git"
+            transport = git.read_text()
+            anchor = 'exec "$REAL_GIT" "$@"'
+            self.assertEqual(transport.count(anchor), 1)
+            git.write_text(transport.replace(anchor, '''if [[ -n "${SSH_TEST_LINEAR_CLEANUP_REFUSAL:-}" &&
+      "${4:-}" == ls-files && "${6:-}" == alias/.env.local ]]; then
+  touch -- "$SSH_TEST_LINEAR_CLEANUP_REFUSAL"
+  exit 1
+fi
+''' + anchor))
+            interrupted = self.root / "linear-cleanup-interrupted"
+            refused = self.create("--reuse", SSH_TEST_LINEAR_CLEANUP_REFUSAL=str(interrupted))
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+            self.assertTrue(interrupted.exists())
+            self.assertEqual(private.read_bytes(), legacy)
+            for checkout in (clone, tree):
+                self.assertEqual(self.git(checkout, "show", "HEAD:kendex.settings.toml").decode(), settings)
+
         # The install failure stops final setup from hiding a stale copy by
         # recreating it. The migration has already replaced its credential.
         self.seed_source("ui/package-lock.json", '{"lockfileVersion": 3, "changed": 1}\n')
         refused = self.create("--reuse", SSH_TEST_NPM_FAIL="7")
         self.assertEqual(refused.returncode, 7, refused.stderr)
-        self.assertEqual(private.read_bytes(), other + f"LINEAR_APP_TOKEN='{WORKER_TOKEN}'\n".encode())
+        expected_settings = settings if remove_declaration else copy_settings
+        for checkout in (clone, tree):
+            self.assertEqual(self.git(checkout, "show", "HEAD:kendex.settings.toml").decode(), expected_settings)
+        expected_private = other if remove_declaration else other + f"LINEAR_APP_TOKEN='{WORKER_TOKEN}'\n".encode()
+        self.assertEqual(private.read_bytes(), expected_private)
         self.assertEqual(private.stat().st_mode & 0o777, 0o600)
         self.assertEqual(os.readlink(alias), ".")
 

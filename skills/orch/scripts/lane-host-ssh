@@ -1125,22 +1125,61 @@ def project_hosted_settings(data, env_file, token):
     return data + b"LINEAR_APP_TOKEN='" + token + b"'\n"
 
 
-def refresh_retained_linear_settings(row, item, checkout, token):
+def remember_retained_linear_copies(row, item, checkout):
+    """Keep pre-rebase alias paths with their worktree until cleanup succeeds."""
+    result = remote(row, '''clone_git=$(git -C "$1" rev-parse --absolute-git-dir) || exit 1
+common=$(git -C "$2" rev-parse --path-format=absolute --git-common-dir) || exit 1
+admin=$(git -C "$2" rev-parse --absolute-git-dir) || exit 1
+clone_git=$(cd -P -- "$clone_git" && pwd -P) || exit 1
+common=$(cd -P -- "$common" && pwd -P) || exit 1
+admin=$(cd -P -- "$admin" && pwd -P) || exit 1
+path="$admin/lane-host-linear-copies.json"
+if test "$common" != "$clone_git" || test "${admin%/*}" != "$common/worktrees" ||
+   test -L "$path" || { test -e "$path" && ! test -f "$path"; }; then
+  printf 'lane-host-ssh: linear-copy-record-unsafe path=%s fix=repair the linked worktree Git directory before retrying\\n' "$path" >&2
+  exit 1
+fi
+printf '%s\\n' "$path"
+test -f "$path" || exit 2
+cat -- "$path"''', row["clone"], checkout, accept=(2,))
+    path, _, data = result.stdout.partition(b"\n")
+    record = path.decode()
+    try:
+        prior = {"item": item, "paths": []} if result.returncode == 2 else json.loads(data)
+        if not isinstance(prior, dict) or prior.get("item") != item or not isinstance(prior.get("paths"), list):
+            raise ValueError
+        paths = prior["paths"] + install_dependencies(row, item, discover_linear_copies=True)
+        if any(not isinstance(path, str) or not path or path.startswith("/")
+               or any(part.casefold() in (".", "..", ".git") for part in path.split("/"))
+               or any(char in path for char in "\0\t\r\n") for path in paths):
+            raise ValueError
+    except ValueError:
+        notice("linear-copy-record-invalid", path=record, fix="repair the retained private-copy path record before retrying")
+        raise SystemExit(1) from None
+    copies = list(dict.fromkeys(paths))
+    if copies != prior["paths"]:
+        put(row, record, json.dumps({"item": item, "paths": copies}).encode() + b"\n")
+    return (record if copies or result.returncode == 0 else None), copies
+
+
+def refresh_retained_linear_settings(row, item, checkout, token, retained_copies):
     # A former copy can leave a regular .env.local behind. The install
     # planner also finds copies through declared aliases of that clone file.
-    copies = install_dependencies(row, item, discover_linear_copies=True)
-    for relative in dict.fromkeys([".env.local", *copies]):
+    copies = dict.fromkeys([".env.local", *install_dependencies(row, item, discover_linear_copies=True)])
+    for relative in dict.fromkeys([*copies, *retained_copies]):
         env_file = checkout + "/" + relative
         result = remote(row, '''if test -L "$1" || ! test -f "$1"; then exit 2; fi
 root=$(cd -P -- "$2" && pwd -P) || exit 1
 physical=$(cd -P -- "${1%/*}" && pwd -P) || exit 1
 expected="$root/$3"
 if test "$physical" != "${expected%/*}"; then exit 2; fi
-tracked=$(git -C "$2" ls-files -- "$3") || exit 1
+tracked=$(git -C "$2" --literal-pathspecs ls-files -- "$3") || exit 1
 if test -n "$tracked"; then exit 2; fi
 cat -- "$1"''', env_file, checkout, relative, accept=(2,))
         if result.returncode == 0:
-            data = project_hosted_settings(result.stdout, env_file, token)
+            # The install guard protects current copies. A retired alias
+            # may remain visible to npm and gets no new credential.
+            data = project_hosted_settings(result.stdout, env_file, token if relative in copies else None)
             if data != result.stdout:
                 put(row, env_file, data)
 
@@ -1182,7 +1221,15 @@ else
   printf new
 fi''', row["clone"], args.repo, args.item)
     require_render(row)
+    retained_copies = []
+    retained_checkout = None
+    copy_record = None
     if result.stdout == b"existing":
+        # Sync and reuse can drop a declaration or its clone alias while
+        # leaving the worktree's regular copy in place.
+        if (args.relaunch or args.reuse) and worktree_exists(row, args.item):
+            retained_checkout = worktree_path(row, args.item)
+            copy_record, retained_copies = remember_retained_linear_copies(row, args.item, retained_checkout)
         remote(row, '''test -x "$1/.agents/skills/worktree/scripts/worktree"
 exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"])
     require_hosted_linear(row, row["clone"])
@@ -1204,7 +1251,13 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"])
         mark_item_owner(row, args.item)
         checkout = worktree_path(row, args.item)
         require_hosted_linear(row, checkout)
-        refresh_retained_linear_settings(row, args.item, checkout, token)
+        if copy_record is not None and checkout != retained_checkout:
+            notice("linear-copy-worktree-changed", path=retained_checkout, checkout=checkout,
+                   fix="clean the retained checkout's private copies before retrying at the new path")
+            raise SystemExit(1)
+        refresh_retained_linear_settings(row, args.item, checkout, token, retained_copies)
+        if copy_record is not None:
+            remote(row, 'rm -f -- "$1"', copy_record)
     put(row, row["clone"] + "/.env.local", settings)
     # The Linear CLI can trust this provisioned file before the consumer's
     # setup runs. The lane's ownership marker also exists on older clones.
