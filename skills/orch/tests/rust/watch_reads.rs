@@ -5943,8 +5943,8 @@ fn queued_relaunch_uses_the_items_team_policy_and_typed_state() {
     assert!(results.is_empty(), "{}", results.join("\n"));
 }
 
-/// Check the wider tier over a join's file set before the heartbeat
-/// says it can be joined. Neither verdict widens the holder or sends mail.
+/// A shared path holds a queued item at either tier. A lane carrying its
+/// launch blocker can take it if the lane's tier covers the combined paths.
 #[test]
 fn a_queued_join_checks_the_holders_tier_without_writing() {
     if !isolated_row("a_queued_join_checks_the_holders_tier_without_writing") {
@@ -5994,16 +5994,40 @@ fn a_queued_join_checks_the_holders_tier_without_writing() {
         &[("CHANGE_SCOPE_PATHS_CLI", paths.to_str().unwrap())],
     );
 
-    assert_eq!(
-        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
-        ["launch-queue KEN-Q verdict=join-tier-narrower holder=KEN-H tier=micro needs=standard"]
-    );
-    fleet["lanes"][0]["tier"] = json!("standard");
-    world.write_fleet(&fleet);
-    assert_eq!(
-        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
-        ["launch-queue KEN-Q verdict=ready"]
-    );
+    let overlap = "launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=KEN-H";
+    let rows: [(u64, &str, &[&str], &str); 4] = [
+        (1000, "micro", &[], overlap),
+        (1240, "standard", &[], overlap),
+        (
+            1480,
+            "micro",
+            &["KEN-H"],
+            "launch-queue KEN-Q verdict=join-tier-narrower holder=KEN-H tier=micro needs=standard",
+        ),
+        (
+            1720,
+            "standard",
+            &["KEN-H"],
+            "launch-queue KEN-Q verdict=ready",
+        ),
+    ];
+    for (elapsed, tier, blockers, expected) in rows {
+        fleet["lanes"][0]["tier"] = json!(tier);
+        world.write_fleet(&fleet);
+        world.linear_replies.get_mut("issues get").unwrap()["body"]["blocked_by_launch"] =
+            json!(blockers);
+        world.store();
+        assert_eq!(
+            queue_lines(
+                &world,
+                &mut body,
+                &mut baseline,
+                &clock,
+                SINCE_EPOCH + elapsed
+            ),
+            [expected],
+        );
+    }
 
     // A synced issue edit cannot add the holder's paths to an approved take-over.
     fleet["lanes"][0]["tier"] = json!("micro");
@@ -6013,11 +6037,12 @@ fn a_queued_join_checks_the_holders_tier_without_writing() {
             "ask": "ask-1", "answer": "answer-1", "body": "**Location**: `docs/approved.md`"}
     });
     world.write_fleet(&fleet);
-    world.linear_replies.get_mut("issues get").unwrap()["body"]["description"] =
-        json!("**Location**: `src/a.sh`, `.github/workflows/ci.yml`");
+    let item = &mut world.linear_replies.get_mut("issues get").unwrap()["body"];
+    item["description"] = json!("**Location**: `src/a.sh`, `.github/workflows/ci.yml`");
+    item["blocked_by_launch"] = json!([]);
     world.store();
     assert_eq!(
-        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1480),
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1960),
         ["launch-queue KEN-Q verdict=ready"]
     );
     let brief = world.dir.path().join("edited-launch-brief.md");
