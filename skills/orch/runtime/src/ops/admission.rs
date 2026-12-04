@@ -2409,15 +2409,22 @@ pub(super) fn judge(
                 PathSet::included(&read)
             }
         };
-        // A peer admitted to append can still append when the other lane
-        // resumes. Its exemption applies to this holder alone.
-        let holder_scope = if matches!(a.launch, Launch::Relaunch(_)) {
-            lane.in_scope.as_deref().unwrap_or_default()
-        } else {
-            &[]
-        };
         let mut paths = shared(candidate, held, &in_scope, None);
-        paths.retain(|file| !holder_scope.iter().any(|scope| covers(scope, file)));
+        if matches!(a.launch, Launch::Relaunch(_)) {
+            let holder_scope = lane.in_scope.as_deref().unwrap_or_default();
+            let shared_scope = &lane.shared_paths().in_scope;
+            // A grant owned only by joined items can disappear on unjoin.
+            paths.retain(|file| {
+                !holder_scope.iter().any(|scope| {
+                    covers(scope, file)
+                        && (LanePaths::contains(shared_scope, scope)
+                            || !lane
+                                .carried
+                                .iter()
+                                .any(|row| LanePaths::contains(&row.in_scope, scope)))
+                })
+            });
+        }
         let Some(file) = paths.first() else {
             // A blocker tie can already select this carrier. Its shared
             // companions still take the ordinary carried-item attribution.
@@ -7355,33 +7362,55 @@ esac
         };
         let file = "docs/log.md";
         let other = "docs/notes.md";
-        // An append-only path can overlap both peers. The other path is
-        // held exclusively by the appender.
-        let mut appender = holder("KEN-A", "running", 11, Some(vec![file, other]));
-        appender.in_scope = Some(vec![file.into()]);
+        let appender = holder("KEN-A", "running", 11, Some(vec![file, other]));
+        let mut appender = serde_json::to_value(appender).unwrap();
+        appender["in_scope"] = json!([file]);
+        let joined = json!({
+            "item": "KEN-C", "at": env().iso(), "paths": [file], "in_scope": [file]
+        });
         let exclusive = holder("KEN-E", "running", 12, Some(vec![file]));
         let stopped = holder("KEN-S", "stopped", 13, Some(vec![file, other]));
-        let result = relaunch_held(
-            &fleet_path(),
-            &[appender, exclusive],
-            &[],
-            &stopped,
-            None,
-            None,
-            None,
-            &env(),
-            &planted.host(&planted.still_runs()),
-        );
-        let Err(Error::LaunchOverlap { overlaps, .. }) = result else {
-            panic!("expected the exclusive holds to block relaunch: {result:?}");
-        };
-        assert_eq!(
-            overlaps,
-            [
-                (other.to_owned(), "KEN-A".to_owned()),
-                (file.to_owned(), "KEN-E".to_owned())
-            ]
-        );
+        // The carrier still holds the file if its joined item leaves.
+        for (owner, carried, carrier_shared, held_by_appender) in [
+            ("holder", json!([]), json!({}), vec![other]),
+            (
+                "joined item",
+                json!([&joined]),
+                json!({"touched": [file]}),
+                vec![file, other],
+            ),
+            (
+                "both",
+                json!([&joined]),
+                json!({"touched": [file], "in_scope": [file]}),
+                vec![other],
+            ),
+        ] {
+            let mut appender = appender.clone();
+            appender["carried"] = carried;
+            appender["carrier_shared"] = carrier_shared;
+            let lanes = [serde_json::from_value(appender).unwrap(), exclusive.clone()];
+            let result = relaunch_held(
+                &fleet_path(),
+                &lanes,
+                &[],
+                &stopped,
+                None,
+                None,
+                None,
+                &env(),
+                &planted.host(&planted.still_runs()),
+            );
+            let Err(Error::LaunchOverlap { overlaps, .. }) = result else {
+                panic!("expected the exclusive holds to block relaunch: {result:?}");
+            };
+            let expected: Vec<_> = held_by_appender
+                .into_iter()
+                .map(|path| (path.to_owned(), "KEN-A".to_owned()))
+                .chain([(file.to_owned(), "KEN-E".to_owned())])
+                .collect();
+            assert_eq!(overlaps, expected, "scope owner: {owner}");
+        }
     }
 
     fn judge_brief_against_holder(text: &str) -> Result<Judged> {
