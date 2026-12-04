@@ -5,7 +5,7 @@
 //! a lane when its launch or close ends.
 
 use agent_runtime::record::{self, Document};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -446,8 +446,8 @@ pub struct CloseOwnedResources {
     /// attempt whose tracker update could not be confirmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_gap_delivery: Option<state::BoxDelivery>,
-    /// A completed proof check for a named pull request. With no gap, it
-    /// records that the check found no boxes left to report.
+    /// The exact pull request of an admitted checklist. On a result
+    /// request this attests a readable check for that delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_check_delivery: Option<state::BoxDelivery>,
 }
@@ -525,6 +525,16 @@ pub struct CloseIdentity {
     /// The attempt whose merge or exit the close read before acting.
     #[serde(skip)]
     pub(crate) close_attempt: Option<state::CloseAttempt>,
+    #[serde(skip)]
+    pub(crate) delivery_proof: Option<state::DeliveryProof>,
+    #[serde(skip)]
+    pub(crate) legacy_delivery_recovery: Option<state::CloseAttempt>,
+    #[serde(skip)]
+    pub(crate) close_completion: Option<TerminalVerdict>,
+    #[serde(skip)]
+    pub(crate) checklist_pending: Option<bool>,
+    #[serde(skip)]
+    pub(crate) box_gap_comment: Option<state::BoxGapComment>,
     #[serde(skip)]
     pub(crate) retry_close: Option<String>,
 }
@@ -1909,6 +1919,9 @@ pub(super) fn launch_lane(
                 record::set(lane, "tier", tier.tier);
                 record::set(lane, "tier_inputs", tier.inputs());
                 record::set(lane, state::PHASE_SINCE, at.as_str());
+                if let Some(Value::Object(previous_cycle)) = lane.get_mut("cycle") {
+                    record::set(previous_cycle, "delivery_historical", true);
+                }
             } else if !lane.contains_key(state::PHASE_SINCE)
                 && let Some(since) = previous.get("session_since").and_then(Value::as_str)
             {
@@ -2387,6 +2400,21 @@ pub(super) fn close_owned_resources(
         None => lane,
     };
     let ground = close_ground(&lane, r, host)?;
+    let held_delivery = r
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.delivery_proof.as_ref())
+        .map(|proof| {
+            admit_delivery(
+                doc,
+                &lane,
+                proof,
+                r.identity
+                    .as_ref()
+                    .and_then(|identity| identity.close_attempt.as_ref()),
+            )
+        })
+        .transpose()?;
     if ground.merged()
         && r.identity
             .as_ref()
@@ -2431,6 +2459,9 @@ pub(super) fn close_owned_resources(
         lane_since: lane.session_since.clone(),
         close: Some(ground),
         close_attempt: r.identity.as_ref().and_then(|id| id.close_attempt.clone()),
+        held_delivery,
+        close_completion: r.identity.as_ref().and_then(|id| id.close_completion),
+        checklist_pending: r.identity.as_ref().and_then(|id| id.checklist_pending),
         mail_guard: r
             .identity
             .as_ref()
@@ -2438,6 +2469,11 @@ pub(super) fn close_owned_resources(
         cycle: r.cycle.clone(),
         disposed: r.disposed.clone(),
         box_gap: r.box_gap.clone(),
+        box_gap_comment: r
+            .box_gap
+            .as_ref()
+            .and(r.identity.as_ref())
+            .and_then(|id| id.box_gap_comment.clone()),
         box_check_delivery: r.recorded_box_delivery(),
         ..LaneMembers::default()
     }
@@ -2446,6 +2482,70 @@ pub(super) fn close_owned_resources(
     Ok(CloseRequested {
         lane,
         effect: Effect::Persisted { intent },
+    })
+}
+
+fn admit_delivery(
+    doc: &Document,
+    lane: &Lane,
+    proof: &state::DeliveryProof,
+    attempt: Option<&state::CloseAttempt>,
+) -> Result<state::HeldDelivery> {
+    crate::verify::validate_repo(&proof.key.repo)?;
+    let log: &[Value] = doc
+        .get("fleet_log")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice);
+    if super::cycle::phase_window(lane, log).unwrap_or(super::cycle::PhaseWindow::Unread)
+        != proof.phase
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &lane.item)]).into());
+    }
+    if proof.at.is_some_and(|at| at < proof.phase.since()) {
+        return Err(agent_runtime::Error::refused(
+            "delivery-outside-phase",
+            &[("item", &lane.item)],
+        )
+        .into());
+    }
+    if proof.phase.needs_attempt_proof()
+        && !attempt.is_some_and(|attempt| {
+            attempt.merge_recovery() == Some(false)
+                && attempt.proven_delivery() == Some(&proof.key.request())
+        })
+    {
+        return Err(agent_runtime::Error::refused(
+            "delivery-phase-unproved",
+            &[("item", &lane.item)],
+        )
+        .into());
+    }
+    let mut issue_repos = BTreeMap::new();
+    let mut remember_issue = |item: &str, tracker: Option<&str>, repo: Option<&str>| {
+        if item.starts_with("issue-")
+            && crate::watch::tracker::tracker_of(tracker, item) != "linear"
+            && let Some(repo) = repo.filter(|repo| !repo.is_empty())
+        {
+            issue_repos.insert(item.to_owned(), repo.to_ascii_lowercase());
+        }
+    };
+    remember_issue(&lane.item, lane.tracker.as_deref(), lane.repo.as_deref());
+    let joins = lane
+        .carried
+        .iter()
+        .filter_map(|entry| {
+            let at = clock::epoch_secs(&entry.at)?;
+            if !proof.phase.contains(at) {
+                return None;
+            }
+            remember_issue(&entry.item, entry.tracker.as_deref(), entry.repo.as_deref());
+            Some((entry.item.clone(), at))
+        })
+        .collect();
+    Ok(state::HeldDelivery {
+        proof: proof.clone(),
+        joins,
+        issue_repos,
     })
 }
 
@@ -2460,6 +2560,7 @@ fn update_close_on_repeat(
     let mut members = LaneMembers::of(path, intent)?;
     let incoming = r.identity.as_ref();
     let close_attempt = incoming.and_then(|id| id.close_attempt.as_ref());
+    let delivery = incoming.and_then(|id| id.delivery_proof.as_ref());
     if incoming
         .and_then(|id| id.retry_close.as_deref())
         .is_some_and(|expected| expected != intent.id)
@@ -2480,19 +2581,119 @@ fn update_close_on_repeat(
     {
         return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
     }
+    let mut delivery_changed = false;
+    if let Some(proof) = delivery {
+        match members.delivery_key(lane.repo.as_deref()) {
+            Ok(Some(held)) if held == proof.key => {}
+            Ok(Some(_)) => {
+                return Err(agent_runtime::Error::refused(
+                    "merge-delivery-mismatch",
+                    &[("item", &r.item)],
+                )
+                .into());
+            }
+            Ok(None) => {
+                return Err(agent_runtime::Error::refused(
+                    "held-delivery-unresolved",
+                    &[("item", &r.item)],
+                )
+                .into());
+            }
+            Err(cause) => {
+                let recovery = incoming.and_then(|id| id.legacy_delivery_recovery.as_ref());
+                let recorded_attempt = members.close_attempt.is_some()
+                    || intent.obligations.is_some()
+                        && !agent_runtime::intent::launch_obligations(lane.launch.as_ref())
+                            .is_empty();
+                if !recorded_attempt
+                    || !recovery.is_some_and(|recovery| {
+                        recovery.matches(lane)
+                            && recovery.merge_recovery() == Some(true)
+                            && recovery.proven_delivery() == Some(&proof.key.request())
+                    })
+                    || !matches!(
+                        intent_lane(path, doc, intent, None)?,
+                        IntentTarget::Current { .. }
+                    )
+                {
+                    return Err(agent_runtime::Error::refused(cause, &[("item", &r.item)]).into());
+                }
+            }
+        }
+        if let Some(held) = members.held_delivery.as_mut() {
+            if held.proof.phase != proof.phase
+                || proof.at.is_some_and(|at| at < proof.phase.since())
+                || held
+                    .proof
+                    .at
+                    .zip(proof.at)
+                    .is_some_and(|(held, incoming)| held != incoming)
+            {
+                return Err(agent_runtime::Error::refused(
+                    "merge-delivery-mismatch",
+                    &[("item", &r.item)],
+                )
+                .into());
+            }
+            if held.proof.at.is_none() && proof.at.is_some() {
+                held.proof.at = proof.at;
+                delivery_changed = true;
+            }
+        } else {
+            let mut recovered = admit_delivery(doc, lane, proof, close_attempt)?;
+            recovered.joins.clear();
+            members.held_delivery = Some(recovered);
+            delivery_changed = true;
+        }
+    }
+    let completed = incoming.and_then(|id| id.close_completion);
+    let completion_changed = completed.is_some() && members.close_completion != completed;
+    let checklist = incoming.and_then(|id| id.checklist_pending);
+    let checklist_changed = checklist.is_some() && members.checklist_pending != checklist;
     let cycle = members.cycle.is_none() && r.cycle.is_some();
     let disposed = members.disposed.is_none() && r.disposed.is_some();
-    let same_check = r.box_check_delivery.as_ref().is_some_and(|incoming| {
-        members
-            .box_check_delivery
-            .as_ref()
-            .is_some_and(|held| held.same_pull(incoming))
-    });
-    let box_gap = (members.box_gap.is_none() && r.box_gap.is_some())
-        || (same_check && members.box_gap != r.box_gap);
+    let matches_delivery = |checked: &state::BoxDelivery| {
+        members.held_delivery.as_ref().map_or_else(
+            || {
+                members
+                    .box_check_delivery
+                    .as_ref()
+                    .is_some_and(|held| held.same_pull(checked))
+            },
+            |held| held.proof.key == state::DeliveryKey::pull(&checked.repo, checked.pr),
+        )
+    };
+    let box_delivery = r.recorded_box_delivery();
+    let matching_box_key = r.box_check_delivery.as_ref().is_some_and(matches_delivery);
+    let admit_box_key =
+        checklist == Some(true) && members.box_check_delivery.is_none() && matching_box_key;
+    let same_check = checklist != Some(true)
+        && matching_box_key
+        && box_delivery.as_ref().is_some_and(matches_delivery);
+    let first_gap = members.box_gap.is_none()
+        && r.box_gap.is_some()
+        && (members.held_delivery.is_none() || box_delivery.as_ref().is_some_and(matches_delivery));
+    let box_gap_comment = r
+        .box_gap
+        .as_ref()
+        .and(incoming)
+        .and_then(|identity| identity.box_gap_comment.as_ref());
+    let box_gap = first_gap
+        || (same_check
+            && (members.box_gap != r.box_gap
+                || members.box_gap_comment.as_ref() != box_gap_comment));
     let mail_guard =
         members.mail_guard != Some(true) && r.identity.as_ref().is_some_and(|id| id.mail_guard);
-    if !(cycle || disposed || box_gap || mail_guard || bind_attempt) {
+    if !(cycle
+        || disposed
+        || box_gap
+        || mail_guard
+        || bind_attempt
+        || delivery_changed
+        || completion_changed
+        || checklist_changed
+        || admit_box_key)
+    {
         return Ok(());
     }
     if mail_guard {
@@ -2500,6 +2701,12 @@ fn update_close_on_repeat(
     }
     if bind_attempt {
         members.close_attempt = close_attempt.cloned();
+    }
+    if completion_changed {
+        members.close_completion = completed;
+    }
+    if checklist_changed {
+        members.checklist_pending = checklist;
     }
     if cycle {
         members.cycle = r.cycle.clone();
@@ -2509,7 +2716,10 @@ fn update_close_on_repeat(
     }
     if box_gap {
         members.box_gap = r.box_gap.clone();
-        members.box_check_delivery = r.recorded_box_delivery();
+        members.box_gap_comment = box_gap_comment.cloned();
+    }
+    if box_gap || admit_box_key {
+        members.box_check_delivery = box_delivery;
     }
     members.write(&mut intent.extra)?;
     let rows = record::array_mut(path, doc, "intents")?;
@@ -3340,6 +3550,19 @@ pub(super) fn record_close_outcome(
     recorded: &mut TargetMoved,
 ) -> Result<()> {
     let members = LaneMembers::of(path, intent)?;
+    if r.outcome == Outcome::Confirmed && members.checklist_pending == Some(true) {
+        return Err(agent_runtime::Error::refused(
+            "close-checklist-pending",
+            &[("item", &intent.target)],
+        )
+        .into());
+    }
+    if r.outcome == Outcome::Confirmed {
+        let lane = lane_at(path, doc, index)?;
+        members
+            .delivery_key(lane.repo.as_deref())
+            .map_err(|key| agent_runtime::Error::refused(key, &[("item", &intent.target)]))?;
+    }
     if members
         .close
         .as_ref()
@@ -3477,9 +3700,42 @@ pub(super) fn record_close_outcome(
                 }
             }
             let cloud = cloud_close_row(lane, &intent.target, at);
-            let cycle = members.cycle.as_ref().map(|c| c.rows(&intent.target, at));
+            let mut cycle_rows = members
+                .cycle
+                .as_ref()
+                .map_or_else(Vec::new, |row| row.rows(&intent.target, at));
+            let completion = members.close_completion.or(match members.close.as_ref() {
+                Some(CloseGround::Terminal { verdict, .. }) => Some(*verdict),
+                Some(
+                    CloseGround::Exited
+                    | CloseGround::Ended { .. }
+                    | CloseGround::NoLanding { .. }
+                    | CloseGround::DoneCleanup { .. },
+                )
+                | None => None,
+            });
+            if let Some(verdict) = completion {
+                row["verdict"] = serde_json::to_value(verdict)?;
+            }
+            if let Some(delivery) = members.held_delivery.as_ref().and_then(|held| {
+                held.confirmed(!matches!(completion, Some(TerminalVerdict::Canceled)))
+            }) {
+                if let Some(primary) = cycle_rows.first_mut() {
+                    primary["delivery"] = serde_json::to_value(delivery)?;
+                } else {
+                    cycle_rows.push(json!({
+                        "at": at, "kind": "cycle", "item": intent.target,
+                        "text": format!("delivery confirmed by intent {}", intent.id),
+                        "delivery": delivery,
+                    }));
+                }
+            }
             if let Some(cycle_row) = &members.cycle {
-                record::set(lane, "cycle", cycle_row.cycle.clone());
+                let mut cycle = cycle_row.cycle.clone();
+                if let Some(held) = &members.held_delivery {
+                    cycle["delivery_phase"] = serde_json::to_value(held.proof.phase)?;
+                }
+                record::set(lane, "cycle", cycle);
             }
             let disposed = members.disposed.as_ref().map(|d| {
                 json!({
@@ -3490,7 +3746,7 @@ pub(super) fn record_close_outcome(
             let log = record::array_mut(path, doc, "fleet_log")?;
             log.push(row);
             log.extend(cloud);
-            log.extend(cycle.into_iter().flatten());
+            log.extend(cycle_rows);
             log.extend(disposed);
             recorded.lane = Some(Box::new(lane_at(path, doc, index)?));
         }
@@ -3813,6 +4069,9 @@ mod tests {
             let mut before: Value = serde_json::from_str(&fleet_fixture()).unwrap();
             before["lanes"][0]["status"] = json!(status.word());
             before["lanes"][0]["phase_since"] = json!("2026-01-29T15:00:00Z");
+            before["lanes"][0]["cycle"] = json!({
+                "repo": "owner/repo", "pr": 7, "stamps": {"merged": "2026-01-29T15:20:00Z"},
+            });
             fs::write(&path, before.to_string()).unwrap();
             let result = run(&path, &launch("KEN-4437"));
             match refusal {
@@ -3833,6 +4092,13 @@ mod tests {
                         "2026-01-29T15:00:00Z"
                     };
                     assert_eq!(body.lanes[0].extra[state::PHASE_SINCE], expected);
+                    let lane = &body.lanes[0];
+                    let phase = super::super::cycle::phase_window(lane, &body.fleet_log);
+                    assert_eq!(lane.extra["cycle"]["pr"], 7);
+                    assert_eq!(
+                        super::super::cycle::current_cycle(lane, phase).is_none(),
+                        status == LaneStatus::Done
+                    );
                     assert_eq!(body.intents.len(), 1);
                 }
             }

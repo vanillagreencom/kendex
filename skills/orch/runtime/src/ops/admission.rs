@@ -2731,6 +2731,12 @@ pub(super) fn join(
         .cloned()
         .collect();
     let mut carried = rows.clone();
+    let phase = super::cycle::phase_window(
+        holder,
+        doc.get("fleet_log")
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice),
+    );
     let at = match carried.iter_mut().find(|c| c.item == a.item) {
         Some(row) => {
             if let (Some(paths), Some(brought)) = (row.paths.as_mut(), brought) {
@@ -2738,6 +2744,11 @@ pub(super) fn join(
             }
             row.exclusions = union(&row.exclusions, &lifted);
             row.in_scope = union(&row.in_scope, &scope);
+            if phase.is_some_and(|phase| {
+                agent_runtime::clock::epoch_secs(&row.at).is_none_or(|at| !phase.contains(at))
+            }) {
+                row.at = env.iso();
+            }
             row.at.clone()
         }
         None => {

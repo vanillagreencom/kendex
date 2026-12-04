@@ -54,6 +54,7 @@ pub struct RecordsPruned {
 
 pub(crate) struct RetentionRequest {
     pub records: PruneRecords,
+    pub now: u64,
     /// Closed intent rows exactly as the duty archived them.
     pub intents: Vec<Value>,
 }
@@ -169,10 +170,92 @@ struct Selection {
     intents: Vec<usize>,
 }
 
+struct PhaseHistory {
+    deliveries: BTreeSet<usize>,
+    boundaries: BTreeMap<String, BTreeSet<u64>>,
+}
+
+fn phase_history(
+    log: &[Value],
+    lanes: &[Value],
+    intents: &[Value],
+    now: u64,
+) -> Result<PhaseHistory> {
+    use super::cycle::{PhaseWindow, close_boundary};
+
+    let mut boundaries = BTreeMap::<String, BTreeSet<u64>>::new();
+    let mut deliveries = BTreeSet::new();
+    let report_floor = now.saturating_sub(crate::watch::report::LOOKBACK);
+    for (index, row) in log.iter().enumerate() {
+        let Some(saved) = row.get("delivery").filter(|_| row["kind"] == "cycle") else {
+            continue;
+        };
+        let saved: crate::state::LoggedDelivery = serde_json::from_value(saved.clone())?;
+        if saved.merged_at >= report_floor {
+            deliveries.insert(index);
+            if let Some(item) = field(row, "item")
+                && let PhaseWindow::AfterClose(at) = saved.phase
+            {
+                boundaries.entry(item.to_owned()).or_default().insert(at);
+            }
+        }
+    }
+    let legacy = lanes
+        .iter()
+        .filter(|row| {
+            matches!(
+                row["status"].as_str(),
+                Some("preparing" | "running" | "stopped" | "parked")
+            ) && !row
+                .as_object()
+                .is_some_and(|row| row.contains_key(crate::state::PHASE_SINCE))
+        })
+        .filter_map(|row| field(row, "item"))
+        .chain(
+            intents
+                .iter()
+                .filter(|intent| {
+                    open_intent(intent)
+                        && field(intent, "op") == Some(EffectOp::CloseResources.word())
+                })
+                .filter(|intent| intent.get("held_delivery").is_none())
+                .filter_map(|intent| field(intent, "target")),
+        )
+        .collect::<BTreeSet<_>>();
+    let mut latest = BTreeMap::<&str, u64>::new();
+    for (item, at) in log.iter().filter_map(close_boundary) {
+        if legacy.contains(item) {
+            latest
+                .entry(item)
+                .and_modify(|last| *last = (*last).max(at))
+                .or_insert(at);
+        }
+    }
+    for (item, at) in latest {
+        boundaries.entry(item.to_owned()).or_default().insert(at);
+    }
+    for intent in intents.iter().filter(|row| open_intent(row)) {
+        let Some(held) = intent.get("held_delivery") else {
+            continue;
+        };
+        let held: crate::state::HeldDelivery = serde_json::from_value(held.clone())?;
+        if let Some(item) = field(intent, "target")
+            && let PhaseWindow::AfterClose(at) = held.proof.phase
+        {
+            boundaries.entry(item.to_owned()).or_default().insert(at);
+        }
+    }
+    Ok(PhaseHistory {
+        deliveries,
+        boundaries,
+    })
+}
+
 fn selection(
     path: &Path,
     doc: &Document,
     r: &PruneRecords,
+    now: u64,
     expected_intents: &ExpectedIntents,
 ) -> Result<Selection> {
     let lanes = array(path, doc, "lanes")?;
@@ -209,13 +292,22 @@ fn selection(
         })
         .map(|(index, _)| index)
         .collect();
-    out.log = array(path, doc, "fleet_log")?
+    let log = array(path, doc, "fleet_log")?;
+    let history = phase_history(log, lanes, intents, now)?;
+    out.log = log
         .iter()
         .enumerate()
-        .filter(|(_, row)| {
-            field(row, "at")
-                .and_then(clock::epoch_secs)
-                .is_some_and(|at| at < r.cutoff)
+        .filter(|(index, row)| {
+            !history.deliveries.contains(index)
+                && !super::cycle::close_boundary(row).is_some_and(|(item, at)| {
+                    history
+                        .boundaries
+                        .get(item)
+                        .is_some_and(|stamps| stamps.contains(&at))
+                })
+                && field(row, "at")
+                    .and_then(clock::epoch_secs)
+                    .is_some_and(|at| at < r.cutoff)
         })
         .map(|(index, _)| index)
         .collect();
@@ -248,8 +340,8 @@ fn selection(
 }
 
 /// The selection, each array read as the record holds it.
-pub fn dropped(path: &Path, doc: &Document, r: &PruneRecords) -> Result<Dropped> {
-    let selected = selection(path, doc, r, &ExpectedIntents::new())?;
+pub fn dropped(path: &Path, doc: &Document, r: &PruneRecords, now: u64) -> Result<Dropped> {
+    let selected = selection(path, doc, r, now, &ExpectedIntents::new())?;
     let rows = |key, indices: Vec<usize>| -> Result<Vec<Value>> {
         let source = array(path, doc, key)?;
         Ok(indices
@@ -284,9 +376,9 @@ pub fn prune_records(
     path: &Path,
     doc: &mut Document,
     r: &PruneRecords,
-    _env: &Env,
+    env: &Env,
 ) -> Result<RecordsPruned> {
-    prune(path, doc, r, &ExpectedIntents::new()).map(|pruned| pruned.records)
+    prune(path, doc, r, env.now_secs, &ExpectedIntents::new()).map(|pruned| pruned.records)
 }
 
 /// Retention's archive is tied to one plan. A stale journal commit leaves
@@ -317,7 +409,7 @@ pub(crate) fn apply_retention(
         .collect::<serde_json::Result<_>>()?;
     journal::commit(path, locking, &|| {}, |doc| {
         crate::state::queue_read(path, doc)?;
-        prune(path, doc, &records, &expected_intents)
+        prune(path, doc, &records, request.now, &expected_intents)
     })
 }
 
@@ -325,9 +417,10 @@ fn prune(
     path: &Path,
     doc: &mut Document,
     r: &PruneRecords,
+    now: u64,
     expected_intents: &ExpectedIntents,
 ) -> Result<RetentionPruned> {
-    let selected = selection(path, doc, r, expected_intents)?;
+    let selected = selection(path, doc, r, now, expected_intents)?;
     let labels = |key, member, indices: &[usize]| -> Result<Vec<String>> {
         let source = array(path, doc, key)?;
         Ok(indices

@@ -30,6 +30,7 @@ use super::lane_operation::{
 };
 use super::{Run, Target, fleet, lane_for_intent, launch_intent_of, pane_harness, read_intent};
 use crate::error::Result;
+use crate::ops::{LaneObligation, LaneObligationRecord};
 use crate::settings::Settings;
 use crate::state::{
     CloseGround, CloseKind, CloseMail, DoneSandbox, Lane, LaneMembers, TerminalVerdict,
@@ -95,6 +96,8 @@ pub(super) fn stop_effect(
             .transpose()?,
         ground: members.close.as_ref(),
         close_attempt: members.close_attempt.as_ref(),
+        held_delivery: members.held_delivery.as_ref(),
+        completion: members.close_completion,
         progress: close_progress(&members, &intent),
         cycle: members.cycle.as_ref().map(|row| &row.cycle),
         overseer: overseer.as_ref(),
@@ -110,6 +113,12 @@ pub(super) fn stop_effect(
             .is_some_and(|proof| !proof.matches(&lane))
     {
         return moved_lane(run, operation, close.overseer, close.observed(json!({})));
+    }
+    if members.checklist_pending == Some(true) {
+        return Ok(close.hold(operation, json!({"cause": "close-checklist-pending"})));
+    }
+    if let Err(cause) = members.delivery_key(lane.repo.as_deref()) {
+        return Ok(close.hold(operation, json!({"cause": cause})));
     }
     operation.seed_close_reads(run.close_reads.for_lane(&lane));
     if let Err(cause) = operation.restore_mail_power(&lane)? {
@@ -635,6 +644,8 @@ struct Close<'a> {
     target: Option<Target>,
     ground: Option<&'a CloseGround>,
     close_attempt: Option<&'a crate::state::CloseAttempt>,
+    held_delivery: Option<&'a crate::state::HeldDelivery>,
+    completion: Option<TerminalVerdict>,
     progress: CloseProgress<'a>,
     /// The merge cycle this close records on the lane when it confirms.
     cycle: Option<&'a Value>,
@@ -668,16 +679,26 @@ impl Close<'_> {
     }
 
     fn current_attempt_landed(&self) -> bool {
-        let independent_cycle = self.lane.extra.get("cycle");
         if let Some(attempt) = self.close_attempt {
-            return attempt.merge_recovery().is_some_and(|recovering| {
-                !recovering
-                    || independent_cycle.is_some_and(|cycle| attempt_landed(self.lane, cycle))
-            });
+            if attempt.tokenless_exit() {
+                return false;
+            }
+            if attempt.merge_recovery() == Some(false) {
+                return self.held_delivery.is_none_or(|held| {
+                    attempt
+                        .proven_delivery()
+                        .is_some_and(|proved| held.proof.key.request() == *proved)
+                });
+            }
         }
-        self.cycle
-            .or(independent_cycle)
-            .is_some_and(|cycle| attempt_landed(self.lane, cycle))
+        self.held_delivery.is_some_and(|held| {
+            held.proof.named == Some(false)
+                && held.proof.at.is_some_and(|at| {
+                    (held.proof.phase == crate::ops::cycle::PhaseWindow::Unread
+                        || held.proof.phase.contains(at))
+                        && attempt_start(self.lane).is_some_and(|start| at >= start)
+                })
+        })
     }
 
     /// Whether the provider's close takes `--merged`, which lets it cut the
@@ -686,19 +707,25 @@ impl Close<'_> {
     /// branch merged. A merge that read cannot judge is noted
     /// `merged-unjudged`, and the close keeps the whole archive.
     fn merged(&self, operation: &LaneOperation, observation: &mut Value) -> bool {
-        if !matches!(
-            self.ground,
-            Some(CloseGround::Terminal {
-                verdict: TerminalVerdict::Completed,
-                ..
-            })
-        ) {
+        let completed = self.completion.map_or_else(
+            || {
+                matches!(
+                    self.ground,
+                    Some(CloseGround::Terminal {
+                        verdict: TerminalVerdict::Completed,
+                        ..
+                    })
+                )
+            },
+            |verdict| verdict == TerminalVerdict::Completed,
+        );
+        if !completed {
             return false;
         }
         if self.lane.provider_hosted() {
             return self.current_attempt_landed();
         }
-        if record_merged(self.lane) || self.cycle.is_some_and(cycle_merged) {
+        if self.current_attempt_landed() {
             return true;
         }
         match operation.worktree_merged(self.item) {
@@ -1194,8 +1221,26 @@ impl Close<'_> {
     fn item_ended(&self) -> bool {
         CloseKind::of(self.ground) == CloseKind::Full
             && (self.ground.is_some_and(CloseGround::ends_item)
-                || record_merged(self.lane)
-                || self.cycle.is_some())
+                || self.current_attempt_landed()
+                || self.held_direct_push())
+    }
+
+    /// A named push still permits the existing base-containment checks
+    /// for its item's branches when GitHub's activity stamp was unread.
+    fn held_direct_push(&self) -> bool {
+        let Some(held) = self.held_delivery.filter(|held| {
+            held.proof.named == Some(true)
+                && matches!(
+                    held.proof.key.identity,
+                    crate::state::DeliveryIdentity::Commit { .. }
+                )
+        }) else {
+            return false;
+        };
+        self.cycle.is_some_and(|cycle| {
+            crate::state::DeliveryKey::cycle(cycle, Some(&held.proof.key.repo)).as_ref()
+                == Some(&held.proof.key)
+        })
     }
 
     /// The one comment on a Linear item naming each branch the close kept
@@ -1411,11 +1456,6 @@ fn provider_closes(ground: Option<&CloseGround>, lane: &Lane) -> bool {
         && !ground.is_some_and(CloseGround::host_absent)
 }
 
-/// Whether the record's cycle carries a delivery.
-pub(super) fn record_merged(lane: &Lane) -> bool {
-    lane.extra.get("cycle").is_some_and(cycle_merged)
-}
-
 /// Whether a cycle object carries a delivery: a merged pull request, or a
 /// direct push whose merged stamp was read.
 fn cycle_merged(cycle: &Value) -> bool {
@@ -1432,14 +1472,16 @@ fn cycle_merged(cycle: &Value) -> bool {
 
 /// A resumed row can keep a delivery from an earlier session.
 pub(super) fn attempt_landed(lane: &Lane, cycle: &Value) -> bool {
-    let started = lane
-        .session_since
-        .as_deref()
-        .or(lane.launched_at.as_deref())
-        .and_then(agent_runtime::clock::epoch_secs);
-    started
+    attempt_start(lane)
         .zip(merge_epoch(cycle))
         .is_some_and(|(start, end)| end >= start)
+}
+
+fn attempt_start(lane: &Lane) -> Option<u64> {
+    lane.session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .and_then(agent_runtime::clock::epoch_secs)
 }
 
 pub(super) fn merge_epoch(cycle: &Value) -> Option<u64> {
@@ -1608,7 +1650,28 @@ pub(super) fn reconcile_close(
             reconcile_observation(&item, json!({})),
         );
     }
+    if members.checklist_pending == Some(true) {
+        return Ok(hold(operation, json!({"cause": "close-checklist-pending"})));
+    }
+    if let Err(cause) = members.delivery_key(lane.repo.as_deref()) {
+        return Ok(hold(operation, json!({"cause": cause})));
+    }
     if operation.owes_mail_power() {
+        return Ok(hold(operation, json!({"close_out": "owed"})));
+    }
+    if members.checklist_pending == Some(false)
+        && CloseKind::of(members.close.as_ref()) == CloseKind::Full
+        && LaneObligationRecord::of(run.engine.path, intent)?.is_none_or(|record| {
+            !record.standing.contains(&LaneObligation::Validation)
+                && !record
+                    .discharged
+                    .iter()
+                    .any(|entry| entry.obligation == LaneObligation::Validation)
+        })
+    {
+        // The checklist's admission can leave a standing old pane or process
+        // record. The first resource pass still owns acquiring the close's
+        // validation and worktree obligations.
         return Ok(hold(operation, json!({"close_out": "owed"})));
     }
     // The set's recorded pane as it stands, written on the observation; a

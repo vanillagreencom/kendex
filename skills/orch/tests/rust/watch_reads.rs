@@ -968,6 +968,75 @@ const BOTH_PARKED: [(&str, &str, &str); 2] =
     [("KEN-1", "7", "owner/repo"), ("KEN-2", "8", "owner/repo")];
 
 #[test]
+fn a_dependency_park_with_an_unread_legacy_phase_holds_in_manual_and_watch_close() {
+    if !isolated_row(
+        "a_dependency_park_with_an_unread_legacy_phase_holds_in_manual_and_watch_close",
+    ) {
+        return;
+    }
+    let mut world = World::new();
+    let mut lane = cycle_lane(&world, true);
+    lane["item"] = json!("KEN-1");
+    lane["status"] = json!("parked");
+    lane["parked"] =
+        json!({"until_pr": 8, "until_repo": "owner/repo", "repo": "owner/repo", "head": "old"});
+    lane["launched_at"] = json!("2026-09-20T11:00:00Z");
+    lane["session_since"] = json!("2026-09-20T11:15:00Z");
+    lane.as_object_mut().unwrap().remove("phase_since");
+    lane.as_object_mut().unwrap().remove("cycle");
+    world.write_fleet(&json!({"issue_id": "oversee", "lanes": [lane], "fleet_log": []}));
+    world.linear("statuses list", statuses());
+    world.linear("issues list", json!({"body": []}));
+    world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
+        {"identifier": "KEN-1", "state": {"type": "completed"}, "description": null, "children": {"nodes": []}}
+    ]}}}));
+    quiet_github(&mut world);
+    world.gh(
+        "repos/owner/repo/pulls/8",
+        json!({"body": merged_pull(8, "dependency")}),
+    );
+    world.gh(
+        &closed_page("owner/repo", 1),
+        json!({"body": [merged_pull(7, "ken-1")]}),
+    );
+    let dir = world.dir.path();
+    let request = dir.join("close.json");
+    std::fs::write(
+        &request,
+        json!({"op": "close-lane", "item": "KEN-1", "mode": "if-terminal"}).to_string(),
+    )
+    .unwrap();
+    let manual = isolated()
+        .current_dir(dir)
+        .env("PATH", tool_path(&[dir]))
+        .env("OVERSEE_WATCH_TRACKER", dir.join("linear"))
+        .env("LANE_MAIL_CLI", lane_mail())
+        .env("LINEAR_TEAM", "kendex")
+        .arg("--state-dir")
+        .arg(dir)
+        .args(["op", "--fleet", "--request"])
+        .arg(request)
+        .output()
+        .unwrap();
+    assert_eq!(
+        reply(&manual)["refusal"]["key"],
+        "delivery-phase-unread",
+        "{}",
+        stderr(&manual)
+    );
+    let clock = FakeClock::new();
+    let mut body = tracker::body(world.context(world.settings(&[]), None));
+    let mut baseline = Baseline::default();
+    let _ = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+    assert_eq!(
+        baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1"),
+        Some("held|delivery-phase-unread")
+    );
+    assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
+    assert!(world.fleet()["intents"].is_null(), "{}", world.fleet());
+}
+
+#[test]
 fn a_dependency_only_park_finds_its_own_merge_on_the_relaunched_branch() {
     if !isolated_row("a_dependency_only_park_finds_its_own_merge_on_the_relaunched_branch") {
         return;
@@ -1360,6 +1429,8 @@ fn a_github_pass_keeps_merge_and_audit_lines_with_search_quota_spent() {
             "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D2026-08-15T09%3A00%3A00Z&per_page=100&page=1",
             json!({"exit": 1, "stderr": "gh: API rate limit exceeded for installation ID 123 (HTTP 403)"}),
         );
+        world.gh("graphql number=1 cursor=", json!({"exit": 1, "stderr": "gh: API rate limit exceeded for installation ID 123 (HTTP 403)"}));
+        installed_cycle_recorder(&world);
         let mut first: Vec<_> = (1000..1100)
             .map(|n| {
                 let mut pull = merged_pull(n, "unrelated");
@@ -1395,20 +1466,21 @@ fn a_github_pass_keeps_merge_and_audit_lines_with_search_quota_spent() {
         let shared = ctx.shared.clone();
         let mut tracker = tracker::body(ctx);
         pass(&mut tracker, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
-        assert!(
-            baseline
-                .get(tracker::TERMINAL_CLOSE_ROW, "KEN-1")
-                .is_some_and(
-                    |row| row.starts_with("held|merged-unread") && row.contains("HTTP 403")
-                )
-        );
+        let held = baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1");
         let before = world.gh_calls();
+        assert!(
+            held.is_some_and(|row| row.starts_with("held|"))
+                && before
+                    .iter()
+                    .any(|call| call.contains("-F number=1 -f gate=")),
+            "held={held:?} calls={before:?}"
+        );
         assert_eq!(
             before
                 .iter()
                 .filter(|c| c.contains("search/issues"))
                 .count(),
-            1,
+            0,
             "{before:?}"
         );
         let mut body = github::body(world.github_context(
@@ -2441,6 +2513,14 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             false,
         ),
         (
+            "a dependency-only park before wake",
+            true,
+            None,
+            seven,
+            false,
+            false,
+        ),
+        (
             "a lane with no repo, read ended first",
             true,
             None,
@@ -2460,6 +2540,7 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
         let mut world = World::new();
         let mut lane = cycle_lane(&world, hosted);
         let replacement = case == "a stopped lane's replacement";
+        let dependency_park = case == "a dependency-only park before wake";
         let pending = json!({"pr": 5, "repo": "owner/repo", "head": "old-head",
             "until_pr": 6, "until_repo": "owner/repo"});
         if replacement {
@@ -2467,6 +2548,12 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             lane["status"] = json!("stopped");
             lane.as_object_mut().unwrap().remove("parked");
             lane["pending_pr"] = pending.clone();
+        }
+        if dependency_park {
+            lane["parked"] = json!({
+                "repo": "owner/repo", "head": "the-parked-head", "until_pr": 6,
+                "until_repo": "owner/repo", "at": "2026-09-20T10:00:00Z",
+            });
         }
         let notice = case == "a hosted stopped lane's last notice";
         if notice {
@@ -2513,6 +2600,14 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
         );
         world.gh(&closed_page("owner/repo", 1), json!({"body": listed}));
         world.gh("graphql number=7 cursor=", timeline_seven());
+        if dependency_park {
+            let dependency = merged_pull(6, "ken-1");
+            world.gh("repos/owner/repo/pulls/6", json!({"body": dependency}));
+            world.gh(
+                &closed_page("owner/repo", 1),
+                json!({"body": [dependency, merged_pull(7, "ken-1")]}),
+            );
+        }
         if replacement {
             let mut closed = merged_pull(5, "ken-1");
             closed["merged_at"] = Value::Null;
@@ -2652,12 +2747,8 @@ fn a_parked_lane_whose_item_reads_duplicate_closes_as_a_canceled_one() {
         ]}}}));
         quiet_github(&mut world);
         world.gh(
-            "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
-            json!({ "body": [merged_pull(7, "ken-1")] }),
-        );
-        world.gh(
-            "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody&per_page=100&page=1",
-            json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}),
+            &closed_page("owner/repo", 1),
+            json!({"body": [merged_pull(7, "ken-1")]}),
         );
         world.gh("graphql number=7 cursor=", timeline_seven());
         installed_cycle_recorder(&world);
@@ -2711,12 +2802,8 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
     ]}}}));
     quiet_github(&mut world);
     world.gh(
-        "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
-        json!({ "body": [merged_pull(7, "ken-1")] }),
-    );
-    world.gh(
-        "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody&per_page=100&page=1",
-        json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}),
+        &closed_page("owner/repo", 1),
+        json!({"body": [merged_pull(7, "ken-1")]}),
     );
     installed_cycle_recorder(&world);
     let clock = FakeClock::new();
@@ -2929,6 +3016,137 @@ fn an_open_terminal_close_the_watch_asked_is_settled_by_its_own_next_pass() {
     let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
     assert_eq!(rendered(&second), vec!["EVENT lane-closed KEN-3"]);
     assert_eq!(close(&world)["outcome"], "confirmed", "{}", close(&world));
+}
+
+#[test]
+fn tracker_retry_keeps_the_manually_held_delivery_when_a_second_pull_lands() {
+    if !isolated_row("tracker_retry_keeps_the_manually_held_delivery_when_a_second_pull_lands") {
+        return;
+    }
+    let mut world = World::new();
+    let mut lane = cycle_lane(&world, false);
+    let harness = Owned::sleep();
+    let inaccessible = Owned::sleep();
+    lane["launch"] = json!({
+        "pane": "%7", "server": inaccessible.pid(),
+        "pid": harness.pid(), "start": harness.start(),
+    });
+    drop(harness);
+    world.write_fleet(&json!({"issue_id": "oversee", "lanes": [lane], "fleet_log": []}));
+    world.linear("statuses list", statuses());
+    world.linear("issues list", json!({"body": []}));
+    let tracker = |verdict| {
+        json!({"body": {"issues": {"nodes": [
+            {"identifier": "KEN-1", "state": {"type": verdict}, "description": "## Done when\n- [x] Done\n  Evidence: landed\n", "children": {"nodes": []}}
+        ]}}})
+    };
+    world.linear("issues bulk-get", tracker("started"));
+    world.linear("graphql BoxItem", json!({"body": {"issue": {
+        "description": "## Done when\n- [ ] Branch proof", "state": {"name": "Verifying", "type": "started"}
+    }}}));
+    quiet_github(&mut world);
+    world.gh("graphql number=7 cursor=", timeline_seven());
+    world.gh(
+        "repos/owner/repo/pulls/7",
+        json!({"body": merged_pull(7, "ken-1")}),
+    );
+    installed_cycle_recorder(&world);
+    let dir = world.dir.path();
+    std::fs::remove_file(dir.join(".git")).unwrap();
+    git_checkout(dir);
+    std::os::unix::fs::symlink(dir.join("linear"), dir.join("linear.sh")).unwrap();
+    let request = dir.join("close.json");
+    std::fs::write(
+        &request,
+        json!({
+            "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manual = isolated()
+        .current_dir(dir)
+        .env("PATH", tool_path(&[dir]))
+        .env("OVERSEE_WATCH_TRACKER", dir.join("linear"))
+        .env("LANE_MAIL_CLI", lane_mail())
+        .env("LINEAR_TEAM", "kendex")
+        .arg("--state-dir")
+        .arg(dir)
+        .args(["op", "--fleet", "--request"])
+        .arg(request)
+        .output()
+        .unwrap();
+    let manual = reply(&manual);
+    assert_eq!(manual["result"]["word"], "unconfirmed", "{manual}");
+    let held = &manual["result"]["effect"]["report"]["intent"];
+    assert_eq!(held["close"]["ground"], "exited", "{held}");
+    assert_eq!(held["held_delivery"]["proof"]["key"]["pr"], 7, "{held}");
+    assert!(held["box_gap"]["note"].is_string(), "{held}");
+    assert!(held["disposed"].is_null(), "{held}");
+
+    world.gh(
+        &closed_page("owner/repo", 1),
+        json!({"body": [merged_pull(8, "ken-1")]}),
+    );
+    let mut baseline = Baseline::default();
+    baseline.apply(Change::Set {
+        kind: github::MERGED_ROW.to_owned(),
+        identity: "KEN-1".to_owned(),
+        value: "owner/repo#8@1790000000".to_owned(),
+    });
+    let settings = world.settings(&[]);
+    let clock = FakeClock::new();
+    let mut body = tracker::body(world.context(settings, None));
+    let open = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+    assert!(rendered(&open).is_empty(), "{:?}", rendered(&open));
+    assert_eq!(world.fleet()["intents"][0]["outcome"], "unconfirmed");
+
+    world.linear("issues bulk-get", tracker("completed"));
+    world.linear(
+        "graphql BoxItem",
+        json!({"exit": 1, "stderr": "fixture BoxItem unread"}),
+    );
+    drop(inaccessible);
+    let failed = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
+    assert!(
+        rendered(&failed)
+            .iter()
+            .any(|line| line == "EVENT lane-close-refused KEN-1"),
+        "{:?}",
+        rendered(&failed)
+    );
+    assert_eq!(world.fleet()["intents"][0]["outcome"], "unconfirmed");
+    assert_eq!(world.fleet()["intents"][0]["box_gap"], held["box_gap"]);
+    let same = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1480).unwrap();
+    assert!(rendered(&same).is_empty(), "{:?}", rendered(&same));
+    world.linear(
+        "graphql BoxItem",
+        json!({"body": {"issue": {
+            "description": "## Done when\n- [x] Branch proof\n  Evidence: landed",
+            "state": {"name": "Done", "type": "completed"}
+        }}}),
+    );
+    let closed = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1720).unwrap();
+    assert!(
+        rendered(&closed)
+            .iter()
+            .any(|line| line == "EVENT lane-closed KEN-1"),
+        "{:?}",
+        rendered(&closed)
+    );
+    let fleet = world.fleet();
+    assert_eq!(fleet["intents"][0]["id"], held["id"]);
+    assert_eq!(fleet["intents"][0]["close"], held["close"]);
+    assert_eq!(fleet["intents"][0]["close_attempt"], held["close_attempt"]);
+    assert_eq!(fleet["intents"][0]["close_completion"], "completed");
+    assert!(fleet["intents"][0]["box_gap"].is_null(), "{fleet}");
+    assert_eq!(fleet["lanes"][0]["cycle"]["pr"], 7, "{fleet}");
+    assert!(
+        world
+            .gh_env()
+            .iter()
+            .all(|line| !line.contains("state=closed&sort=updated"))
+    );
 }
 
 #[test]
@@ -3284,11 +3502,13 @@ esac
         assert_eq!(root.join("replayed").exists(), answer == "unanswered");
         let fleet = world.fleet();
         assert_eq!(fleet["lanes"][0]["status"], "running");
-        assert!(
-            !fleet["intents"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["op"] == "close-resources"))
-        );
+        let intent = fleet["intents"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["op"] == "close-resources"))
+            .expect("the checklist runs under an admitted close");
+        assert_eq!(intent["checklist_pending"], true, "{intent}");
+        assert_eq!(intent["held_delivery"]["proof"]["key"]["pr"], 7, "{intent}");
+        assert_eq!(intent["outcome"], "not-started", "{intent}");
         let provider_calls = lines(&root.join("provider.log"));
         assert!(
             !provider_calls
@@ -7694,7 +7914,7 @@ fn a_github_refusal_leaves_the_trackers_triage_line_and_close_intact() {
     world.linear("issues list triage", json!({"body": [{"id": "KEN-2"}]}));
     world.write_fleet(&json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
         "lanes": [{"item": "KEN-1", "tracker": "linear", "repo": "owner/repo", "harness": "codex", "window": null, "host": null,
-            "mail_root": "/srv/lane/x", "status": "stopped", "session_since": "2026-10-09T00:00:00Z"},
+            "mail_root": "/srv/lane/x", "status": "stopped", "phase_since": "2026-10-09T00:00:00Z", "session_since": "2026-10-09T00:00:00Z"},
             {"item": "issue-7", "tracker": "github", "repo": "owner/repo", "harness": "claude", "window": null, "host": null,
             "mail_root": "/srv/lane/y", "status": "stopped", "session_since": "2026-10-09T00:00:00Z"}]}));
     // No gh reply at all: every GitHub read is a 404 the workflow list

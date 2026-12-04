@@ -44,7 +44,8 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, OwnerImportRead, OwnerImportReceipt, Resolved};
 use crate::ops::{
-    self, CloseMode, CloseOwnedResources, Delivery, Request, Terminal, admission, boxes,
+    self, CloseIdentity, CloseLane, CloseMode, CloseOwnedResources, Request, Terminal, admission,
+    boxes,
 };
 use crate::settings::Settings;
 use crate::state::{self, CycleRow, FleetState, Lane, LaneStatus, TerminalVerdict};
@@ -82,7 +83,7 @@ pub(crate) fn held_close(value: &str) -> Option<&str> {
 }
 
 /// A refused close's `terminal-close` value as its key and its cause:
-/// `<state word>|<session_since>|<cause>`. The row's other form,
+/// `<state word>|<launch attempt or session start>|<cause>`. The row's other form,
 /// `held|<cause>`, is told apart by its first field, which no state word is.
 pub(crate) fn refused_close(value: &str) -> Option<(&str, &str)> {
     let first = value.find('|')?;
@@ -1184,14 +1185,17 @@ pub fn register(
     clippy::disallowed_methods,
     reason = "the tracker duty's one read of the fleet record per pass, which it judges and never writes"
 )]
-fn load_fleet(path: &Path) -> Result<FleetState> {
+fn load_fleet(
+    path: &Path,
+    matches: impl FnMut(&agent_runtime::intent::Intent) -> bool,
+) -> Result<FleetState> {
     state::load(path)?
         .ok_or_else(|| {
             Error::Runtime(agent_runtime::Error::RecordMissing {
                 path: path.to_path_buf(),
             })
         })?
-        .into_fleet_matching(path, |_| false)
+        .into_fleet_matching(path, matches)
 }
 
 /// What the tracker reads settle in one pass.
@@ -1207,7 +1211,9 @@ struct TrackerRead {
 }
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
-    let fleet = load_fleet(&ctx.fleet)?;
+    let fleet = load_fleet(&ctx.fleet, |intent| {
+        intent.open() && intent.op == agent_runtime::intent::EffectOp::CloseResources
+    })?;
     let mut produced = Produced::default();
     let linear = Linear {
         cli: &ctx.settings.reads.tracker_cli,
@@ -1346,7 +1352,7 @@ pub(super) fn verifying_read(
     fleet: &Path,
     now: u64,
 ) -> Result<Answered<TrackerInventory>> {
-    let fleet = load_fleet(fleet)?;
+    let fleet = load_fleet(fleet, |_| false)?;
     let linear = Linear {
         cli: &settings.reads.tracker_cli,
     };
@@ -1648,15 +1654,23 @@ fn inventory_of(
         if record.is_some_and(|lane| lane.status.holds_queued_launch()) {
             continue;
         }
-        let delivery = record.and_then(|r| r.extra.get("cycle")).and_then(|cycle| {
-            let pr = cycle.get("pr").and_then(|v| v.as_u64());
-            let commit = cycle.get("commit").and_then(|v| v.as_str());
-            match (pr, commit) {
-                (Some(pr), None) => Some(format!("pr={pr}")),
-                (None, Some(commit)) => Some(format!("commit={commit}")),
-                (Some(_), Some(_)) | (None, None) => None,
-            }
-        });
+        let delivery = record
+            .and_then(|lane| {
+                if lane.status == LaneStatus::Done {
+                    return lane.extra.get("cycle");
+                }
+                let phase = ops::cycle::phase_window(lane, &fleet.fleet_log);
+                ops::cycle::current_cycle(lane, phase)
+            })
+            .and_then(|cycle| {
+                let pr = cycle.get("pr").and_then(|v| v.as_u64());
+                let commit = cycle.get("commit").and_then(|v| v.as_str());
+                match (pr, commit) {
+                    (Some(pr), None) => Some(format!("pr={pr}")),
+                    (None, Some(commit)) => Some(format!("commit={commit}")),
+                    (Some(_), Some(_)) | (None, None) => None,
+                }
+            });
         let text = |value: Option<&str>, none: &str| {
             value.filter(|v| !v.is_empty()).unwrap_or(none).to_owned()
         };
@@ -1884,6 +1898,8 @@ fn close_terminal_lanes(
 ) -> Result<Produced> {
     let mut produced = Produced::default();
     let mut carried: BTreeSet<String> = BTreeSet::new();
+    let mut closed = github::ClosedPulls::default();
+    let mut open = github::OpenPulls::default();
     for (i, lane) in fleet
         .lanes
         .iter()
@@ -1930,22 +1946,38 @@ fn close_terminal_lanes(
         let key = format!(
             "{}|{}",
             state.word(),
-            lane.session_since.as_deref().unwrap_or("-")
+            lane.launch_attempt()
+                .or(lane.session_since.as_deref())
+                .unwrap_or("-")
         );
-        if tick
-            .baseline
-            .get(TERMINAL_CLOSE_ROW, &lane.item)
-            .and_then(refused_close)
-            .is_some_and(|(held, _)| held == key)
-        {
-            continue;
-        }
         // Read before the close removes the lane-side state it is read
         // from, and carried by the close's own request. A landing that
         // cannot be recorded holds the close: its line is said once per
         // cause, and every pass asks again, since a GitHub read can clear on
         // any of them.
-        let cycle = match cycle_of(ctx, tick, lane) {
+        let held = fleet
+            .intents
+            .iter()
+            .find(|intent| intent.target == lane.item)
+            .map(|intent| state::LaneMembers::of(&ctx.fleet, intent))
+            .transpose()?
+            .filter(|members| {
+                state::CloseKind::of(members.close.as_ref()) == state::CloseKind::Full
+            });
+        let previous = tick.baseline.get(TERMINAL_CLOSE_ROW, &lane.item);
+        if held.is_none()
+            && previous
+                .and_then(refused_close)
+                .is_some_and(|(held, _)| held == key)
+        {
+            continue;
+        }
+        let discovery = if held.is_some() {
+            Ok(None)
+        } else {
+            cycle_of(ctx, tick, fleet, lane, &mut closed, &mut open)
+        };
+        let cycle = match discovery {
             Ok(cycle) => cycle,
             Err(cause) => {
                 if tick
@@ -1968,15 +2000,26 @@ fn close_terminal_lanes(
                 continue;
             }
         };
-        let lines = cycle.as_ref().map(|c| c.lines.clone()).unwrap_or_default();
+        let lines = if let Some(members) = &held {
+            members
+                .cycle
+                .as_ref()
+                .map(|row| row.lines.clone())
+                .unwrap_or_default()
+        } else {
+            cycle
+                .as_ref()
+                .map(|c| c.row.lines.clone())
+                .unwrap_or_default()
+        };
         let env = Env {
             now_secs: tick.wall,
             now_nanos: u128::from(tick.wall) * 1_000_000_000 + i as u128,
             nonce: ctx.nonce,
             owner: ctx.owner.clone(),
         };
-        let closed = close_one(ctx, tick, &env, &lane.item, verdict, cycle).and_then(
-            |(closed, observation)| {
+        let closed = close_one(ctx, tick, &env, lane, verdict, held.is_some(), cycle).and_then(
+            |(closed, observation, notes)| {
                 // The lane's last mail the close read before its sandbox
                 // went, said whatever the close's outcome.
                 super::mail::closing_mail(
@@ -1987,7 +2030,10 @@ fn close_terminal_lanes(
                     &mut produced.changes,
                 );
                 match closed {
-                    Closed::Confirmed => Ok(true),
+                    Closed::Confirmed => {
+                        produced.events.extend(notes.into_iter().map(Event::Tail));
+                        Ok(true)
+                    }
                     Closed::Open => Ok(false),
                     Closed::Failed(cause) => Err(Error::Runtime(agent_runtime::Error::refused(
                         "close-failed",
@@ -2020,19 +2066,26 @@ fn close_terminal_lanes(
                 // The cause is said once, here, for the launcher's record
                 // of this run's stderr, and kept in the row for the report;
                 // the line carries the item alone.
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "lane-close-refused item={} cause={cause}",
-                    lane.item
-                );
-                produced.events.push(Event::LaneCloseRefused {
-                    item: lane.item.clone(),
-                });
-                produced.changes.push(Change::Set {
-                    kind: TERMINAL_CLOSE_ROW.to_owned(),
-                    identity: lane.item.clone(),
-                    value: format!("{key}|{cause}"),
-                });
+                let value = if held.is_some() {
+                    format!("{HELD_CLOSE_PREFIX}{cause}")
+                } else {
+                    format!("{key}|{cause}")
+                };
+                if previous != Some(value.as_str()) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "lane-close-refused item={} cause={cause}",
+                        lane.item
+                    );
+                    produced.events.push(Event::LaneCloseRefused {
+                        item: lane.item.clone(),
+                    });
+                    produced.changes.push(Change::Set {
+                        kind: TERMINAL_CLOSE_ROW.to_owned(),
+                        identity: lane.item.clone(),
+                        value,
+                    });
+                }
             }
         }
     }
@@ -2047,67 +2100,76 @@ fn close_terminal_lanes(
     Ok(produced)
 }
 
-/// An ended lane's merge cycle (`ops::cycle`) for its own pull request.
-/// The merged index resolves that pull request ([`github::merge_for_cycle`])
-/// before every terminal close whatever `merged` row stands: the item often
-/// ends at the merge, this duty runs before the GitHub duty on the shared
-/// cadence, and a row an earlier pass wrote can name an earlier pull request
-/// only. A merge its record's `cycle` already names is not recorded again.
-/// The row rides the close's request and is written with the close when it
-/// confirms, its lines said then; the recorder's notes are said on stderr.
-/// `Ok(None)` is a lane with no merge of its own to record; `Err` is the
-/// cause of a merge read that failed or a recorder refusal, which holds the
-/// close.
+struct TerminalCycle {
+    row: CycleRow,
+    proof: state::DeliveryProof,
+}
+
+/// Read only a new terminal delivery. A held intent resumes its own key.
 fn cycle_of(
     ctx: &Context,
     tick: &Tick,
+    fleet: &FleetState,
     lane: &Lane,
-) -> std::result::Result<Option<CycleRow>, String> {
+    closed: &mut github::ClosedPulls,
+    open: &mut github::OpenPulls,
+) -> std::result::Result<Option<TerminalCycle>, String> {
+    let Some(phase) = ops::cycle::phase_window(lane, &fleet.fleet_log) else {
+        return if ops::cycle::parked_pull_wait(lane) {
+            Err("delivery-phase-unread".to_owned())
+        } else {
+            Ok(None)
+        };
+    };
+    if phase.needs_attempt_proof() {
+        return Err("delivery-phase-unproved".to_owned());
+    }
     let gh = github::handle(&ctx.gh);
-    let since_iso = ctx.since.map(clock::iso_utc);
-    let own = match github::merge_for_cycle(
+    let repos = github::repositories(&ctx.repos, &fleet.lanes, &ctx.settings);
+    let own = ops::cycle::terminal_landing(
         &gh,
         lane,
-        &ctx.repos,
-        &ctx.settings,
-        ctx.since,
-        since_iso.as_deref(),
-    ) {
-        Ok(own) => own,
-        Err(e) => return Err(format!("merged-unread {e}")),
-    };
-    let Some((repo, pr)) = own else {
+        &repos,
+        None,
+        phase,
+        None,
+        github::TerminalMergeSource::Indexed { closed, open },
+    )
+    .map_err(|error| format!("merged-unread {error}"))?;
+    let Some(own) = own else {
         return Ok(None);
     };
-    let cycle_pr = lane
-        .extra
-        .get("cycle")
-        .and_then(|c| c.get("pr"))
-        .and_then(serde_json::Value::as_u64);
-    if cycle_pr == Some(pr) {
-        return Ok(None);
-    }
-    let delivery = Delivery::Pr {
-        pr,
-        repo: Some(repo),
-    };
-    match ops::cycle::recorded(
-        &ctx.settings,
-        &ctx.gh,
-        &ctx.fleet,
-        lane,
-        &delivery,
-        tick.wall,
-    ) {
-        Ok(row) => {
-            let mut stderr = std::io::stderr();
-            for note in &row.notes {
-                let _ = writeln!(stderr, "{note}");
-            }
-            Ok(Some(row))
+    let key = state::DeliveryKey::pull(&own.repo, own.pr);
+    let row = if let Some(cycle) = ops::cycle::current_cycle(lane, Some(phase))
+        && state::DeliveryKey::cycle(cycle, lane.repo.as_deref()) == Some(key.clone())
+    {
+        CycleRow {
+            cycle: cycle.clone(),
+            lines: vec![ops::cycle::line_of(&lane.item, cycle)],
+            notes: Vec::new(),
         }
-        Err(cause) => Err(cause),
+    } else {
+        ops::cycle::recorded(
+            &ctx.settings,
+            &ctx.gh,
+            &ctx.fleet,
+            lane,
+            &key.request(),
+            tick.wall,
+        )?
+    };
+    for note in &row.notes {
+        let _ = writeln!(std::io::stderr(), "{note}");
     }
+    Ok(Some(TerminalCycle {
+        row,
+        proof: state::DeliveryProof {
+            key,
+            phase,
+            at: Some(own.at),
+            named: Some(false),
+        },
+    }))
 }
 
 /// How a close's effect ended, by the outcome it recorded.
@@ -2118,6 +2180,8 @@ enum Closed {
     /// Unconfirmed, the intent left open.
     Open,
 }
+
+type CloseAnswer = (Closed, Option<serde_json::Value>, Vec<String>);
 
 /// One close through the store and the effect module, as the `op` command
 /// runs it: the request persisted on the host's facts, then its effect run
@@ -2130,19 +2194,66 @@ fn close_one(
     ctx: &Context,
     tick: &Tick,
     env: &Env,
-    item: &str,
+    lane: &Lane,
     verdict: TerminalVerdict,
-    cycle: Option<CycleRow>,
-) -> Result<(Closed, Option<serde_json::Value>)> {
+    held: bool,
+    cycle: Option<TerminalCycle>,
+) -> Result<CloseAnswer> {
+    if held {
+        let request = CloseLane {
+            item: lane.item.clone(),
+            mode: CloseMode::IfTerminal,
+            identity: CloseIdentity::default(),
+            delivery: None,
+            recover_close_out: false,
+            require_merge: false,
+            landing: None,
+        };
+        let close = crate::effects::close_lane(
+            &ctx.fleet,
+            &request,
+            &ctx.settings,
+            env,
+            ctx.locking,
+            tick.clock,
+        )?;
+        let ended = match close.word {
+            crate::effects::CloseWord::Closed => Closed::Confirmed,
+            crate::effects::CloseWord::Unconfirmed => Closed::Open,
+            crate::effects::CloseWord::Failed
+            | crate::effects::CloseWord::Stopped
+            | crate::effects::CloseWord::Parked
+            | crate::effects::CloseWord::State => Closed::Failed(format!("{:?}", close.word)),
+        };
+        let notes = close
+            .notes
+            .into_iter()
+            .filter(|note| {
+                note.starts_with("boxes-unticked ") || note.starts_with("boxes-comment=")
+            })
+            .collect();
+        return Ok((ended, close.observation, notes));
+    }
+    let (cycle, delivery_proof) =
+        cycle.map_or((None, None), |cycle| (Some(cycle.row), Some(cycle.proof)));
     let request = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
-        item: item.to_owned(),
+        item: lane.item.clone(),
         terminal: Some(Terminal {
             verdict,
             source: "tracker".to_owned(),
         }),
         no_landing: None,
         ended: None,
-        identity: None,
+        identity: Some(CloseIdentity {
+            close_attempt: Some({
+                let mut attempt = state::CloseAttempt::independent(lane);
+                attempt.stop_host = lane.exits_in_window();
+                attempt
+            }),
+            close_completion: Some(verdict),
+            delivery_proof,
+            ..CloseIdentity::default()
+        }),
         cycle,
         disposed: None,
         box_gap: None,
@@ -2164,18 +2275,18 @@ fn close_one(
         tick.clock,
     )?;
     let Some(crate::effects::Effected::Recorded(recorded)) = effected else {
-        return Ok((Closed::Open, None));
+        return Ok((Closed::Open, None, Vec::new()));
     };
     let ops::Report::RecordOutcome(outcome) = &recorded.report else {
-        return Ok((Closed::Open, None));
+        return Ok((Closed::Open, None, Vec::new()));
     };
     let intent = &outcome.intent;
     let observation = intent.observation.clone();
     if intent.open() {
-        return Ok((Closed::Open, observation));
+        return Ok((Closed::Open, observation, Vec::new()));
     }
     if intent.outcome == agent_runtime::protocol::Outcome::Confirmed {
-        return Ok((Closed::Confirmed, observation));
+        return Ok((Closed::Confirmed, observation, Vec::new()));
     }
     let note = intent
         .observation
@@ -2183,7 +2294,7 @@ fn close_one(
         .and_then(|o| o.get("note").or_else(|| o.get("cause")))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("failed");
-    Ok((Closed::Failed(note.to_owned()), observation))
+    Ok((Closed::Failed(note.to_owned()), observation, Vec::new()))
 }
 
 pub fn row_kinds() -> [&'static str; 3] {

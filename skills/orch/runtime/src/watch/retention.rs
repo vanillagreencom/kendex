@@ -939,7 +939,7 @@ fn archive(
     let intents = std::mem::take(&mut request.intents);
     let had_fleet = plan.fleet.is_some();
     let mut dropped = match plan.fleet.take() {
-        Some(doc) => prune::dropped(fleet, &doc, &request.records)?,
+        Some(doc) => prune::dropped(fleet, &doc, &request.records, request.now)?,
         None => Dropped::default(),
     };
     dropped.intents = intents;
@@ -1121,6 +1121,7 @@ fn judged_pass(
             }
         }
         let mut request = RetentionRequest {
+            now,
             records: PruneRecords {
                 lanes: live_rows(&plan.rows, &abandoned),
                 cutoff,

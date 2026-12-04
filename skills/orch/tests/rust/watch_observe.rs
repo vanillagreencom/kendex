@@ -7181,8 +7181,8 @@ fn remove_close_out_state(fleet: &Fleet, state_dir: &Path, item: &str, delivery:
 /// that stands in the clone is a close-out still running or a lane resumed.
 /// A hosted lane the provider's status verb reads exited is `lane-exited`
 /// on the second pass; one whose item the GitHub duty read merged and whose
-/// `.git` the host has not, or whose `.git` stands with the item's record
-/// gone from the clone it names, is closed through the real close verb
+/// named close-out receipt authorizes the current attempt is closed
+/// through the real close verb
 /// then, its request naming the merge as the delivery the close records as
 /// the lane's cycle, `lane-closed` with the provider's archive line under
 /// it (`kept=none` where no archive root is set); one whose record stands
@@ -7205,19 +7205,19 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
         // Each lane's group ended: the provider reads it exited.
         drop(host.lead(item, "claude"));
     }
-    // Their worktrees gone; the one with no merged row is kept open by the
-    // gate alone.
-    for item in ["KEN-1", "KEN-3", "KEN-5"] {
-        host.leave(item);
-    }
-    // A worktree that stands with its record in the clone its `.git` names;
-    // the other standing one's close-out removed its record.
+    // The unmerged lane's worktree is gone. Its sandbox is kept.
+    host.leave("KEN-3");
+    // KEN-2's record still stands. The other merged lanes have receipts
+    // in the clones their linked worktrees name.
     let state_dir = host.clone_of("KEN-2").join("tmp");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::write(support::item_record(&state_dir, "KEN-2"), "{}").unwrap();
-    let closed_state = host.clone_of("KEN-4").join("tmp");
-    std::fs::write(support::item_record(&closed_state, "KEN-4"), "{}").unwrap();
-    remove_close_out_state(&fleet, &closed_state, "KEN-4", "o/r#9");
+    for (item, pull) in [("KEN-1", "o/r#7"), ("KEN-4", "o/r#9"), ("KEN-5", "o/r#10")] {
+        let closed_state = host.clone_of(item).join("tmp");
+        std::fs::create_dir_all(&closed_state).unwrap();
+        std::fs::write(support::item_record(&closed_state, item), "{}").unwrap();
+        remove_close_out_state(&fleet, &closed_state, item, pull);
+    }
     // A clone holding a file no render owns: the host's `kendex` owns none,
     // so the provider refuses the close and keeps the clone.
     std::fs::write(host.clone_of("KEN-5").join("notes.txt"), "kept\n").unwrap();
@@ -7405,9 +7405,9 @@ fn a_finished_hosted_close_reports_evidence_when_its_tracker_comment_is_unknown(
 /// A merged hosted lane read at work is closed once its work left its host:
 /// a GitHub issue's lane, its pane on the fleet server drawn at the
 /// harness's working hint and its provider's status verb reading it
-/// running, the GitHub duty's merged row standing and the host answering
-/// its `.git` absent, the first pass asks the real close verb with the
-/// merge as the delivery, which stops the harness through the provider and
+/// running, the GitHub duty's merged row standing and the worktree absent.
+/// The watch keeps the lane open until the exact receipt is readable.
+/// The close takes that delivery, stops its harness through the provider and
 /// records the merge as the lane's cycle: `lane-closed` with its archive
 /// line, `kept=none` where no archive root is set; the next pass, the same
 /// screen, asks nothing again.
@@ -7433,6 +7433,7 @@ fn a_merged_hosted_lane_read_working_is_closed_once_its_work_left_its_host() {
     lane["repo"] = json!("o/r");
     lane["launch"] = json!({"pane": pane, "server": server.pid});
     lane["session_since"] = json!(MERGED_CLOSE_SESSION);
+    lane["launch_attempt"] = json!(close_out_attempt("issue-1"));
     fleet.set_lanes(vec![lane]);
     let state = fleet.read();
     world.plant_gh(json!({"graphql number=7 cursor=": pull_seven_timeline()}));
@@ -7454,7 +7455,18 @@ fn a_merged_hosted_lane_read_working_is_closed_once_its_work_left_its_host() {
     assert!(event_lines(&unread).is_empty(), "{:?}", lines(&unread));
     assert_eq!(closes(&fleet, "issue-1"), 0);
     std::fs::write(&gitfile, gitbytes).unwrap();
-    host.leave("issue-1");
+    let worktree = host.lane_root("issue-1");
+    let moved = worktree.with_extension("moved");
+    std::fs::rename(&worktree, &moved).unwrap();
+    let absent = driver.pass(&state);
+    assert_eq!(absent.failed, None, "{:?}", lines(&absent));
+    assert!(event_lines(&absent).is_empty(), "{:?}", lines(&absent));
+    assert_eq!(closes(&fleet, "issue-1"), 0);
+    std::fs::rename(&moved, &worktree).unwrap();
+    let state_dir = host.clone_of("issue-1").join("tmp");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(support::item_record(&state_dir, "issue-1"), "{}").unwrap();
+    remove_close_out_state(&fleet, &state_dir, "issue-1", "o/r#7");
     let first = driver.pass(&state);
     assert_eq!(
         lines(&first),
@@ -7900,12 +7912,16 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     );
     let (world, host) = HostedWorld::ssh(dir.path(), &server, &fleet, &["issue-1"]);
     let _lane = host.lead("issue-1", "claude");
-    host.leave("issue-1");
+    let state_dir = host.clone_of("issue-1").join("tmp");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(support::item_record(&state_dir, "issue-1"), "{}").unwrap();
+    remove_close_out_state(&fleet, &state_dir, "issue-1", "o/r#7");
     let root = host.lane_root("issue-1").display().to_string();
     let mut lane = hosted_lane(dir.path(), "issue-1", "gh-1", &root);
     lane["repo"] = json!("o/r");
     lane["launch"] = json!({"pane": pane, "server": server.pid});
     lane["launched_at"] = json!("2026-09-20T11:20:01Z");
+    lane["launch_attempt"] = json!(close_out_attempt("issue-1"));
     fleet.set_lanes(vec![lane.clone()]);
     let state = fleet.read();
     let since = "2026-09-20T10:00:00Z";

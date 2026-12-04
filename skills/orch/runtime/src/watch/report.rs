@@ -24,7 +24,7 @@ const FLEET: &str = "fleet";
 const BOUND: Duration = Duration::from_secs(300);
 const TAG: &str = "report";
 const GITHUB_CLI_DEFAULT: &str = ".agents/skills/github/scripts/github.sh";
-const LOOKBACK: u64 = 604800;
+pub(crate) const LOOKBACK: u64 = 604800;
 
 pub const ENABLED_KEY: &str = "ORCH_REPORT";
 pub const MINUTES_KEY: &str = "ORCH_REPORT_EVERY_MINUTES";
@@ -413,17 +413,45 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
     })
 }
 
+struct ReportCompletion {
+    issue: Option<IssueRef>,
+    delivery: super::github::Completion,
+}
+
 fn completions(
     ctx: &Context,
     doc: &Document,
     since: u64,
     now: u64,
     closed: &mut super::github::ClosedPulls,
-) -> Result<Vec<super::github::Completion>> {
+) -> Result<Vec<ReportCompletion>> {
     let gh = super::github::handle(&ctx.gh);
     let lanes = lanes(doc)?;
     let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
-    let mut rows = super::github::report_merges(&gh, &repos, &lanes, since, now, closed)?;
+    let lane_issue = |item: &str| {
+        let mut matches = lanes.iter().filter(|lane| lane.item == item);
+        let first = matches
+            .next()
+            .and_then(|lane| IssueRef::for_item(item, Some(lane), None));
+        matches
+            .all(|lane| IssueRef::for_item(item, Some(lane), None) == first)
+            .then_some(first)
+            .flatten()
+    };
+    let mut deliveries: BTreeMap<_, _> =
+        super::github::report_merges(&gh, &repos, &lanes, since, now, closed)?
+            .into_iter()
+            .map(|delivery| {
+                let issue = IssueRef::for_item(&delivery.item, None, Some(&delivery.repo))
+                    .or_else(|| lane_issue(&delivery.item));
+                let key = state::DeliveryKey::pull(&delivery.repo, delivery.number);
+                (
+                    (issue.clone(), delivery.item.clone(), key),
+                    ReportCompletion { issue, delivery },
+                )
+            })
+            .collect();
+    let mut legacy_pushes = Vec::new();
     for row in doc
         .get("fleet_log")
         .and_then(Value::as_array)
@@ -436,20 +464,62 @@ fn completions(
         let Some(at) = field(row, "at").and_then(clock::epoch_secs) else {
             return Err(unjudged(&[("cause", "cycle-time")]));
         };
+        if let Some(saved) = row.get("delivery") {
+            let saved: state::LoggedDelivery = serde_json::from_value(saved.clone())?;
+            if !(since..now).contains(&saved.merged_at) {
+                continue;
+            }
+            let Some(item) = field(row, "item") else {
+                return Err(unjudged(&[("cause", "cycle-item")]));
+            };
+            let number = match saved.key.identity {
+                state::DeliveryIdentity::Pr { pr } => pr,
+                state::DeliveryIdentity::Commit { .. } => 0,
+            };
+            for item in std::iter::once(item).chain(saved.carried_items.iter().map(String::as_str))
+            {
+                let issue =
+                    IssueRef::for_item(item, None, saved.issue_repos.get(item).map(String::as_str));
+                deliveries
+                    .entry((issue.clone(), item.to_owned(), saved.key.clone()))
+                    .or_insert_with(|| ReportCompletion {
+                        issue,
+                        delivery: super::github::Completion {
+                            item: item.to_owned(),
+                            repo: saved.key.repo.clone(),
+                            number,
+                            at: saved.merged_at,
+                            title: if number == 0 {
+                                "direct push"
+                            } else {
+                                "merged pull request"
+                            }
+                            .to_owned(),
+                        },
+                    });
+            }
+            continue;
+        }
         let Some(text) = field(row, "text") else {
             continue;
         };
         if at >= since && at < now && text.starts_with("cycle item=") && text.contains(" commit=") {
-            rows.push(super::github::Completion {
-                item: field(row, "item").unwrap_or("-").to_owned(),
-                repo: String::new(),
-                number: 0,
-                at,
-                title: "direct push".to_owned(),
+            let item = field(row, "item").unwrap_or("-");
+            let issue = IssueRef::for_item(item, None, None).or_else(|| lane_issue(item));
+            legacy_pushes.push(ReportCompletion {
+                issue,
+                delivery: super::github::Completion {
+                    item: item.to_owned(),
+                    repo: String::new(),
+                    number: 0,
+                    at,
+                    title: "direct push".to_owned(),
+                },
             });
         }
     }
-    rows.sort_by_key(|r| r.at);
+    let mut rows: Vec<_> = deliveries.into_values().chain(legacy_pushes).collect();
+    rows.sort_by_key(|row| row.delivery.at);
     Ok(rows)
 }
 
@@ -689,16 +759,9 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
         now,
         &mut super::github::ClosedPulls::default(),
     )?;
-    let lanes = lanes(&doc)?;
     let count = rows
         .iter()
-        .flat_map(|r| {
-            let joined = lanes
-                .iter()
-                .filter(|l| l.item == r.item)
-                .flat_map(|l| l.carried.iter().map(|c| c.item.as_str()));
-            std::iter::once(r.item.as_str()).chain(joined)
-        })
+        .map(|row| (row.issue.as_ref(), row.delivery.item.as_str()))
         .collect::<BTreeSet<_>>()
         .len() as u64;
     Ok(
@@ -1697,8 +1760,18 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         .filter_map(|lane| super::ended::report_wait(lane).map(|wait| (lane.item.as_str(), wait)))
         .collect();
     let mut recorded_pulls = BTreeMap::new();
+    let log: &[Value] = doc
+        .get("fleet_log")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice);
     for lane in lanes.iter().filter(|_| !technical) {
-        if let Some(pull) = super::github::recorded(lane) {
+        let phase = crate::ops::cycle::phase_window(lane, log);
+        let pull = if lane.status == LaneStatus::Done {
+            super::github::recorded(lane)
+        } else {
+            super::github::current_recorded(lane, phase)
+        };
+        if let Some(pull) = pull {
             recorded_pulls
                 .entry(pull)
                 .and_modify(|item| *item = None)
@@ -1734,13 +1807,6 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             lane_issue_ref(item)
         }
     };
-    let completion_ref = |row: &super::github::Completion| match lane_issue_ref(&row.item) {
-        Some(IssueRef::GitHub(_, number)) if !row.repo.is_empty() => {
-            Some(IssueRef::GitHub(row.repo.to_ascii_lowercase(), number))
-        }
-        key @ Some(_) => key,
-        None => IssueRef::for_item(&row.item, None, Some(&row.repo)),
-    };
     let issues = if technical {
         BTreeMap::new()
     } else {
@@ -1767,7 +1833,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 }
             }))
             .filter_map(issue_ref)
-            .chain(merged.iter().flatten().filter_map(completion_ref))
+            .chain(merged.iter().flatten().filter_map(|row| row.issue.clone()))
             .chain(github_unread.keys().cloned())
             .chain(
                 github_items
@@ -1848,7 +1914,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         .iter()
         .flatten()
         .filter(|_| !technical)
-        .filter_map(completion_ref)
+        .filter_map(|row| row.issue.clone())
     {
         if extra_checks.contains_key(&key) || !reviewed.insert(key.clone()) {
             continue;
@@ -2344,9 +2410,12 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 out.push_str("- None recorded in the window.\n");
             }
             let mut shown = BTreeSet::new();
-            for row in rows {
+            for ReportCompletion {
+                issue: key,
+                delivery: row,
+            } in rows
+            {
                 if !technical {
-                    let key = completion_ref(&row);
                     if verifying.contains(&row.item)
                         || key
                             .as_ref()
