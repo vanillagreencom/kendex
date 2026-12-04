@@ -40,8 +40,8 @@
 //! `pending_pr` or `parked` number, or by its head branch (the lane's
 //! recorded branch, or its item key); the join then refuses by its tie.
 //! An open pull request owned by neither the candidate (its branch, key,
-//! issue number, a body line `Closes` naming it, or a recorded Dependabot
-//! security fix assigned to it) nor a fleet lane holds
+//! issue number, a body line `Closes` or `Refs` naming it, or a recorded
+//! Dependabot security fix assigned to it) nor a fleet lane holds
 //! its changed paths against a first launch: `launch-overlap holder=#N`.
 //! Once a lane's publication narrowed its set, its open pull request also
 //! holds any changed path outside that set against other admissions.
@@ -2470,7 +2470,7 @@ pub(super) fn judge(
                 } else {
                     None
                 };
-                let closes = issue_number.map_or_else(|| a.item.to_owned(), |n| format!("#{n}"));
+                let reference = issue_number.map_or_else(|| a.item.to_owned(), |n| format!("#{n}"));
                 let owners = if check_unowned {
                     read_pr_owners(path, lanes, a.repo)?
                 } else {
@@ -2481,7 +2481,7 @@ pub(super) fn judge(
                     if own_branch.as_deref() == Some(pull.branch.as_str())
                         || pull.branch.eq_ignore_ascii_case(a.item)
                         || issue_number == Some(pull.number)
-                        || crate::watch::github::body_closes(&pull.body, &closes)
+                        || crate::watch::github::body_names_for_admission(&pull.body, &reference)
                     {
                         continue;
                     }
@@ -5395,6 +5395,82 @@ mod tests {
 
     fn fleet_path() -> PathBuf {
         PathBuf::from("/nowhere/workflow-state-oversee.json")
+    }
+
+    #[test]
+    fn the_recorded_partial_pull_admits_its_item_and_holds_against_another() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const REPO: &str = "vanillagreencom/kendex";
+        const ITEM: &str = "KEN-5878";
+        const FILE: &str = "skills/agent-runtime/README.md";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = fleet_file(&root);
+        let gh = root.join("gh");
+        // Replay #7724 while open, retaining the body line and the changed
+        // file that triggered the refusal. Omit the other changed files.
+        let pull = json!({
+            "number": 7724, "state": "open", "body": "Refs KEN-5878\n",
+            "title": "feat(KEN-5878): support standalone and adopted Herdr sessions",
+            "changed_files": 1, "merged_at": null, "merge_commit_sha": null,
+            "head": {"ref": "ken-5878-part1", "sha": "3be29eb015c298ad76cac3b205651a40e0470e5b",
+                "repo": {"full_name": REPO, "owner": {"login": "vanillagreencom", "type": "Organization"}}},
+            "base": {"ref": "main", "sha": "base"},
+            "author_association": "NONE", "user": null,
+        });
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+case "$2" in
+  'repos/{REPO}/pulls?state=open&per_page=100&page=1') printf '%s\n' '[{pull}]' ;;
+  'repos/{REPO}/pulls/7724') printf '%s\n' '{pull}' ;;
+  'repos/{REPO}/pulls/7724/files?per_page=100&page=1') printf '%s\n' '[{{"filename":"{FILE}"}}]' ;;
+  *) exit 1 ;;
+esac
+"#,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = host();
+        let reads = host.admission.as_mut().unwrap();
+        reads.clis.gh = gh;
+        reads.pulls = Box::new(read_open_pulls);
+
+        let paths = [FILE.to_owned()];
+        let request = |item| Admission {
+            repo: Some(REPO),
+            launch: Launch::First(&root),
+            ..admission(item, &paths)
+        };
+        let refused = judge(&path, &[], &[], &request("KEN-6266"), &env(), &host).unwrap_err();
+        assert!(matches!(refused, Error::LaunchOverlap { file, holder, .. }
+            if file == FILE && holder == "#7724"));
+
+        // A retained-record relaunch reads a competing narrowed lane's PRs.
+        let mut narrowed = holder("KEN-H", "stopped", 11, Some(vec![]));
+        narrowed.repo = Some(REPO.into());
+        narrowed
+            .extra
+            .insert(NARROWED_PUBLICATION.into(), json!({"attempt": "previous"}));
+        narrowed
+            .extra
+            .insert("pending_pr".into(), json!({"pr": 7724, "repo": REPO}));
+        let record = holder(ITEM, "stopped", 12, Some(vec![FILE]));
+        let lanes = [narrowed, record];
+        let judged = judge_launch(
+            &path,
+            &lanes,
+            &[],
+            &request(ITEM),
+            Some(&lanes[1]),
+            &env(),
+            &host,
+        )
+        .unwrap();
+        assert!(matches!(judged, LaunchJudgement::Relaunch(_)));
     }
 
     #[test]
