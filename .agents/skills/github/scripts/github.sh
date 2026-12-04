@@ -198,6 +198,7 @@ _takes_value() {
         post-reply:--body | post-reply:--body-file | post-reply:--pr) return 0 ;;
         pr-create:--title | pr-create:--body | pr-create:--body-file) return 0 ;;
         pr-create:--base | pr-create:--head | pr-create:--label) return 0 ;;
+        pr-create:--creation-record | pr-create:--creation-repo | pr-create:--read-creation-record) return 0 ;;
         pr-data:--format | pr-threads:--format) return 0 ;;
         pr-edit-body:--body-file) return 0 ;;
         pr-timeline:--repo | pr-timeline:--gate-context) return 0 ;;
@@ -221,7 +222,8 @@ for _arg in "$@"; do
 done
 unset _arg _skip_value
 
-if [ -z "$_help_route" ]; then
+if [ -z "$_help_route" ] &&
+   ! { [ "$command" = pr-create ] && [ "${1:-}" = --read-creation-record ]; }; then
     # Auto-source project config and export GH_TOKEN for all subcommands.
     # Handles the case where `gh auth login` is tied to a different account than
     # the repo grants permissions to — without GH_TOKEN, read commands fail with

@@ -22,7 +22,7 @@ Then:
 3. Complete items with no open box under **Completion** below.
 4. Report invalid boxes with their diagnostics.
 
-A `verifying-merge-unread` item is one the reconciliation's search found no merge for. Where such an item has no usable watch box lines:
+A `verifying-merge-unread` item needs a resolved merge before its checks can run. For an approved mirror, use [Approved mirror proof](#approved-mirror-proof). Use this linked-pull-request fallback for an ordinary item with no usable watch box lines:
 
 1. Find its linked merged pull requests in their own repositories, with the linked-PR read of [oversee-events.md § Verification](../references/oversee-events.md#verification).
 2. Run the reconciliation again with one `--merged` per pull request:
@@ -62,11 +62,29 @@ On `idle-after-return` or a recovery event for an existing reading lane, take st
 
 **Completion.**
 
-- For a mirror take-over, use [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for each reading and completion, including a failure or waiver. Its numbered criteria stand through verification. A change to the approved reading or deadline requires a new owner ruling. Preserve the synced description.
+- For an approved mirror, take [Approved mirror proof](#approved-mirror-proof) for each reading and completion, including a failure or waiver.
 - Complete a proved box, a merged item and a container through the steps of [oversee-events.md § Verification](../references/oversee-events.md#verification): the evidence comment and file, `linear.sh issues complete` with the merge's `--post-merge-at`, `orch-runtime container-close` for a container, and the parent's close.
 - For a recorded failed check on a Linear item, keep the box open until its repair item is filed. Once filed, write `[N]: [REPAIR_ID] [REASON]` to the evidence file and run `.agents/skills/linear/scripts/linear.sh issues complete [ITEM] --post-merge-at [MERGED_AT] --done-when-failed [N] --evidence-file [FILE]`. Cite the recorded failure in the reason.
 - A GitHub item, `[OWNER/REPO]#[N]`, takes that section's GitHub form in their place.
 - Run them from the base checkout, outside any confined lane. In a confined lane `container-close` writes nothing; the overseer's route owns the close.
+
+### Approved mirror proof
+
+Run from the fleet's base checkout with its verification credential. The request uses the original delivery in the item's approval row and the approved checklist. A later PR, an edited body or an unverified link cannot change the deadline.
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --fleet --request-json '{"op":"record-approved-verification","item":"[ITEM]","step":"read","box_number":[N]}'
+```
+
+Use the returned check, deadline and original delivery. If it is overdue and `result.owner_ruling` is empty, ask the owner using § 3. Place `Approved verification cutoff: [JSON]` on its own line in the ask, where `[JSON]` is the complete compact `result.cutoff_binding`. Bind the ask to the affected issue and offer the exact choice `Accept this late reading`. Keep the item open until the owner answers for that cutoff. A settled box needs no new reading or proof.
+
+When the evidence is ready, write a JSON request to scratch. Use `step: "complete"`, the item and box number from the read, a `disposition` of `met`, `waived`, `failed` or `superseded`, and `evidence` as one line that cites the observation. Use the repair or replacement identifier at the start of failed or superseded evidence. A `boxes=0` completion omits box number, disposition and evidence.
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --fleet --request tmp/approved-verification-[ITEM].json
+```
+
+The runtime saves the proof and its comment UUID before using Linear. If the reply is lost, retry the same request and read the saved result. Keep the item open on a refused or unread proof. The retry keeps a timely saved reading when the deadline has since passed.
 
 ## 2. Resolve missing evidence
 

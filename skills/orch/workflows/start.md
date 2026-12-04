@@ -31,7 +31,7 @@ Before using a Linear item's checklist for review, publication, no-change or com
 
 With an approval, read `linear.sh issues get [ISSUE_ID] --approved-triage-file [APPROVAL_FILE]` to confirm the mirror and retrieve its effective checklist. Review the original approved body and number proofs against that body's Done-when section. The effective description adds only recorded verification to those same numbered criteria. Read state and identity separately from the live issue. Keep all approved checks and their post-merge fields in the approved body. A material change to those fields requires a new ruling.
 
-For each approved mirror completion, pass `--approved-triage-file [APPROVAL_FILE]` to the existing `issues complete` call, including no-change, partial evidence and post-merge verdicts. The adapter verifies and stores proof through attributed Verification comments before updating state. A verification write uses the bound credential. If the lane cannot use that credential, hand the bound evidence to the overseer to apply through the same call. A failed binding or proof read keeps completion unresolved.
+For an approved no-change completion, pass `--approved-triage-file [APPROVAL_FILE]` to `issues complete`. For a pull-request delivery, use [merge-pr.md § Execute the merge](merge-pr.md#5-execute-the-merge) for the merge proof and [verify.md § Approved mirror proof](verify.md#approved-mirror-proof) for post-merge readings. The fleet owner runs both routes with the bound verification credential. A lane hands its evidence to the overseer if it cannot use that credential. A failed approval, delivery or proof read keeps completion unresolved.
 
 ## 0. Resume From A Handoff
 

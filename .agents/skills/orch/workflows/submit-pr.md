@@ -324,7 +324,7 @@ Record whether `autoMergeRequest` is set.
    - With no Copilot review, the head takes **Head moved**, an unchanged push-first head included.
    - That section's review call settles its request by [gates.md § Copilot requests](../references/gates.md#copilot-requests).
 
-2. **Check for an existing pull request**:
+2. **Check for an existing pull request.** First take the reconciliation in [Record the publication](#record-the-publication). For an unrecorded publication, run:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state
@@ -340,17 +340,15 @@ Record whether `autoMergeRequest` is set.
    - `[ISSUE_TITLE]` comes from `.agents/skills/linear/scripts/linear.sh issues get [ISSUE_ID]` or `gh issue view [N] --repo [OWNER/REPO] --json title --jq '.title'`.
    - The title names no tracker id but `[ISSUE_ID]`: Linear's GitHub automation moves every item a merged pull request's title names. Where `[ISSUE_TITLE]` names another item, drop that id from the title and name the item in the body as `Related to [ID]`.
 
-   ```bash
-   .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-create --title "[PREFIX]([ISSUE_ID]): [ISSUE_TITLE]" --body-file "$BODY_FILE"
-   ```
-
-   With `pr_order` reading `push-first`, add `--draft` to that command. The caller's first-head review call ([start-worktree.md](start-worktree.md) § 2.1), run with `[MARK_READY]` `true`, owns the ready transition.
+   Take [Record the publication](#record-the-publication) for a new PR. Use its returned repository and number for this pass. With `pr_order` reading `push-first`, request a draft. The caller's first-head review call ([start-worktree.md](start-worktree.md) § 2.1), run with `[MARK_READY]` `true`, owns the ready transition.
 
    With an existing pull request, update its body instead:
 
    ```bash
    .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-edit-body "$PR_NUM" --body-file "$BODY_FILE"
    ```
+
+   On both paths, run the publication check immediately after the body write or create and before ready or merge arm.
 
    **Push-first ready head.** With `pr_order` reading `push-first-returned`:
 
@@ -420,6 +418,47 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 ```
 
 ---
+
+### Record the publication
+
+Run this step for every carrier, including an ordinary item that could take a join and a main-checkout micro item without a lane. The fleet owner runs these requests from the consumer's base checkout. A lane that cannot write the fleet record sends its publication request to the overseer through its existing mailbox. The overseer verifies the sender against the live carrier attempt, checks the confirmed push, and saves the supplied body in owner-controlled scratch before constructing the request. A path received in a lane message names no file on the controller.
+
+Before step 2 uses a branch lookup, reconcile the carrier's open publication.
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --fleet --request-json '{"op":"record-publication","step":"reconcile","carrier":"[ISSUE_ID]"}'
+```
+
+- A `published` reply supplies the exact repository and pull request number. Use that PR for the body edit and the check below.
+- A `closed` reply takes step 2's lookup. A new publication still requires each approved mirror to be free of an original delivery.
+- A `pending` reply holds this pass. Read that attempt on the next pass. An empty branch lookup cannot clear it.
+- A `refused` reply releases the attempt. Correct its cause before publishing again.
+- An `unrecorded` reply takes step 2's ordinary lookup. Its result can select an existing PR for an edit. Only an independent creation receipt can establish an approved item's original delivery.
+
+For a new PR, write the following request as JSON under `tmp/` with the file tool. Use the exact repository, head branch and full commit SHA that step 1's confirmed push named. Use the destination branch this PR targets as `base`.
+
+```json
+{
+  "op": "record-publication",
+  "step": "publish",
+  "carrier": "[ISSUE_ID]",
+  "repo": "[OWNER/REPO]",
+  "branch": "[HEAD_BRANCH]",
+  "base": "[BASE_BRANCH]",
+  "head": "[PUSHED_SHA]",
+  "title": "[PR_TITLE]",
+  "body_file": "[ABSOLUTE_BODY_FILE]",
+  "draft": false
+}
+```
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --fleet --request tmp/publication-[ISSUE_ID].json
+```
+
+This request records the attempt and checks the remote refs. It runs the GitHub package's configured `github.sh pr-create` route. That route retains the create response separately from the PR body. The `reconcile` reply rules above apply to this invocation too.
+
+Before ready or arm, run a `record-publication` request with `step: "check"`, the same `carrier`, `repo`, `base`, current confirmed `head` and the exact `pr` number as an integer. The check binds still-admitted approved mirrors, including joins since the PR opened, to the trusted creation record for this carrier attempt. It refreshes evidence for an already bound mirror on that same PR. A refused check holds the pass. An `unrecorded` check permits this pass only when the carrier has no approved mirrors.
 
 ## 3. Async Comment Triage
 

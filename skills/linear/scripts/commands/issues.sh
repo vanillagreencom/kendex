@@ -3759,6 +3759,9 @@ approved_triage_progress() {
             | {id, record: ($lines[3] | ltrimstr("Proof: ") | fromjson
                   | if proof then . else error("approved-triage-proof-invalid") end)}]
         | reduce .[] as $event ({boxes:{}, merged_at:"", records:{}};
+            if $approved.delivery != null and $event.record.delivery != $approved.delivery
+                and ($approved.legacy_proofs[$event.id] // null) != $event.record then .
+            else
             .records[$event.id] = $event.record
             | $event.record as $r
             | if $r.merged_at == "" then .
@@ -3768,7 +3771,8 @@ approved_triage_progress() {
                 if .boxes[$b.key] == null then .boxes[$b.key] = $b.value
                 elif .boxes[$b.key].action == $b.value.action
                   and ($b.value.action == "met" or .boxes[$b.key].evidence == $b.value.evidence) then .
-                else error("approved-triage-proof-conflict") end))
+                else error("approved-triage-proof-conflict") end)
+            end)
     ' <<<"$comments"
 }
 
@@ -3784,18 +3788,24 @@ approved_triage_body() {
 }
 
 approved_triage_read() {
-    local issue="$1" file="$2" row approval progress body parsed
+    local issue="$1" file="$2" row approval progress body parsed dropped
     row=$(get_issue "$issue" --format=raw) || return 1
     approval=$(approved_triage_binding "$file" "$(jq -c '.issue' <<<"$row")") || return 1
     progress=$(approved_triage_progress "$issue" "$approval") || return 1
     body=$(approved_triage_body "$approval" "$progress" | jq -er '.') || return 1
     parsed=$(done_when_parse "${body%.}" '[]') || return 1
-    jq -c --argjson progress "$progress" '{description, completion_state, merged_at: $progress.merged_at}' <<<"$parsed"
+    dropped=$(jq -c '.issue | .trashed == true or .archivedAt != null or
+        (.state.type | IN("canceled", "duplicate"))' <<<"$row") || return 1
+    jq -c --argjson progress "$progress" --argjson dropped "$dropped" '
+        {description, completion_state, merged_at: $progress.merged_at,
+         approved_proofs: $progress.records, approved_proof_count: ($progress.records | length),
+         dropped:$dropped}
+    ' <<<"$parsed"
 }
 
-approved_triage_record() {
+approved_triage_proof() {
     local issue="$1" approval="$2" prior="$3" stamp="$4" met="$5" retire="$6" proof="$7"
-    local patch reply comment_id checked marker
+    local patch marker
     patch=$(jq -ce --arg at "$stamp" --argjson met "$met" --argjson retire "$retire" \
         --argjson proof "$proof" '
         .boxes as $old
@@ -3809,11 +3819,24 @@ approved_triage_record() {
         | {boxes: ., merged_at: $at}
     ' <<<"$prior") || return 1
     if jq -e --argjson prior "$prior" '.boxes == {} and (.merged_at == "" or .merged_at == $prior.merged_at)' <<<"$patch" >/dev/null; then
-        return 0
+        printf 'null\n'
+        return
     fi
+    patch=$(jq -c --argjson approval "$approval" '
+        if $approval.delivery == null then . else . + {delivery:$approval.delivery} end' <<<"$patch") || return 1
     marker=$(jq -r '.marker' <<<"$approval") || return 1
+    local body="## Verification"$'\n\n'"${marker}"$'\n'"Proof: ${patch}"
+    jq -cn --arg body "$body" --argjson patch "$patch" '{body:$body, patch:$patch}'
+}
+
+approved_triage_record() {
+    local issue="$1" approval="$2" prepared patch body reply comment_id checked
+    prepared=$(approved_triage_proof "$@") || return 1
+    [[ "$prepared" != null ]] || return 0
+    patch=$(jq -ce '.patch' <<<"$prepared") || return 1
+    body=$(jq -er '.body' <<<"$prepared") || return 1
     reply=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$issue" \
-        --body "## Verification"$'\n\n'"${marker}"$'\n'"Proof: ${patch}") || return 1
+        --body "$body") || return 1
     comment_id=$(jq -er 'select(.success == true) | .data.comment.id | strings | select(length > 0)' <<<"$reply") || return 1
     checked=$(approved_triage_progress "$issue" "$approval") || return 1
     jq -e --arg id "$comment_id" --argjson patch "$patch" '
@@ -3850,6 +3873,7 @@ complete_issue() {
     local done_when_failed=""
     local post_merge_at=""
     local evidence_file="" expected_description_file="" record_evidence_only=false approved_file=""
+    local prepare_approved=false resume_approved=false
     local output_format=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -3881,6 +3905,14 @@ complete_issue() {
             linear_require_option_value "$@" || return 1
             approved_file="$2"
             shift 2
+            ;;
+        --prepare-approved-proof)
+            prepare_approved=true
+            shift
+            ;;
+        --resume-approved-proof)
+            resume_approved=true
+            shift
             ;;
         --evidence-file)
             linear_require_option_value "$@" || return 1
@@ -3976,6 +4008,16 @@ complete_issue() {
         esac
     done
 
+    if [[ "$prepare_approved" == true || "$resume_approved" == true ]]; then
+        if [[ -z "$approved_file" || -n "$summary$summary_file" ||
+              ( "$resume_approved" == true &&
+                ( "$prepare_approved" == true || "$record_evidence_only" == true ||
+                  -n "$done_when_met$done_when_waived$done_when_superseded$done_when_failed$evidence_file" ) ) ]]; then
+            jq -cn '{error: "approved-triage-proof-options"}' >&2
+            return 1
+        fi
+    fi
+
     if [[ -n "$summary" && -n "$summary_file" ]]; then
         echo '{"error": "--summary and --summary-file are mutually exclusive"}' >&2
         return 1
@@ -4056,6 +4098,15 @@ complete_issue() {
             return 1
         fi
         approval=$(approved_triage_binding "$approved_file" "$(jq -c '.issue' <<<"$issue_result")") || return 1
+        if [[ "$prepare_approved" == true || "$resume_approved" == true ]]; then
+            if ! jq -e '.delivery | (.repo | type == "string" and length > 0)
+                      and (.pr | type == "number" and . > 0)
+                      and (.merged.commit | type == "string" and test("^[a-f0-9]{40}$"))
+                      and (.merged.at | type == "string" and length > 0)' <<<"$approval" >/dev/null; then
+                jq -cn '{error: "approved-triage-delivery-required"}' >&2
+                return 1
+            fi
+        fi
         if ! jq -e '.issue | .trashed != true and .archivedAt == null and
             (.state.type | type == "string" and (IN("canceled", "duplicate") | not))' <<<"$issue_result" >/dev/null; then
             jq -cn '{error: "approved-triage-mirror-closed"}' >&2
@@ -4064,6 +4115,11 @@ complete_issue() {
         prior=$(approved_triage_progress "$issue_id" "$approval") || return 1
         description=$(approved_triage_body "$approval" "$prior" | jq -er '.') || return 1
         prior_merge=$(jq -er '.merged_at' <<<"$prior") || return 1
+        if [[ "$prepare_approved" == false && "$resume_approved" == false &&
+              ( -n "$prior_merge$post_merge_at" || "$record_evidence_only" == true ) ]]; then
+            jq -cn '{error: "approved-triage-merged-proof-route"}' >&2
+            return 1
+        fi
         if [[ -n "$prior_merge" && -n "$post_merge_at" && "$prior_merge" != "$post_merge_at" ]]; then
             jq -cn '{error: "approved-triage-merge-conflict"}' >&2
             return 1
@@ -4108,6 +4164,10 @@ complete_issue() {
             return 1
         fi
         if [[ -n "$approval" ]]; then
+            if [[ "$prepare_approved" == true ]]; then
+                approved_triage_proof "$issue_id" "$approval" "$prior" "" "${met_json:-[]}" "$retire_json" "$evidence_json"
+                return
+            fi
             approved_triage_record "$issue_id" "$approval" "$prior" "" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
         elif jq -e '.changed' <<<"$tick" >/dev/null; then
             ticked_description=$(jq -r '.description + "."' <<<"$tick") || return 1
@@ -4212,7 +4272,13 @@ complete_issue() {
     fi
 
     if [[ -n "$approval" ]]; then
-        approved_triage_record "$issue_id" "$approval" "$prior" "$post_merge_at" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
+        if [[ "$prepare_approved" == true ]]; then
+            approved_triage_proof "$issue_id" "$approval" "$prior" "$post_merge_at" "${met_json:-[]}" "$retire_json" "$evidence_json"
+            return
+        fi
+        if [[ "$resume_approved" == false ]]; then
+            approved_triage_record "$issue_id" "$approval" "$prior" "$post_merge_at" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
+        fi
     fi
 
     if [ -n "$summary" ]; then

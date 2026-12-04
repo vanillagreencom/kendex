@@ -16,6 +16,7 @@ Actions:
   list       List comments on an issue
   bulk-list  List the comments of several issues in one read
   bulk-get   Read comment URLs by comment ID
+  proof-get  Read one comment by UUID, including body, issue and author
   owner-questions --id ASK  Read the legacy comment ID for a retained mailbox ask
   create     Create a new comment
   react COMMENT_ID --emoji NAME  Add your reaction to a comment
@@ -55,8 +56,8 @@ Create Options:
   --id <uuid>           The new comment's own ID, a UUID v4 the caller mints.
                         Linear keeps an ID unique, so a create resent after an
                         unconfirmed answer cannot post a second comment; read
-                        `comment(id:)` through `linear.sh graphql` to learn
-                        whether the first one landed
+                        `comments proof-get UUID` to learn whether the first
+                        one landed
   --attach <path>       Upload a file to Linear and reference it in the body
                         (repeatable). Images embed as ![name](assetUrl); other
                         files append a [name](assetUrl) markdown link. Composes
@@ -282,6 +283,34 @@ bulk_get_comments() {
     jq -c '.comments.nodes | map({key: .id, value: {url}}) | from_entries' <<<"$result"
 }
 
+# A complete empty result is the only confirmation that the UUID is absent.
+# Keep the stored body, issue and both actor fields for exact readback.
+proof_get_comment() {
+    if [[ $# -ne 1 || ! "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]; then
+        jq -cn '{error: "verification-comment-uuid-invalid"}' >&2
+        return 1
+    fi
+    local query='query VerificationComment($filter: CommentFilter!, $first: Int!, $after: String) {
+        comments(filter: $filter, first: $first, after: $after, includeArchived: true) {
+            pageInfo { hasNextPage endCursor }
+            nodes { id body issue { id } user { id } botActor { id } }
+        }
+    }'
+    local variables result
+    variables=$(jq -cn --arg id "$1" '{filter:{id:{eq:$id}}}') || return 1
+    result=$(LINEAR_LIST_BOUND=all linear_list_read "$query" "$variables" comments) || return 1
+    jq -ce --arg id "$1" '
+        .comments.nodes | select(type == "array")
+        | if length == 0 then {status:"absent"}
+          elif length == 1 and .[0].id == $id
+            and (.[0] | has("botActor") and has("user")
+              and (.issue.id | type == "string" and length > 0)
+              and (.body | type == "string"))
+          then {status:"found", comment: .[0]}
+          else error("verification-comment-unread") end
+    ' <<<"$result"
+}
+
 # The old publisher could leave a comment after an unconfirmed write. A
 # retained ask can recover that reply alias with its original comment UUID.
 owner_questions() {
@@ -413,7 +442,7 @@ create_comment() {
         escaped_body=$(echo "$body" | jq -Rs --arg line "$attribution" \
             "$COMMENT_ATTRIBUTION_JQ"'$line + "\n\n" + unattributed')
     else
-        escaped_body=$(echo "$body" | jq -Rs '.')
+        escaped_body=$(printf '%s\n' "$body" | jq -Rs '.')
     fi
 
     local input_parts=("\"issueId\": \"$comment_issue_id\"" "\"body\": $escaped_body")
@@ -567,6 +596,9 @@ case "$action" in
         ;;
     bulk-get)
         bulk_get_comments "$@"
+        ;;
+    proof-get)
+        proof_get_comment "$@"
         ;;
     owner-questions)
         owner_questions "$@"

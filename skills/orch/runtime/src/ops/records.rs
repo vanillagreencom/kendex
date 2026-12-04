@@ -18,7 +18,7 @@ use super::lane::{self, RecordSurfaceLane};
 use super::ledger::{self, RecordOverseerLedger};
 use super::progress::{self, RecordDevReturn, RecordPrProgress, RecordRoute};
 use super::reviewers::{self, PanelKind, RecordAgents, RecordPanel};
-use super::{item, loaded, qa, store};
+use super::{boxes, item, loaded, qa, store};
 use crate::error::{Error, Result};
 use crate::settings::Settings;
 use crate::state::Kind;
@@ -38,10 +38,11 @@ pub enum Record {
     RecordPrProgress(RecordPrProgress),
     RecordSurfaceLane(RecordSurfaceLane),
     RecordOverseerLedger(RecordOverseerLedger),
+    RecordPublication(Box<boxes::RecordPublication>),
 }
 
 /// The `op` names [`Record`] answers; every other name is a [`super::Request`].
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 11] = [
     "record-round",
     "record-panel",
     "record-agents",
@@ -52,6 +53,7 @@ const NAMES: [&str; 10] = [
     "record-pr-progress",
     "record-surface-lane",
     "record-overseer-ledger",
+    "record-publication",
 ];
 
 impl Record {
@@ -67,6 +69,7 @@ impl Record {
             Record::RecordPrProgress(_) => NAMES[7],
             Record::RecordSurfaceLane(_) => NAMES[8],
             Record::RecordOverseerLedger(_) => NAMES[9],
+            Record::RecordPublication(_) => NAMES[10],
         }
     }
 
@@ -89,7 +92,9 @@ impl Record {
             | Record::RecordRoute(_)
             | Record::RecordDevReturn(_)
             | Record::RecordPrProgress(_) => Kind::Item,
-            Record::RecordSurfaceLane(_) | Record::RecordOverseerLedger(_) => Kind::Fleet,
+            Record::RecordSurfaceLane(_)
+            | Record::RecordOverseerLedger(_)
+            | Record::RecordPublication(_) => Kind::Fleet,
         }
     }
 }
@@ -118,6 +123,9 @@ pub fn apply_record(
             wanted: record.record_kind(),
         });
     }
+    if let Record::RecordPublication(r) = record {
+        return boxes::run_publication(path, r, settings, env, locking);
+    }
     let head = match record {
         Record::RecordRound(RecordRound::Base { worktree, .. }) => Some(store::git_head(worktree)?),
         Record::RecordRound(_)
@@ -129,7 +137,8 @@ pub fn apply_record(
         | Record::RecordDevReturn(_)
         | Record::RecordPrProgress(_)
         | Record::RecordSurfaceLane(_)
-        | Record::RecordOverseerLedger(_) => None,
+        | Record::RecordOverseerLedger(_)
+        | Record::RecordPublication(_) => None,
     };
     let opener = match record {
         Record::RecordAgents(RecordAgents::ChildOpen { .. }) => {
@@ -144,7 +153,8 @@ pub fn apply_record(
         | Record::RecordDevReturn(_)
         | Record::RecordPrProgress(_)
         | Record::RecordSurfaceLane(_)
-        | Record::RecordOverseerLedger(_) => None,
+        | Record::RecordOverseerLedger(_)
+        | Record::RecordPublication(_) => None,
     };
     record::reread(
         || {
@@ -171,6 +181,7 @@ pub fn apply_record(
                 Record::RecordOverseerLedger(r) => {
                     ledger::record_overseer_ledger(path, &mut doc, env, r)?
                 }
+                Record::RecordPublication(_) => unreachable!("publication already dispatched"),
             };
             record::store(path, &snapshot.doc, &doc, locking)?;
             Ok(report)
@@ -416,6 +427,7 @@ pub(crate) fn owned_refusal(field: &str, op: &str, cause: &str) -> Error {
 /// Hold every owned field a write moved between `before` and `after` to its
 /// owner's check.
 pub(crate) fn check_owned(before: &Document, after: &Document) -> Result<()> {
+    boxes::check_owned(before, after)?;
     for (field, op, check) in owned_fields() {
         let was = before.get(field);
         let Some(now) = after.get(field).filter(|now| was != Some(*now)) else {

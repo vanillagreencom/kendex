@@ -1034,7 +1034,7 @@ impl Close<'_> {
             }
             if matches!(judged, LaneState::Exited) {
                 if matches!(
-                    self.merge_delivery(),
+                    self.merge_delivery()?,
                     Some(ops::Delivery::Pr { repo: None, .. })
                 ) {
                     return Err(refused("merge-proof-missing", &[("item", self.item())]));
@@ -1143,49 +1143,26 @@ impl Close<'_> {
     ) -> Result<Landing> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
-        let completed = matches!(
+        let original = if !matches!(
             ground,
-            Ground::Terminal(Terminal {
-                verdict: state::TerminalVerdict::Completed,
-                ..
-            }) | Ground::Held(state::CloseGround::Terminal {
-                verdict: state::TerminalVerdict::Completed,
-                ..
-            })
-        );
-        let recorded_pr = self
-            .lane
-            .extra
-            .get("cycle")
-            .and_then(|cycle| cycle["pr"].as_u64());
-        let direct_or_no_pr = match &self.r.delivery {
-            Some(ops::Delivery::Pr { .. }) => false,
-            Some(ops::Delivery::Commit { .. }) => !matches!(
-                ground,
-                Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
-            ),
-            None => recorded_pr.is_none() && completed,
-        };
-        let implicit_pr = self.r.delivery.is_none()
-            && recorded_pr.is_some()
-            && (completed || matches!(ground, Ground::Ended("merged")));
-        let approved_close = if self.who.tracker == "linear" && (direct_or_no_pr || implicit_pr) {
-            let item = self.item();
-            let unread =
-                |cause: String| refused("boxes-unsettled", &[("item", item), ("cause", &cause)]);
-            let approval = boxes::approved_checklist(self.settings, item).map_err(unread)?;
-            if direct_or_no_pr && let Some(scope) = &approval {
-                scope
-                    .require_complete(self.settings, item)
-                    .map_err(unread)?;
-            }
-            approval.is_some()
+            Ground::Keep(_)
+                | Ground::Held(state::CloseGround::NoLanding { .. })
+                | Ground::Terminal(Terminal {
+                    verdict: state::TerminalVerdict::Canceled,
+                    ..
+                })
+                | Ground::Held(state::CloseGround::Terminal {
+                    verdict: state::TerminalVerdict::Canceled,
+                    ..
+                })
+        ) {
+            self.original_delivery()?
         } else {
-            false
+            None
         };
         let (mut record, mut open) = (false, false);
         if held_cycle.is_none()
-            && let Some(delivery) = &self.r.delivery
+            && let Some(delivery) = original.as_ref().or(self.r.delivery.as_ref())
             && !matches!(
                 ground,
                 Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
@@ -1206,17 +1183,18 @@ impl Close<'_> {
             }
         }
         let mut refresh_primary = false;
-        let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
+        let named_pr =
+            original.is_some() || matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
         if let Some((cause, done)) = boxes_cause(
             ground,
             named_pr,
-            legacy_running || approved_close,
+            legacy_running || original.is_some(),
             host_absent,
         ) && let Some(BoxCompletion {
             item: key,
             delivery,
             result: completion,
-        }) = self.boxes(cause, done, &mut landing.notes)?
+        }) = self.boxes(cause, done, original.as_ref(), &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();
             let checked = match completion {
@@ -1304,12 +1282,14 @@ impl Close<'_> {
         &self,
         cause: boxes::Cause,
         done: bool,
+        original: Option<&ops::Delivery>,
         notes: &mut Vec<String>,
     ) -> Result<Option<BoxCompletion<'_>>> {
         if self.who.tracker != "linear" {
             return Ok(None);
         }
-        let (pr, repo) = match &self.r.delivery {
+        let named = original.or(self.r.delivery.as_ref());
+        let (pr, repo) = match named {
             Some(ops::Delivery::Pr { pr, repo }) => (*pr, repo.clone()),
             Some(ops::Delivery::Commit { .. }) => {
                 notes.push("boxes-unread cause=direct-delivery".to_owned());
@@ -1360,9 +1340,17 @@ impl Close<'_> {
         let merged = boxes::Merged {
             repo: &repo,
             pr,
-            explicit: self.r.delivery.is_some(),
+            explicit: named.is_some(),
         };
-        let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
+        let result = boxes::complete(
+            self.settings,
+            Path::new("gh"),
+            item,
+            &merged,
+            cause,
+            done,
+            self.locking,
+        );
         Ok(Some(BoxCompletion {
             item: Some(item),
             delivery: merged.explicit.then_some(state::BoxDelivery { repo, pr }),
@@ -1507,7 +1495,45 @@ impl Close<'_> {
             .map(|delivery| delivery.with_repo(self.who.repo.as_deref()))
     }
 
-    fn merge_delivery(&self) -> Option<ops::Delivery> {
+    fn original_delivery(&self) -> Result<Option<ops::Delivery>> {
+        if self.who.tracker != "linear" {
+            return Ok(None);
+        }
+        let item = self.item();
+        let cause =
+            |cause: String| refused("boxes-unsettled", &[("item", item), ("cause", &cause)]);
+        let requested = self.requested_delivery();
+        let supplied = match &requested {
+            Some(ops::Delivery::Pr { repo, pr }) => repo.as_deref().map(|repo| (repo, *pr)),
+            Some(ops::Delivery::Commit { .. })
+                if boxes::approved_checklist(self.settings, item)
+                    .map_err(&cause)?
+                    .is_some() =>
+            {
+                return Err(cause("original-delivery-requires-pr".to_owned()));
+            }
+            Some(ops::Delivery::Commit { .. }) | None => None,
+        };
+        let resolved = boxes::approved_delivery(self.settings, item, supplied, self.locking)
+            .map_err(&cause)?;
+        if let (Some(ops::Delivery::Pr { pr, .. }), Some(resolved)) = (&requested, &resolved)
+            && resolved.pr != *pr
+        {
+            return Err(cause("original-delivery-mismatch".to_owned()));
+        }
+        Ok(resolved.map(|resolved| ops::Delivery::Pr {
+            repo: Some(resolved.repo),
+            pr: resolved.pr,
+        }))
+    }
+
+    fn merge_delivery(&self) -> Result<Option<ops::Delivery>> {
+        Ok(self
+            .original_delivery()?
+            .or_else(|| self.requested_or_recorded_delivery()))
+    }
+
+    fn requested_or_recorded_delivery(&self) -> Option<ops::Delivery> {
         self.requested_delivery().or_else(|| {
             ops::Delivery::from_cycle(self.lane)
                 .map(|delivery| delivery.with_repo(self.who.repo.as_deref()))
@@ -1521,7 +1547,9 @@ impl Close<'_> {
         if self.close_attempt.borrow().is_some() {
             return Ok(true);
         }
-        let Some(delivery) = self.merge_delivery() else {
+        let original = self.original_delivery()?;
+        let approved = original.is_some();
+        let Some(delivery) = original.or_else(|| self.requested_or_recorded_delivery()) else {
             return Ok(false);
         };
         let pull = match &delivery {
@@ -1584,7 +1612,7 @@ impl Close<'_> {
         }
         let landed = if let Some(replacement) = replacement {
             self.recovery_landed(replacement)?
-        } else if self.r.delivery.is_some() {
+        } else if approved || self.r.delivery.is_some() {
             let row = self
                 .delivery_cycle(&delivery)
                 .as_ref()
@@ -1612,7 +1640,7 @@ impl Close<'_> {
             self.lane,
             delivery,
             self.r.recover_close_out,
-            self.r.delivery.is_none(),
+            !approved && self.r.delivery.is_none(),
         )));
         Ok(true)
     }
@@ -1632,11 +1660,30 @@ impl Close<'_> {
         let Some((phase, session)) = phase.zip(session) else {
             return Ok(false);
         };
-        let merged = crate::watch::github::recovered_merge_at(
-            &self.settings.roots.project,
-            self.lane,
-            delivery,
-        )?;
+        let approved = boxes::approved_delivery(
+            self.settings,
+            self.item(),
+            Some((&delivery.repo, delivery.pr)),
+            self.locking,
+        )
+        .map_err(|cause| {
+            refused(
+                "boxes-unsettled",
+                &[("item", self.item()), ("cause", &cause)],
+            )
+        })?;
+        let merged = if let Some(original) = approved {
+            original
+                .merged
+                .as_ref()
+                .and_then(|merge| agent_runtime::clock::epoch_secs(&merge.at))
+        } else {
+            crate::watch::github::recovered_merge_at(
+                &self.settings.roots.project,
+                self.lane,
+                delivery,
+            )?
+        };
         Ok(merged.is_some_and(|at| (phase..session).contains(&at)))
     }
 

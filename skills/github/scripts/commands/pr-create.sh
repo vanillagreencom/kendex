@@ -36,6 +36,9 @@ Options:
                    can end up with a PR from the base branch or an
                    empty/unpushed branch
   --dry-run        Show what would be created without creating
+  --creation-record PATH  Claim this absolute record directory once before create
+  --creation-repo OWNER/REPO  Explicit GitHub repository for a recorded create
+  --read-creation-record PATH  Read that attempt's outcome without creating
 
 Safety Checks (run by default):
   1. The head branch is not the base branch
@@ -60,6 +63,45 @@ MD
   github.sh pr-create --draft --label needs-qa  # Draft PR with a triage label
   github.sh pr-create --dry-run  # Preview without creating
 EOF
+}
+
+# The record belongs to this invocation. A retry reads it and never starts
+# another GitHub command under the same claim. Even a nonzero gh exit can
+# follow creation; only the pre-dispatch trap can attest to refusal.
+read_creation() {
+    local record="$1" line url="" urls=0
+    if [[ -f "$record/refused" && ! -e "$record/dispatched" ]]; then
+        printf 'refused\n'
+        return
+    fi
+    if [[ -f "$record/dispatched" && -r "$record/stdout" ]]; then
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^https://github\.com/[[:alnum:]_.-]+/[[:alnum:]_.-]+/pull/[1-9][0-9]*$ ]]; then
+                url="$line"
+                urls=$((urls + 1))
+            fi
+        done < "$record/stdout"
+        if [ "$urls" -eq 1 ]; then
+            printf 'created %s\n' "$url"
+            return
+        fi
+    fi
+    if [[ -f "$record/authentication-refused" && -f "$record/dispatched" ]]; then
+        printf 'refused\n'
+        return
+    fi
+    if [[ -e "$record" || -L "$record" ]]; then
+        printf 'pending\n'
+    else
+        printf 'unstarted\n'
+    fi
+}
+
+creation_record=""
+record_refusal() {
+    if [ ! -e "$creation_record/dispatched" ]; then
+        : > "$creation_record/refused"
+    fi
 }
 
 # Run safety checks
@@ -142,6 +184,7 @@ run_safety_checks() {
 
 main() {
     local title="" body="" body_file="" base="" head="" draft=false dry_run=false force=false
+    local creation_repo=""
     local body_set=false body_file_set=false
     local -a labels=()
 
@@ -152,6 +195,7 @@ main() {
             --body-file) body_file="$2"; body_file_set=true; shift 2 ;;
             --base) base="$2"; shift 2 ;;
             --head) head="$2"; shift 2 ;;
+            --creation-repo) creation_repo="$2"; shift 2 ;;
             --label) labels+=("$2"); shift 2 ;;
             --draft) draft=true; shift ;;
             --force) force=true; shift ;;
@@ -160,6 +204,17 @@ main() {
             *) echo "Unknown option: $1" >&2; exit 1 ;;
         esac
     done
+
+    if [ -n "$creation_record" ]; then
+        if [[ ! "$creation_repo" =~ ^[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ||
+              -z "$base" || -z "$head" || "$dry_run" = true ]]; then
+            echo "Error: recorded create requires --creation-repo, --base and --head and creates a live PR." >&2
+            exit 1
+        fi
+    elif [ -n "$creation_repo" ]; then
+        echo "Error: --creation-repo requires --creation-record as the first option." >&2
+        exit 1
+    fi
 
     # Track flag presence separately from value so empty arguments fail loudly
     # (`--body-file ""` must not be silently ignored).
@@ -245,6 +300,9 @@ main() {
     # Build gh command. Prefer --body-file when supplied so callers can avoid
     # shell-interpolation hazards entirely (gh reads the file verbatim).
     local -a cmd=(gh pr create --title "$title" --base "$base" --head "$head")
+    if [ -n "$creation_repo" ]; then
+        cmd+=(--repo "github.com/$creation_repo")
+    fi
     if [ "$body_file_set" = true ]; then
         cmd+=(--body-file "$body_file")
     elif [ "$body_set" = true ]; then
@@ -255,18 +313,54 @@ main() {
     for label in ${labels[@]+"${labels[@]}"}; do cmd+=(--label "$label"); done
     [ "$draft" = true ] && cmd+=(--draft)
 
-    # Execute with bot token if available
-    if [ "$auth_mode" = managed ]; then
-        "${cmd[@]}"
-    elif [ "$auth_mode" = token ]; then
+    if [ "$auth_mode" = token ]; then
         local identity
         identity=$(kendex_github_token_identity "$auth_token")
         echo "Using $auth_source as $identity" >&2
-        GH_TOKEN="$auth_token" "${cmd[@]}"
-    else
+        export GH_TOKEN="$auth_token"
+    elif [ "$auth_mode" != managed ]; then
         echo "Warning: GH_BOT_TOKEN not configured, using current user" >&2
-        "${cmd[@]}"
     fi
+    if [ -z "$creation_record" ]; then
+        "${cmd[@]}"
+        return
+    fi
+    # Keep stdout even if the caller disappears. A newline-terminated URL is
+    # gh's creation response, separate from any editable PR data read later.
+    : > "$creation_record/dispatched"
+    local status=0
+    "${cmd[@]}" > "$creation_record/stdout" || status=$?
+    # gh exits 4 when authentication is required before the create command
+    # runs. Read a retained creation URL first if the command printed one.
+    if [ "$status" -eq 4 ]; then
+        : > "$creation_record/authentication-refused"
+    fi
+    read_creation "$creation_record"
+    return "$status"
 }
+
+case "${1:-}" in
+    --read-creation-record)
+        if [[ $# != 2 || "$2" != /* ]]; then
+            echo "Error: --read-creation-record requires one absolute path." >&2
+            exit 1
+        fi
+        read_creation "$2"
+        exit
+        ;;
+    --creation-record)
+        if [[ $# -lt 2 || "$2" != /* ]]; then
+            echo "Error: --creation-record requires an absolute path." >&2
+            exit 1
+        fi
+        creation_record="$2"
+        shift 2
+        if ! (umask 077 && mkdir -- "$creation_record"); then
+            read_creation "$creation_record"
+            exit 1
+        fi
+        trap record_refusal EXIT
+        ;;
+esac
 
 main "$@"

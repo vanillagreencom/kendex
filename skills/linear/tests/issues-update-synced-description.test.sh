@@ -47,13 +47,21 @@ case "$query" in
   *'attachmentCreate('*) result='{"attachmentCreate":{"success":true,"attachment":{"id":"attachment-id"}}}' ;;
   *'commentCreate(input:'*)
     if [[ "$CASE_FORM" == approved ]]; then
-      comment=$(jq -c --arg id "proof-$(wc -l <"$APPROVED_COMMENTS" | tr -d ' ')" '
-        {id:$id, body:.variables.input.body, botActor:{id:"proof-app"}, user:{id:"fleet-user"}, issue:{identifier:"PROJ-1"}}' <<<"$payload")
+      comment=$(jq -ce '
+        .variables.input as $input
+        | {id:$input.id, body:$input.body, botActor:{id:"proof-app"},
+           user:{id:"fleet-user"}, issue:{id:$input.issueId,identifier:"PROJ-1"}}' <<<"$payload")
       printf '%s\n' "$comment" >>"$APPROVED_COMMENTS"
       result=$(jq -cn --argjson comment "$comment" '{commentCreate:{success:true,comment:$comment}}')
     else
       result='{"commentCreate":{"success":true,"comment":{"id":"comment-id","body":"summary","user":{"name":"Test"},"issue":{"identifier":"PROJ-1"}}}}'
     fi ;;
+  *'query VerificationComment('*)
+    result=$(jq -cn --arg id "$(jq -r '.variables.filter.id.eq' <<<"$payload")" \
+      --slurpfile comments "$APPROVED_COMMENTS" '
+        {comments:{nodes:[$comments[] | select(.id == $id)],
+                   pageInfo:{hasNextPage:false,endCursor:null}}}')
+    ;;
   *'query IssueRefs('*)
     result=$(jq -cn --argjson issue "$issue" --slurpfile comments "$APPROVED_COMMENTS" '
       {issues:{nodes:[$issue + {comments:{nodes:$comments,pageInfo:{hasNextPage:false}}}], pageInfo:{hasNextPage:false}}}')
@@ -168,32 +176,36 @@ ROWS
 if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]; then
   approval="$TMP_ROOT/approval.json"
   uuid=11111111-1111-4111-8111-111111111111
+  merge_at=2026-12-01T10:00:00Z
   checklist=$'## Done when\n- [ ] Prove the approved branch\n- [ ] Post-merge: verify deployed behavior; Where: fixture; Why after merge: deployment; Trigger: merge; Deadline: +48h'
   if command -v sha256sum >/dev/null 2>&1; then
     digest=$(printf '%s' "$checklist" | sha256sum)
   else
     digest=$(printf '%s' "$checklist" | shasum -a 256)
   fi
-  jq -cn --arg uuid "$uuid" --arg body "$checklist" --arg digest "${digest%% *}" '
+  jq -cn --arg uuid "$uuid" --arg body "$checklist" --arg digest "${digest%% *}" --arg at "$merge_at" '
     {uuid:$uuid, ask:"ask-approved", answer:"answer-approved", body:$body,
-      repo:"reporter/project", number:42, verification:{kind:"bot", actor:"proof-app", digest:$digest}}
+      repo:"reporter/project", number:42, verification:{kind:"bot", actor:"proof-app", digest:$digest},
+      delivery:{repo:"reporter/project", pr:61, merged:{commit:("a"*40), at:$at}}}
   ' >"$approval"
   comments="$TMP_ROOT/approved-comments"
   jq -c '
     ("Approved Triage checklist: " + ({uuid, ask, answer, digest:.verification.digest} | tojson)) as $marker
     | {id:"forged", botActor:null, user:{id:"fleet-user"}, body:("## Verification\n\n" + $marker +
         "\nProof: " + ({boxes:{"1":{action:"met",evidence:"outsider"}},merged_at:""} | tojson))}
+    | ., (. + {id:"unbound", botActor:{id:"proof-app"}})
   ' "$approval" >"$comments"
   log="$TMP_ROOT/approved-requests"
   : >"$log"
-  approved_linear() (
+  approved_call() (
     cd "$TMP_ROOT"
     env -i HOME="$TMP_ROOT" XDG_CONFIG_HOME="$TMP_ROOT/config" XDG_DATA_HOME="$TMP_ROOT/data" \
       XDG_STATE_HOME="$TMP_ROOT/state" XDG_CACHE_HOME="$TMP_ROOT/cache" PATH="$TMP_ROOT/bin:$PATH" \
       LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM= LINEAR_REQUIRE_REACH= SYNC_MODE=synced \
       CASE_FORM=approved APPROVED_UUID="$uuid" APPROVED_COMMENTS="$comments" CURL_PAYLOAD_LOG="$log" \
-      "$BASH" "$LINEAR" issues "$@"
+      "$BASH" "$LINEAR" "$@"
   )
+  approved_linear() { approved_call issues "$@"; }
   readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
   assert_jq "approved read excludes the edited body and same-user forgery" "$readback" \
     '(.description | contains("- [ ] Prove the approved branch")) and (.description | contains("Outside replacement") or contains("outsider") | not)'
@@ -205,19 +217,36 @@ if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]
 
   printf '%s\n' '1: tested approved branch' >"$TMP_ROOT/approved-branch-proof"
   printf '%s\n' '2: observed approved deployment' >"$TMP_ROOT/approved-live-proof"
-  merge_at=2026-12-01T10:00:00Z
   branch_args=(complete PROJ-1 --approved-triage-file "$approval" --post-merge-at "$merge_at"
     --done-when-met 1 --evidence-file "$TMP_ROOT/approved-branch-proof")
-  approved_linear "${branch_args[@]}" >/dev/null
-  approved_linear "${branch_args[@]}" >/dev/null
-  assert "retry keeps one attributed branch proof" jq -se '[.[] | select(.botActor.id == "proof-app")] | length == 1' "$comments"
-  approved_linear complete PROJ-1 --approved-triage-file "$approval" --done-when-met 2 \
-    --evidence-file "$TMP_ROOT/approved-live-proof" >/dev/null
+  rc=0
+  approved_linear "${branch_args[@]}" 2>"$TMP_ROOT/err" || rc=$?
+  assert_ne "a direct approved merge proof refuses before mutation" "$rc" 0
+  assert_file_contains "approved proof names the owned route" "$TMP_ROOT/err" 'approved-triage-merged-proof-route'
+  record_proof() {
+    local id="$1" prepared body lookup
+    shift
+    prepared=$(approved_linear "$@" --prepare-approved-proof)
+    body=$(jq -er '.body' <<<"$prepared")
+    lookup=$(approved_call comments proof-get "$id")
+    assert_jq "the exact UUID starts absent" "$lookup" '.status == "absent"'
+    approved_call comments create "$uuid" --id "$id" --body "$body" --no-attribution >/dev/null
+    lookup=$(approved_call comments proof-get "$id")
+    assert_jq "the UUID readback carries the stored comment and app" "$lookup" \
+      ".status == \"found\" and .comment.id == \"$id\" and .comment.issue.id == \"$uuid\" and .comment.botActor.id == \"proof-app\""
+    assert_eq "the saved proof body is unchanged" "$(jq -r '.comment.body' <<<"$lookup")" "$body"
+    approved_linear complete PROJ-1 --approved-triage-file "$approval" --post-merge-at "$merge_at" \
+      --resume-approved-proof >/dev/null
+  }
+  record_proof a1111111-1111-4111-8111-111111111111 "${branch_args[@]}"
+  assert_eq "retry prepares no replacement proof" "$(approved_linear "${branch_args[@]}" --prepare-approved-proof)" null
+  record_proof a2222222-2222-4222-8222-222222222222 complete PROJ-1 --approved-triage-file "$approval" \
+    --post-merge-at "$merge_at" --done-when-met 2 --evidence-file "$TMP_ROOT/approved-live-proof"
   readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
   assert_jq "both approved proof rows survive live reread" "$readback" '
     .merged_at == "2026-12-01T10:00:00Z" and
     (.description | contains("Evidence: tested approved branch") and contains("Evidence: observed approved deployment"))'
   assert "mirror completion wire mutations carry state only" jq -se '
     [.[] | select(.query | contains("issueUpdate")) | .variables.input]
-    | length == 3 and .[0] == {stateId:"state-verifying"} and .[-1] == {stateId:"state-done"}' "$log"
+    | length == 2 and .[0] == {stateId:"state-verifying"} and .[-1] == {stateId:"state-done"}' "$log"
 fi

@@ -202,7 +202,7 @@ Under `ORCH_DELIVERY=push-base`, that range's entry takes [base-publication.md](
 - For a quick change, take the directive escape before § 4 would run range validation or enter a restack on a publication refusal.
 - If the direct delivery succeeds, restore the main checkout as below. Report `[PUSHED_SHA]` and `[BASE]` in place of the pull request and merge rows. Skip § 4 and go to § 5.
 
-On the pull-request route, use only the three lines below and any `## Callers` section required by [publication.md § PR body](../references/publication.md#pr-body).
+On the pull-request route, use the three lines below and any `## Callers` section required by [publication.md § PR body](../references/publication.md#pr-body). Add the approved checklist binding and its numbered evidence for every approved mirror the PR delivers. The [shared publication step](submit-pr.md#record-the-publication) records the original PR for those mirrors before ready or merge arm, including on a main-checkout micro run.
 
 - A directed change has no item to close. Its third line is `Directive [ID]`.
 - A GitHub item's third line takes `Refs` or `Closes`, as [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution) classifies its live body.
@@ -213,7 +213,7 @@ On the pull-request route, use only the three lines below and any `## Callers` s
 Closes [ISSUE_REF]
 ```
 
-For a new micro pull request, override the title format in submit-pr.md § 2 step 4 and pass `--title "[PR_TITLE]"`. Follow the PR title guidance in the repository instructions and guides from § 2, including any PR guide they name. If they give no separate title guidance, use the commit's subject. Keep step 4's tracker ID rule. If the title guidance uses `[ISSUE_TITLE]`, take it from the § 1 read or the directive's first line.
+For a new micro pull request, set the shared publication request's `title` to `[PR_TITLE]`. Follow the PR title guidance in the repository instructions and guides from § 2, including any PR guide they name. If they give no separate title guidance, use the commit's subject. Keep step 4's tracker ID rule. If the title guidance uses `[ISSUE_TITLE]`, take it from the § 1 read or the directive's first line.
 
 **Main checkout only.** Return to the base branch after publication:
 
