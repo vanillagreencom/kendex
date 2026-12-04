@@ -2932,8 +2932,8 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
                         LINEAR_OWNER_ASK_TEAM="BRAD", LINEAR_OWNER_ASK_PROJECT="Owner asks",
                         ORCH_OWNER_EMAIL="owner@example.test")
 
-        def present(ask):
-            return self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask)
+        def present(ask, *options):
+            return self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask, *options)
 
         def project():
             result = self.command([LANE_MAIL, "owner-answers", "--item", "overseer"], origin)
@@ -2958,12 +2958,15 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         original_issue = origin_asks()[original]["projection"]["binding"]["issue_id"]
         replacement_text = "Choose the revised setting?"
         successor = self.mail(origin, "ask", replacement_text, "--to", "owner",
-                              "--options", "yes,no", "--reserved", "--replaces", original)
+                              "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", original)
         home_mail = self.box(self.home, "to-overseer")
-        result, receipt = present(successor)
+        result, receipt = present(successor, "--reserved")
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
         claimed = origin_asks()[successor].get("presentation")
         self.assertIsNotNone(claimed, "replacement must be claimed while its predecessor is open")
+        reservation_and_claim = [row["kind"] for row in self.box(origin, "to-overseer") if row.get("re") == successor
+                                 and row["kind"] in ("reservation", "owner-presentation")]
+        self.assertEqual(reservation_and_claim, ["reservation", "owner-presentation"])
         self.assertFalse(any(row["kind"] == "resolution" for row in self.box(origin, "to-lane")))
         self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
         relay("listen", "--once")
@@ -2971,7 +2974,11 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
 
         project()
         projected = origin_asks()
-        self.assertNotEqual(projected[successor]["projection"]["binding"]["issue_id"], original_issue)
+        successor_issue = projected[successor]["projection"]["binding"]["issue_id"]
+        self.assertNotEqual(successor_issue, original_issue)
+        publication = json.loads((tracker_state / ("projection-" + successor_issue)).read_text())
+        self.assertTrue(publication["reserved"])
+        self.assertNotIn("recommend", publication)
         predecessor = projected[original]["projection"]["binding"]
         self.assertEqual((predecessor["issue_id"], predecessor["completed"]), (original_issue, True))
         close, = [row for row in self.box(origin, "to-lane") if row["kind"] == "resolution"]

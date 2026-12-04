@@ -56,9 +56,13 @@ elif verb == "events":
         row | {"key": by_id[row["id"]]["key"], "issue": by_id[row["id"]]["binding"]["issue_id"]}
         for row in rows if row["id"] in by_id and (not by_id[row["id"]]["resolved"] or row["kind"] == "comment")
     ]}))
-elif verb == "project":
+elif verb in ("project", "recover"):
     path = root / ("projection-" + request["key"])
-    path.write_text(json.dumps(request))
+    if verb == "recover" and not path.exists():
+        print("null")
+        sys.exit(0)
+    if verb == "project":
+        path.write_text(json.dumps(request))
     if (root / "project-lost").exists():
         print("linear-owner-ask: cause=create-unconfirmed", file=sys.stderr)
         sys.exit(1)
@@ -210,6 +214,35 @@ def projection_presentation(fixture, case, presentation_steps, thread):
         assert fixture.row(ask)["projection"]["binding"] == binding, case
         assert fixture.tracker_calls().count("owner-ask project") == 1, case
         assert fixture.tracker_calls().count("owner-ask reserve") == 1, case
+
+
+def projection_recovery(fixture):
+    fixture.configure()
+    keys = {}
+    for state in ("existing", "missing"):
+        ask = fixture.ask("--issue", "ENG-1", "--source-ref", state)
+        key = str(uuid.uuid4())
+        keys[state] = ask, key
+        fixture.append("to-overseer.jsonl", {
+            "id": ask + "-saved-key", "kind": "owner-projection", "re": ask,
+            "at": "2026-01-01T00:00:00Z", "projection": {"key": key, "binding": None},
+        })
+    existing, existing_key = keys["existing"]
+    missing, missing_key = keys["missing"]
+    (fixture.scratch / ("projection-" + existing_key)).touch()
+    fixture.event(existing, "comment", "recovered-reply")
+    result = fixture.pass_()
+    recovered = fixture.row(existing)["projection"]["binding"]
+    assert recovered is not None and recovered["issue_id"] == existing_key, recovered
+    assert fixture.row(missing)["projection"] == {"key": missing_key, "binding": None}
+    assert not (fixture.scratch / ("projection-" + missing_key)).exists()
+    effects = [json.loads(line) for line in result.stdout.splitlines()[:-1]]
+    assert not any(effect.get("ask") == missing for effect in effects), effects
+    assert any(row.get("delivery_id") == "linear:recovered-reply" and row.get("re") == existing
+               for row in fixture.read())
+    calls = fixture.tracker_calls()
+    assert calls.count("owner-ask recover") == 2 and "owner-ask reserve" not in calls and "owner-ask project" not in calls, calls
+    print("existing projection recovered, missing issue left absent")
 
 
 def record(fixture):
@@ -460,5 +493,7 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 projection_presentation(Fixture(Path(scratch), root, bash), *case)
                 print(f"owner projection presentation: {case[0]} passed")
+        with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
+            projection_recovery(Fixture(Path(scratch), root, bash))
     with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
         {"record": record, "answers": answers}[mode](Fixture(Path(scratch), root, bash))

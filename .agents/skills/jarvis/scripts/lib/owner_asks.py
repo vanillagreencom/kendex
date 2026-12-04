@@ -968,16 +968,19 @@ class Sources:
         if receipt is None:
             args = ["--id", ask_id, "--presenter", presenter]
             if reserved:
+                if not original.get("reserved"):
+                    self.reserve_original(target, root, ask_id)
+                    original["reserved"] = True
                 args.append("--reserved")
             receipt = json.loads(self.mailbox(target, root, "present", args).stdout)
         status = self.presentation_status(target, root, ask_id, receipt, original.get("origin"))
         if receipt["presenter"] != presenter or status["delivery"] == "confirmed":
             return {"v": 1, "kind": "already-presented", **status}
-        # Linear needs the successor's claim before the mailbox can close the predecessor.
-        predecessor = self.replacement_parent(target, root, original)
         if receipt.get("reserved") and not original.get("reserved"):
             self.reserve_original(target, root, ask_id)
             original["reserved"] = True
+        # Linear needs the successor's claim before the mailbox can close the predecessor.
+        predecessor = self.replacement_parent(target, root, original)
         route = {"destination": destination, "root": root, "ask": ask_id}
         if original.get("origin"):
             route["origin"] = original["origin"]

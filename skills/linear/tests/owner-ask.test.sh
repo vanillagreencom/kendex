@@ -66,10 +66,21 @@ assert_jq "one issue and two native relations after both requests" "$(fixture re
     '.issues == 1 and .issue_creates == 2 and .lost_creates == 1 and .relations == 2'
 unset OWNER_ASK_CONCURRENT OWNER_ASK_LOSE_CREATE
 
-# A fresh process also recovers an unanswered create without another write.
-export OWNER_ASK_LOSE_CREATE="$second_key"
-binding2=$(adapter project <<<"$second")
-unset OWNER_ASK_LOSE_CREATE
+# A fresh process can recover the issue even when the create and first readback were lost.
+if OWNER_ASK_LOSE_CREATE="$second_key" OWNER_ASK_FAIL_READBACK="$second_key" \
+    adapter project <<<"$second" >lost-binding 2>lost-binding-error; then
+    echo "an unread create should leave no confirmed binding" >&2
+    exit 1
+fi
+assert_eq "a lost readback returns no binding" "$(<lost-binding)" ""
+if OWNER_ASK_FAIL_READBACK="$second_key" adapter recover <<<"$second" >unread-recovery 2>unread-recovery-error; then
+    echo "an unread recovery should refuse" >&2
+    exit 1
+fi
+assert_contains "recovery distinguishes unread from absent" "$(<unread-recovery-error)" "cause=issue-read-unavailable"
+assert_eq "an unread recovery returns no binding" "$(<unread-recovery)" ""
+assert_eq "a missing existing-only projection returns null" "$(adapter recover <<<"$(ask absent 'Should we wait?')")" null
+binding2=$(adapter recover <<<"$second")
 binding2_with_request=$(jq -c --argjson binding "$binding2" '. + {binding:$binding}' <<<"$second")
 assert_eq "lost create is read back from the reserved UUID" "$binding2" "$(adapter project <<<"$binding2_with_request")"
 assert_jq "two independent asks block both cross-team issues" "$(fixture readings)" \
@@ -205,6 +216,11 @@ if adapter settle-legacy <<<"$(jq -c '.issue = "OTHER-1"' <<<"$legacy_request")"
 fi
 assert_contains "a legacy outcome refuses a parent from another issue" "$(<legacy-wrong-error)" "legacy-comment-binding-conflict"
 fixture replace-owner "$second_key"
+if adapter recover <<<"$second" >conflicting-recovery 2>conflicting-recovery-error; then
+    echo "recovery accepted a conflicting owner binding" >&2
+    exit 1
+fi
+assert_contains "recovery refuses a changed owner" "$(<conflicting-recovery-error)" "cause=issue-binding-conflict"
 mixed=$(adapter events <<<"$settled")
 assert_jq "a conflicting owner binding leaves the other ask readable" "$mixed" \
     '.failures == [{origin:"origin-fixture",id:"two",key:.failures[0].key,

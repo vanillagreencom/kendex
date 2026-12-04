@@ -7,11 +7,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<'HELP'
-linear.sh owner-ask reserve|project|events|close|restore|settle-legacy
+linear.sh owner-ask reserve|project|recover|events|close|restore|settle-legacy
 
 Each operation takes one JSON document on stdin and returns one on stdout.
 Mailbox saves reserve's issue UUID before project makes a request. Project
-returns the confirmed issue and blocker bindings. Events reads bound issues
+returns the confirmed issue and blocker bindings. Recover returns those
+bindings for an existing issue or null when it is absent. Events reads bound issues
 in batches. Close posts the attributed outcome on the originating issue
 and verifies Done. Restore reopens a bare close recorded by mailbox.
 Settle-legacy confirms a retained resolution under its original comment.
@@ -211,9 +212,14 @@ project() {
       | if ($previous.issue_id // null) != null
         then all(["key","issue_id","owner_id","team_id","project_id","workspace_id"][]; $previous[.] == $expected[.])
         else true end' <<<"$previous"$'\n'"$expected" >/dev/null || { refuse destination-binding-conflict; return 1; }
-    issue=$(read_by_id issue "$key" "$ISSUE_ASK_FIELDS $ISSUE_BLOCKS_FIELDS $ISSUE_ASK_ATTACHMENTS") || return 1
+    issue=$(read_by_id issue "$key" "$ISSUE_ASK_FIELDS $ISSUE_BLOCKS_FIELDS $ISSUE_ASK_ATTACHMENTS") ||
+        { refuse issue-read-unavailable; return 1; }
     if [[ "$issue" == null ]]; then
         if jq -e '.issue_id != null' <<<"$previous" >/dev/null; then refuse bound-issue-missing; return 1; fi
+        if [[ "$action" == recover ]]; then
+            printf 'null\n'
+            return 0
+        fi
         fresh=true
     else
         binding_matches "$expected" "$issue" || return 1
@@ -499,7 +505,7 @@ restore() {
 action="${1:-help}"
 case "$action" in
     help|--help|-h) usage; exit 0 ;;
-    reserve|project|events|close|restore|settle-legacy) ;;
+    reserve|project|recover|events|close|restore|settle-legacy) ;;
     *) usage >&2; exit 1 ;;
 esac
 if [[ "$#" != 1 ]]; then usage >&2; exit 1; fi
@@ -528,4 +534,7 @@ if [[ -z "${LINEAR_OWNER_ASK_TEAM:-}" || -z "${LINEAR_OWNER_ASK_PROJECT:-}" || -
     refuse destination-unconfigured
     exit 1
 fi
-"$action"
+case "$action" in
+    recover) project ;;
+    *) "$action" ;;
+esac

@@ -1656,11 +1656,15 @@ owner_projection_failure() { # ASK ISSUE STEP [KEY [BINDING_JSON]]
 }
 
 owner_project() { # ASK_JSON
-  local ask="$1" id request key binding issue current
+  local ask="$1" id request key binding issue current action=project
   id="$(jq -er '.id' <<<"$ask")" || return 1
   issue="$(jq -r '.issue // ""' <<<"$ask")" || return 1
   key="$(jq -r '.projection.key // ""' <<<"$ask")" || return 1
   current="$(jq -c '.projection.binding' <<<"$ask")" || return 1
+  if [ "$current" = null ] && jq -e '.presentation == null' <<<"$ask" >/dev/null; then
+    [ -n "$key" ] || return 0
+    action=recover
+  fi
   request="$(jq -c '{id, origin}' <<<"$ask")" || return 1
   if [ -z "$key" ]; then
     if ! key="$(owner_adapter reserve "$request" | jq -er '.key | strings | select(length > 0)')"; then
@@ -1675,11 +1679,14 @@ owner_project() { # ASK_JSON
       text, recommend, deadline, reserved, url: .presentation.thread, binding: .projection.binding}
     | if .reserved then del(.recommend) else . end
     | with_entries(select(.value != null))' <<<"$ask")" || return 1
-  if ! binding="$(owner_adapter project "$request")" ||
-     ! jq -e --arg key "$key" '.key == $key and .issue_id == $key and (.url | type == "string")' <<<"$binding" >/dev/null; then
+  if ! binding="$(owner_adapter "$action" "$request")" ||
+     ! jq -e --arg action "$action" --arg key "$key" '
+       (. == null and $action == "recover") or
+       (.key == $key and .issue_id == $key and (.url | type == "string"))' <<<"$binding" >/dev/null; then
     owner_projection_failure "$id" "$issue" publish "$key" "$current"
     return 1
   fi
+  [ "$binding" != null ] || return 0
   # A repaired relation does not undo the terminal close receipt.
   binding="$(jq -cs '
     .[0] as $previous | .[1]
@@ -1926,7 +1933,7 @@ owner_answers() {
           else . end
       else . end' "$WORK_DIR/owner-asks" >"$WORK_DIR/project-asks" || { owner_pass_failure asks-format; return 0; }
   while IFS= read -r ask; do
-    if jq -e '.presentation != null and .projection.binding == null and
+    if jq -e '.projection.binding == null and (.presentation != null or .projection.key != null) and
       (.resolved != true or .projection.key != null or .projection_requested == true)' <<<"$ask" >/dev/null; then
       owner_project "$ask" || :
       [ "$OWNER_TRACKER_QUOTA" -eq 0 ] || return 0
