@@ -2990,6 +2990,23 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         relay("listen", "--once", expected=1)
         successor_post, = [message for message in control("state")["messages"][channel] if replacement_text in message["text"]]
         self.assertEqual(successor_post.get("thread_ts"), initial["ts"])
+
+        retained = self.mail(origin, "ask", "Choose a setting after upgrade?", "--to", "owner",
+                             "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", successor)
+        presenter = "jarvis-" + owner_asks.digest([origin_asks()[retained]["origin"], retained, str(self.home)])
+        self.command([LANE_MAIL, "present", "--item", "overseer", "--id", retained,
+                      "--presenter", presenter, "--reserved"], origin).check_returncode()
+        retained_ask = origin_asks()[retained]
+        self.assertTrue(retained_ask["presentation"]["reserved"])
+        self.assertFalse(retained_ask.get("reserved"))
+        home_mail = self.box(self.home, "to-overseer")
+        result, waiting = present(retained)
+        self.assertEqual((result.returncode, waiting["kind"]), (1, "unavailable"), result.stderr)
+        self.assertTrue(origin_asks()[retained].get("reserved"), "retry must reserve a retained claim before waiting")
+        self.assertFalse(any(row["kind"] == "resolution" and row["re"] == successor
+                             for row in self.box(origin, "to-lane")))
+        self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
+
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", successor], origin).check_returncode()
         result, closed = self.run_cli("deliver")
         self.assertEqual(result.returncode, 0, result.stderr)

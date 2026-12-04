@@ -1686,7 +1686,12 @@ owner_project() { # ASK_JSON
     owner_projection_failure "$id" "$issue" publish "$key" "$current"
     return 1
   fi
-  [ "$binding" != null ] || return 0
+  if [ "$binding" = null ]; then
+    if jq -e '.projection.cause != null' <<<"$ask" >/dev/null; then
+      owner_projection_receipt "$id" "$key" null "" >/dev/null || return 1
+    fi
+    return 0
+  fi
   # A repaired relation does not undo the terminal close receipt.
   binding="$(jq -cs '
     .[0] as $previous | .[1]

@@ -58,9 +58,14 @@ elif verb == "events":
     ]}))
 elif verb in ("project", "recover"):
     path = root / ("projection-" + request["key"])
-    if verb == "recover" and not path.exists():
-        print("null")
-        sys.exit(0)
+    if verb == "recover":
+        unread = root / "recovery-unread"
+        if unread.exists() and unread.read_text() == request["key"]:
+            print("linear-owner-ask: cause=issue-read-unavailable", file=sys.stderr)
+            sys.exit(1)
+        if not path.exists():
+            print("null")
+            sys.exit(0)
     if verb == "project":
         path.write_text(json.dumps(request))
     if (root / "project-lost").exists():
@@ -230,19 +235,29 @@ def projection_recovery(fixture):
     existing, existing_key = keys["existing"]
     missing, missing_key = keys["missing"]
     (fixture.scratch / ("projection-" + existing_key)).touch()
+    fixture.call("resolve", "--id", existing)
     fixture.event(existing, "comment", "recovered-reply")
-    result = fixture.pass_()
+    unread = fixture.scratch / "recovery-unread"
+    unread.write_text(missing_key)
+    fixture.pass_("unread")
     recovered = fixture.row(existing)["projection"]["binding"]
-    assert recovered is not None and recovered["issue_id"] == existing_key, recovered
-    assert fixture.row(missing)["projection"] == {"key": missing_key, "binding": None}
+    assert recovered is not None and recovered["issue_id"] == existing_key and recovered["completed"], recovered
+    closure = json.loads((fixture.scratch / ("closed-" + existing_key)).read_text())
+    assert (closure["id"], closure["key"], closure["binding"]["issue_id"]) == (existing, existing_key, existing_key)
+    assert fixture.row(missing)["projection"]["cause"] == "issue-read-unavailable"
+    unread.unlink()
+    result = fixture.pass_()
+    missing_projection = fixture.row(missing)["projection"]
+    assert missing_projection == {"key": missing_key, "binding": None, "cause": None}, missing_projection
     assert not (fixture.scratch / ("projection-" + missing_key)).exists()
     effects = [json.loads(line) for line in result.stdout.splitlines()[:-1]]
     assert not any(effect.get("ask") == missing for effect in effects), effects
-    assert any(row.get("delivery_id") == "linear:recovered-reply" and row.get("re") == existing
-               for row in fixture.read())
+    late_reply, = [row for row in fixture.read() if row.get("delivery_id") == "linear:recovered-reply"]
+    assert late_reply["late"] and late_reply["re"] == existing, late_reply
     calls = fixture.tracker_calls()
-    assert calls.count("owner-ask recover") == 2 and "owner-ask reserve" not in calls and "owner-ask project" not in calls, calls
-    print("existing projection recovered, missing issue left absent")
+    assert calls.count("owner-ask recover") == 3 and "owner-ask reserve" not in calls and "owner-ask project" not in calls, calls
+    assert calls.count("owner-ask close") == 1, calls
+    print("existing projection recovered and closed, confirmed absence cleared the unread cause")
 
 
 def record(fixture):
