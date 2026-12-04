@@ -2041,13 +2041,16 @@ pub enum CallerHost {
 }
 
 /// When selectors compete, the named tmux pane must serve the caller.
-/// Managed first-start rows can use their launch address without a socket.
+/// With no tmux pane selector, managed first-start rows can use their
+/// launch address without a socket.
 pub fn caller_host() -> Result<Option<CallerHost>> {
     let managed = caller_var(host::HERDR_TERMINAL_VAR);
     let herdr_present = managed.is_some()
         || std::env::var_os("HC_TERMINAL_ID").is_some()
         || std::env::var_os("HC_TERMINAL_SOCKET").is_some();
-    let tmux_unreadable = if let Some(pane) = caller_var("TMUX_PANE") {
+    let tmux_pane = caller_var("TMUX_PANE");
+    let tmux_selected = tmux_pane.is_some();
+    let tmux_unreadable = if let Some(pane) = tmux_pane {
         match tmux_caller(pane, herdr_present) {
             Ok(Some(caller)) => return Ok(Some(caller)),
             Err(error) if !herdr_present => return Err(error),
@@ -2070,7 +2073,7 @@ pub fn caller_host() -> Result<Option<CallerHost>> {
             Ok(None) | Err(_) => Err(error),
         };
     }
-    if let Some(row_address) = managed {
+    if !tmux_selected && let Some(row_address) = managed {
         // Confinement intentionally removes the socket selector. This
         // address is for rows only; registration still needs a live proof.
         return Ok(Some(CallerHost::ManagedHerdr {

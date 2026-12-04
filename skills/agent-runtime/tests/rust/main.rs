@@ -2592,13 +2592,8 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
             "{unavailable}"
         );
         assert_eq!(
-            refusal_field(&unavailable, "operation").as_deref(),
-            Some("hc connect"),
-            "{unavailable}"
-        );
-        assert_eq!(
-            refusal_field(&unavailable, "detail").as_deref(),
-            Some("fixture original core unavailable"),
+            unavailable["refusal"]["fields"],
+            serde_json::json!([["cause", "external-failed"]]),
             "{unavailable}"
         );
         assert_eq!(std::fs::read(&confined_record).unwrap(), pending);

@@ -3356,7 +3356,7 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     std::fs::write(
         &nested_hook,
         format!(
-            "#!/bin/sh\npayload=$(cat)\nprintf '%s' \"$payload\" | bash '{}' \"$@\" || exit\nPATH='{}':\"$PATH\" '{}' register --fleet > '{}' || exit\nunset HC_TERMINAL_ID HC_TERMINAL_SOCKET\nprintf '%s' \"$payload\" | PATH='{}':\"$PATH\" TMUX_FAIL_VERB=display-message TMUX_REAL='{}' bash '{}' \"$@\" > '{}' 2>&1\n",
+            "#!/bin/sh\npayload=$(cat)\nprintf '%s' \"$payload\" | bash '{}' \"$@\" || exit\nPATH='{}':\"$PATH\" '{}' register --fleet > '{}' || exit\nunset HC_TERMINAL_ID HC_TERMINAL_SOCKET\nprintf '%s' \"$payload\" | PATH='{}':\"$PATH\" TMUX_FAIL_VERB=display-message TMUX_REAL='{}' bash '{}' \"$@\" > '{}' 2>&1\nprintf '%s' \"$payload\" | TMUX_PANE=%2147483647 bash '{}' \"$@\" >/dev/null 2>&1 || printf 'departed-pane hook failed\\n'\n",
             hook.display(),
             runner.tools.as_ref().unwrap().display(),
             binary().display(),
@@ -3365,6 +3365,7 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
             which_tmux(),
             hook.display(),
             unreadable.display(),
+            hook.display(),
         ),
     )
     .unwrap();
@@ -3414,7 +3415,7 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     .unwrap();
     assert!(
         !outer_rows.exists(),
-        "the unreadable pane wrote the outer Herdr row"
+        "an unreadable or departed pane wrote the outer Herdr row"
     );
     let notice = std::fs::read_to_string(&unreadable).unwrap();
     assert!(notice.contains("rows-unwritten"), "{notice}");
