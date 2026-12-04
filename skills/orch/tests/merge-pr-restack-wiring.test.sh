@@ -3,7 +3,7 @@
 # worktree. The restack and submit callers must bind proof to the pushed
 # head, record a second run after a push-time rewrite without publishing
 # twice, and refuse a merge or submit when proof is missing.
-# Inputs: skills/change-scope/references/, skills/change-scope/scripts/.
+# Inputs: skills/change-scope/references/, skills/change-scope/scripts/, skills/worktree/scripts/.
 # orch-runtime validate entry runs change-scope's harness-only, whose
 # library and references the runtime never names.
 set -euo pipefail
@@ -87,10 +87,11 @@ live() {
   line="${line//\[MAIN_REPO_ROOT\]\/.agents\/skills\/orch\/scripts\//$REPO_ROOT/skills/orch/scripts/}"
   line="${line//\[WT_PATH\]/$3}"
   line="${line//\[BASE_BRANCH\]/$4}"
+  line="${line//\[RESTACK_BASE\]/${RESTACK_BASE_PIN:--}}"
   line="${line//\[RUN_DIR\]/$5}"
   line="${line//\[PUSH_REPLY\]/$5}"
   line="${line//\[ISSUE\]/KEN-1}"
-  [[ "$2" != "$RANGE" ]] || line="$line --poll 1"
+  [[ "$2" != "$RANGE" && "$2" != *'--validate-mode ci'* ]] || line="$line --poll 1"
   (cd "$3" && env -u DEV_VALIDATE_CMD -u DEV_VALIDATE_RANGE_CMD -u DEV_VALIDATE_BASE \
     -u DEV_VALIDATE_CLASS -u DEV_VALIDATE_DOCS_ONLY -u DEV_VALIDATE_PATHS -u WORKTREE_DEFAULT_BRANCH \
     -u ORCH_STATE_DIR -u ORCH_PR_ORDER "${INSTALL[@]}" WORKTREE_CLI="$NETWORK_PUSH" "$BASH" -c "set -u; $line")
@@ -115,6 +116,8 @@ op_live() {
   request="${request//\[WT_PATH\]/$3}"
   request="${request//\[ISSUE\]/KEN-1}"
   request="${request//\[RUN_DIR\]/$4}"
+  request="${request//\[RESTACK_HEAD\]/${RESTACK_HEAD_PIN:--}}"
+  request="${request//\[RESTACK_BASE\]/${RESTACK_BASE_PIN:--}}"
   mkdir -p "$3/tmp"
   printf '%s\n' "$request" > "$3/tmp/$2-KEN-1.json"
   live "$1" "orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/$2-[ISSUE].json" "$3" - "$4"
@@ -136,10 +139,19 @@ set -euo pipefail
 wt="$2"
 shift 2
 receipt=
+candidate=
 while [[ $# -gt 0 ]]; do
-  [[ "$1" == --record-attempt && $# -ge 2 && -z "$receipt" ]] || exit 2
-  receipt="$2"
-  shift 2
+  case "$1" in
+    --record-attempt) [[ $# -ge 2 && -z "$receipt" ]] || exit 2; receipt="$2"; shift 2 ;;
+    --set-upstream) shift ;;
+    --publish-candidate)
+      [[ $# -ge 3 && -z "$candidate" ]] || exit 2
+      [[ "$2" == "$(git -C "$wt" rev-parse HEAD)" && "$3" == "$(git -C "$wt" rev-parse origin/main)" ]] || exit 2
+      candidate="$2"
+      shift 3
+      ;;
+    *) exit 2 ;;
+  esac
 done
 [[ -n "$receipt" ]]
 if [[ "${NETWORK_PUSH_REWRITE:-}" == 1 ]]; then
@@ -160,7 +172,7 @@ head="$(git -C "$wt" rev-parse HEAD)"
 ref="$(git -C "$wt" symbolic-ref HEAD)"
 jq -cn --arg head "$head" --arg ref "$ref" --arg origin "$origin" --argjson publisher "$$" \
   '{version:1,phase:"sending",publisher:$publisher,repositories:[$origin],observations:[],ref:$ref,head:$head,lease:null,before:""}' > "$receipt"
-git -C "$wt" push -q "$origin" "$head:$ref"
+git -C "$wt" push -q "$origin" "${candidate:-$head}:$ref"
 SH
 chmod +x "$NETWORK_PUSH"
 
@@ -282,6 +294,8 @@ case "$2" in
 esac
 SH
 chmod +x "$TMP_ROOT/ci-bin/gh"
+CONFLICT_WT="$TMP_ROOT/conflict-restack"
+cp -R "$CI_WT" "$CONFLICT_WT"
 CI_COMMAND='orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base origin/[BASE_BRANCH] --restack'
 CI_RESOLVED="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$RESOLVE" "$CI_WT" main -)" || fixture_failed ci-resolve
 assert_eq "$CI_RESOLVED" validate-mode=ci 'a covered restack resolves to pending CI'
@@ -291,6 +305,132 @@ CI_RECORD="$(live "$RESTACK_DOC" "$RECORD" "$CI_WT" main "$CI_DIR")" || fixture_
 CI_HEAD="$(git -C "$CI_WT" rev-parse HEAD)"
 assert_contains "$CI_RECORD" 'validate-mode=ci selection=unreported verdict=pending' 'restack records pending proof, not a local pass'
 assert_contains "$CI_RECORD" "head=$CI_HEAD" 'restack CI record binds the restacked head'
+
+echo '=== conflict validation gates the shipped publication request ==='
+CI_BASE="$(git -C "$CONFLICT_WT" rev-parse origin/main)"
+"$RUNTIME" --state-dir "$CONFLICT_WT/tmp" state init --item KEN-1 --worktree "$CONFLICT_WT" >/dev/null || fixture_failed conflict-state
+printf 'conflict\n' > "$CONFLICT_WT/tmp/restack-conflict-KEN-1"
+cat >> "$CONFLICT_WT/kendex.settings.toml" <<'TOML'
+DEV_VALIDATE_SELECTION_CMD = 'if test "$DEV_VALIDATE_SCOPED" = true; then echo "validate: lanes=worker selection=subset"; test -f tmp/worker-clean; else echo selection=subset; fi'
+TOML
+# Bind the arguments from the conflict command and request in the workflow.
+# The needle omits the last flag so the row still executes if that flag drops.
+CONFLICT_COMMAND='orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack'
+for worker in before-red red green; do
+  if [[ "$worker" == red ]]; then
+    rm -- "$CONFLICT_WT/tmp/worker-clean"
+  else
+    touch "$CONFLICT_WT/tmp/worker-clean"
+  fi
+  run_rc=0
+  CONFLICT_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$CONFLICT_WT" main -)" || run_rc=$?
+  CONFLICT_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$CONFLICT_OUT")"
+  # Force the completed runs into the same second and give the earlier pass
+  # the greater directory name. The next fresh pass still has its real start.
+  if [[ "$worker" != green ]]; then
+    tie_name=dev-validate-tied-z-pass
+    [[ "$worker" != red ]] || tie_name=dev-validate-tied-a-red
+    awk '/^start=/ {print "start=1"; n++; next} {print} END {if (n != 1) exit 1}' \
+      "$CONFLICT_DIR/start" > "$CONFLICT_DIR/start.tied"
+    mv -- "$CONFLICT_DIR/start.tied" "$CONFLICT_DIR/start"
+    mv -- "$CONFLICT_DIR" "$CONFLICT_WT/tmp/$tie_name"
+    CONFLICT_DIR="$CONFLICT_WT/tmp/$tie_name"
+  fi
+  CONFLICT_RECORD="$(live "$RESTACK_DOC" "$RECORD" "$CONFLICT_WT" main "$CONFLICT_DIR")" || fixture_failed conflict-record
+  if [[ "$worker" == before-red ]]; then
+    assert_eq "$run_rc" 0 'the candidate has an earlier passing worker run'
+    assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=pending' 'the earlier run leaves CI pending'
+    continue
+  fi
+  ordinary="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CONFLICT_WT" main -)" || fixture_failed conflict-ordinary
+  ordinary_dir="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$ordinary")"
+  ordinary_record="$(live "$RESTACK_DOC" "$RECORD" "$CONFLICT_WT" main "$ordinary_dir")" || fixture_failed conflict-ordinary-record
+  assert_contains "$ordinary_record" 'verdict=pending' 'ordinary pending CI can follow the conflict run'
+  if [[ "$worker" == green ]]; then
+    wrong_rc=0
+    wrong_push="$(RESTACK_HEAD_PIN="$CI_HEAD" RESTACK_BASE_PIN="$CI_HEAD" op_live "$RESTACK_DOC" restack-conflict-push "$CONFLICT_WT" "$CONFLICT_DIR")" || wrong_rc=$?
+    assert_eq "$wrong_rc $(jq -r '.refusal.key' <<<"$wrong_push")" \
+      '1 restack-conflict-validation' 'the passing run cannot authorize a different candidate base'
+  fi
+  pinned_rc=0
+  PINNED_OUT="$(RESTACK_HEAD_PIN="$CI_HEAD" RESTACK_BASE_PIN="$CI_BASE" op_live "$RESTACK_DOC" restack-conflict-push "$CONFLICT_WT" "$CONFLICT_DIR")" || pinned_rc=$?
+  if [[ "$worker" == red ]]; then
+    assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=FAILING' 'the worker fails in the same recorded second as the earlier pass'
+    ordinary_rc=0
+    ordinary_push="$(op_live "$RESTACK_DOC" restack-push "$CONFLICT_WT" -)" || ordinary_rc=$?
+    assert_eq "$run_rc $pinned_rc $ordinary_rc $(jq -r '.refusal.key' <<<"$PINNED_OUT") $(jq -r '.refusal.key' <<<"$ordinary_push")" \
+      '1 1 1 restack-conflict-validation restack-conflict-validation' 'the failed worker run blocks both candidate publication and ordinary resubmission'
+    # review-cycle.md's ordinary handoff uses a checkpoint with no round.
+    checkpoint_rc=0
+    checkpoint_push="$(jq -cn --arg worktree "$CONFLICT_WT" \
+      '{op:"record-push",mode:"checkpoint",worktree:$worktree,args:["--set-upstream"]}')" || fixture_failed conflict-checkpoint-request
+    checkpoint_out="$(cd "$CONFLICT_WT" && WORKTREE_CLI="$NETWORK_PUSH" "$RUNTIME" \
+      op --item KEN-1 --request-json "$checkpoint_push")" || checkpoint_rc=$?
+    assert_eq "$checkpoint_rc $(jq -r '.refusal.key' <<<"$checkpoint_out")" \
+      '1 restack-conflict-validation' 'the ordinary handoff checkpoint also blocks the failed worker run'
+    assert_eq "$([[ -e "$CONFLICT_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'the refused requests never reach transport'
+  else
+    assert_eq "$run_rc $pinned_rc" '0 0' 'the worker pass permits candidate publication'
+    assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=pending' 'worker execution leaves required CI pending'
+    assert_eq "$(git -C "$CONFLICT_WT/tmp/fixture-origin.git" rev-parse refs/heads/ken-1)" "$CI_HEAD" 'the remote receives the checked head'
+    assert_eq "$(state_read "$CONFLICT_WT" /stages '.result.value | map({run_dir, scoped: .proof.scoped})')" \
+      "[{\"run_dir\":\"$CONFLICT_DIR\",\"scoped\":true}]" 'the restack stage records the scoped run over the ordinary CI run'
+  fi
+done
+
+echo '=== guarded restack reports the exact base across a conflict and retry ==='
+assert_contains "$(command_at "$RESTACK_DOC" 'worktree create [ISSUE] --restack')" \
+  '--report-disposition' 'the workflow requests the base on create'
+assert_contains "$(command_at "$RESTACK_DOC" 'worktree restack continue')" \
+  '--report-disposition' 'the workflow requests the base on continue'
+BASE_MAIN="$TMP_ROOT/base-main"
+BASE_WT="$TMP_ROOT/base-wt"
+BASE_ORIGIN="$TMP_ROOT/base-origin"
+WORKTREE="$REPO_ROOT/skills/worktree/scripts/worktree"
+git init -q --bare "$BASE_ORIGIN"
+git -C "$BASE_ORIGIN" config gc.auto 0
+git -C "$BASE_ORIGIN" config maintenance.auto false
+git init -q -b main "$BASE_MAIN"
+git -C "$BASE_MAIN" config gc.auto 0
+git -C "$BASE_MAIN" config maintenance.auto false
+git -C "$BASE_MAIN" config commit.gpgsign false
+git -C "$BASE_MAIN" config user.name t
+git -C "$BASE_MAIN" config user.email t@example.com
+git -C "$BASE_MAIN" commit -q --allow-empty -m base
+git -C "$BASE_MAIN" branch develop
+git -C "$BASE_MAIN" remote add origin "$BASE_ORIGIN"
+git -C "$BASE_MAIN" push -q origin main develop
+git -C "$BASE_MAIN" remote set-head origin main
+git -C "$BASE_MAIN" worktree add -qb ken-1 "$BASE_WT"
+printf 'worker\n' > "$BASE_WT/conflict.rs"
+git -C "$BASE_WT" add conflict.rs
+git -C "$BASE_WT" commit -qm worker
+git -C "$BASE_MAIN" checkout -q develop
+printf 'upstream\n' > "$BASE_MAIN/conflict.rs"
+git -C "$BASE_MAIN" add conflict.rs
+git -C "$BASE_MAIN" commit -qm upstream
+git -C "$BASE_MAIN" push -q origin develop
+git -C "$BASE_MAIN" checkout -q main
+base_rc=0
+(cd "$BASE_MAIN" && WORKTREE_DEFAULT_BRANCH=develop "$WORKTREE" create KEN-1 --restack --report-disposition) \
+  >"$TMP_ROOT/base-pause.out" 2>"$TMP_ROOT/base-pause.err" || base_rc=$?
+assert_eq "$base_rc $(git -C "$BASE_WT" diff --name-only --diff-filter=U)" '1 conflict.rs' 'the restack pauses on develop although origin/HEAD names main'
+printf 'resolved\n' > "$BASE_WT/conflict.rs"
+git -C "$BASE_WT" add conflict.rs
+(cd "$BASE_MAIN" && "$WORKTREE" restack continue "$BASE_WT" --report-disposition) \
+  >"$TMP_ROOT/base-continue.out" 2>"$TMP_ROOT/base-continue.err" || fixture_failed base-continue
+assert_eq "$(sed -n 's/^restack-base: //p' "$TMP_ROOT/base-continue.err")" \
+  "$(git -C "$BASE_MAIN" rev-parse develop)" 'continue reports the original pinned default commit'
+git -C "$BASE_MAIN" checkout -q develop
+git -C "$BASE_MAIN" commit -q --allow-empty -m advanced
+git -C "$BASE_MAIN" push -q origin develop
+git -C "$BASE_MAIN" checkout -q main
+(cd "$BASE_MAIN" && WORKTREE_DEFAULT_BRANCH=develop "$WORKTREE" create KEN-1 --restack --report-disposition) \
+  >"$TMP_ROOT/base-retry.out" 2>"$TMP_ROOT/base-retry.err" || fixture_failed base-retry
+assert_eq "$(sed -n 's/^restack-base: //p' "$TMP_ROOT/base-retry.err")" \
+  "$(git -C "$BASE_MAIN" rev-parse develop)" 'a clean retry reports the advanced base commit'
+assert_eq "$(cat "$TMP_ROOT/base-retry.out")" "$BASE_WT" 'the clean create still returns the worktree path on stdout'
+
 # A docs-only branch resolves docs at the restack's base, and the document's
 # range start runs it as docs to a pass: no CI read, so no gh stands in.
 DOCS_WT="$(make_worktree docs-restack)" || fixture_failed docs-worktree

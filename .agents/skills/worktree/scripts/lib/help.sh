@@ -191,7 +191,8 @@ EOF
 print_restack_help() {
   worktree_message help restack
   cat <<'EOF'
-Usage: worktree restack continue|skip|abort [ID|/path]
+Usage: worktree restack continue [ID|/path] [--report-disposition]
+       worktree restack skip|abort [ID|/path]
 
 Control a tool-created paused restack (started by create --restack, with or
 without --replay).
@@ -204,6 +205,9 @@ Actions:
   abort      Abort that paused restack, restore the recorded original head,
              and clear the pending authorization; with the paused restack
              already gone, clear the record it left behind
+
+With --report-disposition, a completed continue prints
+'restack-base: <commit>' on stderr with the recorded target base.
 
 Guarded-restack contract: while a restack is paused, the actions accept only a
 registered worktree whose worktree-local restack authorization, tool-created
@@ -376,6 +380,9 @@ Options:
                   compared with the index, because assume-unchanged can
                   hide edits from status. A no-checkout claim first follows
                   its separate materialization contract, then this admission.
+  --report-disposition
+                  With --restack, print 'restack-base: <commit>' on stderr
+                  when the branch contains the base used by the restack.
   --replay        With --reuse/--restack: run the same restack as an ordered
                   cherry-pick replay with no rebase porcelain, for execution
                   policies that reject 'git rebase'

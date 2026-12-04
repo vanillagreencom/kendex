@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::ValidateSettings;
 use crate::state::{Exception, Stage, StageKind, StageOutcome, ValidateMode};
+use crate::validate::files::is_ci_only;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -260,15 +261,13 @@ fn excused(s: &Stage, runs: &[&Stage]) -> bool {
     runs.iter().any(|run| std::ptr::eq(*run, s))
 }
 
-/// Whether the stage is the tree's own local evidence that did not pass: a
-/// validate row at `tree` that ran its own command (not a reuse, and not a
-/// `ci` row, which ran nothing locally) and is red, lost, stopped or still
-/// open, and not an excused failure.
+/// A failed or unfinished local command, including a scoped CI run,
+/// provides contrary evidence for the tree.
 fn unpassed_at(tree: &str, s: &Stage, excused_rounds: &[&Stage]) -> bool {
     s.kind == StageKind::Validate
         && s.proof
             .as_ref()
-            .is_some_and(|p| p.tree == tree && p.mode != ValidateMode::Ci && p.reused.is_none())
+            .is_some_and(|p| p.tree == tree && !is_ci_only(p.mode, p.scoped) && p.reused.is_none())
         && (s.end.is_none() || s.outcome != Some(StageOutcome::Pass))
         && !excused(s, excused_rounds)
 }
@@ -279,7 +278,11 @@ fn unpassed_at(tree: &str, s: &Stage, excused_rounds: &[&Stage]) -> bool {
 fn voided(stages: &[Stage], tree: &str, pass: &ProofRow, excused_rounds: &[&Stage]) -> bool {
     stages
         .iter()
-        .any(|s| unpassed_at(tree, s, excused_rounds) && s.start >= pass.start)
+        .any(|s| unpassed_at(tree, s, excused_rounds) && starts_at_or_after(s.start, pass.start))
+}
+
+pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
+    start >= pass_start
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an

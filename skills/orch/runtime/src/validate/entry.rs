@@ -22,7 +22,7 @@ const VALIDATE: &str = "validate";
 
 A run has no time limit: its executor ends it as stalled only after the start's quiet-secs with no output, no new process and no CPU work, and a wait then prints validate=FAILING cause=stalled step=STEP last-line=LINE. Poll defaults to 30 seconds; a detached start or a --wait call defaults to a 540-second budget, so one call fits under a harness's foreground call limit. --foreground (also --attached) keeps execution inside the caller's process tree and waits for the run's end; it takes no --budget.
 
-An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request without scoped execution.
+An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict after a conflict pause to run scoped worker checks when CI admits the change and the selector has a readable classification. Otherwise run the configured local validation command.
 
 A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. A declared selector can supply the admission preview. Required CI runs the suites.
 
@@ -71,6 +71,8 @@ pub struct Args {
     pub reproduce: bool,
     #[arg(long)]
     pub restack: bool,
+    #[arg(long, requires = "restack")]
+    pub restack_conflict: bool,
     #[arg(long, hide = true)]
     pub restack_check: bool,
     #[arg(long)]
@@ -121,6 +123,7 @@ fn request(base: Option<String>) -> StartRequest {
         foreground: false,
         reproduce: false,
         restack: false,
+        restack_conflict: false,
     }
 }
 
@@ -445,6 +448,7 @@ fn entry(
     req.foreground = args.foreground;
     req.reproduce = args.reproduce;
     req.restack = args.restack;
+    req.restack_conflict = args.restack_conflict;
     req.caller = if args.restack { "restack" } else { "dev" }.into();
     if let Some(id) = &args.run_id {
         req.run_dir = Some(super::run_dir_of(&worktree, id).display().to_string());

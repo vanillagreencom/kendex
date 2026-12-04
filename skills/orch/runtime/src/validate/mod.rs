@@ -71,6 +71,7 @@ pub struct StartRequest {
     pub foreground: bool,
     pub reproduce: bool,
     pub restack: bool,
+    pub restack_conflict: bool,
 }
 
 /// The start's reply: the fields of the `state=started` line, the
@@ -995,6 +996,7 @@ fn ci_admission(
 /// the run directory takes, and whether a command runs at all.
 struct Resolved {
     proof: Proof,
+    conflict_base: Option<String>,
     class_log: String,
     paths: Vec<String>,
     /// The sentinel and log a run that runs nothing records at once.
@@ -1030,6 +1032,7 @@ struct Settled {
     ci_event: String,
     cause: Option<String>,
     base_sha: String,
+    conflict_base: Option<String>,
     class: Classified,
     class_base: String,
     scoped: bool,
@@ -1100,13 +1103,14 @@ fn settle(
         };
         base_sha = sha.trim().to_owned();
     }
+    let conflict_base = req.restack_conflict.then(|| base_sha.clone());
     let round_class_base = if requested == ValidateMode::Full {
         String::new()
     } else {
         base_sha.clone()
     };
     let class_base_of = |m: ValidateMode| {
-        if m == ValidateMode::Range {
+        if m == ValidateMode::Range || req.restack_conflict {
             round_class_base.clone()
         } else {
             String::new()
@@ -1122,13 +1126,24 @@ fn settle(
             log,
         )
     };
-    let branch_docs = read("", &mut log)?;
-    let mut class = read(&class_base, &mut log)?;
+    // The old remote HEAD may disagree with the base the guarded restack
+    // fetched. Use the pinned comparison for every conflict classification.
+    let branch_base = if req.restack_conflict {
+        round_class_base.as_str()
+    } else {
+        ""
+    };
+    let branch_docs = read(branch_base, &mut log)?;
+    let mut class = if req.restack_conflict {
+        branch_docs.clone()
+    } else {
+        read(&class_base, &mut log)?
+    };
     let docs_mode = !req.reproduce
         && branch_docs.docs_only
         && branch_docs.fallback.is_none()
         && (settings.validate.selection_cmd.is_some() || text_cmd(&settings.validate).is_some());
-    if docs_mode {
+    if docs_mode && !req.restack_conflict {
         class = read("", &mut log)?;
         class_base.clear();
         base_sha.clear();
@@ -1142,11 +1157,20 @@ fn settle(
     // covers the change, whatever the publication order, so a worker runs
     // locally only what required CI does not; a fallback names its cause.
     if !docs_mode && !req.reproduce {
-        let branch = read("", &mut log)?;
+        let branch = if req.restack_conflict {
+            branch_docs
+        } else {
+            read("", &mut log)?
+        };
         if requested != ValidateMode::Full {
             mode = ValidateMode::Range;
         }
         match ci_admission(settings, worktree, &branch, &mut log)? {
+            CiAdmission::Admitted { .. }
+                if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
+            {
+                ci_fallback = Some("selection-undeclared".to_owned());
+            }
             CiAdmission::Admitted { event } => {
                 ci_event = event;
                 if req.restack || settings.validate.selection_cmd.is_none() {
@@ -1179,7 +1203,7 @@ fn settle(
             }
             CiAdmission::Fallback(cause) => ci_fallback = Some(cause),
         }
-        if mode != ValidateMode::Ci {
+        if mode != ValidateMode::Ci && !req.restack_conflict {
             class = read(&class_base, &mut log)?;
         }
     }
@@ -1196,7 +1220,6 @@ fn settle(
     }
     if docs_mode {
         mode = ValidateMode::Docs;
-        base_sha.clear();
     }
     let mut cmd = match mode {
         ValidateMode::Full => settings
@@ -1210,7 +1233,11 @@ fn settle(
         ValidateMode::Ci => String::new(),
         ValidateMode::Docs => text_cmd(&settings.validate).unwrap_or_default(),
     };
-    let mut scoped = false;
+    // A conflict resolution may edit code after the worker last checked it.
+    // Keep the admitted CI event and execute the selector's worker checks.
+    let mut scoped = mode == ValidateMode::Ci
+        && req.restack_conflict
+        && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
     // where CI cannot see the head yet.
     if !docs_mode
@@ -1283,7 +1310,7 @@ fn settle(
                 worktree,
                 &class,
                 &paths_file,
-                "",
+                &base_sha,
                 ValidateMode::Docs,
                 ci_env("", ""),
                 &mut log,
@@ -1291,8 +1318,6 @@ fn settle(
         } else {
             Preview::default()
         };
-        class_base.clear();
-        base_sha.clear();
         ci_fallback = None;
     }
     Ok(Settled {
@@ -1301,6 +1326,7 @@ fn settle(
         ci_event,
         cause,
         base_sha,
+        conflict_base,
         class,
         class_base,
         scoped,
@@ -1326,6 +1352,7 @@ fn resolve(
         ci_event,
         cause,
         base_sha,
+        conflict_base,
         class,
         class_base,
         scoped,
@@ -1345,21 +1372,26 @@ fn resolve(
     // A start reuses the item's earlier pass over this tree; a ci start, a
     // fresh run, a reproduction and a change left unclassified run anew.
     let mut reused = None;
-    if mode != ValidateMode::Ci && !req.fresh && !req.reproduce && class.fallback.is_none() {
+    if mode != ValidateMode::Ci
+        && !req.fresh
+        && !req.reproduce
+        && !req.restack_conflict
+        && class.fallback.is_none()
+    {
         let declaration = crate::ops::proof::Declaration::of(&settings.validate);
         reused = crate::ops::validate::reuse(stages, &class.tree, &base_sha, &declaration)
             .map(|run_dir| Reused::PassRun { run_dir });
     }
     let at = env.iso();
-    let ran_nothing = match (&reused, mode) {
-        (None, ValidateMode::Ci) => Some(RanNothing {
+    let ran_nothing = match &reused {
+        None if mode == ValidateMode::Ci && !scoped => Some(RanNothing {
             log: format!(
                 "runner=none class={} ci-event={ci_event}: required CI validates this change\n",
                 class.class
             ),
             sentinel: format!("guard-exit=0 at={at}\n"),
         }),
-        (Some(Reused::PassRun { run_dir }), _) => {
+        Some(Reused::PassRun { run_dir }) => {
             let last = fs::read_to_string(Path::new(run_dir).join("log"))
                 .ok()
                 .and_then(|log| files::selection_line(&log).map(str::to_owned));
@@ -1375,7 +1407,7 @@ fn resolve(
                 sentinel: format!("guard-exit=0 at={at}\n"),
             })
         }
-        (None, ValidateMode::Full | ValidateMode::Range | ValidateMode::Docs) => None,
+        None => None,
     };
     // A foreground command forks through the github skill's group-leader
     // prefix, which runs perl; a detached one needs neither.
@@ -1420,6 +1452,7 @@ fn resolve(
     };
     Ok(Resolved {
         proof,
+        conflict_base,
         class_log: log,
         paths: class.paths,
         ran_nothing,
@@ -1555,10 +1588,13 @@ fn write_run_dir(
     write("cmd", &resolved.proof.cmd)?;
     // A wait on a queued run reads the run as started once `start` exists,
     // so the record lands whole by a rename, never seen half written.
-    write(
-        ".start",
-        &start_record(worktree, &resolved.proof, start, memory, host),
-    )?;
+    let mut start_text = start_record(worktree, &resolved.proof, start, memory, host);
+    // record-push requires this base even when validation falls back to a
+    // full or docs check that carries no comparison base of its own.
+    if let Some(base) = &resolved.conflict_base {
+        start_text.push_str(&format!("restack-conflict-base={base}\n"));
+    }
+    write(".start", &start_text)?;
     fs::rename(run_dir.join(".start"), run_dir.join("start"))
         .map_err(|e| unwritable("start", &e))?;
     record::locked(&worktree.join("tmp").join(RUN_INDEX), locking, || {
@@ -2311,6 +2347,7 @@ mod tests {
             foreground: false,
             reproduce: false,
             restack: false,
+            restack_conflict: false,
         };
         let env = Env {
             now_secs: 2,

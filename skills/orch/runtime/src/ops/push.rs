@@ -32,7 +32,7 @@ use super::{findings, loaded, tier, validate};
 use crate::error::{Error, Result};
 use crate::policy::{Stage, Stages};
 use crate::settings::{self, Settings};
-use crate::state::{self, Record};
+use crate::state::{self, Record, StageOutcome, ValidateMode};
 use crate::validate::files::{self, RunFile};
 use agent_runtime::journal::Env;
 
@@ -804,8 +804,14 @@ impl RestackLanding {
 
     /// The last validation for this head must have an acceptable native
     /// result. A restack with no run yet still owes validation.
-    fn ready(&self, runs: Vec<RunFile>, head: &str) -> Result<bool> {
-        let run = runs
+    fn ready(&self, worktree: &Path, item: &str, head: &str) -> Result<bool> {
+        if conflict_marker(worktree, item)? {
+            return Ok(matches!(
+                conflict_validation(worktree, head, None)?,
+                ConflictValidation::Owed | ConflictValidation::Passed(_)
+            ));
+        }
+        let run = files::runs(worktree)?
             .into_iter()
             .filter(|run| run.get("head") == head)
             .max_by_key(|run| (run.get("start").parse::<u64>().ok(), run.dir.clone()));
@@ -813,6 +819,77 @@ impl RestackLanding {
         run.record()?;
         Ok(matches!(run.verdict()?, "pass" | "pending"))
     }
+}
+
+fn conflict_marker(worktree: &Path, item: &str) -> Result<bool> {
+    let marker = worktree
+        .join("tmp")
+        .join(format!("restack-conflict-{item}"));
+    match fs::read_to_string(&marker) {
+        Ok(text) if text.trim() == "conflict" => Ok(true),
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && fs::symlink_metadata(&marker)
+                    .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(false)
+        }
+        _ => Err(refuse(
+            "restack-conflict-marker-unreadable",
+            &[("path", &marker.display().to_string())],
+        )),
+    }
+}
+
+enum ConflictValidation {
+    Owed,
+    Unproved,
+    Passed(PathBuf),
+}
+
+/// Ordinary CI pending records have no conflict base and cannot replace a
+/// failed worker run in the workflow or the interrupted-landing reader.
+fn conflict_validation(
+    worktree: &Path,
+    head: &str,
+    required_base: Option<&str>,
+) -> Result<ConflictValidation> {
+    let mut runs = files::runs(worktree)?
+        .into_iter()
+        .rev()
+        .filter(|run| run.get("head") == head && !run.get("restack-conflict-base").is_empty());
+    let Some(latest) = runs.next() else {
+        return Ok(ConflictValidation::Owed);
+    };
+    let start = |run: &RunFile| run.get("start").parse::<u64>().unwrap_or(u64::MAX);
+    let latest_start = start(&latest);
+    let run_dir = latest.dir.clone();
+    // Directory order can choose a record only once every run in that
+    // recorded second proves the candidate.
+    let tied = runs.take_while(|run| proof::starts_at_or_after(start(run), latest_start));
+    let tree = git(
+        worktree,
+        "restack-tree",
+        &["rev-parse", &format!("{head}^{{tree}}")],
+    )
+    .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
+    for run in std::iter::once(latest).chain(tied) {
+        if required_base.is_some_and(|wanted| wanted != run.get("restack-conflict-base")) {
+            return Ok(ConflictValidation::Unproved);
+        }
+        run.record()?;
+        let stage = run.stage()?;
+        if stage.outcome != Some(StageOutcome::Pass)
+            || !stage.proof.is_some_and(|proof| {
+                proof.tree == tree
+                    && !proof.cmd.is_empty()
+                    && (proof.mode != ValidateMode::Ci || proof.scoped)
+            })
+        {
+            return Ok(ConflictValidation::Unproved);
+        }
+    }
+    Ok(ConflictValidation::Passed(run_dir))
 }
 
 /// Anchor the checkout's current tip to the mapped drop or prior owed head.
@@ -857,7 +934,7 @@ pub(crate) fn open_restack(doc: &Document, item: &str, worktree: &Path) -> Resul
                 .map_err(|cause| refuse("restack-branch", &[("cause", &cause)]))?
                 .as_str(),
             )
-        || !landing.ready(files::runs(worktree)?, &current)?
+        || !landing.ready(worktree, item, &current)?
     {
         return Ok(None);
     }
@@ -2345,10 +2422,34 @@ fn run_resolved(
     }
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
+    let conflict = match r {
+        RecordPush::Branch { args, .. } if conflict_marker(&worktree, &item)? => {
+            let [flag, candidate, base] = args.as_slice() else {
+                return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+            };
+            if flag != "--publish-candidate" || *candidate != head(&worktree)? || preserve {
+                return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+            }
+            let ConflictValidation::Passed(run) =
+                conflict_validation(&worktree, candidate, Some(base))?
+            else {
+                return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+            };
+            Some((candidate.clone(), run))
+        }
+        RecordPush::Checkpoint { round: None, .. } if conflict_marker(&worktree, &item)? => {
+            return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+        }
+        _ => None,
+    };
     // The hops a restack left are reconciled before the push, where nothing
     // new is stale yet; the run that validated the restacked head is kept
     // for the stage the push records once it lands.
+    let manual_conflict = conflict.is_some();
     let keep_pending = |worktree: &Path| {
+        if manual_conflict {
+            return;
+        }
         let Ok(at) = head(worktree) else {
             return;
         };
@@ -2371,7 +2472,15 @@ fn run_resolved(
         false
     };
     let current = head(&worktree)?;
-    let bound = if checkpoint.is_none() {
+    let bound = if let Some((at, dir)) = conflict {
+        save_pending(&pending, &item, &at, &dir.display().to_string()).map_err(|cause| {
+            refuse(
+                "restack-conflict-record-unwritable",
+                &[("cause", &cause.to_string())],
+            )
+        })?;
+        Some((at, Some(dir)))
+    } else if checkpoint.is_none() {
         pending_run(&pending, &item, &current)
             .map(|dir| (current.clone(), Some(dir)))
             .or_else(|| restacked.then(|| (current.clone(), None)))
@@ -2634,4 +2743,103 @@ fn run_resolved(
         Ok(reply)
     })();
     finish.map_err(|error| after_attempt(error, &push, &answer))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the recovery fixture builds a private Git checkout and its native run records"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_recovery_distinguishes_owed_worker_checks_from_unproved_runs() {
+        const CHILD_ROOT: &str = "ORCH_RESTACK_RECOVERY_TEST_ROOT";
+        const ROW: &str = "ops::push::tests::conflict_recovery_distinguishes_owed_worker_checks_from_unproved_runs";
+        let Some(worktree) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+            let scratch = tempfile::tempdir().unwrap();
+            let worktree = scratch.path().canonicalize().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", ROW])
+                .env(CHILD_ROOT, &worktree)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            let stdout = host::stdout_text(&out);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{ROW} in its isolated child:\n{stdout}\n{}",
+                host::stderr_text(&out)
+            );
+            return;
+        };
+        let git_fixture = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&worktree)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", host::stderr_text(&output));
+        };
+        git_fixture(&["init", "-q", "-b", "ken-1"]);
+        git_fixture(&["config", "gc.auto", "0"]);
+        git_fixture(&["config", "maintenance.auto", "false"]);
+        git_fixture(&[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=empty-hooks",
+            "commit",
+            "-qm",
+            "resolved",
+            "--allow-empty",
+        ]);
+        let head = head(&worktree).unwrap();
+        let doc = serde_json::from_value(json!({
+            "issue_id": "KEN-1",
+            "branch": "ken-1",
+            "worktree": worktree,
+            "restack_landing": {"original": head, "head": head, "at": 1, "round": null}
+        }))
+        .unwrap();
+        let scratch_runs = worktree.join("tmp");
+        let ordinary = scratch_runs.join("dev-validate-ordinary");
+        fs::create_dir_all(&ordinary).unwrap();
+        fs::write(scratch_runs.join("restack-conflict-KEN-1"), "conflict\n").unwrap();
+        fs::write(
+            ordinary.join("start"),
+            format!("head={head}\nstart=3\nvalidate-mode=ci\n"),
+        )
+        .unwrap();
+        let ended = "at=2026-12-04T00:00:00Z";
+        fs::write(ordinary.join("exit"), format!("guard-exit=0 {ended}\n")).unwrap();
+        let open = || open_restack(&doc, "KEN-1", &worktree);
+        assert_eq!(open().unwrap().as_deref(), Some(head.as_str()));
+
+        let worker = scratch_runs.join("dev-validate-worker");
+        fs::create_dir(&worker).unwrap();
+        fs::write(
+            worker.join("start"),
+            format!("head={head}\nstart=2\nvalidate-mode=ci\nrestack-conflict-base={head}\n"),
+        )
+        .unwrap();
+        assert_eq!(open().unwrap(), None);
+        fs::write(
+            worker.join("timing"),
+            "started-at=2026-12-04T00:00:00Z\nended-at=2026-12-04T00:00:00Z\nseconds=0\n",
+        )
+        .unwrap();
+        fs::write(worker.join("exit"), format!("guard-exit=1 {ended}\n")).unwrap();
+        assert_eq!(open().unwrap(), None);
+        fs::write(worker.join("exit"), "unreadable\n").unwrap();
+        assert!(open().is_err());
+    }
 }
