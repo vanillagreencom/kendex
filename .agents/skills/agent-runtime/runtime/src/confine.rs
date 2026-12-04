@@ -190,6 +190,7 @@ pub struct WorkerNetwork {
     proof_fd: i32,
     release_fd: i32,
     gate_program: PathBuf,
+    release_deadline_ns: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -230,6 +231,7 @@ pub struct WorkerGate {
     streams: [WorkerObject; 3],
     proof: WorkerPipe,
     release: WorkerPipe,
+    release_deadline_ns: u64,
 }
 
 impl std::str::FromStr for WorkerNetwork {
@@ -292,7 +294,6 @@ mod worker_network {
     use std::time::{Duration, Instant};
 
     const OTHER_NAMESPACES: [&str; 4] = ["user", "pid", "ipc", "mnt"];
-    const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
     const RELEASE: &[u8] = b"worker-network-release-v1\n";
 
     fn object(entry: &Metadata) -> WorkerObject {
@@ -409,6 +410,7 @@ mod worker_network {
                 proof_fd,
                 release_fd,
                 gate_program,
+                release_deadline_ns,
             } = network;
             // SAFETY: UID/GID reads take no arguments and touch no caller memory.
             let (uid, euid, gid, egid) = unsafe {
@@ -473,6 +475,7 @@ mod worker_network {
                     fd: release.as_raw_fd(),
                     object: pipe(release.as_raw_fd(), libc::O_RDONLY)?,
                 },
+                release_deadline_ns,
             };
             gate.check_pipes()?;
             let contract = serde_json::to_string(&gate).map_err(|_| refuse("gate-contract"))?;
@@ -715,9 +718,10 @@ mod worker_network {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            let millis = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
             // SAFETY: reader is initialized and uniquely borrowed and poll
             // only writes its revents field for this one descriptor.
-            let polled = unsafe { libc::poll(&mut reader, 1, remaining.as_millis().max(1) as i32) };
+            let polled = unsafe { libc::poll(&mut reader, 1, millis) };
             if polled < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
@@ -745,6 +749,23 @@ mod worker_network {
                 Err(_) => return Err(refuse("release")),
             }
         }
+    }
+
+    fn monotonic_ns() -> Result<u64> {
+        let mut reading = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: reading is aligned, initialized and exclusively borrowed
+        // for clock_gettime to fill with the current monotonic clock reading.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut reading) } != 0 {
+            return Err(refuse("release-clock"));
+        }
+        let duration = Duration::new(
+            u64::try_from(reading.tv_sec).map_err(|_| refuse("release-clock"))?,
+            u32::try_from(reading.tv_nsec).map_err(|_| refuse("release-clock"))?,
+        );
+        u64::try_from(duration.as_nanos()).map_err(|_| refuse("release-clock"))
     }
 
     impl WorkerGate {
@@ -791,6 +812,11 @@ mod worker_network {
 
         fn hold(&self) -> Result<()> {
             self.checked_view()?;
+            // Bubblewrap leaves the host's time namespace in place. The
+            // root launcher and gate use one CLOCK_MONOTONIC deadline.
+            if monotonic_ns()? >= self.release_deadline_ns {
+                return Err(refuse("release-timeout"));
+            }
             worker_close_on_exec()?;
             // SAFETY: checked_view established two distinct, open inherited
             // fds in the single-threaded gate. File takes ownership of them.
@@ -817,7 +843,10 @@ mod worker_network {
                 return Err(refuse("proof"));
             }
             proof.write_all(&line).map_err(|_| refuse("proof-pipe"))?;
-            wait_release(&release, RELEASE_TIMEOUT)?;
+            wait_release(
+                &release,
+                Duration::from_nanos(self.release_deadline_ns.saturating_sub(monotonic_ns()?)),
+            )?;
             // The transport starts while the workload is held. Recheck the
             // worker view before exec and drop both controls on every path.
             self.checked_view()

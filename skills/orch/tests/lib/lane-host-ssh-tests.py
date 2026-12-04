@@ -130,13 +130,14 @@ class WorkerNetworkTests(unittest.TestCase):
                         "verify_transport": mock.Mock(),
                     }
                     with mock.patch.dict(launcher.wait_ready.__globals__, fake):
+                        deadline = time.monotonic_ns() + 4_000_000_000
                         if case == "live":
-                            accepted, processes = launcher.wait_ready("", worker_fd, identities, attempt)
+                            accepted, processes = launcher.wait_ready("", worker_fd, held, identities, deadline, attempt)
                             self.assertEqual(accepted, ready)
                             self.assertEqual(len(processes), 2)
                         else:
                             with self.assertRaises(self.entry["Refusal"]) as error:
-                                launcher.wait_ready("", worker_fd, identities, attempt)
+                                launcher.wait_ready("", worker_fd, held, identities, deadline, attempt)
                             expected = "transport-exited" if case == "dead" else "transport-replaced"
                             self.assertEqual(error.exception.cause, expected)
 
@@ -159,6 +160,7 @@ class WorkerNetworkTests(unittest.TestCase):
             read, held = os.pipe()
             fixture.callback(os.close, read)
             fixture.callback(os.close, held)
+            armed_read, armed_write = os.pipe()
             owner = fixture.enter_context(
                 subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
                                  stdin=subprocess.PIPE)
@@ -176,10 +178,13 @@ class WorkerNetworkTests(unittest.TestCase):
             with mock.patch.dict(launcher.watch_cleanup.__globals__, system_tool=unit_command):
                 watcher = os.fork()
                 if watcher == 0:
-                    launcher.watch_cleanup(read, owner_fd, lease, paths)
+                    launcher.watch_cleanup(read, owner_fd, lease, paths, armed_write)
+                os.close(armed_write)
                 try:
                     waiter = os.pidfd_open(watcher)
                     fixture.callback(os.close, waiter)
+                    self.assertTrue(select.select([armed_read], [], [], 4)[0])
+                    self.assertEqual(os.read(armed_read, 1), b"1")
                     owner.kill()
                     owner.wait(timeout=4)
                     readable, _, _ = select.select([waiter], [], [], 4)
@@ -187,9 +192,63 @@ class WorkerNetworkTests(unittest.TestCase):
                     self.assertTrue(stopped.is_file())
                     self.assertFalse(namespace.exists())
                 finally:
+                    os.close(armed_read)
                     # The watchdog remains this test's child even after exit.
                     os.kill(watcher, signal.SIGKILL)
                     os.waitpid(watcher, 0)
+
+    def test_namespace_names_are_revoked_when_unit_stop_fails(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        launcher.unit = "test.service"
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            root = Path(directory)
+            launcher.plan = root / "plan.env"
+            launcher.plan.touch()
+            generation = root / "generation"
+            generation.mkdir()
+            paths = [generation / "user", generation / "net"]
+            for path in paths:
+                path.touch()
+            detached = mock.Mock()
+            failed_stop = mock.Mock(side_effect=self.entry["Refusal"]("systemctl-failed"))
+            with mock.patch.dict(launcher.revoke_route.__globals__,
+                                 system_tool=failed_stop, kernel_call=detached):
+                self.assertEqual(launcher.revoke_route(paths), 2)
+            self.assertFalse(launcher.plan.exists())
+            self.assertFalse(generation.exists())
+            detached.assert_has_calls([mock.call("umount2", os.fsencode(path), 2) for path in paths])
+            failed_stop.assert_called_once()
+
+    def test_early_worker_refusal_keeps_its_key(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as read, os.fdopen(writer, "wb") as write:
+            write.write(b'{"protocol":"worker-view-refusal-v1","refusal":{"key":"checkout-missing","cause":null}}\n')
+            write.flush()
+            with self.assertRaises(self.entry["Refusal"]) as error:
+                launcher.gate_proof(read.fileno(), -1, {}, time.monotonic_ns() + 4_000_000_000)
+            self.assertEqual(error.exception.key, "checkout-missing")
+
+    def test_probe_entry_refuses_paths_shadowed_by_the_worker_view(self):
+        image_program = self.entry["WorkerNetwork"].image_program
+        for folder in ("workspace", "dev", "proc", "run", "tmp"):
+            with self.subTest(folder=folder), self.assertRaises(self.entry["Refusal"]) as error:
+                image_program(Path("/unused-image"), f"/{folder}/probe")
+            self.assertEqual(error.exception.cause, "gate-program")
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux process handles required")
+    def test_failed_watchdog_initialization_refuses_and_revokes(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        launcher.watch_cleanup = lambda *_args: os._exit(4)
+        launcher.revoke_route = mock.Mock(return_value=0)
+        paths = [Path("unused-user-handle"), Path("unused-network-handle")]
+        with open(os.devnull, "rb") as lease:
+            with self.assertRaises(self.entry["Refusal"]) as error, ExitStack() as stack, ExitStack() as cleanup:
+                launcher.arm_watchdog(lease.fileno(), paths, stack, cleanup)
+            self.assertEqual(error.exception.cause, "cleanup-watchdog")
+        launcher.revoke_route.assert_called_once_with(paths)
 
 
 def item_record(state_dir, item="TEST-1"):
