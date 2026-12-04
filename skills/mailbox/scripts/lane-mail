@@ -51,6 +51,9 @@ owner-answers reconciles Linear ask issues and imports answers. The destination
 uses LINEAR_OWNER_ASK_TEAM and LINEAR_OWNER_ASK_PROJECT. The owner comes from
 ORCH_OWNER_EMAIL or KENDEX_USER_EMAIL. A trackerless mailbox makes no tracker
 calls.
+The pass projects a new ask only after `lane-mail present` records its
+presentation. A checkout without a presenter projects no new asks until a
+presenter records their presentation.
 After a failed read, use the confirmed `projection.binding.identifier` for
 each projected ask. Verify it still names the bound `issue_id`. For an old
 reply alias, use its original issue identifier and question comment ID.
@@ -1653,11 +1656,15 @@ owner_projection_failure() { # ASK ISSUE STEP [KEY [BINDING_JSON]]
 }
 
 owner_project() { # ASK_JSON
-  local ask="$1" id request key binding issue current
+  local ask="$1" id request key binding issue current action=project
   id="$(jq -er '.id' <<<"$ask")" || return 1
   issue="$(jq -r '.issue // ""' <<<"$ask")" || return 1
   key="$(jq -r '.projection.key // ""' <<<"$ask")" || return 1
   current="$(jq -c '.projection.binding' <<<"$ask")" || return 1
+  if [ "$current" = null ] && jq -e '.presentation == null' <<<"$ask" >/dev/null; then
+    [ -n "$key" ] || return 0
+    action=recover
+  fi
   request="$(jq -c '{id, origin}' <<<"$ask")" || return 1
   if [ -z "$key" ]; then
     if ! key="$(owner_adapter reserve "$request" | jq -er '.key | strings | select(length > 0)')"; then
@@ -1672,10 +1679,18 @@ owner_project() { # ASK_JSON
       text, recommend, deadline, reserved, url: .presentation.thread, binding: .projection.binding}
     | if .reserved then del(.recommend) else . end
     | with_entries(select(.value != null))' <<<"$ask")" || return 1
-  if ! binding="$(owner_adapter project "$request")" ||
-     ! jq -e --arg key "$key" '.key == $key and .issue_id == $key and (.url | type == "string")' <<<"$binding" >/dev/null; then
+  if ! binding="$(owner_adapter "$action" "$request")" ||
+     ! jq -e --arg action "$action" --arg key "$key" '
+       (. == null and $action == "recover") or
+       (.key == $key and .issue_id == $key and (.url | type == "string"))' <<<"$binding" >/dev/null; then
     owner_projection_failure "$id" "$issue" publish "$key" "$current"
     return 1
+  fi
+  if [ "$binding" = null ]; then
+    if jq -e '.projection.cause != null' <<<"$ask" >/dev/null; then
+      owner_projection_receipt "$id" "$key" null "" >/dev/null || return 1
+    fi
+    return 0
   fi
   # A repaired relation does not undo the terminal close receipt.
   binding="$(jq -cs '
@@ -1923,7 +1938,7 @@ owner_answers() {
           else . end
       else . end' "$WORK_DIR/owner-asks" >"$WORK_DIR/project-asks" || { owner_pass_failure asks-format; return 0; }
   while IFS= read -r ask; do
-    if jq -e '.projection.binding == null and
+    if jq -e '.projection.binding == null and (.presentation != null or .projection.key != null) and
       (.resolved != true or .projection.key != null or .projection_requested == true)' <<<"$ask" >/dev/null; then
       owner_project "$ask" || :
       [ "$OWNER_TRACKER_QUOTA" -eq 0 ] || return 0

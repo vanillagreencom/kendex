@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import os
+import runpy
 import shlex
 import shutil
 from pathlib import Path
@@ -2599,8 +2600,16 @@ fi
         relay("listen", "--once")
         post, = [message for message in control("state")["messages"][channel] if "Read the monitor test." in message["text"]]
         self.assertIn("The monitor's status.", post["text"])
-        result, again = self.run_cli("present", None, None, *args)
+        claim, = [row for row in self.box(origin, "to-overseer") if row["kind"] == "owner-presentation"]
+        self.assertFalse(claim["reserved"])
+        home_mail = self.box(self.home, "to-overseer")
+        result, again = self.run_cli("present", None, None, *args, "--reserved")
         self.assertEqual((result.returncode, again["kind"], again["delivery"]), (0, "already-presented", "confirmed"), result.stderr)
+        records = [row for row in self.box(origin, "to-overseer") if row.get("re") == ask
+                   and row["kind"] in ("owner-presentation", "reservation")]
+        self.assertEqual([row["kind"] for row in records], ["owner-presentation", "reservation"])
+        self.assertEqual(records[0], claim)
+        self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
 
         original, = [row for row in self.box(origin, "to-overseer") if row["kind"] == "ask"]
         record = {"id": "clarification", "kind": "owner-clarification", "re": ask, "at": original["at"], "text": "",
@@ -2923,9 +2932,26 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home, origin)
         relay, control, channel = self.slack_fixture()
+        tracker = runpy.run_path(str(REPO / "skills/mailbox/tests/lib/owner-tracker.py"))["TRACKER"]
+        tracker_state = self.root / "tracker"
+        tracker_state.mkdir()
+        adapter = self.executable("fixture-linear", "#!" + sys.executable + "\n" + tracker)
+        self.env.update(OVERSEE_WATCH_TRACKER=str(adapter), FIXTURE=str(tracker_state),
+                        LINEAR_OWNER_ASK_TEAM="BRAD", LINEAR_OWNER_ASK_PROJECT="Owner asks",
+                        ORCH_OWNER_EMAIL="owner@example.test")
 
-        def present(ask):
-            return self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask)
+        def present(ask, *options):
+            return self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask, *options)
+
+        def project():
+            result = self.command([LANE_MAIL, "owner-answers", "--item", "overseer"], origin)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], "owner-answers: read=read", result.stderr)
+
+        def origin_asks():
+            result = self.command([LANE_MAIL, "events", "--item", "overseer"], origin)
+            result.check_returncode()
+            return {row["id"]: row for row in map(json.loads, result.stdout.splitlines()) if row["kind"] == "ask"}
 
         original = self.mail(origin, "ask", "Choose the first setting?", "--to", "owner",
                              "--options", "yes,no", "--reserved")
@@ -2936,23 +2962,71 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         initial, = control("state")["messages"][channel]
         status = json.loads((self.home / "tmp/slack/status.json").read_text())
         self.assertIn(receipt["presentation"]["presenter"], status["unknown"])
-        (origin / "kendex.settings.toml").write_text('[env]\nLINEAR_OWNER_ASK_TEAM="fixture"\n')
+        project()
+        original_issue = origin_asks()[original]["projection"]["binding"]["issue_id"]
         replacement_text = "Choose the revised setting?"
         successor = self.mail(origin, "ask", replacement_text, "--to", "owner",
-                              "--options", "yes,no", "--reserved", "--replaces", original)
-        result, receipt = present(successor)
+                              "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", original)
+        home_mail = self.box(self.home, "to-overseer")
+        result, receipt = present(successor, "--reserved")
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
+        claimed = origin_asks()[successor].get("presentation")
+        self.assertIsNotNone(claimed, "replacement must be claimed while its predecessor is open")
+        reservation_and_claim = [row["kind"] for row in self.box(origin, "to-overseer") if row.get("re") == successor
+                                 and row["kind"] in ("reservation", "owner-presentation")]
+        self.assertEqual(reservation_and_claim, ["reservation", "owner-presentation"])
+        self.assertFalse(any(row["kind"] == "resolution" for row in self.box(origin, "to-lane")))
+        self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
         relay("listen", "--once")
         self.assertEqual(control("state")["messages"][channel], [initial])
 
-        self.project_owner_ask(origin, successor)
-        self.command([LANE_MAIL, "replace", "--item", "overseer", "--id", successor], origin).check_returncode()
+        project()
+        projected = origin_asks()
+        successor_issue = projected[successor]["projection"]["binding"]["issue_id"]
+        self.assertNotEqual(successor_issue, original_issue)
+        publication = json.loads((tracker_state / ("projection-" + successor_issue)).read_text())
+        self.assertTrue(publication["reserved"])
+        self.assertNotIn("recommend", publication)
+        predecessor = projected[original]["projection"]["binding"]
+        self.assertEqual((predecessor["issue_id"], predecessor["completed"]), (original_issue, True))
+        close, = [row for row in self.box(origin, "to-lane") if row["kind"] == "resolution"]
+        self.assertEqual((close["re"], close["replaced_by"]), (original, successor))
         result, receipt = present(successor)
         self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        self.assertEqual(receipt["presentation"]["presenter"], claimed["presenter"])
         control("fault", {"method": "chat.getPermalink", "error": "service_unavailable"})
         relay("listen", "--once", expected=1)
         successor_post, = [message for message in control("state")["messages"][channel] if replacement_text in message["text"]]
         self.assertEqual(successor_post.get("thread_ts"), initial["ts"])
+
+        retained_cases = (
+            ("reserved first claim", ("--reserved",), (), True),
+            ("explicit retry reservation", (), ("--reserved",), True),
+            ("another presenter", (), ("--reserved",), False),
+        )
+        for case, claim_options, retry_options, owned in retained_cases:
+            with self.subTest(case=case):
+                retained = self.mail(origin, "ask", f"Choose a setting after upgrade ({case})?", "--to", "owner",
+                                     "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", successor)
+                identity = origin_asks()[retained]["origin"]
+                presenter = "jarvis-" + owner_asks.digest([identity, retained, str(self.home)]) if owned else "slack:fixture"
+                self.command([LANE_MAIL, "present", "--item", "overseer", "--id", retained,
+                              "--presenter", presenter, *claim_options], origin).check_returncode()
+                retained_ask = origin_asks()[retained]
+                first_receipt = retained_ask["presentation"]
+                self.assertEqual((first_receipt["presenter"], first_receipt["reserved"]), (presenter, bool(claim_options)))
+                self.assertFalse(retained_ask.get("reserved"))
+                home_mail = self.box(self.home, "to-overseer")
+                result, waiting = present(retained, *retry_options)
+                expected = (1, "unavailable") if owned else (0, "already-presented")
+                self.assertEqual((result.returncode, waiting["kind"]), expected, result.stderr)
+                updated = origin_asks()[retained]
+                self.assertEqual(bool(updated.get("reserved")), owned, "reservation must follow the claim's ownership")
+                self.assertEqual(updated["presentation"], first_receipt)
+                self.assertFalse(any(row["kind"] == "resolution" and row["re"] == successor
+                                     for row in self.box(origin, "to-lane")))
+                self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
+
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", successor], origin).check_returncode()
         result, closed = self.run_cli("deliver")
         self.assertEqual(result.returncode, 0, result.stderr)

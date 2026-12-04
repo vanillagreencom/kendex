@@ -143,7 +143,10 @@ def respond(db, task, query, variables):
             uid = variables["id"]
             if "comment(id:" in query:
                 return {"comment": get(db, "outcome", uid) or get(db, "legacy-root", uid)}
-            return {"issue": read_issue(db, uid, query, None)}
+            row = read_issue(db, uid, query, None)
+            if row is not None and os.environ.get("OWNER_ASK_FAIL_READBACK") == uid:
+                sys.exit(52)
+            return {"issue": row}
         case "ContinueConnection":
             if "comments(" in query or "history(" in query:
                 mark(db, "event_continuation")

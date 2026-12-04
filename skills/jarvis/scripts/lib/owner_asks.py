@@ -947,36 +947,47 @@ class Sources:
             raise Unavailable("The original owner ask is unavailable.")
         home, local = self.session.home, self.target("local")
         presenter = "jarvis-" + digest([original.get("origin") or [destination, root], ask_id, home])
+
+        def apply_reservation(claim):
+            if (reserved or (claim or {}).get("reserved")) and not original.get("reserved"):
+                self.reserve_original(target, root, ask_id)
+                original["reserved"] = True
+
         receipt = original.get("presentation")
+        status = None
         if receipt is not None:
             status = self.presentation_status(target, root, ask_id, receipt, original.get("origin"))
-            if receipt["presenter"] != presenter or status["delivery"] == "confirmed":
+            if receipt["presenter"] != presenter:
                 return {"v": 1, "kind": "already-presented", **status}
-        predecessor = self.replacement_parent(target, root, original)
-        # A held ask goes to the owner as a copy in the home's own mailbox,
-        # whose source_ref names this original's row, so the list shows one.
-        held = {"sourceRef": encoded(ask_identity(destination, root, original))}
-        try:
-            self.require_retention(target, root, held)
-            if target.host or root != home:
-                self.require_retention(local, home, held)
-        except Unavailable:
-            # The mailbox checks closure when reserving, even if pending
-            # already showed a reservation. A manual copy needs an open ask.
-            if reserved:
-                self.reserve_original(target, root, ask_id)
-            raise
+        confirmed = status is not None and status["delivery"] == "confirmed"
+        if not confirmed:
+            # A held ask goes to the owner as a copy in the home's own mailbox,
+            # whose source_ref names this original's row, so the list shows one.
+            held = {"sourceRef": encoded(ask_identity(destination, root, original))}
+            try:
+                self.require_retention(target, root, held)
+                if target.host or root != home:
+                    self.require_retention(local, home, held)
+            except Unavailable:
+                # The mailbox checks closure when reserving, even if pending
+                # already showed a reservation. A manual copy needs an open ask.
+                if reserved:
+                    self.reserve_original(target, root, ask_id)
+                raise
         if receipt is None:
+            apply_reservation(None)
             args = ["--id", ask_id, "--presenter", presenter]
             if reserved:
                 args.append("--reserved")
             receipt = json.loads(self.mailbox(target, root, "present", args).stdout)
-        status = self.presentation_status(target, root, ask_id, receipt, original.get("origin"))
+        if receipt["presenter"] == presenter:
+            apply_reservation(receipt)
+        if not confirmed:
+            status = self.presentation_status(target, root, ask_id, receipt, original.get("origin"))
         if receipt["presenter"] != presenter or status["delivery"] == "confirmed":
             return {"v": 1, "kind": "already-presented", **status}
-        if receipt.get("reserved") and not original.get("reserved"):
-            self.reserve_original(target, root, ask_id)
-            original["reserved"] = True
+        # Linear needs the successor's claim before the mailbox can close the predecessor.
+        predecessor = self.replacement_parent(target, root, original)
         route = {"destination": destination, "root": root, "ask": ask_id}
         if original.get("origin"):
             route["origin"] = original["origin"]
