@@ -67,6 +67,7 @@ A directed change's run comes back as the item [directed-change.md § Escape](di
 
 - A joined launch's reply's `.result.report` reads `op` `joined` with the `holder`. Send nothing after it.
 - [Lane directive § A joined launch](lane-directive.md#a-joined-launch) gives the carrier eligibility rules for a blocker-backed join. [Lane directive § Before anything is written](lane-directive.md#before-anything-is-written) gives the retry conditions for a hosted holder.
+- Before retrying a standalone launch, check that the launch blockers have cleared and that any active path holds permit the launch.
 - Under `ORCH_DELIVERY=push-base`, a first launch passes a holder in its review.
 - A `github` item's own pull request is no holder against it.
 - The lane record keeps its included entries as `touched`, its scope as `in_scope` and its excluded entries after narrowing as `touched_excluded`.

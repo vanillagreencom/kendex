@@ -2532,19 +2532,26 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     );
     assert!(text.contains("for KEN-L."), "{text}");
 
-    // Old shared-path joins have this same carried row, even without a
-    // blocker on the tracker. A retry with an updated brief adds no work.
-    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
+    // A retry before or after the blocker clears ignores the replacement
+    // brief and needs no mailer.
     std::fs::write(&brief, "Change `src/a.sh` and `src/new.sh`.\n").unwrap();
     let before_retry = std::fs::read(fleet.fleet_path()).unwrap();
     let no_mail = fleet.dir.path().join("unavailable-mail-cli");
-    let out = fleet.op_with(
-        &request,
-        &[cap[0], ("LANE_MAIL_CLI", no_mail.to_str().unwrap())],
-    );
-    assert_eq!(joined_or_launched(&reply(&out)), report, "{}", stderr(&out));
-    assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before_retry);
-    assert_eq!(inbox(&root, "KEN-H"), told);
+    for blockers in [&["KEN-H"][..], &[]] {
+        fleet.item_under_at("KEN-L", "", blockers, "`src/a.sh`");
+        let out = fleet.op_with(
+            &request,
+            &[cap[0], ("LANE_MAIL_CLI", no_mail.to_str().unwrap())],
+        );
+        assert_eq!(
+            joined_or_launched(&reply(&out)),
+            report,
+            "{blockers:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before_retry);
+        assert_eq!(inbox(&root, "KEN-H"), told);
+    }
 
     for (field, other) in [("tracker", "github"), ("repo", "owner/other")] {
         let mut different = lane.clone();
@@ -2650,6 +2657,10 @@ fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_b
 /// The second launches its own lane after its blocker resolves.
 #[test]
 fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane() {
+    if !isolated_row("an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane")
+    {
+        return;
+    }
     let fleet = Fleet::new();
     fleet.init_fleet();
     let root = fleet.checkout("h", None);
@@ -2692,11 +2703,69 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         "KEN-N",
         "Change `web/b.rs` and `ui/x.sh` for KEN-N.\n"
     ));
-    let joined = |request: &Value| {
-        let out = fleet.op(request);
-        let answer = reply(&out);
-        assert_eq!(answer["ok"], true, "{}", stderr(&out));
-        joined_or_launched(&answer)["op"].clone()
+    let tracker = fleet.dir.path().join("tracker");
+    std::os::unix::fs::symlink(
+        fixtures().join("linear-items/linear.sh"),
+        fleet.dir.path().join("linear.sh"),
+    )
+    .unwrap();
+    let formatters = linear_formatters();
+    std::os::unix::fs::symlink(
+        formatters.parent().unwrap(),
+        fleet.dir.path().join("linear-lib"),
+    )
+    .unwrap();
+    write_executable(
+        &tracker,
+        r#"#!/bin/sh
+root=${0%/*}
+export LINEAR_ITEMS_DIR="$root/items" LINEAR_FORMATTERS="$root/linear-lib/formatters.sh" LINEAR_FAKE_LOG="$root/linear.log"
+exec "$root/linear.sh" "$@"
+"#,
+    );
+    let settings = orch_runtime::settings::load(
+        &agent_runtime::settings::Roots {
+            project: fleet.state_dir(),
+            common: fleet.state_dir(),
+        },
+        &[("LANE_MAIL_CLI".into(), lane_mail().as_os_str().into())],
+        &orch_runtime::settings::Flags {
+            state_dir: Some(fleet.state_dir()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let host = orch_runtime::ops::Host::kernel()
+        .caps(&settings)
+        .admitting(orch_runtime::ops::Clis {
+            tracker,
+            gh: fixtures().join("gh-issue/gh"),
+            scope_paths: harness_only(),
+            resolver: orch_runtime::repo::resolver(&fleet.state_dir()),
+            scripts: orch_runtime::watch::overseer::scripts_dir(&fleet.state_dir()),
+        })
+        .judging(&settings);
+    // Distinct join seconds let the real mailbox distinguish the two
+    // deliveries to the same carrier record, even on a fast host.
+    let join = |request: &Value, now_secs| {
+        let env = agent_runtime::journal::Env {
+            now_secs,
+            now_nanos: u128::from(now_secs) * 1_000_000_000,
+            nonce: 1,
+            owner: None,
+        };
+        let applied = orch_runtime::ops::apply_on(
+            &fleet.fleet_path(),
+            &serde_json::from_value(request.clone()).unwrap(),
+            &env,
+            agent_runtime::record::Locking::FLOCK,
+            &host,
+        )
+        .unwrap();
+        let orch_runtime::ops::Report::Joined(report) = applied.report else {
+            panic!("expected a join, got {:?}", applied.report);
+        };
+        assert_eq!(report.holder, "KEN-H");
     };
     let unjoin = |item: &str| {
         let out = fleet.admit(&json!({"item": "KEN-H", "unjoin": item}));
@@ -2708,9 +2777,9 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         told[n - 1]["text"].as_str().unwrap().to_owned()
     };
 
-    assert_eq!(joined(&first), "joined");
+    join(&first, IN_SESSION);
     assert!(told(1).starts_with("joined item=KEN-L holder=KEN-H"));
-    assert_eq!(joined(&second), "joined");
+    join(&second, IN_SESSION + 1);
     let lane = fleet.lane("KEN-H");
     assert_eq!(
         (
@@ -2778,15 +2847,22 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     assert!(lane.get("carried").is_none(), "{lane}");
     assert!(told(4).starts_with("unjoined item=KEN-N holder=KEN-H"));
 
-    first["brief_file"] = json!(brief("KEN-L", "Change `src/a.sh` for KEN-L.\n"));
+    let fresh_brief = "Change `src/a.sh` for KEN-L.\n";
+    first["brief_file"] = json!(brief("KEN-L", fresh_brief));
     first["in_scope"] = json!([]);
-    assert_eq!(joined(&first), "joined");
+    join(&first, IN_SESSION + 2);
+    let text = told(5);
+    assert!(text.starts_with("joined item=KEN-L holder=KEN-H"), "{text}");
+    assert!(text.contains(fresh_brief), "{text}");
     let lane = fleet.lane("KEN-H");
     assert_eq!(lane["carried"][0]["item"], "KEN-L");
     assert_eq!(lane["carried"][0]["paths"], json!([]));
 
     fleet.item("KEN-N", "`web/b.rs`", 0, &[]);
-    assert_ne!(joined(&second), "joined");
+    let out = fleet.op(&second);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    assert_ne!(joined_or_launched(&answer)["op"], "joined");
     assert_eq!(fleet.lane_count(), 2);
     assert_eq!(fleet.lane("KEN-N")["touched"], shared_paths);
     assert_eq!(fleet.lane("KEN-H")["status"], "running");
