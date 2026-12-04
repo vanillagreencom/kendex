@@ -30,9 +30,10 @@ def setup_log_lines(log):
 
 def read_builder(fd, signal_name, setup_log):
     if not select.select([fd], [], [], BUILD_SECONDS)[0]:
-        print(f"setup log at fake build {signal_name} timeout: {setup_log}", file=sys.stderr)
-        for line in setup_log_lines(setup_log):
-            print(line, file=sys.stderr)
+        # The suite captures stderr for the failure assertion. A later
+        # passing attempt must still leave this trace in the suite output.
+        print(f"setup log at fake build {signal_name} timeout: {setup_log}")
+        print("\n".join(setup_log_lines(setup_log)), flush=True)
         raise TimeoutError(f"no fake build {signal_name} within {BUILD_SECONDS}s")
     return os.read(fd, 1)
 
