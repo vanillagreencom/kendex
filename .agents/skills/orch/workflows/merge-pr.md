@@ -475,7 +475,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    Write `[EVIDENCE_FILE]` under the checkout's `tmp/`: one `N: text` line per selected box, the text citing the recorded proof.
 
    - On a pull-request delivery, take `[MET_BOXES]` and those lines from the body's `## Done-when evidence` section.
-   - For an approved mirror, require exactly one matching `Approved Triage checklist:` line from the PR body before using its numbers. Compare the UUID, ask, answer and digest to the current approval file. A direct delivery verifies the same binding on the proof it read against the published head. Keep mismatched proof unresolved.
+   - For an approved mirror, apply **Approved mirror proof** below before using any PR evidence. A direct delivery verifies the approval binding on the proof it read against the published head.
    - A direct delivery ([base-publication.md](base-publication.md)) creates no pull request and reads no body.
    - Include an already-ticked box whose Evidence line needs adding, from the attached evidence file that holds its proof.
    - Select `[MET_BOXES]` under the acceptance rule. Write `all` only where that rule accepts every box. Otherwise list the box numbers in section order from 1, comma-separated.
@@ -498,11 +498,25 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Done alone does not prove these effects completed.
    - A canceled or unreadable issue is a tracker failure, not a merge record. Carry the diagnostic into § 6, and claim no tracker completion.
 
+   **Approved mirror proof.** Apply this rule separately to each approved Linear item before calling `issues complete`.
+
+   - Read `orch-runtime state get --fleet /lanes` and identify the single carrier whose own item or `carried` admission names the mirror. A main-checkout micro call may use the ordinary proof route when its live workflow record names the same item, `tier=micro`, the main checkout and `[PR_BRANCH]`, and the pull request has the prepared `[MICRO_HEAD]`.
+   - For a main-checkout micro retry after close-out, require the item's `close-out.json` receipt without a lane attempt and the same micro fields in step 6's saved cycle state. Use the receipt's exact repository and PR. Confirm it merged by the receipt timestamp.
+   - For a shared delivery, read the local carrier's item record and require its `issue_id` to name the carrier. If the record is absent after close-out, use step 6's saved cycle state for the pull request in that carrier's completed cycle. Require the same `issue_id` and verify the cycle's repository, PR and merge timestamp against the live merge.
+   - Require `queue_watch` to name the PR number and head, with `was_queued=true` and an `enabled_at` timestamp. Require the carried mirror's Linear admission to name its approved repository and predate or coincide with the arm. For the carrier's own item, use its launch time.
+   - Match the supplied repository and PR number to the records. Read the exact PR with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --repo [MERGE_REPO_SLUG] --json number,state,mergedAt,headRefOid,headRepository,isCrossRepository,body`. Require one candidate, a same-repository head matching the queue record, state `MERGED`, and a merge timestamp at or after the arm. Use this read's body and merge timestamp for completion.
+   - If the carrier, admission or merge cannot be established, leave that item's boxes and tracker state open and record `boxes-unsettled` with the item and cause in § 6.
+   - Match the PR repository to the approval file. Require one `Approved Triage checklist:` line for the approval's UUID, with the exact ask, answer and digest. On a shared pull request, take only the numbered lines under the item's single `### [ISSUE]` subsection of `## Done-when evidence`, with its exact Linear identifier in place of `[ISSUE]`. For a standalone item, require a single approval marker in the body and use the section's ordinary numbered lines.
+   - Leave the item open and report the proof refusal in § 6 if the approval binding differs, the required section is missing, a heading or number is repeated, or the numbered lines cannot be read.
+
+   **Complete approved joined items.** Use the carrier's `carried` rows for membership. Resolve each joined Linear item's approval and state. For each live approved mirror that the bundle step does not already handle, apply **Approved mirror proof** and run `issues complete` with that mirror's id, its own evidence and approval file, and the exact merge timestamp. Carry each unresolved mirror's diagnostic to § 6.
+
    **Complete the in-PR bundle's children.** This step alone selects each child's proved boxes and completes the child at merge.
 
    - The `issues get [ISSUE]` read above lists the children as `.children` rows, each with its `.id` and `.state_type`. Include children the GitHub integration already set Done.
    - Take each non-canceled child that this PR's child `Closes` lines name.
-   - For each, repeat the live read and the completion route above with its ID, its own box selection and evidence file, and the same `[MERGED_AT]`. Keep `[ISSUE]` bound to the parent, and keep post-merge boxes on each child.
+   - For each child, resolve its own approval. Apply **Approved mirror proof** when the child has an approval.
+   - Then repeat the live read and the completion route above with its ID, its own box selection and evidence file, and the same `[MERGED_AT]`. Keep `[ISSUE]` bound to the parent, and keep post-merge boxes on each child.
    - The call moves a qualified started child to Verifying while post-merge boxes remain open, and to Done otherwise. Record each child still Verifying in § 6 for the overseer.
    - A child read or completion failure is a tracker-completion failure.
    - Reconciliation's key search finds a child closed on its parent's `Closes` line. It can report `verifying-merge-unread` for a shared child's release-triggered or `+Nh` merge box. Then `orch-runtime reconcile-items --merged [CHILD]=[OWNER/REPO]#[PR_NUMBER]` judges the box from this merge ([verify.md § 1](verify.md#1-read-open-checks)). Name that command in the child handoff.
