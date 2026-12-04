@@ -61,8 +61,14 @@ const DIRECTIVE_SEND: &str = "lane-mail: directive-send item=";
 /// The keyed line's prefix.
 const KEYED: &str = "lane-mail: ";
 
-/// The hosted publisher waits for a full mail pass and its provider reads.
+/// The watch can spend up to this long gathering evidence in one mail turn.
 pub(crate) const PUBLICATION_WAIT: Duration = Duration::from_secs(120);
+
+/// Allow one scheduled mail turn in addition to the evidence lookup.
+pub(crate) fn publication_wait(mail_interval: Duration) -> Duration {
+    mail_interval.saturating_add(PUBLICATION_WAIT)
+}
+
 // Same polling interval as lane-mail wait. A peek leaves the cursor alone.
 const PUBLICATION_POLL: Duration = Duration::from_secs(5);
 
@@ -208,6 +214,7 @@ fn publication_answer(
             for holder in &evidence.holders {
                 if holder.item.is_empty()
                     || holder.item == request.item
+                    || holder.scope.is_empty()
                     || !publication_oid(&holder.head)
                     || publication_branch(&holder.reference).is_none()
                 {
@@ -1335,6 +1342,7 @@ impl Mailbox {
         &self,
         worktree: &Path,
         request: &PublicationRequest,
+        mail_interval: Duration,
         clock: &dyn Clock,
     ) -> OrchResult<SharedPublicationEvidence> {
         let item = request.item.as_str();
@@ -1354,7 +1362,10 @@ impl Mailbox {
             .strip_prefix("id=")
             .filter(|id| valid_ask_id(id))
             .ok_or_else(|| publication_unread("ask did not return its ID"))?;
-        let deadline = clock.now() + PUBLICATION_WAIT;
+        let deadline = clock
+            .now()
+            .checked_add(publication_wait(mail_interval))
+            .ok_or_else(|| publication_unread("publication deadline unavailable"))?;
         loop {
             let remaining = deadline.saturating_duration_since(clock.now());
             if remaining.is_zero() {
@@ -1927,7 +1938,14 @@ mod tests {
 root=${0%/*}
 case "$1" in
   ask) printf 'id=ask-1\n';;
-  inbox) test "$6" = --peek || exit 2; cat "$root/inbox";;
+  inbox)
+    if [ -e "$root/cursor-moved" ]; then
+      printf 'count=2 first=halt\n'
+    else
+      cat "$root/inbox"
+    fi
+    if [ "$6" != --peek ]; then touch "$root/cursor-moved"; fi
+    ;;
   wait) touch "$root/cursor-moved"; cat "$root/answer"; head -n 1 "$root/directive" >&2;;
   *) exit 2;;
 esac
@@ -1961,6 +1979,7 @@ esac
                     &"a".repeat(40),
                     PublicationTransport::Branch,
                 ),
+                Duration::ZERO,
                 &agent_runtime::clock::SystemClock,
             )
             .unwrap_err();

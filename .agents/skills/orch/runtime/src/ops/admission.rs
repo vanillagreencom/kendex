@@ -1524,6 +1524,7 @@ pub(crate) struct SharedPublicationHolder {
     #[serde(rename = "ref")]
     pub(crate) reference: String,
     pub(crate) head: String,
+    pub(crate) scope: Vec<String>,
     pub(crate) paths: NarrowedPaths,
 }
 
@@ -1541,7 +1542,7 @@ impl SharedPublicationEvidence {
             .covers(&file)
         };
         !covers(UNCOUNTED_PREFIX, &file)
-            && self.scope.iter().any(|scope| covers(scope, &file))
+            && holder.scope.iter().any(|scope| covers(scope, &file))
             && self.paths.as_ref().is_some_and(holds)
             && holds(&holder.paths)
     }
@@ -1554,8 +1555,7 @@ fn publication_path_set(lane: &Lane) -> Option<NarrowedPaths> {
     })
 }
 
-/// Read the publisher's present scope and every live lane holding it. The
-/// caller obtains pushed tips from the repository, never from worktree HEAD.
+/// Read the live holders sharing scope with the publisher in either direction.
 #[allow(
     clippy::disallowed_methods,
     reason = "publication uses the current fleet snapshot and admission's local liveness reader"
@@ -1564,8 +1564,12 @@ pub(crate) fn shared_publication_evidence(
     fleet: &Path,
     item: &str,
     env: &Env,
-    verify_publisher: impl FnOnce(&Lane, bool) -> Result<()>,
-    mut read_tip: impl FnMut(&Lane, &str) -> std::result::Result<Option<(String, String)>, String>,
+    verify_publisher: impl FnOnce(&Lane, bool, &[Intent]) -> Result<()>,
+    mut read_tip: impl FnMut(
+        &Lane,
+        &str,
+        &[Intent],
+    ) -> std::result::Result<Option<(String, String)>, String>,
 ) -> Result<Option<SharedPublicationEvidence>> {
     let Some(snapshot) = state::load(fleet)? else {
         return Ok(None);
@@ -1574,43 +1578,52 @@ pub(crate) fn shared_publication_evidence(
     let Some(publisher) = lanes.iter().find(|lane| lane.item == item) else {
         return Ok(None);
     };
-    let scope = publisher.in_scope.as_deref().unwrap_or_default();
-    verify_publisher(publisher, !scope.is_empty())?;
-    if scope.is_empty() {
-        return Ok(Some(SharedPublicationEvidence::default()));
+    let own_scope = publisher.in_scope.as_deref().unwrap_or_default();
+    let publisher_holds = PathSet::overlap(publisher);
+    let mut scope = shared(PathSet::included(own_scope), publisher_holds, &[], None);
+    let peers = lanes
+        .iter()
+        .filter(|lane| lane.item != item && holds(lane, publisher.repo.as_deref()));
+    let intents = intents(fleet, &snapshot.doc)?;
+    let host = Host::kernel();
+    let mut candidates = Vec::new();
+    for lane in peers {
+        let pair = publication_pair_scope(publisher, lane, own_scope);
+        if pair.is_empty() {
+            continue;
+        }
+        let live = holding(lane, &intents, env, &host);
+        if matches!(live, Holding::Yields) {
+            continue;
+        }
+        scope.extend(pair.iter().cloned());
+        candidates.push((lane, pair, live));
     }
+    scope.sort_unstable();
+    scope.dedup();
     let unread = |holder: &str, cause: &str| {
         Error::from(agent_runtime::Error::refused(
             "push-shared-evidence-unread",
             &[("item", item), ("holder", holder), ("cause", cause)],
         ))
     };
-    let paths =
-        publication_path_set(publisher).ok_or_else(|| unread(item, "touched-unrecorded"))?;
-    let publisher_holds = PathSet::overlap(publisher);
-    if unresolved_publication_overlap(scope, publisher_holds, publisher) {
-        return Err(unread(item, "unresolved-scoped-hold"));
-    }
-    let scope = shared(PathSet::included(scope), publisher_holds, &[], None);
-    if scope.is_empty() {
+    let unresolved = unresolved_publication_overlap(own_scope, publisher_holds, publisher);
+    let scoped = !scope.is_empty()
+        || unresolved
+        || (!own_scope.is_empty() && publisher.touched_paths().is_none());
+    verify_publisher(publisher, scoped, &intents)?;
+    if !scoped {
         return Ok(Some(SharedPublicationEvidence::default()));
     }
-    let intents = intents(fleet, &snapshot.doc)?;
-    let host = Host::kernel();
+    let paths =
+        publication_path_set(publisher).ok_or_else(|| unread(item, "touched-unrecorded"))?;
+    if unresolved || unresolved_publication_overlap(&scope, publisher_holds, publisher) {
+        return Err(unread(item, "unresolved-scoped-hold"));
+    }
     let mut holders = Vec::new();
-    for lane in lanes
-        .iter()
-        .filter(|lane| lane.item != item && holds(lane, publisher.repo.as_deref()))
-    {
-        let live = holding(lane, &intents, env, &host);
-        if matches!(live, Holding::Yields) {
-            continue;
-        }
+    for (lane, pair, live) in candidates {
         let held =
             publication_path_set(lane).ok_or_else(|| unread(&lane.item, "touched-unrecorded"))?;
-        if !publication_overlap(&scope, publisher_holds, PathSet::overlap(lane)) {
-            continue;
-        }
         if let Holding::Unknown(cause) = live {
             return Err(unread(&lane.item, &cause));
         }
@@ -1618,15 +1631,16 @@ pub(crate) fn shared_publication_evidence(
             holder_branch(fleet, &lane.item)?.unwrap_or_else(|| lane.item.to_ascii_lowercase());
         let reference = format!("refs/heads/{branch}");
         if let Some((reference, head)) =
-            read_tip(lane, &reference).map_err(|cause| unread(&lane.item, &cause))?
+            read_tip(lane, &reference, &intents).map_err(|cause| unread(&lane.item, &cause))?
         {
-            if unresolved_publication_overlap(&scope, publisher_holds, lane) {
+            if unresolved_publication_overlap(&pair, publisher_holds, lane) {
                 return Err(unread(&lane.item, "unresolved-scoped-hold"));
             }
             holders.push(SharedPublicationHolder {
                 item: lane.item.clone(),
                 reference,
                 head,
+                scope: pair,
                 paths: held,
             });
         }
@@ -1638,22 +1652,44 @@ pub(crate) fn shared_publication_evidence(
     }))
 }
 
-fn publication_overlap(scope: &[String], publisher: PathSet<'_>, holder: PathSet<'_>) -> bool {
-    // Each candidate keeps both original sets for exclusions and narrower
-    // re-admissions when a scope entry names a descendant of their overlap.
-    shared(publisher, holder, &[], None)
+fn publication_pair_scope(publisher: &Lane, holder: &Lane, own_scope: &[String]) -> Vec<String> {
+    let scope: Vec<_> = own_scope
         .iter()
-        .any(|candidate| {
-            scope.iter().any(|scope| {
-                shared_name(candidate, scope).is_some_and(|path| {
-                    !covers(UNCOUNTED_PREFIX, path) && publisher.covers(path) && holder.covers(path)
-                })
-            })
-        })
+        .chain(holder.in_scope.as_deref().unwrap_or_default())
+        .cloned()
+        .collect();
+    if scope.is_empty() {
+        return scope;
+    }
+    // A missing hold cannot prove disjointness. Select the potential
+    // overlap and report the unreadable hold before trying its tip.
+    let held = |lane| match Lane::touched_paths(lane) {
+        Some(_) => PathSet::overlap(lane),
+        None => PathSet::included(&scope),
+    };
+    publication_scope(&scope, held(publisher), held(holder))
+}
+
+fn publication_scope(scope: &[String], publisher: PathSet<'_>, holder: PathSet<'_>) -> Vec<String> {
+    // Keep both sets for exclusions and narrower re-admissions when scope
+    // names a descendant of the overlap.
+    let mut paths = BTreeSet::new();
+    for candidate in shared(publisher, holder, &[], None) {
+        for scope in scope {
+            if let Some(path) = shared_name(&candidate, scope)
+                && !covers(UNCOUNTED_PREFIX, path)
+                && publisher.covers(path)
+                && holder.covers(path)
+            {
+                paths.insert(path.to_owned());
+            }
+        }
+    }
+    paths.into_iter().collect()
 }
 
 fn unresolved_publication_overlap(scope: &[String], publisher: PathSet<'_>, lane: &Lane) -> bool {
-    publication_overlap(scope, publisher, PathSet::included(lane.unresolved_paths()))
+    !publication_scope(scope, publisher, PathSet::included(lane.unresolved_paths())).is_empty()
 }
 
 /// The one lane that [`holds`] and carries every launch blocker, as its
@@ -3632,8 +3668,14 @@ fn current_published_tip(
         if !head.is_some_and(|head| head.branch == branch && head.head == push.head) {
             return Ok(false);
         }
-        hosted_publication_ref(&clis.gh, branch, &push.send, &destinations.repositories)
-            .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
+        hosted_publication_ref(
+            &clis.gh,
+            &clis.resolver,
+            branch,
+            &push.send,
+            &destinations.repositories,
+        )
+        .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
     }
 }
 
@@ -3642,6 +3684,7 @@ fn current_published_tip(
 /// lane record does not grant the watch access to a different transport.
 fn hosted_publication_ref(
     gh: &Path,
+    resolver: &Path,
     branch: &str,
     send: &PublishedRef,
     destinations: &[String],
@@ -3662,8 +3705,8 @@ fn hosted_publication_ref(
         crate::watch::github::handle(gh).adding_env(vec![("GH_HOST".into(), "github.com".into())]);
     let branch = crate::verify::segment(branch);
     for destination in destinations {
-        let repo = public_push_repo(destination)
-            .ok_or_else(|| "unsupported hosted push destination".to_owned())?;
+        let repo = crate::repo::public_endpoint(resolver, destination)
+            .map_err(|cause| format!("hosted push destination: {cause}"))?;
         let path = format!("repos/{repo}/git/ref/heads/{branch}");
         let remote: GitReference = gh
             .object("publication-ref", &path)
@@ -3679,21 +3722,6 @@ fn hosted_publication_ref(
         }
     }
     Ok(true)
-}
-
-/// The public GitHub repository identified by an effective Git push URL.
-pub(super) fn public_push_repo(destination: &str) -> Option<&str> {
-    let repo = [
-        "https://github.com/",
-        "git@github.com:",
-        "ssh://git@github.com/",
-        "ssh://git@ssh.github.com:443/",
-    ]
-    .iter()
-    .find_map(|prefix| destination.strip_prefix(prefix))?;
-    let repo = repo.strip_suffix('/').unwrap_or(repo);
-    let repo = repo.strip_suffix(".git").unwrap_or(repo);
-    crate::verify::validate_repo(repo).is_ok().then_some(repo)
 }
 
 fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<PublishedPaths>> {
@@ -6601,8 +6629,8 @@ mod tests {
                 &path,
                 "KEN-1",
                 &env(),
-                |_, _| Ok(()),
-                |lane, reference| {
+                |_, _, _| Ok(()),
+                |lane, reference, _| {
                     assert_eq!(lane.item, "KEN-2");
                     Ok(pushed.then(|| (reference.to_owned(), "a".repeat(40))))
                 },
@@ -6643,8 +6671,8 @@ mod tests {
             &path,
             "KEN-1",
             &env(),
-            |_, _| Ok(()),
-            |lane, reference| {
+            |_, _, _| Ok(()),
+            |lane, reference, _| {
                 assert_eq!(lane.item, "KEN-3", "the released file needs no tip read");
                 Ok(Some((reference.to_owned(), "a".repeat(40))))
             },

@@ -7670,8 +7670,11 @@ esac
 
 #[test]
 fn a_hosted_publication_reply_includes_the_live_holders_pushed_tip() {
-    use orch_runtime::watch::{self, mail};
+    use orch_runtime::watch::{self, github, mail};
 
+    if !isolated_row("a_hosted_publication_reply_includes_the_live_holders_pushed_tip") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let fleet = Fleet::new(&server);
@@ -7744,11 +7747,38 @@ fn a_hosted_publication_reply_includes_the_live_holders_pushed_tip() {
         lane["touched"] = json!(["shared.rs"]);
         lane
     });
-    lanes[0]["in_scope"] = json!(["shared.rs"]);
+    // Only the co-holder names the shared scope. Both boxes lack the
+    // recorded root; their current launch proofs supply it.
+    lanes[1]["in_scope"] = json!(["shared.rs"]);
+    let opened_at = "2026-01-29T15:20:00Z";
+    let intents = lanes[..2]
+        .iter_mut()
+        .enumerate()
+        .map(|(n, lane)| {
+            let root = lane["mail_root"].take();
+            let item = lane["item"].as_str().unwrap().to_owned();
+            let pane = format!("%{}", n + 1);
+            let launch =
+                json!({"pane": pane, "server": server.pid, "pid": 123, "start": "ticks:4"});
+            lane["session_since"] = opened_at.into();
+            lane["launch"] = launch;
+            json!({
+                "id": format!("launch-session:{item}:1-1"), "op": "launch-session", "target": item,
+                "created_at": opened_at, "outcome": "confirmed", "phase": {
+                    "phase":"window-opened", "pane": pane, "server": server.pid,
+                    "server_start": server.start, "socket": server.socket, "since_ms": 0,
+                    "identity": {"pid": 123, "start":"ticks:4"}, "hosted_mail_root": root,
+                }
+            })
+        })
+        .collect::<Vec<_>>();
     lanes[2]["touched"] = json!(["elsewhere.rs"]);
     lanes[3]["touched"] = json!(["deadline.rs"]);
     lanes[3]["in_scope"] = json!(["deadline.rs"]);
     fleet.set_lanes(lanes.into());
+    let mut record = fleet.runner.fleet();
+    record["intents"] = json!(intents);
+    fleet.runner.write_fleet(&record);
     let unread_head =
         PathBuf::from(git(&unscoped, &["rev-parse", "--absolute-git-dir"])).join("HEAD");
     let slow_head = PathBuf::from(git(&slow, &["rev-parse", "--absolute-git-dir"])).join("HEAD");
@@ -7803,7 +7833,7 @@ exec '{original}' "$@"
         mailbox.join("to-overseer.jsonl"),
         format!(
             "{}\n{}\n{}\n",
-            ask("publication-ask", "KEN-1", clock.wall_secs() + 1, &body),
+            ask("publication-ask", "KEN-1", clock.wall_secs() - 180, &body),
             ask(
                 "expired-publication",
                 "KEN-1",
@@ -7813,7 +7843,7 @@ exec '{original}' "$@"
             ask(
                 "wrong-head-publication",
                 "KEN-1",
-                clock.wall_secs(),
+                clock.wall_secs() + 1,
                 &wrong_head
             ),
         ),
@@ -7875,13 +7905,43 @@ exec '{original}' "$@"
         ),
     )
     .unwrap();
+    let ladder = project.join(".agents/skills/github/scripts/gh-auth-ladder");
+    std::fs::create_dir_all(ladder.parent().unwrap()).unwrap();
+    let renewed = dir.path().join("publication-sign-in-renewed");
+    write_executable(
+        &ladder,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nprintf 'GH_TOKEN=renewed-fixture\\nGITHUB_TOKEN=secondary-fixture\\n'\n",
+            renewed.display()
+        ),
+    );
+    github::install_sign_in(&project);
     let gh = world.gh();
+    let real_gh = gh.with_extension("real");
+    std::fs::rename(&gh, &real_gh).unwrap();
+    write_executable(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+case "$2" in
+  repos/o/r/git/matching-refs/heads/*)
+    if [ "$GH_TOKEN" != renewed-fixture ] || [ "$GITHUB_TOKEN" != secondary-fixture ]; then
+      echo 'gh: expired fixture (HTTP 401)' >&2
+      exit 1
+    fi ;;
+esac
+exec '{}' "$@"
+"#,
+            real_gh.display()
+        ),
+    );
     let publication_mail = project.join(".agents/skills/mailbox/scripts/lane-mail");
     let mut settings = settings_with(
         &project,
         &[
             ("RECONCILE_GH_CLI", gh.to_str().unwrap()),
             ("LANE_MAIL_CLI", publication_mail.to_str().unwrap()),
+            ("ORCH_WATCH_MAIL_INTERVAL", "180"),
         ],
     );
     settings.reach = Some(agent_runtime::effects::Reach {
@@ -7936,6 +7996,7 @@ exec '{original}' "$@"
         .find(|envelope| envelope["re"] == "publication-ask")
         .unwrap_or_else(|| panic!("{output}"));
     assert!(!output.contains("expired-publication"));
+    assert!(renewed.exists());
     let refused = output
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -7957,7 +8018,7 @@ exec '{original}' "$@"
     assert_eq!(
         evidence["holders"],
         json!([{
-            "item": "KEN-2", "ref": peer_ref, "head": pushed,
+            "item": "KEN-2", "ref": peer_ref, "head": pushed, "scope":["shared.rs"],
             "paths": {"include": ["shared.rs"], "exclude": []},
         }])
     );

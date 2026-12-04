@@ -33,7 +33,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_runtime::clock;
 use agent_runtime::journal::Env;
@@ -51,7 +51,7 @@ use crate::verify::wire::{
     WorkflowsPage,
 };
 use crate::verify::{
-    self, ACTIONS_SEARCH_CAP, Answer, Failed, Gh, MAX_PAGES, PER_PAGE, Page, Unrun,
+    self, ACTIONS_SEARCH_CAP, Answer, Budget, Failed, Gh, MAX_PAGES, PER_PAGE, Page, Unrun,
 };
 use crate::watch::{Baseline, Body, Change, Event, Produced, Tick};
 
@@ -218,11 +218,19 @@ pub(crate) fn credential_env(credential: &[(String, OsString)]) -> Vec<(&str, &O
 /// works, the ladder's refusal naming each source it tried and why that
 /// failed, after any warning the ladder printed first; a ladder that never
 /// started or gave no answer is the runner's error.
+pub fn select_sign_in(project: &Path, current: &[(String, OsString)]) -> Result<Credential> {
+    select_sign_in_bounded(project, current, GH_AUTH_LADDER_TIMEOUT)
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the watch's run of the github skill's credential ladder through the one runner, at its start and on a refused sign-in"
 )]
-pub fn select_sign_in(project: &Path, current: &[(String, OsString)]) -> Result<Credential> {
+fn select_sign_in_bounded(
+    project: &Path,
+    current: &[(String, OsString)],
+    bound: Duration,
+) -> Result<Credential> {
     let env = credential_env(current);
     let out = agent_runtime::host::run_tagged_in(
         "watch",
@@ -234,7 +242,7 @@ pub fn select_sign_in(project: &Path, current: &[(String, OsString)]) -> Result<
             cwd: None,
             env: &env,
         },
-        GH_AUTH_LADDER_TIMEOUT,
+        bound,
     )?;
     if !out.status.success() {
         let stderr = agent_runtime::host::stderr_text(&out);
@@ -287,21 +295,70 @@ fn renewals_of(sign_in: &SignIn) -> std::sync::MutexGuard<'_, Renewals> {
     sign_in.standing.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Give a short-deadline duty the same sign-in and renewal path as ordinary
+/// watch reads, including time spent waiting on an in-progress renewal.
+#[derive(Clone, Copy)]
+struct ReadDeadline<'a> {
+    clock: &'a dyn clock::Clock,
+    deadline: Instant,
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the hosted evidence deadline uses the watch clock for renewal and lock waits"
+)]
+impl ReadDeadline<'_> {
+    fn remaining(self) -> Result<Duration> {
+        let left = self.deadline.saturating_duration_since(self.clock.now());
+        if left.is_zero() {
+            return Err(refused("github-read-deadline", &[]));
+        }
+        Ok(left)
+    }
+
+    fn standing(self, sign_in: &SignIn) -> Result<std::sync::MutexGuard<'_, Renewals>> {
+        use std::sync::TryLockError;
+        loop {
+            let left = self.remaining()?;
+            match sign_in.standing.try_lock() {
+                Ok(standing) => return Ok(standing),
+                Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    self.clock.sleep(left.min(Duration::from_millis(20)))
+                }
+            }
+        }
+    }
+}
+
+fn read_standing<'a>(
+    sign_in: &'a SignIn,
+    budget: Option<ReadDeadline<'_>>,
+) -> Result<std::sync::MutexGuard<'a, Renewals>> {
+    match budget {
+        Some(budget) => budget.standing(sign_in),
+        None => Ok(renewals_of(sign_in)),
+    }
+}
+
 /// The pair a child that reads GitHub takes over this process's
 /// environment, and the renewal it was selected by.
-fn sign_in_now() -> (Credential, u64) {
+fn sign_in_now(budget: Option<ReadDeadline<'_>>) -> Result<(Credential, u64)> {
     match SIGN_IN.get() {
-        None => (Credential::new(), 0),
+        None => Ok((Credential::new(), 0)),
         Some(sign_in) => {
-            let standing = renewals_of(sign_in);
-            (standing.pairs.clone(), standing.generation)
+            let standing = read_standing(sign_in, budget)?;
+            Ok((standing.pairs.clone(), standing.generation))
         }
     }
 }
 
 /// The renewed pair for a child the watch starts outside the handle.
 pub(crate) fn renewed_credential() -> Credential {
-    sign_in_now().0
+    match SIGN_IN.get() {
+        None => Credential::new(),
+        Some(sign_in) => renewals_of(sign_in).pairs.clone(),
+    }
 }
 
 /// The refusal of a sign-in that could not be renewed: `cause` one word,
@@ -325,16 +382,24 @@ enum Renewal {
 /// renewal is taken as it stands, a failed one standing refuses at once,
 /// else the ladder runs. The lock is held while it runs, so the reads of
 /// other duties wait for its pair rather than run it again.
-fn renew_sign_in(seen: u64) -> Result<Renewal> {
+fn renew_sign_in(seen: u64, budget: Option<ReadDeadline<'_>>) -> Result<Renewal> {
     let Some(sign_in) = SIGN_IN.get() else {
         return Ok(Renewal::Unowned);
     };
-    let mut standing = renewals_of(sign_in);
+    let mut standing = read_standing(sign_in, budget)?;
     if let Some((cause, detail)) = &standing.failed {
         return Err(sign_in_failed(cause, detail));
     }
     if standing.generation == seen {
-        match select_sign_in(&sign_in.project, &standing.pairs) {
+        let bound = match budget {
+            Some(budget) => budget.remaining()?.min(GH_AUTH_LADDER_TIMEOUT),
+            None => GH_AUTH_LADDER_TIMEOUT,
+        };
+        let selected = select_sign_in_bounded(&sign_in.project, &standing.pairs, bound);
+        if let Some(budget) = budget {
+            budget.remaining()?;
+        }
+        match selected {
             Ok(pairs) => {
                 standing.pairs = pairs;
                 standing.generation += 1;
@@ -357,7 +422,7 @@ fn renew_sign_in(seen: u64) -> Result<Renewal> {
 
 /// A read under a renewed pair refused again: the refusal stands until the
 /// GitHub duty's next pass, as a failed renewal does.
-fn refused_again(failed: &Failed) -> Error {
+fn refused_again(failed: &Failed, budget: Option<ReadDeadline<'_>>) -> Result<Error> {
     let cause = if failed.exit == Some(4) {
         "exit-4"
     } else {
@@ -365,9 +430,9 @@ fn refused_again(failed: &Failed) -> Error {
     };
     let detail = failed.detail();
     if let Some(sign_in) = SIGN_IN.get() {
-        renewals_of(sign_in).failed = Some((cause.to_owned(), detail.clone()));
+        read_standing(sign_in, budget)?.failed = Some((cause.to_owned(), detail.clone()));
     }
-    sign_in_failed(cause, &detail)
+    Ok(sign_in_failed(cause, &detail))
 }
 
 /// The GitHub duty's pass may run the ladder again.
@@ -411,6 +476,36 @@ pub(super) fn fleet_app_login(project: &Path) -> std::result::Result<String, Str
     }
 }
 
+/// GitHub reads for a public repository whose evidence expires this turn.
+pub(super) struct BudgetedReader<'a> {
+    gh: Gh<'a>,
+    budget: ReadDeadline<'a>,
+}
+
+impl<'a> BudgetedReader<'a> {
+    pub(super) fn public(
+        program: &Path,
+        clock: &'a dyn clock::Clock,
+        deadline: Instant,
+        tag: &'static str,
+    ) -> Self {
+        Self {
+            gh: Gh::within(program, Budget::until(clock, deadline))
+                .tagged(tag)
+                .adding_env(vec![("GH_HOST".into(), "github.com".into())]),
+            budget: ReadDeadline { clock, deadline },
+        }
+    }
+
+    pub(super) fn object<T: DeserializeOwned>(
+        &self,
+        read: &'static str,
+        path: &str,
+    ) -> Result<Option<T>> {
+        self.gh.object_with_deadline(read, path, Some(self.budget))
+    }
+}
+
 /// The watch's reads over the one handle: GitHub's 404 is the answer
 /// `None`, every other failure the read's refusal under the duty's keys.
 impl Gh<'_> {
@@ -419,18 +514,31 @@ impl Gh<'_> {
     /// sign-in is renewed and the read asked once more; one that cannot be
     /// renewed refuses `github-auth-failed`. `flags` follow the path.
     fn answer(&self, read: &'static str, path: &str, flags: &[&str]) -> Result<Option<Vec<u8>>> {
+        self.answer_with_deadline(read, path, flags, None)
+    }
+
+    fn answer_with_deadline(
+        &self,
+        read: &'static str,
+        path: &str,
+        flags: &[&str],
+        budget: Option<ReadDeadline<'_>>,
+    ) -> Result<Option<Vec<u8>>> {
         let args: Vec<&str> = ["api", path].iter().chain(flags).copied().collect();
-        let (pairs, seen) = sign_in_now();
+        let (pairs, seen) = sign_in_now(budget)?;
         let answer = match self.adding_env(pairs).run(read, &args, None) {
-            Ok(Answer::Failed(failed)) if failed.sign_in_refused() => match renew_sign_in(seen)? {
-                Renewal::Unowned => Ok(Answer::Failed(failed)),
-                Renewal::Selected(pairs) => match self.adding_env(pairs).run(read, &args, None) {
-                    Ok(Answer::Failed(again)) if again.sign_in_refused() => {
-                        return Err(refused_again(&again));
-                    }
-                    other => other,
-                },
-            },
+            Ok(Answer::Failed(failed)) if failed.sign_in_refused() => {
+                match renew_sign_in(seen, budget)? {
+                    Renewal::Unowned => Ok(Answer::Failed(failed)),
+                    Renewal::Selected(pairs) => match self.adding_env(pairs).run(read, &args, None)
+                    {
+                        Ok(Answer::Failed(again)) if again.sign_in_refused() => {
+                            return Err(refused_again(&again, budget)?);
+                        }
+                        other => other,
+                    },
+                }
+            }
             other => other,
         };
         match answer {
@@ -450,7 +558,16 @@ impl Gh<'_> {
         read: &'static str,
         path: &str,
     ) -> Result<Option<T>> {
-        match self.answer(read, path, &[])? {
+        self.object_with_deadline(read, path, None)
+    }
+
+    fn object_with_deadline<T: DeserializeOwned>(
+        &self,
+        read: &'static str,
+        path: &str,
+        budget: Option<ReadDeadline<'_>>,
+    ) -> Result<Option<T>> {
+        match self.answer_with_deadline(read, path, &[], budget)? {
             None => Ok(None),
             Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
                 refused(

@@ -640,17 +640,20 @@ fn pushed_shared_tip(
     worktree: &Path,
     lane: &state::Lane,
     reference: &str,
+    intents: &[agent_runtime::intent::Intent],
 ) -> std::result::Result<Option<(String, String)>, String> {
     let mut reference = reference.to_owned();
-    let host = crate::watch::hosted::host_of(lane);
-    if host != "local" {
-        let root = crate::watch::hosted::mail_root(lane).map_err(str::to_owned)?;
+    use crate::watch::hosted;
+    if let Some(host) = lane.mail_host() {
         let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
-        let attached =
-            crate::watch::hosted::worktree_head_evidence(&scripts, host, &lane.item, root, false)?
-                .ok_or_else(|| "holder-branch-detached".to_owned())?;
+        let rooted = hosted::publication_root(lane, intents, || Some(READ))?;
+        let root = hosted::mail_root(&rooted)?;
+        let attached = hosted::worktree_head_evidence(&scripts, host, &lane.item, root, false)?
+            .ok_or_else(|| "holder-branch-detached".to_owned())?;
         reference = format!("refs/heads/{}", attached.branch);
-    } else if let Some(root) = &lane.mail_root {
+    } else if !lane.session_channel()
+        && let Some(root) = &lane.mail_root
+    {
         reference = git(
             Path::new(root),
             "shared-holder-branch",
@@ -763,7 +766,15 @@ fn check_shared_trial(
         settings,
         worktree,
         "shared-paths",
-        &["diff", "--name-only", "--no-renames", "-z", &range, "--"],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            &range,
+            "--",
+        ],
     )
     .map_err(|cause| unread(&cause))?;
     let changed = std::str::from_utf8(&changed).map_err(|_| unread("invalid-shared-paths"))?;
@@ -865,6 +876,7 @@ fn check_shared(
                 &send.head,
                 send.transport.clone(),
             ),
+            settings.watch.get()?.mail_interval,
             &agent_runtime::clock::SystemClock,
         )?
     } else {
@@ -873,7 +885,7 @@ fn check_shared(
             &fleet,
             item,
             env,
-            |lane, _scoped| {
+            |lane, _scoped, _intents| {
                 if let Some(root) = &lane.mail_root {
                     let root = fs::canonicalize(root)
                         .map_err(|_| shared_unread(item, "publisher-worktree-unread"))?;
@@ -883,7 +895,9 @@ fn check_shared(
                 }
                 Ok(())
             },
-            |lane, reference| pushed_shared_tip(settings, worktree, lane, reference),
+            |lane, reference, intents| {
+                pushed_shared_tip(settings, worktree, lane, reference, intents)
+            },
         )?;
         let Some(evidence) = evidence else {
             return Ok(());
@@ -897,13 +911,25 @@ fn check_shared(
                 return Err(shared_unread(item, "read-publication-destination-identity"));
             }
             SharedDestination::Other => {
-                if !origin().is_ok_and(|repo| {
-                    send.repositories.iter().all(|endpoint| {
-                        admission::public_push_repo(endpoint)
-                            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&repo))
-                    })
-                }) {
-                    return Err(shared_unread(item, "push-destination-unbound"));
+                let repo = origin().map_err(|cause| match cause {
+                    crate::repo::Unread::Unresolved => {
+                        shared_unread(item, "push-destination-unbound")
+                    }
+                    _ => shared_unread(item, "read-publication-destination-identity"),
+                })?;
+                for endpoint in &send.repositories {
+                    match crate::repo::public_endpoint(&resolver, endpoint) {
+                        Ok(candidate) if candidate.eq_ignore_ascii_case(&repo) => {}
+                        Ok(_) | Err(crate::repo::Unread::Unresolved) => {
+                            return Err(shared_unread(item, "push-destination-unbound"));
+                        }
+                        Err(_) => {
+                            return Err(shared_unread(
+                                item,
+                                "read-publication-destination-identity",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1738,6 +1764,36 @@ fn finish_restack_stage(
         },
         Err(cause) => format!("unrecorded cause={cause}"),
     }
+}
+
+/// An older configured transport can overwrite the attempt without running
+/// its shared check. Verify the selected executable before giving it the send.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read-only help from the exact configured transport in its publication environment"
+)]
+fn require_shared_check(cli: &Path, cwd: &Path, item: &str) -> Result<()> {
+    let help = host::run_tagged_in(
+        TAG,
+        "worktree",
+        cli,
+        "push-help",
+        &["push", "--help"],
+        Place {
+            cwd: Some(cwd),
+            env: settings::worktree_env(),
+        },
+        READ,
+    )
+    .map_err(|error| shared_unread(item, error.key()))?;
+    if help.status.success()
+        && host::stdout_text(&help)
+            .lines()
+            .any(|line| line == "Managed attempt capability: shared-check-v1.")
+    {
+        return Ok(());
+    }
+    Err(shared_unread(item, "worktree-shared-check-unsupported"))
 }
 
 /// `worktree push` in the worktree through the one runner, in its own
@@ -3077,7 +3133,12 @@ fn run_resolved(
         seed_shared_check(&attempt_path, path, settings, flags, &worktree, &item)
     };
     let mut push = match shared_check.and_then(|seeded| {
-        let pushed = push_once(cli, cwd, &worktree, &args, preserve);
+        let pushed = if seeded {
+            require_shared_check(cli, cwd, &item)
+                .and_then(|()| push_once(cli, cwd, &worktree, &args, preserve))
+        } else {
+            push_once(cli, cwd, &worktree, &args, preserve)
+        };
         if seeded && pushed.is_err() {
             fs::remove_file(&attempt_path)
                 .map_err(|e| agent_runtime::Error::io("push-attempt-remove", &attempt_path, e))?;

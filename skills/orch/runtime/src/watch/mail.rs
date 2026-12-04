@@ -69,13 +69,14 @@ use crate::error::{Error, Result};
 use crate::mailbox::{
     BoxEvents, Cursor, Drain, Drained, Envelope, Mailbox, PUBLICATION_WAIT, PublicationRequest,
     PublicationTransport, Receipts, Refusal, Resolved, publication_branch, publication_oid,
+    publication_wait,
 };
 use crate::ops::admission::{holder_branch, shared_publication_evidence};
 use crate::ops::mail::MailCursor;
 use crate::schedule::Duty;
 use crate::settings::Settings;
 use crate::state::{self, FleetState, Lane, LaneStatus};
-use crate::verify::{Budget, Gh, segment};
+use crate::verify::segment;
 use crate::watch::ended;
 use crate::watch::hosted::Unread;
 use crate::watch::wake::{OVERSEER_TARGET, UNREAD_KIND};
@@ -617,7 +618,7 @@ fn publication_destination(request: &PublicationRequest, attached_branch: &str) 
     }
 }
 
-fn publication_time_left(stamp: Option<&str>, wall: u64) -> Option<Duration> {
+fn publication_time_left(stamp: Option<&str>, wall: u64, interval: Duration) -> Option<Duration> {
     let asked = agent_runtime::clock::epoch_secs(stamp?)?;
     if asked.saturating_sub(wall) > PUBLICATION_WAIT.as_secs() {
         return None;
@@ -625,9 +626,10 @@ fn publication_time_left(stamp: Option<&str>, wall: u64) -> Option<Duration> {
     // A host slightly ahead of the controller may still be waiting.
     // Treat that ask as age zero, with the sender's monotonic cutoff intact.
     let age = Duration::from_secs(wall.saturating_sub(asked));
-    PUBLICATION_WAIT
+    publication_wait(interval)
         .checked_sub(age)
         .filter(|left| !left.is_zero())
+        .map(|left| left.min(PUBLICATION_WAIT))
 }
 
 fn publication_mailbox_matches(
@@ -648,14 +650,16 @@ fn publication_mailbox_matches(
 
 fn pushed_holder_tip(
     scripts: &Path,
-    gh: &Gh<'_>,
+    gh: &super::github::BudgetedReader<'_>,
     repo: &str,
     lane: &Lane,
     recorded_ref: &str,
+    intents: &[Intent],
     remaining: impl Fn() -> Option<Duration>,
 ) -> std::result::Result<Option<(String, String)>, String> {
     let reference = if let Some(host) = lane.mail_host() {
-        let root = super::hosted::mail_root(lane)?;
+        let rooted = super::hosted::publication_root(lane, intents, &remaining)?;
+        let root = super::hosted::mail_root(&rooted)?;
         let attached = super::hosted::worktree_head_evidence_bounded(
             scripts, host, &lane.item, root, false, remaining,
         )?
@@ -1138,7 +1142,8 @@ impl MailDuty {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(unread_publication)?
             .as_secs();
-        let Some(left) = publication_time_left(envelope.at.as_deref(), wall) else {
+        let Some(left) = publication_time_left(envelope.at.as_deref(), wall, self.config.interval)
+        else {
             // No publisher is still waiting on an expired technical ask.
             return Ok(true);
         };
@@ -1150,33 +1155,52 @@ impl MailDuty {
         if remaining().is_none() {
             return Ok(true);
         }
-        let gh = Gh::within(&self.publication_gh, Budget::until(tick.clock, deadline))
-            .tagged("mail")
-            .adding_env(vec![("GH_HOST".into(), "github.com".into())]);
+        let gh = super::github::BudgetedReader::public(
+            &self.publication_gh,
+            tick.clock,
+            deadline,
+            "mail",
+        );
         let mut mailbox_verified = false;
         let evidence = shared_publication_evidence(
             &self.config.fleet,
             &drain.item,
             &Env::system()?,
-            |publisher, scoped| {
-                mailbox_verified = publication_mailbox_matches(publisher, drain, host, &request);
+            |publisher, scoped, intents| {
+                let rooted = super::hosted::publication_root(publisher, intents, remaining)
+                    .map_err(|cause| unread_publication(format!("publisher-mail-root: {cause}")))?;
+                // A root can fail recovery independently of the earlier drain.
+                super::hosted::mail_root(&rooted)
+                    .map_err(|cause| unread_publication(format!("publisher-mail-root: {cause}")))?;
+                mailbox_verified = publication_mailbox_matches(&rooted, drain, host, &request);
                 if !mailbox_verified {
-                    return Err(unread_publication("publisher-mailbox-mismatch"));
+                    return Err(crate::Error::Artifact {
+                        key: "publication-mailbox-mismatch",
+                        cause: request.item.clone(),
+                    });
                 }
                 if scoped {
-                    self.verify_publication(scripts, host, publisher, &request, remaining)?;
+                    self.verify_publication(scripts, host, &rooted, &request, remaining)?;
                 }
                 Ok(())
             },
-            |holder, reference| {
-                pushed_holder_tip(scripts, &gh, &request.repo, holder, reference, remaining)
+            |holder, reference, intents| {
+                pushed_holder_tip(
+                    scripts,
+                    &gh,
+                    &request.repo,
+                    holder,
+                    reference,
+                    intents,
+                    remaining,
+                )
             },
         );
         // Sender registration is the authority for a bound negative answer.
         if !mailbox_verified {
             return match evidence {
                 Err(Error::Artifact {
-                    key: "publication-read-unavailable",
+                    key: "publication-mailbox-mismatch",
                     ..
                 })
                 | Ok(None) => Ok(false),
@@ -1585,7 +1609,10 @@ mod tests {
             (Some(stamp(now + limit + 1)), None),
             (None, None),
         ] {
-            assert_eq!(publication_time_left(at.as_deref(), now), remaining);
+            assert_eq!(
+                publication_time_left(at.as_deref(), now, Duration::ZERO),
+                remaining
+            );
         }
     }
 

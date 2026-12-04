@@ -651,9 +651,8 @@ fn fetch_bytes(
     }
 }
 
-fn status_worktree(scripts: &Path, host: &str, item: &str) -> Result<String, String> {
-    let out = lane_host(
-        scripts,
+fn status_worktree(host: &str, item: &str, bound: Duration) -> Result<String, String> {
+    let out = crate::provider::call(
         host,
         &[
             "status",
@@ -663,7 +662,11 @@ fn status_worktree(scripts: &Path, host: &str, item: &str) -> Result<String, Str
             "claude",
             "--worktree",
         ],
-    )?;
+        None,
+        bound.min(READ_BOUND),
+        TAG,
+    )
+    .map_err(|failure| failure.to_string())?;
     if !out.status.success() {
         return Err(cause_of("status", &out));
     }
@@ -3568,10 +3571,46 @@ pub(super) fn needs_mail_root(lane: &Lane) -> bool {
 /// still bind the lane to its launch identity, which lets its provider
 /// prove the owned worktree while that worker runs.
 pub(super) fn with_session_root<'a>(
-    scripts: &Path,
+    _scripts: &Path,
     lane: &'a Lane,
     intents: &[Intent],
     caps: Capabilities,
+) -> Result<Cow<'a, Lane>, String> {
+    session_root(lane, intents, || {
+        caps.worktree_status
+            .then(|| status_worktree(host_of(lane), &lane.item, READ_BOUND))
+            .transpose()
+    })
+}
+
+/// Resolve the current launch proof under the publication evidence budget.
+pub(crate) fn publication_root<'a>(
+    lane: &'a Lane,
+    intents: &[Intent],
+    remaining: impl Fn() -> Option<Duration>,
+) -> Result<Cow<'a, Lane>, String> {
+    if !needs_mail_root(lane) {
+        return Ok(Cow::Borrowed(lane));
+    }
+    let bound = || {
+        remaining()
+            .map(|left| left.min(READ_BOUND))
+            .ok_or_else(|| "read-deadline-passed".to_owned())
+    };
+    session_root(lane, intents, || {
+        let host = host_of(lane);
+        let caps = crate::provider::capabilities(host, bound()?, TAG)
+            .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))?;
+        caps.worktree_status
+            .then(|| status_worktree(host, &lane.item, bound()?))
+            .transpose()
+    })
+}
+
+fn session_root<'a>(
+    lane: &'a Lane,
+    intents: &[Intent],
+    read_root: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<Cow<'a, Lane>, String> {
     if lane.mail_root_confirmed
         || lane.harness.as_deref() != Some("claude")
@@ -3588,9 +3627,10 @@ pub(super) fn with_session_root<'a>(
         .filter(|root| !root.is_empty())
     {
         Some(root) => root.to_owned(),
-        None if caps.worktree_status && lane.status == LaneStatus::Running => {
-            status_worktree(scripts, host_of(lane), &lane.item)?
-        }
+        None if lane.status == LaneStatus::Running => match read_root()? {
+            Some(root) => root,
+            None => return Ok(Cow::Borrowed(lane)),
+        },
         None => return Ok(Cow::Borrowed(lane)),
     };
     let mut lane = lane.clone();

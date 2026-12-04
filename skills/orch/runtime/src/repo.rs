@@ -52,14 +52,19 @@ pub fn resolver(project: &Path) -> PathBuf {
 /// The repository of the checkout at `dir`, read by the resolver at
 /// `resolver` (`kendex_github_resolve_gh_repo`).
 pub fn of(resolver: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(resolver, dir, "kendex_github_resolve_gh_repo")
+    resolve(resolver, Some(dir), "kendex_github_resolve_gh_repo", None)
 }
 
 /// The remote-tracking ref of the branch a publication from the checkout
 /// at `dir` lands on: `WORKTREE_DEFAULT_BRANCH`, else GitHub's default read
 /// under the credential `worktree push` selects, else `origin/HEAD`.
 pub(crate) fn publication_base(project: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(&resolver(project), dir, "kendex_github_default_branch")
+    resolve(
+        &resolver(project),
+        Some(dir),
+        "kendex_github_default_branch",
+        None,
+    )
 }
 
 /// The repository a lane works in: the one its record names, else the
@@ -76,31 +81,50 @@ pub fn of_lane(recorded: Option<&str>, project: &Path) -> Result<String, Unread>
 /// github.com (`kendex_github_origin_slug`): read offline, and not judged
 /// by the classes, as the resolver prints it.
 pub fn origin(resolver: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(resolver, dir, "kendex_github_origin_slug")
+    resolve(resolver, Some(dir), "kendex_github_origin_slug", None)
+}
+
+/// Classify a credential-free effective endpoint with the same identity
+/// rules as the checkout's origin, without applying Git rewrites again.
+pub(crate) fn public_endpoint(resolver: &Path, endpoint: &str) -> Result<String, Unread> {
+    if endpoint.contains(['\n', '\r', '\0']) {
+        return Err(Unread::Unresolved);
+    }
+    resolve(resolver, None, "kendex_github_origin_slug", Some(endpoint))
 }
 
 #[allow(
     clippy::disallowed_methods,
     reason = "the one reader of a checkout's repository, the github package's resolver run through the one runner in that checkout; it acts on nothing"
 )]
-fn resolve(resolver: &Path, dir: &Path, function: &'static str) -> Result<String, Unread> {
+fn resolve(
+    resolver: &Path,
+    dir: Option<&Path>,
+    function: &'static str,
+    endpoint: Option<&str>,
+) -> Result<String, Unread> {
     let library = resolver.display().to_string();
-    let place = dir.display().to_string();
+    let place = dir.map(|dir| dir.display().to_string()).unwrap_or_default();
     // gh reads GitHub under the watch's renewed sign-in where one stands.
-    let credential = crate::watch::github::renewed_credential();
+    let credential = if endpoint.is_some() {
+        Vec::new()
+    } else {
+        crate::watch::github::renewed_credential()
+    };
     let mut env = crate::watch::github::credential_env(&credential);
     env.extend([
         ("GH_REPO", OsStr::new("")),
         ("GITHUB_REPOSITORY", OsStr::new("")),
     ]);
-    let out = host::run_tagged_in(
-        TAG,
-        "bash",
-        Path::new("bash"),
-        function,
-        &[
-            "-c",
-            r#"source "$1" || exit 3
+    let bash =
+        crate::ready::on_path("bash").ok_or_else(|| Unread::Failed("bash unavailable".into()))?;
+    let mut args = vec![
+        "-c",
+        r#"source "$1" || exit 3
+                if [ "$#" -eq 4 ]; then
+                    endpoint=$4
+                    git() { printf '%s\n' "$endpoint"; }
+                fi
                 if [ "$2" = kendex_github_default_branch ]; then
                     lib=${1%/*}
                     source "$lib/repo-settings.sh" && source "$lib/kendex-env.sh" && source "$lib/gh-auth.sh" && source "$lib/settings-names.sh" || exit 3
@@ -117,13 +141,20 @@ fn resolve(resolver: &Path, dir: &Path, function: &'static str) -> Result<String
                 else
                     "$2" "$3"
                 fi"#,
-            "repo",
-            &library,
-            function,
-            &place,
-        ],
+        "repo",
+        &library,
+        function,
+        &place,
+    ];
+    args.extend(endpoint);
+    let out = host::run_tagged_in(
+        TAG,
+        "bash",
+        &bash,
+        function,
+        &args,
         host::Place {
-            cwd: Some(dir),
+            cwd: dir,
             env: &env,
         },
         BOUND,
