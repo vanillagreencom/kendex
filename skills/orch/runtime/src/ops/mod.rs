@@ -575,6 +575,9 @@ pub(crate) fn admit_launch_key(item: &str, tracker: Option<&str>) -> Result<()> 
 /// live effect reads ([`judge_effect_settings`]), then a start's or a
 /// transfer's own admission, the hand-over's.
 pub fn admit(request: &Request, settings: &Settings) -> Result<()> {
+    if matches!(request, Request::RequestTransfer(_)) {
+        controller::admit_handover_host(settings.engine.launch_host.get()?)?;
+    }
     let duty = match request {
         Request::LaunchLane(r) => {
             admit_launch_key(&r.item, r.tracker.as_deref())?;

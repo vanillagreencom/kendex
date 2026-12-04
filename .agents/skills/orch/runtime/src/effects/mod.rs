@@ -455,6 +455,8 @@ pub fn run(
             recorded.current_host().unwrap_or(LaunchHost::Tmux),
             recorded.current_socket(),
         )
+    } else if matches!(request, Request::RequestTransfer(_)) {
+        (LaunchHost::Tmux, recorded.fleet_socket())
     } else {
         (settings.engine.launch_host.get()?, recorded.fleet_socket())
     };

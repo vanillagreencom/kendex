@@ -3932,13 +3932,8 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(
-                &record,
-                Some((
-                    agent_runtime::intent::EffectOp::RequestTransfer,
-                    &loaded.engine.launch_host,
-                )),
-            )?;
+            controller::transition::admit_handover_host(loaded.engine.launch_host.get()?)?;
+            let reach = reach.named(&record, None)?;
             let r = Request::RequestTransfer(Box::new(request_file(&request)?));
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);

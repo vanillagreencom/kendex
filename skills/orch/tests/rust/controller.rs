@@ -8864,166 +8864,102 @@ fn run_hook(
 const MODEL_SWITCHED: &str = "lane-mail-check: model-switched=fable observed=claude-sonnet-5-5";
 
 #[test]
-fn a_herdr_controllers_model_switch_publishes_the_successor_and_retains_fleet_tmux_reach() {
-    use agent_runtime::launch::shell_quote;
-
+fn both_controller_entry_points_refuse_herdr_handovers_before_persisting() {
     if !PrivateHerdrController::available() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
-    let runner = suite_runner(&server, "stub-confirm");
-    runner.init_fleet();
-    let root = runner.state_dir().canonicalize().unwrap();
-    let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
-    let socket = core.root.join("hc.sock");
-    let hooks = root.join(".claude/hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    let payload = root.join("model-switch.json");
-    let result = root.join("model-switch-result");
-    let diagnostic = root.join("model-switch-stderr");
-    let harness = root.join("claude");
-    let shell = |path: &Path| shell_quote(path.to_str().unwrap());
-    let trigger = "while IFS= read -r line; do\n";
-    let stub = std::fs::read_to_string(stub("stub-confirm")).unwrap();
-    assert_eq!(stub.matches(trigger).count(), 1);
-    write_executable(
-        &harness,
-        stub.replace(
-            trigger,
-            &format!(
-                "{trigger}  if [ \"$line\" = 'switch model now' ]; then\n    AGENT_RUNTIME_HOST=hc HC_SOCKET={socket} ORCH_STATE_DIR={root} AGENT_RUNTIME_HARNESS_BINARIES=claude={harness} LANE_MAIL_CLI={mail} {orch} --no-private-env turn-end --hook-dir {hooks} <{payload} >{result} 2>{diagnostic}\n    continue\n  fi\n",
-                socket = shell(&socket),
-                root = shell(&root),
-                mail = shell(lane_mail()),
-                harness = shell(&harness),
-                orch = shell(&binary()),
-                hooks = shell(&hooks),
-                payload = shell(&payload),
-                result = shell(&result),
-                diagnostic = shell(&diagnostic),
-            ),
-        ),
-    );
-
-    let fleet_socket = server.socket.to_str().unwrap();
-    let mut fleet = runner.fleet();
-    fleet["controller"] = json!({"server_socket": fleet_socket});
-    runner.write_fleet(&fleet);
-    let mut launch = pending(&root);
-    launch["model"] = json!("fable");
-    let started = runner.op_fleet_env(
-        &json!({"op": "start-controller", "controller": launch}),
-        &[
-            ("AGENT_RUNTIME_HOST", "hc"),
-            ("HC_SOCKET", socket.to_str().unwrap()),
-            (
-                "AGENT_RUNTIME_HARNESS_BINARIES",
-                &format!("claude={}", harness.display()),
-            ),
-        ],
-    );
-    let outcome = effect_report(&started);
-    assert_eq!(outcome["intent"]["outcome"], "confirmed", "{outcome}");
-    let predecessor = runner.fleet()["controller"].clone();
-    let generation = predecessor["generation"].as_u64().unwrap();
-    let address = predecessor["herdr"]["terminal"]["address"]
-        .as_str()
+    for (source, successor) in [("tmux", "hc"), ("hc", "tmux"), ("hc", "hc")] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let runner = suite_runner(&server, "stub-confirm");
+        runner.init_fleet();
+        let root = runner.state_dir().canonicalize().unwrap();
+        let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
+        let socket = core.root.join("hc.sock");
+        let record = agent_runtime::record::fleet_path(&root);
+        let opened = runner.op_fleet_env(
+            &json!({"op": "start-controller", "controller": pending(&root)}),
+            &[
+                ("AGENT_RUNTIME_HOST", source),
+                ("HC_SOCKET", socket.to_str().unwrap()),
+            ],
+        );
+        let start = effect_report(&opened);
+        assert_eq!(start["intent"]["outcome"], "confirmed", "{start}");
+        let baseline = std::fs::read(&record).unwrap();
+        let current = runner.fleet()["controller"].clone();
+        assert_eq!(current.get("herdr").is_some(), source == "hc");
+        let request = root.join("transfer.json");
+        let mut transfer = request_for(&current, &root, "live");
+        let brief = root.join("transfer-brief.md");
+        let handoff = root.join("transfer-handoff.md");
+        std::fs::write(&brief, "Continue the fleet.\n").unwrap();
+        std::fs::write(
+            &handoff,
+            format!("Start here: generation={}\n", current["generation"]),
+        )
         .unwrap();
-    std::fs::write(
-        &payload,
-        json!({
-            "hook_event_name": "PostModelSwitch",
-            "session_id": predecessor["session_id"],
-            "to_model": "claude-sonnet-5-5",
-            "cwd": root,
-        })
-        .to_string(),
-    )
-    .unwrap();
-    core.run(&["send", address, "switch model now"]);
-    wait_until(
-        "model recovery is admitted or the hook replies",
-        SETTLE,
-        || {
-            runner.fleet()["intents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|intent| intent["op"] == "request-transfer")
-                || std::fs::metadata(&result).is_ok_and(|meta| meta.len() > 0)
-        },
-    );
-    assert!(
-        runner.fleet()["intents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|intent| intent["op"] == "request-transfer"),
-        "stdout: {:?}\nstderr: {:?}",
-        std::fs::read_to_string(&result),
-        std::fs::read_to_string(&diagnostic),
-    );
-    recovered(&runner, &root, generation, "fable", &predecessor["account"]);
-    let successor = runner.fleet()["controller"].clone();
-    assert_eq!(successor["server_socket"], fleet_socket);
-    assert_eq!(
-        successor["herdr"]["terminal"]["core"],
-        predecessor["herdr"]["terminal"]["core"]
-    );
-    assert_ne!(successor["herdr"]["terminal"]["address"], address);
-
-    let generation = successor["generation"].as_u64().unwrap();
-    let mut fleet = runner.fleet();
-    fleet["tmux"]["session"] = json!(server.session);
-    runner.write_fleet(&fleet);
-    let mut transfer = request_for(&successor, &root, "live");
-    transfer["expected"] = json!({
-        "herdr": successor["herdr"], "generation": generation,
-        "launch_line": successor["launch_line"], "cwd": successor["cwd"],
-        "session_id": successor["session_id"], "pending": successor["pending"],
-    });
-    let brief = root.join("return-to-tmux.md");
-    std::fs::write(&brief, "Continue on tmux.\n").unwrap();
-    transfer["brief_file"] = json!(brief);
-    let request = root.join("return-to-tmux.json");
-    std::fs::write(&request, transfer.to_string()).unwrap();
-    let output = runner.run_in(
-        &root,
-        &[
-            "op",
-            "--fleet",
-            "--effect-exit",
-            "--request",
-            request.to_str().unwrap(),
-        ],
-        &[
-            ("AGENT_RUNTIME_HOST", "tmux"),
-            ("AGENT_RUNTIME_TMUX_SESSION", ""),
-            ("HC_SOCKET", socket.to_str().unwrap()),
-            ("TMUX", ""),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        stderr(&output)
-    );
-    let intent =
-        runner.wait_intent_settled(&format!("request-transfer:overseer:{generation}:"), SETTLE);
-    assert_eq!(intent["outcome"], "confirmed", "{intent}");
-    let current = runner.fleet()["controller"].clone();
-    assert_eq!(
-        current["generation"],
-        generation + 1,
-        "{}\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        stderr(&output),
-        runner.fleet()["intents"]
-    );
-    assert_eq!(current["server_socket"], fleet_socket);
-    assert!(current["pane"].is_string(), "{current}");
+        transfer["brief_file"] = json!(brief);
+        transfer["successor"]["handoff"] = json!(handoff);
+        transfer["expected"] = json!({
+            "herdr": current["herdr"], "server": current["server"], "server_start": current["server_start"],
+            "pane": current["pane"], "generation": current["generation"], "launch_line": current["launch_line"],
+            "cwd": current["cwd"], "session_id": current["session_id"], "pending": current["pending"],
+        });
+        std::fs::write(&request, transfer.to_string()).unwrap();
+        let before_herdr = core.run(&["ls", "--json"]).stdout;
+        let tmux_panes = || tmux(&server.socket, &["list-panes", "-a", "-F", "#{pane_id}"]).stdout;
+        let before_tmux = tmux_panes();
+        let orch = runner.run_in(
+            &root,
+            &[
+                "op",
+                "--fleet",
+                "--effect-exit",
+                "--request",
+                request.to_str().unwrap(),
+            ],
+            &[
+                ("AGENT_RUNTIME_HOST", successor),
+                ("HC_SOCKET", socket.to_str().unwrap()),
+            ],
+        );
+        let mut launcher = program(agent_runtime());
+        runner.apply_env(&mut launcher);
+        let agent = launcher
+            .env("AGENT_RUNTIME_HOST", successor)
+            .env("HC_SOCKET", &socket)
+            .args(["controller", "transfer", "--effect-exit", "--record"])
+            .arg(&record)
+            .arg("--request")
+            .arg(&request)
+            .arg("--mail-program")
+            .arg(lane_mail())
+            .arg("--mail-root")
+            .arg(&root)
+            .output()
+            .unwrap();
+        for output in [&orch, &agent] {
+            assert!(
+                !output.status.success(),
+                "{source} to {successor}: {}",
+                reply(output)
+            );
+            assert_eq!(reply(output)["refusal"]["key"], "herdr-handover-disabled");
+            assert!(
+                stderr(output).contains("Herdr handover waits for KEN-6279"),
+                "{}",
+                stderr(output)
+            );
+        }
+        assert_eq!(
+            std::fs::read(record).unwrap(),
+            baseline,
+            "{source} to {successor}"
+        );
+        assert_eq!(core.run(&["ls", "--json"]).stdout, before_herdr);
+        assert_eq!(tmux_panes(), before_tmux);
+    }
 }
 
 /// The recovery the real hook asked after a model switch, followed to its

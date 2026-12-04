@@ -1183,8 +1183,10 @@ pub enum Stop {
     /// read began, as one whose leader runs outside it and was never
     /// signalled.
     Timeout { pid: u32 },
-    /// A read or signal subprocess failed at `pid`. `signalled` is false
-    /// only when the stop can prove it sent no signal to any target.
+    /// A read the stop depends on failed at `pid`, so whether that process
+    /// runs is not known; nothing was signalled past that read. `signalled`
+    /// says whether any signal was sent before it: a stop that sent none left
+    /// every target as it found it.
     Unreadable {
         pid: u32,
         cause: String,
@@ -1221,7 +1223,11 @@ fn signal(pid: u32, name: &str) -> Result<bool> {
         false,
         KILL_TIMEOUT,
     )
-    .map_err(|failed| failed.into_error(caller))?;
+    .map_err(|failed| Error::Process {
+        operation: "kill",
+        pid,
+        cause: failed.cause(),
+    })?;
     Ok(output.status.success())
 }
 
@@ -1254,16 +1260,7 @@ pub fn stop_identities(targets: &[Identity], grace: Duration) -> Result<Stop> {
                 Reading::Gone => continue,
                 Reading::Unreadable { cause } => return Ok(unreadable(id.pid, cause, sent)),
             }
-            let delivered = match signal(id.pid, sig) {
-                Ok(delivered) => delivered,
-                Err(error) => {
-                    return Ok(Stop::Unreadable {
-                        pid: id.pid,
-                        cause: error.to_string(),
-                        signalled: sent || !matches!(error, Error::NotStarted { .. }),
-                    });
-                }
-            };
+            let delivered = signal(id.pid, sig)?;
             sent = true;
             if !delivered {
                 match still_runs(id) {

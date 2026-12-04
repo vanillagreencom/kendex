@@ -30,7 +30,7 @@ use crate::journal::{
 };
 use crate::protocol::Outcome;
 use crate::record::{self, Document, Locking, null_held};
-use crate::settings::{ControllerSettings, Succession};
+use crate::settings::{ControllerSettings, LaunchHost, Succession};
 
 /// The overseer record the requester saw: the succession compare-and-swap
 /// set. A key left out compares as `null`, which is what
@@ -567,6 +567,24 @@ fn pending_harness(pending: &Pending) -> Result<()> {
     Ok(())
 }
 
+/// The transfer route is tmux-only until KEN-6279.
+pub fn admit_handover_host(host: LaunchHost) -> Result<()> {
+    match host {
+        LaunchHost::Tmux => Ok(()),
+        LaunchHost::Herdr => Err(Error::refused(
+            "herdr-handover-disabled",
+            &[("reason", "Herdr handover waits for KEN-6279")],
+        )),
+    }
+}
+
+pub(crate) fn admit_handover_predecessor(overseer: &Overseer) -> Result<()> {
+    if overseer.herdr()?.is_some() {
+        admit_handover_host(LaunchHost::Herdr)?;
+    }
+    Ok(())
+}
+
 pub fn request_transfer(
     path: &Path,
     doc: &mut Document,
@@ -575,7 +593,7 @@ pub fn request_transfer(
 ) -> Result<TransferRequested> {
     pending_harness(&r.successor)?;
     let current = overseer(path, doc)?;
-    current.herdr()?;
+    admit_handover_predecessor(&current)?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
     let intents = intents(path, doc)?;

@@ -125,6 +125,7 @@ impl WindowClose {
 #[must_use]
 #[derive(Debug)]
 pub struct Stopped {
+    identity: Identity,
     answer: Stop,
 }
 
@@ -1112,30 +1113,6 @@ impl Operation<'_> {
         binding.require_retirement_target()
     }
 
-    /// Return the predecessor's handles after a first stop became unsafe.
-    pub(crate) fn return_unstopped_predecessor(&mut self, overseer: &Overseer) -> Result<()> {
-        debug_assert!(!self.predecessor_may_have_signalled());
-        if let Some(identity) = predecessor_identity(overseer) {
-            self.discharge(Discharge::Process {
-                identity,
-                end: ProcessEnd::NotSignalled,
-            })?;
-        }
-        if let Some(binding) = overseer.herdr()? {
-            self.discharge(Discharge::HerdrTerminal {
-                binding,
-                disposition: "not-signalled",
-            })?;
-        }
-        if let Some(pane) = self.overseer_pane_key(overseer) {
-            self.discharge(Discharge::Pane {
-                pane,
-                end: PaneEnd::NotSignalled,
-            })?;
-        }
-        Ok(())
-    }
-
     /// Recheck the exact adopted target immediately before the existing
     /// identity stop. Address-level kill has no compare-pid precondition
     /// and can hit the recovery program if the original ends in between.
@@ -1156,7 +1133,7 @@ impl Operation<'_> {
         if let Err(error) = self.verify_adopted_foreground(binding) {
             return Ok(Err(error.key()));
         }
-        self.stop_predecessor(token, owns).map(Ok)
+        self.stop_process(token, owns).map(Ok)
     }
 
     /// Read every standing `Process` and `Pid` obligation by its own key
@@ -1583,7 +1560,7 @@ impl Operation<'_> {
 
     /// Close the standing pane alone by exact id, as `close_window` closes
     /// its window.
-    pub(crate) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
+    pub(super) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
         let close = host::kill_pane(pane.key());
@@ -1721,7 +1698,16 @@ impl Operation<'_> {
         else {
             return Ok(false);
         };
-        self.return_unstopped_predecessor(overseer)?;
+        self.discharge(Discharge::Process {
+            identity: stopped.identity.clone(),
+            end: ProcessEnd::NotSignalled,
+        })?;
+        if let Some(key) = self.overseer_pane_key(overseer) {
+            self.discharge(Discharge::Pane {
+                pane: key,
+                end: PaneEnd::NotSignalled,
+            })?;
+        }
         Ok(true)
     }
 
@@ -1752,32 +1738,10 @@ impl Operation<'_> {
         target: Standing<Identity>,
         owns: &dyn Fn(&str) -> bool,
     ) -> Result<Stopped> {
-        self.stop_process_with_retirement(target, owns, false)
-    }
-
-    pub(crate) fn stop_predecessor(
-        &mut self,
-        target: Standing<Identity>,
-        owns: &dyn Fn(&str) -> bool,
-    ) -> Result<Stopped> {
-        self.stop_process_with_retirement(target, owns, true)
-    }
-
-    fn stop_process_with_retirement(
-        &mut self,
-        target: Standing<Identity>,
-        owns: &dyn Fn(&str) -> bool,
-        predecessor: bool,
-    ) -> Result<Stopped> {
         self.check_process_token(&target)?;
         let id = target.key().clone();
-        let grace = self.run.close_grace.get()?;
-        let previous = predecessor.then(|| self.obligations.begin_predecessor_stop());
         self.write_signal()?;
-        let answer = process::stop_tree(&id, owns, grace)?;
-        if let Some(previous) = previous {
-            self.obligations.finish_predecessor_stop(previous, &answer);
-        }
+        let answer = process::stop_tree(&id, owns, self.run.close_grace.get()?)?;
         match &answer {
             Stop::IdentityStale => {
                 self.note_stale(&id)?;
@@ -1792,7 +1756,10 @@ impl Operation<'_> {
                 })?;
             }
         }
-        Ok(Stopped { answer })
+        Ok(Stopped {
+            identity: id,
+            answer,
+        })
     }
 
     /// already over. `Some(cause)` where one outlived its grace or could not
