@@ -733,14 +733,29 @@ fn owned_head(pull: &Pull, owner: &str) -> bool {
 }
 
 /// Whether a body line says `Closes KEY`, case-insensitively.
-pub(crate) fn body_closes(body: &Nullable<String>, key: &str) -> bool {
+fn body_closes(body: &Nullable<String>, key: &str) -> bool {
+    body_names(body, key, closes_target)
+}
+
+/// Launch admission treats a partial pull request as its item's own work.
+pub(crate) fn body_names_for_admission(body: &Nullable<String>, key: &str) -> bool {
+    body_names(body, key, |line| {
+        closes_target(line).or_else(|| reference_target(line, "refs"))
+    })
+}
+
+fn body_names(
+    body: &Nullable<String>,
+    key: &str,
+    target_on_line: impl Fn(&str) -> Option<&str>,
+) -> bool {
     let Nullable::Present(body) = body else {
         return false;
     };
     let key = key.to_ascii_lowercase();
     body.to_ascii_lowercase()
         .lines()
-        .filter_map(closes_target)
+        .filter_map(target_on_line)
         .any(|target| names_key(target, &key))
 }
 
@@ -761,6 +776,10 @@ fn title_scope(title: &str) -> impl Iterator<Item = &str> {
 
 /// `^\s*([-*+]\s+)?closes\s+KEY($|[^a-z0-9])` on a lowercased line.
 fn closes_target(line: &str) -> Option<&str> {
+    reference_target(line, "closes")
+}
+
+fn reference_target<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     let mut rest = line.trim_start();
     if let Some(stripped) = rest.strip_prefix(['-', '*', '+']) {
         let trimmed = stripped.trim_start();
@@ -768,7 +787,7 @@ fn closes_target(line: &str) -> Option<&str> {
             rest = trimmed;
         }
     }
-    let after = rest.strip_prefix("closes")?;
+    let after = rest.strip_prefix(keyword)?;
     let trimmed = after.trim_start();
     (trimmed.len() < after.len()).then_some(trimmed)
 }
@@ -3860,7 +3879,7 @@ mod tests {
     /// mention elsewhere in the title and a `Closes` of another key do not.
     #[test]
     fn a_pull_request_is_the_lanes_own_by_its_branch_title_or_closes_line() {
-        let rows: [(Pull, bool); 8] = [
+        let rows = [
             (pull(1, "ken-100", Some("owner"), "repair", ""), true),
             (
                 pull(2, "cloud-branch", Some("owner"), "fix(KEN-100): repair", ""),
@@ -3905,6 +3924,10 @@ mod tests {
                 false,
             ),
             (pull(8, "cloud-branch", None, "fix(KEN-100): x", ""), false),
+            (
+                pull(9, "cloud-branch", Some("owner"), "repair", "Refs KEN-100"),
+                false,
+            ),
         ];
         for (pull, own) in &rows {
             assert_eq!(
