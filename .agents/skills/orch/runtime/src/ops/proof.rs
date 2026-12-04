@@ -28,16 +28,15 @@ impl Need {
 }
 
 /// The project's declaration as the reader admits rows by it: the whole
-/// battery's command, declared range, docs and selection commands,
-/// whether a CI context is declared, and the finding prefix every row
-/// must have run with. A row that ran another command text than the
-/// declaration's for its mode proves nothing under this declaration.
+/// battery's command, the range command where declared, whether a CI
+/// context is declared, and the finding prefix every row must have run
+/// with. A row that ran another command text than the declaration's for
+/// its mode proves nothing under this declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declaration {
     pub cmd: String,
     pub range_cmd: Option<String>,
     pub docs_cmd: Option<String>,
-    pub selection_cmd: Option<String>,
     pub ci_declared: bool,
     pub finding_prefix: String,
 }
@@ -52,7 +51,6 @@ impl Declaration {
                 .selection_cmd
                 .clone()
                 .or_else(|| crate::validate::text_cmd(settings)),
-            selection_cmd: settings.selection_cmd.clone(),
             ci_declared: settings.ci_context.is_some(),
             finding_prefix: settings.finding_prefix.clone().unwrap_or_default(),
         }
@@ -143,11 +141,6 @@ pub struct ProofRow {
     pub tree: String,
     pub head: String,
     pub mode: ValidateMode,
-    /// This pending CI row also proves successful worker selection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_pass: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ci_event: Option<String>,
     pub base: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_base: Option<String>,
@@ -202,8 +195,6 @@ fn row_of((index, stage): (usize, &Stage)) -> Option<ProofRow> {
         tree: proof.tree.clone(),
         head: proof.head.clone(),
         mode: proof.mode,
-        worker_pass: None,
-        ci_event: None,
         base: proof.base.clone(),
         class_base: proof.class_base.clone(),
         selection: proof.selection.clone(),
@@ -290,16 +281,12 @@ fn voided(stages: &[Stage], tree: &str, pass: &ProofRow, excused_rounds: &[&Stag
         .any(|s| unpassed_at(tree, s, excused_rounds) && starts_at_or_after(s.start, pass.start))
 }
 
-/// The exact tree's successful worker selector under the caller's input
-/// check. Later failed or unfinished local work voids it, even in CI mode.
+/// Find the worker's previous exact-tree selector pass for matching inputs.
 pub(crate) fn scoped_pass(
     stages: &[Stage],
     tree: &str,
     eligible: impl Fn(&Stage) -> bool,
-) -> Option<ProofRow> {
-    if tree.is_empty() {
-        return None;
-    }
+) -> Option<String> {
     stages
         .iter()
         .enumerate()
@@ -308,41 +295,22 @@ pub(crate) fn scoped_pass(
                 && stage.end.is_some()
                 && stage.outcome == Some(StageOutcome::Pass)
                 && stage.run_dir.is_some()
-                && stage.proof.as_ref().is_some_and(|p| {
-                    p.mode == ValidateMode::Ci
-                        && p.scoped
-                        && p.tree == tree
-                        && p.reused.is_none()
-                        && !p.cmd.is_empty()
+                && stage.proof.as_ref().is_some_and(|proof| {
+                    proof.mode == ValidateMode::Ci
+                        && proof.scoped
+                        && proof.tree == tree
+                        && proof.reused.is_none()
                 })
                 && eligible(stage)
         })
         .filter_map(row_of)
         .filter(|row| !voided(stages, tree, row, &[]))
         .max_by_key(|row| (row.start, row.index))
-        .map(|mut row| {
-            row.worker_pass = Some(true);
-            row.ci_event = stages[row.index]
-                .proof
-                .as_ref()
-                .and_then(|proof| proof.ci_event.clone());
-            row
-        })
+        .map(|row| row.run_dir)
 }
 
 pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
-}
-
-/// A scoped result from the controller's own recorded launcher.
-pub(crate) fn admitted_worker(stage: &Stage) -> bool {
-    stage.round_id.is_some()
-        && stage.job.as_ref().is_some_and(|job| {
-            matches!(
-                job.runner.as_deref(),
-                Some("attached" | "setsid" | "systemd")
-            )
-        })
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an
@@ -491,26 +459,6 @@ pub(super) fn read_with_bound_run(
                 return (answer(Verdict::Complete, rows, Some(skip.clone())), None);
             }
         }
-    }
-    if matches!(r.need, Need::Submit | Need::Restack)
-        && let Some(cmd) = &declaration.selection_cmd
-        && let Some(base) = r.base.as_deref().filter(|base| !base.is_empty())
-        && let Some(row) = scoped_pass(stages, &r.tree, |stage| {
-            admitted_worker(stage)
-                && stage.proof.as_ref().is_some_and(|proof| {
-                    proof.class_base.as_deref() == Some(base)
-                        && (proof.base.is_empty() || proof.base == base)
-                        && proof.class_fallback.is_none()
-                        && &proof.cmd == cmd
-                        && proof.finding_prefix == declaration.finding_prefix
-                        && matches!(
-                            proof.ci_event.as_deref(),
-                            Some("pull_request" | "merge_group")
-                        )
-                })
-        })
-    {
-        return (answer(Verdict::Pending, vec![row], None), None);
     }
     if let Some(row) = reader.pending(&r.tree) {
         return (answer(Verdict::Pending, vec![row], None), None);
@@ -1314,7 +1262,6 @@ mod tests {
             cmd: "full".into(),
             range_cmd: Some("range".into()),
             docs_cmd: None,
-            selection_cmd: None,
             ci_declared: false,
             finding_prefix: String::new(),
         }

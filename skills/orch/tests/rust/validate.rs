@@ -3838,7 +3838,7 @@ fn an_admitted_entry_directs_targeted_checks_only_when_required_ci_takes_the_cha
     for (world, worker_exit, mode, verdict, lanes, event) in [
         (
             "queue-required",
-            17,
+            3,
             "ci",
             "FAILING",
             "scoped",
@@ -4654,7 +4654,7 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
             (
                 "DEV_VALIDATE_SELECTION_CMD",
-                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo selected >> tmp/selector-ran; else echo preview >> tmp/selector-preview; echo selection=subset; fi",
+                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo selected >> tmp/selector-ran; else echo selection=subset; fi",
             ),
         ];
         let out = if managed {
@@ -4718,20 +4718,6 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
         if checkpoint {
             assert_eq!(w.stage(&dir)["job"]["runner"], "none");
             let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
-            let read = [
-                "--need", "submit", "--tree", &tree, "--head", &head, "--base", &base,
-            ];
-            let unproved = w.read_proof(&read, &extra);
-            assert_eq!(unproved["proof"], "pending", "{unproved}");
-            assert!(unproved["rows"][0]["worker_pass"].is_null());
-            let standalone = w.local(&[], &extra);
-            assert!(standalone.status.success(), "{}", stderr(&standalone));
-            let unadmitted = w.read_proof(&read, &extra);
-            assert!(
-                unadmitted["rows"][0]["worker_pass"].is_null(),
-                "{unadmitted}"
-            );
-
             let begun = ok(&w.op(&json!({"op":"begin-round","kind":"dev"}), &[]));
             let round = begun["report"]["round_id"].as_str().unwrap();
             let start_admitted = || {
@@ -4748,61 +4734,19 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             };
             let published_dir = start_admitted();
             assert_eq!(field(&run_file(&published_dir, "start"), "pass-run"), "");
-            assert_eq!(
-                fs::read_to_string(&invocation).unwrap(),
-                "selected\nselected\n"
-            );
-            let preview_file = w.worktree.join("tmp/selector-preview");
-            let previews = fs::read_to_string(&preview_file).unwrap();
-            let accepted = w.read_proof(&read, &extra);
-            assert_eq!(accepted["proof"], "pending", "{accepted}");
-            let row = &accepted["rows"][0];
-            assert_eq!(row["worker_pass"], true, "{accepted}");
-            assert_eq!(row["run_dir"], published_dir);
-            assert_eq!(row["base"], "");
-            assert_eq!(row["class_base"], base);
-            assert_eq!(row["ci_event"], "pull_request");
-            assert_eq!(fs::read_to_string(&preview_file).unwrap(), previews);
-            let wrong_comparison = w.read_proof(
-                &[
-                    "--need", "submit", "--tree", &tree, "--head", &head, "--base", &head,
-                ],
-                &extra,
-            );
-            assert!(
-                wrong_comparison["rows"][0]["worker_pass"].is_null(),
-                "{wrong_comparison}"
-            );
-
+            assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
             let check_dir = start_admitted();
             assert_eq!(w.stage(&check_dir)["job"]["runner"], "none");
             assert_eq!(
                 field(&run_file(&check_dir, "start"), "pass-run"),
                 published_dir
             );
-            assert_eq!(
-                fs::read_to_string(&invocation).unwrap(),
-                "selected\nselected\n"
-            );
+            assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
 
             // Keep the class and paths fixed while changing the tree.
             let revised_source = source.replacen("fn fixture_0", "fn revised_0", 1);
             let revised_head = w.commit_files(&[("source.rs", &revised_source)]);
             let revised_tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
-            let unproved = w.read_proof(
-                &[
-                    "--need",
-                    "submit",
-                    "--tree",
-                    &revised_tree,
-                    "--head",
-                    &revised_head,
-                    "--base",
-                    &base,
-                ],
-                &extra,
-            );
-            assert!(unproved["rows"][0]["worker_pass"].is_null(), "{unproved}");
             let revised_dir = start_admitted();
             let revised_start = run_file(&revised_dir, "start");
             assert_eq!(field(&revised_start, "head"), revised_head);
@@ -4828,7 +4772,7 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             );
             assert_eq!(
                 fs::read_to_string(&invocation).unwrap(),
-                "selected\nselected\nselected\n"
+                "selected\nselected\n"
             );
         }
     }
@@ -4947,7 +4891,7 @@ fn assert_incomplete_ci_cannot_write_a_fix_pass(
 }
 
 #[test]
-fn ci_restacks_check_the_exact_restacked_tree_and_reuse_its_pass() {
+fn ci_restacks_run_worker_checks_only_after_a_conflict() {
     let w = World::new();
     let (path, replies, log) = ci_world(&w, "required");
     let base = w.restack_onto(
@@ -4962,7 +4906,7 @@ fn ci_restacks_check_the_exact_restacked_tree_and_reuse_its_pass() {
     let invocation = w.worktree.join("tmp/selector-invoked");
     let selector = r#"
         set -e
-        printf '%s\n' "$DEV_VALIDATE_SCOPED" >> tmp/selector-invoked
+        printf '%s\n' "$DEV_VALIDATE_SCOPED" > tmp/selector-invoked
         test "$DEV_VALIDATE_SCOPED" = true
         test "$DEV_VALIDATE_CI_EVENT" = pull_request
         test "$DEV_VALIDATE_CI_ADMISSION" = admitted
@@ -4973,19 +4917,15 @@ fn ci_restacks_check_the_exact_restacked_tree_and_reuse_its_pass() {
         printf 'validate: lanes=worker selection=subset\n'
         exit "$WORKER_EXIT"
     "#;
-    let mut passing_dir = String::new();
-    for (conflict, worker_exit, entry_exit, verdict, executed) in [
-        (false, "0", 0, "pending", 1),
-        (true, "0", 0, "pending", 1),
-        (true, "1", 1, "FAILING", 2),
-        (true, "3", 1, "FAILING", 3),
+    for (conflict, worker_exit, entry_exit, verdict) in [
+        (false, "1", 0, "pending"),
+        (true, "0", 0, "pending"),
+        (true, "1", 1, "FAILING"),
+        (true, "3", 1, "no-verdict"),
     ] {
         let mut args = vec!["--validate-mode", "ci", "--base", &base, "--restack"];
         if conflict {
             args.push("--restack-conflict");
-        }
-        if worker_exit == "1" {
-            args.push("--fresh");
         }
         let out = w.local(
             &args,
@@ -5014,16 +4954,13 @@ fn ci_restacks_check_the_exact_restacked_tree_and_reuse_its_pass() {
         assert_eq!(field(&record, "validate-mode"), "ci");
         assert_eq!(field(&record, "head"), head);
         assert_eq!(field(&record, "verdict"), verdict);
-        assert_eq!(field(&record, "lanes"), "worker");
-        assert_eq!(field(&record, "scoped"), "true");
         assert_eq!(
-            fs::read_to_string(&invocation).unwrap().lines().count(),
-            executed
+            field(&record, "lanes"),
+            if conflict { "worker" } else { "" }
         );
+        assert_eq!(field(&record, "scoped"), if conflict { "true" } else { "" });
         if !conflict {
-            passing_dir = dir;
-        } else if worker_exit == "0" {
-            assert_eq!(field(&run_file(&dir, "start"), "pass-run"), passing_dir);
+            assert!(!invocation.exists());
         }
     }
 }
@@ -7922,7 +7859,7 @@ fn a_host_run_returns_its_folder_to_the_admitted_directory_naming_the_host() {
 }
 
 #[test]
-fn a_passing_host_selector_answers_publication_on_the_same_tree() {
+fn a_worker_reuses_a_passing_host_selector_on_the_same_tree() {
     let lane = HostLane::new("exit 1");
     let (path, replies, log) = ci_world(&lane.w, "queue-required");
     lane.w.commit("queue.rs");
@@ -7960,18 +7897,18 @@ fn a_passing_host_selector_answers_publication_on_the_same_tree() {
     assert_eq!(field(&record, "verdict"), "pending");
     assert!(!Path::new(&lane.dir).join("execution").exists());
 
-    let publication = lane.w.local(&[], &extra);
-    assert!(publication.status.success(), "{}", stderr(&publication));
+    let recheck = lane.w.local(&[], &extra);
+    assert!(recheck.status.success(), "{}", stderr(&recheck));
     assert_eq!(
-        field(&run_file(&directory(&publication), "start"), "pass-run"),
+        field(&run_file(&directory(&recheck), "start"), "pass-run"),
         lane.dir,
     );
 
     let mut changed = extra.to_vec();
     changed.push(("FIXTURE_PREVIEW", "all"));
-    let publication = lane.w.local(&[], &changed);
-    assert!(publication.status.success(), "{}", stderr(&publication));
-    let run = directory(&publication);
+    let recheck = lane.w.local(&[], &changed);
+    assert!(recheck.status.success(), "{}", stderr(&recheck));
+    let run = directory(&recheck);
     assert!(field(&run_file(&run, "start"), "pass-run").is_empty());
     assert!(Path::new(&run).join("execution").exists());
 }

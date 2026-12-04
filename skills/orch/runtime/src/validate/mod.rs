@@ -1250,7 +1250,7 @@ fn settle(
         base_sha.clone()
     };
     let class_base_of = |m: ValidateMode| {
-        if m == ValidateMode::Range || req.restack {
+        if m == ValidateMode::Range || req.restack_conflict {
             round_class_base.clone()
         } else {
             String::new()
@@ -1266,14 +1266,15 @@ fn settle(
             log,
         )
     };
-    // The old remote HEAD may disagree with the guarded restack's base.
-    let branch_base = if req.restack {
+    // The old remote HEAD may disagree with the base the guarded restack
+    // fetched. Use the pinned comparison for every conflict classification.
+    let branch_base = if req.restack_conflict {
         round_class_base.as_str()
     } else {
         ""
     };
     let branch_docs = read(branch_base, &mut log)?;
-    let mut class = if req.restack {
+    let mut class = if req.restack_conflict {
         branch_docs.clone()
     } else {
         read(&class_base, &mut log)?
@@ -1297,7 +1298,7 @@ fn settle(
     // CI admission decides where the published head's required checks run.
     // The selector decides which worker checks this tree needs.
     if !docs_mode && !req.reproduce {
-        let branch = if req.restack {
+        let branch = if req.restack_conflict {
             branch_docs
         } else {
             read("", &mut log)?
@@ -1385,17 +1386,12 @@ fn settle(
     };
     if mode != ValidateMode::Ci {
         merge_group = None;
-    } else if ci_event == "merge_group"
-        && settings.validate.selection_cmd.is_some()
-        && merge_group.is_none()
-    {
-        merge_group = Some(MergeGroupContext::from_class(&class));
     }
     let context_failed = matches!(merge_group, Some(Err(_)));
-    // Review checkpoints keep the current PR head. Submission runs the
-    // selector on the checkpoint tree that actually reaches the PR.
+    // Intermediate review checkpoints preview the selection. An ordinary
+    // worker round runs it, as does the existing conflict restack route.
     let mut scoped = mode == ValidateMode::Ci
-        && (!checkpoint || context_failed)
+        && (req.restack_conflict || (!req.restack && (!checkpoint || context_failed)))
         && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
     // where CI cannot see the head yet.
@@ -1431,7 +1427,7 @@ fn settle(
     }
     if scoped {
         cmd = settings.validate.selection_cmd.clone().unwrap_or_default();
-        if mode == ValidateMode::Ci {
+        if mode == ValidateMode::Ci && !req.restack {
             // Keep the comparison that the captured paths actually used.
             // A second merge-base read can observe a moved remote ref.
             class_base = class
@@ -1521,7 +1517,13 @@ fn scoped_pass(
             return false;
         };
         if matches!(source, RunSource::Admitted { .. })
-            && (!crate::ops::proof::admitted_worker(stage)
+            && (stage.round_id.is_none()
+                || !stage.job.as_ref().is_some_and(|job| {
+                    matches!(
+                        job.runner.as_deref(),
+                        Some("attached" | "setsid" | "systemd")
+                    )
+                })
                 || prior.ci_event != proof.ci_event
                 || prior.paths_hash != proof.paths_hash)
         {
@@ -1552,7 +1554,6 @@ fn scoped_pass(
             })
             && scoped_executed(&run)
     })
-    .map(|row| row.run_dir)
 }
 
 /// A host returns the executor's sentinel and timing. Its execution
@@ -1649,7 +1650,7 @@ fn resolve(
         && !proof.tree.is_empty()
     {
         let pass = match mode {
-            ValidateMode::Ci if scoped => {
+            ValidateMode::Ci if scoped && !req.restack => {
                 scoped_pass(stages, &proof, &class.paths, merge_group.as_ref(), source)
             }
             ValidateMode::Ci => None,

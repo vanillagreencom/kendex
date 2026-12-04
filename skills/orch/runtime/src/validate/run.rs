@@ -192,7 +192,7 @@ fn execute_reading_tree(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let merge_group_path = if field("ci-event") == "merge_group" && field("scoped") == "true" {
+    let merge_group_path = if worker_scoped_ci(&start) && field("ci-event") == "merge_group" {
         let path = std::path::absolute(run_dir.join(MERGE_GROUP_CONTEXT_FILE))
             .map_err(|e| fail("merge-group-context", e.to_string()))?;
         let verified = MergeGroupContext::read(&path).and_then(|context| {
@@ -381,7 +381,7 @@ fn execute_reading_tree(
             &end,
             memory.as_ref(),
             host_kill,
-            field("validate-mode") == "ci" && field("scoped") == "true",
+            worker_scoped_ci(&start),
         ),
     )?;
     if !matches!(end, End::Exited)
@@ -419,6 +419,13 @@ fn stop_tree(members: Vec<Member>) -> Result<()> {
     }
 }
 
+fn worker_scoped_ci(start: &std::collections::BTreeMap<String, String>) -> bool {
+    let field = |key: &str| start.get(key).map(String::as_str).unwrap_or("");
+    field("validate-mode") == "ci"
+        && field("scoped") == "true"
+        && field("restack-conflict-base").is_empty()
+}
+
 /// The run's sentinel line: its exit and end, then what the memory cap
 /// says where the launcher set one, then the verdict's own suffix. A kill
 /// at the unit's cap, or the executor's end at its own bound, is the run's
@@ -426,7 +433,7 @@ fn stop_tree(members: Vec<Member>) -> Result<()> {
 /// (`ops::validate::sentinel_outcome`). A failed run whose group lost a
 /// process to an OOM killer that was not its own cap names the host's. A
 /// stall's last line is the line's last field, since it is the log's text.
-/// Exit 3 fails a scoped CI run because its selected checks must pass.
+/// Exit 3 fails an ordinary worker's scoped CI run because its selected checks must pass.
 fn sentinel(
     status: i32,
     ended_at: &str,
@@ -1619,8 +1626,7 @@ fn unit_kept(stderr: &[u8]) -> Option<String> {
 /// a full pool, is followed after the start's poll, with no slot held. A
 /// failed call is asked again after the poll, since the host's run outlives
 /// a dropped connection. If the host stays silent for the start's quiet
-/// time or refuses the launch, the executor records its cause. The run
-/// fails for scoped CI and ends no-verdict otherwise. Either end and a
+/// time or refuses the launch, the executor records its cause. Ordinary worker scoped CI fails and other runs end no-verdict. Either end and a
 /// recorded stop ask the host to stop first (`host_stop`). The log names
 /// any stop failure. A
 /// folder a call staged for this run's commit and no hand-back took is
@@ -1879,7 +1885,7 @@ fn host_end(
             &End::Exited,
             None,
             false,
-            field("validate-mode") == "ci" && field("scoped") == "true",
+            worker_scoped_ci(start),
         ),
     )
 }
