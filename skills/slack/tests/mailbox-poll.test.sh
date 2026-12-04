@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Surface: relay mailbox reads. Inputs: skills/slack/scripts/lib/**,
+# Surface: relay mailbox reads and projection memory. Inputs: skills/slack/scripts/lib/**,
 # skills/mailbox/scripts/lib/** and skills/slack/tests/lib/**.
 # Fake time drives the real worker loop. The control restores the existing
 # events subprocess path and fails the same idle-process assertion.
@@ -43,6 +43,34 @@ production|reconnect|current
 subprocess|reconnect|current
 production|eyes|current
 subprocess|eyes|current
+ROWS
+
+while IFS='|' read -r mode probe; do
+  ROOT="$(sk_new_root "projection-$mode")" || exit 1
+  sk_bind "$ROOT"
+  assert_eq "$RC" 0 "$mode: one root binds before measurement"
+  if [ "$mode" = whole-output ]; then
+    sk_store_mutant "$ROOT" '        for raw in output:' '        for raw in output.read().splitlines():' || exit 1
+  fi
+  PROBE_RC=0
+  RESULT="$(env -i PATH="$PATH" HOME="$SK_TMP/home" LANG=C PYTHONDONTWRITEBYTECODE=1 \
+    GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" \
+    SLACK_ORCH_DIR="$SK_ROOT/skills/orch" SLACK_BOT_TOKEN="$SK_TOKEN" \
+    SLACK_OWNERS="$OWNERS" SLACK_API_URL="$SK_URL" \
+    python3 "$SK_ROOT/skills/slack/tests/lib/mailbox_poll_probe.py" "${SK_BIN%/*}/lib" "$ROOT" "$probe")" || PROBE_RC=$?
+  assert_eq "$PROBE_RC" 0 "$mode: queue polls preserve the complete CLI projection"
+  printf 'mailbox-poll: projection=%s result=%s\n' "$mode" "$RESULT"
+  UNDER_LIMIT="$(jq -r .under_limit <<<"$RESULT")" || exit 1
+  if [ "$mode" = whole-output ]; then
+    assert_eq "$UNDER_LIMIT" false 'control: decoding the whole output exceeds the traced memory budget'
+  else
+    assert_eq "$UNDER_LIMIT" true "$probe: changed mailboxes stay within the memory budget"
+  fi
+  sk_bin_reset
+done <<'ROWS'
+streaming|projection
+streaming-native|projection-native
+whole-output|projection
 ROWS
 
 sk_summary

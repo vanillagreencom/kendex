@@ -9,6 +9,7 @@ original logical lines; subsequent appends continue after the logical count.
 import json
 import errno
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import stat
 import sys
@@ -203,9 +204,37 @@ def receipt_cursor(box, value, seen, absent, count, files=None):
 BOXES = ("to-overseer", "to-lane")
 
 
-def stable_snapshots(box, deadline, cached=lambda stamp: False):
-    """Both boxes' numbered snapshots, each under its shared flock, or the
-    stamp alone with None while `cached` accepts it.
+# A null terminator separates the private-record index pass from the public
+# row fold. Both passes read the same committed snapshot.
+EVENTS_JQ = r'''
+def decoded: .[2] | (fromjson? // null);
+(first(foreach inputs as $entry ([{}, {}];
+  if $entry == null then .
+  else
+    ($entry | decoded) as $row
+    | if (($row | type) == "object" and ($row | owner_private))
+      then .[$entry[0]][$row.re | tojson] += [$row] else . end
+  end;
+  select($entry == null)))) as $private
+| inputs | select(. != null) as $entry
+| $entry[0] as $box | $entry[1] as $line
+| if ($entry[2] | mailbox_line_invalid) then {damaged: [$box, $line]}
+  else ($entry | decoded) | objects | owner_tracker_fold($private[$box])
+    | . + {box: (if $box == 0 then "to-overseer" else "to-lane" end), line: $line, count: $counts[$box]}
+    | if $box == 1 then . + {mail_class: overseer_mail_class} else . end
+    | {row: ([owner_tracker_snapshot($now)] | first),
+       answer: (if $box == 0 then ([.] | mailbox_answers | keys_unsorted | first) else null end),
+       lane_id: (if $box == 1 and (.id | type) == "string" then .id else null end),
+       directive: (if $box == 1 and mailbox_directive_receipt then {line, id} else null end),
+       release_at: (if .tracker_pending == true then [owner_tracker_release_at | select(. > $now)] | first else null end)}
+  end
+'''
+
+
+def stable_snapshots(box, deadline, cached=lambda stamp: False, spool=None):
+    """Both committed positions, read under their shared flocks, or the
+    stamp alone with None while `cached` accepts it. Spool numbered rows
+    only for a caller rebuilding its projection.
 
     flock writers hold the file inode. Directory-mutex writers on macOS
     publish their mutex before changing bytes or numbering. A snapshot is
@@ -239,7 +268,11 @@ def stable_snapshots(box, deadline, cached=lambda stamp: False):
             continue
         snapshots = []
         retry = False
-        for path in paths:
+        output = spool() if spool is not None else None
+        if output is not None:
+            output.seek(0)
+            output.truncate()
+        for index, path in enumerate(paths):
             try:
                 with path.open("rb") as stream:
                     try:
@@ -249,9 +282,9 @@ def stable_snapshots(box, deadline, cached=lambda stamp: False):
                             raise
                         retry = True
                         break
-                    snapshots.append(read_snapshot(stream.fileno(), path))
+                    snapshots.append(scan_committed(stream, path, index, output))
             except FileNotFoundError:
-                snapshots.append({"raw": [], "numbers": [], "count": 0, "first": ""})
+                snapshots.append({"count": 0, "first": ""})
             except (OSError, ValueError, KeyError, TypeError):
                 if writer() or before != stamp():
                     retry = True
@@ -260,7 +293,29 @@ def stable_snapshots(box, deadline, cached=lambda stamp: False):
         if retry or writer() or before != stamp():
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
             continue
+        if output is not None:
+            output.write(b"null\n")
         return before, snapshots
+
+
+def scan_committed(stream, path, box_index, output):
+    record_path = Path(str(path) + ".numbering")
+    record = numbering_record(record_path)
+    first, dropped, lines = ("", 0, []) if record is None else (record["first"], record["dropped"], record["lines"])
+    count = 0
+    for raw in stream:
+        if not raw.endswith(b"\n"):
+            break
+        count += 1
+        if count == 1 and record is None:
+            first = first_envelope_id(raw)
+        if output is not None:
+            number = lines[count - 1] if count <= len(lines) else count + dropped
+            entry = json.dumps((box_index, number, raw.decode(errors="replace").rstrip("\n")))
+            output.write(entry.encode("ascii") + b"\n")
+    if len(lines) > count:
+        raise ValueError(f"invalid numbering: {record_path}")
+    return {"count": count + dropped, "first": first}
 
 
 def committed(box, timeout=30):
@@ -315,34 +370,29 @@ def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_recei
     def cached(stamp):
         # A missing tracker outcome can expire without a writer changing a file.
         release_at = previous.get("release_at")
-        return bool(previous) and previous["stamp"] == stamp and (release_at is None or time.time() < release_at)
+        if "stamp" in previous and previous["stamp"] == stamp and (release_at is None or time.time() < release_at):
+            return True
+        # Do not keep the old projection alive while decoding its replacement.
+        previous.pop("rows", None)
+        previous.pop("stamp", None)
+        return False
 
-    before, snapshots = stable_snapshots(box, deadline, cached)
-    if snapshots is not None:
-        program = jq_defs + OBJECTS_JQ + r'''
-          . as $in | [range(0; 2) as $b | $in[$b] as $box
-            | objects($box)[] | .line as $line | .envelope
-            | . + {box: (if $b == 0 then "to-overseer" else "to-lane" end), line: $line, count: $box.count}
-            | if $b == 1 then . + {mail_class: overseer_mail_class} else . end] as $rows
-          | ([$rows[] | select(.box == "to-overseer")] | mailbox_answers) as $replies
-          | {rows: [$rows[] | owner_tracker_snapshot($now)],
-             answered: [$rows[] | select(.box == "to-lane" and (.id | type) == "string" and $replies[.id]) | .id],
-             release_at: ([$rows[] | select(.tracker_pending == true) | owner_tracker_release_at
-                           | select(. > $now)] | min),
-             directives: [$rows[] | select(.box == "to-lane" and mailbox_directive_receipt) | {line, id}],
-             damaged: [range(0; 2) as $b | damaged_lines($in[$b])]}
-        '''
-        result = subprocess.run(["jq", "-c", "--argjson", "now", str(time.time()), program], input=json.dumps(snapshots),
-                                capture_output=True, text=True, check=True,
-                                timeout=max(0, deadline - time.monotonic()),
-                                env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})
-        projected = json.loads(result.stdout)
-        previous.clear()
-        previous.update(stamp=before, rows=projected["rows"], release_at=projected["release_at"],
-                        answered=set(projected["answered"]),
-                        directives=projected["directives"], count=snapshots[1]["count"],
-                        firsts={name: snapshot["first"] for name, snapshot in zip(BOXES, snapshots)},
-                        damaged=projected["damaged"])
+    with ExitStack() as files:
+        source = None
+
+        def spool():
+            nonlocal source
+            if source is None:
+                source = files.enter_context(tempfile.TemporaryFile())
+            return source
+
+        before, snapshots = stable_snapshots(box, deadline, cached, spool)
+        if snapshots is not None:
+            counts = [snapshot["count"] for snapshot in snapshots]
+            projected = project_events(source, jq_defs, counts, deadline)
+            previous.update(stamp=before, count=counts[1],
+                            firsts={name: snapshot["first"] for name, snapshot in zip(BOXES, snapshots)},
+                            **projected)
     floors = (lambda: read_seen(box), lambda: read_cursor(box)[1])
     for name, lines, floor in zip(("to-overseer", "to-lane"), previous["damaged"], floors):
         seen = floor() if lines else 0
@@ -360,6 +410,52 @@ def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_recei
         read = {row["id"] for row in previous["directives"] if row["line"] <= count}
         receipt = count, read | previous["answered"]
     return [dict(row) for row in previous["rows"]], receipt
+
+
+def project_events(source, jq_defs, counts, deadline):
+    """Collect projected rows without decoding either mailbox as one string."""
+    # Replay through the same anonymous spool so a killed relay leaves no
+    # named copy of the mailbox. pread leaves the append position alone.
+    size = source.tell()
+    source.flush()
+    offset = 0
+    while offset < size:
+        chunk = os.pread(source.fileno(), min(65536, size - offset), offset)
+        if not chunk:
+            raise OSError("mailbox snapshot ended before its recorded size")
+        source.write(chunk)
+        offset += len(chunk)
+    source.seek(0)
+
+    rows, directives, damaged = [], [], [[], []]
+    replies, lane_ids = set(), set()
+    release_at = None
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
+        subprocess.run(["jq", "-nc", "--argjson", "now", str(time.time()), "--argjson", "counts", json.dumps(counts),
+                        jq_defs + OBJECTS_JQ + EVENTS_JQ], stdin=source, stdout=output, stderr=subprocess.PIPE,
+                       text=True, check=True, timeout=max(0, deadline - time.monotonic()),
+                       env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})
+        source.close()
+        output.seek(0)
+        for raw in output:
+            event = json.loads(raw)
+            if "damaged" in event:
+                box, line = event["damaged"]
+                damaged[box].append(line)
+                continue
+            if event["row"] is not None:
+                rows.append(event["row"])
+            if event["answer"] is not None:
+                replies.add(event["answer"])
+            if event["lane_id"] is not None:
+                lane_ids.add(event["lane_id"])
+            if event["directive"] is not None:
+                directives.append(event["directive"])
+            release = event["release_at"]
+            if release is not None and (release_at is None or release < release_at):
+                release_at = release
+    return {"rows": rows, "answered": replies & lane_ids, "directives": directives,
+            "damaged": damaged, "release_at": release_at}
 
 
 def read_snapshot(fd, path, files=None):
@@ -508,6 +604,27 @@ def valid_first_id(value):
     )
 
 
+def first_envelope_id(raw):
+    first = envelope(raw)
+    first_id = first.get("id", "") if first else ""
+    return first_id if valid_first_id(first_id) else ""
+
+
+def numbering_record(path):
+    if path is None or not path.exists():
+        return None
+    record = json.loads(path.read_text())
+    lines = record["lines"]
+    if (type(record["dropped"]) is not int or record["dropped"] < 0
+            or not valid_first_id(record["first"])
+            or not isinstance(lines, list)
+            or any(type(n) is not int or n <= 0 for n in lines)
+            or lines != sorted(set(lines))
+            or (lines and lines[-1] > len(lines) + record["dropped"])):
+        raise ValueError(f"invalid numbering: {path}")
+    return record
+
+
 def read_box(fd, path, files=None):
     """Read bytes and numbering while the caller holds this file's lock."""
     os.lseek(fd, 0, os.SEEK_SET)
@@ -516,23 +633,11 @@ def read_box(fd, path, files=None):
     end = raw.rfind(b"\n") + 1
     rows = [line + b"\n" for line in raw[:end].split(b"\n")[:-1]]
     record_path = cached_path(Path(str(path) + ".numbering"), files)
-    record = {"dropped": 0, "first": "", "lines": []}
-    if record_path is not None and record_path.exists():
-        record = json.loads(record_path.read_text())
-        lines = record["lines"]
-        if (type(record["dropped"]) is not int or record["dropped"] < 0
-                or not valid_first_id(record["first"])
-                or not isinstance(lines, list)
-                or any(type(n) is not int or n <= 0 for n in lines)
-                or lines != sorted(set(lines))
-                or (lines and lines[-1] > len(lines) + record["dropped"])
-                or len(lines) > len(rows)):
-            raise ValueError(f"invalid numbering: {record_path}")
-    elif rows:
-        first = envelope(rows[0])
-        first_id = first.get("id", "") if first else ""
-        if valid_first_id(first_id):
-            record["first"] = first_id
+    record = numbering_record(record_path)
+    if record is None:
+        record = {"dropped": 0, "first": first_envelope_id(rows[0]) if rows else "", "lines": []}
+    elif len(record["lines"]) > len(rows):
+        raise ValueError(f"invalid numbering: {record_path}")
     numbers = record["lines"] + list(range(
         len(record["lines"]) + record["dropped"] + 1, len(rows) + record["dropped"] + 1))
     return rows, numbers, record, raw[end:]
