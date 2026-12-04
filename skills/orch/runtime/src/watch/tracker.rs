@@ -1,14 +1,14 @@
-//! The tracker read duty: each tracker inventory read once per pass, in
-//! complete bounded batches through the linear package's CLI via the one
-//! runner, decoded at the boundary into typed records, with a refusal that
+//! The tracker read duty reuses a recent inventory when an idle fleet's
+//! team has no issue updates. Full reads use complete bounded batches
+//! through the linear package's CLI, with a refusal that
 //! is never an empty set: a failed call, a chain the CLI left open at its
 //! page cap or a malformed member refuses the inventory with its cause,
 //! which the runner prints as `watch-step-failed step=tracker` and the
 //! duty's next run repeats. Owner effects reported before a failed read stand.
 //!
 //! One body runs the reads in order: the tracker's own (the team's
-//! statuses, its open inventory, the lane items' terminal states, owner
-//! answers and due tracker asks through the mailbox, and Triage items),
+//! statuses and open inventory including Triage, the lane items' terminal
+//! states, and owner answers and due tracker asks through the mailbox),
 //! the GitHub-tracked lane items' ends
 //! (the tracker of those items is GitHub), then the closes the terminal
 //! verdicts call for, last so a refused read never discards a close's
@@ -23,10 +23,9 @@
 //!
 //! The results the heartbeat and verification duties read (the owed
 //! items, the Verifying items, the open unblocked items no lane holds) are
-//! handed over through `Shared`, written once per pass; those duties make
-//! no second read.
+//! handed over through `Shared`; those duties make no second read.
 
-use agent_runtime::intent::Owner;
+use agent_runtime::intent::{Intent, Owner};
 use agent_runtime::record::Locking;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,12 +120,14 @@ pub enum OpenHold {
 }
 
 /// The latest results of the read duties; `None` until the first
-/// successful read of each. The tracker duty writes `tracker`, `quota`
-/// and `terminal`, the GitHub duty `github`: one `Arc<Mutex>` both bodies
+/// successful read of each. The tracker duty writes `tracker`, `triage`,
+/// `quota` and `terminal`, the GitHub duty `github`: one `Arc<Mutex>` both bodies
 /// hold, each writing its own members.
 #[derive(Debug, Default)]
 pub struct Latest {
     pub tracker: Option<TrackerInventory>,
+    /// Triage IDs from the same read as `tracker`, before local holds.
+    pub triage: Vec<String>,
     pub quota: Option<Quota>,
     /// The terminal state of every parked or stopped lane item the last
     /// tracker pass answered for, which the GitHub duty's parked-merged
@@ -480,6 +481,42 @@ impl Linear<'_> {
         }
     }
 
+    fn changed_since(&self, team: &str, since: u64) -> Result<Answered<bool>> {
+        #[derive(Deserialize)]
+        struct Nodes<T> {
+            nodes: Vec<T>,
+        }
+        #[derive(Deserialize)]
+        struct Team {
+            issues: Nodes<Value>,
+        }
+        #[derive(Deserialize)]
+        struct Probe {
+            teams: Nodes<Team>,
+        }
+
+        const QUERY: &str = "query TrackerIdleProbe($team: TeamFilter!, $since: DateTimeOrDuration!) { teams(filter: $team, first: 2) { nodes { issues(filter: {updatedAt: {gte: $since}}, first: 1, includeArchived: true) { nodes { id } } } } }";
+        let filter = if linear_uuid(team) {
+            serde_json::json!({"id": {"eq": team}})
+        } else {
+            serde_json::json!({"or": [{"key": {"eq": team}}, {"name": {"eq": team}}]})
+        };
+        let variables = serde_json::json!({"team": filter, "since": clock::iso_utc(since)});
+        let probe: Probe = quota!(self.json(
+            "idle-probe",
+            &[
+                "graphql",
+                "--query",
+                QUERY,
+                "--variables",
+                &variables.to_string()
+            ]
+        )?);
+        let unchanged =
+            matches!(probe.teams.nodes.as_slice(), [team] if team.issues.nodes.is_empty());
+        Ok(Answered::Value(!unchanged))
+    }
+
     /// One call, its stdout decoded as `T`; an answer `T` cannot decode
     /// refuses `tracker-list-invalid`.
     fn json<T: DeserializeOwned>(&self, read: &'static str, args: &[&str]) -> Result<Answered<T>> {
@@ -676,12 +713,6 @@ struct ChildNode {
     state: StateType,
 }
 
-/// Identity from the Linear CLI's `issues list --select triage` shape.
-#[derive(Deserialize)]
-struct TriageItem {
-    id: String,
-}
-
 /// The terminal verdict reads the section's ticks. The completion parser's
 /// separate verdict also checks evidence, outside boxes and verification fields.
 #[derive(Debug, Deserialize)]
@@ -765,14 +796,14 @@ pub(crate) fn linear_identifier(key: &str) -> bool {
 /// `linear_issue_refs`' `refs` form. It refuses the whole batch on any other
 /// key (`Not an issue identifier (TEAM-123) or UUID`).
 fn bulk_readable(key: &str) -> bool {
-    let uuid = || {
-        let groups: Vec<&str> = key.split('-').collect();
-        groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
-            && groups
-                .iter()
-                .all(|g| g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    };
-    linear_identifier(key) || uuid()
+    linear_identifier(key) || linear_uuid(key)
+}
+
+fn linear_uuid(key: &str) -> bool {
+    key.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && key
+            .bytes()
+            .all(|b| matches!(b, b'-' | b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The items a parked or stopped lane delivers that its terminal close
@@ -1191,13 +1222,12 @@ fn load_fleet(path: &Path) -> Result<FleetState> {
                 path: path.to_path_buf(),
             })
         })?
-        .into_fleet_matching(path, |_| false)
+        .into_fleet_matching(path, Intent::open)
 }
 
 /// What the tracker reads settle in one pass.
 struct TrackerRead {
-    inventory: TrackerInventory,
-    triage: Vec<String>,
+    open: OpenRead,
     /// The tracker's terminal state of each linear-tracked lane item.
     terminal: BTreeMap<String, TerminalState>,
     supersessions: BTreeMap<String, ReplayEligibility>,
@@ -1234,7 +1264,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     let mut tracker = None;
     let mut owner = OwnerPass::default();
     if held.is_none() {
-        match read_tracker(&linear, &fleet, ctx, tick, &mut owner) {
+        match read_tracker_if_needed(&linear, &fleet, ctx, tick, &mut owner) {
             Ok(Answered::Value(read)) => tracker = read,
             Ok(Answered::Quota(quota)) => {
                 // The one limit event: printed when the receipt is taken,
@@ -1267,9 +1297,20 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     let mut terminal: BTreeMap<String, TerminalState> = BTreeMap::new();
     if let Some(read) = &tracker {
         terminal.extend(read.terminal.iter().map(|(k, v)| (k.clone(), *v)));
-        produced
-            .events
-            .extend(read.triage.iter().cloned().map(|id| Event::Triage { id }));
+    }
+    if held.is_none() && ctx.settings.linear_team.is_some() {
+        let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
+        let triage = tracker
+            .as_ref()
+            .map_or(&latest.triage, |read| &read.open.triage);
+        let holds = fleet.held_triage_issues();
+        produced.events.extend(
+            triage
+                .iter()
+                .filter(|id| !holds.contains(id.as_str()))
+                .cloned()
+                .map(|id| Event::Triage { id }),
+        );
     }
     // The GitHub-tracked lane items' ends: their tracker is GitHub. A
     // refused read leaves its item with no verdict, so no close, and is
@@ -1309,12 +1350,97 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     {
         let mut latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(read) = tracker {
-            latest.tracker = Some(read.inventory);
+            latest.tracker = Some(read.open.inventory);
+            latest.triage = read.open.triage;
             latest.terminal = terminal;
+        } else if held.is_none() && ctx.settings.linear_team.is_some() {
+            // On a skipped Linear read, replace only the GitHub verdicts
+            // and discard Linear verdicts for lanes that have moved on.
+            let linear_items: BTreeSet<&str> = fleet
+                .lanes
+                .iter()
+                .filter(|lane| lane.status == LaneStatus::Stopped)
+                .flat_map(terminal_items)
+                .collect();
+            latest
+                .terminal
+                .retain(|item, _| linear_items.contains(item.as_str()));
+            latest.terminal.extend(terminal);
         }
         latest.quota = held;
     }
     Ok(produced)
+}
+
+fn read_tracker_if_needed(
+    linear: &Linear,
+    fleet: &FleetState,
+    ctx: &Context,
+    tick: &Tick,
+    owner: &mut OwnerPass,
+) -> Result<Answered<Option<TrackerRead>>> {
+    if let Some(team) = ctx.settings.linear_team.as_deref()
+        && let Some(since) = idle_probe_cutoff(ctx, fleet, tick)
+    {
+        match linear.changed_since(team, since) {
+            Ok(Answered::Value(false)) => {
+                quota!(reconcile_owner_tracker(ctx, tick, owner));
+                return Ok(Answered::Value(None));
+            }
+            Ok(Answered::Quota(quota)) => return Ok(Answered::Quota(quota)),
+            Ok(Answered::Value(true)) | Err(_) => {}
+        }
+    }
+    read_tracker(linear, fleet, ctx, tick, owner)
+}
+
+fn idle_probe_cutoff(ctx: &Context, fleet: &FleetState, tick: &Tick) -> Option<u64> {
+    if !fleet.intents.is_empty()
+        || fleet
+            .lanes
+            .iter()
+            .any(|lane| lane.status.holds_queued_launch())
+    {
+        return None;
+    }
+    let cadence = tick.baseline.cadences.as_ref()?;
+    let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
+    let inventory = latest.tracker.as_ref()?;
+    let since = inventory.read_at;
+    // Keep the full read's watermark so periodic reads also catch changes
+    // Linear cannot surface as an issue update, such as a deletion.
+    let age_next_pass = tick
+        .wall
+        .checked_sub(since)?
+        .saturating_add(cadence.interval_secs);
+    let heartbeat = cadence
+        .interval_secs
+        .saturating_mul(u64::from(cadence.max_loops));
+    // A local hold can change without touching the Linear issue. A newly
+    // stopped lane or a close that must retry also needs fresh verdicts.
+    if age_next_pass > heartbeat
+        || !unblocked_items(&inventory.open, fleet).eq(inventory.open_unblocked.iter())
+        || fleet
+            .lanes
+            .iter()
+            .filter(|lane| lane.status == LaneStatus::Stopped)
+            .any(|lane| {
+                let retry_close = tick
+                    .baseline
+                    .get(TERMINAL_CLOSE_ROW, &lane.item)
+                    .is_some_and(|value| {
+                        held_close(value).is_some()
+                            || refused_close(value)
+                                .is_some_and(|(key, _)| key == SUPERSESSION_CLOSE_KEY)
+                    });
+                terminal_items(lane)
+                    .filter(|item| bulk_readable(item))
+                    .any(|item| retry_close || !latest.terminal.contains_key(item))
+            })
+    {
+        return None;
+    }
+    Some(since)
 }
 
 fn completed_containers<'a>(
@@ -1350,8 +1476,8 @@ pub(super) fn verifying_read(
     let linear = Linear {
         cli: &settings.reads.tracker_cli,
     };
-    let inventory = quota!(read_list(&linear, team, &fleet, now)?);
-    Ok(Answered::Value(inventory))
+    let open = quota!(read_list(&linear, team, &fleet, now)?);
+    Ok(Answered::Value(open.inventory))
 }
 
 /// Read the team's open inventory, Triage items and lane terminal states,
@@ -1364,7 +1490,7 @@ fn read_tracker(
     owner: &mut OwnerPass,
 ) -> Result<Answered<Option<TrackerRead>>> {
     let team = ctx.settings.linear_team.as_deref();
-    let inventory = match team {
+    let open = match team {
         Some(team) => Some(quota!(read_list(linear, team, fleet, tick.wall)?)),
         None => None,
     };
@@ -1374,7 +1500,7 @@ fn read_tracker(
     let (lane_items, unread): (Vec<&str>, Vec<&str>) = fleet
         .lanes
         .iter()
-        .filter(|_| inventory.is_some())
+        .filter(|_| open.is_some())
         .filter(|l| matches!(l.status, LaneStatus::Parked | LaneStatus::Stopped))
         .flat_map(terminal_items)
         .collect::<BTreeSet<_>>()
@@ -1426,40 +1552,17 @@ fn read_tracker(
         }
     }
     quota!(reconcile_owner_tracker(ctx, tick, owner));
-    let mut triage = Vec::new();
-    if let Some(team) = team {
-        let items: Vec<TriageItem> = quota!(linear.json(
-            "triage",
-            &[
-                "issues",
-                "list",
-                "--team",
-                team,
-                "--state",
-                "Triage",
-                "--select",
-                "triage",
-                "--max",
-                "--format=safe",
-            ]
-        )?);
-        let held = fleet.held_triage_issues();
-        for item in items {
-            if !is_word(&item.id) {
-                return Err(invalid("triage", "id", &item.id));
-            }
-            if !held.contains(item.id.as_str()) {
-                triage.push(item.id);
-            }
-        }
-    }
-    Ok(Answered::Value(inventory.map(|inventory| TrackerRead {
-        inventory,
-        triage,
+    Ok(Answered::Value(open.map(|open| TrackerRead {
+        open,
         terminal,
         supersessions,
         unread: unread.into_iter().map(str::to_owned).collect(),
     })))
+}
+
+struct OpenRead {
+    inventory: TrackerInventory,
+    triage: Vec<String>,
 }
 
 /// The team's open items and the inventory they make, read at `read_at`:
@@ -1470,7 +1573,7 @@ fn read_list(
     team: &str,
     fleet: &FleetState,
     read_at: u64,
-) -> Result<Answered<TrackerInventory>> {
+) -> Result<Answered<OpenRead>> {
     let statuses: Vec<StatusRow> = quota!(linear.json(
         "statuses",
         &["statuses", "list", "--team", team, "--format=safe"]
@@ -1563,7 +1666,12 @@ fn read_list(
         .collect();
     let roles = linear.roles()?;
     let inventory = inventory_of(&items, &containers, &parents, &roles, fleet, read_at);
-    Ok(Answered::Value(inventory))
+    let triage = items
+        .into_iter()
+        .filter(|item| item.state == "Triage")
+        .map(|item| item.id)
+        .collect();
+    Ok(Answered::Value(OpenRead { inventory, triage }))
 }
 
 /// Whether every Done-when box of `description` is checked, through the
@@ -1671,20 +1779,9 @@ fn inventory_of(
             delivery,
         });
     }
-    let held: BTreeSet<&str> = fleet
-        .lanes
-        .iter()
-        .filter(|l| l.status != LaneStatus::Done)
-        .flat_map(Lane::item_keys)
-        .chain(fleet.launch_queue.iter().map(String::as_str))
-        .collect();
     // The rows sorted by id.
     owed.sort_by(|a, b| a.id.cmp(&b.id));
-    let open_unblocked = open
-        .iter()
-        .filter(|(id, hold)| **hold == OpenHold::Unblocked && !held.contains(id.as_str()))
-        .map(|(id, _)| id.clone())
-        .collect();
+    let open_unblocked = unblocked_items(&open, fleet).cloned().collect();
     TrackerInventory {
         read_at,
         owed,
@@ -1692,6 +1789,22 @@ fn inventory_of(
         open_unblocked,
         open,
     }
+}
+
+fn unblocked_items<'a>(
+    open: &'a BTreeMap<String, OpenHold>,
+    fleet: &'a FleetState,
+) -> impl Iterator<Item = &'a String> {
+    let held: BTreeSet<&str> = fleet
+        .lanes
+        .iter()
+        .filter(|l| l.status != LaneStatus::Done)
+        .flat_map(Lane::item_keys)
+        .chain(fleet.launch_queue.iter().map(String::as_str))
+        .collect();
+    open.iter()
+        .filter(move |(id, hold)| **hold == OpenHold::Unblocked && !held.contains(id.as_str()))
+        .map(|(id, _)| id)
 }
 
 /// Whether work no lane has begun can start, on the rows this read holds:

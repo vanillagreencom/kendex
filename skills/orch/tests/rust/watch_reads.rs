@@ -457,10 +457,10 @@ fn an_auth_failure_and_malformed_members_each_refuse_their_inventory() {
         ),
         (
             "tracker-list-failed",
-            vec![("read", "triage")],
+            vec![("read", "issues")],
             Box::new(|w| {
                 w.linear(
-                    "issues list triage",
+                    "issues list",
                     json!({"exit": 1, "stderr": "Fixture failure"}),
                 );
             }),
@@ -728,13 +728,16 @@ fn a_tracker_read_held_on_the_fifo_delays_no_mail_run() {
 
 /// An old Triage item remains visible until its state changes or an owner hold stands.
 #[test]
-fn triage_reads_the_state_without_a_floor_and_skips_only_held_items() {
+fn triage_uses_the_open_inventory_and_current_holds() {
     let mut world = World::new();
     world.linear("statuses list", statuses());
     world.linear(
         "issues list",
         json!({"body": [
-            item("KEN-9", "2026-08-19T00:00:00Z", "Backlog", "backlog", json!(2), &[])
+            item("KEN-9", "2026-08-19T00:00:00Z", "Backlog", "backlog", json!(2), &[]),
+            item("KEN-1", "2026-08-01T00:00:00Z", "Triage", "triage", Value::Null, &[]),
+            item("KEN-2", "2026-08-19T00:00:00Z", "Triage", "triage", Value::Null, &[]),
+            item("KEN-3", "2026-08-20T00:00:00Z", "Triage", "triage", Value::Null, &[]),
         ]}),
     );
     world.linear(
@@ -744,23 +747,23 @@ fn triage_reads_the_state_without_a_floor_and_skips_only_held_items() {
         ]}}}),
     );
     world.linear(
-        "issues list triage",
-        json!({"body": [
-            {"id": "KEN-1", "created_at": "2026-08-01T00:00:00Z"},
-            {"id": "KEN-2", "created_at": "2026-08-19T00:00:00Z"},
-            {"id": "KEN-3", "created_at": "2026-08-20T00:00:00Z"}
-        ]}),
+        "graphql TrackerIdleProbe",
+        json!({"body": {"teams": {"nodes": [{"issues": {"nodes": []}}]}}}),
     );
-    world.write_fleet(
-        &json!({"issue_id": "oversee", "launch_queue": [], "lanes": [], "fleet_log": [],
-        "triaged": [
-            {"issue": "KEN-2", "verdict": "held", "reason": "Awaiting decision", "ask": "ask-1"},
-            {"issue": "KEN-3", "verdict": "kept", "reason": "Legacy verdict"}
-        ]}),
-    );
+    world.write_fleet(&json!({"issue_id": "oversee", "triaged": [
+        {"issue": "KEN-2", "verdict": "held", "reason": "Awaiting decision", "ask": "ask-1"},
+        {"issue": "KEN-3", "verdict": "kept", "reason": "Legacy verdict"}
+    ]}));
     let clock = FakeClock::new();
     let mut body = tracker::body(world.context(world.settings(&[]), Some(SINCE)));
-    let mut baseline = Baseline::default();
+    let mut baseline = Baseline {
+        cadences: Some(watch::baseline::Cadences {
+            mail_secs: 20,
+            interval_secs: 240,
+            max_loops: 25,
+        }),
+        ..Baseline::default()
+    };
 
     let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
     assert_eq!(
@@ -768,26 +771,193 @@ fn triage_reads_the_state_without_a_floor_and_skips_only_held_items() {
         ["EVENT triage KEN-1", "EVENT triage KEN-3"]
     );
     let calls = world.linear_calls();
-    let triage = calls
+    let lists: Vec<_> = calls
         .iter()
-        .filter(|call| call.contains(" --select triage "))
-        .collect::<Vec<_>>();
-    assert_eq!(triage.len(), 1, "{calls:?}");
-    assert!(triage[0].contains(" --team kendex "), "{calls:?}");
-    assert!(
-        triage[0].contains(" --state Triage --select triage --max"),
-        "{calls:?}"
-    );
-    assert!(!triage[0].contains("--created-since"), "{calls:?}");
+        .filter(|call| call.starts_with("issues list "))
+        .collect();
+    assert_eq!(lists.len(), 1, "{calls:?}");
+    assert!(lists[0].contains(" --select owed "), "{calls:?}");
     assert!(baseline.identities("triage").is_empty());
 
+    world.write_fleet(&json!({"issue_id": "oversee"}));
     let still_triage = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
-    assert_eq!(rendered(&still_triage), rendered(&first));
+    assert_eq!(
+        rendered(&still_triage),
+        [
+            "EVENT triage KEN-1",
+            "EVENT triage KEN-2",
+            "EVENT triage KEN-3"
+        ]
+    );
+    assert_eq!(world.linear_calls().len(), calls.len() + 1);
 
-    world.linear("issues list triage", json!({"body": []}));
+    world.linear("issues list", json!({"body": []}));
+    world.linear(
+        "graphql TrackerIdleProbe",
+        json!({"body": {"teams": {"nodes": [{"issues": {"nodes": [{"id": "ed7f72df-eab3-4a01-877a-7fa7c1c8296e"}]}}]}}}),
+    );
     let gone = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1480).unwrap();
     assert!(rendered(&gone).is_empty());
     assert!(baseline.identities("triage").is_empty());
+}
+
+/// Each pass runs the tracker duty through the Linear CLI fixture. The idle
+/// row catches a repeated inventory read, and the other rows change just one
+/// input that calls for refreshing the slot.
+#[test]
+fn idle_tracker_pass_probes_and_refreshes_for_changes() {
+    let first = SINCE_EPOCH + 1000;
+    let interval = 240;
+    let heartbeat = interval * 3;
+    for (trigger, elapsed) in [
+        ("unchanged", interval),
+        ("owed", interval),
+        ("triage", interval),
+        ("running", interval),
+        ("preparing", interval),
+        ("parked", interval),
+        ("stopped", interval),
+        ("intent", interval),
+        ("dequeued", interval),
+        ("freshness", heartbeat - interval + 1),
+        ("unread", interval),
+    ] {
+        let mut world = World::new();
+        world.linear("statuses list", statuses());
+        world.linear("issues list", json!({"body": []}));
+        if trigger == "dequeued" {
+            world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-1"]}));
+            world.linear(
+                "issues list",
+                json!({"body": [item("KEN-1", "2026-08-16T00:00:00Z", "Todo", "unstarted", json!(2), &[])]}),
+            );
+            world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
+                {"identifier": "KEN-1", "state": {"type": "unstarted"}, "children": {"nodes": []}}
+            ]}}}));
+        }
+        let context = world.context(world.settings(&[]), None);
+        let shared = context.shared.clone();
+        let mut body = tracker::body(context);
+        let clock = FakeClock::new();
+        let mut baseline = Baseline {
+            cadences: Some(watch::baseline::Cadences {
+                mail_secs: 20,
+                interval_secs: interval,
+                max_loops: 3,
+            }),
+            ..Baseline::default()
+        };
+
+        let initial = pass(&mut body, &mut baseline, &clock, first).unwrap();
+        assert!(initial.events.is_empty(), "{trigger}");
+        assert_eq!(
+            shared.lock().unwrap().tracker.as_ref().unwrap().read_at,
+            first
+        );
+        let initial_calls = world.linear_calls().len();
+        let changed = matches!(trigger, "owed" | "triage");
+        world.linear(
+            "graphql TrackerIdleProbe",
+            if trigger == "unread" {
+                json!({"body": {"teams": {"nodes": []}}})
+            } else {
+                let issues = if changed {
+                    vec![json!({"id": "d2e9416f-19f3-4acf-a783-e705cd9b31a3"})]
+                } else {
+                    vec![]
+                };
+                json!({"body": {"teams": {"nodes": [{"issues": {"nodes": issues}}]}}})
+            },
+        );
+        if changed {
+            let (state, kind) = if trigger == "triage" {
+                ("Triage", "triage")
+            } else {
+                ("Todo", "unstarted")
+            };
+            world.linear(
+                "issues list",
+                json!({"body": [item("KEN-1", "2026-08-16T00:00:00Z", state, kind, json!(2), &[])]}),
+            );
+        }
+        if matches!(trigger, "running" | "preparing" | "parked" | "stopped") {
+            world.write_fleet(
+                &json!({"issue_id": "oversee", "lanes": [{"item": "KEN-2", "status": trigger}]}),
+            );
+        }
+        if matches!(trigger, "owed" | "triage" | "parked" | "stopped") {
+            let (id, kind) = match trigger {
+                "owed" => ("KEN-1", "unstarted"),
+                "triage" => ("KEN-1", "triage"),
+                _ => ("KEN-2", "started"),
+            };
+            world.linear(
+                "issues bulk-get",
+                json!({"body": {"issues": {"nodes": [
+                    {"identifier": id, "state": {"type": kind}, "children": {"nodes": []}}
+                ]}}}),
+            );
+        }
+        if trigger == "intent" {
+            world.write_fleet(&json!({"issue_id": "oversee", "intents": [{
+                "id": "held", "op": "launch-session", "target": "KEN-2",
+                "created_at": "2026-08-16T00:00:00Z", "outcome": "not-started",
+                "selection": {"harness": "codex"}
+            }]}));
+        }
+        if trigger == "dequeued" {
+            world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": []}));
+        }
+
+        let now = first + elapsed;
+        let next = pass(&mut body, &mut baseline, &clock, now).unwrap();
+        let all_calls = world.linear_calls();
+        let calls = &all_calls[initial_calls..];
+        if trigger == "unchanged" {
+            assert_eq!(calls.len(), 1, "{calls:?}");
+        }
+        let probe = calls
+            .first()
+            .is_some_and(|line| line.starts_with("graphql "));
+        assert_eq!(
+            probe,
+            matches!(trigger, "unchanged" | "owed" | "triage" | "unread"),
+            "{trigger}: {calls:?}"
+        );
+        if probe {
+            let (_, variables) = calls[0].rsplit_once(" --variables ").unwrap();
+            let variables: Value = serde_json::from_str(variables).unwrap();
+            assert_eq!(
+                variables["since"],
+                agent_runtime::clock::iso_utc(first),
+                "{trigger}"
+            );
+        }
+        let latest = shared.lock().unwrap();
+        let inventory = latest.tracker.as_ref().unwrap();
+        if trigger == "unchanged" {
+            assert_eq!(inventory.read_at, first);
+        } else {
+            assert!(
+                calls.iter().any(|line| line.starts_with("statuses list ")),
+                "{trigger}: {calls:?}"
+            );
+            assert_eq!(inventory.read_at, now, "{trigger}");
+        }
+        assert!(now + interval - inventory.read_at <= heartbeat, "{trigger}");
+        assert_eq!(
+            inventory.owed.iter().any(|item| item.id == "KEN-1"),
+            matches!(trigger, "owed" | "dequeued"),
+            "{trigger}"
+        );
+        assert_eq!(
+            next.events
+                .iter()
+                .any(|event| matches!(event, Event::Triage { id } if id == "KEN-1")),
+            trigger == "triage",
+            "{trigger}"
+        );
+    }
 }
 
 /// The recorded watch's answer on the owed world (`recorded/owed.lines`:
@@ -7708,15 +7878,23 @@ fn a_push_search_at_githubs_bound_is_refused() {
 fn a_github_refusal_leaves_the_trackers_triage_line_and_close_intact() {
     let mut world = World::new();
     world.linear("statuses list", statuses());
-    world.linear("issues list", json!({"body": recorded_open_items()}));
+    let mut open = recorded_open_items();
+    open[1] = item(
+        "KEN-2",
+        "2026-08-17T00:00:00Z",
+        "Triage",
+        "triage",
+        Value::Null,
+        &[],
+    );
+    world.linear("issues list", json!({"body": open}));
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
         {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}},
-        {"identifier": "KEN-2", "state": {"type": "started"}, "children": {"nodes": []}},
+        {"identifier": "KEN-2", "state": {"type": "triage"}, "children": {"nodes": []}},
         {"identifier": "KEN-3", "state": {"type": "unstarted"}, "children": {"nodes": []}},
         {"identifier": "KEN-4", "state": {"type": "backlog"}, "children": {"nodes": []}},
         {"identifier": "KEN-5", "state": {"type": "unstarted"}, "children": {"nodes": []}}
     ]}}}));
-    world.linear("issues list triage", json!({"body": [{"id": "KEN-2"}]}));
     world.write_fleet(&json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
         "lanes": [{"item": "KEN-1", "tracker": "linear", "repo": "owner/repo", "harness": "codex", "window": null, "host": null,
             "mail_root": "/srv/lane/x", "status": "stopped", "session_since": "2026-10-09T00:00:00Z"},
