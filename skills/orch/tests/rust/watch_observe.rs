@@ -7999,7 +7999,9 @@ exec '{}' "$@"
         await_ready(&ready);
         clock.release(lookup_overrun);
         std::fs::write(&release, "").unwrap();
-        clock.await_sleepers(1)
+        // The idle shared scheduler can sleep while mail is still answering.
+        // Let mail finish before the shutdown helper advances its clock.
+        clock.await_sleepers(2)
     })
     .unwrap();
 
