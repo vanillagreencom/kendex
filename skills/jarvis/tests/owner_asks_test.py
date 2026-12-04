@@ -693,8 +693,8 @@ class OwnerAsksContract(unittest.TestCase):
                 argv = list(map(str, call.args[0]))
                 self.assertNotIn(str(installed), " ".join(argv))
                 if host:
-                    self.assertEqual(argv[:2], ["ssh", host])
-                    self.assertEqual("sudo -n -H -u overseer -- bash -l -c " in argv[2], control)
+                    self.assertEqual((argv[0], argv[-2]), ("ssh", host))
+                    self.assertEqual("sudo -n -H -u overseer -- bash -l -c " in argv[-1], control)
                     # The closure is the stream's last line, after the command's.
                     payload = call.kwargs["data"].rsplit("\n", 1)[1]
                     self.assertEqual(json.loads(payload)["files"]["mailbox/scripts/lane-mail"], caller)
@@ -856,6 +856,7 @@ class PublicOwnerAsks(MailWorld):
         destination.write_text(text)
         destination.chmod(0o755)
         return self.executable("ssh", '#!/bin/sh\nexport AGENT_RUNTIME_CACHE="${REMOTE_CACHE:?}"\n'
+                               'while [ "$1" = -o ]; do shift 2; done\n'
                                'exec ' + shlex.quote(str(destination)) + ' "$@"\n')
 
     @staticmethod
@@ -1119,7 +1120,7 @@ class PublicOwnerAsks(MailWorld):
         log = self.root / "ssh.log"
         self.env.update(REMOTE_REGISTRY=str(remote_registry), SSH_LOG=str(log))
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
-        # ssh HOST COMMAND, as watch.host_args spells it; each call is logged.
+        # The shim passes HOST and COMMAND to the destination, which logs each call.
         self.ssh('#!' + BASH + '\nset -euo pipefail\n[ "$#" = 2 ] && [ "$1" = fixture ] || exit 96\n' +
                         'printf "%s\\n" "${2:0:40}" >>"$SSH_LOG"\n' +
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n' +
@@ -1165,7 +1166,7 @@ class PublicOwnerAsks(MailWorld):
                 self.assertFalse(executed.exists(), "checkout-code-executed")
                 self.assertEqual([(row["what"], row["link"]) for row in page["rows"]], [("Remote original", None)], result.stderr)
 
-    # ssh HOST COMMAND, as watch.host_args spells it, with COMMAND parsed by
+    # The shim passes HOST and COMMAND, with COMMAND parsed by
     # the host's login shell LOGIN_SHELL. fish's language docs, § Quotes: in
     # single quotes only \' and \\ are escapes; in double quotes only \", \$,
     # \\ and a backslash-newline; fish 3.7.0 reads 'a\\b' as a\b where sh
@@ -1371,7 +1372,8 @@ os.execvp(argv[0], argv)
         self.assertEqual((result.returncode, receipt.get("state")), (0, "snoozed"), result.stderr)
 
         ssh = (self.bin / "ssh").read_text()
-        self.executable("ssh", '#!/bin/sh\n[ "$2" = "kendex project list --json" ] || exit 96\nexec sleep 30\n')
+        self.executable("ssh", '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\n'
+                        '[ "$2" = "kendex project list --json" ] || exit 96\nexec sleep 30\n')
         with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "4"}):
             for action, field in (("list", "what"), ("render", "question")):
                 with self.subTest(action=action):
@@ -1711,7 +1713,7 @@ sys.exit(result.returncode)
                       "commit", "--allow-empty", "-m", "fixture"], origin).check_returncode()
         linked, moved = self.root / "linked", self.root / "registered/moved"
         self.command(["git", "worktree", "add", "-q", "-b", "linked", linked], origin).check_returncode()
-        # ssh HOST COMMAND, as watch.host_args spells it: a host that registers
+        # The destination receives HOST and COMMAND. This host registers
         # no folder, and answers nothing while HOST_DOWN exists.
         host_down = self.root / "host-down"
         self.env.update(HOST_DOWN=str(host_down))
@@ -3099,8 +3101,7 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         result, page = self.run_cli()
         self.assertEqual((result.returncode, page.get("activeCount")), (0, 0))
 
-    # ssh -o BatchMode=yes -o ConnectTimeout=N DEST COMMAND, as forward.host_call spells it.
-    SSH = '#!' + BASH + '\nset -euo pipefail\nshift 4\nshift\nexec ' + BASH + ' -c "$1"\n'
+    SSH = '#!' + BASH + '\nset -euo pipefail\nexec ' + BASH + ' -c "$2"\n'
 
     def satellite_list(self, main, seconds):
         """`owner-asks list` in this process on a satellite of MAIN whose CALL_SECONDS is SECONDS:
@@ -3167,7 +3168,6 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         self.env.update(ACCOUNT=str(account), SSH_HOPS=str(hops))
         self.ssh('#!' + BASH + '''
 set -euo pipefail
-if [ "$1" = -o ]; then shift 4; fi
 case "$1" in main | vg-control) ;; *) exit 96 ;; esac
 printf '%s\n' "$1" >> "$SSH_HOPS"
 exec "$BASH" -c "$2"

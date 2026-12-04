@@ -61,7 +61,8 @@ class OwnerNote(MailWorld):
         os.environ["MAIL_WORLD_OVERSEER"] = json.dumps(self.reader)
         self.addCleanup(lambda: os.environ.pop("MAIL_WORLD_OVERSEER") if recorded is None
                         else os.environ.update(MAIL_WORLD_OVERSEER=recorded))
-        self.executable("ssh", '#!/bin/sh\nprintf "%s\\n" "$1" >> "$SSH_LOG"\nshift\ncd "$REMOTE_HOME" || exit 1\n'
+        self.executable("ssh", '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\n'
+                        'printf "%s\\n" "$1" >> "$SSH_LOG"\nshift\ncd "$REMOTE_HOME" || exit 1\n'
                         'HOME="$REMOTE_HOME" REGISTRY="$REMOTE_REGISTRY" TMPDIR="$REMOTE_TMP" exec sh -c "$*"\n')
 
     def world(self, name, remote, local):
@@ -494,6 +495,7 @@ class OwnerNote(MailWorld):
                 satellite_registry = base / "satellite-registry"
                 satellite_registry.write_text(listing(target))
                 self.executable("ssh", '#!/bin/sh\n'
+                    'while [ "$1" = -o ]; do shift 2; done\n'
                     '[ "$1" != "$FAIL_ALIAS" ] || { echo "transport refused" >&2; exit 255; }\n'
                     'case "$1" in control) REGISTRY=$REMOTE_REGISTRY;; satellite) REGISTRY=$SATELLITE_REGISTRY;; *) exit 94;; esac\n'
                     'shift\nexport REGISTRY\nHOME=$REMOTE_HOME TMPDIR=$REMOTE_TMP exec sh -c "$*"\n')

@@ -353,13 +353,20 @@ def host_call(role, deadline, script, args, data=None, reached=None):
     remaining = deadline - time.monotonic()
     if remaining < 1:
         return UNREACHABLE, "budget-spent"
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % CONNECT_SECONDS, role.dest,
-               "bash -c " + shlex.quote(script) + " forward " + " ".join(map(shlex.quote, [role.home, *args]))]
     try:
+        control_dir = Path.home() / ".cache" / "kendex-ssh"
+        control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        control_dir.chmod(0o700)
+        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % CONNECT_SECONDS,
+                   "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+                   "-o", f'ControlPath="{control_dir}/%C"', role.dest,
+                   "bash -c " + shlex.quote(script) + " forward " + " ".join(map(shlex.quote, [role.home, *args]))]
         result = watch.run(command, data=data, operation="forward-host", timeout=remaining)
+    except OSError as error:
+        return "send-failed", str(error)
     except watch.Failure as error:
         if error.record["key"][1] == "timeout":
-            # subprocess.run's TimeoutExpired carries the stderr read so far, always as bytes.
+            # watch.run preserves the TimeoutExpired stderr as bytes.
             partial = (getattr(error.__cause__, "stderr", None) or b"").decode(errors="replace")
             return (MAIN_SLOW if reached is not None and reached in partial.split("\n") else UNREACHABLE), "timeout"
         return "send-failed", error.record["detail"]

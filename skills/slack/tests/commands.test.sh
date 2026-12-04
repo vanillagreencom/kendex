@@ -621,6 +621,7 @@ owner_asks_rendering() {
   mkdir -p "$CMD/owner-bin"
   cat > "$CMD/owner-bin/ssh" <<'EOF'
 #!/usr/bin/env bash
+while [ "$1" = -o ]; do shift 2; done
 [ "$*" = "fixture kendex project list --json" ] || exit 97
 exec sleep 60
 EOF
