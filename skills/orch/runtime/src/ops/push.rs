@@ -1427,6 +1427,7 @@ fn conflict_candidate<'a>(
         } else {
             declaration.admitted(proof::Need::Restack, source_proof.mode)
                 == Some(source_proof.cmd.as_str())
+                && proof::docs_scope_reaches(source_proof, candidate)
                 && crate::validate::docs_only(&settings, worktree, candidate, base) == Some(true)
         };
         if !eligible {

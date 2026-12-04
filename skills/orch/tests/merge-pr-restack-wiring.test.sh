@@ -596,60 +596,100 @@ TOML
     "$(printf 'confirmed\t%s\t%s' "$REUSE_HEAD" "$HUNK_DIR")" 'the fresh pass authorizes publication of the new resolution'
 done
 
-echo '=== a code rename invalidates an earlier docs conflict pass ==='
-REUSE_WT="$(make_worktree conflict-docs-rename)" || fixture_failed reuse-docs-worktree
-printf 'DEV_VALIDATE_TEXT_CMD = "true"\n' >> "$REUSE_WT/kendex.settings.toml"
-git -C "$REUSE_WT" config user.name t
-git -C "$REUSE_WT" config user.email t@example.com
-git -C "$REUSE_WT" config commit.gpgsign false
-git -C "$REUSE_WT" checkout -qb docs-upstream origin/main
-printf '%s\n' '# Guide' '' 'Base text' > "$REUSE_WT/guide.md"
-git -C "$REUSE_WT" add guide.md
-git -C "$REUSE_WT" commit -qm 'add guide'
-git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
-git -C "$REUSE_WT" checkout -q ken-1
-git -C "$REUSE_WT" rebase -q origin/main
-printf '\nResolved text\n' >> "$REUSE_WT/guide.md"
-git -C "$REUSE_WT" add guide.md
-git -C "$REUSE_WT" commit -qm 'resolve guide text'
-"$RUNTIME" --state-dir "$REUSE_WT/tmp" state init --item KEN-1 --worktree "$REUSE_WT" >/dev/null || fixture_failed reuse-docs-state
-PRIOR_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
-PRIOR_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
-printf 'conflict\n' > "$REUSE_WT/tmp/restack-conflict-KEN-1"
-prior="$(RESTACK_BASE_PIN="$PRIOR_BASE" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fixture_failed reuse-docs-validation
-PRIOR_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$prior")"
-docs_record="$(live "$RESTACK_DOC" "$RECORD" "$REUSE_WT" main "$PRIOR_DIR")" || fixture_failed reuse-docs-record
-assert_contains "$docs_record" 'validate-mode=docs' 'the original worker validated docs only'
-stage="$(op_live "$RESTACK_DOC" restack-stage "$REUSE_WT" "$PRIOR_DIR")" || fixture_failed reuse-docs-stage
-[[ "$(jq -r '.result.stage' <<<"$stage")" == "$PRIOR_DIR" ]] || fixture_failed reuse-docs-stage
-printf 'conflict %s\n' "$PRIOR_HEAD" > "$REUSE_WT/tmp/restack-conflict-KEN-1"
+echo '=== a rewritten candidate can carry ordinary docs evidence ==='
+for docs_case in code ordinary scoped; do
+  REUSE_WT="$(make_worktree "conflict-docs-$docs_case")" || fixture_failed reuse-docs-worktree
+  if [[ "$docs_case" == scoped ]]; then
+    cat >> "$REUSE_WT/kendex.settings.toml" <<'TOML'
+DEV_VALIDATE_SELECTION_CMD = 'if [ "$DEV_VALIDATE_SCOPED" = true ] && grep -Fxq "docs/authoring/README.md" "$DEV_VALIDATE_PATHS"; then echo "fixture: selector rejects the renamed Markdown path"; exit 1; fi; echo "validate: lanes=docs-worker selection=subset"'
+TOML
+  else
+    printf 'DEV_VALIDATE_TEXT_CMD = "true"\n' >> "$REUSE_WT/kendex.settings.toml"
+  fi
+  git -C "$REUSE_WT" config user.name t
+  git -C "$REUSE_WT" config user.email t@example.com
+  git -C "$REUSE_WT" config commit.gpgsign false
+  git -C "$REUSE_WT" checkout -qb docs-upstream origin/main
+  printf '%s\n' '# Guide' '' 'Base text' > "$REUSE_WT/guide.md"
+  git -C "$REUSE_WT" add guide.md
+  git -C "$REUSE_WT" commit -qm 'add guide'
+  git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
+  git -C "$REUSE_WT" checkout -q ken-1
+  git -C "$REUSE_WT" rebase -q origin/main
+  printf '\nResolved text\n' >> "$REUSE_WT/guide.md"
+  git -C "$REUSE_WT" add guide.md
+  git -C "$REUSE_WT" commit -qm 'resolve guide text'
+  "$RUNTIME" --state-dir "$REUSE_WT/tmp" state init --item KEN-1 --worktree "$REUSE_WT" >/dev/null || fixture_failed reuse-docs-state
+  PRIOR_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
+  PRIOR_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
+  printf 'conflict\n' > "$REUSE_WT/tmp/restack-conflict-KEN-1"
+  prior="$(RESTACK_BASE_PIN="$PRIOR_BASE" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fixture_failed reuse-docs-validation
+  PRIOR_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$prior")"
+  docs_record="$(live "$RESTACK_DOC" "$RECORD" "$REUSE_WT" main "$PRIOR_DIR")" || fixture_failed reuse-docs-record
+  assert_contains "$docs_record" 'validate-mode=docs' "the $docs_case fixture starts from a passing docs worker"
+  if [[ "$docs_case" == scoped ]]; then
+    assert_contains "$docs_record" 'scoped=true' 'the original docs worker used the scoped selector'
+  fi
+  stage="$(op_live "$RESTACK_DOC" restack-stage "$REUSE_WT" "$PRIOR_DIR")" || fixture_failed reuse-docs-stage
+  [[ "$(jq -r '.result.stage' <<<"$stage")" == "$PRIOR_DIR" ]] || fixture_failed reuse-docs-stage
+  printf 'conflict %s\n' "$PRIOR_HEAD" > "$REUSE_WT/tmp/restack-conflict-KEN-1"
 
-git -C "$REUSE_WT" checkout -q docs-upstream
-git -C "$REUSE_WT" mv guide.md script.sh
-git -C "$REUSE_WT" commit -qm 'move guide text into a script'
-git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
-git -C "$REUSE_WT" checkout -q ken-1
-git -C "$REUSE_WT" rebase -q origin/main
-REUSE_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
-REUSE_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
-assert_eq "$(git -C "$REUSE_WT" diff --name-only "$REUSE_BASE" "$REUSE_HEAD")" script.sh \
-  'the clean replay applies the original resolution to code'
-probe="$(candidate_op restack-conflict-check)" || fixture_failed reuse-docs-probe
-assert_eq "$(jq -r '.result.validation.status' <<<"$probe")" owed 'the docs pass leaves validation owed for the script'
-docs_rc=0
-docs_push="$(candidate_op restack-conflict-push)" || docs_rc=$?
-assert_eq "$docs_rc $(jq -r '.refusal.key' <<<"$docs_push")" '1 restack-conflict-validation' \
-  'the docs pass cannot publish a candidate that changes code'
-assert_eq "$([[ -d "$REUSE_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'the docs refusal reaches no transport'
+  git -C "$REUSE_WT" checkout -q docs-upstream
+  docs_path=script.sh
+  if [[ "$docs_case" != code ]]; then
+    docs_path=docs/authoring/README.md
+    mkdir -p "$REUSE_WT/docs/authoring"
+  fi
+  git -C "$REUSE_WT" mv guide.md "$docs_path"
+  git -C "$REUSE_WT" commit -qm 'move the resolved guide'
+  git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
+  git -C "$REUSE_WT" checkout -q ken-1
+  git -C "$REUSE_WT" rebase -q origin/main
+  REUSE_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
+  REUSE_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
+  assert_eq "$(git -C "$REUSE_WT" diff --name-only "$REUSE_BASE" "$REUSE_HEAD")" "$docs_path" \
+    'the clean replay applies the resolution at the renamed path'
+  run_dirs_before="$(find "$REUSE_WT/tmp" -name 'dev-validate-*' -type d | sort)"
+  probe="$(candidate_op restack-conflict-check)" || fixture_failed reuse-docs-probe
+  if [[ "$docs_case" == ordinary ]]; then
+    assert_eq "$(jq -r '.result.validation | [.status, .run_dir] | @tsv' <<<"$probe")" \
+      "$(printf 'reused\t%s' "$PRIOR_DIR")" 'the ordinary docs command covers the renamed Markdown file'
+    docs_push="$(candidate_op restack-conflict-push)" || fixture_failed reuse-docs-push
+    assert_eq "$(jq -r '.result | [.attempt.outcome, .attempt.commit, .stage] | @tsv' <<<"$docs_push")" \
+      "$(printf 'confirmed\t%s\t%s' "$REUSE_HEAD" "$PRIOR_DIR")" 'the docs candidate publishes with the original ordinary run'
+    expected_docs_proof=complete
+  else
+    assert_eq "$(jq -r '.result.validation.status' <<<"$probe")" owed "the $docs_case replay owes fresh validation"
+    docs_rc=0
+    docs_push="$(candidate_op restack-conflict-push)" || docs_rc=$?
+    assert_eq "$docs_rc $(jq -r '.refusal.key' <<<"$docs_push")" '1 restack-conflict-validation' \
+      "the $docs_case replay cannot publish with the earlier docs pass"
+    assert_eq "$([[ -d "$REUSE_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'the docs refusal reaches no transport'
 
-# A skip saved by the earlier writer must still pass the current proof reader.
-skip_json="$(jq -cn --arg head "$REUSE_HEAD" --arg prior "$PRIOR_HEAD" --arg base "$REUSE_BASE" --arg run "$PRIOR_DIR" \
-  '[{head:$head,validated_head:$prior,condition:"no-conflict",paths:[],conflict:{base:$base,run_dir:$run}}]')"
-"$RUNTIME" --state-dir "$REUSE_WT/tmp" state set --item KEN-1 /restack_skips "$skip_json" >/dev/null || fixture_failed reuse-docs-skip
-reuse_tree="$(git -C "$REUSE_WT" rev-parse 'HEAD^{tree}')"
-for need in restack submit; do
-  docs_proof="$(cd "$REUSE_WT" && "$RUNTIME" --state-dir "$REUSE_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$REUSE_HEAD" --tree "$reuse_tree" --base "$REUSE_BASE")" || fixture_failed reuse-docs-proof
-  assert_eq "$(jq -r '.result.proof' <<<"$docs_proof")" missing "$need rechecks the script before accepting an earlier docs pass"
+    # A skip saved by the earlier writer must still pass the current proof reader.
+    skip_json="$(jq -cn --arg head "$REUSE_HEAD" --arg prior "$PRIOR_HEAD" --arg base "$REUSE_BASE" --arg run "$PRIOR_DIR" \
+      '[{head:$head,validated_head:$prior,condition:"no-conflict",paths:[],conflict:{base:$base,run_dir:$run}}]')"
+    "$RUNTIME" --state-dir "$REUSE_WT/tmp" state set --item KEN-1 /restack_skips "$skip_json" >/dev/null || fixture_failed reuse-docs-skip
+    expected_docs_proof=missing
+  fi
+  reuse_tree="$(git -C "$REUSE_WT" rev-parse 'HEAD^{tree}')"
+  for need in restack submit; do
+    docs_proof="$(cd "$REUSE_WT" && "$RUNTIME" --state-dir "$REUSE_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$REUSE_HEAD" --tree "$reuse_tree" --base "$REUSE_BASE")" || fixture_failed reuse-docs-proof
+    assert_eq "$(jq -r '.result.proof' <<<"$docs_proof")" "$expected_docs_proof" "$need reads the $docs_case replay as $expected_docs_proof"
+  done
+  assert_eq "$(find "$REUSE_WT/tmp" -name 'dev-validate-*' -type d | sort)" "$run_dirs_before" \
+    'the docs probe, publication request and proof reads start no run'
+
+  if [[ "$docs_case" == scoped ]]; then
+    fresh_rc=0
+    fresh="$(RESTACK_BASE_PIN="$REUSE_BASE" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fresh_rc=$?
+    fresh_dir="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$fresh")"
+    fresh_record="$(live "$RESTACK_DOC" "$RECORD" "$REUSE_WT" main "$fresh_dir")" || fixture_failed reuse-scoped-docs-fresh
+    assert_eq "$fresh_rc $(sed -n 's/^validate-mode=\([^ ]*\).* verdict=\([^ ]*\).*/\1 \2/p' <<<"$fresh_record")" \
+      '1 docs FAILING' 'the fresh scoped docs worker fails on the renamed Markdown path'
+    assert_file_contains "$fresh_dir/log" 'fixture: selector rejects the renamed Markdown path' \
+      'the fresh run received the candidate path in its selection'
+  fi
 done
 
 echo '=== guarded restack reports the exact base across a conflict and retry ==='

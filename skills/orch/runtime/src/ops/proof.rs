@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::settings::ValidateSettings;
-use crate::state::{Exception, Stage, StageKind, StageOutcome, ValidateMode};
+use crate::state::{Exception, Proof, Stage, StageKind, StageOutcome, ValidateMode};
 use crate::validate::files::is_ci_only;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +339,11 @@ fn own_pass(stage: &Stage, declaration: &Declaration, excused_rounds: &[&Stage])
         })
 }
 
+/// A docs selector can run different checks for different changed paths.
+pub(super) fn docs_scope_reaches(proof: &Proof, candidate: &str) -> bool {
+    !proof.scoped || proof.head == candidate
+}
+
 /// A conflict worker can run the range command when CI cannot admit the
 /// pinned snapshot. This pass covers that branch only from its verified base.
 pub(super) fn pinned_conflict_range(stage: &Stage, declaration: &Declaration, base: &str) -> bool {
@@ -604,7 +609,15 @@ impl Reader<'_> {
                 // classified with; a base that moved can turn the same tree
                 // into a code change.
                 let still_docs = !recheck_docs
-                    || commit.is_some_and(|commit| (self.docs_only)(commit) == Some(true));
+                    || commit.is_some_and(|commit| {
+                        let publication = matches!(self.need, Need::Submit | Need::Restack);
+                        (!publication
+                            || self.stages[row.index]
+                                .proof
+                                .as_ref()
+                                .is_some_and(|proof| docs_scope_reaches(proof, commit)))
+                            && (self.docs_only)(commit) == Some(true)
+                    });
                 if still_docs {
                     return Some(vec![row]);
                 }
