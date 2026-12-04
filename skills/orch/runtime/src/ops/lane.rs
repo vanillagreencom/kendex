@@ -1636,10 +1636,6 @@ pub(super) fn launch_lane(
     // they decide what of its record the count keeps and whether the
     // relaunch is refused beside a harness that still runs.
     let own = position.map(|index| occupancy::read_identities(&lanes[index], host));
-    // The cap as it stands, read once for the reply whether this request
-    // admits a launch or finds its own standing: every lane of the
-    // request's kind, the one a relaunch replaces counted for what the
-    // relaunch does not replace.
     let reservation = record.and_then(|lane| {
         let until = clock::epoch_secs(&lane.reservation.as_ref()?.until);
         (until.is_none_or(|until| env.now_secs < until)
@@ -1666,10 +1662,14 @@ pub(super) fn launch_lane(
         .as_ref()
         .filter(|_| !held_for_wall || replaces_wall_slot)
         .map(|ids| (r.item.as_str(), ids));
-    let admission = if cloud {
-        occupancy::cloud_occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
-    } else {
-        occupancy::occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
+    // Only a launch that reaches capacity or a reply carrying the count
+    // needs the provider's slot evidence. A join opens no slot.
+    let read_admission = || {
+        if cloud {
+            occupancy::cloud_occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
+        } else {
+            occupancy::occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
+        }
     };
     if let Some(intent) = journal::open_intent(&intents, EffectOp::LaunchSession, &r.item)? {
         let index = position.ok_or_else(|| Error::LaneMissing {
@@ -1678,7 +1678,7 @@ pub(super) fn launch_lane(
         return Ok(Report::LaunchLane(Box::new(LaneLaunched {
             lane: lane_at(path, doc, index)?,
             effect: Effect::Reconciled { intent },
-            admission,
+            admission: read_admission(),
         })));
     }
     // The account boundary: the one thing this op refuses of the account is
@@ -1791,6 +1791,7 @@ pub(super) fn launch_lane(
         env,
         host,
     )?;
+    let admission = read_admission();
     if admission.occupancy >= cap && r.over_cap.is_none() && !replaces_wall_slot {
         let lanes = admission
             .charges
@@ -3400,8 +3401,8 @@ pub(super) fn record_close_outcome(
                     } else {
                         record::delete(lane, state::RESTART_CLOSED);
                     }
-                    // A kept sandbox bills until a confirmed park, launch or
-                    // close ends it, whoever kept it.
+                    // Keep the provider's disk associated with this record so
+                    // the next park, launch or close can settle it.
                     if hosted {
                         record::set(lane, state::SANDBOX, state::STANDING);
                     }

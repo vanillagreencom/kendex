@@ -1,6 +1,6 @@
 //! What charges the fleet's lane cap, judged at admission
-//! from the records and the kernel table in one transition, with no release
-//! write. The execution charge is derived from the recorded identities
+//! from the records, the kernel table and provider listings, with no
+//! release write. The execution charge is derived from the recorded identities
 //! before any status word is read: a lane attempt charges one slot while a
 //! proven live owned harness identity exists (its recorded launch or wake
 //! process, read through the one identity reader), while its launch intent
@@ -15,9 +15,9 @@
 //! `preparing` record that names no identity at all.
 //!
 //! One slot per lane record, the first rule that holds deciding
-//! (`lane_charge`). A `kind: claude-cloud` record charges the cloud cap,
-//! never this one (`cloud_charge`): it names no process, so its in-flight
-//! status word is its evidence, read after its reservation:
+//! (`lane_charge_with_sandbox`). A `kind: claude-cloud` record charges the
+//! cloud cap, never this one (`cloud_charge`): it names no process, so its
+//! in-flight status word is its evidence, read after its reservation:
 //!
 //! | Record reads | Charge | Reason, cause |
 //! |---|---|---|
@@ -28,6 +28,10 @@
 //! | `reservation {reason, until}` with `until` after the op clock | 1 | `reservation`, the reason; at or after `until` nothing; an `until` that is no stamp protects as `unknown`, `reservation-until-invalid` |
 //! | expired reservation under its open wall close or the handoff after a stop timeout | 1 | `reservation`, the reason, where neither execution nor another rule charges |
 //! | `preparing` with an open `launch-session` intent on it | 1 | `preparing` |
+//! | `stopped` hosted lane with `sandbox: standing`, provider lists its compute `started` | 1 | `sandbox` |
+//! | `stopped` hosted lane with `sandbox: standing`, provider lists its compute `stopped` | none | the sandbox stays kept |
+//! | `stopped` hosted lane with `sandbox: standing`, provider power unreadable | 1 | `unknown`, the reader's cause |
+//! | other record with `sandbox: standing` | 1 | `sandbox` |
 //! | no identity recorded at all and status `running` or `preparing` | 1 | `unknown`, `identity-unrecorded` |
 //! | identities gone (a pid live under another start among them), or no identity on `stopped`, `parked` or `done` | none | released by derivation; disk, worktree, mailbox, `pending_pr`, `parked`, `launch`, `recovery`, counters untouched |
 //!
@@ -36,6 +40,7 @@
 //! identity derives is owned execution the relaunch does not replace, and
 //! the relaunch is refused beside it (`retained_charge`).
 use agent_runtime::intent::LaunchIdentity;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -49,6 +54,7 @@ use agent_runtime::settings::Judged;
 
 use crate::settings::Settings;
 use crate::state::{Lane, LaneStatus};
+use crate::watch::hosted;
 use agent_runtime::intent::EffectOp;
 use agent_runtime::intent::Intent;
 
@@ -147,11 +153,11 @@ pub enum ChargeReason {
     Session,
     /// An explicit reservation stands and has not lapsed.
     Reservation,
-    /// A sandbox its provider answered as started or created stands, its
-    /// launch failed after, and no close has confirmed it gone.
+    /// A kept sandbox holds compute, or a record still holds its launch.
     Sandbox,
     /// Ownership could not be established: an unreadable identity, a record
-    /// in flight with no identity, or a reservation with no readable term.
+    /// in flight with no identity, a kept sandbox with unreadable power,
+    /// or a reservation with no readable term.
     /// Protected, never released.
     Unknown,
 }
@@ -252,16 +258,27 @@ fn execution_charge(lane: &Lane, read: Option<&Read>, reason: ChargeReason) -> O
     }
 }
 
-/// The slot one lane attempt charges, or none, from its identities as
-/// read and its record. `launch_open` says whether a launch intent on the
-/// lane is open. Each rule is read in order and the first that holds
-/// decides, so a lane charges at most once; the identities come first, so
-/// no status word is read as zero over a live or unreadable harness.
+/// The record-based charge used by path holds and wall reservations.
 pub(super) fn lane_charge(
     lane: &Lane,
     launch_open: bool,
     now_secs: u64,
     ids: &Identities,
+) -> Option<Charge> {
+    lane_charge_with_sandbox(lane, launch_open, now_secs, ids, || Ok(false))
+}
+
+/// The slot one lane attempt charges, or none, from its identities as
+/// read and its record. `launch_open` says whether a launch intent on the
+/// lane is open. Each rule is read in order and the first that holds
+/// decides, so a lane charges at most once; the identities come first, so
+/// no status word is read as zero over a live or unreadable harness.
+fn lane_charge_with_sandbox(
+    lane: &Lane,
+    launch_open: bool,
+    now_secs: u64,
+    ids: &Identities,
+    sandbox_stopped: impl FnOnce() -> Result<bool, String>,
 ) -> Option<Charge> {
     let charge = |reason: ChargeReason, cause: Option<String>| Charge {
         source: lane_source(lane),
@@ -301,6 +318,13 @@ pub(super) fn lane_charge(
         .get(crate::state::SANDBOX)
         .is_some_and(|s| s == crate::state::STANDING)
     {
+        if lane.status == LaneStatus::Stopped && lane.provider_hosted() {
+            match sandbox_stopped() {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(cause) => return Some(charge(ChargeReason::Unknown, Some(cause))),
+            }
+        }
         return Some(charge(ChargeReason::Sandbox, None));
     }
     // A record in flight that names no identity claims execution this
@@ -400,9 +424,10 @@ pub(super) fn cloud_charge(lane: &Lane, launch_open: bool, now_secs: u64) -> Opt
 }
 
 /// What charges the lane cap `cap` now: every lane but the cloud sessions,
-/// judged by [`lane_charge`] from identities read once each, except the
-/// lane a relaunch replaces (`replacing`: its item and the identities the
-/// caller read), which charges only what the relaunch does not replace.
+/// judged by [`lane_charge_with_sandbox`] from identities read once each
+/// and provider power where needed. A relaunch's record (`replacing`: its
+/// item and the identities the caller read) charges only what the relaunch
+/// does not replace.
 pub(super) fn occupancy(
     lanes: &[Lane],
     intents: &[Intent],
@@ -411,17 +436,33 @@ pub(super) fn occupancy(
     host: &Host,
     cap: u32,
 ) -> Occupancy {
-    counted(lanes, intents, replacing, now_secs, host, cap, false)
+    let listing = |provider: &str| {
+        let reads = host
+            .admission
+            .as_ref()
+            .ok_or_else(|| "sandbox-list-reader-unavailable".to_owned())?;
+        hosted::listing(&reads.clis.scripts, provider)
+    };
+    counted(
+        lanes,
+        intents,
+        replacing,
+        now_secs,
+        host,
+        cap,
+        Count::LaneCap(&listing),
+    )
 }
 
-/// The lanes charging the lane cap now, the cap aside.
+/// The fleet records the account spend projection counts. Its sandbox
+/// holds come from the record and need no provider listing.
 pub(super) fn lane_charges(
     lanes: &[Lane],
     intents: &[Intent],
     now_secs: u64,
     host: &Host,
 ) -> Vec<Charge> {
-    counted(lanes, intents, None, now_secs, host, 0, false).charges
+    counted(lanes, intents, None, now_secs, host, 0, Count::Accounts).charges
 }
 
 /// What charges the cloud cap `cap` now: every cloud session's record
@@ -434,7 +475,33 @@ pub(super) fn cloud_occupancy(
     host: &Host,
     cap: u32,
 ) -> Occupancy {
-    counted(lanes, intents, replacing, now_secs, host, cap, true)
+    counted(
+        lanes,
+        intents,
+        replacing,
+        now_secs,
+        host,
+        cap,
+        Count::CloudCap,
+    )
+}
+
+type SandboxListing<'a> = dyn Fn(&str) -> Result<String, String> + 'a;
+
+enum Count<'a> {
+    LaneCap(&'a SandboxListing<'a>),
+    CloudCap,
+    Accounts,
+}
+
+fn listed_stopped(lane: &Lane, listing: &str) -> Result<bool, String> {
+    let sandbox =
+        hosted::lane_sandbox(listing, lane)?.ok_or_else(|| "sandbox-state-unlisted".to_owned())?;
+    match sandbox.state.as_str() {
+        "stopped" => Ok(true),
+        "started" => Ok(false),
+        _ => Err("sandbox-state-unrecognized".to_owned()),
+    }
 }
 
 fn counted(
@@ -444,8 +511,10 @@ fn counted(
     now_secs: u64,
     host: &Host,
     cap: u32,
-    cloud: bool,
+    count: Count<'_>,
 ) -> Occupancy {
+    let cloud = matches!(count, Count::CloudCap);
+    let mut listings = BTreeMap::new();
     let mut charges = Vec::new();
     for lane in lanes {
         if (lane.kind.as_deref() == Some(CLOUD_KIND)) != cloud {
@@ -458,7 +527,20 @@ fn counted(
         let charge = match (own, cloud) {
             (Some(ids), _) => retained_charge(lane, ids),
             (None, true) => cloud_charge(lane, open, now_secs),
-            (None, false) => lane_charge(lane, open, now_secs, &read_identities(lane, host)),
+            (None, false) => {
+                lane_charge_with_sandbox(lane, open, now_secs, &read_identities(lane, host), || {
+                    let Count::LaneCap(read) = count else {
+                        return Ok(false);
+                    };
+                    let provider = hosted::host_of(lane);
+                    let listing = listings
+                        .entry(provider)
+                        .or_insert_with(|| read(provider))
+                        .as_deref()
+                        .map_err(Clone::clone)?;
+                    listed_stopped(lane, listing)
+                })
+            }
         };
         if let Some(charge) = charge {
             charges.push(charge);
@@ -785,6 +867,58 @@ mod tests {
             Some(ChargeReason::Preparing),
             "a preparing session under its open intent holds its slot"
         );
+    }
+
+    #[test]
+    fn stopped_kept_sandboxes_charge_by_provider_power_read_once_per_host() {
+        let host = super::super::testing::host();
+        let kept = |item: &str| {
+            serde_json::from_value::<Lane>(json!({
+                "item": item,
+                "status": "stopped",
+                "host": "/provider",
+                "repo": "owner/repo",
+                "sandbox": "standing"
+            }))
+            .unwrap()
+        };
+        let lanes = [kept("KEN-A"), kept("KEN-B")];
+        // The provider's list reports its power in the second TSV field.
+        for (power, expected) in [
+            (Ok("stopped"), None),
+            (Ok("started"), Some((ChargeReason::Sandbox, None))),
+            (
+                Err("host-busy step=list"),
+                Some((ChargeReason::Unknown, Some("host-busy step=list"))),
+            ),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let listing = |provider: &str| {
+                assert_eq!(provider, "/provider");
+                calls.set(calls.get() + 1);
+                power
+                    .map(|state| {
+                        format!(
+                            "owner/repo/KEN-A\t{state}\t1h\tlane-a\nowner/repo/KEN-B\t{state}\t1h\tlane-b"
+                        )
+                    })
+                    .map_err(str::to_owned)
+            };
+            let count = counted(&lanes, &[], None, 0, &host, 2, Count::LaneCap(&listing));
+            let expected: Vec<_> = lanes
+                .iter()
+                .filter_map(|lane| {
+                    expected.map(|(reason, cause)| Charge {
+                        source: lane_source(lane),
+                        reason,
+                        cause: cause.map(str::to_owned),
+                    })
+                })
+                .collect();
+            assert_eq!(count.charges, expected, "{power:?}");
+            assert_eq!(count.occupancy as usize, expected.len(), "{power:?}");
+            assert_eq!(calls.get(), 1, "{power:?}");
+        }
     }
 
     #[test]

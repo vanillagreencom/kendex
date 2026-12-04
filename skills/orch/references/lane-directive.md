@@ -188,7 +188,7 @@ A provider step that gave no answer holds the launch open, with a `note` ending 
 
 - A repeated launch request reconciles the open launch.
 - To start a fresh one, close the held launch through [lane-reach.md § Lane close](lane-reach.md#lane-close) and confirm the sandbox is gone.
-- A sandbox the provider acknowledged stays charged to the cap until a close confirms it gone.
+- See [§ Caps](#caps) for when a sandbox the provider acknowledged holds a slot.
 - If create refuses before acknowledging the sandbox, check its ownership with the provider before retrying.
 
 ### Cloud launch
@@ -238,6 +238,8 @@ Keep the binding through same-item launches, retries, relaunches, park and resum
 ## Caps
 
 The transition counts its cap before it writes anything. A `claude-cloud` request counts against `ORCH_OVERSEER_CLOUD_LANES`; every other kind, a cloud session's landing lane included, counts against `ORCH_OVERSEER_LANES`. No cap bounds the lanes on one account. The reply's `admission` lists each charge with its `reason`. A relaunch leaves its own record's charge out, so it replaces the lane it holds.
+
+A kept sandbox on a stopped hosted lane contributes to the lane cap only while the provider reports it as `started` or its power is unreadable. A provider reading of `stopped` releases the sandbox charge. The sandbox stays marked as kept in the lane record.
 
 - `cap-reached`: send the request again once a lane that cap counts closes. Write no counting loop.
 - `cap-unreadable`: fix the source it names; never launch around it.
