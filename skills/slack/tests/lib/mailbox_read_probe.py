@@ -128,21 +128,23 @@ try:
 finally:
     watch.unlink()
 
-# A directory-mutex compactor changes bytes and numbering between the two
-# reads. The Path hook identifies the parser's metadata read without a sleep.
+# A directory-mutex compactor changes bytes and numbering after the first
+# box is scanned but before the pair is checked again.
 old = dict(rows[0], id="notice-old", at="2000-01-01T00:00:00Z")
 kept = dict(rows[0], id="notice-kept", at="2099-01-01T00:00:00Z")
 over.write_text(json.dumps(old) + "\n" + json.dumps(kept) + "\n")
 numbering = Path(str(over) + ".numbering")
 numbering.write_text(json.dumps({"dropped": 0, "first": "notice-old", "lines": []}) + "\n")
 mail.snapshots.clear()
-original_read_text = Path.read_text
+namespace = mail.reader.__globals__
+original_scan = namespace["scan_committed"]
 compacted = False
 
 
-def compact_during_read(path, *args, **kwargs):
+def compact_during_read(stream, path, index, output):
     global compacted
-    if path == numbering and not compacted:
+    snapshot = original_scan(stream, path, index, output)
+    if path == over and not compacted:
         compacted = True
         mutex = Path(str(over) + ".d")
         mutex.mkdir()
@@ -151,15 +153,15 @@ def compact_during_read(path, *args, **kwargs):
             numbering.write_text(json.dumps({"dropped": 1, "first": "notice-old", "lines": [2]}) + "\n")
         finally:
             mutex.rmdir()
-    return original_read_text(path, *args, **kwargs)
+    return snapshot
 
 
-Path.read_text = compact_during_read
+namespace["scan_committed"] = compact_during_read
 try:
     actual, _ = mail._read_events()
 finally:
-    Path.read_text = original_read_text
-assert compacted, "the producer must reach the numbering read"
+    namespace["scan_committed"] = original_scan
+assert compacted, "the reader must scan the box before compaction"
 assert actual == equivalent(), "a snapshot must not mix pre-compaction bytes and new numbering"
 
 # A writer that holds its directory mutex cannot hold the worker forever.
@@ -176,7 +178,6 @@ class FakeTime:
             raise RuntimeError("read exceeded its deadline")
 
 
-namespace = mail.reader.__globals__
 original_time = namespace["time"]
 namespace["time"] = FakeTime()
 mutex = Path(str(over) + ".d")
