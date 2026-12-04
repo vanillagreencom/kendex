@@ -77,10 +77,10 @@ impl<T, H> TerminalHost<T, H> {
         }
     }
 
-    fn launch_host(&self) -> crate::settings::LaunchHost {
+    fn controller_host(&self, socket: impl FnOnce(&T) -> &str) -> ControllerPhaseHost {
         match self {
-            Self::Tmux(_) => crate::settings::LaunchHost::Tmux,
-            Self::Herdr { .. } => crate::settings::LaunchHost::Herdr,
+            Self::Tmux(tmux) => ControllerPhaseHost::Tmux(socket(tmux).into()),
+            Self::Herdr { .. } => ControllerPhaseHost::Herdr,
         }
     }
 }
@@ -519,14 +519,21 @@ pub enum Phase {
     Preparing { step: String, at: String },
 }
 
+pub(crate) enum ControllerPhaseHost {
+    Tmux(std::path::PathBuf),
+    Herdr,
+}
+
 impl Phase {
-    pub(crate) fn launch_host(&self) -> Option<crate::settings::LaunchHost> {
+    pub(crate) fn controller_host(&self) -> Option<ControllerPhaseHost> {
         match self {
-            Self::Opening { opening } => Some(opening.host.launch_host()),
+            Self::Opening { opening } => Some(opening.host.controller_host(|tmux| &tmux.socket)),
             Self::WindowOpened { opened }
             | Self::Delivering { opened, .. }
             | Self::Delivered { opened, .. }
-            | Self::IdentityRead { opened, .. } => Some(opened.host.launch_host()),
+            | Self::IdentityRead { opened, .. } => {
+                Some(opened.host.controller_host(|tmux| &tmux.socket))
+            }
             Self::CloudCreate { .. } | Self::Preparing { .. } => None,
         }
     }
@@ -751,10 +758,9 @@ pub struct ObligationRecord {
     pub discharged: Vec<Discharged>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signalled: bool,
-    /// Whether the stop of this intent's recorded Herdr predecessor was
-    /// authorized before signalling.
+    /// A stop of this intent's predecessor may already have sent a signal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub herdr_retirement: bool,
+    pub predecessor_may_have_signalled: bool,
     /// Independent stale readings per recorded identity (`pid:start`), one
     /// per run that read the pid live under another start; the second
     /// settles the identity.
@@ -895,7 +901,7 @@ impl ObligationRecord {
         self.standing == other.standing
             && self.discharged == other.discharged
             && self.signalled == other.signalled
-            && self.herdr_retirement == other.herdr_retirement
+            && self.predecessor_may_have_signalled == other.predecessor_may_have_signalled
             && self.stale == other.stale
     }
 

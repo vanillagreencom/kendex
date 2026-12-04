@@ -2323,7 +2323,15 @@ fn mixed_controller_handover_waits_for_the_successors_native_answer() {
 #[test]
 #[cfg(unix)]
 fn herdr_handover_reconcile_keeps_its_predecessor_when_the_successor_ends() {
-    mixed_controller_handover(&[("hc", None), ("hc", Some("retirement-refused"))], false);
+    for host in ["hc", "tmux"] {
+        mixed_controller_handover(&[("hc", None), (host, Some("retirement-refused"))], false);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn changing_the_successors_guard_before_retirement_keeps_the_tmux_predecessor() {
+    mixed_controller_handover(&[("tmux", None), ("hc", Some("guard-changed"))], false);
 }
 
 #[cfg(unix)]
@@ -2382,7 +2390,7 @@ fn mixed_controller_handover(rows: &[(&str, Option<&str>)], stop_and_resume: boo
             });
         let answer_gate = cwd.join("answer-gate");
         let prompt_logged = cwd.join("prompt-logged");
-        let delayed_answer = if interruption == Some("delayed-answer") {
+        let delayed_answer = if matches!(interruption, Some("delayed-answer" | "guard-changed")) {
             format!(
                 "touch {}\nfor ((n=0; n<400; n++)); do [ -f {} ] && break; sleep .02; done",
                 shell_quote(prompt_logged.to_str().unwrap()),
@@ -2520,7 +2528,7 @@ done
                 "--mail-root",
                 root.to_str().unwrap(),
             ]);
-            if host == "tmux" {
+            if host == "tmux" && interruption != Some("retirement-refused") {
                 cli.args(["--socket", tmux.socket.to_str().unwrap()]);
             }
             let out = cli.output().unwrap();
@@ -2700,9 +2708,11 @@ done
                 let state = read();
                 (state["intents"][index]["outcome"] == "unconfirmed").then_some(state)
             });
-            let successor = held["intents"][index]["phase"]["herdr"]["terminal"]["address"]
-                .as_str()
-                .unwrap();
+            let phase = &held["intents"][index]["phase"];
+            if host == "tmux" {
+                assert!(old.get("server_socket").is_none(), "{old}");
+                assert_eq!(phase["socket"], json!(tmux.socket));
+            }
             reconcile(&core);
             assert_eq!(
                 read()["intents"][index]["observation"]["cause"],
@@ -2712,14 +2722,36 @@ done
                 read()["intents"][index]["observation"]["note"],
                 "predecessor-retirement-refused"
             );
-            core.engine(&["kill", "--json", successor]);
+            let cause = if host == "tmux" {
+                let pane = phase["pane"].as_str().unwrap();
+                tmux.tmux(&["set-option", "-w", "-t", pane, "remain-on-exit", "on"]);
+                let identity: agent_runtime::process::Identity =
+                    serde_json::from_value(phase["identity"].clone()).unwrap();
+                assert!(matches!(
+                    agent_runtime::process::still_runs(&identity),
+                    agent_runtime::reading::Reading::Live(_)
+                ));
+                assert!(
+                    Command::new("kill")
+                        .args(["-KILL", &identity.pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                standalone_wait("tmux reports the successor's retained pane dead", || {
+                    let dead = tmux.tmux(&["display-message", "-p", "-t", pane, "#{pane_dead}"]);
+                    (dead.trim() == "1").then_some(())
+                });
+                "pane-dead"
+            } else {
+                let address = phase["herdr"]["terminal"]["address"].as_str().unwrap();
+                core.engine(&["kill", "--json", address]);
+                "hc-program-ended"
+            };
             core.engine(&["label", "--json", predecessor, "kendex.launch=1"]);
             reconcile(&core);
             let current = read();
-            assert_eq!(
-                current["intents"][index]["observation"]["cause"],
-                "hc-program-ended"
-            );
+            assert_eq!(current["intents"][index]["observation"]["cause"], cause);
             assert_eq!(current["intents"][index]["outcome"], "failed");
             assert_eq!(
                 current["intents"][index]["obligations"]["standing"],
@@ -2730,6 +2762,40 @@ done
                 agent_runtime::process::still_runs(prior.as_ref().unwrap()),
                 agent_runtime::reading::Reading::Live(_)
             ));
+            if host == "tmux" {
+                let pane = phase["pane"].as_str().unwrap();
+                let panes = tmux.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+                assert!(!panes.lines().any(|line| line == pane), "{panes}");
+            }
+            continue;
+        }
+        if interruption == Some("guard-changed") {
+            standalone_wait("the successor recorded the prompt", || {
+                prompt_logged.is_file().then_some(())
+            });
+            core.config("shell = [\"/bin/sh\"]\nnotes = false\n");
+            std::fs::write(&answer_gate, "").unwrap();
+            let held = standalone_wait(
+                "retirement waits when the successor's guard is ineligible",
+                || {
+                    let state = read();
+                    (state["intents"][index]["outcome"] == "unconfirmed"
+                        || state["intents"][index]["outcome"] == "confirmed")
+                        .then_some(state)
+                },
+            );
+            let intent = &held["intents"][index];
+            assert_eq!(
+                intent["observation"]["cause"], "hc-entry-ineligible",
+                "{intent}"
+            );
+            assert_eq!(intent["observation"]["retired"], false, "{intent}");
+            assert_eq!(held["controller"]["generation"], generation);
+            assert!(matches!(
+                agent_runtime::process::still_runs(prior.as_ref().unwrap()),
+                agent_runtime::reading::Reading::Live(_)
+            ));
+            core.guard();
             continue;
         }
         if interruption == Some("delayed-answer") {
