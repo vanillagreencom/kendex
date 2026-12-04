@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::effect::{self, Run, Settings};
-use super::transition::{OutcomeRecorded, Report, Request, admit, apply};
+use super::transition::{OutcomeRecorded, Report, Request, admit, apply_at};
 use crate::clock::Clock;
 use crate::effects::job::{self, JobStarted, NoticeUnmarked};
 use crate::effects::{Reading, UNCONFIRMED_EXIT, read_intent};
@@ -139,7 +139,13 @@ pub fn request(run: &Run, request: &Request) -> Result<Answered> {
     } else {
         Vec::new()
     };
-    let persisted_report = apply(run.engine.path, request, run.engine.env, run.engine.locking)?;
+    let persisted_report = apply_at(
+        run.engine.path,
+        request,
+        run.engine.env,
+        run.engine.locking,
+        run.engine.reach.socket.as_deref(),
+    )?;
     let standing = match &persisted_report {
         Report::RequestTransfer(t) => Some(&t.effect),
         Report::StartController(s) => Some(&s.effect),

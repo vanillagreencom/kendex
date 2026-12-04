@@ -690,6 +690,21 @@ struct ReachArgs {
 }
 
 impl ReachArgs {
+    fn for_transfer(self, path: &Path, allow_herdr: bool) -> Result<agent_runtime::effects::Reach> {
+        let saved = record::read_document(path)?
+            .map(|doc| agent_runtime::journal::intents(path, &doc))
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|intent| intent.open())
+            .find_map(|intent| intent.transfer_socket().map(Path::to_path_buf));
+        Self {
+            socket: saved.or(self.socket),
+            ..self
+        }
+        .named(path, allow_herdr)
+    }
+
     /// The reach the caller named for the record at `path`, refused before
     /// any intent, job or server: `mailbox-unnamed` naming the missing flag,
     /// `tmux-server-unnamed` where neither the call nor the record names a
@@ -3941,7 +3956,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record, false)?;
+            let reach = reach.for_transfer(&record, false)?;
             let r = Request::RequestTransfer(Box::new(request_file(&request)?));
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -4022,7 +4037,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             })
         }
         ControllerOp::Reconcile { record, reach } => {
-            let reach = reach.named(&record, true)?;
+            let reach = reach.for_transfer(&record, true)?;
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
             let reconciled = controller::run::reconcile(&run)?;

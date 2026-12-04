@@ -39,7 +39,9 @@ use crate::effects::{
 use crate::error::{Error, Result};
 use crate::harness::Harness;
 use crate::host;
-use crate::intent::{BoundSession, EffectOp, Intent, LaunchIdentity, OpenedPane, Phase};
+use crate::intent::{
+    BoundSession, EffectOp, Intent, LaunchIdentity, OpenedPane, Phase, TransferAbort, TransferStop,
+};
 use crate::launch::{
     COPILOT_MODEL_LIST_UNAVAILABLE, ClaudeSignIn, Compaction, LaunchCommand, Permission, Resume,
 };
@@ -225,12 +227,23 @@ fn abandoned_before_retirement(
     target: Option<&Target>,
     note: &str,
 ) -> Result<EffectOutcome> {
+    if let Some(mut transfer) = operation.transfer()
+        && transfer.abort.is_none()
+    {
+        transfer.abort = Some(TransferAbort {
+            note: note.to_owned(),
+            cause: note.to_owned(),
+        });
+        operation.record_transfer(transfer)?;
+    }
     let stop = stop_runner(&mut operation, pane, target, identity)?;
+    let cleanup = operation.cleanup_cause().map(str::to_owned);
     operation.read_receipt()?;
-    let mut outcome = operation.settle(
-        Word::Failed,
-        json!({"retired": false, "note": note, "runner": stop}),
-    );
+    let mut observation = json!({"retired": false, "note": note, "runner": stop});
+    if let Some(cause) = cleanup {
+        observation["cleanup"] = json!({"cause": cause});
+    }
+    let mut outcome = operation.settle(Word::Failed, observation);
     if !outcome.ended() {
         outcome.annotate("runner", json!("unsettled"));
         outcome = outcome.with_wire(Wire {
@@ -295,12 +308,18 @@ fn successor_exited(
     cause: &'static str,
 ) -> Result<EffectOutcome> {
     read_runner(&mut operation, opened, runner)?;
-    // The runner's pane: closed where it still stands by its own token, read
-    // gone where it does not, so the window it holds is not left open.
+    let mut observation = json!({"cause": cause, "note": "successor-exited"});
     if let Observed::Present(pane) = operation.observe_pane(opened)?
         && let Ok(token) = operation.standing_pane(pane)
     {
-        let _ = operation.close_window(token)?;
+        let close = if operation.transfer().is_some() {
+            operation.close_pane(token)?
+        } else {
+            operation.close_window(token)?
+        };
+        if let host::Close::Unreadable { cause } = close {
+            observation["cleanup"] = json!({"cause": cause});
+        }
     }
     failed_after_retirement(
         operation,
@@ -308,7 +327,7 @@ fn successor_exited(
         runner,
         session_id,
         retired,
-        json!({"cause": cause, "note": "successor-exited"}),
+        observation,
         false,
     )
 }
@@ -1069,6 +1088,13 @@ fn succeed(
     let intent = read_intent(run.engine.path, intent_id)?;
     let mut operation = open(run, &intent)?;
     let overseer = read_overseer(run.engine.path)?;
+    if mode == Mode::Transfer && intent.target != overseer_target(overseer.generation.unwrap_or(0))
+    {
+        return Ok(operation.settle(
+            Word::Failed,
+            json!({"retired": false, "note": "target-moved", "cause": "target-moved"}),
+        ));
+    }
     // The opener's own session, else the one the predecessor's recorded pane
     // stands in, read only where neither the request nor the setting names
     // one.
@@ -1528,49 +1554,86 @@ fn succeed(
     // The predecessor's recorded handles become obligations of the intent at
     // the start of its retirement, written before the first signal; the
     // publication or a failure after retirement consumes them.
-    operation.begin_retirement(&overseer)?;
+    if mode != Mode::Transfer || matches!(predecessor, Predecessor::Absent { .. }) {
+        operation.begin_retirement(&overseer)?;
+    }
     let retired_by = match predecessor {
         Predecessor::Identity(identity) => {
+            let text = crate::session::normalize_user_text(&read_brief(held)?);
+            if !matches!(
+                crate::session::brief_progress(successor.harness, &file, turns_before, &text,)?,
+                crate::session::BriefProgress::Answered
+            ) {
+                return Ok(operation.hold(json!({
+                    "retired": false, "note": "successor-first-turn-unproved",
+                })));
+            }
             let predecessor_target =
                 overseer_target_of(&run.settings.engine.harness_binaries, &overseer)?;
             let owns = |name: &str| predecessor_target.as_ref().is_some_and(|t| t.owns(name));
-            // The predecessor's identity stands in the set from the start of
-            // retirement; its stop acts only through that token.
-            let Some(token) = operation.standing_process(&identity) else {
-                return abandoned_before_retirement(
-                    operation,
-                    &opened,
-                    Some(runner.identity()),
-                    &pane,
-                    Some(&successor.target),
-                    "predecessor-unrecorded",
-                );
+            let stop = match transfer_foreground(&mut operation, &opened, runner_id, &successor)? {
+                TransferForeground::Ready(_) => {
+                    if !transfer_binding_current(run, &overseer, &identity)? {
+                        return Ok(operation.hold(json!({
+                            "retired": false,
+                            "note": "predecessor-binding-changed",
+                        })));
+                    }
+                    let answer =
+                        operation.stop_transfer_predecessor(&overseer, &identity, &owns)?;
+                    if operation
+                        .transfer()
+                        .is_some_and(|state| state.abort.is_some())
+                    {
+                        return finish_transfer_abort(
+                            operation,
+                            run,
+                            &overseer,
+                            &opened,
+                            Some(runner_id),
+                            Some(&successor.target),
+                            None,
+                            false,
+                        );
+                    }
+                    answer
+                }
+                TransferForeground::Ended(cause) | TransferForeground::Rejected(cause) => {
+                    let note = if cause == host::PANE_DEAD || cause == "pane-gone" {
+                        "successor-exited"
+                    } else {
+                        "successor-not-up"
+                    };
+                    remember_transfer_abort(&mut operation, note, cause)?;
+                    return finish_transfer_abort(
+                        operation,
+                        run,
+                        &overseer,
+                        &opened,
+                        Some(runner_id),
+                        Some(&successor.target),
+                        None,
+                        false,
+                    );
+                }
+                TransferForeground::Unread(cause) => {
+                    return Ok(operation.hold(json!({
+                        "retired": false, "note": "successor-unreadable", "cause": cause,
+                    })));
+                }
             };
-            let stop = operation.stop_process(token, &owns)?;
-            let note = match stop.answer() {
+            let note = match &stop {
                 Stop::Stopped { .. } | Stop::AlreadyGone => None,
                 Stop::IdentityStale | Stop::Timeout { .. } => Some("predecessor-not-retired"),
                 Stop::Unreadable { .. } => Some("predecessor-unreadable"),
             };
-            let stale = matches!(stop.answer(), Stop::IdentityStale);
-            // A stop that read unreadable before sending any signal left the
-            // predecessor as it was: its handles return to its record,
-            // discharged by that answer, and the succession fails before
-            // retirement with the pending restored.
-            operation.release_retirement(&overseer, &stop)?;
+            let stale = matches!(stop, Stop::IdentityStale);
             if let Some(note) = note {
                 // A signalled predecessor may still exit. Keep the runner
                 // available for reconcile to publish once retirement resolves.
-                if matches!(
-                    stop.answer(),
-                    Stop::Timeout { .. }
-                        | Stop::Unreadable {
-                            signalled: true,
-                            ..
-                        }
-                ) {
+                if matches!(stop, Stop::Timeout { .. } | Stop::Unreadable { .. }) {
                     return Ok(operation
-                        .hold(json!({"retired": false, "note": note}))
+                        .hold(json!({"retired": false, "note": note, "stop": stop}))
                         .with_wire(Wire {
                             launch: Some(runner_wire(&opened, Some(runner.identity()))),
                             ..Wire::default()
@@ -2544,6 +2607,7 @@ fn stop_runner(
     let stop = match identity {
         Some(id) => match operation.standing_process(id) {
             Some(token) => match operation.stop_process(token, &owns)?.answer().clone() {
+                Stop::IdentityStale if operation.transfer().is_some() => Some(Stop::IdentityStale),
                 Stop::IdentityStale => stop_pane_process(operation)?,
                 stop @ (Stop::Stopped { .. }
                 | Stop::AlreadyGone
@@ -2566,8 +2630,24 @@ fn stop_runner(
     };
     match &stop {
         Stop::Stopped { .. } | Stop::AlreadyGone | Stop::IdentityStale => {
+            if operation.transfer().is_some() && !matches!(stop, Stop::Stopped { .. }) {
+                match operation.pane_pid(pane)? {
+                    Reading::Live(pid) if identity.is_some_and(|id| id.pid != pid) => {
+                        return Ok("pane-foreground-changed");
+                    }
+                    Reading::Unreadable { cause } if cause != host::PANE_DEAD => return Ok(cause),
+                    _ => {}
+                }
+            }
             if let Ok(token) = operation.standing_pane(pane.clone()) {
-                let _ = operation.close_window(token)?;
+                let close = if operation.transfer().is_some() {
+                    operation.close_pane(token)?
+                } else {
+                    operation.close_window(token)?
+                };
+                if matches!(close, host::Close::Unreadable { .. }) {
+                    return Ok("close-unreadable");
+                }
             }
         }
         Stop::Timeout { .. } | Stop::Unreadable { .. } => {}
@@ -2878,6 +2958,53 @@ fn reconcile_transfer_with_deadline(
     // signalled; after one it retries on its own set alone and settles once
     // every handle is read gone, else it holds with what stands.
     if intent.target != overseer_target(generation) {
+        if mode == Mode::Transfer {
+            remember_transfer_abort(&mut operation, "target-moved", "target-moved")?;
+            if let Some(Phase::Opening { opening }) = &intent.phase {
+                return match operation.recover_opening(opening)? {
+                    Recovered::Adopted { pane, identity, .. } => {
+                        let opened = opening.into_opened(pane.id, Some(identity.clone()));
+                        operation.record_phase(Phase::WindowOpened {
+                            opened: opened.clone(),
+                        })?;
+                        finish_transfer_abort(
+                            operation,
+                            run,
+                            &overseer,
+                            &opened,
+                            Some(&identity),
+                            None,
+                            None,
+                            true,
+                        )
+                    }
+                    Recovered::Pending { note, cause } => {
+                        Ok(operation.hold(opening_observation("transfer", note, cause.as_deref())))
+                    }
+                    Recovered::Failed { note, cause } => Ok(operation
+                        .settle(Word::Failed, opening_observation("transfer", note, cause))),
+                };
+            }
+            if let Some(opened) = intent.phase.as_ref().and_then(Phase::opened) {
+                return finish_transfer_abort(
+                    operation,
+                    run,
+                    &overseer,
+                    opened,
+                    recorded_runner_of(intent).as_ref(),
+                    None,
+                    None,
+                    true,
+                );
+            }
+            return Ok(operation.settle(
+                Word::Failed,
+                unbound_transfer_observation(
+                    generation,
+                    json!({"note": "target-moved", "cause": "target-moved"}),
+                ),
+            ));
+        }
         let observation = unbound_transfer_observation(generation, json!({}));
         return moved_target(operation, run, &overseer, observation);
     }
@@ -2886,8 +3013,54 @@ fn reconcile_transfer_with_deadline(
     // opened, is abandoned below; one stale reading of the recorded pid holds
     // until the second.
     let mut stale = json!({});
-    let (retirement, unproven) = match read_retirement(&mut operation, &overseer, mode, &mut stale)?
+    let retirement = read_retirement(&mut operation, &overseer, mode, &mut stale)?;
+    if mode == Mode::Transfer
+        && let Some(recorded) = operation
+            .transfer()
+            .and_then(|transfer| transfer.predecessor)
+        && crate::effects::predecessor_identity(&overseer).as_ref() != Some(&recorded)
     {
+        return Ok(operation.hold(json!({
+            "retired": false, "note": "predecessor-binding-changed",
+        })));
+    }
+    if mode == Mode::Transfer
+        && let Some(opened) = intent.phase.as_ref().and_then(Phase::opened)
+    {
+        let runner = recorded_runner_of(intent);
+        if operation
+            .transfer()
+            .is_some_and(|progress| progress.abort.is_none())
+            && let Some(runner) = &runner
+            && let Some(cause) = transfer_successor_end(&mut operation, opened, runner)?
+        {
+            remember_transfer_abort(&mut operation, "successor-exited", cause)?;
+        }
+        if operation
+            .transfer()
+            .is_some_and(|progress| progress.abort.is_some())
+        {
+            let retired = match retirement {
+                Retirement::Retired { by } => Some(by),
+                _ => None,
+            };
+            let successor = overseer
+                .pending
+                .as_ref()
+                .and_then(|pending| Successor::opened(run.settings, pending, opened).ok());
+            return finish_transfer_abort(
+                operation,
+                run,
+                &overseer,
+                opened,
+                runner.as_ref(),
+                successor.as_ref().map(|successor| &successor.target),
+                retired,
+                false,
+            );
+        }
+    }
+    let (retirement, unproven) = match retirement {
         Retirement::Retired { by } => (Some(by), None),
         Retirement::Standing => (None, None),
         Retirement::Unproven { cause } => (None, Some(cause)),
@@ -3093,6 +3266,17 @@ fn judge_resolved(
         None => Err("pending-missing"),
         Some(pending) => Successor::opened(run.settings, pending, opened).map_err(|e| e.key()),
     };
+    if mode == Mode::Transfer && retirement.is_none() && unproven.is_none() {
+        return resume_live_transfer(
+            operation,
+            run,
+            overseer,
+            phase,
+            successor,
+            watch,
+            previous_wait,
+        );
+    }
     let by = match (retirement, phase) {
         (Some(by), _) => by,
         (None, Phase::WindowOpened { .. } | Phase::Delivering { .. } | Phase::Delivered { .. }) => {
@@ -3292,6 +3476,578 @@ fn judge_resolved(
             noted,
         )
     })
+}
+
+/// Replay the recorded delivery and judge the same successor before any
+/// signal. An interruption can lose a stop receipt but cannot grant a new
+/// stop without this proof.
+fn resume_live_transfer(
+    mut operation: Operation,
+    run: &Run,
+    overseer: &Overseer,
+    phase: &Phase,
+    successor: std::result::Result<Successor, &'static str>,
+    watch: Option<Companion>,
+    previous_wait: Option<&Value>,
+) -> Result<EffectOutcome> {
+    let opened = phase.opened().expect("live replay has a resolved opening");
+    let mut runner = recorded_runner(phase);
+    let awaiting = |operation: Operation, cause| {
+        operation.hold(json!({"retired": false, "note": "successor-unreadable", "cause": cause}))
+    };
+    let successor = match successor {
+        Ok(successor) => successor,
+        Err(cause) => {
+            remember_transfer_abort(&mut operation, cause, cause)?;
+            return finish_transfer_abort(
+                operation,
+                run,
+                overseer,
+                opened,
+                runner.as_ref(),
+                None,
+                None,
+                false,
+            );
+        }
+    };
+    if operation
+        .transfer()
+        .is_some_and(|progress| progress.stop_in_progress)
+    {
+        let progress = operation.transfer().unwrap();
+        let intent = read_intent(run.engine.path, operation.intent_id())?;
+        let job = progress
+            .stop_owner
+            .as_ref()
+            .filter(|owner| Some(*owner) == intent.owner.as_ref())
+            .map(|owner| operation.transfer_stop_job_end(owner));
+        match job {
+            Some(Reading::Gone) => {}
+            Some(Reading::Live(())) => return Ok(awaiting(operation, "predecessor-stop-live")),
+            Some(Reading::Unreadable { cause }) => return Ok(awaiting(operation, cause)),
+            None => return Ok(awaiting(operation, "stop-job-unbound")),
+        }
+    }
+    let observed = operation.observe_pane(opened)?;
+    let pane = match observed {
+        Observed::Present(pane) => pane,
+        Observed::Unobservable { cause } => return Ok(awaiting(operation, cause)),
+        Observed::Gone { cause } => {
+            if let Some(id) = &runner
+                && !matches!(operation.read_process(id)?, ProcessRead::Gone)
+            {
+                return Ok(awaiting(operation, "successor-identity-unsettled"));
+            }
+            remember_transfer_abort(&mut operation, "successor-exited", cause)?;
+            return finish_transfer_abort(
+                operation,
+                run,
+                overseer,
+                opened,
+                runner.as_ref(),
+                Some(&successor.target),
+                None,
+                false,
+            );
+        }
+    };
+    let Some(brief) = opened.brief.as_deref() else {
+        return abandoned_before_retirement(
+            operation,
+            opened,
+            runner.as_ref(),
+            &pane,
+            Some(&successor.target),
+            "abandoned-before-retirement",
+        );
+    };
+    let mut opened = opened.clone();
+    let bound = match phase {
+        Phase::WindowOpened { .. } => {
+            let deadline = operation.verify_deadline()?;
+            let gate = ready_to_paste(
+                &mut operation,
+                &successor,
+                &pane,
+                &mut opened,
+                runner.as_ref(),
+                deadline,
+                &mut Map::new(),
+            )?;
+            match gate {
+                PasteGate::Pane(Polled::Ready { identity }) => {
+                    operation.record_identity(&mut opened, &identity)?;
+                    runner = Some(identity.identity().clone());
+                    match deliver_brief(
+                        &mut operation,
+                        &successor,
+                        &pane,
+                        &opened,
+                        Path::new(brief),
+                    )? {
+                        Ok(bound) => bound,
+                        Err(undelivered) => {
+                            remember_transfer_abort(
+                                &mut operation,
+                                &undelivered.note,
+                                undelivered.observation["cause"]
+                                    .as_str()
+                                    .unwrap_or(&undelivered.note),
+                            )?;
+                            return finish_transfer_abort(
+                                operation,
+                                run,
+                                overseer,
+                                &opened,
+                                runner.as_ref(),
+                                Some(&successor.target),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                }
+                PasteGate::Pane(Polled::Unobservable { cause }) => {
+                    return Ok(awaiting(operation, cause));
+                }
+                gate => {
+                    let cause = match gate {
+                        PasteGate::WrongAccount { .. } => "successor-wrong-account",
+                        PasteGate::Pane(Polled::Gone) => "successor-exited",
+                        _ => "successor-not-ready",
+                    };
+                    remember_transfer_abort(&mut operation, cause, cause)?;
+                    return finish_transfer_abort(
+                        operation,
+                        run,
+                        overseer,
+                        &opened,
+                        runner.as_ref(),
+                        Some(&successor.target),
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+        Phase::Delivering {
+            session: None,
+            turns_before,
+            ..
+        } => match bind_runner_session(&operation, &successor, &opened)? {
+            Ok(session) => {
+                operation.record_phase(Phase::Delivered {
+                    opened: opened.clone(),
+                    turns_before: *turns_before,
+                    session: session.clone(),
+                })?;
+                (*turns_before, session)
+            }
+            Err(undelivered) => {
+                let verify_ms = u64::try_from(run.settings.engine.verify.get()?.as_millis())
+                    .unwrap_or(u64::MAX);
+                if operation
+                    .transfer_clock_ms()
+                    .saturating_sub(opened.since_ms)
+                    < verify_ms
+                {
+                    return Ok(operation.hold(json!({
+                        "retired": false,
+                        "note": undelivered.note,
+                        "session": undelivered.observation,
+                    })));
+                }
+                remember_transfer_abort(&mut operation, &undelivered.note, &undelivered.note)?;
+                return finish_transfer_abort(
+                    operation,
+                    run,
+                    overseer,
+                    &opened,
+                    runner.as_ref(),
+                    Some(&successor.target),
+                    None,
+                    false,
+                );
+            }
+        },
+        Phase::Delivering {
+            session: Some(session),
+            turns_before,
+            ..
+        }
+        | Phase::Delivered {
+            session,
+            turns_before,
+            ..
+        } => (*turns_before, session.clone()),
+        Phase::IdentityRead { .. } => {
+            return Ok(awaiting(operation, "predecessor-identity-still-live"));
+        }
+        Phase::Opening { .. } | Phase::CloudCreate { .. } | Phase::Preparing { .. } => {
+            unreachable!("live replay has a resolved opening");
+        }
+    };
+    let Some(runner) = runner.as_ref() else {
+        return Ok(awaiting(operation, "successor-identity-missing"));
+    };
+    let answer = Mode::Transfer
+        .answer_wait(run.settings.engine)?
+        .expect("transfer checks answer");
+    let text = read_brief(Path::new(brief))?;
+    let turn = operation.observe_delivered_turn(
+        successor.harness,
+        &pane,
+        Path::new(&bound.1.file),
+        bound.0,
+        &text,
+        answer,
+        previous_wait,
+        Some((runner, &successor.target)),
+    )?;
+    let refusal = match turn {
+        TurnConfirm::Recorded => None,
+        TurnConfirm::Pending { mut observation } => {
+            observation["retired"] = json!(false);
+            observation["note"] = json!("brief-unconfirmed");
+            return Ok(operation.hold(observation));
+        }
+        TurnConfirm::PaneUnobservable { cause } if cause != host::PANE_DEAD => {
+            return Ok(operation.hold(json!({
+                "retired": false, "note": "successor-unreadable", "cause": cause,
+            })));
+        }
+        TurnConfirm::PaneUnobservable { .. } | TurnConfirm::PaneGone => {
+            match transfer_foreground(&mut operation, &opened, runner, &successor)? {
+                TransferForeground::Ended(cause) => Some(("successor-exited", cause.to_owned())),
+                TransferForeground::Unread(cause) => return Ok(awaiting(operation, cause)),
+                _ => return Ok(awaiting(operation, "successor-terminal-changed")),
+            }
+        }
+        TurnConfirm::TurnFailed { kind, reason } => {
+            let (note, _) = successor_turn_refusal(&successor, kind, reason);
+            Some((note, reason.to_owned()))
+        }
+        TurnConfirm::Unconfirmed { .. } => Some((
+            "abandoned-before-retirement",
+            "brief-unconfirmed".to_owned(),
+        )),
+    };
+    if let Some((note, cause)) = refusal {
+        remember_transfer_abort(&mut operation, note, &cause)?;
+        return finish_transfer_abort(
+            operation,
+            run,
+            overseer,
+            &opened,
+            Some(runner),
+            Some(&successor.target),
+            None,
+            false,
+        );
+    }
+    let Some(predecessor) = crate::effects::predecessor_identity(overseer) else {
+        return Ok(awaiting(operation, "predecessor-identity-missing"));
+    };
+    if !transfer_binding_current(run, overseer, &predecessor)?
+        || !operation.transfer_stop_binding_matches(overseer)?
+    {
+        return Ok(awaiting(operation, "predecessor-binding-changed"));
+    }
+    let pane = match transfer_foreground(&mut operation, &opened, runner, &successor)? {
+        TransferForeground::Ready(pane) => pane,
+        TransferForeground::Unread(cause) => return Ok(awaiting(operation, cause)),
+        TransferForeground::Ended(cause) | TransferForeground::Rejected(cause) => {
+            let note = if cause == host::PANE_DEAD || cause == "pane-gone" {
+                "successor-exited"
+            } else {
+                "successor-not-up"
+            };
+            remember_transfer_abort(&mut operation, note, cause)?;
+            return finish_transfer_abort(
+                operation,
+                run,
+                overseer,
+                &opened,
+                Some(runner),
+                Some(&successor.target),
+                None,
+                false,
+            );
+        }
+    };
+    let predecessor_target = overseer_target_of(&run.settings.engine.harness_binaries, overseer)?;
+    let owns = |name: &str| {
+        predecessor_target
+            .as_ref()
+            .is_some_and(|target| target.owns(name))
+    };
+    match operation.stop_transfer_predecessor(overseer, &predecessor, &owns)? {
+        Stop::Stopped { .. } | Stop::AlreadyGone => {}
+        _ if operation
+            .transfer()
+            .is_some_and(|progress| progress.abort.is_some()) =>
+        {
+            return finish_transfer_abort(
+                operation,
+                run,
+                overseer,
+                &opened,
+                Some(runner),
+                Some(&successor.target),
+                None,
+                false,
+            );
+        }
+        answer => {
+            return Ok(operation.hold(json!({
+                "retired": false, "note": "predecessor-retiring", "stop": answer,
+            })));
+        }
+    }
+    publish(
+        operation,
+        &successor,
+        &pane,
+        Some(runner),
+        &opened,
+        Some(bound.1.session_id),
+        Retired {
+            by: "identity",
+            overseer,
+            window: None,
+        },
+        watch,
+    )
+}
+
+fn transfer_successor_end(
+    operation: &mut Operation,
+    opened: &OpenedPane,
+    runner: &Identity,
+) -> Result<Option<&'static str>> {
+    let terminal = match operation.observe_pane(opened)? {
+        Observed::Gone { cause } => Some(cause),
+        Observed::Present(pane) => match operation.pane_pid(&pane)? {
+            Reading::Gone => Some("pane-gone"),
+            Reading::Unreadable {
+                cause: host::PANE_DEAD,
+            } => Some(host::PANE_DEAD),
+            _ => None,
+        },
+        Observed::Unobservable { .. } => None,
+    };
+    if terminal.is_some() && matches!(operation.read_process(runner)?, ProcessRead::Gone) {
+        Ok(terminal)
+    } else {
+        Ok(None)
+    }
+}
+
+enum TransferForeground {
+    Ready(Pane),
+    Ended(&'static str),
+    Rejected(&'static str),
+    Unread(&'static str),
+}
+
+fn transfer_foreground(
+    operation: &mut Operation,
+    opened: &OpenedPane,
+    runner: &Identity,
+    successor: &Successor,
+) -> Result<TransferForeground> {
+    let observed = operation.observe_pane(opened)?;
+    let ended = |operation: &mut Operation, cause| -> Result<TransferForeground> {
+        Ok(match operation.read_process(runner)? {
+            ProcessRead::Gone => TransferForeground::Ended(cause),
+            ProcessRead::Live => TransferForeground::Unread("successor-identity-still-live"),
+            ProcessRead::Stale { .. } => TransferForeground::Unread("successor-identity-stale"),
+            ProcessRead::Unreadable { cause } => TransferForeground::Unread(cause),
+        })
+    };
+    let pane = match observed {
+        Observed::Present(pane) => pane,
+        Observed::Gone { cause } => return ended(operation, cause),
+        Observed::Unobservable { cause } => return Ok(TransferForeground::Unread(cause)),
+    };
+    let owns = |name: &str| successor.target.owns(name);
+    Ok(
+        match operation.read_pane_screen(&pane, successor.harness, &owns, Some(runner))? {
+            Reading::Gone => return ended(operation, "pane-gone"),
+            Reading::Unreadable {
+                cause: host::PANE_DEAD,
+            } => return ended(operation, host::PANE_DEAD),
+            Reading::Unreadable { cause } => TransferForeground::Unread(cause),
+            Reading::Live((foreground, state, _)) => match foreground.harness {
+                Some(identity) if identity.identity() == runner => {
+                    match successor.read_back(runner.pid) {
+                        AccountRead::Other(_) => {
+                            TransferForeground::Rejected("successor-wrong-account")
+                        }
+                        AccountRead::Unread { cause } if !idle(&state) => {
+                            TransferForeground::Unread(cause)
+                        }
+                        AccountRead::Named | AccountRead::Unread { .. } if !blocks(&state) => {
+                            TransferForeground::Ready(pane)
+                        }
+                        _ => TransferForeground::Rejected("successor-not-up"),
+                    }
+                }
+                _ => TransferForeground::Unread("successor-foreground-mismatch"),
+            },
+        },
+    )
+}
+
+fn transfer_binding_current(run: &Run, overseer: &Overseer, id: &Identity) -> Result<bool> {
+    let current = read_overseer(run.engine.path)?;
+    Ok(current.generation == overseer.generation
+        && crate::effects::predecessor_identity(&current).as_ref() == Some(id)
+        && ["pane", "server", "server_start", "server_socket"]
+            .into_iter()
+            .all(|key| current.extra.get(key) == overseer.extra.get(key)))
+}
+
+fn remember_transfer_abort(operation: &mut Operation, note: &str, cause: &str) -> Result<()> {
+    let Some(mut transfer) = operation.transfer() else {
+        return Ok(());
+    };
+    if transfer.abort.is_none() {
+        transfer.abort = Some(TransferAbort {
+            note: note.to_owned(),
+            cause: cause.to_owned(),
+        });
+        if transfer.stop == TransferStop::Unsent {
+            return operation.return_transfer_predecessor(transfer, "not-signalled");
+        }
+        operation.record_transfer(transfer)?;
+    }
+    Ok(())
+}
+
+/// The abort decision survives changes to the successor and predecessor.
+/// Only the exact runner is eligible for cleanup on this path.
+#[allow(clippy::too_many_arguments)]
+fn finish_transfer_abort(
+    mut operation: Operation,
+    run: &Run,
+    overseer: &Overseer,
+    opened: &OpenedPane,
+    runner: Option<&Identity>,
+    target: Option<&Target>,
+    retired: Option<&str>,
+    moved: bool,
+) -> Result<EffectOutcome> {
+    let mut transfer = operation
+        .transfer()
+        .expect("transfer abort owns transfer progress");
+    let abort = transfer
+        .abort
+        .clone()
+        .expect("abort is saved before cleanup");
+    if !moved
+        && matches!(
+            transfer.stop,
+            TransferStop::Unsent | TransferStop::ProvedUnsent
+        )
+    {
+        operation.return_transfer_predecessor(transfer.clone(), "not-signalled")?;
+    }
+    let mut cleanup = None;
+    let runner_word = match operation.observe_pane(opened)? {
+        Observed::Present(pane) => {
+            let word = stop_runner(&mut operation, &pane, target, runner)?;
+            if !matches!(word, "gone" | "stopped") {
+                cleanup = Some(operation.cleanup_cause().unwrap_or(word).to_owned());
+            }
+            word
+        }
+        Observed::Gone { .. } => {
+            read_runner(&mut operation, opened, runner)?;
+            "gone"
+        }
+        Observed::Unobservable { cause } => {
+            cleanup = Some(cause.to_owned());
+            "unobservable"
+        }
+    };
+    operation.read_receipt()?;
+    let mut observation = json!({
+        "retired": retired.is_some(),
+        "note": abort.note,
+        "cause": abort.cause,
+        "runner": runner_word,
+    });
+    if let Some(cause) = cleanup {
+        observation["cleanup"] = json!({"cause": cause});
+    }
+    let mut hold = false;
+    if let Some(by) = retired {
+        observation["retired_by"] = json!(by);
+        operation.return_recovery_pane(overseer)?;
+    } else if moved {
+        operation.return_transfer_predecessor(transfer, "target-moved")?;
+    } else if matches!(transfer.stop, TransferStop::Uncertain | TransferStop::Sent) {
+        // A stop made in a reconcile is not necessarily a child of the
+        // original job. Its exit cannot be proved by that job's sidecar.
+        let owner = transfer.stop_owner.as_ref();
+        let intent = read_intent(run.engine.path, operation.intent_id())?;
+        let resolution = match owner.filter(|owner| Some(*owner) == intent.owner.as_ref()) {
+            Some(owner) => operation.transfer_stop_job_end(owner),
+            None => Reading::Unreadable {
+                cause: "stop-job-unbound",
+            },
+        };
+        let cause = match resolution {
+            Reading::Live(()) => Some("stop-job-live"),
+            Reading::Unreadable { cause } => Some(cause),
+            Reading::Gone => match crate::effects::predecessor_identity(overseer) {
+                Some(identity) if transfer_binding_current(run, overseer, &identity)? => {
+                    match operation.read_process(&identity)? {
+                        ProcessRead::Live => {
+                            let now = operation.transfer_clock_ms();
+                            let grace = u64::try_from(run.engine.close_grace.get()?.as_millis())
+                                .unwrap_or(u64::MAX);
+                            let began = *transfer.job_ended_ms.get_or_insert(now);
+                            if now.saturating_sub(began) >= grace {
+                                transfer.stop = TransferStop::Survived;
+                                transfer.stop_in_progress = false;
+                                operation.return_transfer_predecessor(
+                                    transfer.clone(),
+                                    "predecessor-survived",
+                                )?;
+                                None
+                            } else {
+                                operation.record_transfer(transfer.clone())?;
+                                Some("predecessor-stop-grace")
+                            }
+                        }
+                        ProcessRead::Gone => Some("predecessor-end-recheck"),
+                        ProcessRead::Stale { .. } => Some("predecessor-identity-stale"),
+                        ProcessRead::Unreadable { cause } => Some(cause),
+                    }
+                }
+                _ => Some("predecessor-binding-unreadable"),
+            },
+        };
+        if let Some(cause) = cause {
+            observation["predecessor"] = json!({"cause": cause});
+            hold = true;
+        }
+        observation["predecessor_stop"] = json!(transfer.stop);
+    } else {
+        observation["predecessor_stop"] = json!(transfer.stop);
+    }
+    let outcome = if hold {
+        operation.hold(observation)
+    } else {
+        operation.settle(Word::Failed, observation)
+    };
+    Ok(outcome.with_wire(Wire {
+        launch: Some(runner_wire(opened, runner)),
+        ..Wire::default()
+    }))
 }
 
 /// The runner identity the intent's phase recorded, where it has one.

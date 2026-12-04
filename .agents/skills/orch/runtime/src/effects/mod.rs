@@ -371,7 +371,11 @@ pub fn run(
     clock: &dyn Clock,
 ) -> Result<Option<Effected>> {
     run_configured(request, report, || {
-        if matches!(request, Request::StopController(_))
+        if let Some(socket) = live_effect(report).and_then(effect_socket) {
+            let mut reach = fleet_mailbox(settings);
+            reach.socket = Some(socket.to_path_buf());
+            Ok(Run::with_reach(path, settings, reach, env, locking, clock))
+        } else if matches!(request, Request::StopController(_))
             && agent_runtime::effects::read_overseer(path)?
                 .herdr()?
                 .is_some()
@@ -455,6 +459,14 @@ pub fn persisted_intent(report: &Report) -> Option<&str> {
 }
 
 /// The live effect a report names, `None` for an operation with none.
+fn effect_socket(effect: &Effect) -> Option<&Path> {
+    match effect {
+        Effect::Persisted { intent }
+        | Effect::Reconciled { intent }
+        | Effect::Supersedes { intent } => intent.transfer_socket(),
+    }
+}
+
 fn live_effect(report: &Report) -> Option<&Effect> {
     Some(match report {
         Report::LaunchLane(l) => &l.effect,
@@ -1083,14 +1095,17 @@ pub fn reconcile(
     let mut refused = Vec::new();
     let mut listings = stop::HostListings::new();
     let mailbox = Run::with_reach(path, settings, fleet_mailbox(settings), env, locking, clock);
-    let tmux = if herdr {
-        Run::new(path, settings, env, locking, clock)
-    } else {
-        Ok(Run::new(path, settings, env, locking, clock)?)
-    };
+    let tmux = Run::new(path, settings, env, locking, clock);
     for intent in fleet.intents {
         let outcome = if intent.open() {
-            let run = if herdr && intent.op == EffectOp::StopController {
+            let saved = intent.transfer_socket().map(|socket| {
+                let mut reach = fleet_mailbox(settings);
+                reach.socket = Some(socket.to_path_buf());
+                Run::with_reach(path, settings, reach, env, locking, clock)
+            });
+            let run = if let Some(saved) = &saved {
+                Ok(saved)
+            } else if herdr && intent.op == EffectOp::StopController {
                 Ok(&mailbox)
             } else {
                 tmux.as_ref().map_err(|error| Error::Artifact {

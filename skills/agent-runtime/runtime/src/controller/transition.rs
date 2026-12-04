@@ -23,7 +23,9 @@ use super::{
 use crate::accounts::wall::canon;
 use crate::error::{Error, Result};
 use crate::harness::Harness;
-use crate::intent::{EffectOp, Intent, Phase, Reconciled};
+use crate::intent::{
+    EffectOp, Held, Intent, Obligation, ObligationRecord, Phase, Reconciled, Role, TmuxTransfer,
+};
 use crate::journal::{
     self, ClaimIntent, Effect, Env, IntentClaimed, ProgressRecorded, RecordOutcome, RecordProgress,
     intents, new_intent, push_intent,
@@ -539,9 +541,17 @@ pub fn request_transfer(
     r: &RequestTransfer,
     env: &Env,
 ) -> Result<TransferRequested> {
-    pending_harness(&r.successor)?;
+    request_transfer_at(path, doc, r, env, None)
+}
+
+fn request_transfer_at(
+    path: &Path,
+    doc: &mut Document,
+    r: &RequestTransfer,
+    env: &Env,
+    socket: Option<&Path>,
+) -> Result<TransferRequested> {
     let current = overseer(path, doc)?;
-    current.require_tmux_actions()?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
     let intents = intents(path, doc)?;
@@ -552,6 +562,8 @@ pub fn request_transfer(
             effect: Effect::Reconciled { intent },
         });
     }
+    pending_harness(&r.successor)?;
+    current.require_tmux_actions()?;
     // One open controller operation per overseer, not per generation
     // string: a transfer still open on an earlier generation is reconciled
     // first.
@@ -596,6 +608,23 @@ pub fn request_transfer(
     }
     record::set(record, "pending", value(path, &r.successor)?);
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
+    let socket = socket
+        .map(Path::to_path_buf)
+        .or_else(|| crate::effects::overseer_socket(&current));
+    intent.obligations = Some(ObligationRecord {
+        standing: vec![Held {
+            obligation: Obligation::TmuxTransfer {
+                progress: TmuxTransfer {
+                    socket,
+                    predecessor: crate::effects::predecessor_identity(&current),
+                    ..TmuxTransfer::default()
+                },
+            },
+            role: Some(Role::Runner),
+            harness: None,
+        }],
+        ..ObligationRecord::default()
+    });
     intent.original_pending = Some(standing).filter(|v| !v.is_null());
     intent.cause = Some(r.cause);
     if r.cause == TransferCause::ProviderMove {
@@ -1006,6 +1035,21 @@ pub fn outcome_arm(
     target: &mut Map<String, Value>,
 ) -> Result<Option<Reconciled>> {
     let generation = overseer(path, doc)?.generation.unwrap_or(0);
+    if terminal
+        && intent.op == EffectOp::RequestTransfer
+        && let Some(obligations) = &mut intent.obligations
+        && obligations.tmux_transfer().is_some()
+    {
+        // Keep older readers fenced until the same write that closes the
+        // intent. They deserialize completed history as well as open rows.
+        obligations
+            .standing
+            .retain(|held| !matches!(held.obligation, Obligation::TmuxTransfer { .. }));
+        let (index, _) = journal::find_intent(path, doc, &intent.id)?;
+        let rows = record::array_mut(path, doc, "intents")?;
+        let row = record::element_mut(path, rows, index, "intents")?;
+        record::set(row, "obligations", value(path, obligations)?);
+    }
     if target_generation(&intent.target) != Some(generation) {
         intent.observed_generation = Some(generation);
         return Ok(terminal.then_some(Reconciled::IntentStale));
@@ -1105,9 +1149,19 @@ pub enum Report {
     reason = "the controller requests' application of the journal's claim, progress and outcome transitions"
 )]
 pub fn transition(path: &Path, doc: &mut Document, request: &Request, env: &Env) -> Result<Report> {
+    transition_at(path, doc, request, env, None)
+}
+
+fn transition_at(
+    path: &Path,
+    doc: &mut Document,
+    request: &Request,
+    env: &Env,
+    socket: Option<&Path>,
+) -> Result<Report> {
     Ok(match request {
         Request::RequestTransfer(r) => {
-            Report::RequestTransfer(Box::new(request_transfer(path, doc, r, env)?))
+            Report::RequestTransfer(Box::new(request_transfer_at(path, doc, r, env, socket)?))
         }
         Request::StartController(r) => {
             Report::StartController(Box::new(start_controller(path, doc, r, env)?))
@@ -1133,7 +1187,17 @@ pub fn transition(path: &Path, doc: &mut Document, request: &Request, env: &Env)
 /// record another writer moved between the read and the store, so a claim
 /// that landed in the gap is answered with the claimant's state.
 pub fn apply(path: &Path, request: &Request, env: &Env, locking: Locking) -> Result<Report> {
-    apply_interleaved(path, request, env, locking, &|| {})
+    apply_at(path, request, env, locking, None)
+}
+
+pub(super) fn apply_at(
+    path: &Path,
+    request: &Request,
+    env: &Env,
+    locking: Locking,
+    socket: Option<&Path>,
+) -> Result<Report> {
+    apply_interleaved_at(path, request, env, locking, socket, &|| {})
 }
 
 /// [`apply`] with `between` run after the transition and before the store
@@ -1143,6 +1207,7 @@ pub fn apply(path: &Path, request: &Request, env: &Env, locking: Locking) -> Res
     clippy::disallowed_methods,
     reason = "the controller requests' one store write, the journal's commit"
 )]
+#[cfg(test)]
 pub(super) fn apply_interleaved(
     path: &Path,
     request: &Request,
@@ -1150,9 +1215,24 @@ pub(super) fn apply_interleaved(
     locking: Locking,
     between: &dyn Fn(),
 ) -> Result<Report> {
+    apply_interleaved_at(path, request, env, locking, None, between)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the controller requests' one store write, the journal's commit"
+)]
+fn apply_interleaved_at(
+    path: &Path,
+    request: &Request,
+    env: &Env,
+    locking: Locking,
+    socket: Option<&Path>,
+    between: &dyn Fn(),
+) -> Result<Report> {
     let commit = || {
         journal::commit(path, locking, between, |doc| {
-            transition(path, doc, request, env)
+            transition_at(path, doc, request, env, socket)
         })
     };
     let reread = match request {

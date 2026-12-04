@@ -27,7 +27,10 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
 use crate::intent::Intent;
-use crate::intent::{EffectOp, Obligation, ObligationRecord, OpenedPane, Phase, Role};
+use crate::intent::{
+    EffectOp, Obligation, ObligationRecord, OpenedPane, Phase, Role, TmuxTransfer, TransferAbort,
+    TransferStop,
+};
 
 use super::{Operation, pid_value, predecessor_identity};
 
@@ -545,6 +548,7 @@ impl Obligations {
             | Obligation::Process(_)
             | Obligation::Pid { .. }
             | Obligation::PaneUnaddressed { .. }
+            | Obligation::TmuxTransfer { .. }
             | Obligation::Window { .. }
             | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
@@ -585,6 +589,7 @@ impl Obligations {
                 | Obligation::Pid { .. }
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
@@ -604,6 +609,7 @@ impl Obligations {
             | Obligation::Process(_)
             | Obligation::Pane { .. }
             | Obligation::PaneUnaddressed { .. }
+            | Obligation::TmuxTransfer { .. }
             | Obligation::Window { .. }
             | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
@@ -644,6 +650,7 @@ impl Obligations {
                 Obligation::Pid { .. }
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
@@ -664,6 +671,7 @@ impl Obligations {
             Obligation::Pid { pid: p } => *p == pid,
             Obligation::Pane { .. }
             | Obligation::PaneUnaddressed { .. }
+            | Obligation::TmuxTransfer { .. }
             | Obligation::Window { .. }
             | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
@@ -697,6 +705,7 @@ impl Obligations {
             Obligation::Process(_)
             | Obligation::Pid { .. }
             | Obligation::PaneUnaddressed { .. }
+            | Obligation::TmuxTransfer { .. }
             | Obligation::Window { .. }
             | Obligation::HerdrTerminal { .. }
             | Obligation::Receipt
@@ -735,6 +744,7 @@ impl Obligations {
                 Obligation::Process(_)
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
@@ -817,9 +827,62 @@ impl Obligations {
         }
     }
 
+    pub(super) fn transfer(&self) -> TmuxTransfer {
+        if let Some(progress) = self.record.tmux_transfer() {
+            return progress.clone();
+        }
+        let mut progress = TmuxTransfer::default();
+        if self
+            .record
+            .discharged
+            .iter()
+            .any(|held| held.role == Some(Role::Predecessor) && held.by == "not-signalled")
+        {
+            progress.stop = TransferStop::ProvedUnsent;
+            progress.abort = Some(TransferAbort {
+                note: "predecessor-unreadable".to_owned(),
+                cause: "predecessor-stop-proved-unsent".to_owned(),
+            });
+        } else if self.record.signalled {
+            progress.stop = TransferStop::Uncertain;
+        }
+        progress
+    }
+
+    pub(super) fn update_transfer(&mut self, progress: TmuxTransfer) {
+        if let Some(held) = self
+            .record
+            .standing
+            .iter_mut()
+            .find(|held| matches!(held.obligation, Obligation::TmuxTransfer { .. }))
+        {
+            held.obligation = Obligation::TmuxTransfer { progress };
+        } else {
+            self.add(Obligation::TmuxTransfer { progress }, Role::Runner, None);
+        }
+    }
+
+    pub(super) fn return_predecessor(&mut self, by: &str) {
+        let handles: Vec<_> = self
+            .record
+            .standing
+            .iter()
+            .filter(|held| held.role == Some(Role::Predecessor))
+            .map(|held| held.obligation.clone())
+            .collect();
+        self.record
+            .discharge_where(|obligation| handles.contains(obligation), by);
+    }
+
+    pub(super) fn has_resources(&self) -> bool {
+        self.record
+            .standing_obligations()
+            .any(|obligation| !matches!(obligation, Obligation::TmuxTransfer { .. }))
+    }
+
     /// The proof that nothing stands, or what still does.
     pub(super) fn settled(self) -> std::result::Result<Settled, Obligations> {
-        if self.record.standing.is_empty() {
+        if !self.has_resources() {
             Ok(Settled(self.record))
         } else {
             Err(self)
@@ -836,10 +899,10 @@ impl Obligations {
     ) -> std::result::Result<Settled, Obligations> {
         let handles: Vec<Obligation> = handles.into_iter().collect();
         let standing = &self.record.standing;
-        if let Some(held) = standing
-            .iter()
-            .find(|held| !handles.contains(&held.obligation))
-        {
+        if let Some(held) = standing.iter().find(|held| {
+            !matches!(held.obligation, Obligation::TmuxTransfer { .. })
+                && !handles.contains(&held.obligation)
+        }) {
             self.blocker = Some(Box::new(held.clone()));
             return Err(self);
         }
@@ -864,6 +927,10 @@ impl Obligations {
     /// The first reason a discharge left its obligation standing.
     pub(super) fn cause(&self) -> Option<&str> {
         self.held.first().map(String::as_str)
+    }
+
+    pub(super) fn last_cause(&self) -> Option<&str> {
+        self.held.last().map(String::as_str)
     }
 
     /// The standing obligations as an observation carries them: one JSON
@@ -919,6 +986,11 @@ impl Operation<'_> {
 /// detached job by its unit, its group identity or its unread sidecar.
 fn observation_value(obligation: &Obligation) -> Value {
     match obligation {
+        Obligation::TmuxTransfer { progress } => json!({
+            "kind": "tmux-transfer",
+            "stop": progress.stop,
+            "abort": progress.abort,
+        }),
         Obligation::Process(id) => json!({"kind": "process", "pid": id.pid, "start": id.start}),
         Obligation::Pid { pid } => json!({"kind": "pid", "pid": pid}),
         Obligation::Pane {

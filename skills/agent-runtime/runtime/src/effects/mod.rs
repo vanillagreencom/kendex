@@ -101,7 +101,7 @@ use crate::controller::Overseer;
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::LaunchIdentity;
-use crate::intent::{EffectOp, Obligation, OpenedPane, Phase, Role};
+use crate::intent::{EffectOp, Obligation, OpenedPane, Phase, Role, TmuxTransfer};
 use crate::journal::{Env, OutcomeArm, OutcomeWritten, Progress, RecordOutcome, RecordProgress};
 use crate::record::Locking;
 use crate::settings::{EngineSettings, Judged};
@@ -534,6 +534,29 @@ impl<'a> Operation<'a> {
             crate::harness::copilot_model_list(program, client, words, &[]),
             model,
         )
+    }
+
+    pub(crate) fn transfer(&self) -> Option<TmuxTransfer> {
+        (self.op == EffectOp::RequestTransfer).then(|| self.obligations.transfer())
+    }
+
+    pub(crate) fn record_transfer(&mut self, progress: TmuxTransfer) -> Result<()> {
+        self.obligations.update_transfer(progress);
+        self.write()
+    }
+
+    pub(crate) fn transfer_clock_ms(&self) -> u64 {
+        let ms = self
+            .clock
+            .wall()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        u64::try_from(ms).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn cleanup_cause(&self) -> Option<&str> {
+        self.obligations.last_cause()
     }
 
     /// Whether the record says this intent signalled anything, on this run or

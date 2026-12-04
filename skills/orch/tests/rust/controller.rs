@@ -1173,6 +1173,19 @@ fn a_reconcile_at_delivered_with_the_predecessor_live_abandons_the_runner() {
         .args(["-KILL", "--", &format!("-{job}")])
         .status();
     wait_until("the job ended", SETTLE, || !live(job));
+    let waiting = runner.reconcile_one();
+    assert_eq!(waiting["intent"]["outcome"], "unconfirmed", "{waiting}");
+    assert!(
+        waiting["intent"]["observation"]["brief_wait"]["until_ms"].is_u64(),
+        "{waiting}"
+    );
+    assert!(
+        live(predecessor.pid()),
+        "the predecessor keeps running while proof is pending"
+    );
+    let mut fleet = runner.fleet();
+    fleet["intents"][0]["observation"]["brief_wait"]["until_ms"] = json!(now_ms() - 1);
+    runner.write_fleet(&fleet);
     let report = runner.reconcile_one();
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     assert_eq!(
@@ -4814,7 +4827,7 @@ fn a_crash_before_the_retired_write_never_publishes_over_an_unread_window() {
         3,
         "nothing published"
     );
-    runner.env.last_mut().unwrap().1 = "kill-window".to_owned();
+    runner.env.last_mut().unwrap().1 = "kill-pane".to_owned();
     let report = runner.reconcile_one();
     assert_eq!(
         report["intent"]["outcome"], "unconfirmed",
@@ -6931,6 +6944,271 @@ fn a_stop_unread_before_any_signal_fails_before_retirement_and_restores_the_pend
         "a new succession is taken, not refused intent-open: {}",
         stderr(&again)
     );
+}
+
+/// A failed first stop and its failed cleanup cannot authorize retirement
+/// on retry. Reconcile reads the original server even when another socket
+/// is configured, and a retained successor's sibling keeps its process.
+#[test]
+fn a_transfer_retries_unsent_stop_cleanup_on_the_saved_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let other = Server::start(other_dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let tools = dir.path().join("signal-tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    // ELOOP makes exec of kill fail before any command starts.
+    std::os::unix::fs::symlink("kill", tools.join("kill")).unwrap();
+    runner.tools = Some(tools);
+    let request = transfer_request(&server, runner.state_dir());
+    let started = runner.transfer_started(&request);
+    let intent = runner.wait_intent_settled(started["intent"].as_str().unwrap(), SETTLE);
+    assert_eq!(intent["outcome"], "unconfirmed", "{intent}");
+    assert_eq!(
+        intent["observation"]["predecessor_stop"]["state"],
+        "proved-unsent"
+    );
+    assert!(
+        intent["observation"]["cleanup"]["cause"].is_string(),
+        "{intent}"
+    );
+    assert!(
+        discharged_by(&intent, "not-signalled")
+            .iter()
+            .any(|handle| { handle["kind"] == "process" && handle["pid"] == predecessor.pid() }),
+        "{intent}"
+    );
+    assert_eq!(runner.fleet()["controller"]["generation"], 3);
+    assert!(live(predecessor.pid()));
+    let opened = &intent["phase"];
+    let pane = opened["pane"].as_str().unwrap();
+    let identity: agent_runtime::process::Identity =
+        serde_json::from_value(opened["identity"].clone()).unwrap();
+    assert!(live(identity.pid));
+    assert_eq!(opened["socket"], json!(server.socket));
+
+    let keep = tmux(
+        &server.socket,
+        &["set-option", "-p", "-t", pane, "remain-on-exit", "on"],
+    );
+    assert!(keep.status.success(), "{}", stderr(&keep));
+    let split = tmux(
+        &server.socket,
+        &[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id} #{pane_pid}",
+            "-t",
+            pane,
+            "exec /bin/sleep 90",
+        ],
+    );
+    assert!(split.status.success(), "{}", stderr(&split));
+    let split = String::from_utf8(split.stdout).unwrap();
+    let (sibling, sibling_pid) = split.trim().split_once(' ').unwrap();
+    let sibling_pid = sibling_pid.parse::<u32>().unwrap();
+    let sibling_start = start_of(sibling_pid);
+    assert!(matches!(
+        agent_runtime::process::stop_identities(&[identity], secs(3)).unwrap(),
+        agent_runtime::process::Stop::Stopped { .. },
+    ));
+    wait_until("tmux retains the ended successor", SETTLE, || {
+        tmux(
+            &server.socket,
+            &["display-message", "-p", "-t", pane, "#{pane_dead}"],
+        )
+        .stdout
+            == b"1\n"
+    });
+
+    let other_panes = other.panes();
+    runner.server_socket = other.socket.clone();
+    runner.tools = Some(fixtures().join("tmux-fail"));
+    runner.env.extend([
+        ("TMUX_REAL".to_owned(), which_tmux()),
+        ("TMUX_FAIL_VERB".to_owned(), "kill-pane".to_owned()),
+    ]);
+    let refused = runner.reconcile_one();
+    let refused = &refused["intent"];
+    assert!(
+        live(sibling_pid),
+        "cleanup must leave the sibling process in use"
+    );
+    assert_eq!(refused["outcome"], "unconfirmed", "{refused}");
+    assert_eq!(
+        refused["observation"]["cause"],
+        intent["observation"]["cause"]
+    );
+    assert!(
+        refused["observation"]["cleanup"]["cause"].is_string(),
+        "{refused}"
+    );
+    assert_eq!(remaining(&refused["observation"], "pane")["pane"], pane);
+    assert!(live(predecessor.pid()));
+    assert!(live(sibling_pid));
+
+    runner.tools = None;
+    let settled = runner.reconcile_one();
+    let settled = &settled["intent"];
+    assert_eq!(settled["outcome"], "failed", "{settled}");
+    assert_eq!(settled["observation"]["retired"], false);
+    assert_eq!(
+        settled["observation"]["predecessor_stop"]["state"],
+        "proved-unsent"
+    );
+    assert!(
+        settled["obligations"]["standing"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{settled}"
+    );
+    assert!(
+        !settled["obligations"]["discharged"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["obligation"]["kind"] == "tmux-transfer"),
+        "{settled}"
+    );
+    assert_eq!(runner.fleet()["controller"]["generation"], 3);
+    assert_eq!(
+        runner.fleet()["controller"]["pending"],
+        original_pending_of(&runner)
+    );
+    assert!(live(predecessor.pid()));
+    assert!(!server.panes().iter().any(|id| id == pane));
+    assert!(server.panes().iter().any(|id| id == sibling));
+    assert!(live(sibling_pid));
+    assert_eq!(start_of(sibling_pid), sibling_start);
+    assert_eq!(other.panes(), other_panes);
+    runner.server_socket = server.socket.clone();
+    let next = runner.op_fleet(&request);
+    assert_eq!(reply(&next)["ok"], true, "{}", stderr(&next));
+}
+
+#[test]
+fn a_transfer_rechecks_its_proof_after_a_stop_answer_is_lost() {
+    for (sent, successor_ends) in [(false, false), (false, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = suite_runner(&server, "stub-confirm");
+        runner.init_fleet();
+        let predecessor = Owned::sleep();
+        plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+        let tools = dir.path().join("signal-tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let fifo = dir.path().join("stop-reply");
+        mkfifo(&fifo);
+        let reached = dir.path().join("stop-reached");
+        let send = if sent {
+            "/bin/kill \"$@\" || exit"
+        } else {
+            ":"
+        };
+        write_executable(
+            &tools.join("kill"),
+            format!(
+                "#!/bin/sh
+if [ \"$2\" != '{}' ]; then exec /bin/kill \"$@\"; fi
+{send}
+: > '{}'
+read -r unused < '{}'
+",
+                predecessor.pid(),
+                reached.display(),
+                fifo.display(),
+            ),
+        );
+        runner.tools = Some(tools);
+        let request = transfer_request(&server, runner.state_dir());
+        let started = runner.transfer_started(&request);
+        wait_until(
+            "the stop command reached the reply boundary",
+            SETTLE,
+            || reached.is_file(),
+        );
+        let intent = runner.wait_intent_settled(started["intent"].as_str().unwrap(), SETTLE);
+        assert_eq!(intent["outcome"], "unconfirmed", "{intent}");
+        let progress = remaining(&intent["observation"], "tmux-transfer");
+        assert_eq!(progress["stop"]["state"], "uncertain", "{intent}");
+        assert_eq!(runner.fleet()["controller"]["generation"], 3);
+        assert_eq!(live(predecessor.pid()), !sent);
+        let successor: agent_runtime::process::Identity =
+            serde_json::from_value(intent["phase"]["identity"].clone()).unwrap();
+        assert!(live(successor.pid));
+
+        if successor_ends {
+            runner.tools = None;
+            runner
+                .env
+                .push(("ORCH_LANE_CLOSE_SECS".to_owned(), "1".to_owned()));
+            assert!(matches!(
+                agent_runtime::process::stop_identities(&[successor], secs(3)).unwrap(),
+                agent_runtime::process::Stop::Stopped { .. },
+            ));
+            let pane = intent["phase"]["pane"].as_str().unwrap();
+            wait_until("the ended successor loses its pane", SETTLE, || {
+                !server.panes().iter().any(|id| id == pane)
+            });
+            let held = runner.reconcile_one();
+            assert_eq!(held["intent"]["outcome"], "unconfirmed", "{held}");
+            assert_eq!(
+                held["intent"]["observation"]["predecessor"]["cause"], "predecessor-stop-grace",
+                "{held}"
+            );
+            let mut fleet = runner.fleet();
+            let progress = fleet["intents"][0]["obligations"]["standing"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["kind"] == "tmux-transfer")
+                .unwrap();
+            let ended_ms = progress["progress"]["job_ended_ms"].as_u64().unwrap();
+            wait_until("the proved stop job's grace expires", SETTLE, || {
+                now_ms() >= ended_ms + 1_000
+            });
+            let settled = runner.reconcile_one();
+            assert_eq!(settled["intent"]["outcome"], "failed", "{settled}");
+            assert_eq!(
+                settled["intent"]["observation"]["predecessor_stop"]["state"], "survived",
+                "{settled}"
+            );
+            assert!(live(predecessor.pid()));
+            assert_eq!(runner.fleet()["controller"]["generation"], 3);
+            continue;
+        }
+
+        if !sent {
+            let tools = dir.path().join("unsent-tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            std::os::unix::fs::symlink("kill", tools.join("kill")).unwrap();
+            runner.tools = Some(tools);
+            let held = runner.reconcile_one();
+            assert_eq!(held["intent"]["outcome"], "unconfirmed", "{held}");
+            assert_eq!(
+                remaining(&held["intent"]["observation"], "tmux-transfer")["stop"]["state"],
+                "uncertain",
+                "{held}",
+            );
+            assert!(live(predecessor.pid()));
+            assert!(live(successor.pid));
+        }
+
+        runner.tools = None;
+        let settled = runner.reconcile_one();
+        assert_eq!(settled["intent"]["outcome"], "confirmed", "{settled}");
+        assert!(!live(predecessor.pid()));
+        assert_eq!(runner.fleet()["controller"]["generation"], 4);
+        assert_eq!(runner.fleet()["controller"]["harness_pid"], successor.pid);
+        assert!(live(successor.pid));
+    }
 }
 
 /// A predecessor that outlives both signals leaves the successor waiting.
@@ -15937,4 +16215,62 @@ fn a_start_ended_before_its_line_ran_in_the_idle_shell_fails_and_leaves_the_shel
     assert_eq!(report["intent"]["observation"]["cause"], "pane-kept");
     assert_eq!(server.session_panes(), vec![shell.clone()]);
     assert_eq!(server.pane_pid(&shell), pid, "the shell is untouched");
+}
+
+#[test]
+fn an_ended_transfer_opening_settles_on_its_legacy_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let other = Server::start(other_dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let pane = server.open_stub(
+        "successor",
+        "stub-confirm",
+        runner.state_dir(),
+        runner.state_dir(),
+    );
+    server.await_composer(&pane);
+    let pid = server.pane_pid(&pane);
+    let keep = tmux(
+        &server.socket,
+        &["set-option", "-p", "-t", &pane, "remain-on-exit", "on"],
+    );
+    assert!(keep.status.success(), "{}", stderr(&keep));
+    let id = agent_runtime::process::Identity {
+        pid,
+        start: start_of(pid),
+    };
+    assert!(matches!(
+        agent_runtime::process::stop_identities(&[id], secs(3)).unwrap(),
+        agent_runtime::process::Stop::Stopped { .. },
+    ));
+    wait_until("tmux holds the dead opening", SETTLE, || {
+        tmux(
+            &server.socket,
+            &["display-message", "-p", "-t", &pane, "#{pane_dead}"],
+        )
+        .stdout
+            == b"1\n"
+    });
+    let mut fleet = runner.fleet();
+    let opening = opening_phase(&server, now_ms(), Some(&pane));
+    let intent = transfer_intent(Some(opening), None);
+    let id = intent["id"].as_str().unwrap();
+    plant_receipt(&runner, id, &pane, pid);
+    fleet["intents"] = json!([intent]);
+    runner.write_fleet(&fleet);
+    runner.server_socket = other.socket.clone();
+
+    let untouched = other.panes();
+    let settled = runner.reconcile_one();
+    assert_eq!(settled["intent"]["outcome"], "failed", "{settled}");
+    assert_eq!(settled["intent"]["observation"]["note"], "harness-exited");
+    assert!(!server.panes().contains(&pane));
+    assert_eq!(other.panes(), untouched);
+    assert!(live(predecessor.pid()));
+    assert_eq!(runner.fleet()["controller"]["generation"], 3);
 }

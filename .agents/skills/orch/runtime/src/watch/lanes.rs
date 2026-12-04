@@ -3937,6 +3937,7 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
                 Obligation::Process(_)
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }

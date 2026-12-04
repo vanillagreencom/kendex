@@ -1183,10 +1183,8 @@ pub enum Stop {
     /// read began, as one whose leader runs outside it and was never
     /// signalled.
     Timeout { pid: u32 },
-    /// A read the stop depends on failed at `pid`, so whether that process
-    /// runs is not known; nothing was signalled past that read. `signalled`
-    /// says whether any signal was sent before it: a stop that sent none left
-    /// every target as it found it.
+    /// A read or signal command failed. `signalled` is false only when
+    /// the stop can prove it sent no signal to any target.
     Unreadable {
         pid: u32,
         cause: String,
@@ -1223,11 +1221,14 @@ fn signal(pid: u32, name: &str) -> Result<bool> {
         false,
         KILL_TIMEOUT,
     )
-    .map_err(|failed| Error::Process {
-        operation: "kill",
-        pid,
-        cause: failed.cause(),
-    })?;
+    .map_err(|failed| failed.into_error(caller))?;
+    if output.status.code().is_none() {
+        return Err(Error::External {
+            program: caller.program,
+            operation: caller.operation,
+            cause: "signal subprocess exited without a status".to_owned(),
+        });
+    }
     Ok(output.status.success())
 }
 
@@ -1251,7 +1252,7 @@ pub fn stop_identities(targets: &[Identity], grace: Duration) -> Result<Stop> {
     if live.is_empty() {
         return Ok(Stop::AlreadyGone);
     }
-    let signaled = live.len() as u32;
+    let mut signaled = 0;
     for sig in ["TERM", "KILL"] {
         let mut remaining = Vec::new();
         for id in &live {
@@ -1260,20 +1261,32 @@ pub fn stop_identities(targets: &[Identity], grace: Duration) -> Result<Stop> {
                 Reading::Gone => continue,
                 Reading::Unreadable { cause } => return Ok(unreadable(id.pid, cause, sent)),
             }
-            let delivered = signal(id.pid, sig)?;
-            sent = true;
+            let delivered = match signal(id.pid, sig) {
+                Ok(delivered) => delivered,
+                Err(error) => {
+                    return Ok(Stop::Unreadable {
+                        pid: id.pid,
+                        cause: error.to_string(),
+                        signalled: sent || !matches!(error, Error::NotStarted { .. }),
+                    });
+                }
+            };
             if !delivered {
                 match still_runs(id) {
                     Reading::Live(_) => {
-                        return Err(Error::Process {
-                            operation: "signal",
+                        return Ok(Stop::Unreadable {
                             pid: id.pid,
                             cause: format!("SIG{sig} refused"),
+                            signalled: sent,
                         });
                     }
                     Reading::Gone => continue,
                     Reading::Unreadable { cause } => return Ok(unreadable(id.pid, cause, sent)),
                 }
+            }
+            sent = true;
+            if sig == "TERM" {
+                signaled += 1;
             }
             remaining.push(id.clone());
         }
@@ -1300,7 +1313,11 @@ pub fn stop_identities(targets: &[Identity], grace: Duration) -> Result<Stop> {
             std::thread::sleep(Duration::from_millis(50));
         }
         if remaining.is_empty() {
-            return Ok(Stop::Stopped { signaled });
+            return Ok(if sent {
+                Stop::Stopped { signaled }
+            } else {
+                Stop::AlreadyGone
+            });
         }
         live = remaining;
     }

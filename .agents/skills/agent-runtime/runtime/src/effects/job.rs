@@ -1224,7 +1224,7 @@ impl Operation<'_> {
     }
 
     pub(super) fn nothing_stands(&self) -> bool {
-        self.obligations.record().standing.is_empty()
+        !self.obligations.has_resources()
     }
 
     /// The companion job a start owes: its claimant's record read first,
@@ -1314,6 +1314,7 @@ impl Operation<'_> {
                 | Obligation::Pid { .. }
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt => continue,
@@ -1380,12 +1381,39 @@ impl Operation<'_> {
                 | Obligation::Pid { .. }
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt => {}
             }
         }
         Ok(())
+    }
+
+    /// The claimed job's sidecar still names the unit or process group
+    /// whose exit has to be proved before returning a surviving predecessor.
+    pub(crate) fn transfer_stop_job_end(&self, owner: &Owner) -> Reading<()> {
+        let Ok(pid) = u32::try_from(owner.pid) else {
+            return Reading::Unreadable {
+                cause: "stop-owner-unreadable",
+            };
+        };
+        let identity = Identity {
+            pid,
+            start: owner.start.clone(),
+        };
+        match process::still_runs(&identity) {
+            Reading::Live(_) => return Reading::Live(()),
+            Reading::Unreadable { cause } => return Reading::Unreadable { cause },
+            Reading::Gone => {}
+        }
+        let record = crate::record::job_record_path(&self.run.state_dir, &self.intent_id);
+        match read_handle(&record) {
+            read @ SidecarRead::Present(_) => live_handle(read),
+            _ => Reading::Unreadable {
+                cause: "stop-job-unreadable",
+            },
+        }
     }
 
     /// Whether the record says a job of this intent ended by its own read,
@@ -1429,6 +1457,7 @@ fn watch_job_of(job: &Obligation) -> WatchJob {
         | Obligation::Pid { .. }
         | Obligation::Pane { .. }
         | Obligation::PaneUnaddressed { .. }
+        | Obligation::TmuxTransfer { .. }
         | Obligation::Window { .. }
         | Obligation::HerdrTerminal { .. }
         | Obligation::Receipt => WatchJob {
