@@ -611,19 +611,7 @@ class WorkerNetwork:
         readable = process_poll(read_fd, timeout=network_remaining(deadline_ns))
         if not readable:
             raise network_refusal("release-timeout")
-        # The gate emits exactly one bounded atomic frame before waiting.
-        data = os.read(read_fd, STARTUP_REPLY_LIMIT + 1)
-        try:
-            if len(data) > STARTUP_REPLY_LIMIT or not data.endswith(b"\n"):
-                raise ValueError
-            proof = json.loads(data)
-        except ValueError:
-            raise network_refusal("view-unconfirmed") from None
-        if isinstance(proof, dict) and proof.get("protocol") == "worker-view-refusal-v1":
-            refusal = proof.get("refusal")
-            key = refusal.get("key") if isinstance(refusal, dict) else None
-            if isinstance(key, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", key):
-                raise Refusal(key, refusal.get("cause"))
+        proof = worker_view_frame(read_fd)
         expected = self.expected_proof(identities)
         if (proof != expected or any(proof[field] is not True for field in VIEW_VERDICTS)
                 or process_poll(child_fd, timeout=0)):
@@ -699,7 +687,7 @@ class WorkerNetwork:
         elif not fleet_qualification(network_json(self.qualification_path), ready["policy"], self.binding["image"]):
             raise network_refusal("fleet-qualification")
 
-    def start_worker(self, args, command, descriptors, parent_pid, deadline_ns):
+    def start_worker(self, args, command, descriptors, proof_object, parent_pid, deadline_ns):
         operation = "worker-descriptors"
         try:
             close_other_fds(set(descriptors.values()))
@@ -717,7 +705,8 @@ class WorkerNetwork:
             if os.getppid() != parent_pid:
                 raise network_refusal("launcher-exited")
             args.network_grant = {"binding": self.binding, "gate_program": self.gate,
-                                  "release_deadline_ns": deadline_ns, **descriptors}
+                                  "release_deadline_ns": deadline_ns, "proof_object": proof_object,
+                                  **descriptors}
             operation = None
             operate(args, [self.probe_program] if self.probe else command, True)
         except (OSError, Refusal) as error:
@@ -770,13 +759,14 @@ class WorkerNetwork:
             parent_pid = os.getpid()
             deadline_ns = time.monotonic_ns() + NETWORK_TIMEOUT * 1_000_000_000
             try:
+                proof_object = object_identity(os.fstat(proof_read))
                 child = os.fork()
             except OSError:
                 for fd in (proof_read, release_write, descriptors["proof_fd"], descriptors["release_fd"]):
                     os.close(fd)
                 raise
             if child == 0:
-                self.start_worker(args, command, descriptors, parent_pid, deadline_ns)
+                self.start_worker(args, command, descriptors, proof_object, parent_pid, deadline_ns)
             os.close(descriptors["proof_fd"])
             os.close(descriptors["release_fd"])
             stack.callback(os.close, proof_read)
@@ -805,6 +795,10 @@ class WorkerNetwork:
                 raise network_refusal("cleanup-watchdog")
             if child_fd not in ended:
                 raise network_refusal("transport-exited")
+            # The proof writer closes on successful workload exec. A final
+            # gate or exec refusal arrives here even after authorization.
+            if process_poll(proof_read, timeout=0) and worker_view_frame(proof_read, allow_eof=True) is not None:
+                raise network_refusal("view-unconfirmed")
             # WNOWAIT keeps the child identity reserved for finish_worker.
             result = os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
             return result.si_status if result.si_code == os.CLD_EXITED else 128 + result.si_status
@@ -854,6 +848,28 @@ class WorkerNetwork:
             if isinstance(startup, OSError):
                 raise Refusal("operation-failed", type(startup).__name__, cleanup=cause) from None
             raise network_refusal(cause)
+
+
+def worker_view_frame(read_fd, *, allow_eof=False):
+    # The producer writes one bounded atomic frame at each gate phase.
+    data = os.read(read_fd, STARTUP_REPLY_LIMIT + 1)
+    if not data and allow_eof:
+        return None
+    try:
+        if len(data) > STARTUP_REPLY_LIMIT or not data.endswith(b"\n"):
+            raise ValueError
+        frame = json.loads(data)
+    except ValueError:
+        raise network_refusal("view-unconfirmed") from None
+    if not isinstance(frame, dict):
+        raise network_refusal("view-unconfirmed")
+    if frame.get("protocol") == "worker-view-refusal-v1":
+        refusal = frame.get("refusal")
+        key = refusal.get("key") if isinstance(refusal, dict) else None
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", key):
+            raise network_refusal("view-unconfirmed")
+        raise Refusal(key, refusal.get("cause"))
+    return frame
 
 
 def immutable_directory(path, worker_uid, refusal):

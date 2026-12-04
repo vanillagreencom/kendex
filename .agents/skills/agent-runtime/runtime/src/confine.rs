@@ -188,6 +188,7 @@ pub struct WorkerNetwork {
     net_fd: i32,
     user_fd: i32,
     proof_fd: i32,
+    proof_object: WorkerObject,
     release_fd: i32,
     gate_program: PathBuf,
     release_deadline_ns: u64,
@@ -260,10 +261,15 @@ impl WorkerView<'_> {
         &self,
         _record: &Path,
         _argv: &[OsString],
-        _network: WorkerNetwork,
+        _network: &WorkerNetwork,
     ) -> Result<(Vec<OsString>, [std::fs::File; 2])> {
         Err(unavailable("worker-linux-required", None))
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl WorkerNetwork {
+    pub fn report_refusal(&self, _error: &Error) {}
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -353,6 +359,69 @@ mod worker_network {
         Ok(object(&entry))
     }
 
+    fn proof_writer(fd: i32, expected: WorkerObject) -> Result<File> {
+        let proof = duplicate(fd)?;
+        let fd = proof.as_raw_fd();
+        let actual = pipe(fd, libc::O_WRONLY)?;
+        if expected != actual {
+            return Err(refuse("proof-pipe"));
+        }
+        for stream in 0..=2 {
+            if path_object(fd_path(stream))? == actual {
+                return Err(refuse("proof-pipe"));
+            }
+        }
+        let flags = flags(fd).map_err(|_| refuse("proof-pipe"))?;
+        // SAFETY: proof owns the duplicate and F_SETFL takes scalar arguments.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(refuse("proof-pipe"));
+        }
+        Ok(proof)
+    }
+
+    fn report_refusal(fd: i32, expected: WorkerObject, error: &Error) {
+        let Ok(mut proof) = proof_writer(fd, expected) else {
+            return;
+        };
+        let mut cause = None;
+        if let Error::Refused { fields, .. } = error {
+            cause = fields
+                .iter()
+                .find(|(name, _)| *name == "cause")
+                .map(|(_, value)| value.clone())
+                .filter(|value| {
+                    value.len() <= 64
+                        && value
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_alphabetic)
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                });
+        }
+        if let Error::Io { source, .. } = error {
+            cause = source.raw_os_error().map(|errno| format!("errno-{errno}"));
+        }
+        let frame = serde_json::json!({
+            "protocol": "worker-view-refusal-v1",
+            "refusal": {"key": error.key(), "cause": cause}
+        });
+        if let Ok(mut line) = serde_json::to_vec(&frame)
+            && line.len() < libc::PIPE_BUF
+        {
+            line.push(b'\n');
+            let _ = proof.write_all(&line);
+        }
+    }
+
+    impl WorkerNetwork {
+        /// The provider reads this even when lead could not enter Bubblewrap.
+        pub fn report_refusal(&self, error: &Error) {
+            report_refusal(self.proof_fd, self.proof_object, error);
+        }
+    }
+
     fn stream(fd: i32, mode: i32) -> Result<WorkerObject> {
         let entry = fs::metadata(fd_path(fd)).map_err(|_| refuse("stream"))?;
         if entry.file_type().is_char_device() && entry.rdev() == libc::makedev(1, 3) {
@@ -400,7 +469,7 @@ mod worker_network {
             &self,
             record: &Path,
             argv: &[OsString],
-            network: WorkerNetwork,
+            network: &WorkerNetwork,
         ) -> Result<(Vec<OsString>, [File; 2])> {
             let mut args = self.command(record, &[])?;
             let WorkerNetwork {
@@ -408,6 +477,7 @@ mod worker_network {
                 net_fd,
                 user_fd,
                 proof_fd,
+                proof_object,
                 release_fd,
                 gate_program,
                 release_deadline_ns,
@@ -432,8 +502,8 @@ mod worker_network {
             {
                 return Err(refuse("worker-credentials"));
             }
-            let net = duplicate(net_fd)?;
-            let user = duplicate(user_fd)?;
+            let net = duplicate(*net_fd)?;
+            let user = duplicate(*user_fd)?;
             let netns = namespace_object(&net, libc::CLONE_NEWNET)?;
             let userns = namespace_object(&user, libc::CLONE_NEWUSER)?;
             if path_object("/proc/self/ns/net")? != netns
@@ -457,10 +527,10 @@ mod worker_network {
                 return Err(refuse("gate-program"));
             }
 
-            let proof = duplicate(proof_fd)?;
-            let release = duplicate(release_fd)?;
+            let proof = proof_writer(*proof_fd, *proof_object)?;
+            let release = duplicate(*release_fd)?;
             let gate = WorkerGate {
-                binding,
+                binding: binding.clone(),
                 netns,
                 userns,
                 outer_ns: namespaces()?,
@@ -469,13 +539,13 @@ mod worker_network {
                 streams: streams()?,
                 proof: WorkerPipe {
                     fd: proof.as_raw_fd(),
-                    object: pipe(proof.as_raw_fd(), libc::O_WRONLY)?,
+                    object: *proof_object,
                 },
                 release: WorkerPipe {
                     fd: release.as_raw_fd(),
                     object: pipe(release.as_raw_fd(), libc::O_RDONLY)?,
                 },
-                release_deadline_ns,
+                release_deadline_ns: *release_deadline_ns,
             };
             gate.check_pipes()?;
             let contract = serde_json::to_string(&gate).map_err(|_| refuse("gate-contract"))?;
@@ -489,7 +559,7 @@ mod worker_network {
             // The joined network replaces only the disconnected network option.
             args.retain(|word| word != "--unshare-net");
             args.extend([
-                gate_program.into_os_string(),
+                gate_program.as_os_str().to_owned(),
                 "process".into(),
                 "worker-gate".into(),
                 contract.into(),
@@ -818,18 +888,8 @@ mod worker_network {
                 return Err(refuse("release-timeout"));
             }
             worker_close_on_exec()?;
-            // SAFETY: checked_view established two distinct, open inherited
-            // fds in the single-threaded gate. File takes ownership of them.
-            let (mut proof, release) = unsafe {
-                (
-                    File::from_raw_fd(self.proof.fd),
-                    File::from_raw_fd(self.release.fd),
-                )
-            };
-            // SAFETY: proof is owned here and fcntl receives only scalars.
-            if unsafe { libc::fcntl(proof.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-                return Err(refuse("proof-pipe"));
-            }
+            let mut proof = proof_writer(self.proof.fd, self.proof.object)?;
+            let release = duplicate(self.release.fd)?;
             let mut record = serde_json::to_value(&self.binding).map_err(|_| refuse("proof"))?;
             record["protocol"] = "worker-view-proof-v1".into();
             record["netns"] = serde_json::to_value(self.netns).map_err(|_| refuse("proof"))?;
@@ -848,12 +908,13 @@ mod worker_network {
                 Duration::from_nanos(self.release_deadline_ns.saturating_sub(monotonic_ns()?)),
             )?;
             // The transport starts while the workload is held. Recheck the
-            // worker view before exec and drop both controls on every path.
+            // worker view after closing the copies. Exec closes the originals.
+            drop(proof);
+            drop(release);
             self.checked_view()
         }
 
-        /// Enter the workload only on the launcher's explicit release.
-        pub fn exec(self, argv: &[OsString]) -> Error {
+        fn exec_workload(&self, argv: &[OsString]) -> Error {
             let Some((program, args)) = argv.split_first() else {
                 return refuse("gate-command");
             };
@@ -866,17 +927,63 @@ mod worker_network {
                 crate::host::exec(program, args, false),
             )
         }
+
+        /// Enter the workload only on the launcher's explicit release.
+        pub fn exec(self, argv: &[OsString]) -> Error {
+            let error = self.exec_workload(argv);
+            report_refusal(self.proof.fd, self.proof.object, &error);
+            error
+        }
     }
 
     #[cfg(test)]
     mod tests {
-        use super::{RELEASE, descriptor_layout, inspect_tree, mount_layout, wait_release};
+        use super::{
+            RELEASE, descriptor_layout, inspect_tree, mount_layout, pipe, proof_writer,
+            report_refusal, wait_release,
+        };
         use crate::error::Error;
         use std::fs::{self, File};
-        use std::io::{self, Write};
+        use std::io::{self, Read, Write};
         use std::os::fd::{AsRawFd, OwnedFd};
         use std::os::unix::net::UnixListener;
         use std::time::Duration;
+
+        #[test]
+        fn a_refusal_carries_only_the_key_and_bounded_cause_on_its_pipe() {
+            for (cause, expected) in [
+                ("special-file", Some("special-file")),
+                ("private operating system detail", None),
+            ] {
+                let (mut read, write) = io::pipe().unwrap();
+                let fd = write.as_raw_fd();
+                let identity = pipe(fd, libc::O_WRONLY).unwrap();
+                report_refusal(
+                    fd,
+                    identity,
+                    &Error::refused("worker-network-unavailable", &[("cause", cause)]),
+                );
+                drop(write);
+                let mut text = String::new();
+                read.read_to_string(&mut text).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                    serde_json::json!({
+                        "protocol": "worker-view-refusal-v1",
+                        "refusal": {"key": "worker-network-unavailable", "cause": expected}
+                    }),
+                );
+            }
+        }
+
+        #[test]
+        fn a_replaced_or_non_write_proof_endpoint_is_refused() {
+            let (read, write) = io::pipe().unwrap();
+            let (_other_read, other_write) = io::pipe().unwrap();
+            let expected = pipe(write.as_raw_fd(), libc::O_WRONLY).unwrap();
+            assert!(proof_writer(other_write.as_raw_fd(), expected).is_err());
+            assert!(proof_writer(read.as_raw_fd(), expected).is_err());
+        }
 
         #[test]
         fn only_an_explicit_complete_release_unblocks_the_gate() {

@@ -276,6 +276,20 @@ class WorkerNetworkTests(unittest.TestCase):
                 launcher.gate_proof(read.fileno(), -1, {}, time.monotonic_ns() + 4_000_000_000)
             self.assertEqual(error.exception.key, "checkout-missing")
 
+    def test_final_gate_frame_distinguishes_a_refusal_from_successful_exec_eof(self):
+        for frame in (b"", b'{"protocol":"worker-view-refusal-v1","refusal":{"key":"io-failed","cause":"errno-2"}}\n'):
+            with self.subTest(frame=frame):
+                reader, writer = os.pipe()
+                with os.fdopen(reader, "rb") as read:
+                    with os.fdopen(writer, "wb") as write:
+                        write.write(frame)
+                    if not frame:
+                        self.assertIsNone(self.entry["worker_view_frame"](read.fileno(), allow_eof=True))
+                    else:
+                        with self.assertRaises(self.entry["Refusal"]) as error:
+                            self.entry["worker_view_frame"](read.fileno(), allow_eof=True)
+                        self.assertEqual((error.exception.key, error.exception.cause), ("io-failed", "errno-2"))
+
     def test_worker_handoff_reports_the_failing_operation_and_errno(self):
         launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
         launcher.binding = {"worker_uid": 11, "worker_gid": 12}
@@ -298,7 +312,7 @@ class WorkerNetworkTests(unittest.TestCase):
                 with mock.patch.dict(launcher.start_worker.__globals__, os=child_os,
                                      close_other_fds=mock.Mock(), kernel_call=kernel_call):
                     with self.assertRaises(SystemExit):
-                        launcher.start_worker(None, [], {"net_fd": 3, "proof_fd": 4}, 5, 6)
+                        launcher.start_worker(None, [], {"net_fd": 3, "proof_fd": 4}, {}, 5, 6)
                 fd, wire = child_os.write.call_args.args
                 self.assertEqual(fd, 4)
                 self.assertEqual(json.loads(wire), {
