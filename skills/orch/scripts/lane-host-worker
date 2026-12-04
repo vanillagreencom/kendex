@@ -50,10 +50,13 @@ TASK_START_REFUSALS = RUNTIME_REFUSALS | {"task-start-failed", "checkout-missing
 class Refusal(Exception):
     """A keyed refusal with no tool output or credential values."""
 
-    def __init__(self, key, cause=None, *, exit_code=None):
+    def __init__(self, key, cause=None, *, exit_code=None, cleanup=None):
         self.key = key
         self.cause = cause if isinstance(cause, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", cause) else None
+        self.exit_code = exit_code
         detail = f" cause={self.cause}" if self.cause else f" exit={exit_code}" if exit_code is not None else ""
+        if cleanup is not None:
+            detail += f" cleanup={cleanup}"
         super().__init__(key + detail)
 
     def reply(self):
@@ -158,6 +161,7 @@ def status_frame(pipe):
 
 
 NETWORK_ROOT = Path("/run/kendex-worker-network")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 NETWORK_TIMEOUT = 30
 NETWORK_RELEASE = b"worker-network-release-v1\n"
 FLEET_VERDICTS = ("systemd_independent", "forbidden_paths", "encrypted_dns", "github_tls", "model_tls")
@@ -290,7 +294,8 @@ def system_tool(program, *args, timeout=4):
 
 
 def unit_status(unit, deadline_ns=None):
-    properties = ("Id", "ActiveState", "SubState", "InvocationID", "MainPID", "ControlGroup", "Restart", "Type")
+    properties = ("Id", "ActiveState", "SubState", "InvocationID", "MainPID", "ControlPID",
+                  "ControlGroup", "Job", "Restart", "Type")
     raw = startup_tool(deadline_ns, "/usr/bin/systemctl", "--system", "--no-pager",
                        "--property=" + ",".join(properties), "show", "--", unit)
     try:
@@ -301,6 +306,35 @@ def unit_status(unit, deadline_ns=None):
             or entries["Restart"] != "no" or entries["Type"] not in ("simple", "exec")):
         raise network_refusal("unit-contract")
     return entries
+
+
+def idle_unit(unit, plan):
+    status = unit_status(unit)
+    # systemd v255 systemctl-show prints an empty Job when the unit has
+    # no installed job. A failed service can retain processes in its cgroup.
+    if (status["ActiveState"] not in ("inactive", "failed") or status["MainPID"] != "0"
+            or status["ControlPID"] != "0" or status["Job"] or metadata(plan) is not None):
+        raise network_refusal("unit-busy")
+    group = status["ControlGroup"]
+    if group:
+        relative = Path(group.lstrip("/"))
+        if group == "/" or group != f"/{relative}" or ".." in relative.parts:
+            raise network_refusal("unit-cgroup")
+        directory = CGROUP_ROOT / relative
+        try:
+            events = (directory / "cgroup.events").read_text(encoding="ascii")
+        except FileNotFoundError:
+            if metadata(directory) is not None:
+                raise network_refusal("unit-cgroup") from None
+        else:
+            # cgroup v2's populated field covers the entire subtree.
+            fields = [line.split() for line in events.splitlines()]
+            populated = [field for field in fields if field[:1] == ["populated"]]
+            if populated == [["populated", "1"]]:
+                raise network_refusal("unit-busy")
+            if populated != [["populated", "0"]]:
+                raise network_refusal("unit-cgroup")
+    return status
 
 
 def read_fleet_ready(raw, unit, invocation, supervisor, probe):
@@ -666,21 +700,33 @@ class WorkerNetwork:
             raise network_refusal("fleet-qualification")
 
     def start_worker(self, args, command, descriptors, parent_pid, deadline_ns):
+        operation = "worker-descriptors"
         try:
             close_other_fds(set(descriptors.values()))
+            operation = "worker-setns"
             kernel_call("setns", descriptors["net_fd"], NET_NS)
             uid, gid = self.binding["worker_uid"], self.binding["worker_gid"]
+            operation = "worker-setgroups"
             os.setgroups([])
+            operation = "worker-setresgid"
             os.setresgid(gid, gid, gid)
+            operation = "worker-setresuid"
             os.setresuid(uid, uid, uid)
+            operation = "worker-parent-death"
             kernel_call("prctl", 1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
             if os.getppid() != parent_pid:
                 raise network_refusal("launcher-exited")
             args.network_grant = {"binding": self.binding, "gate_program": self.gate,
                                   "release_deadline_ns": deadline_ns, **descriptors}
+            operation = None
             operate(args, [self.probe_program] if self.probe else command, True)
         except (OSError, Refusal) as error:
-            refusal = error if isinstance(error, Refusal) else Refusal("operation-failed", type(error).__name__)
+            if isinstance(error, Refusal):
+                refusal = error
+            elif operation is not None:
+                refusal = network_refusal(f"{operation}-errno-{error.errno}")
+            else:
+                refusal = Refusal("operation-failed", type(error).__name__)
             try:
                 frame = {"protocol": "worker-view-refusal-v1", "refusal": refusal.reply()}
                 os.write(descriptors["proof_fd"], json.dumps(frame).encode("ascii") + b"\n")
@@ -704,9 +750,7 @@ class WorkerNetwork:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise network_refusal("unit-busy") from None
-            previous = unit_status(self.unit)
-            if previous["ActiveState"] != "inactive" or self.plan.exists():
-                raise network_refusal("unit-busy")
+            previous = idle_unit(self.unit, self.plan)
             generation = Path(tempfile.mkdtemp(dir=self.state, prefix="assignment-"))
             generation.chmod(0o755)
             paths = [generation / "user", generation / "net"]
@@ -781,7 +825,7 @@ class WorkerNetwork:
         for fd in (watch_read, armed_write, owner):
             os.close(fd)
         wake_watchdog = os.fdopen(watch_write, "wb", buffering=0)
-        cleanup.callback(self.finish_watchdog, wake_watchdog, watchdog, paths)
+        cleanup.push(lambda _kind, error, _trace: self.finish_watchdog(wake_watchdog, watchdog, paths, error))
         with os.fdopen(armed_read, "rb", buffering=0) as armed:
             watchdog_fd = os.pidfd_open(watchdog)
             stack.callback(os.close, watchdog_fd)
@@ -796,7 +840,7 @@ class WorkerNetwork:
         os.kill(child, signal.SIGKILL)
         os.waitpid(child, 0)
 
-    def finish_watchdog(self, wake_watchdog, watchdog, paths):
+    def finish_watchdog(self, wake_watchdog, watchdog, paths, startup):
         wake_watchdog.close()
         _, status = os.waitpid(watchdog, 0)
         failures = os.waitstatus_to_exitcode(status)
@@ -805,6 +849,10 @@ class WorkerNetwork:
         if failures:
             cause = ("", "namespace-revoke-unconfirmed", "unit-stop-unconfirmed",
                      "route-revoke-unconfirmed")[failures]
+            if isinstance(startup, Refusal):
+                raise Refusal(startup.key, startup.cause, exit_code=startup.exit_code, cleanup=cause) from None
+            if isinstance(startup, OSError):
+                raise Refusal("operation-failed", type(startup).__name__, cleanup=cause) from None
             raise network_refusal(cause)
 
 
