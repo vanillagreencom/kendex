@@ -4822,22 +4822,29 @@ fi
         return [str(self.runtime_binary()), "op", "--fleet", "--state-dir", str(self.root),
                 "--effect-exit", "--request-json", json.dumps(request)]
 
-    def test_a_guard_refusal_keeps_the_disk_and_can_give_way_to_a_keep_close(self):
+    def guarded_preservation_host(self, last, *, earlier=0, report=None):
         self.env = {key: value for key, value in self.env.items() if not key.startswith("COMMIT_GUARDS_")}
         path, _ = self.preservation_host()
         clone = Path(self.row["clone"])
         with (path / "kendex.settings.toml").open("a") as settings:
             settings.write('COMMIT_GUARDS_CHECKS = "byte-ceiling"\nCOMMIT_GUARDS_BYTE_CEILING_KB = "1"\n')
-        for number in range(30):
+        for number in range(earlier):
             (path / f"large-{number:02}.bin").write_bytes(b"\0" * 2048)
-        last = Path(*[f"z-{number}-{'x' * 107}" for number in range(6)], "oversized.bin")
         (path / last).parent.mkdir(parents=True)
         (path / last).write_bytes(b"\0" * 2048)
         self.git(path, "add", "--", "kendex.settings.toml", str(last), *sorted(p.name for p in path.glob("large-*.bin")))
         self.git(path, "commit", "-qm", "add oversized artifacts")
+        guard = shlex.quote(str(PACKAGE.parent / "commit-guards/scripts/pre-push"))
+        hook = (f'#!/bin/sh\nexec {guard} "$@"\n' if report is None else
+                f'#!/bin/bash\nset -o pipefail\n{guard} "$@" 2>&1 | tee {shlex.quote(str(report))} >&2\n')
+        self.executable(clone / ".git/hooks/pre-push", hook)
+        return path
+
+    def test_a_guard_refusal_keeps_the_disk_and_can_give_way_to_a_keep_close(self):
+        last = Path(*[f"z-{number}-{'x' * 107}" for number in range(6)], "oversized.bin")
+        path = self.guarded_preservation_host(last, earlier=30)
+        clone = Path(self.row["clone"])
         head = self.git(path, "rev-parse", "HEAD")
-        guard = PACKAGE.parent / "commit-guards/scripts/pre-push"
-        self.executable(clone / ".git/hooks/pre-push", f'#!/bin/sh\nexec {shlex.quote(str(guard))} "$@"\n')
 
         # Commit-guards' final file error comes after more rows than
         # fit the provider refusal. Git invokes the installed hook on push.
@@ -4880,6 +4887,26 @@ fi
         self.assertEqual((clone / ".git/lane-host-item").read_text(), "TEST-1\n")
         self.assertEqual(self.git(self.source, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1"), b"")
 
+    def test_a_guard_error_wider_than_the_refusal_keeps_both_ends(self):
+        last = Path(*[f"z-{number:02}-{'é' * 55}" for number in range(20)], "oversized.bin")
+        report = self.root / "pre-push-output"
+        path = self.guarded_preservation_host(last, report=report)
+        fleet, env = self.preservation_fleet(path, self.script)
+        held = subprocess.run(self.preservation_op(), cwd=self.root, env=env,
+                              capture_output=True, timeout=60)
+        self.assertEqual(held.returncode, 75, (held.stdout, held.stderr))
+        guard_error = f"byte-ceiling: oversized={last}:2048:2:1".encode()
+        self.assertGreater(len(guard_error), 2048)
+        self.assertIn(guard_error, report.read_bytes())
+        cause = json.loads(fleet.read_text())["intents"][0]["observation"]["cause"]
+        self.assertLessEqual(len(cause.encode()), 2048)
+        head, elision, tail = cause.partition(" … ")
+        self.assertTrue(elision, cause)
+        self.assertIn("byte-ceiling: oversized=z-00-", head)
+        self.assertIn("/oversized.bin:2048:2:1", tail)
+        self.assertNotIn("�", head + tail)
+        self.assertTrue(path.is_dir())
+
     def test_an_interrupted_preservation_retry_cannot_give_way_to_a_keep_close(self):
         path, head = self.preservation_host()
         clone = Path(self.row["clone"])
@@ -4907,11 +4934,17 @@ if [ "${{SSH_TEST_INTERRUPT_PRESERVE:-}}" = yes ] && [ "$1" = close ]; then
   printf '%s\\n' "$status" > {shlex.quote(str(finished))}
   exit "$status"
 fi
+if [ "${{SSH_TEST_NO_PRESERVE:-}}" = yes ] && [ "$1" = capabilities ]; then
+  {script} "$@" | sed 's/[[:space:]]preserve-branch=verb$//'
+  exit
+fi
 exec {script} "$@"
 ''')
         fleet, env = self.preservation_fleet(path, provider, viewer=False)
         held = subprocess.run(self.preservation_op(), cwd=self.root, env=env, capture_output=True, timeout=60)
         self.assertEqual(held.returncode, 75, (held.stdout, held.stderr))
+        held_intent = json.loads(fleet.read_text())["intents"][0]
+        self.assertNotIn("owner", held_intent)
 
         descriptor = os.open(release, os.O_RDWR | os.O_NONBLOCK)
         retry = subprocess.Popen(self.preservation_op(), cwd=self.root,
@@ -4923,11 +4956,24 @@ exec {script} "$@"
                 self.assertIsNone(retry.poll(), "the full retry exited before invoking pre-push")
                 self.assertLess(monotonic(), deadline, "the pre-push hook did not acknowledge entry")
                 time.sleep(0.01)
+            outdated = self.preservation_op()
+            outdated[-1] = json.dumps(dict(op="record-outcome", intent_id=held_intent["id"],
+                                           outcome="unconfirmed", observation=dict(reconcile="close")))
+            stale = subprocess.run(outdated, cwd=self.root, env=env, capture_output=True, timeout=20)
+            self.assertEqual(stale.returncode, 1, (stale.stdout, stale.stderr))
+            self.assertEqual(json.loads(stale.stdout)["refusal"]["key"], "intent-open")
             retry.kill()
             retry.wait(timeout=10)
             reconciled = subprocess.run([str(self.runtime_binary()), "reconcile", "--fleet", "--state-dir", str(self.root)],
                                         cwd=self.root, env=env, capture_output=True, timeout=20)
             self.assertEqual(reconciled.returncode, 0, (reconciled.stdout, reconciled.stderr))
+            refused = subprocess.run(self.preservation_op(), cwd=self.root,
+                                     env={**env, "SSH_TEST_NO_PRESERVE": "yes"},
+                                     capture_output=True, timeout=20)
+            self.assertEqual(refused.returncode, 75, (refused.stdout, refused.stderr))
+            failures = json.loads(fleet.read_text())["intents"][0]["observation"]["close_failures"]
+            self.assertIn("host-preserve-branch-unsupported", failures["preserve"]["cause"])
+            self.assertEqual(failures["provider-close"]["host_close"], "unanswered")
             kept = subprocess.run(self.preservation_op(no_landing=dict(reason="restart-recovery", source="overseer")),
                                   cwd=self.root, env=env, capture_output=True, timeout=20)
             self.assertFalse(finished.exists(), "the provider exited before the keep was judged")

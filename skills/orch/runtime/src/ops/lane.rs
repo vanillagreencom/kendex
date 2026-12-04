@@ -3459,15 +3459,21 @@ pub(super) fn record_close_outcome(
         && intent.owner.is_some()
         && CloseKind::of(members.close.as_ref()) == CloseKind::Full
         && lane_at(path, doc, index)?.provider_hosted()
-        && crate::effects::preservation_held(&intent.target, r.observation.as_ref())?
     {
+        let preserve_held =
+            crate::effects::preservation_held(&intent.target, r.observation.as_ref())?;
         let reconciled = r
             .observation
             .as_ref()
             .is_some_and(|o| o["reconcile"] == "close");
         // A reconcile that read the released intent has no owner to compare
-        // in the journal. It must not restore the receipt after a new claim.
-        if reconciled && r.while_owner.is_none() {
+        // in the journal. A new claim owns both the retired refusal and the
+        // dispatch receipt now standing in its place.
+        if reconciled
+            && r.while_owner.is_none()
+            && (preserve_held
+                || crate::effects::provider_close_pending(intent.observation.as_ref())?)
+        {
             return Err(agent_runtime::Error::IntentOpen {
                 intent: intent.id.clone(),
                 op: intent.op.word(),
@@ -3475,7 +3481,8 @@ pub(super) fn record_close_outcome(
             }
             .into());
         }
-        if r.while_owner.is_some()
+        if preserve_held
+            && r.while_owner.is_some()
             && !reconciled
             && r.members.get(crate::effects::FRESH_PRESERVE_REFUSAL) == Some(&Value::Bool(true))
             && LaneObligationRecord::of(path, intent)?.is_none_or(|owed| owed.mail_power.is_none())

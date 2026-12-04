@@ -715,7 +715,7 @@ def preserve_branch(row, path, item):
 
 
 def preserve_guard_tail(report, budget):
-    """Keep complete hook diagnostics from the end of worktree's push output."""
+    """Keep the latest hook diagnostics from the end of worktree's push output."""
     if not re.search(rb"^worktree-push-hook-rejected: ", report, re.M):
         return None
     git_prefix = b"  git: "
@@ -734,6 +734,16 @@ def preserve_guard_tail(report, budget):
                 continue
             if bool(diagnostic(line)) != actionable:
                 continue
+            encoded = line.encode("utf-8")
+            if actionable and not selected and len(encoded) > budget:
+                elision = " … "
+                room = budget - len(elision.encode("utf-8"))
+                if room < 2:
+                    return ""
+                head = room // 2
+                tail = room - head
+                line = (encoded[:head].decode("utf-8", errors="ignore") + elision
+                        + encoded[-tail:].decode("utf-8", errors="ignore"))
             size = len(line.encode("utf-8")) + (len(" | ") if selected else 0)
             if size <= budget:
                 selected.append((index, line))
