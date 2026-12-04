@@ -240,11 +240,12 @@ enum Verb {
     },
     /// Judge, render or publish the owner progress report.
     Report {
-        /// `render` prints the report body. Its Numbers are the issues
-        /// created, verified (entered a completed status) and cancelled
-        /// (entered a canceled or duplicate status) across every Linear team
-        /// in the window, each `unread` when its read fails; no merged
-        /// count, since Completed lists the merges GitHub reads.
+        /// `render` previews the report's Numbers and provider headroom.
+        /// It counts issues opened, marked done and cancelled across every
+        /// Linear team in the window and names the cause of each failed read.
+        ///
+        /// `write` saves the supplied Markdown summary with those sections.
+        /// Outside quiet hours it delivers the file with a one-sentence caption.
         ///
         /// `quiet` answers `{"quiet": bool}`: whether the owner's quiet
         /// hours cover `--at`. The Jarvis watch holds its controller
@@ -1869,9 +1870,8 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             });
             let fleet = state.unwrap_or_else(|| record::fleet_path(&settings.state_dir));
             let ctx = watch::report::Context::new(fleet, &settings, repo, Default::default());
-            // The credential is selected where GitHub is first read: before a
-            // render, and before a due's landed-item count, never before the
-            // due answers that read nothing.
+            // Only landed-item cadence reads GitHub, so select a credential
+            // when that count is due.
             let selected = |ctx: &watch::report::Context| -> Result<()> {
                 if credential_selected {
                     Ok(())
@@ -1893,15 +1893,11 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     };
                     serde_json::json!({ "line": line })
                 }
-                "render" => {
-                    selected(&ctx)?;
-                    serde_json::json!({"body": watch::report::render(&ctx, now)?})
-                }
+                "render" => serde_json::json!({"body": watch::report::render(&ctx, now)?}),
                 "write" => {
                     let summary = summary_file.ok_or_else(|| {
                         agent_runtime::Error::refused("report-summary", &[("cause", "missing")])
                     })?;
-                    selected(&ctx)?;
                     watch::report::write(&ctx, now, &summary, succession)?
                 }
                 _ => unreachable!("clap checks the report action"),

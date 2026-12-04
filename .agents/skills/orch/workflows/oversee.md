@@ -324,7 +324,7 @@ Stop when the queue is empty or the user stops the fleet. An empty queue under a
 1. Run [verify.md](verify.md) once, keeping the watch's box lines.
    - A stop with due boxes open needs `ORCH_VERIFY_SCHEDULE` to name a scheduled reader that survives the stop and depends on neither this overseer nor its watch.
    - Name that schedule and its remaining boxes in the stop report and in the handoff.
-   - Where the setting is unset, or the reader is not confirmed to survive, list each open box under Waiting on you as `verification unscheduled`, never as handed off.
+   - Where the setting is unset or the reader is not confirmed to survive, name each open box and say its verification is unscheduled in the report's stop status.
 2. Stop the watch, then end the follow, as [watch-delivery.md](../references/watch-delivery.md) states, so no pass reports this overseer dead and no successor resumes a stopped fleet. On a hosted fleet, stop only when `orch-runtime host list` lists no row but `available`, or name each such host.
 3. Print the merge cycles.
 
@@ -332,9 +332,7 @@ Stop when the queue is empty or the user stops the fleet. An empty queue under a
    .agents/skills/orch/scripts/orch-runtime --state-dir [OVERSEE_STATE_DIR] cycle rollup
    ```
 
-4. Report from the body `orch-runtime report render --state [OVERSEE_STATE] --repo [ITEMS_REPO]` prints, with one `--repo` per watched repository, in the sections [communication-modes.md § Status report](../references/communication-modes.md#status-report) orders.
-   - The rendered body is the report's read of the fleet; no report prints a state file.
-   - Also write each status report given in chat that `report write` did not save, this one included, to the `result.path` of `orch-runtime state progress-report-path`.
+4. Prepare and deliver the stop report under [Status report](../references/communication-modes.md#status-report). Use [Save a report](../references/communication-modes.md#save-a-report) for a chat-only stop. Put only current owner decisions and actions under Waiting on you.
 5. Reapply the [takeover path check](oversee-takeover.md#1-read-the-mailbox-and-handoff).
    - Rewrite the handoff's State and Workarounds sections under [communication-modes.md § Handoff](../references/communication-modes.md#handoff).
    - Before the rewrite, lift each `standing[]` row whose end has come ([communication-modes.md § Recording](../references/communication-modes.md#recording)).
@@ -360,7 +358,7 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
    - Claude Code uses its task list, or the measured id and status fallback, and its wait or result tools.
    - Codex, Pi and Copilot track the children they launched; Pi waits through `get_subagent_result`.
    - Where the handoff cannot wait, name every unfinished child and its known output path in the handoff's State, or say that its state and path are unknown.
-2. Write the progress report under the [report-due event](../references/oversee-events.md#report-due), whatever `ORCH_REPORT` says: `orch-runtime report write --state [OVERSEE_STATE] --repo [ITEMS_REPO] --summary-file [SUMMARY_FILE] --succession`.
+2. Prepare and deliver the Markdown report under [Status report](../references/communication-modes.md#status-report), whatever `ORCH_REPORT` says. Pass `--succession` to `report write`.
    - Do not repeat a refused write during this handover.
      - Tell the user the handover has no report, give the cause from its first stderr line, put that line in the handoff, and go on.
 3. Complete § 5 steps 5 and 6, including the snapshot write.
