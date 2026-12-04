@@ -115,10 +115,16 @@ At the standard tier, read the result of a completed small-tier round:
 
    **Linear only**:
 
-   For a hosted mirror with an approved launch checklist, only the fleet controller performs the Linear steps below. It requires its own [hosted acceptance](dev-start.md#hosted-approved-no-change) for this item, round and commit and the summary comment confirmed in that reply. The controller uses its local checkout's `tmp/` for the approval and evidence files. The hosted lane waits for the tracker outcome or refusal and ends there.
+   For a hosted mirror with an approved launch checklist, the fleet controller completes the item from its own [hosted acceptance](dev-start.md#hosted-approved-no-change). Number the boxes the comparison meets against the approved checklist. Run `orch-runtime op --item [ISSUE_ID] --request [FILE]` on the controller with this request:
+
+   ```json
+   {"op":"accept-result","round_id":"[DEV_ROUND_ID]","outcome":"no-change","end":{"hosted_no_change":{"mode":"complete","commit":"[CONFIRMED_HEAD]","evidence":{"1":"[COMPARISON FINDING]"}}}}
+   ```
+
+   Use `"evidence": {}` for an item with no boxes. The runtime requires its recorded confirmation for the exact item, round and HEAD and ties the evidence to the recorded summary comment before it calls Linear. Read the tracker outcome from `.result.report.tracker`. The hosted lane ends after the controller replies with that outcome or the refusal. Use the steps below for conventional completion.
 
    1. Read the item's Done-when boxes under [start.md § Approved Triage checklist](start.md#approved-triage-checklist), or with the ordinary `linear.sh issues get [ISSUE_ID]` when it has no approval.
-   2. Write `no-change-evidence-[ISSUE_ID].md` in that `tmp/` directory or, for a conventional close, the worktree's `tmp/`. Add one `N: [TEXT]` line per box the comparison meets. Name the Completion Summary comment and its finding in `[TEXT]`.
+   2. Write `no-change-evidence-[ISSUE_ID].md` in the worktree's `tmp/`. Add one `N: [TEXT]` line per box the comparison meets. Name the Completion Summary comment and its finding in `[TEXT]`.
    3. Complete the item:
 
       ```bash

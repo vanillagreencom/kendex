@@ -426,11 +426,25 @@ pub struct HostedNoChangeProof {
     pub summary: String,
 }
 
-pub(super) fn hosted_no_change_proof(
-    path: &Path,
-    doc: &record::Document,
-    id: &Identity,
-) -> Result<HostedNoChangeProof> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedRoundRead {
+    pub issue: String,
+    pub round_id: String,
+    pub commit: String,
+    pub start: u64,
+}
+
+impl HostedNoChangeProof {
+    pub(super) fn matches_delegation(&self, delegation: &HostedRoundRead) -> bool {
+        self.issue == delegation.issue
+            && self.round_id == delegation.round_id
+            && self.commit == delegation.commit
+            && self.start == delegation.start
+    }
+}
+
+fn hosted_no_change_stage(path: &Path, doc: &record::Document, id: &Identity) -> Result<Stage> {
     identity(id)?;
     if doc.get("dev_round_id").and_then(Value::as_str) != Some(&id.round_id)
         || doc.get("worktree").and_then(Value::as_str).map(Path::new) != Some(&id.worktree)
@@ -440,10 +454,9 @@ pub(super) fn hosted_no_change_proof(
     let state = ItemState::view(path, doc)?;
     let mut rows = state
         .stages
-        .iter()
+        .into_iter()
         .filter(|stage| stage.round_id.as_deref() == Some(&id.round_id));
-    let stage = rows
-        .next()
+    rows.next()
         .filter(|stage| {
             matches!(stage.kind, StageKind::Dev | StageKind::Implement)
                 && stage.superseded != Some(true)
@@ -457,7 +470,43 @@ pub(super) fn hosted_no_change_proof(
                 )
         })
         .filter(|_| rows.next().is_none())
-        .ok_or_else(|| refuse("hosted-no-change-stage-mismatch", &id.round_id))?;
+        .ok_or_else(|| refuse("hosted-no-change-stage-mismatch", &id.round_id))
+}
+
+pub(super) fn hosted_open_round(
+    path: &Path,
+    doc: &record::Document,
+    id: &Identity,
+) -> Result<HostedRoundRead> {
+    let stage = hosted_no_change_stage(path, doc, id)?;
+    if stage.end.is_some()
+        || stage.delegated_at.is_some()
+        || stage.kind != StageKind::Dev
+        || doc
+            .get("dev_delegated_at")
+            .and_then(Value::as_u64)
+            .is_some_and(|time| time >= stage.start)
+    {
+        return Err(refuse(
+            "hosted-no-change-delegation-already-started",
+            &id.round_id,
+        ));
+    }
+    let commit = no_change_checkout(&id.worktree, &id.issue, doc, None)?;
+    Ok(HostedRoundRead {
+        issue: id.issue.clone(),
+        round_id: id.round_id.clone(),
+        commit,
+        start: stage.start,
+    })
+}
+
+pub(super) fn hosted_no_change_proof(
+    path: &Path,
+    doc: &record::Document,
+    id: &Identity,
+) -> Result<HostedNoChangeProof> {
+    let stage = hosted_no_change_stage(path, doc, id)?;
     let file = bare_path(id);
     let receipt: Value = serde_json::from_str(&text(&file, "hosted-no-change-receipt-unread")?)
         .map_err(|error| refuse("hosted-no-change-receipt-invalid", error))?;
@@ -480,7 +529,7 @@ pub(super) fn hosted_no_change_proof(
     if branch != text("branch") {
         return Err(refuse("hosted-no-change-branch-mismatch", branch));
     }
-    no_change_checkout(&id.worktree, &id.issue, doc, &commit)?;
+    no_change_checkout(&id.worktree, &id.issue, doc, Some(&commit))?;
     Ok(HostedNoChangeProof {
         issue: id.issue.clone(),
         round_id: id.round_id.clone(),
@@ -1542,7 +1591,7 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
     let doc = crate::validate::load(&path)?
         .map(|snapshot| snapshot.doc)
         .unwrap_or_default();
-    no_change_checkout(worktree, issue, &doc, commit)?;
+    no_change_checkout(worktree, issue, &doc, Some(commit))?;
     let item = no_change_item(settings, issue, github.then_some(worktree))?;
     let approved = if linear {
         super::boxes::approved_checklist(settings, issue)
@@ -1631,9 +1680,10 @@ fn no_change_checkout(
     worktree: &Path,
     issue: &str,
     doc: &record::Document,
-    commit: &str,
-) -> Result<()> {
+    commit: Option<&str>,
+) -> Result<String> {
     let head = git(worktree, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let commit = commit.unwrap_or(&head);
     let delegated = doc
         .get("pre_delegate_sha")
         .and_then(Value::as_str)
@@ -1656,7 +1706,7 @@ fn no_change_checkout(
             status.lines().next().unwrap_or_default(),
         ));
     }
-    Ok(())
+    Ok(head)
 }
 
 pub(super) fn no_change_item(

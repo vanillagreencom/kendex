@@ -1695,22 +1695,27 @@ pub fn put(
 
 /// The hosted stage owner's observation or conditional close. The caller
 /// supplies only the receipt it inspected. A lost response can be retried.
+pub(crate) enum NoChangeRound<'a> {
+    ReadOpen,
+    Inspect,
+    Close(&'a crate::ops::artifact::HostedNoChangeProof),
+}
+
 pub(crate) fn no_change_round(
     host: &str,
     repo: &str,
     item: &str,
     worktree: &str,
     round: &str,
-    expected: Option<&crate::ops::artifact::HostedNoChangeProof>,
+    request: NoChangeRound<'_>,
 ) -> crate::error::Result<crate::ops::accept::HostedNoChangeReport> {
     use crate::ops::accept::HostedApplied;
     use crate::protocol::{PROTOCOL, Reply};
-    let action = if expected.is_some() {
-        "close"
-    } else {
-        "inspect"
+    let (action, bytes) = match request {
+        NoChangeRound::ReadOpen => ("read-open", None),
+        NoChangeRound::Inspect => ("inspect", None),
+        NoChangeRound::Close(proof) => ("close", Some(serde_json::to_vec(proof)?)),
     };
-    let bytes = expected.map(serde_json::to_vec).transpose()?;
     let args = [
         "no-change-round",
         action,
@@ -1734,13 +1739,20 @@ pub(crate) fn no_change_round(
             refusal(key, &failure.to_string())
         },
     )?;
+    if out.status.code().is_none_or(|code| code >= 128) {
+        return Err(refusal("hosted-no-change-unconfirmed", &status_cause(&out)).into());
+    }
     if !out.status.success() {
-        let key = if out.status.code().is_none_or(|code| code >= 128) {
-            "hosted-no-change-unconfirmed"
-        } else {
-            "hosted-no-change-provider-refused"
+        let cause = match serde_json::from_slice::<Reply<HostedApplied>>(&out.stdout) {
+            Ok(Reply {
+                protocol,
+                ok: false,
+                result: None,
+                refusal: Some(remote),
+            }) if protocol == PROTOCOL => format!("{} {}", remote.key, remote.text),
+            _ => status_cause(&out),
         };
-        return Err(refusal(key, &status_cause(&out)).into());
+        return Err(refusal("hosted-no-change-provider-refused", &cause).into());
     }
     let reply: Reply<HostedApplied> = serde_json::from_slice(&out.stdout)
         .map_err(|error| refusal("hosted-no-change-unconfirmed", &error.to_string()))?;
