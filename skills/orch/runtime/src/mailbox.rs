@@ -69,7 +69,7 @@ pub(crate) fn publication_wait(mail_interval: Duration) -> Duration {
     mail_interval.saturating_add(PUBLICATION_WAIT)
 }
 
-// Same polling interval as lane-mail wait. A peek leaves the cursor alone.
+// Same polling interval as lane-mail wait.
 const PUBLICATION_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -239,6 +239,7 @@ fn publication_reply(
     request: &PublicationRequest,
     id: &str,
     inbox: &Peeked,
+    events: &BoxEvents,
 ) -> OrchResult<Option<SharedPublicationEvidence>> {
     if inbox
         .unread
@@ -247,10 +248,12 @@ fn publication_reply(
     {
         return Err(publication_unread("lane has an unread halt directive"));
     }
-    let Some((_, answer)) = inbox
+    let Some(answer) = inbox
         .unread
         .iter()
-        .find(|(_, envelope)| envelope.kind() == "answer" && envelope.re.as_deref() == Some(id))
+        .map(|(_, envelope)| envelope)
+        .chain(&events.envelopes)
+        .find(|envelope| envelope.kind() == "answer" && envelope.re.as_deref() == Some(id))
     else {
         return Ok(None);
     };
@@ -1336,7 +1339,7 @@ impl Mailbox {
     /// so a retry cannot read earlier tips from a previous attempt.
     #[allow(
         clippy::disallowed_methods,
-        reason = "the publication evidence wait owns its one injected deadline and bounded peeks"
+        reason = "the publication evidence wait owns its one injected deadline and bounded mailbox reads"
     )]
     pub(crate) fn request_shared_publication(
         &self,
@@ -1373,6 +1376,17 @@ impl Mailbox {
                     "timed out waiting for publication evidence",
                 ));
             }
+            // A lane inbox read can advance the cursor before the publisher
+            // polls. Read the retained answer first, then check for unread halts.
+            let events = self
+                .clone()
+                .bounded(self.bound.min(remaining))
+                .box_events_on(item, worktree, 0, None)
+                .map_err(publication_unread)?;
+            let remaining = deadline.saturating_duration_since(clock.now());
+            if remaining.is_zero() {
+                continue;
+            }
             let inbox = self
                 .clone()
                 .bounded(self.bound.min(remaining))
@@ -1381,7 +1395,7 @@ impl Mailbox {
             if clock.now() >= deadline {
                 continue;
             }
-            if let Some(evidence) = publication_reply(request, id, &inbox)? {
+            if let Some(evidence) = publication_reply(request, id, &inbox, &events)? {
                 return Ok(evidence);
             }
             clock.sleep(
@@ -1963,6 +1977,13 @@ mod tests {
 root=${0%/*}
 case "$1" in
   ask) printf 'id=ask-1\n';;
+  events)
+    if [ -e "$root/wait-for-cadence" ] && [ ! -e "$root/reply-ready" ]; then
+      printf 'count=0 first=\n'
+    else
+      cat "$root/events"
+    fi
+    ;;
   inbox)
     if [ -e "$root/cursor-moved" ]; then
       printf 'count=2 first=halt\n'
@@ -1998,6 +2019,13 @@ esac
         .unwrap();
         std::fs::write(dir.path().join("directive"), format!("{directive}\n")).unwrap();
         std::fs::write(dir.path().join("answer"), answer.to_string()).unwrap();
+        let mut answer_event = answer_row.clone();
+        answer_event["line"] = 1.into();
+        std::fs::write(
+            dir.path().join("events"),
+            format!("count=1 first=answer\n{answer_event}\n"),
+        )
+        .unwrap();
 
         let mail = Mailbox::new(script);
         let request = PublicationRequest::new(
@@ -2046,5 +2074,120 @@ esac
         );
         assert_eq!(clock.now() - clock.start, Duration::from_secs(180));
         assert!(!dir.path().join("cursor-moved").exists());
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the real lane-mail needs a fixture checkout and an early-answer wrapper"
+    )]
+    fn publication_wait_finds_an_answer_already_read_by_the_lane() {
+        use std::sync::Mutex;
+        use std::time::{Instant, SystemTime};
+
+        struct EarlyAnswerClock {
+            start: Instant,
+            expired: Mutex<bool>,
+        }
+
+        impl Clock for EarlyAnswerClock {
+            fn now(&self) -> Instant {
+                if *self.expired.lock().unwrap() {
+                    self.start + PUBLICATION_WAIT
+                } else {
+                    self.start
+                }
+            }
+
+            fn wall(&self) -> SystemTime {
+                unreachable!("the publisher wait uses monotonic time")
+            }
+
+            fn sleep(&self, _: Duration) {
+                *self.expired.lock().unwrap() = true;
+            }
+        }
+
+        let request = || {
+            PublicationRequest::new(
+                "KEN-1",
+                "owner/repo",
+                "refs/heads/ken-1",
+                &"a".repeat(40),
+                PublicationTransport::Branch,
+            )
+        };
+        for reader in ["wait", "inbox"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let git = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(git.status.success(), "{}", host::stderr_text(&git));
+
+            let cli = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../mailbox/scripts/lane-mail")
+                .canonicalize()
+                .unwrap();
+            std::fs::write(
+                root.join("real-lane-mail"),
+                cli.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            std::fs::write(root.join("reader"), reader).unwrap();
+            let answer = PublicationAnswer {
+                binding: request(),
+                unreadable: None,
+                evidence: Some(SharedPublicationEvidence::default()),
+            };
+            let answer_file = publication_file(&root, &answer).unwrap();
+            std::fs::write(
+                root.join("answer-path"),
+                answer_file.path().as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            let script = root.join("lane-mail");
+            crate::write_executable(
+                &script,
+                r#"#!/bin/sh
+set -eu
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE ORCH_STATE_DIR
+root=${0%/*}
+mail=$(cat "$root/real-lane-mail")
+if [ "$1" != ask ]; then exec "$mail" "$@"; fi
+receipt=$("$mail" "$@")
+answer_path=$(cat "$root/answer-path")
+"$mail" send --item KEN-1 --root "$root" --re "${receipt#id=}" --file "$answer_path" >&2
+reader=$(cat "$root/reader")
+case $reader in
+  wait) "$mail" wait --item KEN-1 --id "${receipt#id=}" --timeout 1 >&2 ;;
+  inbox) "$mail" inbox --item KEN-1 >&2 ;;
+  *) exit 2 ;;
+esac
+printf '%s\n' "$receipt"
+"#,
+            );
+            let mail = Mailbox::new(script);
+            let clock = EarlyAnswerClock {
+                start: agent_runtime::clock::SystemClock.now(),
+                expired: Mutex::new(false),
+            };
+            let evidence = mail
+                .request_shared_publication(&root, &request(), Duration::ZERO, &clock)
+                .unwrap_or_else(|error| panic!("{reader}: {error}"));
+            assert!(
+                evidence.scope.is_empty()
+                    && evidence.paths.is_none()
+                    && evidence.holders.is_empty(),
+                "{reader}: {evidence:?}"
+            );
+            assert!(mail.inbox_peek("KEN-1", &root).unwrap().unread.is_empty());
+        }
     }
 }
