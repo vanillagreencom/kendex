@@ -23,6 +23,8 @@ Write the body to `[WORKTREE_PATH]/tmp/pr-body-[ISSUE_ID]-[TIMESTAMP].md` (`git-
 ## Callers
 - `[GH_SEARCH_CODE_QUERY]` — [RESULTS]
 
+[Consumer notice where required below.]
+
 ## Completed Issues
 - Closes [ISSUE_REF] - [TITLE]
   - Closes [SUB_ISSUE_REF] - [SUB_TITLE]
@@ -50,6 +52,7 @@ Write the body to `[WORKTREE_PATH]/tmp/pr-body-[ISSUE_ID]-[TIMESTAMP].md` (`git-
 - On an existing pull request, keep its recorded merge decision through body updates. Use the pending text only before any attempt is recorded.
 - Omit the other empty sections.
 - If the repository's release policy requires a caller search for a change in the diff, include `## Callers` with the `gh search code` queries and their results. Search the organization's code by old names and by the changed values and fields for output or format changes. Record queries that return no matches and name any unread repositories. Kendex's `changelog.d/README.md` § Release standard provides its rule for changes to outputs, file formats, scripts, checks and fields that other repositories read.
+- For a kendex PR that requires this search, identify each consumer project found and every unread repository by `OWNER/REPO` in `## Callers`. Include the consumer notice there with what changed, what it breaks and the one action the consumer takes. Check the notice and both sets of recipients on every body update.
 - Under `## Done-when evidence`, write one `N: text` line for each branch-provable Done-when box. `N` is the box's number in section order from 1. The text is its proving artifact at the head.
 - Keep the `## Done-when evidence` section current on every body update. The runtime's close reads it where the lane cannot complete the item.
 - For an approved mirror, resolve [start.md § Approved Triage checklist](../workflows/start.md#approved-triage-checklist) and number the evidence against that approval. Place one `Approved Triage checklist: [JSON]` line outside the evidence section, with the compact object `{uuid, ask, answer, digest: .verification.digest}` from the approval file. Keep the line through every body update. Before arming, confirm the exact current binding and the proof for the approved branch boxes. A new approval requires new proof mapping.
@@ -78,6 +81,7 @@ Read when [submit-pr.md § 2](../workflows/submit-pr.md#2-push-and-submit) step 
 Submit-pr arms as soon as the pull request exists, on every pass through its § 2, for a pull request that will take the queue. The arm reads the merge route of [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 1, and arms nothing where that route takes the pull request past the queue.
 
 - Arm only through `github.sh pr-merge --auto`. A raw `gh pr merge --auto` is never the arm.
+- **Skip if** the PR requires a consumer notice under § PR body. [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) sends it before the merge or queue call.
 - **Skip if** `.agents/skills/orch/scripts/orch-env ORCH_MERGE_AUTONOMY auto` prints anything but `auto`.
 - **Skip if** workflow state `pr_order` reads `open-first` or `push-first`. The internal review of the pull request [start-worktree.md](../workflows/start-worktree.md) § 2.1 opened has not returned. The pass after [review-pr.md](../workflows/review-pr.md) § 9 arms it.
 
