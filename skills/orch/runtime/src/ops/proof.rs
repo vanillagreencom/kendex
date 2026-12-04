@@ -113,6 +113,22 @@ pub struct ReadProof {
 pub struct RestackSkip {
     pub head: String,
     pub validated_head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<ConflictSkip>,
+}
+
+impl RestackSkip {
+    pub(crate) fn serves(&self, need: Need) -> bool {
+        need == Need::Restack || (need == Need::Submit && self.conflict.is_some())
+    }
+}
+
+/// The candidate publication proved this exact base and bound a real run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictSkip {
+    pub base: String,
+    pub run_dir: String,
 }
 
 pub struct RestackEvidence<'a> {
@@ -263,7 +279,7 @@ fn excused(s: &Stage, runs: &[&Stage]) -> bool {
 
 /// A failed or unfinished local command, including a scoped CI run,
 /// provides contrary evidence for the tree.
-fn unpassed_at(tree: &str, s: &Stage, excused_rounds: &[&Stage]) -> bool {
+pub(super) fn unpassed_at(tree: &str, s: &Stage, excused_rounds: &[&Stage]) -> bool {
     s.kind == StageKind::Validate
         && s.proof
             .as_ref()
@@ -324,6 +340,18 @@ fn own_pass(stage: &Stage, declaration: &Declaration, excused_rounds: &[&Stage])
                 && p.reused.is_none()
                 && (!p.scoped || (p.mode == ValidateMode::Docs && p.docs_only))
                 && p.finding_prefix == declaration.finding_prefix
+        })
+}
+
+/// A conflict worker can run the range command when CI cannot admit the
+/// pinned snapshot. This pass covers that branch only from its verified base.
+pub(super) fn pinned_conflict_range(stage: &Stage, declaration: &Declaration, base: &str) -> bool {
+    own_pass(stage, declaration, &[])
+        && stage.proof.as_ref().is_some_and(|proof| {
+            proof.mode == ValidateMode::Range
+                && proof.base == base
+                && proof.class_base.as_deref() == Some(base)
+                && declaration.range_cmd.as_deref() == Some(proof.cmd.as_str())
         })
 }
 
@@ -420,22 +448,72 @@ pub(super) fn read_with_bound_run(
     ) {
         return (answer(Verdict::Complete, rows, None), None);
     }
-    if r.need == Need::Restack
-        && let Some(head) = r.head.as_deref()
+    if let Some(head) = r.head.as_deref()
         && let Some(RestackEvidence {
             skip,
             previous_base,
             matches_tree,
-        }) = restacks.iter().rev().find(|r| r.skip.head == head)
-        && !stages
+        }) = restacks
             .iter()
-            .any(|s| unpassed_at(&r.tree, s, &reader.excused))
+            .rev()
+            .find(|evidence| evidence.skip.head == head && evidence.skip.serves(r.need))
+        && skip
+            .conflict
+            .as_ref()
+            .is_none_or(|conflict| r.base.as_ref() == Some(&conflict.base))
+        && (skip.conflict.is_some()
+            || !stages
+                .iter()
+                .any(|s| unpassed_at(&r.tree, s, &reader.excused)))
     {
+        if let Some(conflict) = &skip.conflict
+            && declaration.ci_declared
+            && let Some(row) = reader.pending_matching(|stage| {
+                stage.run_dir.as_ref() == Some(&conflict.run_dir)
+                    && stage
+                        .proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.scoped && proof.head == skip.validated_head)
+            })
+            && !voided(stages, &r.tree, &row, &reader.excused)
+            && matches_tree(&row.tree)
+        {
+            return (
+                answer(Verdict::Pending, vec![row], Some(skip.clone())),
+                None,
+            );
+        }
+        if let Some(conflict) = &skip.conflict
+            && let Some(base) = previous_base()
+            && let Some(row) = stages
+                .iter()
+                .enumerate()
+                .find(|(_, stage)| {
+                    stage.run_dir.as_ref() == Some(&conflict.run_dir)
+                        && pinned_conflict_range(stage, declaration, &base)
+                })
+                .and_then(row_of)
+            && row.head == skip.validated_head
+            && !row.tree.is_empty()
+            && !voided(stages, &row.tree, &row, &reader.excused)
+            && !voided(stages, &r.tree, &row, &reader.excused)
+            && matches_tree(&row.tree)
+        {
+            return (
+                answer(Verdict::Complete, vec![row], Some(skip.clone())),
+                None,
+            );
+        }
         let mut trees = Vec::new();
         for row in reader.rows().filter(|row| {
             row.head == skip.validated_head
+                && skip
+                    .conflict
+                    .as_ref()
+                    .is_none_or(|conflict| row.run_dir == conflict.run_dir)
                 && !row.tree.is_empty()
                 && !voided(stages, &row.tree, row, &reader.excused)
+                && (skip.conflict.is_none() || !voided(stages, &r.tree, row, &reader.excused))
         }) {
             if !trees.contains(&row.tree) {
                 trees.push(row.tree);
@@ -583,6 +661,10 @@ impl Reader<'_> {
     /// A `ci` row at `tree` closed `pass`, CI pending on the published
     /// head, not voided by a later local row that did not pass.
     fn pending(&self, tree: &str) -> Option<ProofRow> {
+        self.pending_matching(|s| s.proof.as_ref().is_some_and(|p| p.tree == tree))
+    }
+
+    fn pending_matching(&self, matches: impl Fn(&Stage) -> bool) -> Option<ProofRow> {
         self.stages
             .iter()
             .enumerate()
@@ -593,12 +675,13 @@ impl Reader<'_> {
                     && self
                         .round
                         .is_none_or(|round| s.round_id.as_deref() == Some(round))
-                    && s.proof.as_ref().is_some_and(|p| {
-                        p.mode == ValidateMode::Ci && p.tree == tree && !tree.is_empty()
-                    })
+                    && s.proof
+                        .as_ref()
+                        .is_some_and(|p| p.mode == ValidateMode::Ci && !p.tree.is_empty())
+                    && matches(s)
             })
             .filter_map(row_of)
-            .filter(|row| !voided(self.stages, tree, row, &self.excused))
+            .filter(|row| !voided(self.stages, &row.tree, row, &self.excused))
             .max_by_key(|row| (row.start, row.index))
     }
 }
@@ -650,7 +733,7 @@ pub fn restack(
         validated_head: run.get("head"),
         validated_tree: run.get("tree"),
     };
-    match compare_restack(worktree, &validated, env)? {
+    match compare_restack(worktree, &validated, env, false)? {
         RestackComparison::Equivalent(paths) => {
             let (condition, paths) = if paths.is_empty() {
                 ("no-conflict", "none".to_owned())
@@ -690,8 +773,23 @@ pub(crate) fn matches_restack(
     worktree: &std::path::Path,
     trees: &RestackTrees<'_>,
 ) -> crate::error::Result<bool> {
+    matches_restack_tree(worktree, trees, false)
+}
+
+pub(crate) fn matches_clean_restack(
+    worktree: &std::path::Path,
+    trees: &RestackTrees<'_>,
+) -> crate::error::Result<bool> {
+    matches_restack_tree(worktree, trees, true)
+}
+
+fn matches_restack_tree(
+    worktree: &std::path::Path,
+    trees: &RestackTrees<'_>,
+    clean_only: bool,
+) -> crate::error::Result<bool> {
     let env = agent_runtime::journal::Env::system()?;
-    match compare_restack(worktree, trees, &env)? {
+    match compare_restack(worktree, trees, &env, clean_only)? {
         RestackComparison::Equivalent(_) => Ok(true),
         RestackComparison::Different {
             cause,
@@ -716,6 +814,7 @@ fn compare_restack(
     worktree: &std::path::Path,
     trees: &RestackTrees<'_>,
     env: &agent_runtime::journal::Env,
+    clean_only: bool,
 ) -> crate::error::Result<RestackComparison> {
     use crate::validate::files;
     use agent_runtime::host::{self, Place};
@@ -850,6 +949,11 @@ fn compare_restack(
         Ok(out) => out,
         Err(diagnostic) => return Ok(unreadable("merge-failed", None, diagnostic)),
     };
+    // The conflict worker's verdict covers an earlier resolution. A new
+    // conflict cannot inherit it through the clean-restack exception.
+    if clean_only && !merged.status.success() {
+        return Ok(different("merge-conflict", None));
+    }
     let (tree, conflicts) = match merge_output(&merged.stdout) {
         Ok(out) => out,
         Err((cause, path)) => return Ok(different(cause, path.as_deref())),
@@ -1401,6 +1505,7 @@ mod tests {
                 skip: RestackSkip {
                     head: head.into(),
                     validated_head: validated_head.into(),
+                    conflict: None,
                 },
                 previous_base,
                 matches_tree: &|_| true,

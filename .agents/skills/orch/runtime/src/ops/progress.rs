@@ -240,6 +240,8 @@ struct RestackSkip {
     condition: SkipCondition,
     validated_head: String,
     paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict: Option<super::proof::ConflictSkip>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +254,27 @@ enum SkipCondition {
 fn restack_skip(value: &Value) -> std::result::Result<(), String> {
     let skip: RestackSkip = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
     some_commit(&json!(skip.head))?;
-    some_commit(&json!(skip.validated_head))
+    some_commit(&json!(skip.validated_head))?;
+    if let Some(conflict) = skip.conflict {
+        some_commit(&json!(conflict.base))?;
+        if skip.condition != SkipCondition::NoConflict
+            || !skip.paths.is_empty()
+            || skip.head == skip.validated_head
+            || conflict.run_dir.is_empty()
+        {
+            return Err("invalid conflict reuse".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn set_restack_skip(path: &Path, doc: &mut Document, entry: Value) -> Result<usize> {
+    let skips = array_at(path, doc, "/restack_skips")?;
+    let before = skips.len();
+    skips.retain(|skip| skip.get("head") != entry.get("head"));
+    let replaced = before - skips.len();
+    skips.push(entry);
+    Ok(replaced)
 }
 
 /// The record of the one rerun a head gets.
@@ -317,11 +339,7 @@ pub(crate) fn record_pr_progress(
                     &[("file", &file.display().to_string()), ("cause", &cause)],
                 )
             })?;
-            let skips = array_at(path, doc, "/restack_skips")?;
-            let before = skips.len();
-            skips.retain(|skip| skip.get("head") != entry.get("head"));
-            let replaced = before - skips.len();
-            skips.push(entry.clone());
+            let replaced = set_restack_skip(path, doc, entry.clone())?;
             Ok(json!({"pointer": "/restack_skips", "value": entry, "replaced": replaced}))
         }
         RecordPrProgress::MergeAsked {} => {
