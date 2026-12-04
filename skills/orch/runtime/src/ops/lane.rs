@@ -742,7 +742,8 @@ pub struct LaneLaunched {
 
 /// A first launch the admission joined to a running lane before its review
 /// (`joined holder=<item>`): no record, no intent and no slot of its own;
-/// `lane` is the holder's record as the join wrote it.
+/// `lane` is the holder's record at the time of the reply. A settled retry
+/// returns the current record without writing it or delivering the brief again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaneJoined {
     pub item: String,
