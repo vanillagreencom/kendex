@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import os
+import runpy
 import shlex
 import shutil
 from pathlib import Path
@@ -2923,9 +2924,26 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home, origin)
         relay, control, channel = self.slack_fixture()
+        tracker = runpy.run_path(str(REPO / "skills/mailbox/tests/lib/owner-tracker.py"))["TRACKER"]
+        tracker_state = self.root / "tracker"
+        tracker_state.mkdir()
+        adapter = self.executable("fixture-linear", "#!" + sys.executable + "\n" + tracker)
+        self.env.update(OVERSEE_WATCH_TRACKER=str(adapter), FIXTURE=str(tracker_state),
+                        LINEAR_OWNER_ASK_TEAM="BRAD", LINEAR_OWNER_ASK_PROJECT="Owner asks",
+                        ORCH_OWNER_EMAIL="owner@example.test")
 
         def present(ask):
             return self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask)
+
+        def project():
+            result = self.command([LANE_MAIL, "owner-answers", "--item", "overseer"], origin)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], "owner-answers: read=read", result.stderr)
+
+        def origin_asks():
+            result = self.command([LANE_MAIL, "events", "--item", "overseer"], origin)
+            result.check_returncode()
+            return {row["id"]: row for row in map(json.loads, result.stdout.splitlines()) if row["kind"] == "ask"}
 
         original = self.mail(origin, "ask", "Choose the first setting?", "--to", "owner",
                              "--options", "yes,no", "--reserved")
@@ -2936,19 +2954,31 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         initial, = control("state")["messages"][channel]
         status = json.loads((self.home / "tmp/slack/status.json").read_text())
         self.assertIn(receipt["presentation"]["presenter"], status["unknown"])
-        (origin / "kendex.settings.toml").write_text('[env]\nLINEAR_OWNER_ASK_TEAM="fixture"\n')
+        project()
+        original_issue = origin_asks()[original]["projection"]["binding"]["issue_id"]
         replacement_text = "Choose the revised setting?"
         successor = self.mail(origin, "ask", replacement_text, "--to", "owner",
                               "--options", "yes,no", "--reserved", "--replaces", original)
+        home_mail = self.box(self.home, "to-overseer")
         result, receipt = present(successor)
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
+        claimed = origin_asks()[successor].get("presentation")
+        self.assertIsNotNone(claimed, "replacement must be claimed while its predecessor is open")
+        self.assertFalse(any(row["kind"] == "resolution" for row in self.box(origin, "to-lane")))
+        self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
         relay("listen", "--once")
         self.assertEqual(control("state")["messages"][channel], [initial])
 
-        self.project_owner_ask(origin, successor)
-        self.command([LANE_MAIL, "replace", "--item", "overseer", "--id", successor], origin).check_returncode()
+        project()
+        projected = origin_asks()
+        self.assertNotEqual(projected[successor]["projection"]["binding"]["issue_id"], original_issue)
+        predecessor = projected[original]["projection"]["binding"]
+        self.assertEqual((predecessor["issue_id"], predecessor["completed"]), (original_issue, True))
+        close, = [row for row in self.box(origin, "to-lane") if row["kind"] == "resolution"]
+        self.assertEqual((close["re"], close["replaced_by"]), (original, successor))
         result, receipt = present(successor)
         self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        self.assertEqual(receipt["presentation"]["presenter"], claimed["presenter"])
         control("fault", {"method": "chat.getPermalink", "error": "service_unavailable"})
         relay("listen", "--once", expected=1)
         successor_post, = [message for message in control("state")["messages"][channel] if replacement_text in message["text"]]
