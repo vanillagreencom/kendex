@@ -3633,7 +3633,7 @@ fn settle_ended_successor(
         let token = operation
             .standing_pane(pane)
             .map_err(|_| Error::refused("pane-not-standing", &[]))?;
-        let _ = operation.close_window(token)?;
+        let _ = operation.close_pane(token)?;
     }
     runner_gone_before_retirement(operation, opened, runner, "successor-exited", cause)
 }

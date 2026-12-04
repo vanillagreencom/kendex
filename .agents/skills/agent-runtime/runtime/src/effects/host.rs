@@ -1583,7 +1583,7 @@ impl Operation<'_> {
 
     /// Close the standing pane alone by exact id, as `close_window` closes
     /// its window.
-    pub(super) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
+    pub(crate) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
         let close = host::kill_pane(pane.key());
