@@ -390,9 +390,9 @@ pub fn apply(path: &Path, request: &Request, env: &Env, locking: Locking) -> Res
 
 /// [`apply`] with the host facts a fleet transition judges live processes
 /// against: the lane cap, the claim store and the identity reads. The reads
-/// happen between the snapshot and the write, and the write check refuses a
-/// record another writer moved meanwhile, so the count and the row it admits
-/// commit together or not at all.
+/// happen between the snapshot and the write, and the write check requires
+/// the record the transition judged, so the count and the row it admits
+/// commit together.
 pub fn apply_on(
     path: &Path,
     request: &Request,
@@ -443,15 +443,25 @@ fn apply_request(
     transition_item: impl Fn(&mut Document) -> Result<Report>,
 ) -> Result<Applied> {
     let kind = target_kind(path, request)?;
-    let transition = || -> Result<Applied> {
-        let report = journal::commit(path, locking, between, |doc| match kind {
+    let transition = || -> Result<Result<Applied>> {
+        let joined = std::cell::Cell::new(false);
+        let applied = journal::commit(path, locking, between, |doc| match kind {
             Kind::Item => transition_item(doc),
             Kind::Fleet => {
                 state::queue_read(path, doc)?;
-                fleet_transition(path, doc, request, env, host)
+                let report = fleet_transition(path, doc, request, env, host)?;
+                joined.set(matches!(report, Report::Joined(_)));
+                Ok(report)
             }
-        })?;
-        Ok(Applied { kind, report })
+        })
+        .map(|report| Applied { kind, report });
+        // A join already sent its directive. Keep even a store refusal
+        // terminal for that attempt, so a reread cannot send it again.
+        if joined.get() {
+            Ok(applied)
+        } else {
+            applied.map(Ok)
+        }
     };
     let rejudge = match request {
         // The journal's progress and outcome receipts can yield to a new
@@ -459,8 +469,9 @@ fn apply_request(
         Request::RecordProgress(r) => r.while_owner.is_some(),
         Request::RecordLaneProgress(r) => r.while_owner.is_some(),
         Request::RecordOutcome(r) => r.while_owner.is_some(),
-        // A launch can send its join directive before the fleet store.
-        Request::LaunchLane(_) => false,
+        // A hosted launch admits its intent before the job starts provider
+        // setup. A fleet write here can rejudge admission alone.
+        Request::LaunchLane(r) => r.hosted(),
         // Settlements belong to an earlier owed send. The sender also reads
         // the lane's delivery route before it records a new send as owed.
         Request::RecordDirectiveSend(_) => false,
@@ -515,9 +526,9 @@ fn apply_request(
     };
     let commit = || {
         if rejudge {
-            record::reread(transition, Error::key)
+            record::reread(transition, Error::key)?
         } else {
-            transition()
+            transition()?
         }
     };
     if matches!(request, Request::LaunchLane(_) | Request::AdmitPaths(_)) {
@@ -1703,6 +1714,146 @@ mod tests {
         let stored = fleet(&path);
         assert_eq!(stored.lanes[0].reservation, Some(reservation));
         assert!(stored.intents.is_empty());
+    }
+
+    #[test]
+    fn a_hosted_launch_judges_the_fleet_record_again_when_it_moves() {
+        use agent_runtime::reading::Reading;
+        use records::Record;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Writer {
+            Ledger,
+            DisjointLaunch,
+            OwnLane,
+            OverlappingLane,
+        }
+
+        const ITEM: &str = "KEN-4468";
+        const OTHER: &str = "KEN-4469";
+        const REPO: &str = "owner/repo";
+        const CLAIM: &str = "src/candidate.rs";
+        for writer in [
+            Writer::Ledger,
+            Writer::DisjointLaunch,
+            Writer::OwnLane,
+            Writer::OverlappingLane,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            let settings = crate::settings::load(
+                &agent_runtime::settings::Roots {
+                    project: dir.path().to_path_buf(),
+                    common: dir.path().to_path_buf(),
+                },
+                &[],
+                &crate::settings::Flags {
+                    state_dir: Some(dir.path().to_path_buf()),
+                    private_env: false,
+                },
+            )
+            .unwrap();
+            let hosted = |item: &str, claim: &str| {
+                let brief = dir.path().join(format!("{item}.md"));
+                fs::write(&brief, format!("- Location: `{claim}`\n")).unwrap();
+                Request::LaunchLane(Box::new(LaunchLane {
+                    host: Some("/opt/provider".into()),
+                    repo: Some(REPO.into()),
+                    account: Some("/accounts/claude".into()),
+                    effort: Some("high".into()),
+                    brief_file: Some(brief),
+                    mail_root: dir.path().display().to_string(),
+                    ..launch_fields(item)
+                }))
+            };
+            // A parallel launch's admission takes the same launch lock. Its
+            // hosted job can confirm its lane while this admission holds it.
+            let parallel = matches!(writer, Writer::DisjointLaunch)
+                .then(|| intend(&path, &hosted(OTHER, "src/other.rs")));
+            let moved = std::cell::Cell::new(false);
+            let host = Host {
+                still_runs: &|id| match id.pid {
+                    89 => Reading::Live(id.clone()),
+                    _ => Reading::Gone,
+                },
+                ..host()
+            };
+            let result = apply_interleaved(
+                &path,
+                &hosted(ITEM, CLAIM),
+                &env(),
+                LOCK,
+                Some(&host),
+                &|| {
+                    if moved.replace(true) {
+                        return;
+                    }
+                    let record = match writer {
+                        Writer::Ledger => Record::RecordOverseerLedger(
+                            ledger::RecordOverseerLedger::BacklogAudit { backlog: 17 },
+                        ),
+                        Writer::DisjointLaunch => {
+                            run(
+                                &path,
+                                &outcome(parallel.as_deref().unwrap(), Outcome::Confirmed),
+                            )
+                            .unwrap();
+                            return;
+                        }
+                        Writer::OwnLane | Writer::OverlappingLane => {
+                            let item = if matches!(writer, Writer::OwnLane) {
+                                ITEM
+                            } else {
+                                OTHER
+                            };
+                            Record::RecordSurfaceLane(lane::RecordSurfaceLane::Create {
+                                lane: serde_json::json!({
+                                    "item": item, "repo": REPO, "surface": "channel",
+                                    "status": "running", "touched": [CLAIM],
+                                    "launch": {"pid": 89, "start": "ticks:89"},
+                                }),
+                            })
+                        }
+                    };
+                    records::apply_record(&path, &record, &settings, &env(), LOCK).unwrap();
+                },
+            );
+            assert!(moved.get(), "{writer:?}: {result:?}");
+            let stored = fleet(&path);
+            match writer {
+                Writer::Ledger | Writer::DisjointLaunch => {
+                    let id = intent_id(&result.unwrap());
+                    assert!(
+                        stored
+                            .intents
+                            .iter()
+                            .any(|i| i.id == id && i.target == ITEM && i.open())
+                    );
+                    if let Some(parallel) = parallel {
+                        assert!(
+                            stored
+                                .intents
+                                .iter()
+                                .any(|i| i.id == parallel && i.outcome == Outcome::Confirmed)
+                        );
+                    } else {
+                        assert_eq!(object(&path)["last_backlog_audit"]["backlog"], 17);
+                    }
+                }
+                Writer::OwnLane | Writer::OverlappingLane => {
+                    let error = result.unwrap_err();
+                    match writer {
+                        Writer::OwnLane => assert!(
+                            matches!(error, Error::LaneLive { item, status: LaneStatus::Running } if item == ITEM)
+                        ),
+                        _ => assert!(
+                            matches!(error, Error::LaunchOverlap { item, file, holder } if item == ITEM && file == CLAIM && holder == OTHER)
+                        ),
+                    }
+                    assert!(stored.intents.is_empty());
+                }
+            }
+        }
     }
 
     #[test]
