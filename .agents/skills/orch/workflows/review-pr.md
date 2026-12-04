@@ -770,7 +770,8 @@ Omit empty sections.
    - With `TRACKER=linear`, also set `in_pr_bundle: true`. Only this section marks `[ISSUE_ID]` an in-PR bundle root and works the children the audit files under it.
 5. Apply [skill-rules.md § Coordination](../references/skill-rules.md#coordination).
    - For Linear on a static SSH lane, run `audit-issues --issues [FILE_PATH]` through §§ 1 and 4 of `project-management/workflows/audit-issues.md` using the original lane worktree and head. Send the validated issue-mode result and its input through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) with that head.
-   - The controller verifies both artifacts against the lane, head and filing inputs. Preserve that evidence, then run `audit-issues --analyzed [FILE]` from the controller checkout using the saved result. Carry its created issue IDs and dispositions back to the caller.
+   - The controller verifies both artifacts against the lane, head and filing inputs. Preserve both originals and save a local replay copy of the validated result. Set the copy's `parent_issue` from the verified input, using `null` when the input omits it. `audit-issues.md` § 1.1 reads this field from the replay file, and § 7.2 uses it for `make_child` rows with `hierarchy.parent: null`.
+   - Run `audit-issues --analyzed [REPLAY_FILE]` from the controller checkout. Carry its created issue IDs and dispositions back to the caller.
    - Other routes run `⤵ .agents/skills/project-management/workflows/audit-issues.md --issues [FILE_PATH] § 1-9 → § 8 step 6`.
 6. Record each created issue:
 
