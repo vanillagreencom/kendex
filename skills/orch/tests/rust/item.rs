@@ -5147,11 +5147,17 @@ printf '%s\n' "$reply"
         let provider = scripts().join("lane-host-ssh");
         let fleet =
             orch_runtime::state::item_path(&controller.state, orch_runtime::state::FLEET_KEY);
+        let launch_intent = |id: &str| {
+            json!({
+                "id": id, "op": "launch-session", "target": KEY,
+                "created_at": "2026-12-04T00:00:00Z", "outcome": "confirmed"
+            })
+        };
         let mut state = json!({"lanes": [{
             "item": KEY, "tracker": "linear", "status": "running", "repo": "o/r",
             "host": provider, "mail_root": hosted.wt, "mail_root_confirmed": true,
             "launch_attempt": "attempt-1"
-        }]});
+        }], "intents": [launch_intent("attempt-1")]});
         fs::write(&fleet, state.to_string()).unwrap();
 
         let tracker = controller.root.join("linear");
@@ -5465,10 +5471,7 @@ fi
         let mut relaunched = current_launch.clone();
         relaunched["lanes"][0]["launch_attempt"] = json!("attempt-2");
         fs::write(&fleet, relaunched.to_string()).unwrap();
-        refused(
-            &control(complete(&baseline)),
-            "hosted-no-change-owner-changed",
-        );
+        refused(&control(complete(&baseline)), "hosted-no-change-relaunch");
         fs::write(&fleet, current_launch.to_string()).unwrap();
         let mut changed_end = Value::Object(closed.clone());
         changed_end["stages"][0]["end"] = json!(completion["end"].as_u64().unwrap() + 1);
@@ -5501,36 +5504,9 @@ fi
         let mark_delegated = json!({"op":"record-round","step":"delegated","round":"dev"});
         assert!(worker_op(&mark_delegated).status.success());
 
-        // Relaunch before delegation, while the old round has no receipt.
-        let interrupted = result(&worker_op(&json!({"op": "begin-round", "kind": "dev"})));
-        let interrupted_round = interrupted["report"]["round_id"].as_str().unwrap();
-        let interrupted_bind = accepts(json!({"mode":"bind"}), interrupted_round);
-        result(&control(interrupted_bind.clone()));
-        assert!(
-            !hosted
-                .wt
-                .join(format!("tmp/dev-return-{KEY}-{interrupted_round}.json"))
-                .is_file()
-        );
-        let mut relaunched = Value::Object(object(&fleet));
-        relaunched["lanes"][0]["launch_attempt"] = json!("attempt-2");
-        fs::write(&fleet, relaunched.to_string()).unwrap();
-        refused(
-            &control(interrupted_bind),
-            "hosted-no-change-delegation-stale",
-        );
-        assert_eq!(Value::Object(object(&fleet)), relaunched);
-
         let next = result(&worker_op(&json!({"op": "begin-round", "kind": "dev"})));
         let next_round = next["report"]["round_id"].as_str().unwrap();
-        assert_ne!(next_round, interrupted_round);
-        let rebound = result(&control(accepts(json!({"mode":"bind"}), next_round)));
-        assert_eq!(rebound["report"]["delegation"]["round_id"], next_round);
-        assert_eq!(rebound["report"]["delegation"]["commit"], baseline);
-        assert_eq!(
-            object(&fleet)["lanes"][0]["hosted_no_change"]["owner"]["launch_attempt"],
-            "attempt-2"
-        );
+        result(&control(accepts(json!({"mode":"bind"}), next_round)));
         assert!(worker_op(&mark_delegated).status.success());
         // A global delegation timestamp can equal the replacement's start.
         // Force it ahead so the fixture cannot pass by crossing a second.
@@ -5581,6 +5557,7 @@ fi
             replacement_round,
         )));
         assert_eq!(ready["report"]["state"], "verified");
+        let standing = Value::Object(object(&host_path));
         // A hosted account can present the previous token again. The fleet
         // still owns the newer delegation and remembers the retired token.
         let mut stale = Value::Object(closed);
@@ -5593,6 +5570,82 @@ fi
             object(&fleet)["lanes"][0]["hosted_no_change"]["delegation"]["round_id"],
             replacement_round
         );
+        fs::write(&host_path, standing.to_string()).unwrap();
+
+        // The static SSH relaunch reuses the checkout and rebases it onto
+        // the advanced main. A worker can then record that new HEAD as base.
+        git(&hosted.wt, &["switch", "--quiet", "main"]);
+        hosted.commit("app.txt");
+        git(&hosted.wt, &["switch", "--quiet", "work"]);
+        git(&hosted.wt, &["rebase", "main"]);
+        let moved = hosted.head();
+        assert_ne!(moved, baseline);
+        result(&worker_op(
+            &json!({"op":"record-round","step":"base","worktree":hosted.wt}),
+        ));
+        let moved_standing = Value::Object(object(&host_path));
+        assert_eq!(moved_standing["pre_delegate_sha"], moved);
+
+        let mut relaunched = Value::Object(object(&fleet));
+        relaunched["lanes"][0]["launch_attempt"] = json!("attempt-2");
+        let mut retained = launch_intent("attempt-2");
+        retained["kept_mail_root"] = json!(hosted.wt);
+        relaunched["intents"].as_array_mut().unwrap().push(retained);
+        fs::write(&fleet, relaunched.to_string()).unwrap();
+        refused(
+            &control(accepts(json!({"mode":"verify"}), replacement_round)),
+            "hosted-no-change-relaunch",
+        );
+        assert_eq!(Value::Object(object(&host_path)), moved_standing);
+
+        // Even if the worker mints a new token and has a locally valid
+        // candidate at the rebased HEAD, the controller keeps its old bind.
+        let fresh = result(&worker_op(&json!({"op":"begin-round","kind":"dev"})));
+        let fresh_round = fresh["report"]["round_id"].as_str().unwrap();
+        let fresh_bind = accepts(json!({"mode":"bind"}), fresh_round);
+        refused(&control(fresh_bind.clone()), "hosted-no-change-relaunch");
+        replacement_receipt["round_id"] = json!(fresh_round);
+        replacement_receipt["commit"] = json!(moved);
+        fs::write(
+            hosted
+                .wt
+                .join(format!("tmp/dev-return-{KEY}-{fresh_round}.json")),
+            replacement_receipt.to_string(),
+        )
+        .unwrap();
+        let candidate = result(&worker_op(&accepts(
+            json!({"mode":"inspect-local","worktree":hosted.wt}),
+            fresh_round,
+        )));
+        assert_eq!(candidate["report"]["proof"]["commit"], moved);
+        for request in [
+            accepts(
+                json!({"mode":"accept","proof":candidate["report"]["proof"]}),
+                fresh_round,
+            ),
+            accepts(
+                json!({"mode":"complete","commit":moved,"evidence":{"1":"Comparison met the box"}}),
+                fresh_round,
+            ),
+        ] {
+            refused(&control(request), "hosted-no-change-relaunch");
+        }
+        assert_eq!(Value::Object(object(&fleet)), relaunched);
+        let fresh_host = Value::Object(object(&host_path));
+        let fresh_stage = fresh_host["stages"].as_array().unwrap().last().unwrap();
+        assert_eq!(fresh_stage["round_id"], fresh_round);
+        assert!(fresh_stage["end"].is_null());
+        assert_eq!(fs::read_to_string(&log).unwrap(), tracker_calls);
+
+        // A retained launch intent also holds before its first binding.
+        relaunched["lanes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("hosted_no_change");
+        fs::write(&fleet, relaunched.to_string()).unwrap();
+        refused(&control(fresh_bind), "hosted-no-change-relaunch");
+        assert_eq!(Value::Object(object(&fleet)), relaunched);
+        assert_eq!(Value::Object(object(&host_path)), fresh_host);
     }
 
     /// An unchanged result on a GitHub issue completes through the issue:
