@@ -3423,13 +3423,12 @@ pub fn retained_clone(fleet: &Path, item: &str) -> Result<Option<PathBuf>, Strin
 /// checkout's configured state directory ([`configured_state_dir`]) and the
 /// lane root's `tmp`, the root's alone for a worktree the host no longer
 /// has. The first standing record wins, else a place that could not be read
-/// or holds no JSON object, else none. A state directory that does not
-/// read is judged by the provider's list ([`refused_handoff`]): its first
-/// read, the worktree's `.git`, is the one a host holding no sandbox for the
-/// item refuses, and a host that answered it holds the sandbox for the
-/// places after it. `Err` is the read that failed, as the fields after
-/// `item=`. The clone the worktree's `.git` names is kept in [`CLONE_ROW`]
-/// where it moved.
+/// or holds no JSON object, else none. If the initial batch fails or
+/// state directory resolution reports an error, [`refused_handoff`]
+/// checks the provider's list. An absent sandbox has no handoff. `Err`
+/// carries the read failure in the fields after `item=`.
+/// The clone the worktree's `.git` names is kept in [`CLONE_ROW`] where it
+/// moved.
 pub fn handoff(pass: &Pass, lane: &Lane, out: &mut Produced) -> Result<HandoffReading, String> {
     use agent_runtime::settings::{DEFAULT_ENV_FILE, SETTINGS_FILES};
 

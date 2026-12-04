@@ -13977,9 +13977,22 @@ fn hosted_handoff_reads_are_batched_and_fresh_each_pass() {
         batches = requests.len();
     }
     on_disk(&disk, first_state, r#"{"handoff":{"branch":"new"}}"#);
+    // Without the private env override, the later TOML file selects the state.
+    on_disk(&disk, "/remote/own/.env.local", "");
+    on_disk(
+        &disk,
+        "/remote/own/state/items/KEN-5/workflow-state-KEN-5.json",
+        r#"{"handoff":{"branch":"later-settings"}}"#,
+    );
     let fresh = driver.pass(&state);
     assert!(
         event_lines(&fresh).contains(&"EVENT handoff KEN-4".to_owned()),
+        "{fresh:?}"
+    );
+    assert!(
+        lines(&fresh)
+            .windows(2)
+            .any(|lines| lines == ["EVENT handoff KEN-5", r#"{"branch":"later-settings"}"#]),
         "{fresh:?}"
     );
 }
