@@ -1491,22 +1491,19 @@ def status(row, item, prove_worktree=False):
     raise SystemExit(1)
 
 
-def stop_lane(row, item, path, verb, failed):
-    """End the lane's processes on the host and return how many of its group
-    were signalled: first the validation runs of its worktree, which lead
-    groups of their own, through the clone's own runtime, the owner of a
-    lane's validation stop, under the state directory the prefix exports; a
-    worktree that no longer stands holds none. Then the process group the
-    prefix made, by its recorded leader alone. A failure of either refuses
-    with the cause the runtime printed above it."""
+def stop_worktree_validations(row, item, path):
     validations = remote(row, '''test -d "$2" || exit 0
 cd -- "$2"
 ORCH_STATE_DIR="$2/tmp" exec "$1$3" validate entry --stop --worktree "$2"''',
                          row["clone"], path, ORCH_RUNTIME, accept=None)
     if validations.returncode != 0:
-        step_failed(verb + "-validations-failed", validations.stderr, RUNTIME_FIX,
+        step_failed("close-validations-failed", validations.stderr, RUNTIME_FIX,
                     item=item, exit=validations.returncode)
         raise SystemExit(1)
+
+
+def stop_lane(row, item, failed):
+    """Stop the group by its recorded leader and return how many were signalled."""
     answer = remote(row, 'exec "$1$2" process stop --file "$1$3"', row["clone"], AGENT_RUNTIME, IDENTITY_FILE,
                     accept=None)
     stopped = runtime_result(answer).get("stop") or {}
@@ -1521,8 +1518,8 @@ def stop(row, item):
     """Stop the item's lane by the group its prefix made. Nothing here reads
     the worktree's processes, so an item whose worktree its own close-out
     already removed stops all the same."""
-    path = owned_worktree(row, item, "stop")
-    signalled = stop_lane(row, item, path, "stop", "stop-failed")
+    owned_worktree(row, item, "stop")
+    signalled = stop_lane(row, item, "stop-failed")
     lifecycle_output(row, f"stopped item={item} processes={signalled}\n".encode())
 
 
@@ -1930,15 +1927,14 @@ create, status, stop and close hold one exclusive remote lock beside the clone
 for the whole call. An overlapping lifecycle call exits 75 as ownership-busy,
 so unfinished creation cannot be reported as an absent sandbox.
 stop --item ID --harness claude|codex|pi|copilot, after confirming the clone's
-item owner, stops the item worktree's validation runs through the clone's
-orch runtime (validate entry --stop), then every member of the recorded group
-by its own identity, TERM then KILL, and prints stopped item=ID
-processes=COUNT, the group's members signalled (0 where none ran or nothing
-was recorded). It reads no directory's processes, so an item whose worktree
-its own close-out removed stops all the same. A failed validation stop exits 1
-with stop-validations-failed, a failed group stop with stop-failed, each below
-the runtime's own line. status takes the same arguments and reads the
-recorded group without signalling it: running while a member lives, exited
+item owner, stops every member of the recorded group by its own identity,
+TERM then KILL, and prints stopped item=ID processes=COUNT, the group's
+members signalled (0 where none ran or nothing was recorded). It leaves the
+item worktree's validation runs running. It reads no directory's processes,
+so an item whose worktree its own close-out removed stops all the same. A
+failed group stop exits 1 with stop-failed below the runtime's own line.
+status takes the same arguments and reads the recorded group without
+signalling it: running while a member lives, exited
 otherwise. status --worktree also proves the recorded group's working
 directory through procfs on Linux or compares lsof and stat device and
 inode numbers on other hosts. A failed ownership or group read exits
@@ -1948,10 +1944,13 @@ another item followed, holds nothing of the item: stop answers stopped item=ID
 processes=0, status answers exited and close answers closed=absent item=ID,
 each with exit 0 and touching nothing. A missing or other item's marker beside
 the item's standing worktree refuses stop, status and close with exit 75
-before worktree path lookup. close first stops the lane as stop does, refusing
-close-validations-failed or close-stop-failed with nothing removed, and
-removes the group's record with the item marker last. close preserves render-only drift as a binary patch under clone/tmp, restores
-the generated paths, refreshes the clone, and then closes. An untracked render,
+before worktree path lookup. close ends the item worktree's validation runs
+through the clone's orch runtime (validate entry --stop) before it stops the
+recorded group and removes the worktree. It refuses close-validations-failed
+or close-stop-failed with nothing removed. After worktree removal, close removes
+the item marker and the process-group record. close preserves render-only drift
+as a binary patch under clone/tmp, restores the generated paths, refreshes the
+clone, and then closes. An untracked render,
 a skill symlink a post-launch kendex apply added among them, enters the patch
 through a temporary index rather than a working-tree comparison, so a link to a
 directory is recorded as a link instead of being dropped. close reads the patch
@@ -1985,7 +1984,7 @@ field, whose repair REPAIR repeats; else the worktree command's last keyed line
 with Error: prose under it; else the last line keyed by the clone's worktree
 command, lane-marker, sync-base, a setup or a runtime; else the report's last
 line; none for an empty report. The same cause= and fix= end a failed runtime
-call's status-read-failed, stop-validations-failed, close-validations-failed,
+call's status-read-failed, close-validations-failed,
 stop-failed and close-stop-failed, and close's archive-root-failed item=ID
 exit=N when this machine's orch-runtime archive root refuses. They also end an
 ownership-lock-failed that decides the exit, its REFUSAL read from the lock
@@ -2174,9 +2173,11 @@ def dispatch(row, args):
         status(row, args.item, prove_worktree=args.worktree)
     elif args.verb == "close":
         path = owned_worktree(row, args.item, "close")
+        # Validation runs lead their own groups and survive a harness restart.
+        stop_worktree_validations(row, args.item, path)
         # Nothing of the lane outlives its record: a lane whose SSH session
         # held no terminal gets no hang-up when its window closes.
-        stop_lane(row, args.item, path, "close", "close-stop-failed")
+        stop_lane(row, args.item, "close-stop-failed")
         result = remote(row, '''drop_render_scratch() { rm -f -- "$owned" "$status" "$index" "$carried"; }
 clean_render_drift() {
   dir="$1"; clone="$2"; item="$3"; label="$4"

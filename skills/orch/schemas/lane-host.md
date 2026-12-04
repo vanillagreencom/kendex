@@ -142,11 +142,13 @@ Each verb, its arguments, and its answer:
   - With `--worktree`, `running` is followed by one line holding the absolute root proved by the running attempt. `exited` carries no root. If the provider cannot prove a root for a running attempt, it exits nonzero.
 - `stop --item ID --harness claude|codex|pi|copilot`.
   - Ends the named harness's processes of the item's lane and prints `stopped item=ID processes=COUNT`; `processes=0` where none ran.
+  - Leaves the item worktree's validation runs running.
   - Exit `4` with `stop-worktree-removed item=ID` on stderr is an item whose own close-out removed its worktree.
   - Exit `75` with `stop-unowned item=ID` is an item whose sandbox the host does not hold for the lane.
   - Never type a shell command into the lane's session.
 - `close --item ID [--merged] [--preserve-branch] [--if-unstarted PROOF]`.
   - Ends the item's sandbox and removes its worktree.
+  - Ends the item worktree's validation runs before removing the worktree.
   - Exit `0` is the provider's word that the sandbox ends, even where its teardown has yet to show in `list`. The close asks no `list` after it.
   - Exit `0` with `kept=PATH` on stdout names the archive of the lane's records the provider kept; no `kept=` line reads as `kept=none`.
   - An item the host holds no sandbox for answers exit `0` with `closed=absent item=ID`.
