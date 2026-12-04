@@ -4,6 +4,7 @@
 # skills/orch/scripts/{setup,orch-runtime}, skills/orch/runtime/Cargo.toml,
 # runtime/Cargo.lock, runtime/src/**, skills/agent-runtime/scripts/** and
 # agent-runtime's runtime inputs, skills/agent-runtime/tests/setup/wrapper-timeout.py.
+# Inputs: skills/agent-runtime/tests/setup/rustup
 #
 # The package under test is a copy of both skills in the sibling layout an
 # install produces, in scratch: <skills>/orch and <skills>/agent-runtime, each
