@@ -3165,11 +3165,18 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         role = owner_asks.watch.Role("satellite", "main", "/srv/Jarvis home")
         script = 'printf "%s\\n" "$1" "$2"; cat'
         argument = "owner request"
-        for home, keep in ((Path("/Users/" + "a" * 20), True), (Path("/Users/" + "a" * 19 + "é"), False)):
-            control_dir = home / ".cache" / "kendex-ssh"
+        boundary_home = "/Users/" + "a" * 20
+        percent_prefix = "/Users/" + "a" * 18
+        rows = ((boundary_home, boundary_home), ("/Users/" + "a" * 19 + "é", None),
+                (percent_prefix + "%v", percent_prefix + "%%v"),
+                ('/Users/quote"', None), (r"/Users/back\slash", None), ("/Users/${ROOT}", None),
+                ("relative", None))
+        for account_home, config_home in rows:
+            home = Path(account_home)
+            control_dir = home / ".cache" / "jarvis-ssh"
             options = ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
-                       "-o", f'ControlPath="{control_dir}/%C"',
-                       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"] if keep else []
+                       "-o", f'ControlPath="{config_home}/.cache/jarvis-ssh/%C"',
+                       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"] if config_home else []
             with self.subTest(home=home), patch.dict(os.environ, dict(self.env, SSH_ARGV=str(log)), clear=True), \
                     patch.object(Path, "home", return_value=home), patch.object(Path, "mkdir", autospec=True) as mkdir, \
                     patch.object(Path, "chmod", autospec=True) as chmod:
@@ -3179,7 +3186,7 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
                 *connection, command = log.read_text().splitlines()
                 self.assertEqual(connection, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *options, "main"])
                 self.assertEqual(shlex.split(command), ["bash", "-c", script, "forward", role.home, argument])
-                if keep:
+                if config_home:
                     mkdir.assert_called_once_with(control_dir, mode=0o700, parents=True, exist_ok=True)
                     chmod.assert_called_once_with(control_dir, 0o700)
                 else:

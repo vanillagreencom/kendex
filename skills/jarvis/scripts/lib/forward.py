@@ -355,12 +355,14 @@ def host_call(role, deadline, script, args, data=None, reached=None):
         return UNREACHABLE, "budget-spent"
     try:
         command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % CONNECT_SECONDS]
-        control_dir = Path.home() / ".cache" / "kendex-ssh"
-        if len(os.fsencode(control_dir)) <= watch.SSH_CONTROL_DIR_MAX_BYTES:
+        control_dir = Path.home() / watch.SSH_CONTROL_CACHE
+        if (control_dir.is_absolute() and len(os.fsencode(control_dir)) <= watch.SSH_CONTROL_DIR_MAX_BYTES
+                and not watch.SSH_CONTROL_DIR_UNSAFE.search(str(control_dir))):
             control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             control_dir.chmod(0o700)
+            control_path = str(control_dir).replace("%", "%%")
             command.extend(["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
-                            "-o", f'ControlPath="{control_dir}/%C"',
+                            "-o", f'ControlPath="{control_path}/%C"',
                             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"])
         command.extend([role.dest, "bash -c " + shlex.quote(script) + " forward " +
                         " ".join(map(shlex.quote, [role.home, *args]))])

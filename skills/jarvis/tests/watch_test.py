@@ -388,20 +388,29 @@ class Producer(unittest.TestCase):
         remote_registry = self.root / "remote-registry"
         remote_registry.write_text(listing(clones["ssh-user"]))
         control_account(self.executable, self.bin, self.root / "overseer-account", [clones["account"]])
+        options_log = self.root / "ssh-options"
         self.executable("ssh", '#!/bin/sh\n'
-                        'while [ "$1" = -o ]; do shift 2; done\n'
+                        'while [ "$1" = -o ]; do printf "%s\\n" "$2" >> "$SSH_OPTIONS"; shift 2; done\n'
+                        'printf "%s\\n" "$1" >> "$SSH_OPTIONS"\n'
                         'shift\ncd "$REMOTE_HOME" || exit 1\n'
                         'HOME="$REMOTE_HOME" REGISTRY="$REMOTE_REGISTRY" exec sh -c "$*"\n')
         self.env.update(REMOTE_HOME=str(self.root / "remote-home"), REMOTE_REGISTRY=str(remote_registry),
-                        ACCOUNT=str(self.root / "overseer-account"), JARVIS_CONTROL_HOST="alpha",
+                        ACCOUNT=str(self.root / "overseer-account"), JARVIS_CONTROL_HOST="alpha", SSH_OPTIONS=str(options_log),
                         JARVIS_CONTROL_USER="overseer")
         self.settings.update(JARVIS_CONTROL_HOST="alpha", JARVIS_CONTROL_USER="overseer")
+        control_dir = Path(self.env["HOME"]) / ".cache" / "jarvis-ssh"
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(self.module, "SSH_CONTROL_DIR_MAX_BYTES", len(os.fsencode(control_dir))), \
                 patch.object(self.module.Watch, "live", lambda watch, now=None: True):
             watch = self.watch()
             [(side, output, error, _)] = watch.acquire(0, "ssh:alpha")
             presence = watch.presence("ssh:alpha")
         self.assertIsNone(error)
+        control_path = str(control_dir).replace("%", "%%")
+        options = ["ControlMaster=auto", "ControlPersist=60", f'ControlPath="{control_path}/%C"',
+                   "ServerAliveInterval=15", "ServerAliveCountMax=3", "alpha"]
+        self.assertEqual(options_log.read_text().splitlines(), options * 2)
+        self.assertEqual(control_dir.stat().st_mode & 0o777, 0o700)
         self.assertEqual(re.findall(r"^EVENT mail repo=app file=to-overseer destination=ssh:alpha root=(\S+)$",
                                     output, re.M), [str(clones["account"])])
         self.assertIn("reply in the account clone", output)
@@ -411,18 +420,23 @@ class Producer(unittest.TestCase):
 
     def test_host_ssh_options_fit_the_socket_path(self):
         target = self.module.Destination("ssh:alpha", "alpha", None)
-        # Both home names have the same character count, but the second
-        # exceeds the macOS socket budget by one byte after UTF-8 encoding.
-        for home, keep in ((Path("/Users/" + "a" * 20), True), (Path("/Users/" + "a" * 19 + "é"), False)):
-            control_dir = home / ".cache" / "kendex-ssh"
+        boundary_home = "/Users/" + "a" * 20
+        percent_prefix = "/Users/" + "a" * 18
+        rows = ((boundary_home, boundary_home), ("/Users/" + "a" * 19 + "é", None),
+                (percent_prefix + "%v", percent_prefix + "%%v"),
+                ('/Users/quote"', None), (r"/Users/back\slash", None), ("/Users/${ROOT}", None),
+                ("relative", None))
+        for account_home, config_home in rows:
+            home = Path(account_home)
+            control_dir = home / ".cache" / "jarvis-ssh"
             options = ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
-                       "-o", f'ControlPath="{control_dir}/%C"',
-                       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"] if keep else []
+                       "-o", f'ControlPath="{config_home}/.cache/jarvis-ssh/%C"',
+                       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"] if config_home else []
             with self.subTest(home=home), patch.object(Path, "home", return_value=home), \
                     patch.object(Path, "mkdir", autospec=True) as mkdir, patch.object(Path, "chmod", autospec=True) as chmod:
                 for command in ("bash -s", "kendex project list --json"):
                     self.assertEqual(self.module.host_args(target, command), ["ssh", *options, "alpha", command])
-                if keep:
+                if config_home:
                     mkdir.assert_called_with(control_dir, mode=0o700, parents=True, exist_ok=True)
                     chmod.assert_called_with(control_dir, 0o700)
                 else:

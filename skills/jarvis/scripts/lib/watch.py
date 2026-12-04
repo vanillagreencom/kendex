@@ -45,6 +45,10 @@ LOCAL_MAIL_EVERY_SECS = 10
 # macOS sun_path also holds the slash, the 40-byte expanded %C, OpenSSH's
 # 17-byte temporary socket suffix and the terminating NUL.
 SSH_CONTROL_DIR_MAX_BYTES = 104 - (1 + 40 + 17 + 1)
+# Jarvis must start its own master to apply its server-alive settings.
+SSH_CONTROL_CACHE = ".cache/jarvis-ssh"
+# ControlPath parses a quoted configuration value, then expands ${...}.
+SSH_CONTROL_DIR_UNSAFE = re.compile(r'["\\\x00-\x1f\x7f]|\$\{')
 # A controller is live while its heartbeat is this recent. A restarted
 # controller that exits inside this window of its restart has not outlived
 # it, so that exit fails the restart rather than opening another.
@@ -94,16 +98,18 @@ def host_args(destination, command):
         # expands there (sudo 1.9.15p5); bash -l is that login, from that
         # user's home, with every argument kept verbatim.
         command = "sudo -n -H -u %s -- bash -l -c %s" % (shlex.quote(destination.user), shlex.quote("cd && " + command))
-    control_dir = Path.home() / ".cache" / "kendex-ssh"
-    if len(os.fsencode(control_dir)) > SSH_CONTROL_DIR_MAX_BYTES:
+    control_dir = Path.home() / SSH_CONTROL_CACHE
+    if (not control_dir.is_absolute() or len(os.fsencode(control_dir)) > SSH_CONTROL_DIR_MAX_BYTES
+            or SSH_CONTROL_DIR_UNSAFE.search(str(control_dir))):
         return ["ssh", destination.host, command]
     try:
         control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         control_dir.chmod(0o700)
     except OSError as error:
         raise failure("host-ssh", error) from error
+    control_path = str(control_dir).replace("%", "%%")
     return ["ssh", "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
-            "-o", f'ControlPath="{control_dir}/%C"',
+            "-o", f'ControlPath="{control_path}/%C"',
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", destination.host, command]
 
 
