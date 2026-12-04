@@ -184,7 +184,7 @@ The close ends the harness, the detached turn its `wake` names and, on every mod
 
 A hosted full close with a landing for the current attempt can take ordinary provider removal. A same-phase recovery uses the provider's branch-preservation route unless independent evidence proves the replacement landed. The provider's merged archive flag requires a completed tracker item and a current landing.
 
-For other full closes of writing lanes recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` proves the retained tip reaches the origin default branch or publishes its item branch before releasing the disk. A push refusal keeps the disk and lane place. For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
+For other full closes of writing lanes recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` checks whether the retained tip is an ancestor of the origin default branch. It can also prove the merge with a same-repository pull request for the item branch that merged into the default branch with that exact tip as its head. With neither proof, the provider publishes the item branch before releasing the disk. A push refusal keeps the disk and lane place. For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
 
 A `parked` lane takes the provider's normal close. The park transition checks publication before recording that state.
 
