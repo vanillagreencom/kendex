@@ -216,10 +216,12 @@ pub enum HostedNoChangeReport {
     },
     Inspected {
         proof: HostedNoChangeProof,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<u64>,
     },
     Closed {
         proof: HostedNoChangeProof,
-        stage: ResultAccepted,
+        stage: Box<ResultAccepted>,
     },
     Accepted {
         completion: HostedCompletion,
@@ -279,6 +281,10 @@ impl HostedOwner {
                 .to_owned(),
         })
     }
+
+    fn same_checkout(&self, other: &Self) -> bool {
+        self.host == other.host && self.worktree == other.worktree && self.repo == other.repo
+    }
 }
 
 /// Controller-owned observation of the initial HEAD and, once confirmed,
@@ -287,6 +293,8 @@ impl HostedOwner {
 struct HostedBinding {
     owner: HostedOwner,
     delegation: HostedRoundRead,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope_digest: Option<String>,
     confirmed: Option<HostedConfirmation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retired_rounds: Vec<String>,
@@ -438,8 +446,12 @@ impl HostedAcceptance<'_> {
                 }));
             }
             NoChangeRound::Inspect => {
-                let proof = artifact::hosted_no_change_proof(self.path, &current()?.doc, &id)?;
-                return Ok(hosted_report(HostedNoChangeReport::Inspected { proof }));
+                let (proof, end) =
+                    artifact::hosted_no_change_proof(self.path, &current()?.doc, &id)?;
+                return Ok(hosted_report(HostedNoChangeReport::Inspected {
+                    proof,
+                    end,
+                }));
             }
             NoChangeRound::Close(expected) => expected,
         };
@@ -455,7 +467,7 @@ impl HostedAcceptance<'_> {
             None,
             &|| {},
             |doc| {
-                let proof = artifact::hosted_no_change_proof(self.path, doc, &id)?;
+                let (proof, _) = artifact::hosted_no_change_proof(self.path, doc, &id)?;
                 if &proof != expected {
                     return Err(hosted_refused(
                         "hosted-no-change-proof-changed",
@@ -471,7 +483,7 @@ impl HostedAcceptance<'_> {
         };
         Ok(hosted_report(HostedNoChangeReport::Closed {
             proof: expected.clone(),
-            stage,
+            stage: Box::new(stage),
         }))
     }
 
@@ -501,6 +513,15 @@ impl HostedAcceptance<'_> {
         artifact::quote_no_change(self.item, &approved.body, clause)
     }
 
+    fn scope_digest(approved: &ApprovedChecklist) -> Result<String> {
+        // Keep a reference to the verified scope, whose contents and
+        // authority still belong to the existing fleet decision.
+        serde_json::to_value(approved)?["verification"]["digest"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| hosted_refused("hosted-no-change-authority-unread", "scope digest"))
+    }
+
     fn fleet_path(&self) -> PathBuf {
         state::item_path(&self.settings.state_dir, state::FLEET_KEY)
     }
@@ -510,8 +531,7 @@ impl HostedAcceptance<'_> {
             .ok_or_else(|| hosted_refused("hosted-no-change-lane-unread", self.item))?;
         let owner = HostedOwner::read(&lane)?;
         let binding =
-            record::field::<HostedBinding>(&self.fleet_path(), &lane.extra, HOSTED_NO_CHANGE)?
-                .filter(|binding| binding.owner == owner);
+            record::field::<HostedBinding>(&self.fleet_path(), &lane.extra, HOSTED_NO_CHANGE)?;
         Ok((owner, binding))
     }
 
@@ -536,8 +556,7 @@ impl HostedAcceptance<'_> {
                     return Err(hosted_refused("hosted-no-change-owner-changed", self.item));
                 }
                 let row = super::lane_doc_mut(&path, doc, index)?;
-                let previous = record::field::<HostedBinding>(&path, row, HOSTED_NO_CHANGE)?
-                    .filter(|binding| binding.owner == *owner);
+                let previous = record::field::<HostedBinding>(&path, row, HOSTED_NO_CHANGE)?;
                 let binding = update(previous)?;
                 record::set(row, HOSTED_NO_CHANGE, serde_json::to_value(&binding)?);
                 Ok(binding)
@@ -561,17 +580,74 @@ impl HostedAcceptance<'_> {
         )
     }
 
+    fn inspect_delegation(
+        &self,
+        owner: &HostedOwner,
+        binding: &HostedBinding,
+        approved: &ApprovedChecklist,
+    ) -> Result<(HostedNoChangeProof, Option<u64>)> {
+        let round = &self.r.round_id;
+        if !binding.owner.same_checkout(owner) {
+            return Err(hosted_refused("hosted-no-change-owner-changed", round));
+        }
+        let relaunched = binding.owner != *owner;
+        if relaunched && (binding.delegation.sandbox.is_none() || binding.scope_digest.is_none()) {
+            return Err(hosted_refused("hosted-no-change-retention-unread", round));
+        }
+        let HostedNoChangeReport::Inspected { proof, end } =
+            self.provider(owner, NoChangeRound::Inspect)?
+        else {
+            return Err(hosted_refused(
+                "hosted-no-change-inspection-unconfirmed",
+                round,
+            ));
+        };
+        if !proof.matches_delegation(&binding.delegation) {
+            return Err(hosted_refused(
+                "hosted-no-change-delegation-mismatch",
+                round,
+            ));
+        }
+        if (relaunched || binding.delegation.sandbox.is_some())
+            && proof.sandbox != binding.delegation.sandbox
+        {
+            let key = if proof.sandbox.is_none() {
+                "hosted-no-change-retention-unread"
+            } else {
+                "hosted-no-change-sandbox-changed"
+            };
+            return Err(hosted_refused(key, round));
+        }
+        if let Some(known) = &binding.confirmed
+            && (known.proof != proof
+                || (proof.sandbox.is_some() || end.is_some()) && Some(known.end) != end)
+        {
+            return Err(hosted_refused("hosted-no-change-proof-changed", round));
+        }
+        self.approved_body(approved, &proof.clause)?;
+        if let Some(digest) = binding.scope_digest.as_deref()
+            && digest != Self::scope_digest(approved)?
+        {
+            return Err(hosted_refused("hosted-no-change-scope-changed", round));
+        }
+        Ok((proof, end))
+    }
+
     fn bind(&self) -> Result<HostedApplied> {
-        self.approval()?;
+        let approved = self.approval()?;
         let (owner, binding) = self.owner_and_binding()?;
         if let Some(binding) = binding
             .as_ref()
             .filter(|binding| binding.delegation.round_id == self.r.round_id)
         {
+            if binding.owner != owner {
+                self.inspect_delegation(&owner, binding, &approved)?;
+            }
             return Ok(hosted_report(HostedNoChangeReport::Bound {
                 delegation: binding.delegation.clone(),
             }));
         }
+        let scope_digest = Self::scope_digest(&approved)?;
         let HostedNoChangeReport::RoundRead { delegation } =
             self.provider(&owner, NoChangeRound::ReadOpen)?
         else {
@@ -594,7 +670,7 @@ impl HostedAcceptance<'_> {
                 .as_ref()
                 .filter(|record| record.delegation.round_id == self.r.round_id)
             {
-                if previous.delegation != delegation {
+                if previous.owner != owner || previous.delegation != delegation {
                     return Err(hosted_refused(
                         "hosted-no-change-delegation-changed",
                         &self.r.round_id,
@@ -624,6 +700,7 @@ impl HostedAcceptance<'_> {
             Ok(HostedBinding {
                 owner: owner.clone(),
                 delegation: delegation.clone(),
+                scope_digest: Some(scope_digest.clone()),
                 confirmed: None,
                 retired_rounds,
             })
@@ -640,33 +717,14 @@ impl HostedAcceptance<'_> {
         let binding = binding
             .filter(|binding| binding.delegation.round_id == *round)
             .ok_or_else(|| hosted_refused("hosted-no-change-delegation-unread", round))?;
-        let HostedNoChangeReport::Inspected { proof } =
-            self.provider(&owner, NoChangeRound::Inspect)?
-        else {
-            return Err(hosted_refused(
-                "hosted-no-change-inspection-unconfirmed",
-                round,
-            ));
-        };
-        if !proof.matches_delegation(&binding.delegation) {
-            return Err(hosted_refused(
-                "hosted-no-change-delegation-mismatch",
-                round,
-            ));
-        }
-        self.approved_body(&approved, &proof.clause)?;
+        let (proof, end) = self.inspect_delegation(&owner, &binding, &approved)?;
         let Some(expected) = expected else {
             return Ok(hosted_report(HostedNoChangeReport::Verified {
                 proof,
                 body: approved.body,
             }));
         };
-        if expected != &proof
-            || binding
-                .confirmed
-                .as_ref()
-                .is_some_and(|known| known.proof != proof)
-        {
+        if expected != &proof {
             return Err(hosted_refused("hosted-no-change-proof-changed", round));
         }
         let HostedNoChangeReport::Closed {
@@ -680,6 +738,7 @@ impl HostedAcceptance<'_> {
             || stage.round_id != *round
             || stage.start != proof.start
             || stage.end < stage.start
+            || end.is_some_and(|end| stage.end != end)
             || stage.outcome != Some(StageOutcome::NoChange)
             || !matches!(stage.kind, StageKind::Dev | StageKind::Implement)
             || stage.run_dir.is_some()
@@ -687,7 +746,7 @@ impl HostedAcceptance<'_> {
         {
             return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
         }
-        let confirmed = self.save_confirmation(&binding, &proof, stage.end, None)?;
+        let confirmed = self.save_confirmation(&owner, &binding, &proof, stage.end, None)?;
         let completion = confirmed.completion(&owner);
         let summary = match confirmed.summary {
             Some(summary) => summary,
@@ -697,7 +756,7 @@ impl HostedAcceptance<'_> {
                     posted,
                     SummaryPost::Created { .. } | SummaryPost::Updated { .. }
                 ) {
-                    self.save_confirmation(&binding, &proof, stage.end, Some(&posted))?;
+                    self.save_confirmation(&owner, &binding, &proof, stage.end, Some(&posted))?;
                 }
                 posted
             }
@@ -710,14 +769,19 @@ impl HostedAcceptance<'_> {
 
     fn save_confirmation(
         &self,
+        owner: &HostedOwner,
         expected: &HostedBinding,
         proof: &HostedNoChangeProof,
         end: u64,
         summary: Option<&SummaryPost>,
     ) -> Result<HostedConfirmation> {
-        let current = self.store_binding(&expected.owner, |previous| {
+        let current = self.store_binding(owner, |previous| {
             let mut binding = previous
-                .filter(|binding| binding.delegation == expected.delegation)
+                .filter(|binding| {
+                    (binding.owner == expected.owner || binding.owner == *owner)
+                        && binding.delegation == expected.delegation
+                        && binding.scope_digest == expected.scope_digest
+                })
                 .ok_or_else(|| {
                     hosted_refused("hosted-no-change-delegation-changed", &self.r.round_id)
                 })?;
@@ -745,6 +809,7 @@ impl HostedAcceptance<'_> {
                 }
                 confirmation.summary = Some(summary.clone());
             }
+            binding.owner = owner.clone();
             Ok(binding)
         })?;
         Ok(current.confirmed.expect("stored confirmation"))
@@ -752,10 +817,14 @@ impl HostedAcceptance<'_> {
 
     fn complete(&self, commit: &str, evidence: &BTreeMap<String, String>) -> Result<HostedApplied> {
         let (owner, binding) = self.owner_and_binding()?;
-        let confirmed = binding
-            .as_ref()
+        let binding = binding
             .filter(|binding| binding.delegation.round_id == self.r.round_id)
-            .and_then(|binding| binding.confirmed.as_ref())
+            .ok_or_else(|| {
+                hosted_refused("hosted-no-change-confirmation-required", &self.r.round_id)
+            })?;
+        let confirmed = binding
+            .confirmed
+            .as_ref()
             .filter(|confirmed| confirmed.proof.commit == commit)
             .ok_or_else(|| {
                 hosted_refused("hosted-no-change-confirmation-required", &self.r.round_id)
@@ -770,22 +839,8 @@ impl HostedAcceptance<'_> {
             }
         };
         let approved = self.approval()?;
-        self.approved_body(&approved, &confirmed.proof.clause)?;
-        let HostedNoChangeReport::Inspected { proof } =
-            self.provider(&owner, NoChangeRound::Inspect)?
-        else {
-            return Err(hosted_refused(
-                "hosted-no-change-inspection-unconfirmed",
-                &self.r.round_id,
-            ));
-        };
-        if proof != confirmed.proof {
-            return Err(hosted_refused(
-                "hosted-no-change-proof-changed",
-                &self.r.round_id,
-            ));
-        }
-        if self.owner_and_binding()? != (owner.clone(), binding.clone()) {
+        self.inspect_delegation(&owner, &binding, &approved)?;
+        if self.owner_and_binding()? != (owner.clone(), Some(binding.clone())) {
             return Err(hosted_refused(
                 "hosted-no-change-confirmation-changed",
                 &self.r.round_id,

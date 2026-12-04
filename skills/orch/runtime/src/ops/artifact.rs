@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use agent_runtime::clock;
 use agent_runtime::host::{self, Place};
@@ -422,6 +422,8 @@ pub struct HostedNoChangeProof {
     pub commit: String,
     pub branch: String,
     pub start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<Box<HostedSandbox>>,
     pub clause: String,
     pub summary: String,
 }
@@ -433,6 +435,53 @@ pub struct HostedRoundRead {
     pub round_id: String,
     pub commit: String,
     pub start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<Box<HostedSandbox>>,
+}
+
+/// Filesystem observations distinguish a kept checkout from a new one at its path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedSandbox {
+    root: FileIdentity,
+    git: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    created: SystemTime,
+}
+
+impl FileIdentity {
+    fn read(path: &Path, directory_only: bool) -> Result<Self> {
+        let unread = |cause: &dyn std::fmt::Display| {
+            refuse(
+                "hosted-no-change-sandbox-unread",
+                format!("{}: {cause}", path.display()),
+            )
+        };
+        let metadata = fs::symlink_metadata(path).map_err(|error| unread(&error))?;
+        if !(metadata.is_dir() || !directory_only && metadata.is_file()) {
+            return Err(unread(&"unexpected file type"));
+        }
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created: metadata.created().map_err(|error| unread(&error))?,
+        })
+    }
+}
+
+impl HostedSandbox {
+    fn read(worktree: &Path) -> Result<Self> {
+        Ok(Self {
+            root: FileIdentity::read(worktree, true)?,
+            git: FileIdentity::read(&worktree.join(".git"), false)?,
+        })
+    }
 }
 
 impl HostedNoChangeProof {
@@ -492,12 +541,13 @@ pub(super) fn hosted_open_round(
             &id.round_id,
         ));
     }
-    let commit = no_change_checkout(&id.worktree, &id.issue, doc, None)?;
+    let commit = no_change_head(&id.worktree, &id.issue, doc, None)?;
     Ok(HostedRoundRead {
         issue: id.issue.clone(),
         round_id: id.round_id.clone(),
         commit,
         start: stage.start,
+        sandbox: Some(Box::new(HostedSandbox::read(&id.worktree)?)),
     })
 }
 
@@ -505,7 +555,7 @@ pub(super) fn hosted_no_change_proof(
     path: &Path,
     doc: &record::Document,
     id: &Identity,
-) -> Result<HostedNoChangeProof> {
+) -> Result<(HostedNoChangeProof, Option<u64>)> {
     let stage = hosted_no_change_stage(path, doc, id)?;
     let file = bare_path(id);
     let receipt: Value = serde_json::from_str(&text(&file, "hosted-no-change-receipt-unread")?)
@@ -529,16 +579,20 @@ pub(super) fn hosted_no_change_proof(
     if branch != text("branch") {
         return Err(refuse("hosted-no-change-branch-mismatch", branch));
     }
-    no_change_checkout(&id.worktree, &id.issue, doc, Some(&commit))?;
-    Ok(HostedNoChangeProof {
-        issue: id.issue.clone(),
-        round_id: id.round_id.clone(),
-        commit,
-        branch,
-        start: stage.start,
-        clause: text("no_change"),
-        summary: text("summary"),
-    })
+    no_change_checkout(&id.worktree, &id.issue, doc, &commit)?;
+    Ok((
+        HostedNoChangeProof {
+            issue: id.issue.clone(),
+            round_id: id.round_id.clone(),
+            commit,
+            branch,
+            start: stage.start,
+            sandbox: Some(Box::new(HostedSandbox::read(&id.worktree)?)),
+            clause: text("no_change"),
+            summary: text("summary"),
+        },
+        stage.end,
+    ))
 }
 
 fn relative(path: &str) -> bool {
@@ -1645,7 +1699,7 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
     let doc = crate::validate::load(&path)?
         .map(|snapshot| snapshot.doc)
         .unwrap_or_default();
-    no_change_checkout(worktree, issue, &doc, Some(commit))?;
+    no_change_checkout(worktree, issue, &doc, commit)?;
     let item = no_change_item(settings, issue, github.then_some(worktree))?;
     let approved = if linear {
         super::boxes::approved_checklist(settings, issue)
@@ -1730,7 +1784,7 @@ pub(super) fn hosted_checkout(worktree: &Path, issue: &str) -> Result<bool> {
     }
 }
 
-fn no_change_checkout(
+fn no_change_head(
     worktree: &Path,
     issue: &str,
     doc: &record::Document,
@@ -1753,6 +1807,16 @@ fn no_change_checkout(
             format!("commit={commit} head={head} delegated={delegated}"),
         ));
     }
+    Ok(head)
+}
+
+fn no_change_checkout(
+    worktree: &Path,
+    issue: &str,
+    doc: &record::Document,
+    commit: &str,
+) -> Result<()> {
+    no_change_head(worktree, issue, doc, Some(commit))?;
     let status = git(worktree, &["status", "--porcelain"])?;
     if !status.is_empty() {
         return Err(refuse(
@@ -1760,7 +1824,7 @@ fn no_change_checkout(
             status.lines().next().unwrap_or_default(),
         ));
     }
-    Ok(head)
+    Ok(())
 }
 
 pub(super) fn no_change_item(

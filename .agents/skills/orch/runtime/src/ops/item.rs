@@ -635,6 +635,11 @@ pub(super) fn begin_round(
     };
     let tier = doc.get("tier").cloned();
     record::set(doc, r.kind.field(), round_id.clone());
+    if r.kind == RoundKind::Dev {
+        // A replacement can be minted in the same second as the previous
+        // delegation. The old timestamp must not mark the fresh token as sent.
+        record::delete(doc, "dev_delegated_at");
+    }
     let rows = record::array_mut(path, doc, "stages")?;
     let mut superseded = Vec::new();
     for (index, stage) in stages.iter().enumerate() {

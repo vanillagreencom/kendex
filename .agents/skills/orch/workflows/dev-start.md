@@ -118,15 +118,13 @@ Run the steps below for every delegation: once for a single issue, once per grou
      - Write the same JSON to `[WORKTREE_PATH]/tmp/round-exception-[ISSUE_ID].json` with the harness file tool, for the brief's `Exception:` line.
      - The exception needs a non-empty `id` and at least one check.
 
-   For a single hosted approved Linear mirror whose round carries no exception, send `Hosted approved no-change: bind [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail). Wait for the fleet controller to confirm the binding before continuing. The controller follows [Hosted approved no-change](#hosted-approved-no-change).
-
 5. **Prune.** Apply [Round Closure](../references/skill-rules.md#round-closure)'s cleanup condition to the round's prune. Where it applies, write `[WORKTREE_PATH]/tmp/prune-round-[ISSUE_ID].json` with the harness file tool as `{"op": "prune-round", "field": "dev"}`, then run it:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/prune-round-[ISSUE_ID].json
    ```
 
-6. **Delegation time.** Record it after the prune ([Round Closure](../references/skill-rules.md#round-closure) step 4):
+6. **Delegation time.** For a `dev-implement` delegation, take [Bind the implementation round](#bind-the-implementation-round) first. Record the time after any prune ([Round Closure](../references/skill-rules.md#round-closure) step 4):
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"delegated","round":"dev"}'
@@ -160,6 +158,10 @@ Run the steps below for every delegation: once for a single issue, once per grou
     ```bash
     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-agents","step":"child-open","agent_type":"[AGENT_TYPE]","agent_id":"[AGENT_OR_TASK_ID]","runtime_agent_type":"[RUNTIME_AGENT_TYPE]","agent_type_fallback":[FALLBACK_REASON_JSON_OR_NULL]}'
     ```
+
+### Bind the implementation round
+
+For a single hosted approved Linear mirror whose implementation round carries no exception, send `Hosted approved no-change: bind [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail). Before asking for a replacement round, compare the worktree's `git rev-parse HEAD` with `orch-runtime state get --item [ISSUE_ID] /pre_delegate_sha`. An unread value holds delegation. Where HEAD moved, keep the original baseline and delegate without the no-change option. Where HEAD matches, ask with the replacement token. Wait for the fleet controller to confirm the binding before recording the delegation time. The controller follows [Hosted approved no-change](#hosted-approved-no-change).
 
 ### Single issue
 
@@ -327,11 +329,7 @@ A round that meets the [Stalled round](../references/skill-rules.md#stalled-roun
    1. Write `[WORKTREE_PATH]/tmp/orch-op-[ISSUE_ID].json` with the harness file tool as `{"op": "reconcile-round", "round_id": "[DEV_ROUND_ID]"}`.
    2. Run it with the `op --request` command of [Close The Round's Stages](#close-the-rounds-stages).
 2. Run the recovery per [Stalled round](../references/skill-rules.md#stalled-round).
-3. On a `redelegate` line, the printed round id is already `dev_round_id`. Apply the cleanup condition to that round's prune with § 2 step 5's request file, then take the rest of the `redelegate` steps:
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/prune-round-[ISSUE_ID].json
-   ```
+3. On a `redelegate` line, the printed round id is already `dev_round_id`. Follow the [redelegation steps](../references/skill-rules.md#stalled-round), using § 2 step 5's request file for any prune.
 
 ### Acceptance table
 
@@ -451,7 +449,7 @@ On the fleet controller, write this request to scratch and run `orch-runtime op 
 1. On a `bind` ask, require `.result.report.state == "bound"` and reply with that result. The controller reads the owning host's open round and live HEAD before delegation. It keeps the first binding for the item and round in its fleet record.
 2. On a `settle` ask, use `mode: "verify"`. Require `.result.report.state == "verified"`. Read `.result.report.proof` and the approved `.result.report.body`. Continue only when the clause permits the end and the summary supplies the comparison it requires.
 3. Change `mode` to `accept` and add the unchanged `proof` object beside it. Run the same command. The controller checks the approval and delegated HEAD before asking the host to close. The host's stage is provisional until the controller records the confirmed result.
-4. Require `.result.report.state == "accepted"`, a confirmed summary and matching `completion.issue`, `completion.round_id` and `completion.commit`. Retry the same request after an unconfirmed host reply or a failed summary post. Any other refusal holds completion with its cause.
+4. Require `.result.report.state == "accepted"`, a confirmed summary and matching `completion.issue`, `completion.round_id` and `completion.commit`. Retry the same request after an unconfirmed host reply or a failed summary post. After a relaunch, use the same round on the confirmed retained checkout so the controller can reconcile its existing binding. Any other refusal holds completion with its cause.
 5. Complete the tracker item through [start-worktree.md § 2](start-worktree.md#2-implement) from the controller checkout. Reply to the lane with the tracker outcome or refusal.
 
 ### The exception file
