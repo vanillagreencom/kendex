@@ -10048,6 +10048,58 @@ fn a_herdr_controllers_model_switch_publishes_the_successor_and_retains_fleet_tm
         predecessor["herdr"]["terminal"]["core"]
     );
     assert_ne!(successor["herdr"]["terminal"]["address"], address);
+
+    let generation = successor["generation"].as_u64().unwrap();
+    let mut fleet = runner.fleet();
+    fleet["tmux"]["session"] = json!(server.session);
+    runner.write_fleet(&fleet);
+    let mut transfer = request_for(&successor, &root, "live");
+    transfer["expected"] = json!({
+        "herdr": successor["herdr"], "generation": generation,
+        "launch_line": successor["launch_line"], "cwd": successor["cwd"],
+        "session_id": successor["session_id"], "pending": successor["pending"],
+    });
+    let brief = root.join("return-to-tmux.md");
+    std::fs::write(&brief, "Continue on tmux.\n").unwrap();
+    transfer["brief_file"] = json!(brief);
+    let request = root.join("return-to-tmux.json");
+    std::fs::write(&request, transfer.to_string()).unwrap();
+    let output = runner.run_in(
+        &root,
+        &[
+            "op",
+            "--fleet",
+            "--effect-exit",
+            "--request",
+            request.to_str().unwrap(),
+        ],
+        &[
+            ("AGENT_RUNTIME_HOST", "tmux"),
+            ("AGENT_RUNTIME_TMUX_SESSION", ""),
+            ("HC_SOCKET", socket.to_str().unwrap()),
+            ("TMUX", ""),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    let intent =
+        runner.wait_intent_settled(&format!("request-transfer:overseer:{generation}:"), SETTLE);
+    assert_eq!(intent["outcome"], "confirmed", "{intent}");
+    let current = runner.fleet()["controller"].clone();
+    assert_eq!(
+        current["generation"],
+        generation + 1,
+        "{}\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output),
+        runner.fleet()["intents"]
+    );
+    assert_eq!(current["server_socket"], fleet_socket);
+    assert!(current["pane"].is_string(), "{current}");
 }
 
 /// The recovery the real hook asked after a model switch, followed to its
@@ -11314,12 +11366,24 @@ fn a_dead_herdr_controller_resumes_its_recorded_session_without_a_tmux_socket() 
     let core = PrivateHerdrController::start(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
     let socket = core.root.join("hc.sock");
     let state = agent_runtime::record::fleet_path(&root);
+    let proof = root.join("resume-caller-proof.json");
+    let harness = root.join("claude");
+    let stub = std::fs::read_to_string(stub("stub-confirm")).unwrap();
+    let trigger = "while IFS= read -r line; do\n";
+    assert_eq!(stub.matches(trigger).count(), 1);
+    let q = |path: &Path| agent_runtime::launch::shell_quote(path.to_str().unwrap());
+    write_executable(&harness, stub.replace(trigger, &format!(
+        "{trigger}  if [ \"$line\" = 'prove resumed caller' ]; then\n    HC_SOCKET=/unavailable {} controller status --record {} --herdr-terminal \"$AGENT_RUNTIME_TERMINAL\" > {}\n    continue\n  fi\n",
+        q(agent_runtime()), q(&state), q(&proof),
+    )));
+    let harness_setting = format!("claude={}", harness.display());
     let start = runner.op_fleet_env(
         &json!({"op": "start-controller", "controller": pending(&root)}),
         &[
             ("AGENT_RUNTIME_HOST", "hc"),
             ("HC_SOCKET", socket.to_str().unwrap()),
             ("TMUX", ""),
+            ("AGENT_RUNTIME_HARNESS_BINARIES", &harness_setting),
         ],
     );
     let started = effect_report(&start);
@@ -11369,6 +11433,7 @@ fn a_dead_herdr_controller_resumes_its_recorded_session_without_a_tmux_socket() 
             ("AGENT_RUNTIME_HOST", "tmux"),
             ("HC_SOCKET", socket.to_str().unwrap()),
             ("TMUX", ""),
+            ("AGENT_RUNTIME_HARNESS_BINARIES", &harness_setting),
         ],
     );
     assert!(
@@ -11389,6 +11454,43 @@ fn a_dead_herdr_controller_resumes_its_recorded_session_without_a_tmux_socket() 
     );
     assert_ne!(resumed["herdr"]["terminal"]["address"], address);
     assert!(resumed.get("server_socket").is_none(), "{resumed}");
+
+    let terminal = &resumed["herdr"]["terminal"];
+    let core_id = terminal["core"]["id"].as_str().unwrap();
+    let address = terminal["address"].as_str().unwrap();
+    for (terminal, published) in [
+        (format!("{core_id}/{address}"), true),
+        (format!("different-core/{address}"), false),
+    ] {
+        let out = runner.run(&[
+            "state",
+            "inspect",
+            "--fleet",
+            "--start-controller-herdr",
+            &terminal,
+        ]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let result = &reply(&out)["result"];
+        assert_eq!(
+            result["controller"]["published_here"], published,
+            "{result}"
+        );
+        if published {
+            assert_eq!(result["start"]["publication_proved"], true, "{result}");
+            assert_eq!(result["start"]["retired"], true, "{result}");
+            assert_eq!(
+                result["start"]["session_id"], resumed["session_id"],
+                "{result}"
+            );
+        } else {
+            assert!(result["start"].is_null(), "{result}");
+        }
+    }
+    core.run(&["send", address, "prove resumed caller"]);
+    let proof = wait_reply(&proof, SETTLE, || resumed.to_string());
+    assert_eq!(proof["ok"], true, "{proof}");
+    assert_eq!(proof["result"]["binding"], "bound", "{proof}");
+    assert_eq!(proof["result"]["open_intents"], json!([]), "{proof}");
 }
 
 /// The checkout a resume starts from, by what stands before it.

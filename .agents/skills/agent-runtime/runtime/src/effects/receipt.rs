@@ -196,6 +196,16 @@ enum HerdrOutcome {
     SocketDirectoryUnsafe,
 }
 
+pub enum HerdrOpened {
+    Live {
+        terminal: host::HerdrTerminal,
+        original: crate::process::Identity,
+    },
+    Ended {
+        cause: &'static str,
+    },
+}
+
 impl HerdrReceipt {
     pub fn for_record(record: &Path, attempt: &str) -> Result<Self> {
         check_attempt(attempt)?;
@@ -254,7 +264,7 @@ impl HerdrReceipt {
         &self,
         core: &host::HerdrCore,
         acknowledged: Option<&host::HerdrTerminal>,
-    ) -> Result<Option<(host::HerdrTerminal, crate::process::Identity)>> {
+    ) -> Result<Option<HerdrOpened>> {
         let Some(bytes) = read_bytes(&self.path)? else {
             return Ok(None);
         };
@@ -272,8 +282,13 @@ impl HerdrReceipt {
         }
         match wire.outcome {
             HerdrOutcome::Opened => {
-                let original = terminal.launch_identity(&self.attempt)?;
-                Ok(Some((terminal, original)))
+                let disposition = terminal.launch_disposition(&self.attempt, wire.pid)?;
+                Ok(Some(match disposition {
+                    host::HerdrLaunchDisposition::Live(original) => {
+                        HerdrOpened::Live { terminal, original }
+                    }
+                    host::HerdrLaunchDisposition::Ended(cause) => HerdrOpened::Ended { cause },
+                }))
             }
             HerdrOutcome::SocketDirectoryUnsafe => {
                 if terminal.socket_directory_refused(&self.attempt, wire.pid)? {

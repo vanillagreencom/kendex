@@ -70,6 +70,19 @@ impl<T, H> TerminalHost<T, H> {
             Self::Herdr { .. } => None,
         }
     }
+    pub fn herdr(&self) -> Option<&H> {
+        match self {
+            Self::Tmux(_) => None,
+            Self::Herdr { herdr } => Some(herdr),
+        }
+    }
+
+    fn launch_host(&self) -> crate::settings::LaunchHost {
+        match self {
+            Self::Tmux(_) => crate::settings::LaunchHost::Tmux,
+            Self::Herdr { .. } => crate::settings::LaunchHost::Herdr,
+        }
+    }
 }
 
 /// Published terminal and harness identity. The tmux server start is
@@ -507,17 +520,14 @@ pub enum Phase {
 }
 
 impl Phase {
-    /// Whether this phase has reserved or opened a terminal on Herdr.
-    pub fn uses_herdr(&self) -> bool {
+    pub(crate) fn launch_host(&self) -> Option<crate::settings::LaunchHost> {
         match self {
-            Self::Opening { opening } => matches!(opening.host, TerminalHost::Herdr { .. }),
+            Self::Opening { opening } => Some(opening.host.launch_host()),
             Self::WindowOpened { opened }
             | Self::Delivering { opened, .. }
             | Self::Delivered { opened, .. }
-            | Self::IdentityRead { opened, .. } => {
-                matches!(opened.host, TerminalHost::Herdr { .. })
-            }
-            Self::CloudCreate { .. } | Self::Preparing { .. } => false,
+            | Self::IdentityRead { opened, .. } => Some(opened.host.launch_host()),
+            Self::CloudCreate { .. } | Self::Preparing { .. } => None,
         }
     }
 
@@ -741,6 +751,10 @@ pub struct ObligationRecord {
     pub discharged: Vec<Discharged>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signalled: bool,
+    /// Whether the stop of this intent's recorded Herdr predecessor was
+    /// authorized before signalling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub herdr_retirement: bool,
     /// Independent stale readings per recorded identity (`pid:start`), one
     /// per run that read the pid live under another start; the second
     /// settles the identity.
@@ -881,6 +895,7 @@ impl ObligationRecord {
         self.standing == other.standing
             && self.discharged == other.discharged
             && self.signalled == other.signalled
+            && self.herdr_retirement == other.herdr_retirement
             && self.stale == other.stale
     }
 
