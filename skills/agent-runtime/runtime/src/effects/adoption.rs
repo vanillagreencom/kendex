@@ -14,7 +14,7 @@ use crate::controller::{
 };
 use crate::error::{Error, Result};
 use crate::intent::Intent;
-use crate::journal::{self, intents};
+use crate::journal;
 use crate::record::{self, Document, Locking};
 use crate::settings::Judged;
 
@@ -91,7 +91,7 @@ fn adopt_controller(
     r: &AdoptController,
     read: &AdoptionRead,
 ) -> Result<ControllerAdopted> {
-    refuse_open(&intents(path, doc)?)?;
+    refuse_open(&journal::intents_matching(path, doc, Intent::open)?)?;
     let current: Option<Overseer> = record::field(path, doc, MEMBER)?;
     let prior_generation = current.as_ref().and_then(|o| o.generation).unwrap_or(0);
     let home = match &read.home {
@@ -416,7 +416,8 @@ mod tests {
         fleet["intents"] = json!([{
             "id": "request-transfer:overseer:3:1-1", "op": "request-transfer",
             "target": "overseer:3", "created_at": "2026-01-29T15:20:00Z",
-            "outcome": "not-started"
+            "outcome": "not-started",
+            "obligations": {"standing": [{"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}}]}
         }]);
         fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
         let err = apply_adoption(&path, &request, &read(false), None, &seats, LOCK).unwrap_err();

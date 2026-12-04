@@ -4405,17 +4405,19 @@ fn answered(stdout: bool, line: &str, status: i32) -> ! {
     std::process::exit(status)
 }
 
-/// What every `op` request is given before its own route: an overseer's
-/// start or transfer opens on the overseer's own handoff and takeover brief
-/// where it names none, a start's watch reaches the start's mailbox and
-/// server, and the settings refuse what they forbid before any transition,
-/// such as a succession under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`.
-/// The brief is written once the request's intent stands.
+/// Before other requests take their own routes, give a start its handoff,
+/// brief and watch reach, and admit the request against settings. Fleet
+/// dispatch prepares transfers once it knows whether they are fresh.
 fn prepared(
     request: &mut Request,
     path: &Path,
     settings: &Settings,
 ) -> Result<Option<ops::successor::HeldBrief>> {
+    // Fleet dispatch prepares a fresh transfer only after resolving a
+    // recorded one. A replay never needs a new brief or launch admission.
+    if matches!(request, Request::RequestTransfer(_)) {
+        return Ok(None);
+    }
     let held_brief = ops::successor::overseer_defaults(request, path)?;
     effects::companion_reach(request, settings)?;
     ops::admit(request, settings)?;

@@ -1224,7 +1224,7 @@ impl Operation<'_> {
     }
 
     pub(super) fn nothing_stands(&self) -> bool {
-        self.obligations.record().standing.is_empty()
+        !self.obligations.has_resources()
     }
 
     /// The companion job a start owes: its claimant's record read first,
@@ -1314,6 +1314,7 @@ impl Operation<'_> {
                 | Obligation::Pid { .. }
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt => continue,
@@ -1380,12 +1381,23 @@ impl Operation<'_> {
                 | Obligation::Pid { .. }
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt => {}
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn transfer_stop_end(&self, progress: &crate::intent::TmuxTransfer) -> Reading<()> {
+        match &progress.execution {
+            Some(crate::intent::TransferExecution::Ended) => Reading::Gone,
+            Some(crate::intent::TransferExecution::Guarded { group }) => group_reading(group),
+            None => Reading::Unreadable {
+                cause: "stop-job-unbound",
+            },
+        }
     }
 
     /// Whether the record says a job of this intent ended by its own read,
@@ -1429,6 +1441,7 @@ fn watch_job_of(job: &Obligation) -> WatchJob {
         | Obligation::Pid { .. }
         | Obligation::Pane { .. }
         | Obligation::PaneUnaddressed { .. }
+        | Obligation::TmuxTransfer { .. }
         | Obligation::Window { .. }
         | Obligation::HerdrTerminal { .. }
         | Obligation::Receipt => WatchJob {
@@ -2450,7 +2463,7 @@ mod tests {
         let intent: Intent = serde_json::from_value(json!({
             "id": ID, "op": "request-transfer", "target": "overseer:3",
             "created_at": env.iso(), "outcome": "not-started", "owner": env.owner,
-            "obligations": {"standing": [], "discharged": [], "signalled": false}
+            "obligations": {"standing": [{"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}}], "discharged": [], "signalled": false}
         }))
         .unwrap();
         let mut fleet: Value = serde_json::from_str(super::super::testing::FLEET).unwrap();
@@ -3056,7 +3069,7 @@ mod tests {
             "id": "request-transfer:overseer:3:1-1", "op": "request-transfer",
             "target": "overseer:3",
             "created_at": "2026-01-29T15:20:00Z", "outcome": "not-started", "owner": owner,
-            "obligations": {"standing": [], "discharged": [], "signalled": false}
+            "obligations": {"standing": [{"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}}], "discharged": [], "signalled": false}
         }))
         .unwrap();
         let mut fleet: Value = serde_json::from_str(super::super::testing::FLEET).unwrap();
@@ -3262,7 +3275,7 @@ mod tests {
             "id": "request-transfer:overseer:3:1-1", "op": "request-transfer",
             "target": "overseer:3",
             "created_at": "2026-01-29T15:20:00Z", "outcome": "not-started", "owner": owner,
-            "obligations": {"standing": [{"kind": "job-sidecar", "record": record::job_record_path(dir.path(), "request-transfer:overseer:3:1-1").display().to_string(), "role": "job"}],
+            "obligations": {"standing": [{"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}}, {"kind": "job-sidecar", "record": record::job_record_path(dir.path(), "request-transfer:overseer:3:1-1").display().to_string(), "role": "job"}],
                 "discharged": [], "signalled": false}
         }))
         .unwrap();

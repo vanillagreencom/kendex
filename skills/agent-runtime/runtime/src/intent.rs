@@ -407,6 +407,83 @@ impl Phase {
             Phase::Opening { .. } | Phase::CloudCreate { .. } | Phase::Preparing { .. } => None,
         }
     }
+
+    pub(crate) fn bound_session_id(&self) -> Option<&str> {
+        match self {
+            Phase::Delivered { session, .. }
+            | Phase::Delivering {
+                session: Some(session),
+                ..
+            } => Some(&session.session_id),
+            _ => self.opened()?.session_id.as_deref(),
+        }
+    }
+}
+
+/// The stop evidence for this transfer only. Other effects can set the
+/// intent-wide signal bit without giving authority over the predecessor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum TransferStop {
+    #[default]
+    Unsent,
+    Uncertain,
+    Sent,
+    ProvedUnsent,
+    Survived,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferAbort {
+    pub note: String,
+    pub cause: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_kind: Option<crate::stop::Kind>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub diagnostics: Map<String, Value>,
+}
+
+impl TransferAbort {
+    pub(crate) fn new(note: &str, cause: &str) -> Self {
+        Self {
+            note: note.to_owned(),
+            cause: cause.to_owned(),
+            account: None,
+            stop_kind: None,
+            diagnostics: Map::new(),
+        }
+    }
+}
+
+/// How to prove that the last possibly signalled stop cannot send another
+/// command. An unanswered command can outlive the Rust call that timed out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum TransferExecution {
+    Guarded { group: Identity },
+    Ended,
+}
+
+/// A versioned member of the obligation set. An older runtime rejects this
+/// obligation kind rather than reconciling a transfer with weaker rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TmuxTransfer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<Identity>,
+    pub stop: TransferStop,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<TransferExecution>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_in_progress: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort: Option<TransferAbort>,
+    /// First exact observation that the stop execution ended, before grace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_ended_ms: Option<u64>,
 }
 
 /// One recorded handle of an operation's target, typed by what it is. A
@@ -416,12 +493,17 @@ impl Phase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Obligation {
+    TmuxTransfer {
+        progress: TmuxTransfer,
+    },
     /// A process identity (pid and start) the record names or the effect
     /// read.
     Process(Identity),
     /// A pid recorded with no start: no identity reads it, but a pid nothing
     /// holds proves the recorded process gone.
-    Pid { pid: u32 },
+    Pid {
+        pid: u32,
+    },
     Pane {
         pane: String,
         server: u64,
@@ -434,10 +516,15 @@ pub enum Obligation {
     },
     /// A pane recorded with no server, which a record may carry: this
     /// host cannot address it, and the record does not prove it absent.
-    PaneUnaddressed { pane: String },
+    PaneUnaddressed {
+        pane: String,
+    },
     /// A launcher was asked for a window on this server and no pane id was
     /// recorded yet: a window possibly opened.
-    Window { server: u64, server_start: u64 },
+    Window {
+        server: u64,
+        server_start: u64,
+    },
     /// The pane's receipt was armed: an obligation until read.
     Receipt,
     /// The job launcher was asked and its record not yet read: a job
@@ -445,9 +532,13 @@ pub enum Obligation {
     /// the ask named, the one address the record is read at:
     /// the intent's own job record for a transfer or a stop, the
     /// watch's runner record beside the fleet state for a start's watch.
-    JobSidecar { record: String },
+    JobSidecar {
+        record: String,
+    },
     /// The detached job runs as this transient user unit.
-    JobUnit { unit: String },
+    JobUnit {
+        unit: String,
+    },
     /// The detached job leads this process group, by the identity its child
     /// wrote before it ran.
     JobGroup(Identity),
@@ -455,7 +546,9 @@ pub enum Obligation {
     /// `unwound-failed` without reading the leader's start, and the key is
     /// read in the kernel's table, the child whose pid it is and every member
     /// of its group, until neither stands.
-    JobPgid { pgid: u32 },
+    JobPgid {
+        pgid: u32,
+    },
 }
 
 /// The part a recorded handle plays in its intent: the target's own harness
@@ -573,6 +666,14 @@ pub fn launch_obligations(launch: Option<&LaunchIdentity>) -> Vec<Obligation> {
 }
 
 impl ObligationRecord {
+    pub fn tmux_transfer(&self) -> Option<&TmuxTransfer> {
+        self.standing_obligations()
+            .find_map(|obligation| match obligation {
+                Obligation::TmuxTransfer { progress } => Some(progress),
+                _ => None,
+            })
+    }
+
     /// Move every standing obligation `which` selects to the discharged set
     /// under `by`, each keeping its role; how many moved.
     pub fn discharge_where(&mut self, which: impl Fn(&Obligation) -> bool, by: &str) -> usize {
@@ -656,7 +757,8 @@ impl ObligationRecord {
                 | Obligation::Pane { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::PaneUnaddressed { .. } => true,
-                Obligation::Window { .. }
+                Obligation::TmuxTransfer { .. }
+                | Obligation::Window { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
                 | Obligation::JobUnit { .. }
@@ -766,6 +868,23 @@ pub struct Intent {
 }
 
 impl Intent {
+    pub fn transfer_socket(&self) -> Option<&std::path::Path> {
+        if self.op != EffectOp::RequestTransfer {
+            return None;
+        }
+        self.obligations
+            .as_ref()
+            .and_then(ObligationRecord::tmux_transfer)?
+            .socket
+            .as_deref()
+            .or_else(|| match self.phase.as_ref()? {
+                Phase::Opening { opening } => Some(std::path::Path::new(&opening.socket)),
+                phase => phase
+                    .opened()
+                    .map(|opened| std::path::Path::new(&opened.socket)),
+            })
+    }
+
     /// Whether the effect may still be in flight: its outcome is not final
     /// and no reconciliation closed it.
     pub fn open(&self) -> bool {

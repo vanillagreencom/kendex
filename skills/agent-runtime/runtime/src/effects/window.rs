@@ -160,7 +160,7 @@ pub fn opening_observation(op: &str, note: &str, cause: Option<&str>) -> Value {
 /// none where it closed or was already gone.
 pub fn close_idle_shell(runner: &Pane, shell: &str) -> Option<String> {
     match host::lone_idle_shell_pane(&runner.server, shell) {
-        Reading::Live(Some(shell)) => match host::kill_window(&shell) {
+        Reading::Live(Some(shell)) => match host::kill_pane(&shell) {
             Close::Closed | Close::AlreadyGone => None,
             Close::Unreadable { cause } => Some(cause),
         },
@@ -188,7 +188,7 @@ fn recovered_failed(
     cause: Option<&'static str>,
     obligations: &Obligations,
 ) -> Recovered {
-    if obligations.record().standing.is_empty() {
+    if !obligations.has_resources() {
         Recovered::Failed { note, cause }
     } else {
         Recovered::Pending {
@@ -965,7 +965,12 @@ impl Operation<'_> {
                 // The caller can stop the runner as soon as the wait returns.
                 match screen.expect("the verification bound reads the pane") {
                     Ok(screen) => observation["screen_tail"] = json!(observe::screen_tail(&screen)),
-                    Err(error) => observation["screen_cause"] = json!(error.to_string()),
+                    Err(error) => {
+                        if answer_wait.is_some() && observation.get("cause").is_none() {
+                            observation["cause"] = json!("delivery-screen-unreadable");
+                        }
+                        observation["screen_cause"] = json!(error.to_string());
+                    }
                 }
                 return Ok(TurnConfirm::Unconfirmed { observation });
             }
@@ -1226,11 +1231,22 @@ impl Operation<'_> {
                     }
                 }
             },
-            Reading::Gone => match host::pane_fields(server, &registered.pane) {
-                // The pane was adopted above, so its key stands and a token
-                // mints for the close.
-                Reading::Live(fields) => {
-                    let cause = match self.standing_pane(fields.pane) {
+            Reading::Gone => match host::pane_state(server, &registered.pane) {
+                Reading::Live(host::PaneState::Running(_))
+                    if self.op == crate::intent::EffectOp::RequestTransfer =>
+                {
+                    Recovered::Pending {
+                        note: "harness-exited",
+                        cause: Some("pane-foreground-changed".to_owned()),
+                    }
+                }
+                // A retained pane still has an exact key even after its
+                // recorded program exited.
+                Reading::Live(
+                    host::PaneState::Running(host::PaneFields { pane, .. })
+                    | host::PaneState::Dead(pane),
+                ) => {
+                    let cause = match self.standing_pane(pane) {
                         Ok(token) => match self.close_pane(token)? {
                             Close::Closed => "pane-closed",
                             Close::AlreadyGone => "pane-gone",

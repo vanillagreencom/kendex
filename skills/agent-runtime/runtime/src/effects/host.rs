@@ -20,7 +20,7 @@ use crate::reading::Reading;
 use crate::session;
 use serde_json::{Value, json};
 
-use super::obligations::{Discharge, PaneEnd, PaneRef, ProcessEnd, Standing};
+use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ProcessEnd, Standing};
 use super::prepare::Kept;
 use super::{
     Close, Operation, POLL, Pane, Run, Server, Target, fleet_view, overseer_target_of, pid_value,
@@ -29,7 +29,10 @@ use super::{
 use crate::controller::{AdoptController, AdoptionHostRead, AdoptionRead, ControllerAdopted};
 use crate::error::{Error, Result};
 use crate::intent::Intent;
-use crate::intent::{BoundSession, Obligation, OpenedPane, Phase, Role};
+use crate::intent::{
+    BoundSession, Obligation, OpenedPane, Phase, Role, TmuxTransfer, TransferAbort,
+    TransferExecution, TransferStop,
+};
 
 /// The job record of the tmux server a fleet start made, beside the fleet
 /// state: the server's lifetime owner.
@@ -566,19 +569,27 @@ impl Run<'_> {
         named: Option<&str>,
         fallback: Option<&str>,
     ) -> Result<(Server, String)> {
-        let socket = self.reach.socket()?.to_path_buf();
+        self.fleet_server_at(self.reach.socket()?, named, fallback)
+    }
+
+    fn fleet_server_at(
+        &self,
+        socket: &Path,
+        named: Option<&str>,
+        fallback: Option<&str>,
+    ) -> Result<(Server, String)> {
         let session = session_of(named, self.settings.tmux_session.as_deref(), fallback)?;
-        let server = match host::server(&socket) {
+        let server = match host::server(socket) {
             Ok(server) => server,
             Err(e) => {
-                if !host::server_absent(&e) || !self.recorded_socket(&socket)? {
+                if !host::server_absent(&e) || !self.recorded_socket(socket)? {
                     return Err(e);
                 }
-                self.started_server(&socket, &session)?
+                self.started_server(socket, &session)?
             }
         };
         if !host::session_present(&server, &session)? {
-            if !self.recorded_socket(&socket)? {
+            if !self.recorded_socket(socket)? {
                 return Err(crate::Error::refused(
                     "tmux-session-missing",
                     &[
@@ -740,7 +751,11 @@ impl Operation<'_> {
     /// The session the pane `id` stands in on the server the opener names;
     /// none where none is named or that pane or server cannot be read.
     pub fn pane_session(&self, id: &str) -> Option<String> {
-        let server = host::server(self.run.reach.socket.as_deref()?).ok()?;
+        let transfer = self.obligations.record().tmux_transfer();
+        let socket = transfer
+            .and_then(|transfer| transfer.socket.as_deref())
+            .or(self.run.reach.socket.as_deref())?;
+        let server = host::server(socket).ok()?;
         match host::pane_state(&server, id) {
             crate::reading::Reading::Live(host::PaneState::Running(fields)) => {
                 Some(fields.pane.session)
@@ -757,7 +772,15 @@ impl Operation<'_> {
         named: Option<&str>,
         fallback: Option<&str>,
     ) -> Result<(Server, String)> {
-        self.run.fleet_server(named, fallback)
+        match self
+            .obligations
+            .record()
+            .tmux_transfer()
+            .and_then(|transfer| transfer.socket.as_deref())
+        {
+            Some(socket) => self.run.fleet_server_at(socket, named, fallback),
+            None => self.run.fleet_server(named, fallback),
+        }
     }
 
     /// The server's own process identity, read live before a window opens on
@@ -812,6 +835,17 @@ impl Operation<'_> {
             })?;
         }
         Ok(read)
+    }
+
+    /// A transfer can settle an ended runner after the same two independent
+    /// stale reads that settle its recorded process obligation.
+    pub(crate) fn read_transfer_runner(&mut self, id: &Identity) -> Result<ProcessRead> {
+        Ok(match self.read_process(id)? {
+            ProcessRead::Stale { .. } if self.obligations.stale_readings(id) >= 2 => {
+                ProcessRead::Gone
+            }
+            read => read,
+        })
     }
 
     /// This run read `id` stale: counted once per run as one independent
@@ -996,6 +1030,7 @@ impl Operation<'_> {
                 Obligation::Process(_)
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -1096,6 +1131,7 @@ impl Operation<'_> {
                 Obligation::Process(_)
                 | Obligation::Pane { .. }
                 | Obligation::PaneUnaddressed { .. }
+                | Obligation::TmuxTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
@@ -1334,7 +1370,7 @@ impl Operation<'_> {
 
     /// Close the standing pane alone by exact id, as `close_window` closes
     /// its window.
-    pub(super) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
+    pub(crate) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
         let close = host::kill_pane(pane.key());
@@ -1425,6 +1461,9 @@ impl Operation<'_> {
         };
         Ok(match observed {
             Observed::Present(pane) => match self.standing_pane(pane) {
+                Ok(token) if self.op == crate::intent::EffectOp::RequestTransfer => {
+                    WindowClose::Window(self.close_pane(token)?)
+                }
                 Ok(token) => WindowClose::Window(self.close_window(token)?),
                 Err(_) => unreachable!("the pane read by its standing key stands"),
             },
@@ -1486,6 +1525,142 @@ impl Operation<'_> {
             })?;
         }
         Ok(proof)
+    }
+
+    pub(crate) fn return_transfer_predecessor(
+        &mut self,
+        progress: TmuxTransfer,
+        by: &str,
+    ) -> Result<()> {
+        self.obligations.return_predecessor(by);
+        self.record_transfer(progress)
+    }
+
+    pub(crate) fn transfer_stop_binding_matches(&self, overseer: &Overseer) -> Result<bool> {
+        let progress = self.obligations.transfer();
+        if progress
+            .predecessor
+            .as_ref()
+            .is_some_and(|recorded| predecessor_identity(overseer).as_ref() != Some(recorded))
+        {
+            return Ok(false);
+        }
+        if matches!(progress.stop, TransferStop::Sent | TransferStop::Uncertain) {
+            let recorded = self.obligations.record();
+            let handles = Obligations::of_overseer(overseer)?;
+            return Ok(handles
+                .record()
+                .standing_obligations()
+                .all(|handle| recorded.role_of(handle) == Some(Role::Predecessor)));
+        }
+        Ok(true)
+    }
+
+    /// Record the stop attempt before spawning the signal command. A
+    /// first provably unsent result returns the exact handles in the same
+    /// write as the abort. A later unsent result leaves earlier evidence.
+    pub(crate) fn stop_transfer_predecessor(
+        &mut self,
+        overseer: &Overseer,
+        identity: &Identity,
+        owns: &dyn Fn(&str) -> bool,
+    ) -> Result<Stop> {
+        if !self.transfer_stop_binding_matches(overseer)? {
+            return Err(Error::refused("predecessor-binding-changed", &[]));
+        }
+        let grace = self.run.close_grace.get()?;
+        let mut progress = self.obligations.transfer();
+        let guard = host::GroupGuard::start()
+            .map_err(|error| error.to_string())
+            .and_then(|guard| match process::identity(guard.process_id()) {
+                Reading::Live(group) => Ok((guard, group)),
+                Reading::Gone => Err("stop-guard-ended".to_owned()),
+                Reading::Unreadable { cause } => Err(cause.to_owned()),
+            });
+        let (guard, group) = match guard {
+            Ok(guard) => guard,
+            Err(cause) => {
+                if progress.stop == TransferStop::Unsent {
+                    progress.stop = TransferStop::ProvedUnsent;
+                    progress.abort = Some(TransferAbort::new("predecessor-unreadable", &cause));
+                    self.return_transfer_predecessor(progress, "not-signalled")?;
+                }
+                return Ok(Stop::Unreadable {
+                    pid: identity.pid,
+                    cause,
+                    signalled: false,
+                });
+            }
+        };
+        progress.predecessor = Some(identity.clone());
+        let previous = progress.clone();
+        debug_assert!(progress.abort.is_none());
+        progress.stop_in_progress = true;
+        progress.execution = Some(TransferExecution::Guarded {
+            group: group.clone(),
+        });
+        progress.job_ended_ms = None;
+        if progress.stop == TransferStop::Unsent {
+            progress.stop = TransferStop::Uncertain;
+        }
+        self.obligations.extend(Obligations::of_overseer(overseer)?);
+        let token = self
+            .standing_process(identity)
+            .ok_or_else(|| Error::refused("predecessor-not-standing", &[]))?;
+        self.check_process_token(&token)?;
+        self.obligations.update_transfer(progress.clone());
+        self.write_signal()?;
+
+        let answer = process::stop_tree_in(token.key(), owns, grace, Some(&guard))?;
+        // Keep the pipe armed on the normal path too. An unanswered helper
+        // can leave another process in the group even after its call ends.
+        drop(guard);
+        let deadline = self.verify_deadline()?;
+        loop {
+            match super::job::group_reading(&group) {
+                Reading::Gone => {
+                    progress.execution = Some(TransferExecution::Ended);
+                    progress.stop_in_progress = false;
+                    break;
+                }
+                Reading::Live(()) if self.now() < deadline => self.pause(),
+                Reading::Live(()) | Reading::Unreadable { .. } => break,
+            }
+        }
+        match &answer {
+            Stop::Unreadable {
+                cause,
+                signalled: false,
+                ..
+            } if previous.stop == TransferStop::Unsent => {
+                progress.stop = TransferStop::ProvedUnsent;
+                progress.abort = Some(TransferAbort::new("predecessor-unreadable", cause));
+                self.return_transfer_predecessor(progress, "not-signalled")?;
+                return Ok(answer);
+            }
+            Stop::Stopped { .. } | Stop::Timeout { .. } => progress.stop = TransferStop::Sent,
+            Stop::AlreadyGone
+            | Stop::IdentityStale
+            | Stop::Unreadable {
+                signalled: false, ..
+            } => {
+                progress = previous;
+            }
+            Stop::Unreadable {
+                signalled: true, ..
+            } => {}
+        }
+        if matches!(answer, Stop::Stopped { .. } | Stop::AlreadyGone) {
+            self.obligations.discharge(Discharge::Process {
+                identity: identity.clone(),
+                end: ProcessEnd::Stop(answer.clone()),
+            });
+        }
+        self.record_transfer(progress)?;
+        if matches!(answer, Stop::IdentityStale) {
+            self.note_stale(identity)?;
+        }
+        Ok(answer)
     }
 
     /// Stop the standing identity and the processes `owns` names below it

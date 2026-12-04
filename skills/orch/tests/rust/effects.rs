@@ -3438,7 +3438,7 @@ fn a_receipt_naming_a_dead_harness_fails_without_adopting_the_pane() {
             phase: "opening",
             identity: "predecessor live",
             observed: "receipt names a dead runner",
-            expect: "failed",
+            expect: "unconfirmed",
             plant: |runner, server| {
                 let predecessor = Owned::sleep();
                 let since = now_ms();
@@ -3469,12 +3469,23 @@ fn a_receipt_naming_a_dead_harness_fails_without_adopting_the_pane() {
             },
             check: |runner, server, report| {
                 assert_eq!(report["intent"]["observation"]["note"], "harness-exited");
-                assert_eq!(report["intent"]["observation"]["cause"], "pane-closed");
+                assert_eq!(
+                    report["intent"]["observation"]["cause"],
+                    "pane-foreground-changed"
+                );
                 assert_eq!(report["intent"]["observation"]["retired"], false);
                 let fleet = runner.fleet();
-                assert_eq!(fleet["controller"]["pending"], original_pending());
+                assert_eq!(fleet["controller"]["pending"], pending(runner.state_dir()));
                 assert_eq!(fleet["controller"]["generation"], 3);
-                closed_exactly(server, "%1", "%2");
+                let predecessor = fleet["controller"]["harness_pid"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(live(predecessor), "the predecessor keeps running");
+                let panes = server.panes();
+                assert!(panes.iter().any(|pane| pane == "%1"), "{panes:?}");
+                assert!(panes.iter().any(|pane| pane == "%2"), "{panes:?}");
             },
         },
     ]);

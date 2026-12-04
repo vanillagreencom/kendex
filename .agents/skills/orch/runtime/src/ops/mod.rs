@@ -632,10 +632,9 @@ pub(crate) fn admit_launch_key(item: &str, tracker: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-/// What the settings admit before any transition runs: the programs the
-/// request's duty needs on this computer ([`crate::ready`]), the keys its
-/// live effect reads ([`judge_effect_settings`]), then a start's or a
-/// transfer's own admission, the hand-over's.
+/// What the settings admit for a fresh request before its write: the
+/// programs its duty needs ([`crate::ready`]), the keys its effect reads
+/// ([`judge_effect_settings`]), and the hand-over's own admission.
 pub fn admit(request: &Request, settings: &Settings) -> Result<()> {
     let duty = match request {
         Request::LaunchLane(r) => {
@@ -863,7 +862,27 @@ pub fn fleet_transition(
             path, doc, r,
         )?))),
         Request::RequestTransfer(r) => Ok(Report::RequestTransfer(Box::new(
-            controller::request_transfer(path, doc, r, env)?,
+            controller::request_transfer_prepared(path, doc, r, env, |current| {
+                let Some(settings) = host().ok().and_then(|host| host.accounts) else {
+                    return Ok::<_, Error>((std::borrow::Cow::Borrowed(r), None));
+                };
+                let mut launch = request.clone();
+                successor::overseer_defaults(&mut launch, path)?;
+                admit(&launch, settings)?;
+                let Request::RequestTransfer(mut launch) = launch else {
+                    unreachable!("preparing a transfer preserves its operation");
+                };
+                agent_runtime::controller::successor::posture(
+                    &mut launch.successor,
+                    &settings.launch,
+                )?;
+                let socket = agent_runtime::effects::overseer_socket(current).or_else(|| {
+                    crate::effects::fleet_reach(settings)
+                        .ok()
+                        .and_then(|reach| reach.socket)
+                });
+                Ok((std::borrow::Cow::Owned(*launch), socket))
+            })?,
         ))),
         Request::StartController(r) => Ok(Report::StartController(Box::new(
             controller::start_controller(path, doc, r, env)?,

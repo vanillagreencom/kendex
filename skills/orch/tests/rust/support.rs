@@ -1909,13 +1909,53 @@ pub fn lane_intent(op: &str, item: &str, outcome: &str, phase: Option<Value>) ->
     intent
 }
 
+pub fn transfer_marker(phase: Option<&Value>) -> Value {
+    let mut marker = json!({"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}});
+    if let Some(socket) = phase.and_then(|phase| phase.get("socket")) {
+        marker["progress"]["socket"] = socket.clone();
+    }
+    marker
+}
+
 pub fn transfer_intent(phase: Option<Value>, original_pending: Option<Value>) -> Value {
+    let mut standing = vec![transfer_marker(phase.as_ref())];
+    if let Some(phase) = &phase {
+        if phase["phase"] == "opening" && (phase["asked"] == true || phase["pane"].is_string()) {
+            standing.push(json!({"kind": "receipt", "role": "runner"}));
+            if !phase["pane"].is_string() {
+                standing.push(json!({
+                    "kind": "window", "role": "runner", "server": phase["server"],
+                    "server_start": phase["server_start"],
+                }));
+            }
+        }
+        if let Some(pane) = phase["pane"].as_str() {
+            standing.push(json!({
+                "kind": "pane", "role": "runner", "server": phase["server"],
+                "server_start": phase["server_start"], "pane": pane,
+            }));
+        }
+        if let Some(identity) = phase.get("identity") {
+            standing.push(json!({
+                "kind": "process", "role": "runner", "pid": identity["pid"], "start": identity["start"],
+            }));
+        }
+        if phase["phase"] == "identity-read" {
+            let identity = json!({
+                "kind": "process", "role": "runner", "pid": phase["pid"], "start": phase["start"],
+            });
+            if !standing.contains(&identity) {
+                standing.push(identity);
+            }
+        }
+    }
     let mut intent = json!({
         "id": "request-transfer:overseer:3:1-1",
         "op": "request-transfer",
         "target": "overseer:3",
         "created_at": "2026-01-29T15:20:00Z",
         "outcome": "not-started",
+        "obligations": {"standing": standing},
     });
     if let Some(phase) = phase {
         intent["phase"] = phase;

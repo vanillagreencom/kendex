@@ -364,7 +364,8 @@ pub(crate) fn write_outcome<E: From<Error>>(
     }
 }
 
-/// The intent rows of the fleet record at `path`.
+/// The intent rows of the fleet record at `path` for read-only status.
+/// An operator can inspect an old transfer that needs to be finished by hand.
 pub fn intents(path: &Path, doc: &Document) -> Result<Vec<Intent>> {
     Ok(record::field(path, doc, "intents")?.unwrap_or_default())
 }
@@ -399,12 +400,41 @@ fn filter_intents<'de, D: serde::Deserializer<'de, Error = serde_json::Error>>(
 ) -> Result<Vec<Intent>> {
     let mut kept = Vec::new();
     for row in rows {
-        let intent = record::decode_field(path, "intents", row)?;
+        let intent = decode_intent(path, row)?;
         if matches(&intent) {
             kept.push(intent);
         }
     }
     Ok(kept)
+}
+
+fn decode_intent<'de>(
+    path: &Path,
+    row: impl serde::Deserializer<'de, Error = serde_json::Error>,
+) -> Result<Intent> {
+    let intent = record::decode_field::<Intent>(path, "intents", row)?;
+    require_supported_transfer(path, &intent)?;
+    Ok(intent)
+}
+
+pub(crate) fn require_supported_transfer(path: &Path, intent: &Intent) -> Result<()> {
+    if intent.open()
+        && intent.op == EffectOp::RequestTransfer
+        && intent
+            .obligations
+            .as_ref()
+            .and_then(crate::intent::ObligationRecord::tmux_transfer)
+            .is_none()
+    {
+        return Err(Error::refused(
+            "unsupported-open-transfer",
+            &[
+                ("path", &path.display().to_string()),
+                ("intent", &intent.id),
+            ],
+        ));
+    }
+    Ok(())
 }
 
 fn intent_rows<'a>(path: &Path, doc: &'a Document) -> Result<&'a [Value]> {
@@ -420,11 +450,11 @@ fn intent_rows<'a>(path: &Path, doc: &'a Document) -> Result<&'a [Value]> {
     }
 }
 
-/// Validate the same journal as `intents` with just one decoded row kept.
+/// Validate the acting journal with just one decoded row kept.
 pub fn find_intent(path: &Path, doc: &Document, id: &str) -> Result<(usize, Intent)> {
     let mut found = None;
     for (index, row) in intent_rows(path, doc)?.iter().enumerate() {
-        let intent = record::decode_field::<Intent>(path, "intents", row)?;
+        let intent = decode_intent(path, row)?;
         if found.is_none() && intent.id == id {
             found = Some((index, intent));
         }
@@ -845,6 +875,7 @@ pub fn record_progress(
             None => 1,
         };
         intent.obligations = Some(next.clone());
+        require_supported_transfer(path, &intent)?;
         record::set(row, "obligations", json(path, &next)?);
     }
     if record::same_document(path, row, &before)? {

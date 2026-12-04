@@ -370,8 +370,30 @@ pub fn run(
     locking: Locking,
     clock: &dyn Clock,
 ) -> Result<Option<Effected>> {
+    let mut launch;
+    let request = if let (Request::RequestTransfer(original), Report::RequestTransfer(transfer)) =
+        (request, report)
+        && let Effect::Persisted { intent } = &transfer.effect
+    {
+        let mut prepared = original.clone();
+        prepared.successor = transfer.pending.clone();
+        launch = Request::RequestTransfer(prepared);
+        if let Some(brief) = crate::ops::successor::overseer_defaults(&mut launch, path)? {
+            brief.write().map_err(|error| Error::Persisted {
+                intent: intent.id.clone(),
+                error: Box::new(error),
+            })?;
+        }
+        &launch
+    } else {
+        request
+    };
     run_configured(request, report, || {
-        if matches!(request, Request::StopController(_))
+        if let Some(socket) = live_effect(report).and_then(effect_socket) {
+            let mut reach = fleet_mailbox(settings);
+            reach.socket = Some(socket.to_path_buf());
+            Ok(Run::with_reach(path, settings, reach, env, locking, clock))
+        } else if matches!(request, Request::StopController(_))
             && agent_runtime::effects::read_overseer(path)?
                 .herdr()?
                 .is_some()
@@ -455,6 +477,14 @@ pub fn persisted_intent(report: &Report) -> Option<&str> {
 }
 
 /// The live effect a report names, `None` for an operation with none.
+fn effect_socket(effect: &Effect) -> Option<&Path> {
+    match effect {
+        Effect::Persisted { intent }
+        | Effect::Reconciled { intent }
+        | Effect::Supersedes { intent } => intent.transfer_socket(),
+    }
+}
+
 fn live_effect(report: &Report) -> Option<&Effect> {
     Some(match report {
         Report::LaunchLane(l) => &l.effect,
@@ -1072,7 +1102,7 @@ pub fn reconcile(
     locking: Locking,
     clock: &dyn Clock,
 ) -> Result<ReconcileRun> {
-    let fleet = fleet(path)?;
+    let fleet = load(path)?.into_fleet_matching(path, |_| true)?;
     let controller = fleet.overseer.as_ref();
     let herdr = controller
         .map(agent_runtime::controller::Overseer::herdr)
@@ -1083,14 +1113,17 @@ pub fn reconcile(
     let mut refused = Vec::new();
     let mut listings = stop::HostListings::new();
     let mailbox = Run::with_reach(path, settings, fleet_mailbox(settings), env, locking, clock);
-    let tmux = if herdr {
-        Run::new(path, settings, env, locking, clock)
-    } else {
-        Ok(Run::new(path, settings, env, locking, clock)?)
-    };
+    let tmux = Run::new(path, settings, env, locking, clock);
     for intent in fleet.intents {
         let outcome = if intent.open() {
-            let run = if herdr && intent.op == EffectOp::StopController {
+            let saved = intent.transfer_socket().map(|socket| {
+                let mut reach = fleet_mailbox(settings);
+                reach.socket = Some(socket.to_path_buf());
+                Run::with_reach(path, settings, reach, env, locking, clock)
+            });
+            let run = if let Some(saved) = &saved {
+                Ok(saved)
+            } else if herdr && intent.op == EffectOp::StopController {
                 Ok(&mailbox)
             } else {
                 tmux.as_ref().map_err(|error| Error::Artifact {

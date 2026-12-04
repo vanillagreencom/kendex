@@ -1556,6 +1556,7 @@ pub fn run_tagged_fed_own_group(
         place,
         Some((stdin, hold)),
         true,
+        None,
         false,
         timeout,
     )
@@ -1587,6 +1588,7 @@ pub fn run_tagged_alone(
         place,
         None,
         false,
+        None,
         true,
         timeout,
     )
@@ -1778,6 +1780,7 @@ pub(crate) fn start(
         place,
         stdin.map(|bytes| (bytes, None)),
         own_group,
+        None,
         false,
         timeout,
     )
@@ -1843,14 +1846,14 @@ fn leads_session() -> bool {
 /// Each guarded call owns its timeout. Its guard stops the group if its
 /// launcher dies, closing any nested runtime's lifelines in turn.
 /// The writer drops before the child is reaped.
-struct GroupGuard {
+pub(crate) struct GroupGuard {
     writer: File,
     leader: Detached,
 }
 
 impl GroupGuard {
     #[allow(unsafe_code, reason = "keep the guard armed during group TERM grace")]
-    fn start() -> io::Result<Self> {
+    pub(crate) fn start() -> io::Result<Self> {
         let (reader, writer) = group_lifeline()?;
         let shell = OsStr::new("/bin/sh");
         let mut command = Command::new(shell);
@@ -1878,6 +1881,32 @@ impl GroupGuard {
             writer,
             leader: Detached { child: Some(child) },
         })
+    }
+
+    pub(crate) fn process_id(&self) -> u32 {
+        self.leader.pid()
+    }
+
+    /// The stop owns the lifeline across all of its signal commands. Even
+    /// a command that outlives its read bound stays in this guarded group.
+    pub(crate) fn run(
+        &self,
+        caller: Caller,
+        executable: &OsStr,
+        args: &[&str],
+        timeout: Duration,
+    ) -> std::result::Result<Output, Failed> {
+        spawn(
+            caller,
+            executable,
+            args,
+            Place::default(),
+            None,
+            false,
+            Some(self),
+            false,
+            timeout,
+        )
     }
 
     fn pid(&self) -> libc::pid_t {
@@ -2081,6 +2110,7 @@ fn spawn(
     place: Place,
     stdin: Option<(&[u8], Option<Hold>)>,
     own_group: bool,
+    owner: Option<&GroupGuard>,
     alone: bool,
     timeout: Duration,
 ) -> std::result::Result<Output, Failed> {
@@ -2092,22 +2122,27 @@ fn spawn(
     if alone {
         command.env_clear();
     }
-    let marker = if own_group {
+    let marker = if own_group || owner.is_some() {
         None
     } else {
         std::env::var_os(TIMED_GROUP)
     };
-    let (inherited_group, guarded) = match marker.as_deref().and_then(inherited_timed_group) {
-        Some(InheritedGroup::Borrowed(group)) => (Some(group), false),
-        Some(InheritedGroup::Guarded) => (None, true),
-        None => (None, !own_group && marker.is_none() && leads_session()),
+    let (inherited_group, guarded) = if let Some(owner) = owner {
+        (Some(owner.pid()), false)
+    } else {
+        match marker.as_deref().and_then(inherited_timed_group) {
+            Some(InheritedGroup::Borrowed(group)) => (Some(group), false),
+            Some(InheritedGroup::Guarded) => (None, true),
+            None => (None, !own_group && marker.is_none() && leads_session()),
+        }
     };
     let guard = guarded
         .then(GroupGuard::start)
         .transpose()
         .map_err(Failed::GroupGuard)?;
-    let guarded_group = guard.as_ref().map(GroupGuard::pid);
-    if let Some(guard) = &guard {
+    let bound_guard = owner.or(guard.as_ref());
+    let guarded_group = bound_guard.map(GroupGuard::pid);
+    if let Some(guard) = bound_guard {
         guard.join(&mut command);
     } else if inherited_group.is_none() {
         lead_group(&mut command);
