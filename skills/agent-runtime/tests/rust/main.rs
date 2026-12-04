@@ -2330,6 +2330,12 @@ fn herdr_handover_reconcile_keeps_its_predecessor_when_the_successor_ends() {
 
 #[test]
 #[cfg(unix)]
+fn a_first_predecessor_signal_that_cannot_start_requires_a_live_successor_on_retry() {
+    mixed_controller_handover(&[("hc", None), ("hc", Some("signal-not-started"))], false);
+}
+
+#[test]
+#[cfg(unix)]
 fn changing_the_successors_guard_before_retirement_keeps_the_tmux_predecessor() {
     mixed_controller_handover(&[("tmux", None), ("hc", Some("guard-changed"))], false);
 }
@@ -2471,6 +2477,11 @@ done
         let request_file = cwd.join("request.json");
         std::fs::write(&request_file, request.to_string()).unwrap();
         let relay = interruption.map(|_| HerdrRelay::new(&cwd).unwrap());
+        if interruption == Some("signal-not-started") {
+            // Limit the launch failure to the job's kill lookup while the
+            // test and its later reconcile retain their normal executables.
+            std::os::unix::fs::symlink("kill", cwd.join("relay/kill")).unwrap();
+        }
         let command = |selected: &PrivateHerdr, use_relay: bool| {
             let mut command = if use_relay {
                 relay
@@ -2698,13 +2709,18 @@ done
             );
             continue;
         }
-        if interruption == Some("retirement-refused") {
-            let relay = relay.as_ref().unwrap();
-            relay.paused_reply();
+        if matches!(
+            interruption,
+            Some("retirement-refused" | "signal-not-started")
+        ) {
             let predecessor = old["herdr"]["terminal"]["address"].as_str().unwrap();
-            core.engine(&["label", "--json", predecessor, "kendex.launch="]);
-            relay.release();
-            let held = standalone_wait("the guarded stop was refused", || {
+            if interruption == Some("retirement-refused") {
+                let relay = relay.as_ref().unwrap();
+                relay.paused_reply();
+                core.engine(&["label", "--json", predecessor, "kendex.launch="]);
+                relay.release();
+            }
+            let held = standalone_wait("the predecessor stop was refused", || {
                 let state = read();
                 (state["intents"][index]["outcome"] == "unconfirmed").then_some(state)
             });
@@ -2713,18 +2729,48 @@ done
                 assert!(old.get("server_socket").is_none(), "{old}");
                 assert_eq!(phase["socket"], json!(tmux.socket));
             }
-            reconcile(&core);
-            assert_eq!(
-                read()["intents"][index]["observation"]["cause"],
-                "hc-adoption-label-missing"
-            );
+            if interruption == Some("retirement-refused") {
+                reconcile(&core);
+                assert_eq!(
+                    read()["intents"][index]["observation"]["cause"],
+                    "hc-adoption-label-missing"
+                );
+            } else {
+                assert_ne!(
+                    held["intents"][index]["obligations"]["predecessor_may_have_signalled"],
+                    true
+                );
+                assert!(matches!(
+                    agent_runtime::process::still_runs(prior.as_ref().unwrap()),
+                    agent_runtime::reading::Reading::Live(_)
+                ));
+            }
             assert_eq!(
                 read()["intents"][index]["observation"]["note"],
                 "predecessor-retirement-refused"
             );
+            let mut sibling = None;
             let cause = if host == "tmux" {
                 let pane = phase["pane"].as_str().unwrap();
                 tmux.tmux(&["set-option", "-w", "-t", pane, "remain-on-exit", "on"]);
+                let added = tmux.tmux(&[
+                    "split-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    "#{pane_id} #{pane_pid}",
+                    "-t",
+                    pane,
+                    "exec /bin/sleep 60",
+                ]);
+                let (id, pid) = added.trim().split_once(' ').unwrap();
+                let agent_runtime::reading::Reading::Live(identity) =
+                    agent_runtime::process::identity(pid.parse().unwrap())
+                else {
+                    panic!("the sibling in the retained window must be live");
+                };
+                sibling = Some((id.to_owned(), identity));
+
                 let identity: agent_runtime::process::Identity =
                     serde_json::from_value(phase["identity"].clone()).unwrap();
                 assert!(matches!(
@@ -2748,7 +2794,9 @@ done
                 core.engine(&["kill", "--json", address]);
                 "hc-program-ended"
             };
-            core.engine(&["label", "--json", predecessor, "kendex.launch=1"]);
+            if interruption == Some("retirement-refused") {
+                core.engine(&["label", "--json", predecessor, "kendex.launch=1"]);
+            }
             reconcile(&core);
             let current = read();
             assert_eq!(current["intents"][index]["observation"]["cause"], cause);
@@ -2762,10 +2810,15 @@ done
                 agent_runtime::process::still_runs(prior.as_ref().unwrap()),
                 agent_runtime::reading::Reading::Live(_)
             ));
-            if host == "tmux" {
+            if let Some((sibling, identity)) = sibling {
                 let pane = phase["pane"].as_str().unwrap();
                 let panes = tmux.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
                 assert!(!panes.lines().any(|line| line == pane), "{panes}");
+                assert!(panes.lines().any(|line| line == sibling), "{panes}");
+                assert!(matches!(
+                    agent_runtime::process::still_runs(&identity),
+                    agent_runtime::reading::Reading::Live(_)
+                ));
             }
             continue;
         }
