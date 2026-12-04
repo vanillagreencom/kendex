@@ -2600,8 +2600,16 @@ fi
         relay("listen", "--once")
         post, = [message for message in control("state")["messages"][channel] if "Read the monitor test." in message["text"]]
         self.assertIn("The monitor's status.", post["text"])
-        result, again = self.run_cli("present", None, None, *args)
+        claim, = [row for row in self.box(origin, "to-overseer") if row["kind"] == "owner-presentation"]
+        self.assertFalse(claim["reserved"])
+        home_mail = self.box(self.home, "to-overseer")
+        result, again = self.run_cli("present", None, None, *args, "--reserved")
         self.assertEqual((result.returncode, again["kind"], again["delivery"]), (0, "already-presented", "confirmed"), result.stderr)
+        records = [row for row in self.box(origin, "to-overseer") if row.get("re") == ask
+                   and row["kind"] in ("owner-presentation", "reservation")]
+        self.assertEqual([row["kind"] for row in records], ["owner-presentation", "reservation"])
+        self.assertEqual(records[0], claim)
+        self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
 
         original, = [row for row in self.box(origin, "to-overseer") if row["kind"] == "ask"]
         record = {"id": "clarification", "kind": "owner-clarification", "re": ask, "at": original["at"], "text": "",
@@ -2991,21 +2999,33 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         successor_post, = [message for message in control("state")["messages"][channel] if replacement_text in message["text"]]
         self.assertEqual(successor_post.get("thread_ts"), initial["ts"])
 
-        retained = self.mail(origin, "ask", "Choose a setting after upgrade?", "--to", "owner",
-                             "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", successor)
-        presenter = "jarvis-" + owner_asks.digest([origin_asks()[retained]["origin"], retained, str(self.home)])
-        self.command([LANE_MAIL, "present", "--item", "overseer", "--id", retained,
-                      "--presenter", presenter, "--reserved"], origin).check_returncode()
-        retained_ask = origin_asks()[retained]
-        self.assertTrue(retained_ask["presentation"]["reserved"])
-        self.assertFalse(retained_ask.get("reserved"))
-        home_mail = self.box(self.home, "to-overseer")
-        result, waiting = present(retained)
-        self.assertEqual((result.returncode, waiting["kind"]), (1, "unavailable"), result.stderr)
-        self.assertTrue(origin_asks()[retained].get("reserved"), "retry must reserve a retained claim before waiting")
-        self.assertFalse(any(row["kind"] == "resolution" and row["re"] == successor
-                             for row in self.box(origin, "to-lane")))
-        self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
+        retained_cases = (
+            ("reserved first claim", ("--reserved",), (), True),
+            ("explicit retry reservation", (), ("--reserved",), True),
+            ("another presenter", (), ("--reserved",), False),
+        )
+        for case, claim_options, retry_options, owned in retained_cases:
+            with self.subTest(case=case):
+                retained = self.mail(origin, "ask", f"Choose a setting after upgrade ({case})?", "--to", "owner",
+                                     "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", successor)
+                identity = origin_asks()[retained]["origin"]
+                presenter = "jarvis-" + owner_asks.digest([identity, retained, str(self.home)]) if owned else "slack:fixture"
+                self.command([LANE_MAIL, "present", "--item", "overseer", "--id", retained,
+                              "--presenter", presenter, *claim_options], origin).check_returncode()
+                retained_ask = origin_asks()[retained]
+                first_receipt = retained_ask["presentation"]
+                self.assertEqual((first_receipt["presenter"], first_receipt["reserved"]), (presenter, bool(claim_options)))
+                self.assertFalse(retained_ask.get("reserved"))
+                home_mail = self.box(self.home, "to-overseer")
+                result, waiting = present(retained, *retry_options)
+                expected = (1, "unavailable") if owned else (0, "already-presented")
+                self.assertEqual((result.returncode, waiting["kind"]), expected, result.stderr)
+                updated = origin_asks()[retained]
+                self.assertEqual(bool(updated.get("reserved")), owned, "reservation must follow the claim's ownership")
+                self.assertEqual(updated["presentation"], first_receipt)
+                self.assertFalse(any(row["kind"] == "resolution" and row["re"] == successor
+                                     for row in self.box(origin, "to-lane")))
+                self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
 
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", successor], origin).check_returncode()
         result, closed = self.run_cli("deliver")
