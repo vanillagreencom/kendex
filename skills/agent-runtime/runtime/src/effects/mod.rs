@@ -683,10 +683,6 @@ impl<'a> Operation<'a> {
         self.obligations.record().signalled
     }
 
-    pub(crate) fn predecessor_may_have_signalled(&self) -> bool {
-        self.obligations.record().predecessor_may_have_signalled
-    }
-
     /// Whether the record never acquired a handle at all: nothing stands and
     /// nothing was ever discharged. Such a record, with neither identity nor
     /// pane, stays `unconfirmed` and is closed by hand; a set that recorded

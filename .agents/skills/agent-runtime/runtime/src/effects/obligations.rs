@@ -303,7 +303,6 @@ impl Obligations {
                     .collect(),
                 discharged: Vec::new(),
                 signalled: false,
-                predecessor_may_have_signalled: false,
                 stale: Default::default(),
                 revision: 0,
             },
@@ -819,23 +818,6 @@ impl Obligations {
         let first = !self.record.signalled;
         self.record.signalled = true;
         first
-    }
-
-    pub(super) fn begin_predecessor_stop(&mut self) -> bool {
-        std::mem::replace(&mut self.record.predecessor_may_have_signalled, true)
-    }
-
-    pub(super) fn finish_predecessor_stop(&mut self, previously_signalled: bool, stop: &Stop) {
-        if matches!(
-            stop,
-            Stop::Unreadable {
-                signalled: false,
-                ..
-            } | Stop::AlreadyGone
-                | Stop::IdentityStale
-        ) {
-            self.record.predecessor_may_have_signalled = previously_signalled;
-        }
     }
 
     /// The refusal token, minted only while the record says nothing was
@@ -1429,28 +1411,6 @@ mod tests {
             }),
             pid,
             start: start.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn a_no_signal_answer_clears_only_the_current_predecessor_attempt() {
-        let unread = Stop::Unreadable {
-            pid: 42,
-            cause: "process-table-unreadable".to_owned(),
-            signalled: false,
-        };
-        for uncertain_before_retry in [false, true] {
-            let mut obligations = Obligations::none();
-            if uncertain_before_retry {
-                assert!(!obligations.begin_predecessor_stop());
-            }
-            let previous = obligations.begin_predecessor_stop();
-            assert!(obligations.record().predecessor_may_have_signalled);
-            obligations.finish_predecessor_stop(previous, &unread);
-            assert_eq!(
-                obligations.record().predecessor_may_have_signalled,
-                uncertain_before_retry
-            );
         }
     }
 
