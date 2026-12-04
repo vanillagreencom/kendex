@@ -106,12 +106,13 @@ dep-info names no source it was built from, and a binary with no build folder
 .failed record loses only its private .cargo target. If the build's own
 runtime, or a checkout a binary's dep-info (Cargo's record of its sources)
 names that still stands, lies outside these checkouts, setup removes
-nothing (cause checkout-unrecorded). Where it cannot read the processes, the project list,
-a repository's worktrees or a source's key, it also removes nothing. Either
+nothing (cause checkout-unrecorded). Where it cannot read the processes,
+the project list, a repository's worktrees, a source's key or an existing
+dep-info file, it also removes nothing. Either
 way it prints on stderr:
   <name>-setup: prune-skipped cause=<cause> [field=value ...]
 Causes: processes-unread, kendex-missing, jq-missing, projects-unread,
-project-unreadable, git-missing, worktrees-unread, key-unread,
+project-unreadable, git-missing, worktrees-unread, key-unread, dep-info-unread,
 checkout-unrecorded.
 USAGE
 }
@@ -301,11 +302,12 @@ EOF
   unrecorded=" "
   for candidate in $candidates; do
     [ -d "$builds/$candidate" ] && [ -e "$cache/bin/$name-$candidate" ] || continue
+    dep_info="$builds/$candidate/release/$name.d"
     builders=""
-    [ ! -f "$builds/$candidate/release/$name.d" ] ||
+    [ ! -f "$dep_info" ] ||
       builders="$(awk '{ gsub(/\\ /, "\001"); for (i = 1; i <= NF; i++) { f = $i; gsub(/\001/, " ", f)
         if (f ~ /^\/.*\/src\/main\.rs$/) { sub(/\/src\/main\.rs$/, "", f); print f } } }' \
-        "$builds/$candidate/release/$name.d" 2>/dev/null)" || builders=""
+        "$dep_info" 2>/dev/null)" || skip dep-info-unread "path=$dep_info"
     if [ -z "$builders" ]; then
       unrecorded="$unrecorded$candidate "
       continue

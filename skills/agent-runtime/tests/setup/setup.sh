@@ -160,6 +160,20 @@ case "${4:-}" in
     fi
     ;;
 esac
+case "${2:-}" in
+  */bin/.setup.*/*)
+    hold=${SETUP_PUBLISH_HOLD:-}
+    if [ -n "$hold" ]; then
+      : >"$hold.ready"
+      i=0
+      while [ -e "$hold" ] && [ "$i" -lt 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+      done
+      [ ! -e "$hold" ] || exit 1
+    fi
+    ;;
+esac
 exec "$REAL_LN" "$@"
 SHIM
 chmod 755 "$TMP_ROOT/bin/mkdir" "$TMP_ROOT/bin/rm" "$TMP_ROOT/bin/mv" "$TMP_ROOT/bin/ln"
@@ -232,6 +246,7 @@ until_args() { # PID PREFIX
 prune_before_cargo() {
   local cache="$TMP_ROOT/cache-prune-order" project="$TMP_ROOT/prune-project"
   local registry="$TMP_ROOT/prune-registry.json" hold="$TMP_ROOT/prune-cargo"
+  local publish_hold="$TMP_ROOT/prune-publish"
   local builds="$cache/build/agent-runtime" unused key pid status=0 before
   local FAKE_CARGO_LOG="$TMP_ROOT/prune-cargo.log"
   export FAKE_CARGO_LOG
@@ -290,7 +305,9 @@ prune_before_cargo() {
   mkdir -p "$builds/$unused/release"
   cp "$TMP_ROOT/unused-dep-info" "$builds/$unused/release/agent-runtime.d"
   : >"$hold"
-  FAKE_KENDEX_REGISTRY="$registry" FAKE_CARGO_HOLD="$hold" run "$cache" "$SETUP" --detach
+  : >"$publish_hold"
+  FAKE_KENDEX_REGISTRY="$registry" FAKE_CARGO_HOLD="$hold" SETUP_PUBLISH_HOLD="$publish_hold" \
+    run "$cache" "$SETUP" --detach
   await_marker "$hold.pid" || fail 'prune order: detached setup reaches fixture Cargo'
   if [ -x "$cache/bin/agent-runtime-$unused" ]; then
     pass 'prune order: a detached build keeps the older binary while Cargo runs'
@@ -298,6 +315,13 @@ prune_before_cargo() {
     fail 'prune order: a detached build keeps the older binary while Cargo runs'
   fi
   rm -- "$hold"
+  await_marker "$publish_hold.ready" || fail 'prune order: detached setup reaches binary publication'
+  if [ ! -e "$cache/bin/agent-runtime-$key" ] && [ -x "$cache/bin/agent-runtime-$unused" ]; then
+    pass 'prune order: the older binary is available immediately before detached publication'
+  else
+    fail 'prune order: the older binary is available immediately before detached publication'
+  fi
+  rm -- "$publish_hold"
   until_gone "$builds/$key.lock" || fail 'prune order: detached setup completes'
   if [ -x "$cache/bin/agent-runtime-$key" ] && [ ! -e "$cache/bin/agent-runtime-$unused" ] &&
     [ ! -e "$builds/$unused" ]; then
@@ -310,7 +334,7 @@ prune_before_cargo() {
 hosted_prune() {
   local source="$TMP_ROOT/hosted-source" clone="$TMP_ROOT/hosted clone" lane="$TMP_ROOT/hosted-worktree"
   local cache="$TMP_ROOT/cache-hosted-prune" name package runtime old old_key key lane_key output before fixture_key
-  local running_key running_binary running_build runner
+  local running_key running_binary running_build runner foreign_key foreign_binary foreign_build dep_info
   local agent_setup="$clone/.agents/skills/agent-runtime/scripts/setup"
   local orch_setup="$clone/.agents/skills/orch/scripts/setup"
   local -a protected_bins=() protected_builds=()
@@ -355,13 +379,34 @@ hosted_prune() {
   assert_contains "$ERR" 'prune-skipped cause=checkout-unrecorded' 'hosted prune: a local unrecorded clone skips the census'
   DAYTONA_SANDBOX_ID=fixture FAKE_KENDEX_EXIT=1 run "$cache" "$agent_setup"
   assert_contains "$ERR" 'prune-skipped cause=projects-unread' 'hosted prune: Daytona still requires a readable project list'
-  cp "$old/release/agent-runtime.d" "$TMP_ROOT/hosted-dep-info"
-  printf 'agent-runtime: %s/.agents/skills/agent-runtime/runtime/src/main.rs\n' "$source" >"$old/release/agent-runtime.d"
+  foreign_key="$(printf '%064d' 3)"
+  foreign_binary="$cache/bin/agent-runtime-$foreign_key"
+  foreign_build="$cache/build/agent-runtime/$foreign_key"
+  dep_info="$foreign_build/release/agent-runtime.d"
+  mkdir -p "$foreign_build/release"
+  cp -p "$cache/bin/agent-runtime-$old_key" "$foreign_binary"
+  printf 'agent-runtime: %s/.agents/skills/agent-runtime/runtime/src/main.rs\n' "$source" >"$dep_info"
   DAYTONA_SANDBOX_ID=fixture run "$cache" "$agent_setup"
   assert_contains "$ERR" "prune-skipped cause=checkout-unrecorded runtime=$source" \
     "hosted prune: another clone's dep-info still vetoes cleanup"
-  cp "$TMP_ROOT/hosted-dep-info" "$old/release/agent-runtime.d"
-  if [ ! -x "$cache/bin/agent-runtime-$old_key" ]; then fail 'hosted prune: all refusals keep the unused binary'; fi
+  if [ "$(id -u)" -ne 0 ]; then
+    chmod -- 000 "$dep_info"
+    DAYTONA_SANDBOX_ID=fixture run "$cache" "$agent_setup"
+    chmod -- 644 "$dep_info"
+    assert_eq "$RC|$ERR" "0|agent-runtime-setup: prune-skipped cause=dep-info-unread path=$dep_info" \
+      'hosted prune: a failed dep-info read identifies the file and skips cleanup'
+    if [ -x "$cache/bin/agent-runtime-$old_key" ] && [ -d "$old" ]; then
+      pass 'hosted prune: an unread dep-info keeps an otherwise unused binary and build'
+    else
+      fail 'hosted prune: an unread dep-info keeps an otherwise unused binary and build'
+    fi
+    # Keep the control's failed assertions visible if the prior setup retired
+    # the old key. The later rows need that key as input.
+    if [ ! -x "$cache/bin/agent-runtime-$old_key" ] || [ ! -d "$old" ]; then return; fi
+  fi
+  rm -- "$dep_info"
+  protected_bins+=("$foreign_binary")
+  protected_builds+=("$foreign_build")
 
   running_key="$(printf '%064d' 2)"
   running_binary="$cache/bin/agent-runtime-$running_key"
