@@ -81,7 +81,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    - A non-zero exit from `resolve-base-branch`, `--resolve-mode` or the `--record` read below hands back with that command's stderr and pushes nothing.
 
-   **`validate-mode=ci`.** A covered clean restack records required CI as pending and starts no local command. Step 4's exact-head CI wait proves the published head. Record the pending run through the validation entry:
+   **`validate-mode=ci`.** Bind `[RESTACK_HEAD]` and `[RESTACK_TREE]` as for a conflict restack. The validation entry runs the declared selector from the restack's base on that tree and reuses an earlier pass for the same selector inputs. Without a declared selector the entry records CI pending.
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base origin/[BASE_BRANCH] --restack
@@ -123,7 +123,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    Route the result:
 
-   - A successful start or wait with a `validate-mode=ci verdict=pending` record goes on to step 3. Required CI still owes its result.
+   - A successful start or wait with a `validate-mode=ci verdict=pending` record for `[RESTACK_HEAD]` and `[RESTACK_TREE]` goes on to step 3. Required CI still owes its result.
    - For a local run, require a successful start or wait and a record with `verdict=pass`.
    - Every other result pushes nothing and hands back with the verdict and the run's log path: `FAILING` (a stall among them), `no-verdict`, or a record at `state=lost`. Like a fix round's red verdict, it ends the workflow with no second run. The PR stays unarmed from step 1, and the cycle never reaches step 4.
 
@@ -163,11 +163,12 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    A matching retry imports the bound pending run for this item and commit. For conflict resolution, require the confirmation's commit to equal `[RESTACK_HEAD]`. If `result.stage` does not name `[RUN_DIR]`, use the `record-restack-validation` request below to import that run. Require its reply to name the run. Remove the conflict file and return to the caller. For merge, take step 4.
 
-   For a clean restack, a `ci` record needs no comparison to a local run. For a `range` or `docs` run, compare the published commit with the run record's `head=`. After a skip, compare it with the skip line's `head=`.
+   After a clean restack runs validation, compare the published commit with the run record's `head=`. After a skip, compare it with the skip line's `head=`.
 
    A different head means the push rebased the branch again onto a moved base, and pushed a head no run validated:
 
-   - Run step 2's mode read and skip check again on that head, and record a new skip for it.
+   - Run step 2's mode read again on that head and take its `ci` route if admitted.
+   - Otherwise run its skip check and record a new skip if it passes.
    - Where range or docs mode does not skip, run its range command and record read.
    - The proof read below uses the resulting head.
    - Route a result that did not pass as step 2 does.

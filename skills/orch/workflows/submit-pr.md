@@ -83,6 +83,7 @@ Bind the candidate before reading its validation:
 
 ```bash
 SUBMIT_CANDIDATE_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
+SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1
 ```
 
 **Accepted dev round.** Read an accepted dev round's receipt through the runtime's acceptance check. Add `--expect-items-from-round` for a fix round:
@@ -93,8 +94,7 @@ SUBMIT_CANDIDATE_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
 
 Read only the receipt at its returned `path`, through `orch-runtime dev-return --text check --file [SELECTED_PATH]`. Reuse it only where its `commit` matches `SUBMIT_CANDIDATE_HEAD`.
 
-- A valid `ci` receipt for the current commit accepts the completed local edits, with required CI pending after publication.
-  - Start no `DEV_VALIDATE_CMD` for it.
+- A valid `ci` receipt for the current commit accepts the completed local edits. Take the pending row's route below.
   - After publication, § 5 and § 5.1 read the pull request's required CI.
   - Where the change is queue-only, that run proves no head. The merge-group run the receipt's record names by `ci-event=merge_group` proves it ([merge-pr.md § 5](merge-pr.md#5-execute-the-merge)).
 - A failing dev validation artifact blocks submission. Report it and start no validation run.
@@ -108,7 +108,6 @@ Read only the receipt at its returned `path`, through `orch-runtime dev-return -
 **Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under the project's declaration:
 
 ```bash
-SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1
 SUBMIT_BASE="$(git -C "[WORKTREE_PATH]" merge-base "$SUBMIT_CANDIDATE_HEAD" "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]")" || exit 1
 if ! SUBMIT_PROOF="$(.agents/skills/orch/scripts/orch-runtime read-proof --item [ISSUE_ID] --need submit --tree "$SUBMIT_TREE" --head "$SUBMIT_CANDIDATE_HEAD" --base "$SUBMIT_BASE")"; then
   exit 1
@@ -125,11 +124,14 @@ Where the item's dev round closed `pass-excused`:
 | `SUBMIT_PROOF_WORD` | Action |
 |---|---|
 | `complete` | Reuse the run `.result.rows[0].run_dir` names |
-| `pending` | Accept the commit with required CI pending after publication, as a `ci` receipt does |
+| `pending` | If the project declares a selector, start the entry on the publication tree. Otherwise accept required CI pending |
 | `missing`, or a refusal | Run the project's `DEV_VALIDATE_CMD` through `.agents/skills/orch/scripts/orch-runtime validate entry` |
 
 Start and poll the `missing` run as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out, the route [dev-implement.md § 5. Validate](../../dev/workflows/dev-implement.md#5-validate) takes.
 
+For `pending` or a matching `ci` receipt, read the declaration with `.agents/skills/orch/scripts/orch-env DEV_VALIDATE_SELECTION_CMD ""` in the worktree. A failed read blocks publication. An empty or blank declaration leaves required CI pending with no new run. Otherwise start and poll the same entry with `--worktree [WORKTREE_PATH]`. Use its result as a run that submit started. The entry reuses a pass for the same selector inputs on the publication tree.
+
+- A run that ends `FAILING` blocks the push. Report its run directory and failure.
 - A run this submit starts that ends `no-verdict` takes the route that section gives a dev round's `no-verdict`.
   - Its `--base` is the merge base of HEAD and `origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]`.
   - Run no suite list by hand.
@@ -139,8 +141,8 @@ Start and poll the `missing` run as [dev SKILL.md § Long-Running Validation](..
 
 Retain the mode of the validation result this section accepts as `SUBMIT_VALIDATE_MODE`:
 
-- For an accepted dev receipt, use its `validate_mode`.
-- For an accepted proof-row answer, use the mode below. Bind `[RUN_DIR]` to `.result.rows[0].run_dir`.
+- For an accepted dev receipt that requires no submit run, use its `validate_mode`.
+- For a proof-row answer accepted without a submit run, use the mode below. Bind `[RUN_DIR]` to `.result.rows[0].run_dir`.
 
 ```bash
 SUBMIT_VALIDATE_MODE="$(jq -er '
@@ -162,6 +164,8 @@ fi
 SUBMIT_VALIDATE_MODE="${SUBMIT_VALIDATE_RECORD%% *}"
 SUBMIT_VALIDATE_MODE="${SUBMIT_VALIDATE_MODE#validate-mode=}"
 ```
+
+The started run's `tree=` must match `SUBMIT_TREE`. A missing or different tree blocks publication.
 
 Bind `SUBMIT_HEAD` only after accepting validation for the candidate:
 

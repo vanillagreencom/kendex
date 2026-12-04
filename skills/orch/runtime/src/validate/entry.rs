@@ -22,9 +22,9 @@ const VALIDATE: &str = "validate";
 
 A run has no time limit: its executor ends it as stalled only after the start's quiet-secs with no output, no new process and no CPU work, and a wait then prints validate=FAILING cause=stalled step=STEP last-line=LINE. Poll defaults to 30 seconds; a detached start or a --wait call defaults to a 540-second budget, so one call fits under a harness's foreground call limit. --foreground (also --attached) keeps execution inside the caller's process tree and waits for the run's end; it takes no --budget.
 
-An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict after a conflict pause to run scoped worker checks when CI admits the change and the selector has a readable classification. Otherwise run the configured local validation command.
+An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack checks the restacked tree from its named base. Add --restack-conflict after a conflict pause to bind the validation record to the conflict resolution's base and head.
 
-A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. A declared selector can supply the admission preview. Required CI runs the suites.
+A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. The entry runs the declared selector on the publication tree and reuses an earlier pass of the same selector and inputs on that tree. Review checkpoints preview the selection and leave its execution to submission. A successful run leaves required CI pending.
 
 A docs-only snapshot runs the declared selector scoped, else DEV_VALIDATE_TEXT_CMD. Without either declaration it uses the range/full command and records that mode. A scoped docs pass proves that snapshot. Required CI records pending, never a local CI pass.
 
@@ -141,7 +141,7 @@ pub fn mode(
         });
     }
     let scratch = super::Scratch::new(env)?;
-    Ok(super::settle(settings, &scratch, worktree, &request(base))?.mode)
+    Ok(super::settle(settings, &scratch, worktree, &request(base), false)?.mode)
 }
 
 fn arguments(args: &Args) -> Result<()> {
@@ -285,7 +285,7 @@ fn unanswered_refusal(error: Error) -> Failure {
 fn write_started(line: &str, mode: ValidateMode, restack: bool) -> Result<()> {
     let advice = if mode == ValidateMode::Ci && !restack {
         "\nvalidate-mode=ci local-checks=targeted-only \
-         Run only targeted rows (fixtures and must-fail controls). Required CI validates this change."
+         Outside this entry, run only targeted rows (fixtures and must-fail controls). Required CI stays pending."
     } else {
         ""
     };
@@ -521,7 +521,8 @@ fn entry(
             }
             let scratch = super::Scratch::new(env)?;
             let stages = files::stages(&worktree)?;
-            let resolved = super::resolve(&settings, &scratch, &worktree, &stages, &req, env)?;
+            let resolved =
+                super::resolve(&settings, &scratch, &worktree, &stages, &req, false, env)?;
             let id = format!(
                 "{}-{}-{}",
                 env.iso().replace(['-', ':'], ""),
@@ -542,7 +543,10 @@ fn entry(
             if resolved.ran_nothing.is_none() && !req.foreground {
                 launch_child(&run_dir, &id, &memory, None)?;
             }
-            if req.foreground {
+            if resolved.ran_nothing.is_some() {
+                fs::write(run_dir.join("runner"), "runner=none\nline=runner=none\n")
+                    .map_err(|e| files::unreadable("runner", e))?;
+            } else if req.foreground {
                 fs::write(
                     run_dir.join("runner"),
                     format!(

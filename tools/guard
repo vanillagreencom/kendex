@@ -259,7 +259,6 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
       echo "the library's Rust modules could not be read, so the selection keeps its library target." ;;
     suites)
       case "$2" in
-        merge-group*) echo "the ci round runs checks only; the merge group owns these suites." ;;
         *" reason=unmapped "*) echo "that changed path maps to no suite by the rule in mapped_suites' header comment, so its tree's whole suite set ran." ;;
         *" reason=unidentified "*) echo "a scoped run could not identify which files read that changed path, so its tree's whole suite set ran." ;;
         *" reason=unreadable "*) echo "a file the reach scan for that changed path reads could not be read, so its tree's whole suite set ran; the failed scan operation is above." ;;
@@ -367,7 +366,6 @@ MODE=default
 range_base=""
 selection_only=0
 scoped_only=0
-checks_only=0
 release_version=""
 release_list=0
 release_plan_required=false
@@ -429,7 +427,6 @@ if [ "${1:-}" = --selection ]; then
   selection_only=1
   shift
   if [ "${DEV_VALIDATE_SCOPED:-false}" = true ]; then scoped_only=1; fi
-  if [ "$scoped_only" -eq 1 ] && [ "${DEV_VALIDATE_MODE:-}" = ci ]; then checks_only=1; fi
   if [ "$#" -eq 0 ]; then
     if [ -n "${DEV_VALIDATE_BASE:-}" ]; then
       set -- --range "$DEV_VALIDATE_BASE"
@@ -473,9 +470,8 @@ case "${1:-}" in
       '        orch-runtime validate entry, stand down the lanes tools/ci-job-set does' \
       '        not select.' \
       '--selection: report selection=all|subset without running checks or suites.' \
-      '  With DEV_VALIDATE_SCOPED=true it runs the checks and executes the selected' \
-      '  suites, except DEV_VALIDATE_MODE=ci runs checks only and names the suites' \
-      '  left to the merge group. Both report selection=subset and scoped=true.' \
+      '  With DEV_VALIDATE_SCOPED=true it runs the checks and selected suites,' \
+      '  then reports selection=subset and scoped=true.' \
       '  Emits expected-secs=N only with measured coverage of every selected suite,' \
       '  including a selector-owned 25% margin, rounded up.' \
       'Each lane and suite a run starts opens with validate-step: name=N command=C' \
@@ -491,7 +487,6 @@ case "${1:-}" in
       '        DEV_VALIDATE_BASE selects range; otherwise selects full.' \
       '        DEV_VALIDATE_SCOPED=true maps the changed scripts and suites through' \
       '        the same suite mapper, leaving the full record to merge-group CI;' \
-      '        DEV_VALIDATE_MODE=ci runs checks only; range and docs run the suites.' \
       '        a skill package'"'"'s Markdown, source or render, selects no suite there,' \
       '        nor does a .kendex-generated.json change only to their rows, save' \
       '        in a tree whose suites tools/ci-job-set runs in no shard.' \
@@ -1721,7 +1716,10 @@ runtime_cargo() { # RUNTIME_DIRECTORY CARGO_ARGS...
   local runtime_dir=$1
   shift
   if [ -z "$runtime_snapshot" ]; then
-    cargo "$@"
+    # The core catalog tests read package trees after these compiler checks.
+    # Keep default Cargo artifacts outside the package being checked.
+    local live_output="${CARGO_TARGET_DIR:-$cargo_target/skill-runtimes/$runtime_dir}"
+    CARGO_TARGET_DIR="$live_output" CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$live_output}" cargo "$@"
   else
     (
       cd -- "$runtime_snapshot" || exit 1
@@ -1803,7 +1801,7 @@ if [ "$cargo_available" -eq 1 ] && [ "$standalone_rust" -eq 1 ]; then
   case "$?" in 0) ;; 3) [ "$fail" -eq 1 ] || fail=3 ;; *) fail=1 ;; esac
 fi
 
-if [ "$checks_only" -eq 0 ] && [ "$cargo_available" -eq 1 ] && [ -f Cargo.toml ]; then
+if [ "$cargo_available" -eq 1 ] && [ -f Cargo.toml ]; then
   while IFS= read -r manifest; do
     [ -n "$manifest" ] || continue
     step cargo-test "cargo test --manifest-path $manifest"
@@ -3434,18 +3432,6 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
     done
     exit 0
   fi
-  if [ "$checks_only" -eq 1 ]; then
-    deferred_suites=""
-    for run in ${suite_runs[@]+"${suite_runs[@]}"}; do
-      while IFS= read -r t; do
-        [ -z "$t" ] || deferred_suites+=" $t"
-      done <<<"$run"
-    done
-    while IFS= read -r manifest; do
-      [ -z "$manifest" ] || deferred_suites+=" cargo-test:$manifest"
-    done <<<"$runtime_tests"
-    note suites "merge-group$deferred_suites"
-  else
   # Bash defers this guard's trap while a foreground runner stops children,
   # so the active runner reports its own selection; otherwise each entry of
   # suite_runs holds what its tree has not started.
@@ -3558,7 +3544,6 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
     active_runner=0
   fi
   trap - TERM INT HUP
-  fi
 fi
 if [ "$MODE" = suite-reach ]; then
   reach_progress done "${trees_done:-0}" "${trees_total:-0}"
@@ -3607,13 +3592,8 @@ if [ "$selection_only" -eq 1 ]; then
   if [ -n "$release_version" ]; then
     printf 'catalog-release: version=%s leg=package-suites result=%s\n' "$release_version" "$fail"
   elif [ "$scoped_only" -eq 1 ]; then
-    if [ "$checks_only" -eq 1 ]; then
-      printf 'scoped=true\n'
-      printf 'validate: lanes=scoped-checks selection=subset\n'
-    else
-      printf 'validate: lanes=scoped-suites selection=subset\n'
-      printf 'scoped=true\n'
-    fi
+    printf 'validate: lanes=scoped-suites selection=subset\n'
+    printf 'scoped=true\n'
   else
     printf 'selection=%s\n' "$suite_selection"
     selection_expected_secs

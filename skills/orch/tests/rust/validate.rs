@@ -3835,14 +3835,29 @@ fn an_admitted_entry_run_resolves_its_mode_from_its_base_and_an_unadmitted_id_is
 
 #[test]
 fn an_admitted_entry_directs_targeted_checks_only_when_required_ci_takes_the_change() {
-    for (world, mode, verdict, lanes) in [
-        ("required", "ci", "pending", ""),
-        ("context-unrequired", "full", "pass", "full"),
+    for (world, worker_exit, mode, verdict, lanes, event) in [
+        (
+            "queue-required",
+            17,
+            "ci",
+            "FAILING",
+            "scoped",
+            "merge_group",
+        ),
+        ("required", 0, "ci", "pending", "scoped", "pull_request"),
+        ("context-unrequired", 0, "full", "pass", "full", ""),
     ] {
         let w = World::new();
         w.base_with(&[(INVENTORY, "[]\n")]);
-        w.commit("source.rs");
         let (path, replies, log) = ci_world(&w, world);
+        let staged = if event == "merge_group" {
+            "queue.rs"
+        } else {
+            "staged.rs"
+        };
+        fs::write(w.worktree.join(staged), format!("{worker_exit}\n")).unwrap();
+        git(&w.worktree, &["add", staged]);
+        let staged_tree = git(&w.worktree, &["write-tree"]);
         let admitted = ok(&w.op(
             &json!({"op":"record-validation-admission","round_id":ROUND}),
             &[],
@@ -3857,21 +3872,41 @@ fn an_admitted_entry_directs_targeted_checks_only_when_required_ci_takes_the_cha
                 ("GH_REPO", "o/r"),
                 ("ORCH_DELIVERY", "pr"),
                 ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-                ("DEV_VALIDATE_CMD", "echo 'validate: lanes=full selection=all'"),
+                (
+                    "DEV_VALIDATE_CMD",
+                    "echo 'validate: lanes=full selection=all'",
+                ),
+                ("STAGED_FIXTURE", staged),
                 (
                     "DEV_VALIDATE_SELECTION_CMD",
-                    "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo 'validate: lanes=scoped selection=subset'; else echo selection=subset; fi",
+                    r#"if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+                        echo 'validate: lanes=scoped selection=subset'
+                        exit "$(git show ":$STAGED_FIXTURE")"
+                    else
+                        echo selection=subset
+                    fi"#,
                 ),
             ],
         );
         let output = text(&out);
-        assert!(out.status.success(), "{world}: {output} {}", stderr(&out));
+        assert_eq!(
+            out.status.success(),
+            worker_exit == 0,
+            "{world}: {output} {}",
+            stderr(&out)
+        );
         let dir = directory(&out);
         assert_eq!(Some(dir.as_str()), admitted["report"]["run_dir"].as_str());
         let record = read_record(&w, &dir);
         assert_eq!(field(&record, "validate-mode"), mode, "{world}: {record}");
         assert_eq!(field(&record, "verdict"), verdict, "{world}: {record}");
         assert_eq!(field(&record, "lanes"), lanes, "{world}: {record}");
+        assert_eq!(field(&record, "tree"), staged_tree, "{world}: {record}");
+        assert_eq!(field(&run_file(&dir, "start"), "ci-event"), event);
+        assert_eq!(
+            field(&run_file(&dir, "exit"), "guard-exit"),
+            worker_exit.to_string()
+        );
         let log = run_file(&dir, "log");
         assert_eq!(log.contains("lanes=full"), mode == "full", "{world}: {log}");
         // Both dev workflows consume the keyed line immediately after the start.
@@ -4576,12 +4611,13 @@ fn an_implement_round_ci_admits_runs_no_command_under_every_publication_order() 
 }
 
 #[test]
-fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
-    for (managed, world, mode, verdict) in [
-        (false, "required", "ci", "pending"),
-        (true, "required", "ci", "pending"),
-        (true, "context-unrequired", "range", "pass"),
-        (false, "context-unrequired", "range", "pass"),
+fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints() {
+    for (managed, checkpoint, world, mode, verdict) in [
+        (false, false, "required", "ci", "pending"),
+        (true, false, "required", "ci", "pending"),
+        (true, true, "required", "ci", "pending"),
+        (true, false, "context-unrequired", "range", "pass"),
+        (false, false, "context-unrequired", "range", "pass"),
     ] {
         let w = World::new();
         let base = w.base_with(&[(INVENTORY, "[]\n")]);
@@ -4591,6 +4627,17 @@ fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
         stamp.extend(identity);
         stamp.extend(["--item", "1", "Repair validation", "fix round fixture"]);
         ok(&w.run(&stamp, &[]));
+        if checkpoint {
+            let mut state: Value = serde_json::from_slice(&fs::read(&w.item).unwrap()).unwrap();
+            let stage = state["stages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|stage| stage["kind"] == "dev" && stage["round_id"] == ROUND)
+                .unwrap();
+            stage["checkpoint_base"] = json!(base);
+            fs::write(&w.item, state.to_string()).unwrap();
+        }
         let (path, replies, log) = ci_world(&w, world);
         let head = w.head();
         let extra = [
@@ -4603,7 +4650,7 @@ fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
             ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
             (
                 "DEV_VALIDATE_SELECTION_CMD",
-                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then touch tmp/selector-ran; else echo selection=subset; fi",
+                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo selected >> tmp/selector-ran; else echo selection=subset; fi",
             ),
         ];
         let out = if managed {
@@ -4622,10 +4669,9 @@ fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
             text(&out),
             stderr(&out)
         );
-        assert!(
-            !w.worktree.join("tmp/selector-ran").exists(),
-            "{world}: selector ran"
-        );
+        let scoped = mode == "ci" && !checkpoint;
+        let invocation = w.worktree.join("tmp/selector-ran");
+        assert_eq!(invocation.exists(), scoped, "{world}");
         assert_eq!(
             w.worktree.join("tmp/range-ran").exists(),
             mode == "range",
@@ -4635,7 +4681,7 @@ fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
         let record = read_record(&w, &dir);
         assert_eq!(field(&record, "validate-mode"), mode, "{world}: {record}");
         assert_eq!(field(&record, "verdict"), verdict, "{world}: {record}");
-        assert_eq!(field(&record, "scoped"), "", "{world}: {record}");
+        assert_eq!(field(&record, "scoped"), if scoped { "true" } else { "" });
 
         let mut write = vec!["dev-return", "write"];
         write.extend(identity);
@@ -4665,6 +4711,22 @@ fn a_ci_admitted_fix_skips_local_suites_and_writes_a_passing_receipt() {
         let receipt: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(receipt["validate"], "pass", "{world}: {receipt}");
         assert_eq!(receipt["validate_mode"], mode, "{world}: {receipt}");
+        if checkpoint {
+            assert_eq!(w.stage(&dir)["job"]["runner"], "none");
+            let published = w.local(&[], &extra);
+            assert!(published.status.success(), "{}", stderr(&published));
+            assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
+            let published_dir = directory(&published);
+            let check = w.local(&[], &extra);
+            assert!(check.status.success(), "{}", stderr(&check));
+            let check_dir = directory(&check);
+            assert_eq!(field(&run_file(&check_dir, "runner"), "runner"), "none");
+            assert_eq!(
+                field(&run_file(&check_dir, "start"), "pass-run"),
+                published_dir
+            );
+            assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
+        }
     }
 }
 
@@ -4781,7 +4843,7 @@ fn assert_incomplete_ci_cannot_write_a_fix_pass(
 }
 
 #[test]
-fn ci_restacks_run_worker_checks_only_after_a_conflict() {
+fn ci_restacks_check_the_exact_restacked_tree_and_reuse_its_pass() {
     let w = World::new();
     let (path, replies, log) = ci_world(&w, "required");
     let base = w.restack_onto(
@@ -4796,7 +4858,7 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
     let invocation = w.worktree.join("tmp/selector-invoked");
     let selector = r#"
         set -e
-        printf '%s\n' "$DEV_VALIDATE_SCOPED" > tmp/selector-invoked
+        printf '%s\n' "$DEV_VALIDATE_SCOPED" >> tmp/selector-invoked
         test "$DEV_VALIDATE_SCOPED" = true
         test "$DEV_VALIDATE_CI_EVENT" = pull_request
         test "$DEV_VALIDATE_CI_ADMISSION" = admitted
@@ -4807,15 +4869,19 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
         printf 'validate: lanes=worker selection=subset\n'
         exit "$WORKER_EXIT"
     "#;
-    for (conflict, worker_exit, entry_exit, verdict) in [
-        (false, "1", 0, "pending"),
-        (true, "0", 0, "pending"),
-        (true, "1", 1, "FAILING"),
-        (true, "3", 1, "no-verdict"),
+    let mut passing_dir = String::new();
+    for (conflict, worker_exit, entry_exit, verdict, executed) in [
+        (false, "0", 0, "pending", 1),
+        (true, "0", 0, "pending", 1),
+        (true, "1", 1, "FAILING", 2),
+        (true, "3", 1, "no-verdict", 3),
     ] {
         let mut args = vec!["--validate-mode", "ci", "--base", &base, "--restack"];
         if conflict {
             args.push("--restack-conflict");
+        }
+        if worker_exit == "1" {
+            args.push("--fresh");
         }
         let out = w.local(
             &args,
@@ -4844,13 +4910,16 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
         assert_eq!(field(&record, "validate-mode"), "ci");
         assert_eq!(field(&record, "head"), head);
         assert_eq!(field(&record, "verdict"), verdict);
+        assert_eq!(field(&record, "lanes"), "worker");
+        assert_eq!(field(&record, "scoped"), "true");
         assert_eq!(
-            field(&record, "lanes"),
-            if conflict { "worker" } else { "" }
+            fs::read_to_string(&invocation).unwrap().lines().count(),
+            executed
         );
-        assert_eq!(field(&record, "scoped"), if conflict { "true" } else { "" });
         if !conflict {
-            assert!(!invocation.exists());
+            passing_dir = dir;
+        } else if worker_exit == "0" {
+            assert_eq!(field(&run_file(&dir, "start"), "pass-run"), passing_dir);
         }
     }
 }
@@ -4966,8 +5035,14 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
     // `trivial` a trivial class; `queue` queue-only work; `branch-queue`
     // queue-only work on the branch whole and not in the round.
     for (requested, sel, world, fixture, want) in [
-        ("full", "all", "required", "", ("ci", "", "", "pending")),
-        ("full", "subset", "required", "", ("ci", "", "", "pending")),
+        ("full", "all", "required", "", ("ci", "true", "", "pending")),
+        (
+            "full",
+            "subset",
+            "required",
+            "",
+            ("ci", "true", "", "pending"),
+        ),
         (
             "full",
             "subset",
@@ -4975,7 +5050,13 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
             "",
             ("full", "", "context-unrequired", "pass"),
         ),
-        ("range", "subset", "required", "", ("ci", "", "", "pending")),
+        (
+            "range",
+            "subset",
+            "required",
+            "",
+            ("ci", "true", "", "pending"),
+        ),
         (
             "full",
             "all",
@@ -5018,7 +5099,7 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
             "",
             ("full", "", "selection-unread", "pass"),
         ),
-        ("full", "subset", "no-pr", "", ("ci", "", "", "pending")),
+        ("full", "subset", "no-pr", "", ("ci", "true", "", "pending")),
         (
             "ci",
             "unknown",
@@ -5163,7 +5244,26 @@ fn ambiguous_selector_answers_do_not_admit_ci() {
 /// A selector that writes the CI admission it reads: its preview into
 /// `$PREVIEW_FILE`, its scoped run into the run's log as `ci=`; it answers
 /// `$SEL`.
-const CI_READING_SELECTOR: &str = "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo \"ci=$DEV_VALIDATE_CI_EVENT|$DEV_VALIDATE_CI_ADMISSION\"; echo 'validate: lanes=unit selection=subset'; else printf '%s|%s\\n' \"$DEV_VALIDATE_CI_EVENT\" \"$DEV_VALIDATE_CI_ADMISSION\" > \"$PREVIEW_FILE\"; echo \"selection=$SEL\"; fi";
+const CI_READING_SELECTOR: &str = r#"
+    set -e
+    if [ "$DEV_VALIDATE_CI_EVENT" = merge_group ]; then
+        case "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" in /*) ;; *) exit 1 ;; esac
+        if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+            cp "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" tmp/executed-context.json
+        else
+            cp "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" tmp/preview-context.json
+        fi
+    else
+        test -z "${DEV_VALIDATE_MERGE_GROUP_CONTEXT:-}"
+    fi
+    if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+        echo "ci=$DEV_VALIDATE_CI_EVENT|$DEV_VALIDATE_CI_ADMISSION"
+        echo 'validate: lanes=unit selection=subset'
+    else
+        printf '%s|%s\n' "$DEV_VALIDATE_CI_EVENT" "$DEV_VALIDATE_CI_ADMISSION" > "$PREVIEW_FILE"
+        echo "selection=$SEL"
+    fi
+"#;
 
 /// A start in the CI world `world` over one change to `file`, its selector
 /// [`CI_READING_SELECTOR`] answering `sel`: the run directory and the
@@ -5177,7 +5277,12 @@ fn ci_reading_start(
     let w = World::new();
     let (path, replies, log) = ci_world(&w, world);
     let base = w.base_with(&[]);
-    w.commit(file);
+    if !file.is_empty() {
+        w.commit(file);
+        if ci_request {
+            w.commit("résumé.txt");
+        }
+    }
     let preview = w.root.join("preview-ci").display().to_string();
     let extra = [
         ("PATH", path.as_str()),
@@ -5188,14 +5293,27 @@ fn ci_reading_start(
         ("DEV_VALIDATE_CI_CONTEXT", "CI"),
         ("DEV_VALIDATE_RANGE_CMD", "echo range"),
         ("DEV_VALIDATE_SELECTION_CMD", CI_READING_SELECTOR),
+        ("DEV_VALIDATE_MERGE_GROUP_CONTEXT", "/inherited-context"),
         ("SEL", sel),
         ("PREVIEW_FILE", preview.as_str()),
     ];
-    let mut args = vec![];
-    if ci_request {
-        args.extend(["--validate-mode", "ci", "--base", base.as_str()]);
-    }
-    let out = w.local(&args, &extra);
+    let out = if ci_request {
+        w.entry(
+            &[
+                "--worktree",
+                w.worktree.to_str().unwrap(),
+                "--poll",
+                "1",
+                "--validate-mode",
+                "ci",
+                "--base",
+                &base,
+            ],
+            &extra,
+        )
+    } else {
+        w.local(&[], &extra)
+    };
     assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
     let dir = directory(&out);
     let read = fs::read_to_string(&preview).unwrap_or_default();
@@ -5203,9 +5321,74 @@ fn ci_reading_start(
 }
 
 #[test]
-fn the_selectors_preview_reads_a_merge_group_admission() {
-    let (_w, _dir, preview) = ci_reading_start("queue-required", "queue.rs", "subset", true);
-    assert_eq!(preview, "merge_group|admitted");
+fn the_merge_group_preview_and_detached_run_read_the_same_context() {
+    for (changed, paths) in [("queue.rs", vec!["queue.rs", "résumé.txt"]), ("", vec![])] {
+        let (w, dir, preview) = ci_reading_start("queue-required", changed, "subset", true);
+        assert_eq!(preview, "merge_group|admitted");
+        let observed = |name| fs::read_to_string(w.worktree.join("tmp").join(name)).unwrap();
+        let recorded = run_file(&dir, "merge-group-context.json");
+        assert_eq!(observed("preview-context.json"), recorded);
+        assert_eq!(observed("executed-context.json"), recorded);
+        assert_eq!(
+            serde_json::from_str::<Value>(&recorded).unwrap(),
+            json!({
+                "version": 1,
+                "base": git(&w.worktree, &["rev-parse", "origin/main"]),
+                "tree": git(&w.worktree, &["rev-parse", "HEAD^{tree}"]),
+                "paths": paths,
+                "change_class": field(&run_file(&dir, "start"), "class")
+            }),
+        );
+        assert_eq!(field(&read_record(&w, &dir), "verdict"), "pending");
+        if !changed.is_empty() {
+            let missing = w.worktree.join("tmp/failed-context");
+            fs::create_dir(&missing).unwrap();
+            for file in ["start", "cmd", "paths", "runner"] {
+                fs::copy(Path::new(&dir).join(file), missing.join(file)).unwrap();
+            }
+            let missing = missing.to_str().unwrap();
+            let child = w.entry(&["--child", "--run-dir", missing], &[]);
+            assert!(child.status.success(), "{}", stderr(&child));
+            assert_eq!(field(&read_record(&w, missing), "verdict"), "FAILING");
+            assert_eq!(field(&run_file(missing, "exit"), "guard-exit"), "1");
+            assert_eq!(run_file(missing, "execution"), "not-started\n");
+            assert!(run_file(missing, "log").contains("merge-group-context: cause="));
+        }
+    }
+}
+
+#[test]
+fn an_unrepresentable_merge_group_context_cannot_fall_back_to_a_pass() {
+    let w = World::new();
+    let (path, replies, log) = ci_world(&w, "queue-required");
+    w.commit("queue.rs");
+    w.commit("quoted\tpath.rs");
+    let out = w.local(
+        &[],
+        &[
+            ("PATH", &path),
+            ("GH_FAKE_REPLIES", &replies),
+            ("GH_FAKE_LOG", &log),
+            ("GH_REPO", "o/r"),
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_SELECTION_CMD", "echo selection=subset"),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{} {}",
+        text(&out),
+        stderr(&out)
+    );
+    let dir = directory(&out);
+    let record = read_record(&w, &dir);
+    assert_eq!(field(&record, "verdict"), "FAILING");
+    assert_eq!(field(&record, "scoped"), "true");
+    assert_eq!(field(&run_file(&dir, "exit"), "guard-exit"), "1");
+    assert!(run_file(&dir, "log").contains("merge-group-context: cause="));
+    assert!(!Path::new(&dir).join("execution").exists());
 }
 
 #[test]
@@ -7632,6 +7815,61 @@ fn a_host_run_returns_its_folder_to_the_admitted_directory_naming_the_host() {
         calls[1..].iter().all(|call| call.contains(&validate)),
         "{calls:?}"
     );
+}
+
+#[test]
+fn a_passing_host_selector_answers_publication_on_the_same_tree() {
+    let lane = HostLane::new("exit 1");
+    let (path, replies, log) = ci_world(&lane.w, "queue-required");
+    lane.w.commit("queue.rs");
+    let extra = [
+        ("PATH", path.as_str()),
+        ("GH_FAKE_REPLIES", replies.as_str()),
+        ("GH_FAKE_LOG", log.as_str()),
+        ("GH_REPO", "o/r"),
+        ("ORCH_DELIVERY", "pr"),
+        ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+        (
+            "DEV_VALIDATE_SELECTION_CMD",
+            r#"set -e
+               case "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" in /*) ;; *) exit 1 ;; esac
+               test -s "$DEV_VALIDATE_MERGE_GROUP_CONTEXT"
+               if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+                   test -f "${DEV_VALIDATE_PATHS%/*}/merge-group-context.json"
+                   echo 'validate: lanes=hosted selection=subset'
+               else
+                   echo selection=${FIXTURE_PREVIEW:-subset}
+               fi"#,
+        ),
+    ];
+    let hosted = lane.run_with(&lane.host.provider(), &extra);
+    assert!(
+        hosted.status.success(),
+        "{} {}",
+        text(&hosted),
+        stderr(&hosted)
+    );
+    let record = read_record(&lane.w, &lane.dir);
+    assert_eq!(field(&record, "host"), "ssh");
+    assert_eq!(field(&record, "scoped"), "true");
+    assert_eq!(field(&record, "lanes"), "hosted");
+    assert_eq!(field(&record, "verdict"), "pending");
+    assert!(!Path::new(&lane.dir).join("execution").exists());
+
+    let publication = lane.w.local(&[], &extra);
+    assert!(publication.status.success(), "{}", stderr(&publication));
+    assert_eq!(
+        field(&run_file(&directory(&publication), "start"), "pass-run"),
+        lane.dir,
+    );
+
+    let mut changed = extra.to_vec();
+    changed.push(("FIXTURE_PREVIEW", "all"));
+    let publication = lane.w.local(&[], &changed);
+    assert!(publication.status.success(), "{}", stderr(&publication));
+    let run = directory(&publication);
+    assert!(field(&run_file(&run, "start"), "pass-run").is_empty());
+    assert!(Path::new(&run).join("execution").exists());
 }
 
 /// The times the building row's unit asked its tree's setup.

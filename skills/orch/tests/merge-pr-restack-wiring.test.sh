@@ -72,7 +72,7 @@ make_worktree() { # NAME
   printf '%s\n' "$wt"
 }
 
-# live DOC NEEDLE WT BASE_BRANCH RUN_DIR — run the document's command with its
+# live DOC NEEDLE WT BASE_BRANCH RUN_DIR [--fresh] — run the document's command with its
 # placeholders filled, under an environment carrying none of the caller's
 # DEV_VALIDATE_* settings, the worktree skill's push stood in by
 # $NETWORK_PUSH. The fixture repository links this checkout's skills where an
@@ -92,6 +92,7 @@ live() {
   line="${line//\[PUSH_REPLY\]/$5}"
   line="${line//\[ISSUE\]/KEN-1}"
   [[ "$2" != "$RANGE" && "$2" != *'--validate-mode ci'* ]] || line="$line --poll 1"
+  [[ "${6:-}" != --fresh ]] || line="$line --fresh"
   (cd "$3" && env -u DEV_VALIDATE_CMD -u DEV_VALIDATE_RANGE_CMD -u DEV_VALIDATE_BASE \
     -u DEV_VALIDATE_CLASS -u DEV_VALIDATE_DOCS_ONLY -u DEV_VALIDATE_PATHS -u WORKTREE_DEFAULT_BRANCH \
     -u ORCH_STATE_DIR -u ORCH_PR_ORDER "${INSTALL[@]}" WORKTREE_CLI="$NETWORK_PUSH" "$BASH" -c "set -u; $line")
@@ -323,7 +324,7 @@ for worker in before-red red green; do
     touch "$CONFLICT_WT/tmp/worker-clean"
   fi
   run_rc=0
-  CONFLICT_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$CONFLICT_WT" main -)" || run_rc=$?
+  CONFLICT_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$CONFLICT_WT" main - --fresh)" || run_rc=$?
   CONFLICT_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$CONFLICT_OUT")"
   # Force the completed runs into the same second and give the earlier pass
   # the greater directory name. The next fresh pass still has its real start.
@@ -342,7 +343,7 @@ for worker in before-red red green; do
     assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=pending' 'the earlier run leaves CI pending'
     continue
   fi
-  ordinary="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CONFLICT_WT" main -)" || fixture_failed conflict-ordinary
+  ordinary="$(DEV_VALIDATE_SELECTION_CMD='' PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CONFLICT_WT" main -)" || fixture_failed conflict-ordinary
   ordinary_dir="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$ordinary")"
   ordinary_record="$(live "$RESTACK_DOC" "$RECORD" "$CONFLICT_WT" main "$ordinary_dir")" || fixture_failed conflict-ordinary-record
   assert_contains "$ordinary_record" 'verdict=pending' 'ordinary pending CI can follow the conflict run'

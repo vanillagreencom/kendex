@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use super::files::StopRecord;
 use super::{KILL_GRACE, apply, ci_env, item_of_run_dir, load};
+use super::{MERGE_GROUP_CONTEXT_ENV, MERGE_GROUP_CONTEXT_FILE, MergeGroupContext};
 use crate::error::{Error, Result};
 use crate::ops::validate::{self, MarkNotice, RecordEnd, RecordStop, Validate, Validated};
 use crate::ops::{self, ReconcileRound, Request, job_ended};
@@ -191,6 +192,37 @@ fn execute_reading_tree(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let merge_group_path = if field("ci-event") == "merge_group" && field("scoped") == "true" {
+        let path = std::path::absolute(run_dir.join(MERGE_GROUP_CONTEXT_FILE))
+            .map_err(|e| fail("merge-group-context", e.to_string()))?;
+        let verified = MergeGroupContext::read(&path).and_then(|context| {
+            let recorded_paths = fs::read_to_string(&paths).map_err(|e| e.to_string())?;
+            if context.tree != field("tree")
+                || context.base != field("class-base")
+                || context.change_class != field("class")
+                || !recorded_paths
+                    .lines()
+                    .eq(context.paths.iter().map(String::as_str))
+            {
+                return Err("context disagrees with the run record".to_owned());
+            }
+            Ok(())
+        });
+        if let Err(reason) = verified {
+            writeln!(log, "merge-group-context: cause={reason}")
+                .map_err(|e| fail("log", e.to_string()))?;
+            let at = clock::iso_utc(started);
+            atomic(
+                run_dir,
+                "timing",
+                &format!("started-at={at}\nended-at={at}\nseconds=0\n"),
+            )?;
+            return atomic(run_dir, "exit", &format!("guard-exit=1 at={at}\n"));
+        }
+        Some(path)
+    } else {
+        None
+    };
     // A validation command inherits the caller's environment, with the recorded
     // classification and base replacing any inherited validation context.
     let stdout = log.try_clone().map_err(|e| fail("log", e.to_string()))?;
@@ -238,6 +270,8 @@ fn execute_reading_tree(
         )
         .env("DEV_VALIDATE_MODE", field("validate-mode"))
         .env("DEV_VALIDATE_PATHS", &paths)
+        .env_remove(MERGE_GROUP_CONTEXT_ENV)
+        .envs(merge_group_path.map(|path| (MERGE_GROUP_CONTEXT_ENV, path)))
         .envs(ci_env(field("ci-event"), field("ci-fallback")))
         .stdin(Stdio::null())
         .stdout(stdout)
@@ -1338,7 +1372,7 @@ const HOST_TAG: &str = "validate";
 const HOST_CALL_BOUND: Duration = Duration::from_secs(2 * super::READ_TIMEOUT.as_secs());
 
 /// The run files the executor reads, which a host's copy of a run keeps.
-const EXECUTOR_INPUTS: [&str; 3] = ["start", "cmd", "paths"];
+const EXECUTOR_INPUTS: [&str; 4] = ["start", "cmd", "paths", MERGE_GROUP_CONTEXT_FILE];
 
 /// The run files the executor writes and the record reads, which a host's
 /// run hands back: `exit` last, since a reader takes its sentinel as the
