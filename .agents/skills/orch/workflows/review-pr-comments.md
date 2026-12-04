@@ -470,26 +470,28 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,state,autoMergeRequest
    ```
 
+   Bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Apply [submit-pr.md § 1.1](submit-pr.md#11-preflight) from candidate binding through the validation and proof reads before sending. A CI-only checkpoint leaves a declared selector's result outstanding. Have the confined dev lane validate that tree and read its proof before continuing. Use `[FIX_HEAD]` as the candidate, and retain the publication base and the worker record's CI event for the request.
+
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
-   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}` and run it. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
-   - [submit-pr.md](submit-pr.md) § 2 step 1 pushes next, so GitHub receives one combined head:
+   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` using the branch request in [submit-pr.md § 2](submit-pr.md#2-push-and-submit). Omit `--set-upstream`. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
+   - This request can publish both the internal review's fix and this round's fix as one head:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json
    ```
 
-   That push may rebase this round's fix commits, whose SHAs come from the dev return.
+   An ordinary branch request may rebase this round's fix commits, whose SHAs come from the dev return. For a scoped candidate, any required restack and replacement proof precede publication.
 
    - Before § 6.3's `Fixed in` reply or § 8's `fix` entry uses one, resolve it through workflow state's `rebase_map`. Follow the chain until no key matches.
    - A chain that ends in `dropped` puts no SHA in the reply, and puts `dropped:[COMMIT_SHA]` in the entry.
 
-3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. A caller with no admitted bound pushes the exact commit to origin:
+3. With any other `pr_order`, a caller with no admitted bound pushes the accepted exact commit to origin:
 
    ```bash
    git -C "[WORKTREE_PATH]" push origin "[FIX_HEAD]:refs/heads/[PR_BRANCH]"
    ```
 
-   A bounded lane confirms the checkout is on `[PR_BRANCH]` at `[FIX_HEAD]`. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to the triage request file from step 2. Run that step's command and any retry with `BOT_REMOTE_NAME=origin`. Use the same exact-identity checks with origin and `refs/heads/[PR_BRANCH]`.
+   A bounded lane confirms the checkout is on `[PR_BRANCH]` at `[FIX_HEAD]`. For a scoped proof, use step 2's bound publication request. Otherwise write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to its request file. Run that step's command and any retry with `BOT_REMOTE_NAME=origin`. Use the same exact-identity checks with origin and `refs/heads/[PR_BRANCH]`.
 
    After the push, read the named pull request again:
 

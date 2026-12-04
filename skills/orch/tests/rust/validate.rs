@@ -4637,6 +4637,7 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
                 .unwrap();
             stage["checkpoint_base"] = json!(base);
             fs::write(&w.item, state.to_string()).unwrap();
+            w.commit_files(&[("source.rs", "fn before() {}\n")]);
         }
         let (path, replies, log) = ci_world(&w, world);
         let head = w.head();
@@ -4650,7 +4651,7 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
             (
                 "DEV_VALIDATE_SELECTION_CMD",
-                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo selected >> tmp/selector-ran; else echo selection=subset; fi",
+                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo selected >> tmp/selector-ran; else echo preview >> tmp/selector-preview; echo selection=subset; fi",
             ),
         ];
         let out = if managed {
@@ -4713,11 +4714,28 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
         assert_eq!(receipt["validate_mode"], mode, "{world}: {receipt}");
         if checkpoint {
             assert_eq!(w.stage(&dir)["job"]["runner"], "none");
-            let published = w.local(&[], &extra);
+            let args = ["--validate-mode", "range", "--base", &base];
+            let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+            let read = [
+                "--need", "submit", "--tree", &tree, "--head", &head, "--base", &base,
+            ];
+            let unproved = w.read_proof(&read, &extra);
+            assert_eq!(unproved["proof"], "pending", "{unproved}");
+            assert!(unproved["rows"][0]["worker_pass"].is_null());
+            let published = w.local(&args, &extra);
             assert!(published.status.success(), "{}", stderr(&published));
             assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
             let published_dir = directory(&published);
-            let check = w.local(&[], &extra);
+            let preview_file = w.worktree.join("tmp/selector-preview");
+            let previews = fs::read_to_string(&preview_file).unwrap();
+            let accepted = w.read_proof(&read, &extra);
+            assert_eq!(accepted["proof"], "pending", "{accepted}");
+            let row = &accepted["rows"][0];
+            assert_eq!(row["worker_pass"], true, "{accepted}");
+            assert_eq!(row["run_dir"], published_dir);
+            assert_eq!(row["base"], base);
+            assert_eq!(fs::read_to_string(&preview_file).unwrap(), previews);
+            let check = w.local(&args, &extra);
             assert!(check.status.success(), "{}", stderr(&check));
             let check_dir = directory(&check);
             assert_eq!(field(&run_file(&check_dir, "runner"), "runner"), "none");
@@ -4726,6 +4744,25 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
                 published_dir
             );
             assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
+
+            // Compare the same command and path list against new bytes.
+            let revised_head = w.commit_files(&[("source.rs", "fn after() {}\n")]);
+            let revised = w.local(&args, &extra);
+            assert!(revised.status.success(), "{}", stderr(&revised));
+            let revised_dir = directory(&revised);
+            let revised_start = run_file(&revised_dir, "start");
+            assert_eq!(field(&revised_start, "head"), revised_head);
+            assert_ne!(field(&revised_start, "tree"), tree);
+            assert_eq!(field(&revised_start, "pass-run"), "");
+            assert_eq!(run_file(&published_dir, "paths"), "source.rs\n");
+            assert_eq!(
+                run_file(&revised_dir, "paths"),
+                run_file(&published_dir, "paths")
+            );
+            assert_eq!(
+                fs::read_to_string(&invocation).unwrap(),
+                "selected\nselected\n"
+            );
         }
     }
 }
@@ -4874,7 +4911,7 @@ fn ci_restacks_check_the_exact_restacked_tree_and_reuse_its_pass() {
         (false, "0", 0, "pending", 1),
         (true, "0", 0, "pending", 1),
         (true, "1", 1, "FAILING", 2),
-        (true, "3", 1, "no-verdict", 3),
+        (true, "3", 1, "FAILING", 3),
     ] {
         let mut args = vec!["--validate-mode", "ci", "--base", &base, "--restack"];
         if conflict {

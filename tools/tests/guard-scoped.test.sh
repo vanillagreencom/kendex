@@ -542,16 +542,19 @@ set -euo pipefail
 [ "${1:-}" = clippy ] && [ "${2:-}" != --version ] || exit 0
 while [ "$#" -gt 0 ] && [ "$1" != --manifest-path ]; do shift; done
 manifest="$2"
-output="${CARGO_BUILD_BUILD_DIR:-${CARGO_TARGET_DIR:-${manifest%/*}/target}}"
-mkdir -p -- "$output"
-printf 'compiled\n' >"$output/compile-marker"
+target="${CARGO_TARGET_DIR:-${manifest%/*}/target}"
+build="${CARGO_BUILD_BUILD_DIR:-$target}"
+mkdir -p -- "$target" "$build"
+printf 'compiled\n' >"$target/target-marker"
+printf 'compiled\n' >"$build/build-marker"
 SH
 chmod +x "$TMP/ci-runtime-bin/cargo"
 RC=0
 OUT="$(cd "$R" && env -u CARGO_TARGET_DIR -u CARGO_BUILD_BUILD_DIR \
   PATH="$TMP/ci-runtime-bin:$PATH" DEV_VALIDATE_SCOPED=true DEV_VALIDATE_MODE=ci \
   "$GUARD" --selection --range "$runtime_base" 2>&1)" || RC=$?
-[ "$RC" -eq 0 ] && [ -f "$R/target/skill-runtimes/$runtime_dir/compile-marker" ] \
+[ "$RC" -eq 0 ] && [ -f "$R/target/skill-runtimes/$runtime_dir/target-marker" ] \
+  && [ -f "$R/target/skill-runtimes/$runtime_dir/build-marker" ] \
   && [ ! -e "$R/$runtime_dir/target" ] \
   && ok 'scoped CI compiles a standalone runtime outside the scanned skill tree' \
   || bad 'scoped CI compiles a standalone runtime outside the scanned skill tree' "rc=$RC out=$OUT"

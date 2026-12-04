@@ -382,7 +382,7 @@ printf '%s\n' '#!/usr/bin/env bash' 'echo "cargo $*" >>"$CALL_LOG"' \
   '[ "${1:-}" != test ]' >"$R/fake-bin/cargo"
 RC=0
 : >"$CALLS"
-OUT="$(cd "$R" && env DEV_VALIDATE_SCOPED=true PATH="$R/fake-bin:$PATH" CALL_LOG="$CALLS" \
+OUT="$(cd "$R" && env DEV_VALIDATE_SCOPED=true DEV_VALIDATE_MODE=ci PATH="$R/fake-bin:$PATH" CALL_LOG="$CALLS" \
   "$GUARD" --selection --range "$runtime_base" 2>&1 </dev/null)" || RC=$?
 [ "$RC" -eq 1 ] && grep -qFx "$TEST_CALL" "$CALLS" \
   && grep -qFx 'guard: cargo-test=crates/core/Cargo.toml' <<<"$OUT" \

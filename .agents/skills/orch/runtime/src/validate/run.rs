@@ -375,7 +375,14 @@ fn execute_reading_tree(
     atomic(
         run_dir,
         "exit",
-        &sentinel(status, &ended_at, &end, memory.as_ref(), host_kill),
+        &sentinel(
+            status,
+            &ended_at,
+            &end,
+            memory.as_ref(),
+            host_kill,
+            field("validate-mode") == "ci" && field("scoped") == "true",
+        ),
     )?;
     if !matches!(end, End::Exited)
         && let Ok(members) = read_tree(pid)
@@ -419,12 +426,14 @@ fn stop_tree(members: Vec<Member>) -> Result<()> {
 /// (`ops::validate::sentinel_outcome`). A failed run whose group lost a
 /// process to an OOM killer that was not its own cap names the host's. A
 /// stall's last line is the line's last field, since it is the log's text.
+/// Exit 3 fails a scoped CI run because its selected checks must pass.
 fn sentinel(
     status: i32,
     ended_at: &str,
     end: &End,
     memory: Option<&MemoryEnd>,
     host_kill: bool,
+    scoped_ci: bool,
 ) -> String {
     let suffix = match (memory, end) {
         (Some(MemoryEnd::Killed { limit, peak }), _) => {
@@ -439,6 +448,7 @@ fn sentinel(
             stalled.quiet_secs, stalled.step, stalled.last_line
         ),
         (_, End::Exited) if host_kill && status != 0 => " cause=memory-host".to_owned(),
+        (_, End::Exited) if status == 3 && scoped_ci => " cause=scoped-no-verdict".to_owned(),
         (_, End::Exited) if status == 3 => " verdict=no-verdict cause=host".to_owned(),
         (_, End::Exited) => String::new(),
     };
@@ -1863,7 +1873,14 @@ fn host_end(
     atomic(
         run_dir,
         "exit",
-        &sentinel(status, &ended_at, &End::Exited, None, false),
+        &sentinel(
+            status,
+            &ended_at,
+            &End::Exited,
+            None,
+            false,
+            field("validate-mode") == "ci" && field("scoped") == "true",
+        ),
     )
 }
 
@@ -2556,7 +2573,7 @@ mod tests {
                 step: "run".into(),
                 last_line: log.into(),
             });
-            let line = sentinel(124, "2026-01-01T00:00:00Z", &end, None, false);
+            let line = sentinel(124, "2026-01-01T00:00:00Z", &end, None, false, false);
             let line = line.trim_end();
             assert_eq!(sentinel_outcome(line), Some(StageOutcome::Fail), "{line}");
             assert_eq!(
@@ -2791,6 +2808,7 @@ mod tests {
                 &end,
                 cap.as_ref().map(MemoryEnd::of).as_ref(),
                 kills.as_ref().is_some_and(Kills::rose),
+                false,
             );
             let line = line.trim_end();
             assert_eq!(sentinel_outcome(line), Some(outcome), "{case}: {line}");

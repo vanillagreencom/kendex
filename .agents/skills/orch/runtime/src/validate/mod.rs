@@ -1508,51 +1508,44 @@ fn scoped_pass(
     paths: &[String],
     merge_group: Option<&MergeGroupContext>,
 ) -> Option<String> {
-    let mut pass = None;
-    let mut red = None;
-    for run in files::runs(worktree).ok()? {
-        if run.get("tree") != proof.tree
-            || !run.get("pass-run").is_empty()
-            || (run.get("validate-mode") == "ci" && run.get("scoped") != "true")
-        {
-            continue;
-        }
-        let start = run.get("start").parse::<u64>();
-        if run.outcome() != Some(StageOutcome::Pass) {
-            red = Some(start.unwrap_or(u64::MAX));
-            continue;
-        }
-        if let Ok(start) = start
-            && run.get("validate-mode") == "ci"
-            && run.get("scoped") == "true"
-            && run.get("validate-base") == proof.base
-            && run.get("class-base") == proof.class_base.as_deref().unwrap_or_default()
+    let stages = files::stages(worktree).ok()?;
+    crate::ops::proof::scoped_pass(&stages, &proof.tree, |stage| {
+        let Some(prior) = stage.proof.as_ref() else {
+            return false;
+        };
+        let Some(run) = stage
+            .run_dir
+            .as_deref()
+            .and_then(|dir| files::RunFile::read(Path::new(dir)).ok())
+        else {
+            return false;
+        };
+        prior.base == proof.base
+            && prior.class_base == proof.class_base
             && run.get("ci-event") == proof.ci_event.as_deref().unwrap_or_default()
-            && run.get("class") == proof.class
-            && run.get("docs-only") == if proof.docs_only { "true" } else { "false" }
-            && run.get("finding-prefix") == proof.finding_prefix
+            && prior.class == proof.class
+            && prior.docs_only == proof.docs_only
+            && prior.finding_prefix == proof.finding_prefix
             && (proof.selection == "unreported"
                 || run.get("selection").is_empty()
                 || run.get("selection") == proof.selection)
-            && fs::read_to_string(run.dir.join("cmd")).is_ok_and(|cmd| cmd == proof.cmd)
+            && prior.cmd == proof.cmd
             && fs::read_to_string(run.dir.join("paths"))
                 .is_ok_and(|text| text.lines().eq(paths.iter().map(String::as_str)))
             && merge_group.is_none_or(|context| {
                 MergeGroupContext::read(&run.dir.join(MERGE_GROUP_CONTEXT_FILE))
                     .is_ok_and(|prior| prior == *context)
             })
-            // A host returns the executor's sentinel and timing. Its
-            // execution marker stays in the host's copy of the run.
-            && (!run.get("host").is_empty()
-                || fs::read_to_string(run.dir.join("execution"))
-                    .is_ok_and(|mark| mark == "attempted\n"))
-            && run.stage().is_ok_and(|stage| stage.end.is_some())
-        {
-            pass = Some((start, run.dir.display().to_string()));
-        }
-    }
-    pass.filter(|(start, _)| red.is_none_or(|red| red < *start))
-        .map(|(_, run_dir)| run_dir)
+            && scoped_executed(&run)
+    })
+    .map(|row| row.run_dir)
+}
+
+/// A host returns the executor's sentinel and timing. Its execution
+/// marker stays in the host's copy of the run.
+pub(crate) fn scoped_executed(run: &files::RunFile) -> bool {
+    !run.get("host").is_empty()
+        || fs::read_to_string(run.dir.join("execution")).is_ok_and(|mark| mark == "attempted\n")
 }
 
 /// Resolve the run from the declaration and the worktree, reading
