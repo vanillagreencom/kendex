@@ -253,11 +253,12 @@ pub enum Error {
     /// A path the item touches is held by a lane whose harness runs or is
     /// about to; nothing is launched until the holder
     /// ends, or the brief names the file in scope.
-    #[error("the lane for {item} would touch {file}, which {holder} holds")]
+    #[error("the lane for {item} shares these (file, holder) pairs: {overlaps:?}")]
     LaunchOverlap {
         item: String,
         file: String,
         holder: String,
+        overlaps: Vec<(String, String)>,
     },
     /// A holder of a path the item touches could not be judged: its
     /// identity, its touched set or its branch could not be read. An
@@ -831,10 +832,27 @@ impl Error {
                     pair("reason", (*reason).to_owned()),
                 ]
             }
-            Error::LaunchOverlap { item, file, holder } => vec![
+            Error::LaunchOverlap {
+                item,
+                file,
+                holder,
+                overlaps,
+            } => vec![
                 pair("item", item.clone()),
                 pair("file", file.clone()),
                 pair("holder", holder.clone()),
+                pair(
+                    "overlaps",
+                    serde_json::json!(
+                        overlaps
+                            .iter()
+                            .map(|(file, holder)| {
+                                serde_json::json!({"file": file, "holder": holder})
+                            })
+                            .collect::<Vec<_>>()
+                    )
+                    .to_string(),
+                ),
             ],
             Error::HolderUnreadable {
                 item, holder, read, ..
