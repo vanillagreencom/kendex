@@ -22,9 +22,9 @@
 # hook, avoids the build. A copy outside the sibling layout is refused
 # first, exit 2:
 #   orch-runtime: dependency-absent skill=agent-runtime path=<key.sh>
-# `state path --fleet` uses a compatible installed reader, if available,
-# while detached setup prepares this key. Without one it waits on that
-# same capped setup and exits 69 if the key stays unbuilt.
+# Jarvis's read calls use a compatible installed reader, if available,
+# while detached setup prepares this key. Without one they wait on that
+# same capped setup and exit 69 if the key stays unbuilt.
 set -euo pipefail
 
 here="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd -P)"
@@ -39,6 +39,14 @@ refuse() { # KEY FIELD=VALUE...
   shift
   printf 'orch-runtime: %s%s\n' "$key" "${*:+ $*}" >&2
   exit 1
+}
+
+jarvis_read() {
+  case "${1:-}:${2:-}" in
+    state:path) [ "$#" -eq 3 ] && [ "$3" = --fleet ] ;;
+    report:due|report:quiet|watch:wall) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # Detached validation passes its starter's cache key before the executor
@@ -72,9 +80,13 @@ if [ ! -x "$binary" ] && [ -n "$starter_key" ]; then
     run_binary "$starter" "$@" || shopt -u execfail
   fi
 fi
-if [ ! -x "$binary" ] && [ "$#" -eq 3 ] && [ "$1" = state ] && [ "$2" = path ] && [ "$3" = --fleet ]; then
+if [ ! -x "$binary" ] && jarvis_read "$@"; then
   builder="${key_lib%/lib/key.sh}/setup"
   if reader="$(agent_runtime_prepare_read "$binary" "$builder" "$runtime" orch-runtime)"; then
+    # Fleet path callers use the reader's first stderr line as the refusal.
+    if [ "$reader" != "$binary" ] && [ "$1" != state ]; then
+      printf 'orch-runtime-read: using-installed key=%s\n' "${reader##*-}" >&2
+    fi
     shopt -s execfail
     run_binary "$reader" "$@" || shopt -u execfail
   fi
