@@ -504,88 +504,6 @@ fn close_kind_differs(intent: &Intent, open: CloseKind, asked: CloseKind) -> Err
     }
 }
 
-/// Preservation can refuse before dispatch or at the provider's close. The
-/// latter shares the provider-close step with other refusals, so require the
-/// provider's preservation receipt for this item (orch/schemas/lane-host.md).
-fn preserve_close_held(intent: &Intent) -> bool {
-    let Some(observation) = intent.observation.as_ref() else {
-        return false;
-    };
-    if intent.outcome != Outcome::Unconfirmed || observation.get("mail_power_restore").is_some() {
-        return false;
-    }
-    match observation.get("close_failures") {
-        Some(Value::Object(failures)) if failures.len() == 1 => {
-            failures.contains_key("preserve")
-                || failures
-                    .get("provider-close")
-                    .is_some_and(|refusal| provider_preserve(&intent.target, &refusal["cause"]))
-        }
-        // Older provider refusals recorded the cause directly.
-        None => {
-            observation["host_close"] == "refused"
-                && provider_preserve(&intent.target, &observation["cause"])
-        }
-        Some(_) => false,
-    }
-}
-
-fn provider_preserve(item: &str, cause: &Value) -> bool {
-    let Some(cause) = cause.as_str() else {
-        return false;
-    };
-    let mut fields = cause
-        .strip_prefix("lane-host-ssh: ")
-        .unwrap_or(cause)
-        .split_whitespace();
-    matches!(
-        fields.next(),
-        Some("close-preserve-failed" | "close-preserve-branch-failed")
-    ) && fields.next().and_then(|field| field.strip_prefix("item=")) == Some(item)
-}
-
-/// Drop the previous preservation failure and its flat projection, which
-/// reconcile could otherwise carry forward while the retry has no answer.
-fn retire_preserve_refusal(item: &str, observation: &mut Map<String, Value>) -> bool {
-    let Some(failures) = observation
-        .get_mut("close_failures")
-        .and_then(Value::as_object_mut)
-    else {
-        // Legacy `failed` teardown observations can be read as preserve
-        // failures by the reconciler. A successful close receipt is progress.
-        if observation.get("host_close").and_then(Value::as_str) == Some("failed")
-            || (observation.get("host_close").and_then(Value::as_str) == Some("refused")
-                && observation
-                    .get("cause")
-                    .is_some_and(|cause| provider_preserve(item, cause)))
-        {
-            for field in ["host_close", "path", "cause"] {
-                observation.remove(field);
-            }
-            return true;
-        }
-        return false;
-    };
-    let preserve = failures.remove("preserve");
-    let provider = failures
-        .get("provider-close")
-        .is_some_and(|refusal| provider_preserve(item, &refusal["cause"]));
-    let provider = provider
-        .then(|| failures.remove("provider-close"))
-        .flatten();
-    let retired = preserve.is_some() || provider.is_some();
-    for failure in [preserve, provider].into_iter().flatten() {
-        if let Value::Object(fields) = failure {
-            for (field, value) in fields {
-                if observation.get(&field) == Some(&value) {
-                    observation.remove(&field);
-                }
-            }
-        }
-    }
-    retired
-}
-
 /// Retire the old preservation reply in the same write that claims the
 /// retry. The dispatched close can outlive its caller, so only a fresh
 /// refusal can prove the provider stopped before tearing down the sandbox.
@@ -605,11 +523,10 @@ fn own_close_retry(path: &Path, doc: &mut Document, intent: &mut Intent, env: &E
         }
         .into());
     }
-    let changed = intent
-        .observation
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .is_some_and(|observation| retire_preserve_refusal(&intent.target, observation));
+    let changed = match intent.observation.as_mut() {
+        Some(observation) => crate::effects::retire_preserve_refusal(&intent.target, observation)?,
+        None => false,
+    };
     if !new_owner && !changed {
         return Ok(());
     }
@@ -2489,7 +2406,8 @@ pub(super) fn close_owned_resources(
             if kind != CloseKind::Full
                 || asked != CloseKind::Keep
                 || !lane.provider_hosted()
-                || !preserve_close_held(&intent)
+                || intent.outcome != Outcome::Unconfirmed
+                || !crate::effects::preservation_held(&intent.target, intent.observation.as_ref())?
                 || LaneObligationRecord::of(path, &intent)?
                     .is_some_and(|owed| owed.mail_power.is_some())
             {
@@ -3536,6 +3454,37 @@ pub(super) fn record_close_outcome(
             recorded.lane = Some(Box::new(lane_at(path, doc, index)?));
         }
         return Ok(());
+    }
+    if r.outcome == Outcome::Unconfirmed
+        && intent.owner.is_some()
+        && CloseKind::of(members.close.as_ref()) == CloseKind::Full
+        && lane_at(path, doc, index)?.provider_hosted()
+        && crate::effects::preservation_held(&intent.target, r.observation.as_ref())?
+    {
+        let reconciled = r
+            .observation
+            .as_ref()
+            .is_some_and(|o| o["reconcile"] == "close");
+        // A reconcile that read the released intent has no owner to compare
+        // in the journal. It must not restore the receipt after a new claim.
+        if reconciled && r.while_owner.is_none() {
+            return Err(agent_runtime::Error::IntentOpen {
+                intent: intent.id.clone(),
+                op: intent.op.word(),
+                target: intent.target.clone(),
+            }
+            .into());
+        }
+        if r.while_owner.is_some()
+            && !reconciled
+            && r.members.get(crate::effects::FRESH_PRESERVE_REFUSAL) == Some(&Value::Bool(true))
+            && LaneObligationRecord::of(path, intent)?.is_none_or(|owed| owed.mail_power.is_none())
+        {
+            let (index, _) = journal::find_intent(path, doc, &intent.id)?;
+            let rows = record::array_mut(path, doc, "intents")?;
+            record::delete(record::element_mut(path, rows, index, "intents")?, "owner");
+            intent.owner = None;
+        }
     }
     // The stop effect reports timeout_pid. Reconciliation replaces the
     // observation, so keep the timeout on the intent that owns this slot.
@@ -5269,23 +5218,29 @@ mod tests {
         launch.host = Some("provider".into());
         let launch = Request::LaunchLane(Box::new(launch));
 
-        for (failure, cause, eligible) in [
+        let legacy = "host-preserve-branch-unsupported item=KEN-H sandbox=stopped";
+        for (observation, eligible) in [
             (
-                "provider-close",
-                "close-preserve-failed item=KEN-H cause=push-refused fix=repair",
+                json!({"close_failures": {"provider-close": {"cause": "close-preserve-failed item=KEN-H cause=push-refused fix=repair"}}}),
                 true,
             ),
             (
-                "provider-close",
-                "close-proof-changed item=KEN-H fix=ownership",
+                json!({"close_failures": {"provider-close": {"cause": "close-proof-changed item=KEN-H fix=ownership"}}}),
                 false,
             ),
             (
-                "provider-close",
-                "close-preserve-failed item=KEN-OTHER fix=repair",
+                json!({"close_failures": {"provider-close": {"cause": "close-preserve-failed item=KEN-OTHER fix=repair"}}}),
                 false,
             ),
-            ("stop", "close-preserve-failed item=KEN-H fix=repair", false),
+            (
+                json!({"close_failures": {"stop": {"cause": "close-preserve-failed item=KEN-H fix=repair"}}}),
+                false,
+            ),
+            (json!({"host_close": "failed", "cause": legacy}), true),
+            (
+                json!({"host_close": "failed", "cause": legacy, "mail": "unread"}),
+                false,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
@@ -5294,7 +5249,7 @@ mod tests {
             let Request::RecordOutcome(mut held) = outcome(&full, Outcome::Unconfirmed) else {
                 unreachable!();
             };
-            held.observation = Some(json!({"close_failures": {failure: {"cause": cause}}}));
+            held.observation = Some(observation);
             run(&path, &Request::RecordOutcome(held)).unwrap();
             let before = object(&path);
             assert_eq!(run(&path, &launch).unwrap_err().key(), "intent-open");
@@ -5312,6 +5267,67 @@ mod tests {
                 assert_eq!(object(&path), before);
             }
         }
+    }
+
+    #[test]
+    fn only_a_fresh_preserve_reply_releases_a_live_close_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let item = "KEN-H";
+        let mut row = record(item, "stopped", None);
+        row["host"] = json!("provider");
+        row["kind"] = json!("ssh");
+        fleet_with(&path, &[row]);
+        let watcher = Env::system().unwrap();
+        let full = close(item);
+        let id = intent_id(&apply_on(&path, &full, &watcher, LOCK, &host()).unwrap());
+        let keep: Request = serde_json::from_value(json!({
+            "op": "close-owned-resources", "item": item,
+            "no_landing": {"reason": "restart-recovery", "source": "overseer"},
+        }))
+        .unwrap();
+        let Request::RecordOutcome(mut reply) = outcome(&id, Outcome::Unconfirmed) else {
+            unreachable!();
+        };
+        let observation = json!({"host_close": "refused", "cause": "close-preserve-failed item=KEN-H fix=repair"});
+        let mut retained = observation.clone();
+        retained["reconcile"] = json!("close");
+        reply.observation = Some(retained.clone());
+        reply.while_owner = watcher.owner.clone();
+        run(&path, &Request::RecordOutcome(reply.clone())).unwrap();
+        assert_eq!(fleet(&path).intents[0].owner, watcher.owner);
+        assert_eq!(run(&path, &keep).unwrap_err().key(), "close-kind-differs");
+
+        reply.observation = Some(observation);
+        reply.members.insert(
+            crate::effects::FRESH_PRESERVE_REFUSAL.to_owned(),
+            json!(true),
+        );
+        run(&path, &Request::RecordOutcome(reply.clone())).unwrap();
+        let settled = fleet(&path).intents.remove(0);
+        assert!(settled.owner.is_none());
+        assert_eq!(settled.outcome, Outcome::Unconfirmed);
+
+        assert_eq!(
+            intent_id(&apply_on(&path, &full, &watcher, LOCK, &host()).unwrap()),
+            id
+        );
+        let before = object(&path);
+        let mut outdated = reply.clone();
+        outdated.while_owner = None;
+        outdated.members.clear();
+        outdated.observation = Some(retained);
+        assert_eq!(
+            run(&path, &Request::RecordOutcome(outdated))
+                .unwrap_err()
+                .key(),
+            "intent-open"
+        );
+        assert_eq!(object(&path), before);
+        assert_eq!(run(&path, &keep).unwrap_err().key(), "close-kind-differs");
+
+        run(&path, &Request::RecordOutcome(reply)).unwrap();
+        run(&path, &keep).unwrap();
     }
 
     #[test]

@@ -4823,13 +4823,17 @@ fi
                 "--effect-exit", "--request-json", json.dumps(request)]
 
     def test_a_guard_refusal_keeps_the_disk_and_can_give_way_to_a_keep_close(self):
+        self.env = {key: value for key, value in self.env.items() if not key.startswith("COMMIT_GUARDS_")}
         path, _ = self.preservation_host()
         clone = Path(self.row["clone"])
         with (path / "kendex.settings.toml").open("a") as settings:
             settings.write('COMMIT_GUARDS_CHECKS = "byte-ceiling"\nCOMMIT_GUARDS_BYTE_CEILING_KB = "1"\n')
         for number in range(30):
             (path / f"large-{number:02}.bin").write_bytes(b"\0" * 2048)
-        self.git(path, "add", "--", "kendex.settings.toml", *sorted(p.name for p in path.glob("large-*.bin")))
+        last = Path(*[f"z-{number}-{'x' * 107}" for number in range(6)], "oversized.bin")
+        (path / last).parent.mkdir(parents=True)
+        (path / last).write_bytes(b"\0" * 2048)
+        self.git(path, "add", "--", "kendex.settings.toml", str(last), *sorted(p.name for p in path.glob("large-*.bin")))
         self.git(path, "commit", "-qm", "add oversized artifacts")
         head = self.git(path, "rev-parse", "HEAD")
         guard = PACKAGE.parent / "commit-guards/scripts/pre-push"
@@ -4837,7 +4841,7 @@ fi
 
         # Commit-guards' final file error comes after more rows than
         # fit the provider refusal. Git invokes the installed hook on push.
-        guard_error = b"byte-ceiling: oversized=large-29.bin"
+        guard_error = f"byte-ceiling: oversized={last}:2048:2:1".encode()
         reply = self.call("close", "--item", "TEST-1", "--preserve-branch")
         cause = recorded_cause(reply.stderr)
         self.assertEqual(reply.returncode, 3, reply.stderr)
@@ -4856,11 +4860,13 @@ fi
         held, state = close()
         self.assertEqual(held.returncode, 75, (held.stdout, held.stderr))
         full = state["intents"][0]
+        self.assertNotIn("owner", full)
         retried, state = close()
         self.assertEqual(retried.returncode, 75, (retried.stdout, retried.stderr))
         self.assertEqual(state["intents"][0]["id"], full["id"])
         full = state["intents"][0]
         self.assertIn(guard_error.decode(), full["observation"]["cause"])
+        self.assertNotIn("owner", full)
         kept, state = close(no_landing=dict(reason="restart-recovery", source="overseer", interrupt=False))
         self.assertEqual(kept.returncode, 0, (kept.stdout, kept.stderr))
         full, keep = state["intents"]

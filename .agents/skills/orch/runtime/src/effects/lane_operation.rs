@@ -613,6 +613,71 @@ pub(super) enum CloseStep {
 #[derive(Default)]
 struct CloseFailures(BTreeMap<CloseStep, Map<String, Value>>);
 
+/// This request member is carried in memory from the freshly failed step to
+/// the fleet outcome arm. It must never enter the saved observation.
+pub(crate) const FRESH_PRESERVE_REFUSAL: &str = "fresh_preserve_refusal";
+
+fn preservation_failure(item: &str, step: CloseStep, fields: &Map<String, Value>) -> bool {
+    if step == CloseStep::Preserve {
+        return true;
+    }
+    let Some(cause) = fields.get("cause").and_then(Value::as_str) else {
+        return false;
+    };
+    let mut words = cause
+        .strip_prefix("lane-host-ssh: ")
+        .unwrap_or(cause)
+        .split_whitespace();
+    step == CloseStep::ProviderClose
+        && matches!(
+            words.next(),
+            Some("close-preserve-failed" | "close-preserve-branch-failed")
+        )
+        && words.next().and_then(|word| word.strip_prefix("item=")) == Some(item)
+}
+
+/// A keep can replace a full close held solely on preservation. Read the
+/// same normalized steps as the close effect, including older flat replies.
+pub(crate) fn preservation_held(item: &str, observation: Option<&Value>) -> Result<bool> {
+    if observation.is_some_and(|prior| prior.get("mail_power_restore").is_some()) {
+        return Ok(false);
+    }
+    let CloseFailures(failures) = CloseFailures::read(observation, false)?;
+    Ok(failures.len() == 1
+        && failures
+            .iter()
+            .any(|(&step, fields)| preservation_failure(item, step, fields)))
+}
+
+/// A retry retires all earlier preservation failures and their flat
+/// projections. Reconcile reads the cleaned step map before dispatch.
+pub(crate) fn retire_preserve_refusal(item: &str, observation: &mut Value) -> Result<bool> {
+    let mut failures = CloseFailures::read(Some(observation), false)?;
+    let Some(observation) = observation.as_object_mut() else {
+        return Ok(false);
+    };
+    let mut retired = false;
+    failures.0.retain(|&step, fields| {
+        if !preservation_failure(item, step, fields) {
+            return true;
+        }
+        retired = true;
+        for (field, value) in fields {
+            if observation.get(field) == Some(value) {
+                observation.remove(field);
+            }
+        }
+        false
+    });
+    if retired {
+        observation.insert(
+            "close_failures".to_owned(),
+            serde_json::to_value(failures.0)?,
+        );
+    }
+    Ok(retired)
+}
+
 impl CloseFailures {
     fn read(prior: Option<&Value>, done: bool) -> Result<Self> {
         let Some(prior) = prior else {
@@ -1081,6 +1146,13 @@ impl<'a> LaneOperation<'a> {
         observation: &mut Value,
         fields: Value,
     ) {
+        // A local prerequisite read cannot settle an earlier provider call
+        // that may still run. The provider's own refusal is an answer.
+        if step == CloseStep::ProviderClose
+            || (step == CloseStep::Preserve && !self.engine.signalled())
+        {
+            observation[FRESH_PRESERVE_REFUSAL] = json!(true);
+        }
         for (key, value) in fields.as_object().expect("close step fields are an object") {
             observation[key] = value.clone();
         }
@@ -1757,6 +1829,12 @@ pub(super) fn apply_outcome(run: &Run, outcome: EffectOutcome) -> Result<Outcome
         |wire| {
             wire.principal_keys = Some(keys);
             if let Some(observation) = wire.observation.as_mut() {
+                if let Some(fields) = observation.as_object_mut()
+                    && let Some(fresh) = fields.remove(FRESH_PRESERVE_REFUSAL)
+                {
+                    wire.members
+                        .insert(FRESH_PRESERVE_REFUSAL.to_owned(), fresh);
+                }
                 for key in ["remaining", "untouched"] {
                     if let Some(Value::Array(held)) = observation.get_mut(key) {
                         held.extend(rows.iter().cloned());
