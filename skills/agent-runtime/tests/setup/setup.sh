@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Surface: the agent-runtime setup route and its wrapper. Inputs:
 # skills/agent-runtime/scripts/**, skills/agent-runtime/runtime/Cargo.toml,
-# runtime/Cargo.lock, runtime/src/**, skills/agent-runtime/tests/setup/wrapper-timeout.py.
+# runtime/Cargo.lock, runtime/src/**, skills/agent-runtime/tests/setup/wrapper-timeout.py,
+# skills/orch/**.
 #
 # The planted cargo beside this suite, first on PATH, records its argv and
 # writes a small executable where a real build would, so no row compiles
@@ -55,7 +56,8 @@ export FAKE_TOOLCHAINS=1.96.1
 # A caller under `rustup run` would otherwise choose the planted toolchain.
 unset RUSTUP_TOOLCHAIN
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
-# Setup reads the home directory's skills after a build: a scratch home.
+unset DAYTONA_SANDBOX_ID
+# Setup reads the home directory's skills when pruning: a scratch home.
 export HOME="$TMP_ROOT/home"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
 mkdir -p "$HOME"
@@ -158,6 +160,20 @@ case "${4:-}" in
     fi
     ;;
 esac
+case "${2:-}" in
+  */bin/.setup.*/*)
+    hold=${SETUP_PUBLISH_HOLD:-}
+    if [ -n "$hold" ]; then
+      : >"$hold.ready"
+      i=0
+      while [ -e "$hold" ] && [ "$i" -lt 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+      done
+      [ ! -e "$hold" ] || exit 1
+    fi
+    ;;
+esac
 exec "$REAL_LN" "$@"
 SHIM
 chmod 755 "$TMP_ROOT/bin/mkdir" "$TMP_ROOT/bin/rm" "$TMP_ROOT/bin/mv" "$TMP_ROOT/bin/ln"
@@ -209,8 +225,238 @@ concurrent_placement() {
   assert_eq "$(calls)" "$((before + 1))" 'concurrent setup: the claim prevents a second Cargo call before trim'
 }
 
+until_gone() { # PATH, a file or a symlink
+  local n=0
+  while [ -e "$1" ] || [ -L "$1" ]; do
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || return 1
+    sleep 0.1
+  done
+}
+
+until_args() { # PID PREFIX
+  local n=0
+  until [[ "$(ps -p "$1" -ww -o args= 2>/dev/null || :)" == "$2"* ]]; do
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || return 1
+    sleep 0.1
+  done
+}
+
+prune_before_cargo() {
+  local cache="$TMP_ROOT/cache-prune-order" project="$TMP_ROOT/prune-project"
+  local registry="$TMP_ROOT/prune-registry.json" hold="$TMP_ROOT/prune-cargo"
+  local publish_hold="$TMP_ROOT/prune-publish"
+  local builds="$cache/build/agent-runtime" unused key pid status=0 before
+  local FAKE_CARGO_LOG="$TMP_ROOT/prune-cargo.log"
+  export FAKE_CARGO_LOG
+  : >"$FAKE_CARGO_LOG"
+  unused="$(printf '%064d' 1)"
+  mkdir -p "$project/skills/agent-runtime" "$builds/$unused/.cargo" "$builds/$unused/release" "$cache/bin"
+  ln -s "$PKG/runtime" "$project/skills/agent-runtime/runtime"
+  printf '[{"state":"ok","folder":"%s"}]\n' "$project" >"$registry"
+  printf '#!/bin/sh\n' >"$TMP_ROOT/unused-binary"
+  chmod -- 755 "$TMP_ROOT/unused-binary"
+  cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$unused"
+  printf 'agent-runtime: %s/src/main.rs\n' "$TMP_ROOT/gone" >"$TMP_ROOT/unused-dep-info"
+  cp "$TMP_ROOT/unused-dep-info" "$builds/$unused/release/agent-runtime.d"
+  : >"$builds/$unused/.cargo/old-output"
+
+  : >"$hold"
+  FAKE_KENDEX_REGISTRY="$registry" FAKE_CARGO_HOLD="$hold" FAKE_CARGO_EXIT=1 AGENT_RUNTIME_CACHE="$cache" \
+    "$SETUP" >"$TMP_ROOT/prune-out" 2>"$TMP_ROOT/prune-err" &
+  pid=$!
+  await_marker "$hold.pid" || fail 'prune order: setup reaches fixture Cargo'
+  if [ ! -e "$builds/$unused" ]; then
+    pass 'prune order: the unused build folder is gone when Cargo starts'
+  else
+    fail 'prune order: the unused build folder is gone when Cargo starts'
+  fi
+  if [ ! -e "$cache/bin/agent-runtime-$unused" ]; then
+    pass 'prune order: the unused binary is gone when Cargo starts'
+  else
+    fail 'prune order: the unused binary is gone when Cargo starts'
+  fi
+  rm -- "$hold"
+  wait "$pid" || status=$?
+  assert_eq "$status|$(cat "$TMP_ROOT/prune-out")" '1|' 'prune order: Cargo fails without publishing a new binary'
+
+  # Fleet can install the desired binary ahead of setup. The next foreground
+  # call still has unused build output to remove.
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
+  cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$key"
+  cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$unused"
+  mkdir -p "$builds/$unused/release"
+  cp "$TMP_ROOT/unused-dep-info" "$builds/$unused/release/agent-runtime.d"
+  before="$(calls)"
+  FAKE_KENDEX_REGISTRY="$registry" run "$cache" "$SETUP"
+  assert_eq "$RC|$OUT|$(calls)" "0|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key|$before" \
+    'prune order: a cached foreground setup returns the binary without Cargo'
+  if [ ! -e "$builds/$unused" ] && [ ! -e "$cache/bin/agent-runtime-$unused" ] &&
+    [ -x "$cache/bin/agent-runtime-$key" ] && [ -f "$builds/$key/.cargo/release/deps/object.rlib" ]; then
+    pass 'prune order: cached foreground setup retires the unused key and keeps the current key'
+  else
+    fail 'prune order: cached foreground setup retires the unused key and keeps the current key'
+  fi
+
+  # A detached build can serve a read through an older binary while Cargo runs.
+  rm -- "$cache/bin/agent-runtime-$key" "$hold.pid"
+  cp -p "$TMP_ROOT/unused-binary" "$cache/bin/agent-runtime-$unused"
+  mkdir -p "$builds/$unused/release"
+  cp "$TMP_ROOT/unused-dep-info" "$builds/$unused/release/agent-runtime.d"
+  : >"$hold"
+  : >"$publish_hold"
+  FAKE_KENDEX_REGISTRY="$registry" FAKE_CARGO_HOLD="$hold" SETUP_PUBLISH_HOLD="$publish_hold" \
+    run "$cache" "$SETUP" --detach
+  await_marker "$hold.pid" || fail 'prune order: detached setup reaches fixture Cargo'
+  if [ -x "$cache/bin/agent-runtime-$unused" ]; then
+    pass 'prune order: a detached build keeps the older binary while Cargo runs'
+  else
+    fail 'prune order: a detached build keeps the older binary while Cargo runs'
+  fi
+  rm -- "$hold"
+  await_marker "$publish_hold.ready" || fail 'prune order: detached setup reaches binary publication'
+  if [ ! -e "$cache/bin/agent-runtime-$key" ] && [ -x "$cache/bin/agent-runtime-$unused" ]; then
+    pass 'prune order: the older binary is available immediately before detached publication'
+  else
+    fail 'prune order: the older binary is available immediately before detached publication'
+  fi
+  rm -- "$publish_hold"
+  until_gone "$builds/$key.lock" || fail 'prune order: detached setup completes'
+  if [ -x "$cache/bin/agent-runtime-$key" ] && [ ! -e "$cache/bin/agent-runtime-$unused" ] &&
+    [ ! -e "$builds/$unused" ]; then
+    pass 'prune order: detached setup retires the old key after placing the replacement'
+  else
+    fail 'prune order: detached setup retires the old key after placing the replacement'
+  fi
+}
+
+hosted_prune() {
+  local source="$TMP_ROOT/hosted-source" clone="$TMP_ROOT/hosted clone" lane="$TMP_ROOT/hosted-worktree"
+  local cache="$TMP_ROOT/cache-hosted-prune" name package runtime old old_key key lane_key output before fixture_key
+  local running_key running_binary running_build runner foreign_key foreign_binary foreign_build dep_info
+  local unread_path denied_cache denied_path denied_dep_info
+  local agent_setup="$clone/.agents/skills/agent-runtime/scripts/setup"
+  local orch_setup="$clone/.agents/skills/orch/scripts/setup"
+  local -a protected_bins=() protected_builds=()
+  old_key="$(printf '%064d' 1)"
+
+  mkdir -p "$source/.agents/skills" "$cache/bin"
+  cp -R "${AGENT_RUNTIME_UNDER_TEST:-$SRC}" "$source/.agents/skills/agent-runtime"
+  cp -R "$ROOT/skills/orch" "$source/.agents/skills/orch"
+  git -C "$source" init -q
+  git -C "$source" config gc.auto 0
+  git -C "$source" config maintenance.auto false
+  git -C "$source" add -f .agents/skills
+  git -C "$source" -c user.name=fixture -c user.email=fixture@example.invalid commit -q -m fixture
+  git clone -q --no-hardlinks -c gc.auto=0 -c maintenance.auto=false "$source" "$clone"
+  git -C "$clone" worktree add -q --detach "$lane"
+  printf '// linked worktree uses a different runtime\n' >>"$lane/.agents/skills/agent-runtime/runtime/src/lib.rs"
+
+  output=""
+  for name in agent-runtime orch-runtime; do
+    package="$name"
+    [ "$name" != orch-runtime ] || package=orch
+    runtime="$clone/.agents/skills/$package/runtime"
+    key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$runtime")"
+    lane_key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$lane/.agents/skills/$package/runtime")"
+    if [ "$key" = "$lane_key" ]; then fail "hosted prune: the linked worktree has its own $name key"; fi
+    old="$cache/build/$name/$old_key"
+    mkdir -p "$old/release" "$cache/build/$name/$key" "$cache/build/$name/$lane_key/release"
+    for fixture_key in "$old_key" "$key" "$lane_key"; do
+      printf '#!/bin/sh\n' >"$cache/bin/$name-$fixture_key"
+      chmod -- 755 "$cache/bin/$name-$fixture_key"
+    done
+    protected_bins+=("$cache/bin/$name-$key" "$cache/bin/$name-$lane_key")
+    protected_builds+=("$cache/build/$name/$key" "$cache/build/$name/$lane_key")
+    printf '%s: %s/src/main.rs\n' "$name" "${runtime// /\\ }" >"$old/release/$name.d"
+    printf '%s: %s/.agents/skills/%s/runtime/src/main.rs\n' "$name" "$lane" "$package" \
+      >"$cache/build/$name/$lane_key/release/$name.d"
+    output="${output:+$output$'\n'}$name-setup: key=$key binary=$cache/bin/$name-$key"
+  done
+
+  old="$cache/build/agent-runtime/$old_key"
+  run "$cache" "$agent_setup"
+  assert_contains "$ERR" 'prune-skipped cause=checkout-unrecorded' 'hosted prune: a local unrecorded clone skips the census'
+  DAYTONA_SANDBOX_ID=fixture FAKE_KENDEX_EXIT=1 run "$cache" "$agent_setup"
+  assert_contains "$ERR" 'prune-skipped cause=projects-unread' 'hosted prune: Daytona still requires a readable project list'
+  foreign_key="$(printf '%064d' 3)"
+  foreign_binary="$cache/bin/agent-runtime-$foreign_key"
+  foreign_build="$cache/build/agent-runtime/$foreign_key"
+  dep_info="$foreign_build/release/agent-runtime.d"
+  mkdir -p "$foreign_build/release"
+  cp -p "$cache/bin/agent-runtime-$old_key" "$foreign_binary"
+  printf 'agent-runtime: %s/.agents/skills/agent-runtime/runtime/src/main.rs\n' "$source" >"$dep_info"
+  DAYTONA_SANDBOX_ID=fixture run "$cache" "$agent_setup"
+  assert_contains "$ERR" "prune-skipped cause=checkout-unrecorded runtime=$source" \
+    "hosted prune: another clone's dep-info still vetoes cleanup"
+  if [ "$(id -u)" -ne 0 ]; then
+    for unread_path in "$dep_info" "$foreign_build/release" "$foreign_build"; do
+      denied_cache="$cache-denied-${unread_path##*/}"
+      cp -R "$cache" "$denied_cache"
+      denied_path="$denied_cache/${unread_path#"$cache"/}"
+      denied_dep_info="$denied_cache/${dep_info#"$cache"/}"
+      chmod -- 000 "$denied_path"
+      DAYTONA_SANDBOX_ID=fixture run "$denied_cache" "$agent_setup"
+      chmod -- u+rwX "$denied_path"
+      assert_eq "$RC|$ERR" "0|agent-runtime-setup: prune-skipped cause=dep-info-unread path=$denied_dep_info" \
+        "hosted prune: access denied at ${unread_path#"$foreign_build"/} identifies the dep-info path"
+      if [ -x "$denied_cache/bin/agent-runtime-$old_key" ] && [ -d "$denied_cache/${old#"$cache"/}" ]; then
+        pass "hosted prune: access denied at ${unread_path#"$foreign_build"/} preserves the other binary and build"
+      else
+        fail "hosted prune: access denied at ${unread_path#"$foreign_build"/} preserves the other binary and build"
+      fi
+    done
+  fi
+  rm -- "$dep_info"
+  protected_bins+=("$foreign_binary")
+  protected_builds+=("$foreign_build")
+
+  running_key="$(printf '%064d' 2)"
+  running_binary="$cache/bin/agent-runtime-$running_key"
+  running_build="$cache/build/agent-runtime/$running_key"
+  cp -p "$cache/bin/agent-runtime-$old_key" "$running_binary"
+  mkdir -p "$running_build/release"
+  cp "$old/release/agent-runtime.d" "$running_build/release/agent-runtime.d"
+  bash -c 'exec -a "$1" sleep 30' _ "$running_binary" &
+  runner=$!
+  until_args "$runner" "$running_binary" || fail 'hosted prune: a process is running under a superseded cache key'
+
+  before="$(calls)"
+  DAYTONA_SANDBOX_ID=fixture run "$cache" "$orch_setup"
+  assert_eq "$RC|$OUT|$ERR|$(calls)" "0|$output||$before" 'hosted prune: orch setup reuses both keys with no Cargo'
+  if [ -x "$running_binary" ] && [ -d "$running_build" ]; then
+    pass 'hosted prune: setup keeps the superseded key while its process is running'
+  else
+    fail 'hosted prune: setup keeps the superseded key while its process is running'
+  fi
+  kill "$runner" 2>/dev/null || :
+  wait "$runner" 2>/dev/null || :
+  for name in agent-runtime orch-runtime; do
+    if [ ! -e "$cache/build/$name/$old_key" ] && [ ! -e "$cache/bin/$name-$old_key" ]; then
+      pass "hosted prune: the unrecorded Daytona clone retires unused $name output and binary"
+    else
+      fail "hosted prune: the unrecorded Daytona clone retires unused $name output and binary"
+    fi
+  done
+  for fixture_key in "${protected_bins[@]}"; do
+    if [ ! -x "$fixture_key" ]; then fail 'hosted prune: setup keeps each checkout binary' "$fixture_key"; fi
+  done
+  for fixture_key in "${protected_builds[@]}"; do
+    if [ ! -d "$fixture_key" ]; then fail 'hosted prune: setup keeps each checkout build folder' "$fixture_key"; fi
+  done
+}
+
 if [ "${1:-}" = placement-race ]; then
   concurrent_placement
+  exit "$((FAIL != 0))"
+fi
+if [ "${1:-}" = prune-order ]; then
+  prune_before_cargo
+  exit "$((FAIL != 0))"
+fi
+if [ "${1:-}" = hosted-prune ]; then
+  hosted_prune
   exit "$((FAIL != 0))"
 fi
 
@@ -219,6 +465,56 @@ CACHE="$TMP_ROOT/cache"
 build_tree() (
   cd -- "$1" && find . -mindepth 1 -print | LC_ALL=C sort
 )
+
+until_group_exits() { # PGID
+  local group="$1" active n=0
+  [ -n "$group" ] || return 1
+  while :; do
+    active="$(ps -A -o pgid= -o stat= | awk -v group="$group" '$1 == group && $2 !~ /^Z/ { print $1 }')" || return 1
+    [ -n "$active" ] || return 0
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || return 1
+    sleep 0.1
+  done
+}
+
+source_drift() {
+  local cache="$TMP_ROOT/cache-changing-detach" project="$TMP_ROOT/drift-checkout"
+  local registry="$TMP_ROOT/drift-registry.json" hold="$TMP_ROOT/change-hold"
+  local runtime="$project/skills/agent-runtime/runtime" key old_target cargo_group
+  mkdir -p "${runtime%/*}"
+  cp -R "$PKG/runtime" "$runtime"
+  printf '[{"folder":"%s","state":"ok","worktree":null}]\n' "$project" >"$registry"
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$runtime")"
+  old_target="$cache/build/agent-runtime/$key"
+  : >"$hold"
+  FAKE_KENDEX_REGISTRY="$registry" FAKE_CARGO_HOLD="$hold" run "$cache" "$SETUP" --detach --runtime "$runtime"
+  await_marker "$hold.pid" || fail 'detach: the changing checkout reaches Cargo'
+  read -r _ cargo_group <"$hold.pid"
+  printf '// changed during Cargo\n' >>"$runtime/src/lib.rs"
+  rm -- "$hold"
+  # The worker removes .lock before its keyed cleanup commands exit. They
+  # still count as users until the detached process group has stopped.
+  until_group_exits "$cargo_group" || { fail 'detach: the changing checkout finished claim cleanup'; return; }
+  if [ ! -e "$cache/bin/agent-runtime-$key" ] && [ ! -e "$old_target.failed" ]; then
+    pass 'detach: a source change leaves the old key unpublished and available for retry'
+  else
+    fail 'detach: a source change leaves the old key unpublished and available for retry'
+  fi
+  assert_contains "$(cat "$old_target.log")" "agent-runtime-setup: sources-changed key=$key" \
+    'detach: a source change records the mismatch in the build log'
+  mkdir -p "$old_target/release"
+  printf 'legacy executable\n' >"$old_target/release/agent-runtime"
+  FAKE_KENDEX_REGISTRY="$registry" run "$cache" "$SETUP" --runtime "$runtime"
+  assert_eq "$RC" 0 'prune: the updated checkout builds successfully' "$TMP_ROOT/err"
+  assert_eq "$(build_tree "$old_target")" "$(printf './release\n./release/agent-runtime\n')" \
+    'prune: source drift retires the abandoned private target and preserves legacy output'
+}
+
+if [ "${1:-}" = source-drift ]; then
+  source_drift
+  exit "$((FAIL != 0))"
+fi
 
 bounded_setup() { # SETUP ARGS...
   python3 - "$@" <<'PY'
@@ -468,7 +764,9 @@ env -u AGENT_RUNTIME_CACHE XDG_CACHE_HOME="$TMP_ROOT/xdg" "$SETUP" >"$TMP_ROOT/o
 assert_eq "$RC" 0 'setup under XDG_CACHE_HOME exits 0' "$TMP_ROOT/err"
 assert_eq "$(cat "$TMP_ROOT/out")" "agent-runtime-setup: key=$KEY binary=$TMP_ROOT/xdg/kendex/agent-runtime/bin/agent-runtime-$KEY" 'the default cache is kendex/agent-runtime under XDG_CACHE_HOME'
 
-# --- after a build, setup removes the keys nothing uses ---------------------
+# --- before Cargo, setup removes build output no key uses -------------------
+prune_before_cargo
+hosted_prune
 # One cache holding a key of each kind setup tells apart, then a build of the
 # package's key from a registered copy of the package, since a build from a
 # checkout no record names removes nothing. The registered checkouts beside
@@ -497,14 +795,6 @@ runtime_copy() { # DEST MARK
   printf '// %s\n' "$2" >>"$1/src/lib.rs"
 }
 key_at() { bash -c 'refuse() { exit 1; }; . "$1"; agent_runtime_key "$2"' _ "$SRC/scripts/lib/key.sh" "$1"; }
-until_args() { # PID PREFIX — until ps shows the process's arguments opening with PREFIX
-  local n=0
-  until [[ "$(ps -p "$1" -ww -o args= 2>/dev/null || :)" == "$2"* ]]; do
-    n=$((n + 1))
-    [ "$n" -lt 100 ] || return 1
-    sleep 0.1
-  done
-}
 REPO="$TMP_ROOT/checkouts/repo"
 LANE="$TMP_ROOT/checkouts/lane"
 PLAIN="$TMP_ROOT/checkouts/plain"
@@ -681,14 +971,6 @@ until_there() { # PATH
     sleep 0.1
   done
 }
-until_gone() { # PATH, a file or a symlink
-  local n=0
-  while [ -e "$1" ] || [ -L "$1" ]; do
-    n=$((n + 1))
-    [ "$n" -lt 100 ] || return 1
-    sleep 0.1
-  done
-}
 MAIL="$TMP_ROOT/mailbox"
 mkdir -p "$MAIL"
 HOLD="$TMP_ROOT/hold"
@@ -756,31 +1038,7 @@ assert_eq "$(build_tree "$DC/build/agent-runtime/$KEY")" "$(printf './release\n.
 
 # A mutable checkout may change after setup selects a key, even while Cargo
 # is running. The completed executable must stay unpublished for that key.
-DC="$TMP_ROOT/cache-changing-detach"
-CHANGE_HOLD="$TMP_ROOT/change-hold"
-printf '[{"folder":"%s","state":"ok","worktree":null}]\n' "$TMP_ROOT/checkouts/package" >"$FAKE_KENDEX_REGISTRY"
-: >"$CHANGE_HOLD"
-FAKE_CARGO_HOLD="$CHANGE_HOLD" run "$DC" "$SETUP" --detach --runtime "$PACKAGE"
-await_marker "$CHANGE_HOLD.pid" || fail 'detach: the changing checkout reaches Cargo'
-printf '// changed during Cargo\n' >>"$PACKAGE/src/lib.rs"
-rm -- "$CHANGE_HOLD"
-until_gone "$DC/build/agent-runtime/$KEY.lock" || fail 'detach: the changing checkout released its claim'
-if [ ! -e "$DC/bin/agent-runtime-$KEY" ] && [ ! -e "$DC/build/agent-runtime/$KEY.failed" ]; then
-  pass 'detach: a source change leaves the old key unpublished and available for retry'
-else
-  fail 'detach: a source change leaves the old key unpublished and available for retry'
-fi
-assert_contains "$(cat "$DC/build/agent-runtime/$KEY.log")" "agent-runtime-setup: sources-changed key=$KEY" \
-  'detach: a source change records the mismatch in the build log'
-OLD_TARGET="$DC/build/agent-runtime/$KEY"
-mkdir -p "$OLD_TARGET/release"
-printf 'legacy executable\n' >"$OLD_TARGET/release/agent-runtime"
-run "$DC" "$SETUP" --runtime "$PACKAGE"
-assert_eq "$RC" 0 'prune: the updated checkout builds successfully' "$TMP_ROOT/err"
-assert_eq "$(build_tree "$OLD_TARGET")" "$(printf './release\n./release/agent-runtime\n')" \
-  'prune: source drift retires the abandoned private target and preserves legacy output'
-cp -p "$SRC/runtime/src/lib.rs" "$PACKAGE/src/lib.rs"
-printf '[]\n' >"$FAKE_KENDEX_REGISTRY"
+source_drift
 
 if [ "$(id -u)" -ne 0 ]; then
   DC="$TMP_ROOT/cache-start-read-only-log"

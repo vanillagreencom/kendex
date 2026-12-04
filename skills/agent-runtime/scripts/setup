@@ -28,7 +28,7 @@ Usage: setup [--runtime DIR] [--name NAME] [--offline]
                    caller while PATH exists
   --cap SECONDS    with --detach: the preparation bound (default 1200);
                    a fetch or Cargo build past it is ended as unbuilt.
-                   Setup finishes placement and cleanup after preparation.
+                   Setup places the binary and trims its build after preparation.
 
 Computes the crate's build key (lib/key.sh: one sha256 over Cargo.toml,
 Cargo.lock, every file under src/, and the same inputs of every path
@@ -87,27 +87,32 @@ lost builds keep their Cargo output and diagnostic records for retry.
 Older setup versions can still use the build folder directly, so cleanup
 leaves their output alone. Cleanup errors do not fail setup.
 
-After cleanup, setup removes every other key of <name> that nothing uses:
-its <cache>/bin/<name>-<key>, its <cache>/build/<name>/<key> folder and the
-key's .lock, .log, .failed and .told-* files. A key is in use while a
+Foreground setup prunes before running Cargo or returning an existing
+binary. Detached setup prunes after publishing a local build, so readers
+can use an older compatible binary while the build runs. Pruning removes
+every other key of <name> that nothing uses: its
+<cache>/bin/<name>-<key> binary, its <cache>/build/<name>/<key> folder and
+the key's .lock, .log, .failed and .told-* files. A key is in use while a
 running process's arguments name it, while a running cargo builds a runtime
 whose sources key to it, or while a recorded checkout resolves to it: the
-home directory, and each folder `kendex project list --json` names with
-every worktree of its repository, each read through its skills/*/runtime,
+home directory, each folder `kendex project list --json` names with every
+worktree of its repository, and, on Daytona, the Git clone containing the
+invoked .agents setup and its worktrees. These roots are read through
+their skills/*/runtime,
 .<dir>/skills/*/runtime and .<dir>/<dir>/skills/*/runtime sources. Setup
-also keeps a key whose build holds its claim, a binary whose dep-info names
-no source it was built from, and a binary with no build folder (installed
-from elsewhere). An unused, unclaimed folder with neither a binary nor a
+also keeps the records of a key whose build holds its claim, a binary whose
+dep-info names no source it was built from, and a binary with no build folder
+(installed from elsewhere). An unused, unclaimed folder with neither a binary nor a
 .failed record loses only its private .cargo target. If the build's own
-runtime, or a checkout a binary's dep-info (cargo's record of its sources) names
-that still stands, lies outside the recorded ones, such as a hosted lane's
-clone, the host holds checkouts its record does not cover, and setup removes
-nothing (cause checkout-unrecorded). Where it cannot read the processes, the project list,
-a repository's worktrees or a source's key, it also removes nothing. Either
+runtime, or a checkout a binary's dep-info (Cargo's record of its sources)
+names that still stands, lies outside these checkouts, setup removes
+nothing (cause checkout-unrecorded). Where it cannot read the processes,
+the project list, a repository's worktrees, a source's key or an existing
+dep-info file, it also removes nothing. Either
 way it prints on stderr:
   <name>-setup: prune-skipped cause=<cause> [field=value ...]
 Causes: processes-unread, kendex-missing, jq-missing, projects-unread,
-project-unreadable, git-missing, worktrees-unread, key-unread,
+project-unreadable, git-missing, worktrees-unread, key-unread, dep-info-unread,
 checkout-unrecorded.
 USAGE
 }
@@ -164,20 +169,16 @@ with_claim_update() (
   exit "$status"
 )
 
-# prune: usage()'s removal after a build, run in a subshell so no read in it
-# can end the setup. It removes only what it proved unused; every read it
-# cannot finish removes nothing.
+# Prune only entries proved unused. A subshell keeps a failed read from
+# ending setup.
 prune() (
   skip() { printf '%s-setup: prune-skipped cause=%s\n' "$name" "$*" >&2; exit 0; }
   is_key() { [ "${#1}" -eq 64 ] && case "$1" in *[!0-9a-f]*) return 1 ;; esac; }
   candidates=""
-  for path in "$cache/bin/$name-"* "$builds/"*; do
+  for path in "$builds/"*; do
     [ -e "$path" ] || [ -L "$path" ] || continue
     base="${path##*/}"
-    case "$path" in
-      "$cache/bin/"*) base="${base#"$name-"}" ;;
-      *) base="${base%%.*}" ;;
-    esac
+    base="${base%%.*}"
     is_key "$base" && [ "$base" != "$key" ] || continue
     case " $candidates " in *" $base "*) ;; *) candidates="$candidates $base" ;; esac
   done
@@ -210,9 +211,6 @@ $2
 $resolved"
   }
 
-  # The checkouts: the home directory's global skills, and each project
-  # kendex records with every worktree of its repository, since a lane's
-  # worktree resolves its own key.
   command -v kendex >/dev/null 2>&1 || skip kendex-missing
   command -v jq >/dev/null 2>&1 || skip jq-missing
   list="$(kendex project list --json 2>/dev/null)" || skip projects-unread
@@ -229,6 +227,23 @@ $1
 "*) ;; *) roots="$roots
 $1" ;; esac
   }
+  add_checkout() {
+    local folder="$1" up="$1" prefix trees line tree
+    add_root "$folder"
+    # A folder in no repository has no other worktree.
+    while [ -n "$up" ] && [ ! -e "$up/.git" ]; do up="${up%/*}"; done
+    [ -n "$up" ] || [ -e /.git ] || return 0
+    command -v git >/dev/null 2>&1 || skip git-missing
+    prefix="$(git -C "$folder" rev-parse --show-prefix 2>/dev/null)" || skip worktrees-unread "folder=$folder"
+    trees="$(git -C "$folder" worktree list --porcelain 2>/dev/null)" || skip worktrees-unread "folder=$folder"
+    while IFS= read -r line; do
+      case "$line" in "worktree "*) ;; *) continue ;; esac
+      tree="${line#worktree }/$prefix"
+      [ ! -d "$tree" ] || add_root "${tree%/}"
+    done <<EOF
+$trees
+EOF
+  }
   add_root "${HOME:-}"
   tab="$(printf '\t')"
   while IFS= read -r row; do
@@ -242,24 +257,17 @@ $1" ;; esac
     esac
     case "$folder" in /*) ;; *) skip project-unreadable "folder=$folder" ;; esac
     [ -d "$folder" ] || skip project-unreadable "folder=$folder"
-    add_root "$folder"
-    # A folder in no repository has no other worktree.
-    up="$folder"
-    while [ -n "$up" ] && [ ! -e "$up/.git" ]; do up="${up%/*}"; done
-    [ -n "$up" ] || [ -e /.git ] || continue
-    command -v git >/dev/null 2>&1 || skip git-missing
-    prefix="$(git -C "$folder" rev-parse --show-prefix 2>/dev/null)" || skip worktrees-unread "folder=$folder"
-    trees="$(git -C "$folder" worktree list --porcelain 2>/dev/null)" || skip worktrees-unread "folder=$folder"
-    while IFS= read -r line; do
-      case "$line" in "worktree "*) ;; *) continue ;; esac
-      tree="${line#worktree }/$prefix"
-      [ ! -d "$tree" ] || add_root "${tree%/}"
-    done <<EOF
-$trees
-EOF
+    add_checkout "$folder"
   done <<EOF
 $rows
 EOF
+  # Daytona supplies the sandbox ID (tools/lane-setup). Lane preparation
+  # invokes the clone's tracked .agents setup before the project is recorded.
+  # Admit that clone and its Git worktrees, including the sibling orch runtime.
+  clone="${here%/.agents/skills/agent-runtime/scripts}"
+  if [ -n "${DAYTONA_SANDBOX_ID:-}" ] && [ "$clone" != "$here" ] && [ -d "$clone/.git" ]; then
+    in_list "$roots" "$clone" || add_checkout "$clone"
+  fi
   # A checkout's skills sit in the shared .agents/skills, in a source
   # catalog's skills/, or in a tool's own directory under a copy delivery
   # (.claude/skills, .codex/skills, .pi/agent/skills and the like).
@@ -272,8 +280,6 @@ EOF
 $roots
 EOF
   recorded="$sources"
-  # A build from a checkout outside the recorded ones, as a hosted lane's
-  # clone is, shows the same: checkouts the record misses use this cache.
   in_list "$recorded" "$runtime" || skip checkout-unrecorded "runtime=$runtime"
 
   # Older foreground setups build without a claim. Their Cargo processes
@@ -291,17 +297,27 @@ EOF
   # (https://doc.rust-lang.org/cargo/reference/build-cache.html#dep-info-files).
   # The crate's own is the one whose src/main.rs it lists: a dependency
   # contributes its library alone. A builder that still stands outside the
-  # recorded checkouts, such as a hosted lane's clone, shows the host holds
-  # checkouts its record does not cover, any of which may share a key the
-  # dep-info names for another: nothing on this host is proved unused.
+  # recorded checkouts shows the host holds checkouts the census does not
+  # cover. One of them may share a key the dep-info names for another.
   unrecorded=" "
   for candidate in $candidates; do
-    [ -d "$builds/$candidate" ] && [ -e "$cache/bin/$name-$candidate" ] || continue
+    [ -e "$cache/bin/$name-$candidate" ] || continue
+    directory="$builds/$candidate"
+    [ -e "$directory" ] || [ -L "$directory" ] || continue
+    release="$directory/release"
+    dep_info="$release/$name.d"
+    # Only a searchable parent lets setup treat a child as missing.
+    [ -d "$directory" ] && [ -x "$directory" ] || skip dep-info-unread "path=$dep_info"
+    if [ -e "$release" ] || [ -L "$release" ]; then
+      [ -d "$release" ] && [ -x "$release" ] || skip dep-info-unread "path=$dep_info"
+    fi
     builders=""
-    [ ! -f "$builds/$candidate/release/$name.d" ] ||
+    if [ -e "$dep_info" ] || [ -L "$dep_info" ]; then
+      [ -f "$dep_info" ] || skip dep-info-unread "path=$dep_info"
       builders="$(awk '{ gsub(/\\ /, "\001"); for (i = 1; i <= NF; i++) { f = $i; gsub(/\001/, " ", f)
         if (f ~ /^\/.*\/src\/main\.rs$/) { sub(/\/src\/main\.rs$/, "", f); print f } } }' \
-        "$builds/$candidate/release/$name.d" 2>/dev/null)" || builders=""
+        "$dep_info" 2>/dev/null)" || skip dep-info-unread "path=$dep_info"
+    fi
     if [ -z "$builders" ]; then
       unrecorded="$unrecorded$candidate "
       continue
@@ -346,8 +362,7 @@ EOF
       # no build: a host without cargo writes them for its installed keys.
       [ ! -e "$program" ] || return 0
     fi
-    # The build folder goes first: one left over would hold its gigabytes,
-    # a binary left over is kept as an installed one.
+    # Leave the installed binary if removal of its build folder fails.
     rm -rf -- "${builds:?}/$candidate" || return 0
     rm -f -- "$builds/$candidate".lock "$builds/$candidate".log "$builds/$candidate".failed \
       "$builds/$candidate".told-* "$program" || :
@@ -501,7 +516,9 @@ publish_runtime() {
     fi
   fi
   rm -rf -- "${target:?}" || :
-  prune || :
+  # agent_runtime_prepare_read can still hand out an older binary until
+  # this detached build publishes its replacement.
+  if [ "$detach" -eq 1 ]; then prune || :; fi
 }
 
 offline=0
@@ -716,6 +733,7 @@ if [ "$detach" -eq 1 ]; then
 fi
 
 if [ -x "$binary" ]; then
+  prune || :
   placed
   exit 0
 fi
@@ -738,12 +756,13 @@ while :; do
       [ "$(($(date +%s) - start))" -lt "$BUILD_CAP" ] ||
         refuse claim-wait-timeout "key=$key path=$lock"
       ;;
-    4) placed; exit 0 ;;
+    4) prune || :; placed; exit 0 ;;
     *) exit "$claim_status" ;;
   esac
   sleep 0.2
 done
 trap clean_build EXIT
+prune || :
 compile_runtime || exit 1
 build_scratch
 publish_runtime || exit 1
