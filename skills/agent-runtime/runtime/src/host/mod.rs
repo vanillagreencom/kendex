@@ -1420,7 +1420,7 @@ pub use tmux::{
     server, session_present, set_window_option, sole_idle_shell, start_private_server,
     window_in_front,
 };
-pub(crate) use tmux::{server_absent, socket_dir};
+pub(crate) use tmux::{RetiredPane, close_dead_pane, server_absent, socket_dir};
 
 /// A pane identity in a standalone launch record. The CLI and fleet use
 /// their existing pane layouts independently of this disk format.

@@ -1032,6 +1032,9 @@ impl Switch<'_> {
             Transferred::Unconfirmed(words) => {
                 self.unavailable(turn, "recovery-unconfirmed", &words)
             }
+            Transferred::HandoffUnwritten(words) => {
+                self.unavailable(turn, "handoff-unwritten", &words)
+            }
             Transferred::Unstarted(words) => self.unavailable(turn, "recovery-unstarted", &words),
         }
     }
@@ -1104,6 +1107,20 @@ impl Switch<'_> {
             }
             Some(75) => Transferred::Unconfirmed(words),
             Some(_) if words.contains("persisted_intent") => Transferred::Unconfirmed(words),
+            Some(1)
+                if serde_json::from_str::<crate::protocol::Reply<Value>>(&stdout)
+                    .ok()
+                    .filter(|reply| reply.protocol == crate::protocol::PROTOCOL)
+                    .and_then(|reply| reply.refusal)
+                    .is_some_and(|refusal| {
+                        matches!(
+                            refusal.key.as_str(),
+                            "handoff-write-failed" | "handoff-body-invalid"
+                        )
+                    }) =>
+            {
+                Transferred::HandoffUnwritten(words)
+            }
             Some(_) | None => Transferred::Unstarted(words),
         }
     }
@@ -1145,6 +1162,7 @@ enum Transferred {
     Confirmed,
     Failed(String),
     Unconfirmed(String),
+    HandoffUnwritten(String),
     Unstarted(String),
 }
 

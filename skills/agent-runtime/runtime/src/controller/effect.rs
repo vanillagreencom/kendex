@@ -1413,7 +1413,9 @@ fn succeed(
             successor.cleared,
         ) {
             Ok(mut opening) => {
-                if let crate::intent::TerminalHost::Tmux(tmux) = &mut opening.host {
+                if let crate::intent::TerminalHost::Tmux(tmux) = &mut opening.host
+                    && !operation.preserves_destination_shell(&overseer)?
+                {
                     tmux.idle_shell = idle_shell(&overseer, server, session);
                 }
                 opening
@@ -2803,6 +2805,14 @@ fn publish(
             ));
         }
     }
+    let shell = opened
+        .tmux()
+        .and_then(|tmux| tmux.idle_shell.as_deref())
+        .filter(|_| kept.is_none());
+    let shell = match shell {
+        Some(_) if operation.preserves_destination_shell(retired.overseer)? => None,
+        _ => shell,
+    };
     let record = operation.record_path().to_path_buf();
     match operation.publish(Published::Successor, opened, &identity, observation)? {
         Ok(mut outcome) => {
@@ -2811,10 +2821,6 @@ fn publish(
             // runner's exit would take the session with a window that stood
             // alone. With its pane not kept the shell stands, so the
             // harness's exit leaves the session standing.
-            let shell = opened
-                .tmux()
-                .and_then(|tmux| tmux.idle_shell.as_deref())
-                .filter(|_| kept.is_none());
             if let Some(cause) =
                 shell.and_then(|shell| pane.tmux().and_then(|pane| close_idle_shell(pane, shell)))
             {

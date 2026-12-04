@@ -14,6 +14,7 @@
 disallowed-methods = [
     # tmux: a window, a pane, a server
     { path = "agent_runtime::host::kill_pane", reason = "a pane is closed only through the operation handle's token or the session command's own stop" },
+    { path = "agent_runtime::host::tmux::close_dead_pane", reason = "a dead predecessor pane is closed only through the operation handle's token" },
     { path = "agent_runtime::host::kill_window", reason = "a window is closed only through the operation handle's token or the session command's own stop" },
     { path = "agent_runtime::host::kill_server", reason = "no effect ends a tmux server" },
     { path = "agent_runtime::host::new_session", reason = "a tmux session is made only by the engine run's fleet server, on the socket the controller record names" },
@@ -42,4 +43,5 @@ disallowed-methods = [
     # adoption's one write and the record module's own writers
     { path = "agent_runtime::record::store", reason = "the fleet record is written only through the journal's `commit` and the adoption's one write" },
     { path = "agent_runtime::journal::commit", reason = "a journal transition is committed only by the journal's own writes or a caller's one store write" },
+    { path = "agent_runtime::journal::commit_with_handoff", reason = "a journal transition is committed only by the caller's one store write" },
 ]

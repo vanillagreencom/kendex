@@ -56,6 +56,38 @@ pub(super) struct Role {
     pub binding: Binding,
 }
 
+pub(super) struct ContextIdentity {
+    pub key: String,
+    pub predecessor: String,
+}
+
+impl Role {
+    /// A tmux caller's pane key, or the exact managed Herdr binding
+    /// established by the foreground, terminal and native session checks.
+    pub(super) fn context_identity(&self) -> Option<ContextIdentity> {
+        if let Some(key) = &self.key {
+            return Some(ContextIdentity {
+                key: super::controller::caller_key(key),
+                predecessor: key.pane.clone(),
+            });
+        }
+        if let (Some(_), Some(binding), Binding::Bound(_)) =
+            (&self.managed_herdr, &self.herdr, &self.binding)
+        {
+            let terminal = format!(
+                "{}/{}",
+                binding.terminal.core.id(),
+                binding.terminal.address.as_str()
+            );
+            return Some(ContextIdentity {
+                key: terminal.clone(),
+                predecessor: terminal,
+            });
+        }
+        None
+    }
+}
+
 /// Who the session is: the marks and the hand-over follow it.
 #[allow(
     dead_code,
@@ -358,8 +390,11 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
         return;
     }
     if let Some(address) = turn.role.managed_herdr.clone() {
-        // A halt cannot read the overseer mailbox or write a session row.
-        if !matches!(turn.arm, Some(Arm::Halt))
+        // Only Copilot's attached-agent gate needs the managed binding before a tool.
+        let reads_binding = !matches!(turn.arm, Some(Arm::Halt))
+            || (turn.harness == Harness::Copilot
+                && marks::attached_launch(turn.harness, &payload.tool));
+        if reads_binding
             && vars.controller_launch
             && turn.caller == Caller::Lead
             && let Err(cause) = managed_controller(turn, vars, lane, payload, &address)

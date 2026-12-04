@@ -221,7 +221,7 @@ fn record_told(path: &Path, session: &str) -> Result<(), String> {
 /// The harness and tool names an attached launch is made with. Codex
 /// writes a tool name as its canonical name or a configured namespace
 /// before it, so its launches match by suffix.
-fn attached_launch(harness: Harness, tool: &str) -> bool {
+pub(super) fn attached_launch(harness: Harness, tool: &str) -> bool {
     match harness {
         Harness::Claude => tool == "Agent",
         Harness::Codex => tool.ends_with("spawn_agent") || tool.ends_with("followup_task"),

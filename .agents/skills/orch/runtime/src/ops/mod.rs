@@ -446,13 +446,27 @@ fn apply_request(
     let kind = target_kind(path, request)?;
     let transition = || -> Result<Result<Applied>> {
         let joined = std::cell::Cell::new(false);
-        let applied = journal::commit(path, locking, between, |doc| match kind {
-            Kind::Item => transition_item(doc),
+        let applied = journal::commit_with_handoff(path, locking, between, |doc| match kind {
+            Kind::Item => transition_item(doc).map(|report| (report, None)),
             Kind::Fleet => {
                 state::queue_read(path, doc)?;
                 let report = fleet_transition(path, doc, request, env, host)?;
                 joined.set(matches!(report, Report::Joined(_)));
-                Ok(report)
+                let handoff = match (request, &report) {
+                    (Request::RequestTransfer(request), Report::RequestTransfer(transfer))
+                        if matches!(transfer.effect, Effect::Persisted { .. }) =>
+                    {
+                        successor::prepare_recovery_handoff(
+                            path,
+                            request,
+                            transfer,
+                            env,
+                            host.and_then(|host| host.accounts),
+                        )?
+                    }
+                    _ => None,
+                };
+                Ok((report, handoff))
             }
         })
         .map(|report| Applied { kind, report });

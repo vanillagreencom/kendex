@@ -14,7 +14,7 @@ use super::answer::{Harness, Said};
 use super::identity::Lane;
 use super::payload::{Caller, Payload};
 use super::role::{self, Binding, Kind};
-use super::{Flow, Turn, Vars, controller, marks};
+use super::{Flow, Turn, Vars, marks};
 use crate::marker::CONTEXT_RECORD;
 use crate::watch::context::ContextRecord;
 use crate::watch::mail::overseer_dir;
@@ -148,7 +148,7 @@ fn gated_box(turn: &mut Turn, vars: &Vars, lane: &Lane) -> Flow<Option<Kept>> {
         return Ok(Some(Kept::Mailbox { dir, key }));
     }
     let role = Rc::clone(&turn.role);
-    let Some(key) = &role.key else {
+    let Some(identity) = role.context_identity() else {
         return Ok(None);
     };
     match (&role.kind, &role.binding) {
@@ -157,7 +157,7 @@ fn gated_box(turn: &mut Turn, vars: &Vars, lane: &Lane) -> Flow<Option<Kept>> {
                 return Ok(None);
             };
             let dir = overseer_dir(&settings.roots.common);
-            let key = Some(controller::caller_key(key));
+            let key = Some(identity.key);
             Ok(Some(Kept::Mailbox { dir, key }))
         }
         (Kind::None, _)

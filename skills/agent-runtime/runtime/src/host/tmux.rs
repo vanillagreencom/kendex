@@ -1122,6 +1122,85 @@ pub fn kill_pane(pane: &Pane) -> Close {
     close(&pane.server, "kill-pane", &pane.id)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RetiredPane {
+    Closed,
+    Gone { cause: &'static str },
+    Preserved,
+    Unreadable { cause: String },
+}
+
+/// Retiring an adopted harness can return its pane to a running shell.
+/// tmux's synchronous if-shell -F evaluates the guard in the command
+/// queue that acts on the pane. A separate client read can go stale.
+pub(crate) fn close_dead_pane(pane: &Pane) -> RetiredPane {
+    let id = &pane.id;
+    if !id
+        .strip_prefix('%')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return RetiredPane::Unreadable {
+            cause: "pane-id-invalid".into(),
+        };
+    }
+    let server = &pane.server;
+    let client = Client::of(server.pid);
+    let socket = server.socket.display().to_string();
+    let same_server = format!(
+        "#{{&&:#{{==:#{{pid}},{}}},#{{==:#{{start_time}},{}}}}}",
+        server.pid, server.start
+    );
+    let act = format!(
+        "if-shell -F -t {id} '#{{==:#{{pane_id}},{id}}}' {{ \
+           if-shell -F -t {id} '#{{==:#{{pane_dead}},1}}' {{ \
+             if-shell -F -t {id} '#{{&&:#{{==:#{{window_panes}},1}},#{{==:#{{session_windows}},1}}}}' {{ \
+               respawn-pane -t {id} ; set-option -p -u -t {id} remain-on-exit \
+             }} {{ kill-pane -t {id} }} ; display-message -p closed \
+           }} {{ display-message -p preserved }} \
+         }} {{ display-message -p pane-id-mismatch }}"
+    );
+    let output = run(
+        &client,
+        "close-dead-pane",
+        &[
+            "-S",
+            &socket,
+            "if-shell",
+            "-F",
+            "-t",
+            id,
+            &same_server,
+            &act,
+            "display-message -p server-replaced",
+        ],
+        None,
+    );
+    match output {
+        Ok(output) if output.status.success() => match stdout_text(&output).as_str() {
+            "closed" => RetiredPane::Closed,
+            "preserved" => RetiredPane::Preserved,
+            "server-replaced" => RetiredPane::Gone {
+                cause: "server-replaced",
+            },
+            "pane-id-mismatch" => RetiredPane::Unreadable {
+                cause: "pane-id-mismatch".into(),
+            },
+            found => RetiredPane::Unreadable {
+                cause: format!("close-dead-pane reply {found:?}"),
+            },
+        },
+        Ok(output) if names_missing_target(&stderr_text(&output)) => {
+            RetiredPane::Gone { cause: "pane-gone" }
+        }
+        Ok(output) => RetiredPane::Unreadable {
+            cause: refused(&client, "close-dead-pane", &stderr_text(&output)).to_string(),
+        },
+        Err(error) => RetiredPane::Unreadable {
+            cause: error.to_string(),
+        },
+    }
+}
+
 /// The pane's visible screen, one line per drawn row, each row's trailing
 /// blanks kept (`-N`). The judge's rules are over drawn rows anchored at the
 /// row start, and every consumer (`inspect`, orch's pane read) is the judge
@@ -1893,6 +1972,68 @@ esac
             "the sibling stands"
         );
         assert_eq!(kill_pane(&sibling.pane), Close::AlreadyGone);
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the host test drives the guarded close on an owned private server"
+    )]
+    fn retired_pane_cleanup_requires_dead_state_at_the_acting_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = Private::start(dir.path());
+        let server = &private.0;
+        let exit = |id| {
+            private.ask(&["set-option", "-p", "-t", id, "remain-on-exit", "on"]);
+            private.ask(&["send-keys", "-t", id, "exit", "Enter"]);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Reading::Live(PaneState::Dead(pane)) = pane_state(server, id) {
+                    break pane;
+                }
+                assert!(std::time::Instant::now() < deadline, "{id} never exited");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let sole = exit("%0");
+        private.ask(&["respawn-pane", "-t", &sole.id]);
+        let revived = pane_fields(server, &sole.id);
+        assert!(matches!(revived, Reading::Live(_)));
+        assert_eq!(close_dead_pane(&sole), RetiredPane::Preserved);
+        assert_eq!(pane_fields(server, &sole.id), revived);
+
+        let second = private.ask(&[
+            "split-window",
+            "-d",
+            "-t",
+            &sole.id,
+            "-P",
+            "-F",
+            "#{pane_id}",
+        ]);
+        let dead = exit(&second);
+        let mut different_server = dead.clone();
+        different_server.server.start += 1;
+        assert_eq!(
+            close_dead_pane(&different_server),
+            RetiredPane::Gone {
+                cause: "server-replaced"
+            }
+        );
+        assert_eq!(
+            pane_state(server, &second),
+            Reading::Live(PaneState::Dead(dead.clone()))
+        );
+        assert_eq!(close_dead_pane(&dead), RetiredPane::Closed);
+        assert_eq!(pane_state(server, &second), Reading::Gone);
+        assert_eq!(pane_fields(server, &sole.id), revived);
+
+        assert_eq!(close_dead_pane(&exit(&sole.id)), RetiredPane::Closed);
+        assert!(matches!(pane_fields(server, &sole.id), Reading::Live(_)));
+        assert_eq!(
+            private.ask(&["display-message", "-p", "-t", &sole.id, "#{remain-on-exit}"]),
+            "off"
+        );
     }
 
     /// A server that stands holding no session, its `exit-empty` off as

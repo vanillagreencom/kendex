@@ -102,6 +102,7 @@ pub enum WindowClose {
         cause: &'static str,
     },
     Window(Close),
+    Preserved,
     /// The recorded Herdr predecessor ended. Its retained terminal may still stand.
     Herdr {
         disposition: &'static str,
@@ -118,6 +119,7 @@ impl WindowClose {
             WindowClose::Window(Close::Closed) => "closed".to_owned(),
             WindowClose::Window(Close::AlreadyGone) => "gone".to_owned(),
             WindowClose::Window(Close::Unreadable { cause }) => format!("unreadable:{cause}"),
+            WindowClose::Preserved => "preserved".to_owned(),
         }
     }
 }
@@ -288,10 +290,18 @@ pub fn unanswering(
 /// server keeps after its process exited still stands, with a window to
 /// close; a reader of its process reads it `pane-dead`.
 pub(super) fn observe_fields(server: &Server, id: &str) -> Observed<Pane> {
-    match host::pane_state(server, id) {
-        Reading::Live(
+    match observe_pane_state(server, id) {
+        Observed::Present(
             host::PaneState::Running(host::PaneFields { pane, .. }) | host::PaneState::Dead(pane),
         ) => Observed::Present(pane),
+        Observed::Gone { cause } => Observed::Gone { cause },
+        Observed::Unobservable { cause } => Observed::Unobservable { cause },
+    }
+}
+
+fn observe_pane_state(server: &Server, id: &str) -> Observed<host::PaneState> {
+    match host::pane_state(server, id) {
+        Reading::Live(state) => Observed::Present(state),
         Reading::Gone => Observed::Gone { cause: "pane-gone" },
         Reading::Unreadable { cause } => Observed::Unobservable { cause },
     }
@@ -1682,6 +1692,33 @@ impl Operation<'_> {
         self.obligations.pane_key(&pane, server, None)
     }
 
+    pub(crate) fn preserves_destination_shell(&self, predecessor: &Overseer) -> Result<bool> {
+        Ok(self.op == crate::intent::EffectOp::RequestTransfer && predecessor.herdr()?.is_some())
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "retirement closes the exact dead predecessor through its recorded pane token"
+    )]
+    fn close_retired_pane(&mut self, pane: Standing<Pane>) -> Result<WindowClose> {
+        self.check_pane_token(&pane)?;
+        self.write_signal()?;
+        let (end, disposition) = match host::close_dead_pane(pane.key()) {
+            host::RetiredPane::Closed => (
+                PaneEnd::Close(Close::Closed),
+                WindowClose::Window(Close::Closed),
+            ),
+            host::RetiredPane::Gone { cause } => (PaneEnd::Gone, WindowClose::Gone { cause }),
+            host::RetiredPane::Preserved => (PaneEnd::Preserved, WindowClose::Preserved),
+            host::RetiredPane::Unreadable { cause } => {
+                let close = Close::Unreadable { cause };
+                (PaneEnd::Close(close.clone()), WindowClose::Window(close))
+            }
+        };
+        self.pane_end(pane.key(), end)?;
+        Ok(disposition)
+    }
+
     /// The failed runner publishes nothing. Return the predecessor pane to
     /// the controller record that still names it as the next recovery's
     /// session anchor.
@@ -1729,21 +1766,40 @@ impl Operation<'_> {
             .and_then(|s| host::recorded_server(&s, key.server))
         {
             Ok(server) if server.pid as u64 == key.server && server.start == server_start => {
-                observe_fields(&server, &key.pane)
+                observe_pane_state(&server, &key.pane)
             }
             Ok(_) => Observed::Gone {
                 cause: "server-replaced",
             },
-            Err(e) => unanswering(key.server, None, Some(&e)),
+            Err(e) => match unanswering(key.server, None, Some(&e)) {
+                Observed::Gone { cause } => Observed::Gone { cause },
+                Observed::Unobservable { cause } => Observed::Unobservable { cause },
+                Observed::Present(_) => unreachable!("unanswering never returns a pane"),
+            },
         };
         Ok(match observed {
-            Observed::Present(pane) => match self.standing_pane(pane) {
-                Ok(token) if self.op == crate::intent::EffectOp::RequestTransfer => {
-                    WindowClose::Window(self.close_pane(token)?)
+            Observed::Present(state) => {
+                let transfer = self.op == crate::intent::EffectOp::RequestTransfer;
+                let pane = match state {
+                    host::PaneState::Running(_) if transfer => {
+                        self.discharge(Discharge::Pane {
+                            pane: key,
+                            end: PaneEnd::Preserved,
+                        })?;
+                        return Ok(WindowClose::Preserved);
+                    }
+                    host::PaneState::Running(fields) => fields.pane,
+                    host::PaneState::Dead(pane) => pane,
+                };
+                let token = self
+                    .standing_pane(pane)
+                    .unwrap_or_else(|_| unreachable!("the pane read by its standing key stands"));
+                if transfer {
+                    self.close_retired_pane(token)?
+                } else {
+                    WindowClose::Window(self.close_window(token)?)
                 }
-                Ok(token) => WindowClose::Window(self.close_window(token)?),
-                Err(_) => unreachable!("the pane read by its standing key stands"),
-            },
+            }
             Observed::Gone { cause } => {
                 self.discharge(Discharge::Pane {
                     pane: key,

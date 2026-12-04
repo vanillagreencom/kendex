@@ -18,7 +18,7 @@ use super::answer::{self, Harness, Reached, Said};
 use super::identity::Lane;
 use super::marks::{self, Judge, OVERSEER_ITEM, Reading, Seat};
 use super::payload::Payload;
-use super::role::{Binding, Controller, Jarvis, Key, Kind};
+use super::role::{Binding, ContextIdentity, Controller, Jarvis, Key, Kind};
 use super::{Flow, Turn, Vars, mail, rows};
 use crate::marker::{CONTEXT_RECORD, pane_key};
 use crate::ops::store::handoff_standing;
@@ -43,31 +43,32 @@ pub(super) fn turn_end(turn: &mut Turn, lane: &Lane, vars: &Vars, payload: &Payl
         }
         return rows::session_row(turn, vars, lane, payload);
     }
-    let (identity, predecessor) = match (&role.key, &role.herdr) {
-        (_, Some(binding)) if matches!(role.binding, Binding::Bound(_)) => {
-            let name = format!(
-                "{}/{}",
-                binding.terminal.core.id(),
-                binding.terminal.address.as_str()
-            );
-            (name.clone(), name)
-        }
-        (_, Some(_)) => return rows::session_row(turn, vars, lane, payload),
-        (Some(key), None) => (caller_key(key), key.pane.clone()),
-        (None, None) if role.managed_herdr.is_some() => {
+    let Some(identity) = role.context_identity() else {
+        if role.managed_herdr.is_some() {
             return rows::session_row(turn, vars, lane, payload);
         }
-        (None, None) => return Ok(()),
+        return Ok(());
     };
     match (&role.kind, &role.binding) {
         (_, Binding::Unreadable { .. }) => Ok(()),
-        (Kind::Jarvis(jarvis), Binding::Bound(controller)) => {
-            jarvis_marks(turn, lane, vars, payload, jarvis, (identity, controller))
-        }
+        (Kind::Jarvis(jarvis), Binding::Bound(controller)) => jarvis_marks(
+            turn,
+            lane,
+            vars,
+            payload,
+            jarvis,
+            (identity.key, controller),
+        ),
         (Kind::Jarvis(_), Binding::Lost(_) | Binding::None) => Ok(()),
-        (Kind::Overseer, Binding::Bound(controller)) => {
-            overseer(turn, lane, vars, payload, identity, predecessor, controller)
-        }
+        (Kind::Overseer, Binding::Bound(controller)) => overseer(
+            turn,
+            lane,
+            vars,
+            payload,
+            identity.key,
+            identity.predecessor,
+            controller,
+        ),
         (Kind::None | Kind::Overseer, Binding::Lost(controller)) => {
             if let Some(key) = &role.key {
                 lost(turn, lane, vars, payload, key, controller);
@@ -423,14 +424,13 @@ fn context_read(
 /// any other session with no lane item, which meets no mark there.
 pub(super) fn launch_seat(turn: &Turn) -> Option<Seat> {
     let role = &turn.role;
-    let (Some(key), Kind::Overseer, Binding::Bound(controller)) =
-        (&role.key, &role.kind, &role.binding)
-    else {
+    let (Kind::Overseer, Binding::Bound(controller)) = (&role.kind, &role.binding) else {
         return None;
     };
+    let identity = role.context_identity()?;
     Some(Seat::Overseer {
-        key: caller_key(key),
-        pane: key.pane.clone(),
+        key: identity.key,
+        pane: identity.predecessor,
         home: controller.home.clone(),
     })
 }
@@ -676,8 +676,8 @@ pub(super) fn context_reader_check(
 /// every call; any other line once per session and first line, the last
 /// told kept in the mailbox's told cache and cleared by a call with nothing
 /// to say, so a standing gap does not fill the window it is about. The
-/// controller the record lost tells its gap the same way. Only a call on a
-/// named pane, in a checkout whose overseer mailbox stands, is judged.
+/// controller the record lost tells its gap the same way. The caller names
+/// its pane or holds the exact managed Herdr binding, and the mailbox stands.
 pub(super) fn overseer_tool_check(
     turn: &mut Turn,
     vars: &Vars,
@@ -685,7 +685,12 @@ pub(super) fn overseer_tool_check(
     payload: &Payload,
 ) -> Flow {
     let role = Rc::clone(&turn.role);
-    let (Some(key), Some(_)) = (&role.key, &vars.tmux_pane) else {
+    let caller_names_terminal = if role.key.is_some() {
+        vars.tmux_pane.is_some()
+    } else {
+        turn.harness == Harness::Copilot && role.managed_herdr.is_some()
+    };
+    let Some(identity) = role.context_identity().filter(|_| caller_names_terminal) else {
         return Ok(());
     };
     let Ok(settings) = marks::marks_settings(turn, &lane.root, vars.private_env) else {
@@ -698,10 +703,12 @@ pub(super) fn overseer_tool_check(
     let notes = std::mem::take(&mut turn.stderr);
     let every_call = match (&role.kind, &role.binding) {
         (Kind::Overseer, Binding::Bound(controller)) => {
-            tool_judgement(turn, lane, vars, payload, key, controller, settings)
+            tool_judgement(turn, lane, vars, payload, identity, controller, settings)
         }
         (_, Binding::Lost(controller)) => {
-            lost(turn, lane, vars, payload, key, controller);
+            if let Some(key) = &role.key {
+                lost(turn, lane, vars, payload, key, controller);
+            }
             false
         }
         (_, Binding::Bound(_) | Binding::None | Binding::Unreadable { .. }) => {
@@ -742,18 +749,18 @@ fn tool_judgement(
     lane: &Lane,
     vars: &Vars,
     payload: &Payload,
-    key: &Key,
+    identity: ContextIdentity,
     controller: &Controller,
     settings: Settings,
 ) -> bool {
     if turn.harness == Harness::Pi && payload.context_window.is_none() {
         return false;
     }
-    let caller_key = caller_key(key);
+    let caller_key = identity.key;
     let mailbox = overseer_dir(&settings.roots.common);
     let seat = Seat::Overseer {
         key: caller_key.clone(),
-        pane: key.pane.clone(),
+        pane: identity.predecessor,
         home: controller.home.clone(),
     };
     let judge = Judge::controller(lane, vars, payload, settings, PathBuf::new(), mailbox, seat);
