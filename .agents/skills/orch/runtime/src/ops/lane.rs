@@ -3400,8 +3400,8 @@ pub(super) fn record_close_outcome(
                     } else {
                         record::delete(lane, state::RESTART_CLOSED);
                     }
-                    // A kept sandbox bills until a confirmed park, launch or
-                    // close ends it, whoever kept it.
+                    // Keep the provider's disk associated with this record so
+                    // the next park, launch or close can settle it.
                     if hosted {
                         record::set(lane, state::SANDBOX, state::STANDING);
                     }
