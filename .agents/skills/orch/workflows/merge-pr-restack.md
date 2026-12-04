@@ -160,7 +160,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - Advance on a confirmed result that matches this workflow's publication. A confirmed older publication or exit 1 with `not-landed` settles the named attempt. A fresh request through the usual gates publishes the current checkout. On an unresolved result give the attempt ID to the owning repository's overseer through the item's [lane route](../references/skill-rules.md#lane-mail). If a post-send refusal reports `attempt-id`, retain it with the refusal and recover that attempt before deciding to send again.
    - A confirmed branch send or retry can also report `result.hold_evidence_unread`. Retain that advisory with the publication. The exact transport confirmation still governs this step.
 
-   Before retry, bind `[EXPECTED_REF]` to the full publication branch ref this workflow needs. Use the workflow's branch or the named pull request's head branch. Write `{"op":"record-push","mode":"retry","worktree":"[WT_PATH]","attempt_id":"[ATTEMPT_ID]","ref":"[EXPECTED_REF]"}` to `[WT_PATH]/tmp/restack-push-retry-[ISSUE].json` and run:
+   Before retry, bind `[EXPECTED_REF]` to the full publication branch ref this workflow needs. Use the workflow's branch or the named pull request's head branch. Write `[WT_PATH]/tmp/restack-push-retry-[ISSUE].json` with the harness file tool as `{"op":"record-push","mode":"retry","worktree":"[WT_PATH]","attempt_id":"[ATTEMPT_ID]","ref":"[EXPECTED_REF]"}`, then run:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-retry-[ISSUE].json
@@ -176,7 +176,21 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    A matching retry imports the bound pending run for this item and commit. For conflict resolution, require the confirmation's commit to equal `[RESTACK_HEAD]`. With an exact pass, if `result.stage` does not name `[RUN_DIR]`, use the `record-restack-validation` request below to import that run. Require its reply to name the run. Remove the conflict file and return to the caller. For merge, take step 4.
 
-   With reuse, the push records the original worker run and the candidate's skip together. If the reply does not name `[RUN_DIR]` as its stage, recover the same attempt with the retry request. Require its stage to name the run. Continue to the Restack proof block with `[PREPARED_HEAD]` set to `[RESTACK_HEAD]` and use `[RESTACK_BASE]` as `[PREPARED_BASE]`. Remove the conflict file after the proof block admits the result.
+   With reuse, the push records the original worker run and the candidate's skip together. If the reply does not name `[RUN_DIR]` as its stage, recover the same attempt with the retry request and match its confirmation as above. When that confirmation omits the stage, verify the recorded skip and stage:
+
+   ```bash
+   REUSE_SKIPS="$(.agents/skills/orch/scripts/orch-runtime state get --item [ISSUE] /restack_skips)" || exit 1
+   REUSE_STAGES="$(.agents/skills/orch/scripts/orch-runtime state get --item [ISSUE] /stages)" || exit 1
+   jq -e --arg head [RESTACK_HEAD] --arg base [RESTACK_BASE] --arg run "[RUN_DIR]" --argjson skips "$REUSE_SKIPS" '
+     ($skips.result.value | map(select(.head == $head)) | last) as $skip
+     | $skip.conflict == {base: $base, run_dir: $run}
+       and any(.result.value[];
+         .kind == "validate" and .outcome == "pass" and .end != null
+         and .run_dir == $run and .proof.head == $skip.validated_head)
+   ' <<<"$REUSE_STAGES" || exit 1
+   ```
+
+   A reply that names the run or a successful recovery read takes the Restack proof block with `[PREPARED_HEAD]` set to `[RESTACK_HEAD]` and `[RESTACK_BASE]` as `[PREPARED_BASE]`. An unrecorded or unread stage hands back. Remove the conflict file after the proof block admits the result.
 
    For a clean restack, a `ci` record needs no comparison to a local run. For a `range` or `docs` run, compare the published commit with the run record's `head=`. After a skip, compare it with the skip line's `head=`.
 

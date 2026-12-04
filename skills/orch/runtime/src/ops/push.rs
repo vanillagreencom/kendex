@@ -1416,12 +1416,20 @@ fn conflict_candidate<'a>(
     .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
     let validated_tree = run.get("tree");
     let source = run.stage()?;
-    if run.get("validate-mode") == "range" {
+    if let Some(source_proof) = source.proof.as_ref()
+        && matches!(source_proof.mode, ValidateMode::Range | ValidateMode::Docs)
+    {
         let settings = crate::validate::entry::resolve_at(worktree, flags)?;
         let declaration = proof::Declaration::of(&settings.validate);
-        if operand_base(previous, base)? != previous_base
-            || !proof::pinned_conflict_range(&source, &declaration, previous_base)
-        {
+        let eligible = if source_proof.mode == ValidateMode::Range {
+            operand_base(previous, base)? == previous_base
+                && proof::pinned_conflict_range(&source, &declaration, previous_base)
+        } else {
+            declaration.admitted(proof::Need::Restack, source_proof.mode)
+                == Some(source_proof.cmd.as_str())
+                && crate::validate::docs_only(&settings, worktree, candidate, base) == Some(true)
+        };
+        if !eligible {
             return Ok(ConflictValidation::Owed);
         }
     }

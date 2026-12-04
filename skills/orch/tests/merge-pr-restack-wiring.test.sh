@@ -3,7 +3,7 @@
 # worktree. The restack and submit callers must bind proof to the pushed
 # head, record a second run after a push-time rewrite without publishing
 # twice, and refuse a merge or submit when proof is missing.
-# Inputs: skills/change-scope/references/, skills/change-scope/scripts/, skills/worktree/scripts/.
+# Inputs: skills/change-scope/references/, skills/change-scope/scripts/, skills/commit-guards/scripts/, skills/worktree/scripts/.
 # orch-runtime validate entry runs change-scope's harness-only, whose
 # library and references the runtime never names.
 set -euo pipefail
@@ -118,6 +118,8 @@ op_live() {
   request="${request//\[RUN_DIR\]/$4}"
   request="${request//\[RESTACK_HEAD\]/${RESTACK_HEAD_PIN:--}}"
   request="${request//\[RESTACK_BASE\]/${RESTACK_BASE_PIN:--}}"
+  request="${request//\[ATTEMPT_ID\]/${RESTACK_ATTEMPT_ID:--}}"
+  request="${request//\[EXPECTED_REF\]/${RESTACK_EXPECTED_REF:--}}"
   mkdir -p "$3/tmp"
   printf '%s\n' "$request" > "$3/tmp/$2-KEN-1.json"
   live "$1" "orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/$2-[ISSUE].json" "$3" - "$4"
@@ -132,9 +134,14 @@ state_read() {
 fixture_failed() { echo "merge-pr-restack-wiring: fixture=failed step=$1" >&2; exit 1; }
 
 NETWORK_PUSH="$TMP_ROOT/network-push"
+printf '%s\n' "$REPO_ROOT/skills/worktree/scripts/worktree" > "$TMP_ROOT/worktree-reader"
 cat > "$NETWORK_PUSH" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$1" == push-read-trusted ]]; then
+  read -r reader < "${BASH_SOURCE[0]%/*}/worktree-reader"
+  exec "$reader" "$@"
+fi
 [[ "$1" == push ]]
 wt="$2"
 shift 2
@@ -383,6 +390,23 @@ candidate_op() {
   RESTACK_HEAD_PIN="$REUSE_HEAD" RESTACK_BASE_PIN="$REUSE_BASE" op_live "$RESTACK_DOC" "$1" "$REUSE_WT" -
 }
 
+reuse_receipt() { # WT HEAD BASE RUN_DIR
+  local block
+  block="$(awk '
+    /^   ```bash/ {code=1; block=""; next}
+    /^   ```/ {if (code && block ~ /REUSE_SKIPS=/) {printf "%s", block; exit}; code=0}
+    code {sub(/^   /, ""); block=block $0 "\n"}
+  ' "$RESTACK_DOC")"
+  [[ -n "$block" ]] || return 2
+  block="${block//.agents\/skills\/orch\/scripts\/orch-runtime/$RUNTIME}"
+  block="${block//\[ISSUE\]/KEN-1}"
+  block="${block//\[RESTACK_HEAD\]/$2}"
+  block="${block//\[RESTACK_BASE\]/$3}"
+  block="${block//\[RUN_DIR\]/$4}"
+  (cd "$1" && env -u ORCH_STATE_DIR "$BASH" -euo pipefail -c "$block")
+}
+
+CHANGELOG_HEADER=$'# Changelog\n\n## Unreleased\n\n- first\n'
 for expected_proof in pending complete; do
   REUSE_WT="$TMP_ROOT/conflict-reuse-$expected_proof"
   cp -R "$CI_WT" "$REUSE_WT"
@@ -397,6 +421,19 @@ TOML
   git -C "$REUSE_WT" config user.name t
   git -C "$REUSE_WT" config user.email t@example.com
   git -C "$REUSE_WT" config commit.gpgsign false
+  if [[ "$expected_proof" == complete ]]; then
+    ln -s "$REPO_ROOT/skills/commit-guards" "$REUSE_WT/.agents/skills/commit-guards"
+    git -C "$REUSE_WT" checkout -qb changelog-base origin/main
+    printf '%s' "$CHANGELOG_HEADER" > "$REUSE_WT/CHANGELOG.md"
+    git -C "$REUSE_WT" add CHANGELOG.md
+    git -C "$REUSE_WT" commit -qm 'add the changelog'
+    git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
+    git -C "$REUSE_WT" checkout -q ken-1
+    git -C "$REUSE_WT" rebase -q origin/main
+    printf '%s- branch\n' "$CHANGELOG_HEADER" > "$REUSE_WT/CHANGELOG.md"
+    git -C "$REUSE_WT" add CHANGELOG.md
+    git -C "$REUSE_WT" commit -qm 'record the branch entry'
+  fi
   PRIOR_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
   PRIOR_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
   REUSE_MARKER="$REUSE_WT/tmp/restack-conflict-KEN-1"
@@ -415,6 +452,12 @@ TOML
     printf 'started-at=1970-01-01T00:00:01Z\nended-at=1970-01-01T00:00:01Z\nseconds=0\n' > "$previous_red/timing"
     red_stage="$(op_live "$RESTACK_DOC" restack-stage "$REUSE_WT" "$previous_red")" || fixture_failed reuse-earlier-failure
     [[ "$(jq -r '.result.stage' <<<"$red_stage")" == "$previous_red" ]] || fixture_failed reuse-earlier-failure-stage
+  fi
+  run_dirs_before="$(find "$REUSE_WT/tmp" -name 'dev-validate-*' -type d | sort)"
+  if [[ "$expected_proof" == complete ]]; then
+    reuse_exact="$(RESTACK_HEAD_PIN="$PRIOR_HEAD" RESTACK_BASE_PIN="$PRIOR_BASE" op_live "$RESTACK_DOC" restack-conflict-check "$REUSE_WT" -)" || fixture_failed fallback-exact
+    assert_eq "$(jq -r '.result.validation | [.status, .run_dir] | @tsv' <<<"$reuse_exact")" \
+      "$(printf 'exact\t%s' "$PRIOR_DIR")" 'a fresh exact range fallback is available with CI declared'
   fi
   git -C "$REUSE_WT" checkout -qb unrelated origin/main
   if [[ "$expected_proof" == pending ]]; then
@@ -461,6 +504,15 @@ TOML
     assert_eq "$([[ -d "$REUSE_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'no refused candidate attempted a send'
   else
     reuse_settings="$REUSE_WT/kendex.settings.toml"
+    ci_probe="$(candidate_op restack-conflict-check)" || fixture_failed fallback-ci-probe
+    assert_eq "$(jq -r '.result.validation.status' <<<"$ci_probe")" owed 'range reuse with declared CI owes fresh validation'
+    candidate_rc=0
+    candidate_out="$(candidate_op restack-conflict-push)" || candidate_rc=$?
+    assert_eq "$candidate_rc $(jq -r '.refusal.key' <<<"$candidate_out")" \
+      '1 restack-conflict-validation' 'range reuse with declared CI cannot publish the rewritten head'
+    cp -- "$reuse_settings" "$REUSE_WT/tmp/declared-ci-settings"
+    awk '!/^DEV_VALIDATE_CI_CONTEXT = /' "$reuse_settings" > "$REUSE_WT/tmp/local-range-settings"
+    mv -- "$REUSE_WT/tmp/local-range-settings" "$reuse_settings"
     cp -- "$reuse_settings" "$REUSE_WT/tmp/validated-range-settings"
     awk '/^DEV_VALIDATE_RANGE_CMD = / {print "DEV_VALIDATE_RANGE_CMD = \"true\""; n++; next}
       {print} END {if (n != 1) exit 1}' "$reuse_settings" > "$REUSE_WT/tmp/changed-range-settings"
@@ -475,7 +527,6 @@ TOML
   probe="$(candidate_op restack-conflict-check)" || fixture_failed reuse-probe
   assert_eq "$(jq -r '.result.validation | [.status, .head, .run_dir] | @tsv' <<<"$probe")" \
     "$(printf 'reused\t%s\t%s' "$PRIOR_HEAD" "$PRIOR_DIR")" 'the clean retry selects the original verified worker run'
-  run_dirs_before="$(find "$REUSE_WT/tmp" -name 'dev-validate-*' -type d | sort)"
   reuse_push="$(candidate_op restack-conflict-push)" || fixture_failed reuse-publication
   assert_eq "$(jq -r '.result | [.attempt.outcome, .attempt.commit, .stage] | @tsv' <<<"$reuse_push")" \
     "$(printf 'confirmed\t%s\t%s' "$REUSE_HEAD" "$PRIOR_DIR")" 'the pinned new head publishes and names its original run'
@@ -487,23 +538,52 @@ TOML
     assert_eq "$(jq -r '.result | [.proof, .skip.head, .rows[0].run_dir, .rows[0].mode] | @tsv' <<<"$reuse_proof")" \
       "$(printf '%s\t%s\t%s\t%s' "$expected_proof" "$REUSE_HEAD" "$PRIOR_DIR" "$expected_mode")" "$need reads the reused $expected_mode validation as $expected_proof for the published head"
   done
-  assert_eq "$(find "$REUSE_WT/tmp" -name 'dev-validate-*' -type d | sort)" "$run_dirs_before" 'publication and submit proof start no new validation run'
-  [[ "$expected_proof" == pending ]] || continue
+  assert_eq "$(find "$REUSE_WT/tmp" -name 'dev-validate-*' -type d | sort)" "$run_dirs_before" 'the probe, publication and proof reads start no new validation run'
+  if [[ "$expected_proof" == pending ]]; then
+    pending_path="$(git -C "$REUSE_WT" rev-parse --path-format=absolute --git-path kendex-restack-validation)"
+    [[ ! -e "$pending_path" ]] || fixture_failed reuse-pending-cleared
+    reuse_attempt="$(jq -er '.result.attempt.id' <<<"$reuse_push")"
+    reuse_ref="$(git -C "$REUSE_WT" symbolic-ref HEAD)"
+    git -C "$REUSE_WT" remote add origin "$REUSE_WT/tmp/fixture-origin.git"
+    retry="$(RESTACK_ATTEMPT_ID="$reuse_attempt" RESTACK_EXPECTED_REF="$reuse_ref" candidate_op restack-push-retry)" || {
+      printf '%s\n' "$retry" >&2
+      fixture_failed reuse-retry
+    }
+    assert_eq "$(jq -r '.result | [.attempt.id, .attempt.outcome, .attempt.commit, .stage] | @tsv' <<<"$retry")" \
+      "$(printf '%s\tconfirmed\t%s\t' "$reuse_attempt" "$REUSE_HEAD")" 'the confirmed retry names the same publication after the sidecar is gone'
+    assert_eq "$(reuse_receipt "$REUSE_WT" "$REUSE_HEAD" "$REUSE_BASE" "$PRIOR_DIR")" true \
+      'the documented recovery verifies the original run after a confirmed retry'
+    receipt_rc=0
+    reuse_receipt "$REUSE_WT" "$REUSE_HEAD" "$PRIOR_BASE" "$PRIOR_DIR" >/dev/null || receipt_rc=$?
+    assert_eq "$receipt_rc" 1 'the recovery rejects a different pinned base'
+    continue
+  fi
+
+  cp -- "$REUSE_WT/kendex.settings.toml" "$REUSE_WT/tmp/local-range-settings"
+  cp -- "$REUSE_WT/tmp/declared-ci-settings" "$REUSE_WT/kendex.settings.toml"
+  for need in restack submit; do
+    ci_proof="$(cd "$REUSE_WT" && "$RUNTIME" --state-dir "$REUSE_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$REUSE_HEAD" --tree "$reuse_tree" --base "$REUSE_BASE")" || fixture_failed fallback-ci-proof
+    assert_eq "$(jq -r '.result | [.proof, .lacks.mode] | @tsv' <<<"$ci_proof")" \
+      "$(printf 'missing\tci')" "$need cannot complete from a range skip with declared CI"
+  done
+  mv -- "$REUSE_WT/tmp/local-range-settings" "$REUSE_WT/kendex.settings.toml"
 
   git -C "$REUSE_WT" checkout -q unrelated
-  printf 'upstream edits the same hunk\n' > "$REUSE_WT/check.sh"
-  git -C "$REUSE_WT" add check.sh
-  git -C "$REUSE_WT" commit -qm 'change the resolved hunk'
+  printf '%s- base\n' "$CHANGELOG_HEADER" > "$REUSE_WT/CHANGELOG.md"
+  git -C "$REUSE_WT" add CHANGELOG.md
+  git -C "$REUSE_WT" commit -qm 'record the base entry'
   git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
   git -C "$REUSE_WT" checkout -q ken-1
   rebase_rc=0
   git -C "$REUSE_WT" rebase -q origin/main 2>"$TMP_ROOT/reuse-conflict.err" || rebase_rc=$?
-  assert_eq "$rebase_rc $(git -C "$REUSE_WT" diff --name-only --diff-filter=U)" '1 check.sh' 'the changed hunk requires a new conflict resolution'
-  printf 'combined resolution\n' > "$REUSE_WT/check.sh"
-  git -C "$REUSE_WT" add check.sh
+  assert_eq "$rebase_rc $(git -C "$REUSE_WT" diff --name-only --diff-filter=U)" '1 CHANGELOG.md' 'the new changelog entry requires a conflict resolution'
+  printf '%s- base\n- branch\n' "$CHANGELOG_HEADER" > "$REUSE_WT/CHANGELOG.md"
+  git -C "$REUSE_WT" add CHANGELOG.md
   GIT_EDITOR=true git -C "$REUSE_WT" rebase --continue >"$TMP_ROOT/reuse-continue.out" || fixture_failed reuse-hunk-continue
   REUSE_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
   REUSE_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
+  changelog_skip="$(live "$RESTACK_DOC" "$SKIP" "$REUSE_WT" main -)" || fixture_failed ordinary-changelog-skip
+  assert_contains "$changelog_skip" 'restack=skip condition=version-only' 'the ordinary comparison excuses the combined changelog entries'
   hunk_rc=0
   hunk_out="$(candidate_op restack-conflict-push)" || hunk_rc=$?
   assert_eq "$hunk_rc $(jq -r '.refusal.key' <<<"$hunk_out")" '1 restack-conflict-validation' 'the changed resolution cannot reuse the old pass'
@@ -514,6 +594,62 @@ TOML
   hunk_push="$(candidate_op restack-conflict-push)" || fixture_failed reuse-hunk-publication
   assert_eq "$(jq -r '.result | [.attempt.outcome, .attempt.commit, .stage] | @tsv' <<<"$hunk_push")" \
     "$(printf 'confirmed\t%s\t%s' "$REUSE_HEAD" "$HUNK_DIR")" 'the fresh pass authorizes publication of the new resolution'
+done
+
+echo '=== a code rename invalidates an earlier docs conflict pass ==='
+REUSE_WT="$(make_worktree conflict-docs-rename)" || fixture_failed reuse-docs-worktree
+printf 'DEV_VALIDATE_TEXT_CMD = "true"\n' >> "$REUSE_WT/kendex.settings.toml"
+git -C "$REUSE_WT" config user.name t
+git -C "$REUSE_WT" config user.email t@example.com
+git -C "$REUSE_WT" config commit.gpgsign false
+git -C "$REUSE_WT" checkout -qb docs-upstream origin/main
+printf '%s\n' '# Guide' '' 'Base text' > "$REUSE_WT/guide.md"
+git -C "$REUSE_WT" add guide.md
+git -C "$REUSE_WT" commit -qm 'add guide'
+git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
+git -C "$REUSE_WT" checkout -q ken-1
+git -C "$REUSE_WT" rebase -q origin/main
+printf '\nResolved text\n' >> "$REUSE_WT/guide.md"
+git -C "$REUSE_WT" add guide.md
+git -C "$REUSE_WT" commit -qm 'resolve guide text'
+"$RUNTIME" --state-dir "$REUSE_WT/tmp" state init --item KEN-1 --worktree "$REUSE_WT" >/dev/null || fixture_failed reuse-docs-state
+PRIOR_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
+PRIOR_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
+printf 'conflict\n' > "$REUSE_WT/tmp/restack-conflict-KEN-1"
+prior="$(RESTACK_BASE_PIN="$PRIOR_BASE" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fixture_failed reuse-docs-validation
+PRIOR_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$prior")"
+docs_record="$(live "$RESTACK_DOC" "$RECORD" "$REUSE_WT" main "$PRIOR_DIR")" || fixture_failed reuse-docs-record
+assert_contains "$docs_record" 'validate-mode=docs' 'the original worker validated docs only'
+stage="$(op_live "$RESTACK_DOC" restack-stage "$REUSE_WT" "$PRIOR_DIR")" || fixture_failed reuse-docs-stage
+[[ "$(jq -r '.result.stage' <<<"$stage")" == "$PRIOR_DIR" ]] || fixture_failed reuse-docs-stage
+printf 'conflict %s\n' "$PRIOR_HEAD" > "$REUSE_WT/tmp/restack-conflict-KEN-1"
+
+git -C "$REUSE_WT" checkout -q docs-upstream
+git -C "$REUSE_WT" mv guide.md script.sh
+git -C "$REUSE_WT" commit -qm 'move guide text into a script'
+git -C "$REUSE_WT" update-ref refs/remotes/origin/main HEAD
+git -C "$REUSE_WT" checkout -q ken-1
+git -C "$REUSE_WT" rebase -q origin/main
+REUSE_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
+REUSE_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
+assert_eq "$(git -C "$REUSE_WT" diff --name-only "$REUSE_BASE" "$REUSE_HEAD")" script.sh \
+  'the clean replay applies the original resolution to code'
+probe="$(candidate_op restack-conflict-check)" || fixture_failed reuse-docs-probe
+assert_eq "$(jq -r '.result.validation.status' <<<"$probe")" owed 'the docs pass leaves validation owed for the script'
+docs_rc=0
+docs_push="$(candidate_op restack-conflict-push)" || docs_rc=$?
+assert_eq "$docs_rc $(jq -r '.refusal.key' <<<"$docs_push")" '1 restack-conflict-validation' \
+  'the docs pass cannot publish a candidate that changes code'
+assert_eq "$([[ -d "$REUSE_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'the docs refusal reaches no transport'
+
+# A skip saved by the earlier writer must still pass the current proof reader.
+skip_json="$(jq -cn --arg head "$REUSE_HEAD" --arg prior "$PRIOR_HEAD" --arg base "$REUSE_BASE" --arg run "$PRIOR_DIR" \
+  '[{head:$head,validated_head:$prior,condition:"no-conflict",paths:[],conflict:{base:$base,run_dir:$run}}]')"
+"$RUNTIME" --state-dir "$REUSE_WT/tmp" state set --item KEN-1 /restack_skips "$skip_json" >/dev/null || fixture_failed reuse-docs-skip
+reuse_tree="$(git -C "$REUSE_WT" rev-parse 'HEAD^{tree}')"
+for need in restack submit; do
+  docs_proof="$(cd "$REUSE_WT" && "$RUNTIME" --state-dir "$REUSE_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$REUSE_HEAD" --tree "$reuse_tree" --base "$REUSE_BASE")" || fixture_failed reuse-docs-proof
+  assert_eq "$(jq -r '.result.proof' <<<"$docs_proof")" missing "$need rechecks the script before accepting an earlier docs pass"
 done
 
 echo '=== guarded restack reports the exact base across a conflict and retry ==='

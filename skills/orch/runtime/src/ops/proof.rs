@@ -56,21 +56,18 @@ impl Declaration {
         }
     }
 
-    /// The modes the declaration admits as local proof for `need`, each
-    /// with the command text a row of that mode must have run. The whole
-    /// battery always; the range command for a round's own need where
-    /// declared, and for publication where declared with no CI gate.
-    fn admitted(&self, need: Need) -> Vec<(ValidateMode, &str)> {
-        let mut modes = vec![(ValidateMode::Full, self.cmd.as_str())];
-        if let Some(cmd) = &self.docs_cmd {
-            modes.push((ValidateMode::Docs, cmd.as_str()));
+    /// The declared local command that can prove this need in this mode.
+    pub(super) fn admitted(&self, need: Need, mode: ValidateMode) -> Option<&str> {
+        match mode {
+            ValidateMode::Full => Some(self.cmd.as_str()),
+            ValidateMode::Docs => self.docs_cmd.as_deref(),
+            ValidateMode::Range
+                if matches!(need, Need::Round | Need::Recovery) || !self.ci_declared =>
+            {
+                self.range_cmd.as_deref()
+            }
+            ValidateMode::Range | ValidateMode::Ci => None,
         }
-        if let Some(range) = &self.range_cmd
-            && (matches!(need, Need::Round | Need::Recovery) || !self.ci_declared)
-        {
-            modes.push((ValidateMode::Range, range.as_str()));
-        }
-        modes
     }
 
     /// The narrowest mode the declaration names: what a `missing` answer
@@ -106,9 +103,8 @@ pub struct ReadProof {
     pub exception: Option<Exception>,
 }
 
-/// A recorded restack skip (`merge-pr-restack.md` step 2, its one writer):
-/// the restacked head and the HEAD of the run whose tree the restack is
-/// equivalent to. The other fields of the record stay unread.
+/// A recorded restack skip binds the restacked head to the run's head.
+/// Conflict reuse also binds the published base and the run directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestackSkip {
     pub head: String,
@@ -351,7 +347,7 @@ pub(super) fn pinned_conflict_range(stage: &Stage, declaration: &Declaration, ba
             proof.mode == ValidateMode::Range
                 && proof.base == base
                 && proof.class_base.as_deref() == Some(base)
-                && declaration.range_cmd.as_deref() == Some(proof.cmd.as_str())
+                && declaration.admitted(Need::Restack, proof.mode) == Some(proof.cmd.as_str())
         })
 }
 
@@ -416,7 +412,7 @@ pub(super) fn read_with_bound_run(
             Need::Recovery => r.round.as_deref(),
             Need::Round | Need::Submit | Need::Restack => None,
         },
-        admitted: declaration.admitted(r.need),
+        need: r.need,
         declaration,
         excused: excused_runs(stages, r, current.as_deref()),
         exception: r.exception.as_ref(),
@@ -483,27 +479,6 @@ pub(super) fn read_with_bound_run(
                 None,
             );
         }
-        if let Some(conflict) = &skip.conflict
-            && let Some(base) = previous_base()
-            && let Some(row) = stages
-                .iter()
-                .enumerate()
-                .find(|(_, stage)| {
-                    stage.run_dir.as_ref() == Some(&conflict.run_dir)
-                        && pinned_conflict_range(stage, declaration, &base)
-                })
-                .and_then(row_of)
-            && row.head == skip.validated_head
-            && !row.tree.is_empty()
-            && !voided(stages, &row.tree, &row, &reader.excused)
-            && !voided(stages, &r.tree, &row, &reader.excused)
-            && matches_tree(&row.tree)
-        {
-            return (
-                answer(Verdict::Complete, vec![row], Some(skip.clone())),
-                None,
-            );
-        }
         let mut trees = Vec::new();
         for row in reader.rows().filter(|row| {
             row.head == skip.validated_head
@@ -523,10 +498,16 @@ pub(super) fn read_with_bound_run(
             if !matches_tree(&tree) {
                 continue;
             }
-            // The skip carries an admitted docs pass as recorded. Partial
-            // passes must still cover the prior branch from its own base.
+            // A conflict reuse must still classify the candidate as docs.
+            // Partial passes cover the prior branch from its own base.
             let mut covers = |base: Option<&str>| {
-                reader.covers(&tree, None, base, false, &mut vec![tree.clone()])
+                reader.covers(
+                    &tree,
+                    Some(head),
+                    base,
+                    skip.conflict.is_some(),
+                    &mut vec![tree.clone()],
+                )
             };
             if let Some(rows) = covers(None) {
                 return (answer(Verdict::Complete, rows, Some(skip.clone())), None);
@@ -552,7 +533,7 @@ struct Reader<'a> {
     stages: &'a [Stage],
     /// A recovery reads the round's own rows alone.
     round: Option<&'a str>,
-    admitted: Vec<(ValidateMode, &'a str)>,
+    need: Need,
     declaration: &'a Declaration,
     /// The failed runs read as passes under the read's
     /// exception, and that exception, printed on each such row.
@@ -580,9 +561,7 @@ impl Reader<'_> {
             })
             .filter(|(_, s)| {
                 s.proof.as_ref().is_some_and(|p| {
-                    self.admitted
-                        .iter()
-                        .any(|(mode, cmd)| p.mode == *mode && p.cmd == *cmd)
+                    self.declaration.admitted(self.need, p.mode) == Some(p.cmd.as_str())
                 })
             })
             .filter_map(|(index, s)| {
