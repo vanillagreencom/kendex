@@ -281,10 +281,6 @@ impl HostedOwner {
                 .to_owned(),
         })
     }
-
-    fn same_checkout(&self, other: &Self) -> bool {
-        self.host == other.host && self.worktree == other.worktree && self.repo == other.repo
-    }
 }
 
 /// Controller-owned observation of the initial HEAD and, once confirmed,
@@ -587,12 +583,8 @@ impl HostedAcceptance<'_> {
         approved: &ApprovedChecklist,
     ) -> Result<(HostedNoChangeProof, Option<u64>)> {
         let round = &self.r.round_id;
-        if !binding.owner.same_checkout(owner) {
+        if binding.owner != *owner {
             return Err(hosted_refused("hosted-no-change-owner-changed", round));
-        }
-        let relaunched = binding.owner != *owner;
-        if relaunched && (binding.delegation.sandbox.is_none() || binding.scope_digest.is_none()) {
-            return Err(hosted_refused("hosted-no-change-retention-unread", round));
         }
         let HostedNoChangeReport::Inspected { proof, end } =
             self.provider(owner, NoChangeRound::Inspect)?
@@ -608,9 +600,7 @@ impl HostedAcceptance<'_> {
                 round,
             ));
         }
-        if (relaunched || binding.delegation.sandbox.is_some())
-            && proof.sandbox != binding.delegation.sandbox
-        {
+        if binding.delegation.sandbox.is_some() && proof.sandbox != binding.delegation.sandbox {
             let key = if proof.sandbox.is_none() {
                 "hosted-no-change-retention-unread"
             } else {
@@ -641,7 +631,10 @@ impl HostedAcceptance<'_> {
             .filter(|binding| binding.delegation.round_id == self.r.round_id)
         {
             if binding.owner != owner {
-                self.inspect_delegation(&owner, binding, &approved)?;
+                return Err(hosted_refused(
+                    "hosted-no-change-delegation-stale",
+                    &self.r.round_id,
+                ));
             }
             return Ok(hosted_report(HostedNoChangeReport::Bound {
                 delegation: binding.delegation.clone(),
@@ -746,7 +739,7 @@ impl HostedAcceptance<'_> {
         {
             return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
         }
-        let confirmed = self.save_confirmation(&owner, &binding, &proof, stage.end, None)?;
+        let confirmed = self.save_confirmation(&binding, &proof, stage.end, None)?;
         let completion = confirmed.completion(&owner);
         let summary = match confirmed.summary {
             Some(summary) => summary,
@@ -756,7 +749,7 @@ impl HostedAcceptance<'_> {
                     posted,
                     SummaryPost::Created { .. } | SummaryPost::Updated { .. }
                 ) {
-                    self.save_confirmation(&owner, &binding, &proof, stage.end, Some(&posted))?;
+                    self.save_confirmation(&binding, &proof, stage.end, Some(&posted))?;
                 }
                 posted
             }
@@ -769,16 +762,15 @@ impl HostedAcceptance<'_> {
 
     fn save_confirmation(
         &self,
-        owner: &HostedOwner,
         expected: &HostedBinding,
         proof: &HostedNoChangeProof,
         end: u64,
         summary: Option<&SummaryPost>,
     ) -> Result<HostedConfirmation> {
-        let current = self.store_binding(owner, |previous| {
+        let current = self.store_binding(&expected.owner, |previous| {
             let mut binding = previous
                 .filter(|binding| {
-                    (binding.owner == expected.owner || binding.owner == *owner)
+                    binding.owner == expected.owner
                         && binding.delegation == expected.delegation
                         && binding.scope_digest == expected.scope_digest
                 })
@@ -809,7 +801,6 @@ impl HostedAcceptance<'_> {
                 }
                 confirmation.summary = Some(summary.clone());
             }
-            binding.owner = owner.clone();
             Ok(binding)
         })?;
         Ok(current.confirmed.expect("stored confirmation"))

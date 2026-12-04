@@ -5370,34 +5370,24 @@ fi
         refused(&control(request.clone()), "hosted-no-change-unconfirmed");
         let closed = object(&host_path);
         assert_eq!(closed["stages"][0]["outcome"], "no-change");
-        let mut relaunched = Value::Object(object(&fleet));
-        relaunched["lanes"][0]["launch_attempt"] = json!("attempt-2");
-        fs::write(&fleet, relaunched.to_string()).unwrap();
         refused(
             &control(complete(&baseline)),
             "hosted-no-change-confirmation-required",
         );
         assert!(!controller_path.exists());
 
-        let mut changed_owner = relaunched.clone();
+        let current_launch = Value::Object(object(&fleet));
+        let mut changed_owner = current_launch.clone();
         changed_owner["lanes"][0]["repo"] = json!("o/other");
         fs::write(&fleet, changed_owner.to_string()).unwrap();
         refused(&control(request.clone()), "hosted-no-change-owner-changed");
 
-        let mut changed_scope = relaunched.clone();
+        let mut changed_scope = current_launch.clone();
         changed_scope["triage_decisions"][KEY]["launch"]["verification"]["digest"] =
             json!("b".repeat(64));
         fs::write(&fleet, changed_scope.to_string()).unwrap();
         refused(&control(request.clone()), "hosted-no-change-scope-changed");
-
-        let mut legacy = relaunched.clone();
-        legacy["lanes"][0]["hosted_no_change"]["delegation"]["sandbox"] = Value::Null;
-        fs::write(&fleet, legacy.to_string()).unwrap();
-        refused(
-            &control(request.clone()),
-            "hosted-no-change-retention-unread",
-        );
-        fs::write(&fleet, relaunched.to_string()).unwrap();
+        fs::write(&fleet, current_launch.to_string()).unwrap();
 
         fs::remove_file(&receipt_path).unwrap();
         refused(
@@ -5421,7 +5411,7 @@ fi
             &control(request.clone()),
             "hosted-no-change-sandbox-changed",
         );
-        assert_eq!(Value::Object(object(&fleet)), relaunched);
+        assert_eq!(Value::Object(object(&fleet)), current_launch);
         fs::remove_dir_all(&hosted.wt).unwrap();
         fs::rename(retained, &hosted.wt).unwrap();
 
@@ -5436,10 +5426,6 @@ fi
         assert_eq!(completion["end"], closed["stages"][0]["end"]);
         assert_eq!(completion["commit"], hosted.head());
         assert_eq!(accepted["report"]["summary"]["id"], "cmt-1");
-        assert_eq!(
-            object(&fleet)["lanes"][0]["hosted_no_change"]["owner"]["launch_attempt"],
-            "attempt-2"
-        );
         let repeated = result(&control(request.clone()));
         assert_eq!(repeated, accepted);
         let comment = fs::read_to_string(controller.root.join("posted-comment.json")).unwrap();
@@ -5475,9 +5461,15 @@ fi
             &control(complete(&"0".repeat(40))),
             "hosted-no-change-confirmation-required",
         );
-        let mut relaunched = Value::Object(object(&fleet));
-        relaunched["lanes"][0]["launch_attempt"] = json!("attempt-3");
+        let current_launch = Value::Object(object(&fleet));
+        let mut relaunched = current_launch.clone();
+        relaunched["lanes"][0]["launch_attempt"] = json!("attempt-2");
         fs::write(&fleet, relaunched.to_string()).unwrap();
+        refused(
+            &control(complete(&baseline)),
+            "hosted-no-change-owner-changed",
+        );
+        fs::write(&fleet, current_launch.to_string()).unwrap();
         let mut changed_end = Value::Object(closed.clone());
         changed_end["stages"][0]["end"] = json!(completion["end"].as_u64().unwrap() + 1);
         fs::write(&host_path, changed_end.to_string()).unwrap();
@@ -5508,9 +5500,37 @@ fi
         );
         let mark_delegated = json!({"op":"record-round","step":"delegated","round":"dev"});
         assert!(worker_op(&mark_delegated).status.success());
+
+        // Relaunch before delegation, while the old round has no receipt.
+        let interrupted = result(&worker_op(&json!({"op": "begin-round", "kind": "dev"})));
+        let interrupted_round = interrupted["report"]["round_id"].as_str().unwrap();
+        let interrupted_bind = accepts(json!({"mode":"bind"}), interrupted_round);
+        result(&control(interrupted_bind.clone()));
+        assert!(
+            !hosted
+                .wt
+                .join(format!("tmp/dev-return-{KEY}-{interrupted_round}.json"))
+                .is_file()
+        );
+        let mut relaunched = Value::Object(object(&fleet));
+        relaunched["lanes"][0]["launch_attempt"] = json!("attempt-2");
+        fs::write(&fleet, relaunched.to_string()).unwrap();
+        refused(
+            &control(interrupted_bind),
+            "hosted-no-change-delegation-stale",
+        );
+        assert_eq!(Value::Object(object(&fleet)), relaunched);
+
         let next = result(&worker_op(&json!({"op": "begin-round", "kind": "dev"})));
         let next_round = next["report"]["round_id"].as_str().unwrap();
-        result(&control(accepts(json!({"mode":"bind"}), next_round)));
+        assert_ne!(next_round, interrupted_round);
+        let rebound = result(&control(accepts(json!({"mode":"bind"}), next_round)));
+        assert_eq!(rebound["report"]["delegation"]["round_id"], next_round);
+        assert_eq!(rebound["report"]["delegation"]["commit"], baseline);
+        assert_eq!(
+            object(&fleet)["lanes"][0]["hosted_no_change"]["owner"]["launch_attempt"],
+            "attempt-2"
+        );
         assert!(worker_op(&mark_delegated).status.success());
         // A global delegation timestamp can equal the replacement's start.
         // Force it ahead so the fixture cannot pass by crossing a second.
