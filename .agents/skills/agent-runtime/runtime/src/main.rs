@@ -1349,9 +1349,24 @@ enum ProcessOp {
         /// Write startup refusals and Bubblewrap status to an inherited pipe.
         #[arg(long, requires = "worker_view", hide = true)]
         worker_status_fd: Option<i32>,
+        /// The enrolled lane-host-worker's joined network and proof pipes.
+        #[arg(
+            long,
+            requires = "worker_view",
+            conflicts_with = "worker_status_fd",
+            hide = true
+        )]
+        worker_network: Option<agent_runtime::confine::WorkerNetwork>,
         /// PROGRAM and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
+    },
+    /// Enter an enrolled workload after its in-image proof and release.
+    #[command(hide = true)]
+    WorkerGate {
+        gate: agent_runtime::confine::WorkerGate,
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
     },
     /// The recorded group: `live` with the leader and its member count,
     /// `gone` (no record included) or `unreadable`; with `--member PID`,
@@ -1449,6 +1464,7 @@ fn lead_worker(
     paths: &[PathBuf],
     command: &[OsString],
     status_fd: Option<i32>,
+    network: Option<agent_runtime::confine::WorkerNetwork>,
 ) -> Result<Value> {
     let mut status = status_fd.map(worker_status_pipe).transpose()?;
     let result = (|| {
@@ -1460,8 +1476,14 @@ fn lead_worker(
             image,
             checkout,
         };
-        let mut args = view.command(file, command)?;
-        agent_runtime::confine::worker_close_on_exec()?;
+        let (mut args, _gate_pipes) = if let Some(network) = &network {
+            let (args, pipes) = view.network_command(file, command, network)?;
+            (args, Some(pipes))
+        } else {
+            let args = view.command(file, command)?;
+            agent_runtime::confine::worker_close_on_exec()?;
+            (args, None)
+        };
         if let Some(pipe) = &status {
             args.splice(..0, ["--json-status-fd".into(), carry_worker_status(pipe)?]);
         }
@@ -1472,6 +1494,9 @@ fn lead_worker(
             &args,
         ))
     })();
+    if let (Err(error), Some(network)) = (&result, &network) {
+        network.report_refusal(error);
+    }
     if let (Err(error), Some(pipe)) = (&result, &mut status) {
         // On success the process became Bubblewrap. Only the runtime can
         // send this refusal before exec, and Bubblewrap owns later frames.
@@ -3530,6 +3555,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 account,
                 worker_view,
                 worker_status_fd,
+                worker_network,
                 command,
             } => {
                 let (program, args) = command
@@ -3552,7 +3578,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     record => record.path()?,
                 };
                 if let Some(paths) = worker_view {
-                    return lead_worker(&file, &paths, &command, worker_status_fd);
+                    return lead_worker(&file, &paths, &command, worker_status_fd, worker_network);
                 }
                 Err(agent_runtime::group::lead(
                     &file,
@@ -3561,6 +3587,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     args,
                 ))
             }
+            ProcessOp::WorkerGate { gate, command } => Err(gate.exec(&command)),
             ProcessOp::Group { record, member } => {
                 agent_runtime::group::reading(&record.path()?, member)
             }
@@ -4156,6 +4183,15 @@ fn main() {
             std::process::exit(USAGE_EXIT);
         }
     };
+    let workload_stdout = matches!(
+        &cli.verb,
+        Verb::Process {
+            op: ProcessOp::Lead {
+                worker_network: Some(_),
+                ..
+            } | ProcessOp::WorkerGate { .. },
+        }
+    );
     match run(cli) {
         Ok(value) => {
             let reply = Reply::ok(value);
@@ -4168,12 +4204,14 @@ fn main() {
         Err(error) => {
             let _ = writeln!(stderr.lock(), "{}", protocol::diagnostic_line(&error));
             let _ = writeln!(stderr.lock(), "{error}");
-            let reply: Reply<()> = Reply::refused(&error);
-            let _ = writeln!(
-                stdout.lock(),
-                "{}",
-                serde_json::to_string(&reply).unwrap_or_default()
-            );
+            if !workload_stdout {
+                let reply: Reply<()> = Reply::refused(&error);
+                let _ = writeln!(
+                    stdout.lock(),
+                    "{}",
+                    serde_json::to_string(&reply).unwrap_or_default()
+                );
+            }
             std::process::exit(1);
         }
     }
