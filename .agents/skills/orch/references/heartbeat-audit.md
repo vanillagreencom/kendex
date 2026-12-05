@@ -76,4 +76,4 @@ Record the audit once its payload validates, the authorized actions are applied 
 
 ## Progress report
 
-- For a Linear team, read the team's Triage items fresh with `linear.sh issues list --team "[TEAM]" --state Triage --select triage --max --format=safe`. Check each item whose `created_at` is older than 24 hours. Use `triaged` to read its hold reason and ask ID. If no hold stands, acceptance is still pending. Summarize material Triage delays in the report file. If either read fails, give the cause.
+- For a Linear team, read the team's Triage items fresh with `linear.sh issues list --team "[TEAM]" --state Triage --select triage --max --format=safe`. For each item older than 24 hours by `created_at`, read its hold reason and ask ID from `triaged`. With no hold, acceptance is still pending. Report material delays and the cause of either read failure.

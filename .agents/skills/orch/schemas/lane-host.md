@@ -127,7 +127,7 @@ Each verb, its arguments, and its answer:
   - The recipient's installed mailbox validates the checkout, envelope and controller, then appends using its mailbox lock. A network provider verifies that it received the complete envelope before appending.
   - Static SSH calls `lane-mail peer-receive --root PATH` on the recipient. Its stdin starts with the decimal byte count and a newline, then the envelope bytes.
   - Exit `0` prints `monitor=live` or `monitor=none` on stdout, followed by any reader notice. Exit `3` carries a mailbox refusal on stdout. Exit `4` prints `duplicate id=FIRST` on stdout, followed by the original envelope for a repeated answer. These outcomes keep transport diagnostics on stderr.
-  - The validated `peer-mail=verb` declaration selects this operation. Every failure is reported on that route, including exit `2`.
+  - A validated `peer-mail=verb` declaration selects this operation and its failure route, including exit `2`.
 - `read-many`, no arguments; stdin is a JSON array of `{"item": "ID", "path": "PATH"}` rows.
   - One JSON array on stdout, one row per request, in request order.
   - Each row holds the request's `item` and `path`, an integer `status` from `0` to `255` other than `69`, `data` with the file's bytes in padded standard base64, and an optional `error` string.
@@ -246,7 +246,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - On a `files=verb` host for Claude Code, Codex or Copilot, it also reads `<root>/tmp/lane-mail/<item>/session-rows.jsonl` through `cat` and `touch`.
 - `lane-mail` reads a hosted mailbox through `cat`, `touch` and `list`, and writes a hosted lane's mailbox through `append`.
   - A hosted peer send or ask asks `capabilities` before it writes. The validated `peer-mail=verb` declaration selects `peer-append`; a line with `files=verb` and no `peer-mail` selects legacy `append`.
-  - A failure of the selected verb, an exit `2` included, is reported on that route and never retried through the other verb.
+  - Report a selected verb's failure on its own route, including exit `2`. Never retry it through the other verb.
 - The close (`close-lane` and `close-owned-resources` requests), whose procedure is [lane-reach.md § Lane close](../references/lane-reach.md#lane-close):
   - It asks `stop`, `cat`, `list` and `close`. A park asks `stop-sandbox --check`, then `stop-sandbox`.
   - A full close can ask `start` when a mailbox read fails and a `park=verb` provider lists its sandbox as stopped. If teardown does not complete, the close tries to restore stopped compute with `stop-sandbox`.

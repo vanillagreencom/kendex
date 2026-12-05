@@ -4,7 +4,7 @@ Read when orch runs on Codex: a shell refusal, a wait inside a turn, a process-o
 
 ## Shell approval by launch mode
 
-Codex refuses a command for one of three causes: an execpolicy rule match, its built-in `rm -f` check, or the sandbox. See [Check](#check) for the measured successes and refusals in the probe matrix.
+Codex refuses a command for one of three causes: an execpolicy rule match, its built-in `rm -f` check, or the sandbox. See [Check](#check) for version-specific results.
 
 | Mode | Where kendex launches it | Probe flags | Sandbox | `rm -f` |
 |---|---|---|---|---|
@@ -209,7 +209,7 @@ Spawn a generated agent without a full-history fork.
 
 1. Create exactly one thread per issue with `codex_app.create_thread` in a worktree environment. Set its `startingState` to `{type: "branch", branchName: "[BASE_BRANCH]"}`, using the branch `.agents/skills/orch/scripts/resolve-base-branch` prints.
 2. Start the thread with `$orch start [ISSUE_ID]` or `$orch start github [OWNER/REPO]#[N]`, and record the returned thread ID.
-3. Where the runtime separates creation from prompting, call `codex_app.send_message_to_thread` once with that prompt.
+   - If creation and prompting are separate calls, prompt once with `codex_app.send_message_to_thread`.
 
 Use a `working-tree` starting state only when the user asks for a dirty local snapshot. Generated agents are discoverable only when tracked under `.codex/agents/*.toml` in the saved project branch; setup hooks and worktree links run too late.
 

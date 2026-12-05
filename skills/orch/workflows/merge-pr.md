@@ -425,7 +425,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
      - Otherwise take the direct attempt above. Its exit `75` routes a base that still queues the PR.
      - Never fall back to a raw `gh pr merge --auto`.
    - Exit `75` means queued or armed. Take [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait), and route its verdict there.
-   - Exit `1` with a line `CLOSED (not merged) PR #[PR_NUMBER]` found the PR closed. Take [§ 7 Closed pull request](#closed-pull-request).
+   - On exit `1` with `CLOSED (not merged) PR #[PR_NUMBER]`, take [§ 7 Closed pull request](#closed-pull-request).
    - Any other exit is an exact-head arm failure. Report it and return to § 3.2.
 
 2. **Post the merge comment, complete the issue and close a finished container.** **Skip if** `TRACKER=none`, as for a directed change ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)), which has no tracker item to post to or complete.
@@ -617,7 +617,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    For a merged PR that required a consumer notice, including an already-merged entry or resumed close-out, check the recorded receipts against the PR's merge time. Report missing, unreadable or late receipts in § 6 and carry them to the overseer. Receipts sent before merge prove delivery before the merge-triggered refresh.
 
-   If verification, a required record read or copy, or close-out fails, keep the worktree and present the diagnostic in § 6. Then take § 7's unfinished close-out route.
+   If verification, a required record read or copy, or close-out fails, keep the worktree. Report the diagnostic in § 6 and take § 7's unfinished close-out route.
 
    Choose one close-out route and run it once. A hosted lane is unconfined and takes **The close-out elsewhere**, which copies the record before the archived close-out. For other runs, take **The close-out in a confined lane** if the environment has `AGENT_RUNTIME_CONFINED=1`. Otherwise take **The close-out elsewhere**.
 

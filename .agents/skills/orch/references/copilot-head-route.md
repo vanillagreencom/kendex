@@ -85,7 +85,7 @@ env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "
 
 ### Routes
 
-After the body check, use the workflow's [routes](../workflows/copilot-head-route.md#routes). They bind the decision to the reviewed head and choose whether to send a notice or wait on a moved head.
+After the body check, use the workflow's [routes](../workflows/copilot-head-route.md#routes) to decide the next step for the reviewed head.
 
 ### The wait on a moved head
 

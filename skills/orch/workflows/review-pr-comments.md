@@ -95,7 +95,7 @@ Where no bot has posted yet, continue with the human and inline comments that ex
 
 - A bot review summary also gets a `section`, and a source type from its keywords: architectural, documentation, security, testing, performance or plain suggestion.
 - A security item gets `blocking: true`. An item the text calls non-blocking or optional gets `false`.
-- Skip what the bot labels an inline comment: the review threads already carry it, with the bot as `author`.
+- Skip items the bot labels inline comments. Read those in the review threads, where the bot is the `author`.
 
 **Issue context.**
 

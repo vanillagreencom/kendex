@@ -14,7 +14,7 @@ The admission that launched the run reads the tier once, and the tier floors the
 
 ## 1. Open The Session
 
-Run [start-worktree.md](start-worktree.md) § 1 with `[TIER]` set to `small`, on a handoff resume too.
+Set `[TIER]` to `small` and run [start-worktree.md § 1](start-worktree.md#1-open-the-session), including on a handoff resume.
 
 Where that § 1's step 3 stamped a handoff record, continue from the first entry of the record's `remaining` list instead of § 2-5.
 

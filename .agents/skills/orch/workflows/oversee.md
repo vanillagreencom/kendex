@@ -50,7 +50,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    .agents/skills/orch/scripts/orch-runtime state path --fleet
    ```
 
-2. A session opened by hand registers itself from its own tmux pane or Herdr terminal, so the hooks and the watch know it is the overseer.
+2. Register a session you open by hand from its own tmux pane or Herdr terminal.
    - Registration reads the launch identity from the harness's SessionStart row or the running foreground process.
    - On Herdr, install and configure the guarded entry for the selected core before registering or adopting. See the agent-runtime README's Herdr host setup. The runtime proves the `kendex.launch` label before it publishes the binding.
    - It then reads the account, model, effort and permission words of the running harness process, and records the controller.

@@ -13,7 +13,7 @@ Run every reviewer over a whole repository and present the findings. This workfl
 .agents/skills/orch/scripts/git-context repo-root [PATH_OR_PWD]
 ```
 
-If the command finds no git worktree, report `review-codebase requires a git worktree` and **END**.
+If the command finds no Git worktree, report `review-codebase requires a git worktree` and stop.
 
 - Use the output as `WT_PATH` and run `mkdir -p "$WT_PATH/tmp"`.
 - Fill `Worktree:` from `git -C "[DIR]" rev-parse --show-toplevel`, where `[DIR]` is `[PATH_OR_PWD]`.

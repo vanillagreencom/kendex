@@ -91,7 +91,7 @@ SUBMIT_CANDIDATE_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
 .agents/skills/orch/scripts/orch-runtime dev-return --text check --worktree [WORKTREE_PATH] --issue [ISSUE_ID] --round-id [DEV_ROUND_ID]
 ```
 
-Read only the receipt at its returned `path`, through `orch-runtime dev-return --text check --file [SELECTED_PATH]`. Reuse it only where its `commit` matches `SUBMIT_CANDIDATE_HEAD`.
+Check only the receipt at the returned `path` with `orch-runtime dev-return --text check --file [SELECTED_PATH]`. Reuse it only if `commit` matches `SUBMIT_CANDIDATE_HEAD`.
 
 - A valid `ci` receipt for the current commit accepts the completed local edits, with required CI pending after publication.
   - Start no `DEV_VALIDATE_CMD` for it.

@@ -24,7 +24,7 @@ Set `[TIER]` to `standard` unless the caller supplied it.
 3. **Resume from a handoff.** First establish any [approved Triage work brief](start.md#approved-triage-work-brief). Run [start.md](start.md) § 0 for `[ISSUE_ID]`: its `handoff-standing` read, its stop-and-report rule and its `handoff-resume` stamp.
 
    - `none` → step 4.
-   - A stamped record on [start.md § 0](start.md#0-resume-from-a-handoff)'s merge close-out route takes that continuation directly.
+   - For a stamped record on the [merge close-out route](start.md#0-resume-from-a-handoff), take that continuation directly.
    - Any other stamped record replaces the rest of this file. Take step 6's existing-state branch and its tier write, then continue from the first entry of the record's `remaining` list.
    - A workflow that runs this § 1, such as [small.md](small.md) § 1, names its own continuation.
 

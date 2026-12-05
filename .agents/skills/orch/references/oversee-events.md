@@ -1118,7 +1118,7 @@ The watch itself completes a box that reads `met`, with its Evidence line. It co
 A GitHub item's line names it `[OWNER/REPO]#[N]`: an open issue the fleet wrote, whose own merged pull request left it open with a post-merge box. One an outside author wrote takes [`verifying-unjudged`](#verifying-unjudged) instead. The watch judges a GitHub item by the same rule and writes on the issue itself. No `linear.sh` tracker read or write runs on it ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)):
 
 - The watch ticks a `met` box in the issue body with its Evidence line, and comments on the issue for a `failed` or `inconclusive` one.
-- When the last box reads `met`, the watch ticks the box and closes the issue as completed in one write. It also closes when it sees the last owed box was ticked by hand. It raises no `boxes=0` event for the item, and its `boxes=0` line takes no completion step.
+- When the last box reads `met`, the watch ticks the box and closes the issue as completed in one write. It also closes when it sees the last owed box was ticked by hand. The watch emits no `boxes=0` event for that item. Take no completion step on a `boxes=0` line.
 - An issue first read with no open box stays open. An issue reopened after the watch completed its last box stays open even if the watch still holds the prior met row.
 - Its open branch boxes hold nothing: no completion ticks them in a GitHub body.
 - A box whose `Where:` names another repository reads `unread`. A box whose release trigger names another repository makes the item `verifying-invalid`, its cause `rule=release-trigger-repository`: a trigger the watch never reads cannot fire.

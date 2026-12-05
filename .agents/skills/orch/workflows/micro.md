@@ -106,7 +106,7 @@ For a quick change, resolve `[BASE_BRANCH]` from `[MAIN_REPO_ROOT]` with `resolv
 
 In a lane worktree the branch already exists. Gate on base freshness through [start-worktree.md](start-worktree.md) § 1 step 7 instead, and stop if it fails.
 
-Read the branch the run now stands on. This read binds `[BRANCH]` or confirms it where the run already bound it. `[BRANCH]` is this workflow's one name for the branch, merge-pr's `[PR_BRANCH]` included:
+Read the current branch to bind or confirm `[BRANCH]`. Use it as merge-pr's `[PR_BRANCH]`.
 
 ```bash
 .agents/skills/orch/scripts/git-context branch [WT_PATH]

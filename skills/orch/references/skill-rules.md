@@ -328,7 +328,7 @@ A selected issue whose live read reports `in_pr_bundle` is the work item, delega
 
 A missing or incomplete parent, descendant or blocker read stops dispatch. `blocked_by` is relation history and decides nothing.
 
-A fleet launch's admission applies the gate again before recording a lane. When Linear projection is enabled, the issuing fleet also reads its pending asks. A confirmed relation holds the work at its origin until the mailbox closes the ask.
+Fleet admission rechecks these rules before recording a lane. When Linear projection is enabled, the issuing fleet also reads its pending asks. A confirmed relation holds the work at its origin until the mailbox closes the ask.
 
 ### Sequencing
 

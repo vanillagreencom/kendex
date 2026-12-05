@@ -95,7 +95,7 @@ Exit `0` merged the prepared head: continue to merge-pr.md § 5 step 2.
 
 Exit `75` means GitHub queued or armed the PR: take [merge-contracts.md § Queue wait](merge-contracts.md#queue-wait).
 
-Exit `1` with a line `CLOSED (not merged) PR #[PR_NUMBER]` found the PR closed: take [merge-pr.md § 7 Closed pull request](../workflows/merge-pr.md#closed-pull-request), and classify nothing.
+Exit `1` with `CLOSED (not merged) PR #[PR_NUMBER]`: take the [closed pull request route](../workflows/merge-pr.md#closed-pull-request).
 
 Any other exit `1` (`BLOCKED`): classify the refusal.
 

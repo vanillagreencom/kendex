@@ -1,6 +1,6 @@
 # Post Summary Workflow
 
-Post the session summary in full on the pull request, and one outcome line on the tracker item. Hand context to the downstream issues that need it.
+Post the session summary and hand off context to downstream issues that need it.
 
 | Command | Behavior |
 |---------|----------|

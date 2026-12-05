@@ -79,7 +79,7 @@ The shell `read` loop numbers each line as it arrives. Do not use `awk`: `mawk` 
 | Claude Code | `Monitor` on the numbered follow, `timeout_ms` at its maximum. | At each expiry or stop, from the line after the last number delivered. |
 | Codex | `write_stdin` polls on a follow: [codex-runtime.md § Standing watch](codex-runtime.md#standing-watch). | Poll again once each poll's output is handled. |
 | Pi | `bg_task` output wakes on a follow: [pi-runtime.md § Standing watch (Pi)](pi-runtime.md#standing-watch-pi). | Respawn in the cases its Re-arm and Exit rows name. |
-| Copilot CLI | Start a § Single passes follow as an attached async shell call and end the turn. The pass's exit wakes the session. See the wake and CPU measurements below. | Start the next pass after each exit. |
+| Copilot CLI | Start a § Single passes follow as an attached async shell call and end the turn. The pass's exit wakes the session. See the wake measurements below. | Start the next pass after each exit. |
 
 When a Claude Code notification is cut short with `...(truncated)`, read the numbered lines it did not show from the log, for example `sed -n 'FIRST,LASTp' [RUN_DIR]/watch.log` from the line after the last number shown. Handle each `EVENT` line among them before the next notification.
 
@@ -91,7 +91,6 @@ Copilot CLI runs § Single passes as its standing follow:
 - After Autopilot stops, a pass's exit starts no turn: the CLI holds its result for the next typed message.
 - Autopilot stops at `Task complete`, and at its continuation limit when no attached pass runs, as when the pass is detached. So never call `Task complete` while overseeing; the watch's typed line delivers a held result.
 - Measured on Copilot CLI 1.0.114 with autopilot on 2026-11-21: attached async passes and sync passes that outlived their wait each started a turn within 4 seconds of their exit; a detached async pass, and async and sync passes running at `Task complete`, had their exit held; a 520-second wait returned after 266 to 267 seconds.
-- Separate CPU observations on vg-control: two Copilot CLI sessions used 48% and 50% of one CPU over 20 seconds inside their single-pass shell calls. A third used 48% over 30 seconds inside a plain `sleep` call. One of the single-pass sessions read 7% with its turn ended and its pass still attached.
 
 ## Single passes
 
