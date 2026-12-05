@@ -3635,10 +3635,6 @@ pub fn controller_marks(
 }
 
 /// The marks for the same recorded launch that a caller has already read.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the kernel host for the judge's occupancy read, which acts on nothing"
-)]
 pub(crate) fn record_marks(
     settings: &Settings,
     path: &Path,
@@ -3648,7 +3644,54 @@ pub(crate) fn record_marks(
     account: Option<&str>,
     now: u64,
 ) -> crate::error::Result<Marks> {
-    let mut caller = Caller::of(record);
+    caller_marks(
+        settings,
+        path,
+        Caller::of(record),
+        context,
+        harness,
+        account,
+        now,
+    )
+}
+
+/// The same judgment on the launch read during a Herdr hook's live proof.
+pub(crate) fn herdr_marks(
+    settings: &Settings,
+    path: &Path,
+    recorded: &Value,
+    binding: &agent_runtime::host::HerdrController,
+    context: Option<&str>,
+    harness: Option<&str>,
+    now: u64,
+) -> crate::error::Result<Marks> {
+    let recorded = recorded.as_object().ok_or_else(|| {
+        agent_runtime::Error::refused("record-shape", &[("path", &path.display().to_string())])
+    })?;
+    caller_marks(
+        settings,
+        path,
+        Caller::of_herdr(recorded, binding),
+        context,
+        harness.map(Harness::named).transpose()?,
+        None,
+        now,
+    )
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the kernel host for the judge's occupancy read, which acts on nothing"
+)]
+fn caller_marks(
+    settings: &Settings,
+    path: &Path,
+    mut caller: Caller,
+    context: Option<&str>,
+    harness: Option<Harness>,
+    account: Option<&str>,
+    now: u64,
+) -> crate::error::Result<Marks> {
     caller.harness = caller.harness.or(harness);
     caller.account = caller.account.or_else(|| account.map(str::to_owned));
     let host = crate::ops::Host::kernel();

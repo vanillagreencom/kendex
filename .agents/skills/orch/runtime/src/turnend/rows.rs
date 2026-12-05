@@ -15,7 +15,7 @@ use super::answer::{Harness, Said};
 use super::identity::{Lane, Seat};
 use super::marks::harness_word;
 use super::payload::{Caller, Payload};
-use super::role::Key;
+use super::role::{Identity, TmuxKey};
 use super::{Arm, Flow, Turn, Vars};
 
 /// A session with no lane item writes its own event row into the overseer
@@ -26,11 +26,11 @@ use super::{Arm, Flow, Turn, Vars};
 /// and the subagent checks, so those checks cannot hide an unavailable key.
 pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
-    let key = match (&role.key, &role.herdr, role.managed_herdr.as_deref()) {
-        (_, _, Some(address)) => SessionKey::ManagedHerdr(address),
-        (Some(key), _, None) => SessionKey::Tmux(key),
-        (None, Some(binding), None) => SessionKey::Herdr(binding),
-        (None, None, None) => {
+    let key = match (&role.identity, role.managed_herdr.as_deref()) {
+        (_, Some(address)) => SessionKey::ManagedHerdr(address),
+        (Some(Identity::Tmux(key)), None) => SessionKey::Tmux(key),
+        (Some(Identity::Herdr(binding)), None) => SessionKey::Herdr(binding),
+        (None, None) => {
             if let Some(cause) = &role.unkeyed {
                 turn.note(&Said::RowsUnwritten(lane.root.clone()), cause);
             }
@@ -77,7 +77,7 @@ struct Written<'a> {
 
 #[derive(Clone, Copy)]
 enum SessionKey<'a> {
-    Tmux(&'a Key),
+    Tmux(&'a TmuxKey),
     Herdr(&'a agent_runtime::host::HerdrController),
     ManagedHerdr(&'a str),
 }
@@ -338,7 +338,7 @@ mod tests {
         let checkout = root.path().join("fleet");
         let dir = checkout.join("tmp/lane-mail/overseer");
         std::fs::create_dir_all(&dir).unwrap();
-        let key = Key {
+        let key = TmuxKey {
             socket: root.path().join("socket"),
             server: 4242,
             start: 1,

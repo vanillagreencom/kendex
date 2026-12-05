@@ -84,7 +84,9 @@ pub use host::{
     Binding, Delivery, Foreground, ProcessRead, Proof, SessionFloor, WindowClose, adopt_controller,
     default_home, fixed_file, fixed_id_file, heal_controller, owner,
 };
-pub use host::{CallerHost, caller_host, herdr_caller, process_var, register_controller};
+pub use host::{
+    CallerHost, caller_host, herdr_caller, herdr_tool_caller, process_var, register_controller,
+};
 pub use host::{Observed, fleet_sockets, overseer_socket, proof_of, server_at};
 pub use host::{poll_until, server_home, session_owner};
 pub use job::{Claimant, Companion};

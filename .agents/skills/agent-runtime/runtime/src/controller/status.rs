@@ -84,9 +84,59 @@ pub fn status(
     let doc = record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
         path: path.to_path_buf(),
     })?;
-    let member: Option<Value> = record::field(path, &doc, MEMBER)?;
-    let overseer: Option<Overseer> = record::field(path, &doc, MEMBER)?;
-    let open_intents = crate::journal::intents(path, &doc)?
+    let overseer = record::field(path, &doc, MEMBER)?;
+    status_of(path, &doc, overseer, settings, caller)
+}
+
+/// Find the pane a recorded tmux session names before checking its server.
+pub fn tmux_pane(path: &Path, session: &str) -> Result<Option<String>> {
+    Ok(tmux_record(path, Some(session))?.and_then(|(_, overseer)| {
+        overseer
+            .extra
+            .get("pane")
+            .and_then(Value::as_str)
+            .filter(|pane| !pane.is_empty())
+            .map(str::to_owned)
+    }))
+}
+
+/// Read a tmux caller's binding. Only a record on tmux needs a live proof
+/// for this caller. The host check and proof use the same record snapshot.
+pub fn tmux_status(
+    path: &Path,
+    settings: &EngineSettings,
+    caller: &CallerKey,
+) -> Result<Option<Status>> {
+    let Some((doc, overseer)) = tmux_record(path, None)? else {
+        return Ok(None);
+    };
+    status_of(path, &doc, Some(overseer), settings, Some(caller)).map(Some)
+}
+
+fn tmux_record(path: &Path, session: Option<&str>) -> Result<Option<(record::Document, Overseer)>> {
+    let Some(doc) = record::read_document(path)? else {
+        return Ok(None);
+    };
+    let Some(overseer) = record::field::<Overseer>(path, &doc, MEMBER)? else {
+        return Ok(None);
+    };
+    if session.is_some_and(|session| overseer.session_id.as_deref() != Some(session))
+        || overseer.herdr()?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some((doc, overseer)))
+}
+
+fn status_of(
+    path: &Path,
+    doc: &record::Document,
+    overseer: Option<Overseer>,
+    settings: &EngineSettings,
+    caller: Option<&CallerKey>,
+) -> Result<Status> {
+    let member: Option<Value> = record::field(path, doc, MEMBER)?;
+    let open_intents = crate::journal::intents(path, doc)?
         .into_iter()
         .filter(|i| i.open() && i.op.on_controller())
         .map(|i| OpenIntent {

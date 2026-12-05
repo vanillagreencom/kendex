@@ -192,12 +192,14 @@ fn controller_session(
     payload: &Payload,
 ) -> Result<Answer, String> {
     role::session_pane(turn, vars, lane, payload).map_err(|answer| answer.stderr)?;
-    let key = turn.role.key.clone().ok_or_else(|| {
-        turn.role
+    let Some(role::Identity::Tmux(key)) = &turn.role.identity else {
+        return Err(turn
+            .role
             .unkeyed
             .clone()
-            .unwrap_or_else(|| "no caller pane".to_owned())
-    })?;
+            .unwrap_or_else(|| "no caller pane".to_owned()));
+    };
+    let key = key.clone();
     let settings = marks::marks_settings(turn, &lane.root, vars.private_env)
         .map_err(|cause| format!("settings unreadable: {cause}"))?;
     let fleet = record::fleet_path(&settings.state_dir);

@@ -17,15 +17,15 @@ use serde_json::Value;
 use super::answer::{self, Harness, Reached, Said};
 use super::identity::Lane;
 use super::marks::{self, Judge, OVERSEER_ITEM, Reading, Seat};
-use super::payload::Payload;
-use super::role::{Binding, Controller, Jarvis, Key, Kind};
+use super::payload::{Caller, Payload};
+use super::role::{Binding, Controller, Identity, Jarvis, Kind, TmuxKey};
 use super::{Flow, Turn, Vars, mail, rows};
-use crate::marker::{CONTEXT_RECORD, pane_key};
+use crate::marker::CONTEXT_RECORD;
 use crate::ops::store::handoff_standing;
 use crate::settings::Settings;
 use crate::watch::context::ContextRecord;
 use crate::watch::mail::overseer_dir;
-use crate::watch::overseer::{MarkKey, controller_marks};
+use crate::watch::overseer::{MarkKey, controller_marks, herdr_marks};
 
 /// The overseer mailbox's told cache: `<session>\t<first keyed line>` of
 /// the tool-call notice told last.
@@ -37,13 +37,16 @@ const CONTEXT_TOLD: &str = "context-told";
 /// overseer's record still names it; any other session meets nothing here.
 pub(super) fn turn_end(turn: &mut Turn, lane: &Lane, vars: &Vars, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
-    if role.herdr.is_some() {
+    if matches!(role.identity, Some(Identity::Herdr(_))) && !matches!(role.kind, Kind::Overseer) {
         if let Binding::Bound(controller) = &role.binding {
             super::wake::check(turn, vars, lane, payload, &controller.fleet)?;
         }
         return rows::session_row(turn, vars, lane, payload);
     }
-    let Some(key) = &role.key else {
+    let Some(identity) = &role.identity else {
+        if role.herdr_address.is_some() && matches!(role.binding, Binding::None) {
+            return rows::session_row(turn, vars, lane, payload);
+        }
         return Ok(());
     };
     match (&role.kind, &role.binding) {
@@ -54,14 +57,16 @@ pub(super) fn turn_end(turn: &mut Turn, lane: &Lane, vars: &Vars, payload: &Payl
             vars,
             payload,
             jarvis,
-            (caller_key(key), controller),
+            (identity.record_key(), controller),
         ),
         (Kind::Jarvis(_), Binding::Lost(_) | Binding::None) => Ok(()),
         (Kind::Overseer, Binding::Bound(controller)) => {
-            overseer(turn, lane, vars, payload, key, controller)
+            overseer(turn, lane, vars, payload, identity, controller)
         }
         (Kind::None | Kind::Overseer, Binding::Lost(controller)) => {
-            lost(turn, lane, vars, payload, key, controller);
+            if let Identity::Tmux(key) = identity {
+                lost(turn, lane, vars, payload, key, controller);
+            }
             Ok(())
         }
         (Kind::None, Binding::Bound(_)) | (Kind::None | Kind::Overseer, Binding::None) => Ok(()),
@@ -190,9 +195,13 @@ fn overseer(
     lane: &Lane,
     vars: &Vars,
     payload: &Payload,
-    key: &Key,
+    identity: &Identity,
     controller: &Controller,
 ) -> Flow {
+    let herdr = matches!(identity, Identity::Herdr(_));
+    if herdr {
+        rows::session_row(turn, vars, lane, payload)?;
+    }
     let settings = match marks::marks_settings(turn, &lane.root, vars.private_env) {
         Ok(settings) => settings,
         Err(cause) => {
@@ -200,7 +209,7 @@ fn overseer(
             return Err(turn.pass());
         }
     };
-    let caller_key = caller_key(key);
+    let caller_key = identity.record_key();
     let standing = match handoff_standing(&settings.state_dir, OVERSEER_ITEM, None) {
         Ok(standing) => standing,
         Err(e) => {
@@ -220,17 +229,15 @@ fn overseer(
         }
     }
     super::wake::check(turn, vars, lane, payload, &controller.fleet)?;
-    rows::session_row(turn, vars, lane, payload)?;
+    if !herdr {
+        rows::session_row(turn, vars, lane, payload)?;
+    }
     // The record's own writer makes the box where the fleet has not
     // written to it yet.
     let mailbox = overseer_dir(&settings.roots.common);
-    let seat = Seat::Overseer {
-        key: caller_key.clone(),
-        pane: key.pane.clone(),
-        home: controller.home.clone(),
-    };
+    let seat = overseer_seat(identity, controller, caller_key.clone());
     let judge = Judge::controller(lane, vars, payload, settings, file.into(), mailbox, seat);
-    overseer_held(turn, &judge, payload, controller, &caller_key)
+    overseer_held(turn, &judge, payload, identity, controller, &caller_key)
 }
 
 /// The overseer's reading and marks, each hold given with the succession
@@ -239,6 +246,7 @@ fn overseer_held(
     turn: &mut Turn,
     judge: &Judge,
     payload: &Payload,
+    identity: &Identity,
     controller: &Controller,
     key: &str,
 ) -> Flow {
@@ -254,7 +262,7 @@ fn overseer_held(
         let answer = turn.refuse(Said::Compacted { instruction }, "");
         return judge.told_once(turn, Err(answer));
     }
-    overseer_marks(turn, judge, controller, &read)
+    overseer_marks(turn, judge, identity, controller, &read)
 }
 
 /// The overseer's marks, judged once by the runtime's one judge of a
@@ -264,7 +272,13 @@ fn overseer_held(
 /// measure must still be able to end a turn. Succession off passes an
 /// account mark, which the watch reports every pass; the context mark is
 /// refused whatever the setting, since no watch event reports it.
-fn overseer_marks(turn: &mut Turn, judge: &Judge, controller: &Controller, read: &Read) -> Flow {
+fn overseer_marks(
+    turn: &mut Turn,
+    judge: &Judge,
+    identity: &Identity,
+    controller: &Controller,
+    read: &Read,
+) -> Flow {
     let context = match read {
         Read::Measured { tokens, window, .. } => Some(format!(
             "{tokens}:{}",
@@ -277,14 +291,26 @@ fn overseer_marks(turn: &mut Turn, judge: &Judge, controller: &Controller, read:
         Read::Measured { .. } | Read::Unmeasured(_) | Read::Compacted => None,
     };
     let now = marks::epoch_now();
-    let judged = match controller_marks(
-        &judge.settings,
-        &controller.fleet,
-        context.as_deref(),
-        harness,
-        None,
-        now,
-    ) {
+    let reading = match identity {
+        Identity::Tmux(_) => controller_marks(
+            &judge.settings,
+            &controller.fleet,
+            context.as_deref(),
+            harness,
+            None,
+            now,
+        ),
+        Identity::Herdr(binding) => herdr_marks(
+            &judge.settings,
+            &controller.fleet,
+            &controller.recorded,
+            binding,
+            context.as_deref(),
+            harness,
+            now,
+        ),
+    };
+    let judged = match reading {
         Ok(judged) => judged,
         Err(e) => {
             turn.note(&Said::Marks("unjudged"), &e.to_string());
@@ -411,18 +437,26 @@ fn context_read(
 
 /// The seat the bound overseer's attached launch is judged in; `None` for
 /// any other session with no lane item, which meets no mark there.
-pub(super) fn launch_seat(turn: &Turn) -> Option<Seat> {
+pub(super) fn launch_seat(turn: &Turn) -> Result<Option<Seat>, (&'static str, &str)> {
     let role = &turn.role;
-    let (Some(key), Kind::Overseer, Binding::Bound(controller)) =
-        (&role.key, &role.kind, &role.binding)
-    else {
-        return None;
-    };
-    Some(Seat::Overseer {
-        key: caller_key(key),
-        pane: key.pane.clone(),
-        home: controller.home.clone(),
-    })
+    match (&role.identity, &role.kind, &role.binding) {
+        (Some(Identity::Tmux(_)), _, _) if turn.caller == Caller::Unknown => Ok(None),
+        (_, _, Binding::Unreadable { source, cause }) => Err((source, cause)),
+        (Some(identity), Kind::Overseer, Binding::Bound(controller)) => Ok(Some(overseer_seat(
+            identity,
+            controller,
+            identity.record_key(),
+        ))),
+        _ => Ok(None),
+    }
+}
+
+fn overseer_seat(identity: &Identity, bound: &Controller, key: String) -> Seat {
+    Seat::Overseer {
+        key,
+        pane: identity.tmux_pane().map(str::to_owned),
+        home: bound.home.clone(),
+    }
 }
 
 /// The bound overseer's reading at an attached launch, read and recorded
@@ -452,14 +486,14 @@ fn lost(
     lane: &Lane,
     vars: &Vars,
     payload: &Payload,
-    key: &Key,
+    key: &TmuxKey,
     controller: &Controller,
 ) {
     let Ok(settings) = marks::marks_settings(turn, &lane.root, vars.private_env) else {
         return;
     };
     let mailbox = overseer_dir(&settings.roots.common);
-    let caller_key = caller_key(key);
+    let caller_key = key.record_key();
     let Ok(text) = std::fs::read_to_string(mailbox.join(CONTEXT_RECORD)) else {
         return;
     };
@@ -488,11 +522,6 @@ fn lost(
         &caller_key,
         "pane-unrecorded",
     );
-}
-
-/// The key every controller record carries: `<server pid> <pane>`.
-pub(super) fn caller_key(key: &Key) -> String {
-    pane_key(key.server, &key.pane)
 }
 
 /// Whether a standing handoff on the fleet item is this session's own: the
@@ -675,9 +704,24 @@ pub(super) fn overseer_tool_check(
     payload: &Payload,
 ) -> Flow {
     let role = Rc::clone(&turn.role);
-    let (Some(key), Some(_)) = (&role.key, &vars.tmux_pane) else {
+    if let Binding::Unreadable { source, cause } = &role.binding {
+        let said = Said::ControllerUnjudged(source);
+        turn.note(&said, cause);
+        let event = turn.arm.as_ref().and_then(super::Arm::context_event);
+        let stdout = answer::context(
+            turn.harness,
+            event.unwrap_or_default(),
+            &said.text(cause),
+            None,
+        );
+        return Err(turn.said(&stdout));
+    }
+    let Some(identity) = &role.identity else {
         return Ok(());
     };
+    if matches!(identity, Identity::Tmux(_)) && vars.tmux_pane.is_none() {
+        return Ok(());
+    }
     let Ok(settings) = marks::marks_settings(turn, &lane.root, vars.private_env) else {
         return Ok(());
     };
@@ -688,10 +732,12 @@ pub(super) fn overseer_tool_check(
     let notes = std::mem::take(&mut turn.stderr);
     let every_call = match (&role.kind, &role.binding) {
         (Kind::Overseer, Binding::Bound(controller)) => {
-            tool_judgement(turn, lane, vars, payload, key, controller, settings)
+            tool_judgement(turn, lane, vars, payload, identity, controller, settings)
         }
         (_, Binding::Lost(controller)) => {
-            lost(turn, lane, vars, payload, key, controller);
+            if let Identity::Tmux(key) = identity {
+                lost(turn, lane, vars, payload, key, controller);
+            }
             false
         }
         (_, Binding::Bound(_) | Binding::None | Binding::Unreadable { .. }) => {
@@ -732,22 +778,18 @@ fn tool_judgement(
     lane: &Lane,
     vars: &Vars,
     payload: &Payload,
-    key: &Key,
-    controller: &Controller,
+    identity: &Identity,
+    bound: &Controller,
     settings: Settings,
 ) -> bool {
     if turn.harness == Harness::Pi && payload.context_window.is_none() {
         return false;
     }
-    let caller_key = caller_key(key);
     let mailbox = overseer_dir(&settings.roots.common);
-    let seat = Seat::Overseer {
-        key: caller_key.clone(),
-        pane: key.pane.clone(),
-        home: controller.home.clone(),
-    };
+    let caller_key = identity.record_key();
+    let seat = overseer_seat(identity, bound, caller_key.clone());
     let judge = Judge::controller(lane, vars, payload, settings, PathBuf::new(), mailbox, seat);
-    let every_call = match context_read(turn, &judge, payload, &controller.home, &caller_key) {
+    let every_call = match context_read(turn, &judge, payload, &bound.home, &caller_key) {
         Ok(read) => match tool_mark(turn, &judge, &read) {
             Ok(reached) => reached,
             Err(refused) => {

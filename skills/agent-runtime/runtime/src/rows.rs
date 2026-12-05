@@ -480,9 +480,14 @@ pub fn session_file(dir: &Path, server: u32, pane: &str) -> PathBuf {
 /// A retained Herdr address can acquire a replacement program. The exact
 /// terminal and both process identities key a start row to its writer.
 pub fn herdr_session_file(dir: &Path, binding: &crate::host::HerdrController) -> PathBuf {
+    dir.join(format!("session-{}.jsonl", herdr_controller_key(binding)))
+}
+
+/// Keys controller hook readings to the same proven identity as its session rows.
+pub fn herdr_controller_key(binding: &crate::host::HerdrController) -> String {
     let bytes =
         serde_json::to_vec(binding).expect("the terminal identity contains only strings and pids");
-    herdr_rows_path(dir, "session-hc-", &bytes)
+    herdr_key("hc-", &bytes)
 }
 
 /// A managed harness can write rows without reaching the core. Its
@@ -494,21 +499,17 @@ pub fn managed_herdr_session_file(dir: &Path, address: &str) -> crate::Result<Pa
         .filter(|(core, _)| !core.is_empty())
         .ok_or_else(|| crate::Error::refused("hc-address-invalid", &[]))?;
     crate::host::HerdrAddress::try_from(local.to_owned())?;
-    Ok(herdr_rows_path(
-        dir,
-        "session-hc-managed-",
-        address.as_bytes(),
-    ))
+    let key = herdr_key("hc-managed-", address.as_bytes());
+    Ok(dir.join(format!("session-{key}.jsonl")))
 }
 
-fn herdr_rows_path(dir: &Path, prefix: &str, bytes: &[u8]) -> PathBuf {
+fn herdr_key(prefix: &str, bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut name = prefix.to_owned();
     for byte in Sha256::digest(bytes) {
         write!(&mut name, "{byte:02x}").expect("writing to a string does not fail");
     }
-    name.push_str(".jsonl");
-    dir.join(name)
+    name
 }
 
 /// What a session's harness stated at its start, from its rows file's last

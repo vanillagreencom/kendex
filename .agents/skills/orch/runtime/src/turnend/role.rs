@@ -13,6 +13,7 @@ use agent_runtime::effects::{self, CallerHost};
 use agent_runtime::host;
 use agent_runtime::journal::Env;
 use agent_runtime::record::{self, Locking};
+use agent_runtime::rows;
 use serde_json::Value;
 
 use super::answer::{self, Harness, Said};
@@ -25,16 +26,40 @@ use crate::settings::Settings;
 
 /// The caller's session as every record keys it: the tmux server answering
 /// the socket `$TMUX` names, its start, and the pane the caller sits on.
-#[allow(
-    dead_code,
-    reason = "read by the rows' writer and the controllers' turn ends"
-)]
 #[derive(Debug, Clone)]
-pub(super) struct Key {
+pub(super) struct TmuxKey {
     pub socket: PathBuf,
     pub server: u32,
     pub start: u64,
     pub pane: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Identity {
+    Tmux(TmuxKey),
+    Herdr(host::HerdrController),
+}
+
+impl Identity {
+    pub fn record_key(&self) -> String {
+        match self {
+            Self::Tmux(key) => key.record_key(),
+            Self::Herdr(key) => rows::herdr_controller_key(key),
+        }
+    }
+
+    pub fn tmux_pane(&self) -> Option<&str> {
+        match self {
+            Self::Tmux(key) => Some(&key.pane),
+            Self::Herdr(_) => None,
+        }
+    }
+}
+
+impl TmuxKey {
+    pub fn record_key(&self) -> String {
+        crate::marker::pane_key(self.server, &self.pane)
+    }
 }
 
 /// What a session with no lane item is.
@@ -42,13 +67,11 @@ pub(super) struct Key {
     dead_code,
     reason = "read by the controllers' turn ends and Copilot usage"
 )]
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Role {
-    /// `None` outside tmux, or where no pane is named or recovered.
-    pub key: Option<Key>,
-    pub herdr: Option<host::HerdrController>,
+    pub identity: Option<Identity>,
     pub managed_herdr: Option<String>,
-    herdr_address: Option<host::HerdrAddress>,
+    pub(super) herdr_address: Option<host::HerdrAddress>,
     /// Why no key was made for the pane `TMUX_PANE` names: the server
     /// `$TMUX` names did not answer.
     pub unkeyed: Option<String>,
@@ -61,7 +84,7 @@ pub(super) struct Role {
     dead_code,
     reason = "read by the controllers' turn ends and Copilot usage"
 )]
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) enum Kind {
     #[default]
     None,
@@ -72,7 +95,7 @@ pub(super) enum Kind {
 
 /// What the fleet record binds: the watch's facts follow it.
 #[allow(dead_code, reason = "read by the controllers' turn ends")]
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) enum Binding {
     #[default]
     None,
@@ -90,7 +113,7 @@ pub(super) enum Binding {
 
 /// The fleet record's controller as this session read it.
 #[allow(dead_code, reason = "read by the controllers' turn ends")]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Controller {
     pub fleet: PathBuf,
     /// The controller member, as healed where the heal wrote.
@@ -102,7 +125,7 @@ pub(super) struct Controller {
 /// A managed Jarvis session: the bound controller whose record names the
 /// Jarvis seat, its home the record's working directory.
 #[allow(dead_code, reason = "read by the controllers' turn ends")]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Jarvis {
     pub home: PathBuf,
     pub account_home: String,
@@ -129,21 +152,31 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     let herdr_address = match caller {
         Ok(Some(CallerHost::Tmux { server, pane })) => {
             turn.role = Rc::new(Role {
-                key: Some(Key {
+                identity: Some(Identity::Tmux(TmuxKey {
                     socket: server.socket,
                     server: server.pid,
                     start: server.start,
                     pane,
-                }),
+                })),
                 ..Role::default()
             });
             return Ok(());
         }
-        Ok(Some(CallerHost::ManagedHerdr { row_address, .. })) => {
-            turn.role = Rc::new(Role {
-                managed_herdr: Some(row_address),
-                ..Role::default()
-            });
+        Ok(Some(CallerHost::ManagedHerdr {
+            row_address,
+            terminal,
+        })) => {
+            let role = match terminal {
+                Some(address) if !matches!(turn.arm, Some(Arm::Row { .. })) => Role {
+                    herdr_address: Some(address),
+                    ..Role::default()
+                },
+                _ => Role {
+                    managed_herdr: Some(row_address),
+                    ..Role::default()
+                },
+            };
+            turn.role = Rc::new(role);
             return Ok(());
         }
         Ok(Some(CallerHost::Herdr {
@@ -152,8 +185,12 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
         })) if turn.caller != Caller::Subagent => Some((address, tmux_unreadable)),
         Ok(Some(CallerHost::Herdr { .. }) | None) => None,
         Err(cause) => {
+            let cause = cause.to_string();
             turn.role = Rc::new(Role {
-                unkeyed: Some(cause.to_string()),
+                binding: selector_failure(turn, "terminal", |turn| {
+                    exclude_controller(turn, vars, lane, payload, "terminal", &cause)
+                }),
+                unkeyed: Some(cause),
                 ..Role::default()
             });
             return Ok(());
@@ -169,38 +206,52 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     } else {
         vars.tmux_pane.as_deref()
     };
+    let mut role = Role::default();
     let key = match tmux_pane {
-        Some(pane) => key_on(vars, pane),
+        Some(pane) => match key_on(vars, pane) {
+            Ok(key) => key,
+            Err(cause) => {
+                role.unkeyed = Some(format!("pane=unkeyed tmux_pane={pane}"));
+                role.binding = selector_failure(turn, "tmux", |turn| {
+                    exclude_controller(turn, vars, lane, payload, "tmux", &cause)
+                });
+                None
+            }
+        },
         None if herdr_address.is_none()
             && vars.tmux_socket.is_some()
             && recovers
             && turn.caller != Caller::Subagent =>
         {
             match recovered(turn, vars, lane, payload) {
-                Ok(key) => Some(key),
-                Err(cause) => return unjudged(turn, vars, lane, payload, &cause),
+                Ok(Some(key)) => Some(key),
+                Ok(None) if turn.arm == Some(Arm::Halt) => None,
+                Err(cause) => {
+                    role.binding = selector_failure(turn, "tmux", |_| Err(cause.clone()));
+                    role.unkeyed = Some(cause);
+                    None
+                }
+                Ok(None) => {
+                    return unjudged(
+                        turn,
+                        vars,
+                        lane,
+                        payload,
+                        "no controller record binds this native session to a live pane",
+                    );
+                }
             }
         }
         None => None,
     };
-    // A named pane on a socket that is set keys nothing only where its
-    // server did not answer.
-    let unkeyed = match (&key, tmux_pane, &vars.tmux_socket) {
-        (None, Some(pane), Some(_)) => Some(format!("pane=unkeyed tmux_pane={pane}")),
-        _ => None,
-    };
-    let mut role = Role {
-        key,
-        unkeyed,
-        ..Role::default()
-    };
+    role.identity = key.map(Identity::Tmux);
     if let Some((address, tmux_unreadable)) = herdr_address {
         role.unkeyed = tmux_unreadable.map(|error| error.to_string());
         if matches!(turn.arm, Some(Arm::Row { .. })) {
             let answer = marks::marks_settings(turn, &lane.root, vars.private_env)
                 .and_then(|settings| prove_herdr(turn, &settings, address, None));
             match answer {
-                Ok(binding) => role.herdr = Some(binding),
+                Ok(binding) => role.identity = Some(Identity::Herdr(binding)),
                 Err(cause) => {
                     role.unkeyed.get_or_insert(cause);
                 }
@@ -213,39 +264,104 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     Ok(())
 }
 
+/// Only a successful read excluding the caller clears a selector failure.
+/// Explicit rows report the failure as an advisory through `unkeyed`.
+fn selector_failure(
+    turn: &mut Turn,
+    source: &'static str,
+    exclusion: impl FnOnce(&mut Turn) -> Result<(), String>,
+) -> Binding {
+    if turn.caller == Caller::Subagent || matches!(turn.arm, Some(Arm::Row { .. })) {
+        return Binding::None;
+    }
+    match exclusion(turn) {
+        Ok(()) => Binding::None,
+        Err(cause) => unreadable(source, cause),
+    }
+}
+
+/// A valid fleet read can rule out a controller after a terminal selector
+/// fails. The read alone cannot prove a live binding.
+fn exclude_controller(
+    turn: &mut Turn,
+    vars: &Vars,
+    lane: &Lane,
+    payload: &Payload,
+    source: &'static str,
+    cause: &str,
+) -> Result<(), String> {
+    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
+    let fleet = record::fleet_path(&settings.state_dir);
+    let Some(doc) = store::read_if_standing(&fleet).map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let controller = record::field::<serde_json::Map<String, Value>>(
+        &fleet,
+        &doc,
+        agent_runtime::controller::MEMBER,
+    )
+    .map_err(|error| error.to_string())?;
+    let Some(controller) = controller else {
+        return Ok(());
+    };
+    let member = Value::Object(controller);
+    let candidate = if member["herdr"].is_object() {
+        source == "terminal"
+    } else {
+        (member["server"].is_string() || member["server"].is_number())
+            && member["pane"]
+                .as_str()
+                .is_some_and(|pane| vars.tmux_pane.as_deref().is_none_or(|named| pane == named))
+            && member["server_socket"]
+                .as_str()
+                .is_none_or(|socket| vars.tmux_socket.as_deref() == Some(Path::new(socket)))
+    };
+    if candidate
+        && member["off"].is_null()
+        && heal::native_match(
+            &member,
+            marks::harness_word(turn.harness),
+            &caller_home(turn.harness, vars),
+            &payload.session,
+        )
+    {
+        return Err(cause.to_owned());
+    }
+    Ok(())
+}
+
 /// The pane a session that lost `TMUX_PANE` sits on, on the server
 /// `$TMUX`'s socket answers: the fleet record's controller pane where the
 /// record names this native session and, read again with that pane as the
 /// caller's, binds it there. `Err` with why none was recovered.
-fn recovered(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Result<Key, String> {
-    let cause = "no controller record binds this native session to a live pane";
-    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)
-        .map_err(|e| format!("{cause}; the settings could not be loaded: {e}"))?;
-    controller_pane(turn, vars, &settings, payload).ok_or_else(|| cause.to_owned())
+fn recovered(
+    turn: &mut Turn,
+    vars: &Vars,
+    lane: &Lane,
+    payload: &Payload,
+) -> Result<Option<TmuxKey>, String> {
+    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
+    controller_pane(turn, vars, &settings, payload)
 }
 
-/// The fleet record's controller pane for this native session: one status
-/// read with no caller names the session's pane, and a second, with that
-/// pane on the caller's own server as the caller, holds it only where the
-/// record binds it there, on its server's start or on none, and its native
-/// identity admits this session.
+/// Check the recorded native session and terminal type before probing
+/// liveness. Then verify that the recovered pane belongs to the caller's
+/// tmux server and the controller binding admits this session.
 fn controller_pane(
     turn: &Turn,
     vars: &Vars,
     settings: &Settings,
     payload: &Payload,
-) -> Option<Key> {
+) -> Result<Option<TmuxKey>, String> {
     let fleet = record::fleet_path(&settings.state_dir);
-    let named = status::status(&fleet, &settings.engine, None)
-        .ok()?
-        .recorded?;
-    if named["session_id"].as_str() != Some(payload.session.as_str()) {
-        return None;
-    }
-    let key = key_on(
-        vars,
-        named["pane"].as_str().filter(|pane| !pane.is_empty())?,
-    )?;
+    let Some(pane) =
+        status::tmux_pane(&fleet, &payload.session).map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let Some(key) = key_on(vars, &pane)? else {
+        return Ok(None);
+    };
     let server = key.server.to_string();
     let home = caller_home(turn.harness, vars);
     let caller = CallerKey {
@@ -256,14 +372,17 @@ fn controller_pane(
         home: &home,
         session: &payload.session,
     };
-    let answer = status::status(&fleet, &settings.engine, Some(&caller))
-        .ok()?
-        .caller?;
+    let Some(answer) = status::tmux_status(&fleet, &settings.engine, &caller)
+        .map_err(|e| e.to_string())?
+        .and_then(|read| read.caller)
+    else {
+        return Ok(None);
+    };
     let held = matches!(
         answer.binding,
         status::Binding::Bound | status::Binding::Unstarted
     );
-    (held && answer.native_match).then_some(key)
+    Ok((held && answer.native_match).then_some(key))
 }
 
 /// The answer for a session in tmux that names no pane and recovered none:
@@ -324,25 +443,27 @@ fn told_once(told: &Path) -> std::io::Result<()> {
 /// record from a predecessor's at another pane; `None` outside tmux or where
 /// the server does not answer.
 pub(super) fn pane_key(vars: &Vars) -> Option<String> {
-    let key = key_on(vars, vars.tmux_pane.as_deref()?)?;
-    Some(super::controller::caller_key(&key))
+    let key = key_on(vars, vars.tmux_pane.as_deref()?).ok()??;
+    Some(key.record_key())
 }
 
-/// The key of `pane` on the server `$TMUX`'s socket names; `None` outside
-/// tmux or where that server does not answer, which keys no record.
+/// The key of `pane` on the server `$TMUX`'s socket names. With a socket
+/// selector present, return the server read's error to the caller.
 #[allow(
     clippy::disallowed_methods,
     reason = "the turn end's one read of the caller's own server: the pid and start its pane is keyed on, never an effect on it"
 )]
-fn key_on(vars: &Vars, pane: &str) -> Option<Key> {
-    let socket = vars.tmux_socket.as_ref()?;
-    let server = host::server(socket).ok()?;
-    Some(Key {
+fn key_on(vars: &Vars, pane: &str) -> Result<Option<TmuxKey>, String> {
+    let Some(socket) = &vars.tmux_socket else {
+        return Ok(None);
+    };
+    let server = host::server(socket).map_err(|e| e.to_string())?;
+    Ok(Some(TmuxKey {
         socket: server.socket,
         server: server.pid,
         start: server.start,
         pane: pane.to_owned(),
-    })
+    }))
 }
 
 /// The role, read once for every place after the row arm, for the lead of
@@ -357,46 +478,52 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
     if lane.item.is_some() || turn.caller == Caller::Subagent {
         return;
     }
-    if let Some(address) = turn.role.herdr_address.clone() {
-        // A halt cannot read the overseer mailbox or write a session row.
-        if !matches!(turn.arm, Some(Arm::Halt))
-            && let Err(cause) = read_herdr(turn, vars, lane, payload, address)
-        {
-            let cause = turn.role.unkeyed.clone().unwrap_or(cause);
-            turn.note(&Said::ControllerUnjudged("herdr"), &cause);
+    let mut role = Rc::unwrap_or_clone(std::mem::take(&mut turn.role));
+    if role.herdr_address.is_some() || role.managed_herdr.is_some() {
+        match read_herdr(turn, vars, lane, payload, &mut role) {
+            Ok(()) => {}
+            Err(binding) => role.binding = binding,
         }
-        return;
+    } else if let Some(Identity::Tmux(key)) = &role.identity {
+        role.binding = match marks::marks_settings(turn, &lane.root, vars.private_env) {
+            Ok(settings) => controller(turn, vars, &settings, payload, key),
+            Err(cause) => unreadable("settings", cause),
+        };
     }
-    let Some(key) = turn.role.key.clone() else {
-        return;
-    };
-    let binding = match marks::marks_settings(turn, &lane.root, vars.private_env) {
-        Ok(settings) => controller(turn, vars, &settings, payload, &key),
-        Err(cause) => Binding::Unreadable {
-            source: "settings",
-            cause,
-        },
-    };
-    if let Binding::Unreadable { source, cause } = &binding {
+    if let Binding::Unreadable { source, cause } = &role.binding
+        && !matches!(
+            turn.arm,
+            Some(Arm::Usage | Arm::Compact | Arm::Halt | Arm::Deliver)
+        )
+    {
         turn.note(&Said::ControllerUnjudged(source), cause);
     }
-    let kind = match (&binding, &lane.common) {
-        (Binding::Bound(bound), _) if jarvis_seat(turn, payload, bound) => Kind::Jarvis(Jarvis {
-            home: PathBuf::from(bound.recorded["cwd"].as_str().unwrap_or_default()),
-            account_home: bound.home.clone(),
-        }),
-        (Binding::Bound(_), Some(_)) => Kind::Overseer,
+    role.kind = match (&role.identity, &role.binding, &lane.common) {
+        (Some(Identity::Tmux(_)), Binding::Bound(bound), _)
+            if jarvis_seat(turn, payload, bound) =>
+        {
+            Kind::Jarvis(Jarvis {
+                home: PathBuf::from(bound.recorded["cwd"].as_str().unwrap_or_default()),
+                account_home: bound.home.clone(),
+            })
+        }
+        (Some(Identity::Tmux(_)), Binding::Bound(_), Some(_)) => Kind::Overseer,
+        (Some(Identity::Herdr(_)), Binding::Bound(bound), Some(_))
+            if turn.harness == Harness::Copilot
+                && bound.recorded["seat"].as_str() != Some(JARVIS_SEAT) =>
+        {
+            Kind::Overseer
+        }
         _ => Kind::None,
     };
-    turn.role = Rc::new(Role {
-        key: Some(key),
-        unkeyed: turn.role.unkeyed.clone(),
-        kind,
-        binding,
-        herdr: None,
-        managed_herdr: None,
-        herdr_address: None,
-    });
+    turn.role = Rc::new(role);
+}
+
+fn unreadable(source: &'static str, cause: impl Into<String>) -> Binding {
+    Binding::Unreadable {
+        source,
+        cause: cause.into(),
+    }
 }
 
 fn prove_herdr(
@@ -406,7 +533,12 @@ fn prove_herdr(
     expected: Option<&host::HerdrController>,
 ) -> Result<host::HerdrController, String> {
     let harness = agent_runtime::Harness::parse(marks::harness_word(turn.harness));
-    effects::herdr_caller(&settings.engine, harness, address, expected)
+    let read = if turn.arm == Some(Arm::Deliver) {
+        effects::herdr_tool_caller
+    } else {
+        effects::herdr_caller
+    };
+    read(&settings.engine, harness, address, expected)
         .map(|(_, binding)| binding)
         .map_err(|error| error.to_string())
 }
@@ -416,57 +548,67 @@ fn read_herdr(
     vars: &Vars,
     lane: &Lane,
     payload: &Payload,
-    address: host::HerdrAddress,
-) -> Result<(), String> {
-    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
+    role: &mut Role,
+) -> Result<(), Binding> {
+    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)
+        .map_err(|cause| unreadable("settings", cause))?;
     let fleet = record::fleet_path(&settings.state_dir);
-    let recorded = status::herdr_record(&fleet).map_err(|error| error.to_string())?;
+    let recorded =
+        status::herdr_record(&fleet).map_err(|error| unreadable("status", error.to_string()))?;
     let harness = marks::harness_word(turn.harness);
     let home = caller_home(turn.harness, vars);
+    let address = role.herdr_address.clone();
     let bound = recorded.filter(|(member, binding)| {
-        binding.terminal.address == address
-            && heal::native_match(member, harness, &home, &payload.session)
+        let candidate = match &address {
+            Some(address) => binding.terminal.address == *address,
+            None => role
+                .managed_herdr
+                .as_deref()
+                .and_then(|word| word.split_once('/'))
+                .is_some_and(|(core, local)| {
+                    binding.terminal.core.id() == core && binding.terminal.address.as_str() == local
+                }),
+        };
+        candidate && heal::native_match(member, harness, &home, &payload.session)
     });
     let Some((mut member, expected)) = bound else {
-        if matches!(turn.arm, Some(Arm::Stop)) {
-            let binding = prove_herdr(turn, &settings, address, None)?;
-            turn.role = Rc::new(Role {
-                herdr: Some(binding),
-                ..Role::default()
-            });
+        if let Some(address) = address
+            && matches!(turn.arm, Some(Arm::Stop))
+        {
+            match prove_herdr(turn, &settings, address, None) {
+                Ok(binding) => role.identity = Some(Identity::Herdr(binding)),
+                Err(cause) => role.unkeyed = Some(cause),
+            }
         }
         return Ok(());
     };
+    let address = address.ok_or_else(|| unreadable("herdr", "no live Herdr terminal selector"))?;
     let needs_heal = member["session_id"].as_str().is_none_or(str::is_empty)
         || member["home"].as_str().is_none_or(str::is_empty) && !home.is_empty();
-    let binding = prove_herdr(turn, &settings, address, Some(&expected))?;
-    if needs_heal {
+    let binding = prove_herdr(turn, &settings, address, Some(&expected))
+        .map_err(|cause| unreadable("herdr", cause))?;
+    if needs_heal && turn.arm != Some(Arm::Halt) {
         let write = Write::HealHerdr(HerdrHeal {
             terminal: binding.clone(),
             harness: harness.to_owned(),
             home: home.clone(),
             session: payload.session.clone(),
         });
-        let env = Env::system().map_err(|error| error.to_string())?;
+        let env = Env::system().map_err(|error| unreadable("heal", error.to_string()))?;
         let healed = store::run_write(&fleet, Locking::FLOCK, &settings.store, &env, &write)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| unreadable("heal", error.to_string()))?;
         member = healed["controller"].clone();
     }
     let home = member["home"]
         .as_str()
         .filter(|word| !word.is_empty())
         .map_or(home, str::to_owned);
-    turn.role = Rc::new(Role {
-        // Herdr uses the binding's mailbox and wake duties while succession
-        // and model-switch handling still require a tmux role.
-        binding: Binding::Bound(Controller {
-            fleet,
-            recorded: member,
-            home,
-        }),
-        herdr: Some(binding),
-        ..Role::default()
+    role.binding = Binding::Bound(Controller {
+        fleet,
+        recorded: member,
+        home,
     });
+    role.identity = Some(Identity::Herdr(binding));
     Ok(())
 }
 
@@ -494,7 +636,7 @@ fn controller(
     vars: &Vars,
     settings: &Settings,
     payload: &Payload,
-    key: &Key,
+    key: &TmuxKey,
 ) -> Binding {
     let fleet = record::fleet_path(&settings.state_dir);
     let harness = marks::harness_word(turn.harness);
@@ -508,9 +650,9 @@ fn controller(
         home: &home,
         session: &payload.session,
     };
-    let read = match status::status(&fleet, &settings.engine, Some(&caller)) {
-        Ok(read) => read,
-        Err(agent_runtime::error::Error::RecordMissing { .. }) => return Binding::None,
+    let read = match status::tmux_status(&fleet, &settings.engine, &caller) {
+        Ok(Some(read)) => read,
+        Ok(None) => return Binding::None,
         Err(cause) => {
             return Binding::Unreadable {
                 source: "status",
@@ -568,7 +710,7 @@ fn controller(
         || (word("harness").is_empty() && !harness.is_empty())
         || word("session_id").is_empty()
         || (recorded_home.is_empty() && transcript_home(turn.harness));
-    if !lacks {
+    if !lacks || turn.arm == Some(Arm::Halt) {
         return Binding::Bound(controller(recorded));
     }
     let heal = Heal {
@@ -590,9 +732,11 @@ fn controller(
     });
     match written {
         Ok(healed) => Binding::Bound(controller(healed["controller"].clone())),
+        Err(e) if matches!(turn.arm, Some(Arm::Usage | Arm::Compact)) => {
+            unreadable("heal", e.to_string())
+        }
         Err(e) => {
-            let caller_key = format!("{} {}", key.server, key.pane);
-            turn.note(&Said::RecordUnhealed(caller_key), &e.to_string());
+            turn.note(&Said::RecordUnhealed(key.record_key()), &e.to_string());
             Binding::None
         }
     }

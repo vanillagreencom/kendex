@@ -2294,9 +2294,29 @@ pub fn herdr_caller(
     address: host::HerdrAddress,
     expected: Option<&host::HerdrController>,
 ) -> Result<(Harness, host::HerdrController)> {
+    prove_herdr_caller(settings, known, address, expected, host::HERDR_READ_TIMEOUT)
+}
+
+/// A PostToolUse hook has a short response window even when the core is stalled.
+pub fn herdr_tool_caller(
+    settings: &EngineSettings,
+    known: Option<Harness>,
+    address: host::HerdrAddress,
+    expected: Option<&host::HerdrController>,
+) -> Result<(Harness, host::HerdrController)> {
+    prove_herdr_caller(settings, known, address, expected, Duration::from_secs(1))
+}
+
+fn prove_herdr_caller(
+    settings: &EngineSettings,
+    known: Option<Harness>,
+    address: host::HerdrAddress,
+    expected: Option<&host::HerdrController>,
+    timeout: Duration,
+) -> Result<(Harness, host::HerdrController)> {
     let pane = address.clone();
     let mut harness = known;
-    let binding = host::HerdrTerminal::caller_candidate(address, expected, |root| {
+    let binding = host::HerdrTerminal::caller_candidate(address, expected, timeout, |root| {
         let (selected, identity) = match known {
             Some(harness) => (
                 harness,

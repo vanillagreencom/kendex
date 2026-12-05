@@ -227,6 +227,7 @@ struct Turn {
         reason = "read by the controllers' turn ends, the rows' writer and Copilot usage"
     )]
     role: Rc<role::Role>,
+    settings: Option<Box<marks::SettingsSnapshot>>,
     /// What the controller's tool call or Copilot start hands the model
     /// ahead of the call's own answer.
     notice: Option<Box<controller::Notice>>,
@@ -263,6 +264,7 @@ impl Turn {
             hook_dir,
             deadline: Deadline::start(&SystemClock),
             role: Rc::new(role::Role::default()),
+            settings: None,
             notice: None,
             wake: None,
             skipped: Vec::new(),
@@ -544,7 +546,9 @@ fn judged(
             turn.caller = Caller::Subagent;
         }
     }
-    role::session_pane(turn, vars, lane, payload)?;
+    if *arm != Arm::Halt || marks::checks_attached_launch(turn, lane, vars, payload) {
+        role::session_pane(turn, vars, lane, payload)?;
+    }
     if let Arm::Row { .. } = arm {
         if lane.item.is_none() {
             rows::session_row(turn, vars, lane, payload)?;

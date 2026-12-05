@@ -63,11 +63,11 @@ pub(super) enum Reading {
 pub(super) enum Seat {
     /// A launched lane's lead, recorded under its item's mailbox.
     Lane,
-    /// The fleet's controller, its records keyed `<server> <pane>`, its
-    /// transcript bound under its launch home `home`.
+    /// The fleet's controller. A tmux pane can be passed to the successor
+    /// command. Herdr uses a fleet handoff and manual restart.
     Overseer {
         key: String,
-        pane: String,
+        pane: Option<String>,
         home: String,
     },
     /// A managed Jarvis session: its own succession clears a reached mark,
@@ -231,6 +231,22 @@ fn attached_launch(harness: Harness, tool: &str) -> bool {
     }
 }
 
+pub(super) fn checks_attached_launch(
+    turn: &Turn,
+    lane: &Lane,
+    vars: &Vars,
+    payload: &Payload,
+) -> bool {
+    // Copilot's lead cache may be absent. For a Herdr overseer the fleet
+    // record and live foreground can still prove a launch caller.
+    (turn.caller == Caller::Lead
+        || turn.caller == Caller::Unknown
+            && turn.harness == Harness::Copilot
+            && lane.item.is_none()
+            && (vars.herdr_terminal || vars.managed_herdr.is_some()))
+        && attached_launch(turn.harness, &payload.tool)
+}
+
 /// An attached launch by a launched lane's lead or the bound overseer:
 /// refused at the context mark, and at the mark less the reserve while an
 /// attached agent may still be out. Only a launch tool pays for this read;
@@ -241,7 +257,7 @@ pub(super) fn attached_launch_check(
     vars: &Vars,
     payload: &Payload,
 ) -> Flow {
-    if turn.caller != Caller::Lead || !attached_launch(turn.harness, &payload.tool) {
+    if !checks_attached_launch(turn, lane, vars, payload) {
         return Ok(());
     }
     let judge = match mark_gate(turn, lane, vars, payload)? {
@@ -365,18 +381,6 @@ fn mark_gate<'a>(
     payload: &'a Payload,
 ) -> Flow<Gate<'a>> {
     let halt = turn.arm == Some(Arm::Halt);
-    let (item, seat) = match lane.item.as_deref() {
-        Some(item) => {
-            if !lane.launched(turn)? {
-                return Ok(Gate::NoMark);
-            }
-            (item, Seat::Lane)
-        }
-        None => match controller::launch_seat(turn) {
-            Some(seat) => (OVERSEER_ITEM, seat),
-            None => return Ok(Gate::NoMark),
-        },
-    };
     let unanswered = |turn: &mut Turn, value: &str, cause: &str| {
         if halt {
             let instruction = format!("{DETACHED_ROUTE}\n{AGENT_INSTRUCTION}");
@@ -388,6 +392,22 @@ fn mark_gate<'a>(
         }
         turn.note(&Said::HandoffUnanswered, cause);
         turn.pass()
+    };
+    let (item, seat) = match lane.item.as_deref() {
+        Some(item) => {
+            if !lane.launched(turn)? {
+                return Ok(Gate::NoMark);
+            }
+            (item, Seat::Lane)
+        }
+        None => match controller::launch_seat(turn) {
+            Ok(Some(seat)) => (OVERSEER_ITEM, seat),
+            Ok(None) => return Ok(Gate::NoMark),
+            Err((source, cause)) => {
+                let cause = format!("{source}: {cause}");
+                return Err(unanswered(turn, "controller-binding", &cause));
+            }
+        },
     };
     let settings = match marks_settings(turn, &lane.root, vars.private_env) {
         Ok(settings) => settings,
@@ -430,20 +450,43 @@ fn mark_gate<'a>(
 /// verb takes, with the caller's environment and the command line's word on
 /// the private env file; the load's notices are kept for the end of the
 /// turn's answer.
+pub(super) struct SettingsSnapshot {
+    root: PathBuf,
+    private_env: bool,
+    read: Result<Settings, String>,
+}
+
 pub(super) fn marks_settings(
     turn: &mut Turn,
     root: &Path,
     private_env: bool,
 ) -> Result<Settings, String> {
+    if let Some(snapshot) = &turn.settings
+        && snapshot.root == root
+        && snapshot.private_env == private_env
+    {
+        return snapshot.read.clone();
+    }
+    let read = read_settings(root, private_env);
+    if let Ok(settings) = &read {
+        turn.keep_skipped(settings);
+    }
+    turn.settings = Some(Box::new(SettingsSnapshot {
+        root: root.to_owned(),
+        private_env,
+        read: read.clone(),
+    }));
+    read
+}
+
+fn read_settings(root: &Path, private_env: bool) -> Result<Settings, String> {
     let roots = agent_runtime::settings::roots(root).map_err(|e| e.to_string())?;
     let environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let flags = Flags {
         state_dir: None,
         private_env,
     };
-    let settings = settings::load(&roots, &environment, &flags).map_err(|e| e.to_string())?;
-    turn.keep_skipped(&settings);
-    Ok(settings)
+    settings::load(&roots, &environment, &flags).map_err(|e| e.to_string())
 }
 
 /// The wall time a reading is recorded at, which the watch's stale rule
@@ -958,9 +1001,9 @@ impl<'a> Judge<'a> {
     fn copilot_reading(&self, turn: &mut Turn, mailbox: &Path) -> Flow<Reading> {
         let session = self.payload.session.as_str();
         // An unbound Jarvis session's compaction is flagged nowhere.
-        let flagged = self
-            .own_box(mailbox)
-            .map_or(Ok(false), |mailbox| compaction_flagged(mailbox, session));
+        let flagged = self.own_box(mailbox).map_or(Ok(false), |mailbox| {
+            compaction_flagged(mailbox, session, self.herdr_key())
+        });
         match flagged {
             Ok(true) => {
                 self.compacted.set(true);
@@ -969,7 +1012,20 @@ impl<'a> Judge<'a> {
             Ok(false) => {}
             Err((path, cause)) => return Err(self.refuse_record(turn, path, &cause)),
         }
-        let extension = if self.reading_pending(turn) {
+        let pending = Leads::under(&self.vars.home).pending(session);
+        if turn.arm == Some(Arm::Deliver)
+            && pending
+                .as_ref()
+                .is_some_and(|marker| std::fs::metadata(marker).is_ok())
+        {
+            // An in-flight write may replace the sample after this tool hook returns.
+            return Ok(Reading::None(None));
+        }
+        let extension = if turn.arm != Some(Arm::Deliver)
+            && let Some(marker) = pending
+            && pending_outlasts_wait(&marker, &turn.deadline)
+        {
+            turn.note(&Said::ReadingPending(marker), "");
             Some(Reading::None(None))
         } else {
             self.extension_reading(turn, mailbox)?
@@ -1033,17 +1089,15 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// Whether a reading of this session is still on its way to the
-    /// record: the extension's pending marker stands past the wait, said so.
-    fn reading_pending(&self, turn: &mut Turn) -> bool {
-        let Some(marker) = Leads::under(&self.vars.home).pending(&self.payload.session) else {
-            return false;
-        };
-        if !pending_outlasts_wait(&marker, &turn.deadline) {
-            return false;
+    /// A Herdr terminal address can be reused, so both mailbox records must
+    /// also name the proven terminal and program identities.
+    fn herdr_key(&self) -> Option<&str> {
+        match &self.seat {
+            Seat::Overseer {
+                key, pane: None, ..
+            } => Some(key),
+            _ => None,
         }
-        turn.note(&Said::ReadingPending(marker), "");
-        true
     }
 
     /// The extension's reading of this session from the mailbox's record,
@@ -1080,7 +1134,10 @@ impl<'a> Judge<'a> {
             let cause = "it is neither a reading nor a gap record";
             return Err(self.refuse_record(turn, path, cause));
         };
-        let own = record.session_id.as_deref().unwrap_or_default() == self.payload.session;
+        let own = record.session_id.as_deref().unwrap_or_default() == self.payload.session
+            && self
+                .herdr_key()
+                .is_none_or(|key| record.pane_key.as_deref() == Some(key));
         if !own || record.capacity_source.as_deref() != Some(context::COPILOT_EXTENSION_SOURCE) {
             return Ok(None);
         }
@@ -1152,7 +1209,7 @@ impl<'a> Judge<'a> {
             "source": self.source(turn),
         });
         if let Seat::Overseer { key, pane, .. } = &self.seat {
-            return Ok(self.succession(&agent, &context, key, pane, mark));
+            return Ok(self.succession(&agent, &context, key, pane.as_deref(), mark));
         }
         let state_args = match crate::state::dir_of(&self.file) {
             Some(dir) => {
@@ -1207,7 +1264,7 @@ impl<'a> Judge<'a> {
         agent: &str,
         context: &Value,
         key: &str,
-        pane: &str,
+        pane: Option<&str>,
         mark: Option<&str>,
     ) -> String {
         let record = json!({
@@ -1220,6 +1277,11 @@ impl<'a> Judge<'a> {
         });
         let word = format!("'{}'", record.to_string().replace('\'', r"'\''"));
         let runtime = shell_quoted(&scripts_dir(&self.settings.roots.project).join("orch-runtime"));
+        let Some(pane) = pane else {
+            return format!(
+                "{agent}\nReach a safe point, with no merged event part-handled and no lane waiting on an answer only the root can give. Write the overseer handoff file and record it for this session:\n  {runtime} op --fleet --request-json {word}\nTell the user to start a fresh overseer session by hand, then end this session."
+            );
+        };
         let root = shell_quoted(&self.lane.root);
         let predecessor = shell_quoted(Path::new(pane));
         let headroom = mark == Some("headroom");
@@ -1257,20 +1319,28 @@ const PENDING_POLL: Duration = Duration::from_millis(200);
 /// Whether `mailbox`'s compaction flag names `session` (an empty session
 /// matching a flag naming none). `Err` with the flag and the cause where
 /// one stands and cannot be read as a flag.
-fn compaction_flagged(mailbox: &Path, session: &str) -> Result<bool, (PathBuf, String)> {
+fn compaction_flagged(
+    mailbox: &Path,
+    session: &str,
+    key: Option<&str>,
+) -> Result<bool, (PathBuf, String)> {
     let path = mailbox.join(super::copilot::COMPACTION_FLAG);
-    if std::fs::symlink_metadata(&path).is_err() {
-        return Ok(false);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err((path, error.to_string())),
     }
     let flag = std::fs::read_to_string(&path)
         .map_err(|e| e.to_string())
         .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()));
     match flag {
-        Ok(Value::Object(flag)) => Ok(match flag.get("session_id") {
-            None | Some(Value::Null | Value::Bool(false)) => session.is_empty(),
-            Some(Value::String(named)) => named == session,
-            Some(_) => false,
-        }),
+        Ok(Value::Object(flag)) => Ok(key
+            .is_none_or(|key| flag.get("pane_key").and_then(Value::as_str) == Some(key))
+            && match flag.get("session_id") {
+                None | Some(Value::Null | Value::Bool(false)) => session.is_empty(),
+                Some(Value::String(named)) => named == session,
+                Some(_) => false,
+            }),
         Ok(_) => Err((path, "not a compaction flag".to_owned())),
         Err(cause) => Err((path, cause)),
     }

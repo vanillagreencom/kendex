@@ -67,21 +67,47 @@ pub struct Caller {
 
 impl Caller {
     pub fn of(record: &Record) -> Caller {
+        Self::from_launch(
+            &record.raw,
+            record.harness,
+            record.account.clone(),
+            record.identity.clone(),
+        )
+    }
+
+    /// The caller already proved that the adopted foreground serves its hook.
+    pub fn of_herdr(
+        raw: &serde_json::Map<String, Value>,
+        binding: &crate::host::HerdrController,
+    ) -> Caller {
+        Self::from_launch(
+            raw,
+            text(raw.get("harness")).as_deref().and_then(Harness::parse),
+            text(raw.get("account")),
+            Some(binding.foreground.clone()),
+        )
+    }
+
+    fn from_launch(
+        raw: &serde_json::Map<String, Value>,
+        harness: Option<Harness>,
+        account: Option<String>,
+        identity: Option<Identity>,
+    ) -> Caller {
         Caller {
-            harness: record.harness,
-            account: record.account.clone(),
-            home: text(record.raw.get("home")),
-            model: text(record.raw.get("model")),
-            effort: text(record.raw.get("effort")),
-            cwd: text(record.raw.get("cwd")),
-            permission: permission(record.raw.get("permission")),
-            extra_args: record
-                .raw
+            harness,
+            account,
+            home: text(raw.get("home")),
+            model: text(raw.get("model")),
+            effort: text(raw.get("effort")),
+            cwd: text(raw.get("cwd")),
+            permission: permission(raw.get("permission")),
+            extra_args: raw
                 .get("extra_args")
                 .and_then(|a| serde_json::from_value(a.clone()).ok())
                 .unwrap_or_default(),
-            handoff: text(record.raw.get("handoff")),
-            identity: record.identity.clone(),
+            handoff: text(raw.get("handoff")),
+            identity,
         }
     }
 

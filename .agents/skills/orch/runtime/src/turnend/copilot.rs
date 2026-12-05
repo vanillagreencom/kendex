@@ -14,7 +14,7 @@ use super::answer::{Harness, Said};
 use super::identity::Lane;
 use super::payload::{Caller, Payload};
 use super::role::{self, Binding, Kind};
-use super::{Flow, Turn, Vars, controller, marks};
+use super::{Flow, Turn, Vars, marks};
 use crate::marker::CONTEXT_RECORD;
 use crate::watch::context::ContextRecord;
 use crate::watch::mail::overseer_dir;
@@ -136,8 +136,7 @@ enum Kept {
 /// with no lane item, the box follows the binding, the overseer mailbox
 /// under the caller's key where the fleet record binds the overseer or a
 /// managed Jarvis session.
-/// `None` for any other session, which passes silently, and where the
-/// settings naming the overseer mailbox do not load.
+/// An unreadable binding refuses the write with its cause.
 fn gated_box(turn: &mut Turn, vars: &Vars, lane: &Lane) -> Flow<Option<Kept>> {
     if let Some(item) = &lane.item {
         if !lane.launched(turn)? {
@@ -148,23 +147,20 @@ fn gated_box(turn: &mut Turn, vars: &Vars, lane: &Lane) -> Flow<Option<Kept>> {
         return Ok(Some(Kept::Mailbox { dir, key }));
     }
     let role = Rc::clone(&turn.role);
-    let Some(key) = &role.key else {
-        return Ok(None);
-    };
-    match (&role.kind, &role.binding) {
-        (Kind::Overseer | Kind::Jarvis(_), Binding::Bound(_)) => {
-            let Ok(settings) = marks::marks_settings(turn, &lane.root, vars.private_env) else {
-                return Ok(None);
-            };
+    match (&role.identity, &role.kind, &role.binding) {
+        (_, _, Binding::Unreadable { source, cause }) => {
+            Err(turn.refuse(Said::ControllerWriteUnjudged(source), cause))
+        }
+        (Some(identity), Kind::Overseer | Kind::Jarvis(_), Binding::Bound(_)) => {
+            let settings = marks::marks_settings(turn, &lane.root, vars.private_env)
+                .map_err(|cause| turn.refuse(Said::ControllerWriteUnjudged("settings"), &cause))?;
             let dir = overseer_dir(&settings.roots.common);
-            let key = Some(controller::caller_key(key));
+            let key = Some(identity.record_key());
             Ok(Some(Kept::Mailbox { dir, key }))
         }
-        (Kind::None, _)
-        | (
-            Kind::Overseer | Kind::Jarvis(_),
-            Binding::None | Binding::Lost(_) | Binding::Unreadable { .. },
-        ) => Ok(None),
+        (_, _, Binding::None | Binding::Lost(_))
+        | (_, Kind::None, Binding::Bound(_))
+        | (None, Kind::Overseer | Kind::Jarvis(_), Binding::Bound(_)) => Ok(None),
     }
 }
 

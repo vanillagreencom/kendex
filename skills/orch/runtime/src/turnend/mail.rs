@@ -19,7 +19,6 @@ use super::payload::{Caller, Payload};
 use super::role::Binding;
 use super::{Answer, Arm, Flow, Turn, Vars};
 use crate::mailbox::{Mailbox, Noticed, Refusal, standing_halt};
-use crate::settings::{self, Flags};
 use crate::state::{self, ItemState};
 use crate::validate::files;
 use crate::watch::claim;
@@ -607,15 +606,8 @@ fn whole_number(text: &str) -> bool {
 /// The mailbox reader the settings name (`LANE_MAIL_CLI`, else the mailbox
 /// package of the lane's own install), where it is an executable.
 fn mail_reader(turn: &mut Turn, lane: &Lane, vars: &Vars) -> Result<PathBuf, (Said, String)> {
-    let unsettled = |e: crate::Error| (Said::ReaderUnsettled, e.to_string());
-    let roots = agent_runtime::settings::roots(&lane.root).map_err(|e| unsettled(e.into()))?;
-    let environment: Vec<_> = std::env::vars_os().collect();
-    let flags = Flags {
-        state_dir: None,
-        private_env: vars.private_env,
-    };
-    let settings = settings::load(&roots, &environment, &flags).map_err(unsettled)?;
-    turn.keep_skipped(&settings);
+    let settings = super::marks::marks_settings(turn, &lane.root, vars.private_env)
+        .map_err(|cause| (Said::ReaderUnsettled, cause))?;
     let cli = settings.lane_mail_cli;
     let executable = std::fs::metadata(&cli)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
