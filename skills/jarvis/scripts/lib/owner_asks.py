@@ -1940,10 +1940,11 @@ class OwnerAsks:
                         old = [item for item in source["mailboxes"] if omitted(item)
                                and (item["destination"], item["root"]) not in seen
                                and (not item["own"] or latest.get("homeUnread"))]
-                        # Preserve other unread destinations' saved evidence so
-                        # their registry queries cannot consume the action budget.
+                        # A direct home reread bypasses its registry. Preserve
+                        # the saved evidence there and at other destinations.
                         destination = mailbox["destination"]
-                        if any(item is not mailbox and item["destination"] == destination for item in old):
+                        if not mailbox["own"] and any(
+                                item is not mailbox and item["destination"] == destination for item in old):
                             roots = self.sources.registration_coverage(destination)
                             if roots is not None:
                                 old = [item for item in old if item is mailbox or item["destination"] != destination
