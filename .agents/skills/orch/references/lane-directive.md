@@ -340,6 +340,13 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 - The relaunch and its recovery close compare the record's touched set, or the item's Location paths where the record holds none, with each current holder. Each holder's own append-only scope applies only to that holder's comparison. A grant owned solely by joined items leaves the holder's overlap in the check. The check can refuse `launch-overlap`, `holder-unreadable` or `touched-unreadable` before any close on a `restart-recovery`, `usage-limit`, `auth-wall`, `model-switch` or `provider-stop` reason. Under `ORCH_DELIVERY=push-base` a relaunch passes a local holder in its review.
 - A record that reads `done` takes the request as the item's next phase, judged as a first launch, its tier read from the new brief.
 
+### Recovery after a shared-path refusal
+
+Use the manual recovery steps when [the hunk judgement](../workflows/oversee.md#2-select-work) finds that the lane can share the refused paths. Keep the lane waiting when edits overlap or the evidence leaves sharing unresolved.
+
+1. Settle any open close through step 2 above. If the recovery close refused `launch-overlap` on recorded scope and the attempt still needs to close, use steps 1 and 2 above with `no_landing.reason` set to `keep-sandbox`. This reason keeps the work and lets the subsequent launch judge the added scope. Follow step 2's idle or gone proof, ask handling and confirmation rules.
+2. Once the close confirms, send step 3's `launch-lane` with the judged paths in `in_scope`. If the close already confirmed or the stopped lane can launch directly, send that request straight away.
+
 ### Watch recovery
 
 Under `ORCH_WALL_RELAUNCH=auto`, the fleet watch recovers a stopped worker by itself, through this section's close and launch. A standing halt at the lane's mailbox stops every relaunch. [oversee-events.md](oversee-events.md) names each line it prints.
