@@ -408,7 +408,8 @@ def home_root(path, *, require_known=False):
     command = ["git", "rev-parse", "--show-toplevel"]
     result = run(command, path, env={**os.environ, "LC_ALL": "C"} if require_known else None)
     if result.returncode == 0:
-        home = Path(result.stdout.strip()).resolve()
+        root = result.stdout
+        home = Path(root[:-1] if root.endswith("\n") else root).resolve()
         if require_known:
             _require_no_skipped_git_marker(path, home)
         return home
