@@ -28,7 +28,7 @@ use super::renewal;
 use super::usage::{
     self, CopilotLogin, Credential, FIVE_HOURS_S, ROUNDING_STEP, Rounding, same_reset,
 };
-use super::{AccountRow, LocalUsage, PLAN_ENDED, Reads, TAG, WINDOWS, grant};
+use super::{AccountRow, LocalUsage, MONTHLY, MonthlyRoom, PLAN_ENDED, Reads, TAG, WINDOWS, grant};
 use super::{Env, ReadTime, wall};
 use crate::settings::{AccountSettings, CopilotPool};
 
@@ -2168,13 +2168,28 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
     let Some(parsed) = AccountRow::parse(row, ctx.accounts) else {
         return;
     };
+    let monthly = MonthlyRoom::read(&parsed, ctx.now);
+    if let Some(paced) = monthly.and_then(|monthly| monthly.paced) {
+        row["paced_headroom_pct"] = super::figure(paced);
+    }
+    let wall = if monthly.is_some() && parsed.binding_bucket.as_deref() == Some(MONTHLY) {
+        super::plan_windows(&parsed, None, false)
+            .into_iter()
+            .filter(|window| window.bucket != MONTHLY)
+            .map(|window| window.pct)
+            .max_by(f64::total_cmp)
+    } else {
+        row["wall"].as_f64()
+    };
     let grant = grant(&parsed, ctx.accounts.cloud_credit_floor as f64, ctx.now);
+    let max = f64::from(ctx.accounts.max_pct);
     let reads = Reads::of(
         &parsed,
-        row["wall"].as_f64(),
-        f64::from(ctx.accounts.max_pct),
+        wall,
+        max,
         grant.as_ref(),
         ctx.accounts.codex_credit_floor as f64,
+        monthly.map(|monthly| monthly.verdict(max, None)),
     );
     row["verdict"] = json!(reads.verdict());
     match (reads, grant) {
@@ -3180,5 +3195,301 @@ mod tests {
         let row = emit_with(&counted(85), &counted(70));
         assert_eq!(row["usage_rate_state"], json!("measured"), "{row}");
         assert_eq!(row["usage_rate_pct_per_min"], json!(15), "{row}");
+    }
+
+    #[test]
+    fn the_walk_takes_a_paced_hosted_pool_only_after_other_entries_refuse() {
+        use crate::accounts::{self, batch, walk};
+
+        let accounts = Judged::of("accounts", Ok(super::super::tests::settings()));
+        let settings = accounts.get().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let copilot = root.join(".copilot");
+        std::fs::create_dir(&copilot).unwrap();
+        let copilot = copilot.to_str().unwrap();
+        let codex = root.join(".codex");
+        let codex = codex.to_str().unwrap();
+        let state = Judged::of("state", Ok(root.clone()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &state,
+            home: None,
+            copilot_home: None,
+            controller_preference: "",
+            account_tokens: &tokens,
+        };
+        let early = "2026-12-05T00:00:00Z";
+        let late = "2026-12-19T14:24:00Z";
+        let reset = "2027-01-01T00:00:00Z";
+        let weekly_wall = "\tweekly-pct=96";
+        for (case, stamp, monthly, extra, competing, verdict, paced, chosen) in [
+            (
+                "another entry has room",
+                early,
+                46,
+                "",
+                20,
+                "paced",
+                -33.096774,
+                Some(codex),
+            ),
+            (
+                "every other entry refuses",
+                early,
+                46,
+                "",
+                100,
+                "paced",
+                -33.096774,
+                Some(copilot),
+            ),
+            (
+                "40 percent of the month remains",
+                late,
+                46,
+                "",
+                20,
+                "room",
+                14.0,
+                Some(copilot),
+            ),
+            (
+                "headroom equals the start bound",
+                late,
+                55,
+                "",
+                20,
+                "paced",
+                5.0,
+                Some(codex),
+            ),
+            (
+                "the pool is empty",
+                early,
+                100,
+                "",
+                100,
+                "walled",
+                -87.096774,
+                None,
+            ),
+            (
+                "an independent plan window is walled",
+                early,
+                98,
+                weekly_wall,
+                100,
+                "walled",
+                -85.096774,
+                None,
+            ),
+        ] {
+            let now = clock::epoch_secs(stamp).unwrap();
+            let mut ctx = Ctx::new(&env, &settings, now).unwrap();
+            let raw = batch::host_rows(
+                &mut ctx,
+                &format!(
+                    "account={copilot}\tharness=copilot\tmonthly-pct={monthly}\tmonthly-resets={reset}{extra}\naccount={codex}\tharness=codex\tweekly-pct={competing}"
+                ),
+                "plan",
+            );
+            let roster = accounts::Roster {
+                rows: raw
+                    .iter()
+                    .map(|r| AccountRow::parse(r, &settings).unwrap())
+                    .collect(),
+                provider_failure: None,
+                notes: ctx.notes,
+            };
+            // An overseer opens here and cannot launch a hosted-only account.
+            let mut local = raw[0].clone();
+            local["measured_through"] = json!("local");
+            let local = [AccountRow::parse(&local, &settings).unwrap()];
+            let judge = |request: &PickRequest| {
+                pick(
+                    if request.opens_here {
+                        &local
+                    } else {
+                        &roster.rows
+                    },
+                    request,
+                    Naming::Judge,
+                    &FleetFacts::default(),
+                    &settings,
+                    &tokens,
+                    now,
+                )
+            };
+            let mut request = walk::WalkRequest {
+                scope: walk::Scope::Lane,
+                preference: Some("copilot::high,codex::high".to_owned()),
+                lane: None,
+                exclude: Vec::new(),
+                max_pct: None,
+                min_headroom_pct: None,
+                source: None,
+                caller: None,
+                keep_unmeasured: false,
+            };
+            let walk = |request: &walk::WalkRequest| {
+                walk::walk(
+                    &env,
+                    walk::Ground {
+                        host: &mut |_, _, _| {
+                            Ok(walk::Hosted::Judge {
+                                host: None,
+                                launch: None,
+                            })
+                        },
+                        pick: &mut |req, _| judge(req),
+                        controller_launch: None,
+                    },
+                    request,
+                    now,
+                )
+                .unwrap()
+                .reply()
+            };
+            let outcome = walk(&request);
+            assert_eq!(
+                outcome["chosen"]["account"].as_str(),
+                chosen,
+                "{case}: {outcome}"
+            );
+            if chosen == Some(copilot) {
+                assert_eq!(outcome["chosen"]["record"]["verdict"], verdict, "{case}");
+                assert_eq!(outcome["chosen"]["kept_unmeasured"], false, "{case}");
+            }
+            assert_eq!(raw[0]["verdict"], verdict, "{case}");
+            assert_eq!(raw[0]["headroom_pct"], 100 - monthly, "{case}");
+            let reported = raw[0]["paced_headroom_pct"].as_f64().unwrap();
+            assert!((reported - paced).abs() < 0.000_001, "{case}: {reported}");
+            assert!(
+                roster.lines("2026-12-05")[0].contains(&format!(
+                    "headroom_pct={} paced_headroom_pct={}",
+                    100 - monthly,
+                    raw[0]["paced_headroom_pct"]
+                )),
+                "{case}"
+            );
+            assert!(raw[1].get("paced_headroom_pct").is_none(), "{case}");
+
+            if verdict == "paced" {
+                let direct = judge(&PickRequest {
+                    lane: Some(copilot.to_owned()),
+                    projected: true,
+                    ..PickRequest::new(Harness::Copilot)
+                })
+                .reply();
+                assert_eq!(direct["exit"], 3, "{case}");
+                assert_eq!(direct["record"]["fallback"]["verdict"], "paced", "{case}");
+                for for_overseer in [false, true] {
+                    let current = judge(&PickRequest {
+                        lane: Some(copilot.to_owned()),
+                        for_overseer,
+                        ..PickRequest::new(Harness::Copilot)
+                    })
+                    .reply();
+                    assert_eq!(current["record"]["verdict"], "room", "{case}");
+                }
+                request.lane = Some(copilot.to_owned());
+                for scope in [walk::Scope::Lane, walk::Scope::Overseer] {
+                    request.scope = scope;
+                    let named = walk(&request);
+                    assert_eq!(named["chosen"]["record"]["verdict"], "paced", "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_counted_pool_with_one_credit_left_is_paced_even_when_rounded_to_100_used() {
+        let accounts = Judged::of("accounts", Ok(super::super::tests::settings()));
+        let settings = accounts.get().unwrap();
+        let state = Judged::of("state", Ok(PathBuf::new()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &state,
+            home: None,
+            copilot_home: None,
+            controller_preference: "",
+            account_tokens: &tokens,
+        };
+        let now = clock::epoch_secs("2026-12-05T00:00:00Z").unwrap();
+        let ctx = Ctx::new(&env, &settings, now).unwrap();
+        for (remaining, reset, used, verdict, has_pace) in [
+            (1, Some("2027-01-01"), 100, "paced", true),
+            (0, Some("2027-01-01"), 100, "walled", true),
+            (1, None, 100, "paced", false),
+            (1, Some("2099-01-01"), 100, "paced", false),
+            (540_000, None, 46, "room", false),
+        ] {
+            let mut raw = emit(
+                &ctx,
+                &Emit {
+                    alias: "copilot",
+                    harness: Harness::Copilot,
+                    dir: "/accounts/.copilot",
+                    through: "local",
+                    reading: Reading {
+                        status: "ok".to_owned(),
+                        detail: String::new(),
+                        plan: "business".to_owned(),
+                        usage: Some(Usage::Body {
+                            body: json!({
+                                "quota_reset_date_utc": reset,
+                                "quota_snapshots": {"premium_interactions":
+                                    {"entitlement": 1_000_000, "remaining": remaining}},
+                            }),
+                            fetched_at: now,
+                        }),
+                        age: Some(0),
+                        prior: None,
+                        rated_from: None,
+                        fall: None,
+                        refused_endpoint: None,
+                    },
+                    words: None,
+                },
+            );
+            finish(&ctx, &mut raw, "copilot");
+            assert_eq!(raw["monthly_pct"], used);
+            assert_eq!(raw["verdict"], verdict);
+            assert_eq!(raw.get("paced_headroom_pct").is_some(), has_pace);
+            let roster = [AccountRow::parse(&raw, &settings).unwrap()];
+            let request = PickRequest::new(Harness::Copilot);
+            let reply = pick(
+                &roster,
+                &request,
+                Naming::Judge,
+                &FleetFacts::default(),
+                &settings,
+                &tokens,
+                now,
+            )
+            .reply();
+            if verdict == "room" {
+                assert_eq!(reply["exit"], 0);
+                assert_eq!(reply["record"]["verdict"], verdict);
+            } else {
+                assert_eq!(reply["exit"], 3);
+                assert_eq!(reply["record"]["exclusions"][0]["reason"], verdict);
+            }
+            assert_eq!(
+                reply["record"]["fallback"]["verdict"].as_str(),
+                (verdict == "paced").then_some("paced")
+            );
+            if verdict == "paced" {
+                assert_eq!(
+                    reply["record"]["fallback"]
+                        .get("paced_headroom_pct")
+                        .is_some(),
+                    has_pace
+                );
+            }
+        }
     }
 }

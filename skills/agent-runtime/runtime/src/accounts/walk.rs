@@ -15,7 +15,7 @@ use crate::host::{self, Place};
 use crate::launch::Permission;
 use serde_json::{Value, json};
 
-use super::{Env, Judged, PickAnswer, PickRequest};
+use super::{Env, Judged, PACED, PickAnswer, PickRequest};
 use crate::accounts;
 use crate::error::{Error, Result};
 use crate::settings::{DEFAULT_CONTROLLER_PREFERENCE, LaunchSettings};
@@ -736,12 +736,11 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
     let mut unread_hosts: Vec<(String, String)> = Vec::new();
     let mut unverified_classes: Vec<(String, String, &'static str)> = Vec::new();
     let mut unpicked = Vec::new();
-    // A walk that finds no room may still take one unmeasured account
-    // (`keep_unmeasured`): the caller's own, met on its entry, else the
-    // first account an entry's choice kept as its fallback.
+    // A measured paced fallback takes precedence over an unmeasured account.
+    // Among unmeasured accounts the caller's own still has first choice.
     let keep_unmeasured = req.scope == Scope::Overseer && req.keep_unmeasured;
     let mut own: Option<WalkAnswer> = None;
-    let mut refused_unmeasured: Option<WalkAnswer> = None;
+    let mut deferred: Option<(bool, WalkAnswer)> = None;
     let last = preference.entries.len().saturating_sub(1);
     let caller = req.caller.iter().map(|c| Step::Caller(c.clone()));
     let steps = preference
@@ -1050,16 +1049,23 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                     }
                     walked.skipped.push(skipped);
                 }
-                if keep_unmeasured
-                    && refused_unmeasured.is_none()
-                    && let Some(j) = fallback
-                {
-                    refused_unmeasured = Some(chosen(
-                        launch,
-                        Some(j.row.config_dir.clone()),
-                        Some(unmeasured_record(j)),
-                        true,
-                    ));
+                if let Some(j) = fallback {
+                    let paced = j.verdict == PACED;
+                    if (paced || keep_unmeasured)
+                        && deferred
+                            .as_ref()
+                            .is_none_or(|(saved_paced, _)| paced && !saved_paced)
+                    {
+                        let record = if paced {
+                            j.record()
+                        } else {
+                            unmeasured_record(j)
+                        };
+                        deferred = Some((
+                            paced,
+                            chosen(launch, Some(j.row.config_dir.clone()), Some(record), !paced),
+                        ));
+                    }
                 }
                 None
             }
@@ -1138,7 +1144,12 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
         }
         return Err(refused("account-unjudged", &fields));
     }
-    if let Some(answer) = own.or(refused_unmeasured) {
+    let fallback = match deferred {
+        Some((true, answer)) => Some(answer),
+        Some((false, answer)) => own.or(Some(answer)),
+        None => own,
+    };
+    if let Some(answer) = fallback {
         walked.answer = answer;
     }
     Ok(walked)

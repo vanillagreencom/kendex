@@ -1362,7 +1362,26 @@ pub(crate) fn named_account_room(
             status: "provider-unmeasured".to_owned(),
             detail: "none".to_owned(),
         }),
-        // The chooser's answers to a named account: no judge gives one.
+        PickAnswer::None {
+            fallback: Some(judged),
+            ..
+        } if judged.verdict == "paced" => {
+            let paced = judged
+                .row
+                .raw
+                .get("paced_headroom_pct")
+                .map(Value::to_string);
+            let mut fields = vec![
+                ("item", item),
+                ("account", account),
+                ("model", model.as_str()),
+            ];
+            if let Some(paced) = paced.as_deref() {
+                fields.push(("paced_headroom_pct", paced));
+            }
+            Err(agent_runtime::Error::refused("account-paced", &fields).into())
+        }
+        // The remaining chooser answers cannot come from a named judge.
         PickAnswer::None { .. } | PickAnswer::ProviderUnmeasured { .. } => {
             Err(refused("answer-unnamed"))
         }
