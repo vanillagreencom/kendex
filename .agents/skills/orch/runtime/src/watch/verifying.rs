@@ -1092,6 +1092,7 @@ pub(super) enum Item {
         due: Vec<(String, bool)>,
         counts: Counts,
         owed: BTreeMap<String, Owed>,
+        approval: Option<Box<boxes::ApprovedChecklist>>,
     },
     /// Unread this pass: the prior row stands.
     Unread { key: &'static str, cause: String },
@@ -1158,6 +1159,16 @@ enum MergeEvidence<'a> {
     Unread,
 }
 
+impl MergeEvidence<'_> {
+    fn sole_delivery(&self) -> Option<state::DeliveryKey> {
+        let Self::Read([key]) = self else {
+            return None;
+        };
+        let (repo, pr) = key.split_once('#')?;
+        Some(state::DeliveryKey::pull(repo, pr.parse().ok()?))
+    }
+}
+
 fn judge_with_merge(
     ctx: &Context,
     item: &VerifyingItem,
@@ -1166,13 +1177,10 @@ fn judge_with_merge(
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
-    let approved = if issue_repo.is_none() {
-        match boxes::automatic_checklist(&ctx.settings, &item.id).and_then(|approval| {
-            approval
-                .map(|scope| scope.description(&ctx.settings, &item.id))
-                .transpose()
-        }) {
-            Ok(approved) => approved,
+    let approval = if issue_repo.is_none() {
+        let delivery = merge.sole_delivery();
+        match boxes::automatic_checklist(&ctx.settings, &item.id, delivery.as_ref()) {
+            Ok(approval) => approval,
             Err(cause) if cause == boxes::SHARED_MIRROR => {
                 return Ok(Item::Read {
                     lines: vec![format!("verifying {} cause={cause}", item.id)],
@@ -1180,12 +1188,21 @@ fn judge_with_merge(
                     due: Vec::new(),
                     counts: Counts::default(),
                     owed: BTreeMap::new(),
+                    approval: None,
                 });
             }
             Err(cause) => return Ok(Item::Unparsed { cause }),
         }
     } else {
         None
+    };
+    let approved = match approval
+        .as_ref()
+        .map(|scope| scope.description(&ctx.settings, &item.id))
+        .transpose()
+    {
+        Ok(description) => description,
+        Err(cause) => return Ok(Item::Unparsed { cause }),
     };
     let description = approved.as_deref().unwrap_or(&item.description);
     let (parsed, evidence) = match parse(&ctx.settings, description, &[])? {
@@ -1279,6 +1296,7 @@ fn judge_with_merge(
         due,
         counts,
         owed,
+        approval: approval.map(Box::new),
     })
 }
 
@@ -1296,6 +1314,7 @@ fn write_owed(
     issue: Option<&IssueItem>,
     judged: &str,
     owed: &Owed,
+    approval: Option<&boxes::ApprovedChecklist>,
 ) -> std::result::Result<Option<IssueSettlement>, String> {
     let (settled, note) = match (owed, issue) {
         (
@@ -1311,6 +1330,7 @@ fn write_owed(
             merged_at.as_deref(),
             *number,
             evidence,
+            approval,
         ) {
             boxes::ReadingCompletion::Known(note) => (None, format!("box={number} {note}")),
             boxes::ReadingCompletion::Pending(cause) => {
@@ -1762,6 +1782,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                 key,
                 due,
                 owed,
+                approval,
                 ..
             } => {
                 held.insert(item.id.clone());
@@ -1839,8 +1860,14 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                                 saved.push(format!("{deadline} read={marked}"));
                                 continue;
                             }
-                            let result =
-                                write_owed(ctx, &item.id, issue.as_ref(), &item.description, write);
+                            let result = write_owed(
+                                ctx,
+                                &item.id,
+                                issue.as_ref(),
+                                &item.description,
+                                write,
+                                approval.as_deref(),
+                            );
                             if completes_linear {
                                 let pending = result.as_ref().err().cloned();
                                 completion_pending = pending.is_some();
