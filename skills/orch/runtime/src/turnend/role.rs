@@ -187,7 +187,9 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
         Err(cause) => {
             let cause = cause.to_string();
             turn.role = Rc::new(Role {
-                binding: selector_failure(turn, vars, lane, payload, "terminal", &cause),
+                binding: selector_failure(turn, "terminal", |turn| {
+                    exclude_controller(turn, vars, lane, payload, "terminal", &cause)
+                }),
                 unkeyed: Some(cause),
                 ..Role::default()
             });
@@ -210,7 +212,9 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
             Ok(key) => key,
             Err(cause) => {
                 role.unkeyed = Some(format!("pane=unkeyed tmux_pane={pane}"));
-                role.binding = selector_failure(turn, vars, lane, payload, "tmux", &cause);
+                role.binding = selector_failure(turn, "tmux", |turn| {
+                    exclude_controller(turn, vars, lane, payload, "tmux", &cause)
+                });
                 None
             }
         },
@@ -223,12 +227,7 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
                 Ok(Some(key)) => Some(key),
                 Ok(None) if turn.arm == Some(Arm::Halt) => None,
                 Err(cause) => {
-                    role.binding = selector_failure(turn, vars, lane, payload, "tmux", &cause);
-                    if matches!(role.binding, Binding::None)
-                        && !matches!(turn.arm, Some(Arm::Row { .. } | Arm::Halt))
-                    {
-                        return unjudged(turn, vars, lane, payload, &cause);
-                    }
+                    role.binding = selector_failure(turn, "tmux", |_| Err(cause.clone()));
                     role.unkeyed = Some(cause);
                     None
                 }
@@ -265,28 +264,47 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     Ok(())
 }
 
-/// A broken selector can leave a controller unjudged only where a fleet
-/// member could name the session. The record alone grants no binding.
+/// Only a successful read excluding the caller clears a selector failure.
+/// Explicit rows report the failure as an advisory through `unkeyed`.
 fn selector_failure(
+    turn: &mut Turn,
+    source: &'static str,
+    exclusion: impl FnOnce(&mut Turn) -> Result<(), String>,
+) -> Binding {
+    if turn.caller == Caller::Subagent || matches!(turn.arm, Some(Arm::Row { .. })) {
+        return Binding::None;
+    }
+    match exclusion(turn) {
+        Ok(()) => Binding::None,
+        Err(cause) => unreadable(source, cause),
+    }
+}
+
+/// A valid fleet read can rule out a controller after a terminal selector
+/// fails. The read alone cannot prove a live binding.
+fn exclude_controller(
     turn: &mut Turn,
     vars: &Vars,
     lane: &Lane,
     payload: &Payload,
     source: &'static str,
     cause: &str,
-) -> Binding {
-    if turn.caller == Caller::Subagent || matches!(turn.arm, Some(Arm::Row { .. })) {
-        return Binding::None;
-    }
-    let Ok(settings) = marks::marks_settings(turn, &lane.root, vars.private_env) else {
-        return Binding::None;
+) -> Result<(), String> {
+    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
+    let fleet = record::fleet_path(&settings.state_dir);
+    let Some(doc) = store::read_if_standing(&fleet).map_err(|error| error.to_string())? else {
+        return Ok(());
     };
-    let Ok(Some(doc)) = store::read_if_standing(&record::fleet_path(&settings.state_dir)) else {
-        return Binding::None;
+    let controller = record::field::<serde_json::Map<String, Value>>(
+        &fleet,
+        &doc,
+        agent_runtime::controller::MEMBER,
+    )
+    .map_err(|error| error.to_string())?;
+    let Some(controller) = controller else {
+        return Ok(());
     };
-    let Some(member) = doc.get("controller").filter(|member| member.is_object()) else {
-        return Binding::None;
-    };
+    let member = Value::Object(controller);
     let candidate = if member["herdr"].is_object() {
         source == "terminal"
     } else {
@@ -301,15 +319,15 @@ fn selector_failure(
     if candidate
         && member["off"].is_null()
         && heal::native_match(
-            member,
+            &member,
             marks::harness_word(turn.harness),
             &caller_home(turn.harness, vars),
             &payload.session,
         )
     {
-        return unreadable(source, cause);
+        return Err(cause.to_owned());
     }
-    Binding::None
+    Ok(())
 }
 
 /// The pane a session that lost `TMUX_PANE` sits on, on the server

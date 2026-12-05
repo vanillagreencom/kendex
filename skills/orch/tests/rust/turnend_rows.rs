@@ -79,4 +79,53 @@ fn a_session_whose_server_does_not_answer_tells_its_row_unwritten() {
     );
     assert_eq!(out.code, 0, "outside tmux: {}", out.stderr);
     assert!(out.keyed().is_empty(), "outside tmux: {}", out.stderr);
+
+    let paneless: Vec<_> = env
+        .into_iter()
+        .filter(|(name, _)| name != "TMUX_PANE")
+        .collect();
+    let launch = json!({ "session_id": SESSION, "tool_name": "Agent" }).to_string();
+    let mut matching = world.controller(PANE, "claude", &account, SESSION);
+    matching["server_socket"] = json!(refused);
+    let mut unrelated = matching.clone();
+    unrelated["session_id"] = json!("another-native-session");
+    for (name, member, expected) in [
+        ("unreadable fleet", None, 2),
+        ("matching controller", Some(matching), 2),
+        ("unrelated controller", Some(unrelated), 0),
+    ] {
+        if let Some(member) = member {
+            world.plant_fleet(member);
+        } else {
+            world.plant_fleet(serde_json::Value::Null);
+            std::fs::write(world.fleet_path(), "{").unwrap();
+        }
+        let out = world.turn(&world.checkout, "claude", &["halt"], &launch, &paneless);
+        assert_eq!(out.code, expected, "{name}: {}", out.stderr);
+        assert_eq!(
+            out.keyed().contains(&"agent-input=controller-binding"),
+            expected == 2,
+            "{name}: {}",
+            out.stderr
+        );
+        if name == "unreadable fleet" {
+            assert!(
+                out.stderr
+                    .contains(&world.fleet_path().display().to_string())
+            );
+            let row = world.turn(
+                &world.checkout,
+                "claude",
+                &["row", "SessionStart"],
+                &payload,
+                &paneless,
+            );
+            assert_eq!(row.code, 0, "paneless row: {}", row.stderr);
+            assert_eq!(row.keyed(), [rows.as_str()], "paneless row: {}", row.stderr);
+            assert!(
+                row.stderr
+                    .contains(&world.fleet_path().display().to_string())
+            );
+        }
+    }
 }

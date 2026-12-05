@@ -3663,10 +3663,19 @@ done
     assert!(out.1.contains("lane-mail-check: wake=unarmed"), "{out:?}");
     let mut handed: Value = serde_json::from_slice(&fleet_bytes).unwrap();
     handed["handoff"] = json!({"session_id": SESSION, "pane_key": key});
+    let rows = Path::new(handed["controller"]["session_rows"].as_str().unwrap());
+    let before = fs::read_to_string(rows).unwrap();
     fs::write(&fleet, handed.to_string()).unwrap();
-    let out = normal("stop", json!({}));
+    let timestamp = 1_784_000_000_123_u64;
+    let out = normal("stop", json!({"timestamp": timestamp}));
     assert_eq!((out.0, out.1.as_str()), (0, ""), "{out:?}");
     assert!(!out.2.contains("lane-mail-check: wake=unarmed"), "{out:?}");
+    let after = fs::read_to_string(rows).unwrap();
+    let appended = after.strip_prefix(&before).unwrap();
+    let row: Value = serde_json::from_str(appended).unwrap();
+    assert_eq!(row["event"], "Stop");
+    assert_eq!(row["session_id"], SESSION);
+    assert_eq!(row["at_ms"], timestamp);
     fs::remove_file(wake_settings).unwrap();
 
     let reading = fs::read(&recorded).unwrap();

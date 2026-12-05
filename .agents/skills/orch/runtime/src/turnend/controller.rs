@@ -198,6 +198,10 @@ fn overseer(
     identity: &Identity,
     controller: &Controller,
 ) -> Flow {
+    let herdr = matches!(identity, Identity::Herdr(_));
+    if herdr {
+        rows::session_row(turn, vars, lane, payload)?;
+    }
     let settings = match marks::marks_settings(turn, &lane.root, vars.private_env) {
         Ok(settings) => settings,
         Err(cause) => {
@@ -225,7 +229,9 @@ fn overseer(
         }
     }
     super::wake::check(turn, vars, lane, payload, &controller.fleet)?;
-    rows::session_row(turn, vars, lane, payload)?;
+    if !herdr {
+        rows::session_row(turn, vars, lane, payload)?;
+    }
     // The record's own writer makes the box where the fleet has not
     // written to it yet.
     let mailbox = overseer_dir(&settings.roots.common);
