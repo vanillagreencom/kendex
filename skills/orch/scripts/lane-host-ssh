@@ -715,39 +715,39 @@ def preserve_branch(row, path, item):
 
 
 def preserve_guard_tail(report, budget):
-    """Keep the latest hook diagnostics from the end of worktree's push output."""
+    """Prioritize the guard error within worktree's push output."""
     if not re.search(rb"^worktree-push-hook-rejected: ", report, re.M):
         return None
     git_prefix = b"  git: "
     lines = [line[len(git_prefix):].decode("utf-8", errors="replace")
              for line in report.splitlines() if line.startswith(git_prefix)]
-    # The guard's keyed diagnostics precede its indented explanations and
-    # result summaries. Give those diagnostics room before filling the tail.
-    def diagnostic(line):
-        return re.match(r"^[\w-]+: ", line) and not re.match(r"^[\w-]+: result=", line)
+    def priority(line):
+        # byte-ceiling emits both file violations and non-failing near-ceiling
+        # notices with the same keyed format, in file order.
+        if re.match(r"^byte-ceiling: (?:oversized|grew|baseline-loose|baseline-stale)=", line):
+            return 2
+        if re.match(r"^[\w-]+: (?!result=)", line) and not line.startswith("byte-ceiling: near-ceiling="):
+            return 1
+        return 0
 
+    candidates = ((priority(line), index, line) for index, line in enumerate(lines)
+                  if line.strip() and not line.startswith("error: failed to push some refs to "))
     selected = []
-    for actionable in (True, False):
-        for index in range(len(lines) - 1, -1, -1):
-            line = lines[index]
-            if not line.strip() or line.startswith("error: failed to push some refs to "):
-                continue
-            if bool(diagnostic(line)) != actionable:
-                continue
-            encoded = line.encode("utf-8")
-            if actionable and not selected and len(encoded) > budget:
-                elision = " … "
-                room = budget - len(elision.encode("utf-8"))
-                if room < 2:
-                    return ""
-                head = room // 2
-                tail = room - head
-                line = (encoded[:head].decode("utf-8", errors="ignore") + elision
-                        + encoded[-tail:].decode("utf-8", errors="ignore"))
-            size = len(line.encode("utf-8")) + (len(" | ") if selected else 0)
-            if size <= budget:
-                selected.append((index, line))
-                budget -= size
+    for rank, index, line in sorted(candidates, reverse=True):
+        encoded = line.encode("utf-8")
+        if rank and not selected and len(encoded) > budget:
+            elision = " … "
+            room = budget - len(elision.encode("utf-8"))
+            if room < 2:
+                return ""
+            head = room // 2
+            tail = room - head
+            line = (encoded[:head].decode("utf-8", errors="ignore") + elision
+                    + encoded[-tail:].decode("utf-8", errors="ignore"))
+        size = len(line.encode("utf-8")) + (len(" | ") if selected else 0)
+        if size <= budget:
+            selected.append((index, line))
+            budget -= size
     return " | ".join(line for _, line in sorted(selected))
 
 

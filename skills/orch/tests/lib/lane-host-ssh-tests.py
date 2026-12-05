@@ -4822,17 +4822,19 @@ fi
         return [str(self.runtime_binary()), "op", "--fleet", "--state-dir", str(self.root),
                 "--effect-exit", "--request-json", json.dumps(request)]
 
-    def guarded_preservation_host(self, last, *, earlier=0, report=None):
+    def guarded_preservation_host(self, oversized, *, earlier=0, warnings=(), report=None):
         self.env = {key: value for key, value in self.env.items() if not key.startswith("COMMIT_GUARDS_")}
         path, _ = self.preservation_host()
         clone = Path(self.row["clone"])
         with (path / "kendex.settings.toml").open("a") as settings:
             settings.write('COMMIT_GUARDS_CHECKS = "byte-ceiling"\nCOMMIT_GUARDS_BYTE_CEILING_KB = "1"\n')
-        for number in range(earlier):
-            (path / f"large-{number:02}.bin").write_bytes(b"\0" * 2048)
-        (path / last).parent.mkdir(parents=True)
-        (path / last).write_bytes(b"\0" * 2048)
-        self.git(path, "add", "--", "kendex.settings.toml", str(last), *sorted(p.name for p in path.glob("large-*.bin")))
+        files = [(Path(f"large-{number:02}.bin"), 2048) for number in range(earlier)]
+        files.append((oversized, 2048))
+        files.extend((warning, 1000) for warning in warnings)
+        for name, size in files:
+            (path / name).parent.mkdir(parents=True, exist_ok=True)
+            (path / name).write_bytes(b"\0" * size)
+        self.git(path, "add", "--", "kendex.settings.toml", *(str(name) for name, _ in files))
         self.git(path, "commit", "-qm", "add oversized artifacts")
         guard = shlex.quote(str(PACKAGE.parent / "commit-guards/scripts/pre-push"))
         hook = (f'#!/bin/sh\nexec {guard} "$@"\n' if report is None else
@@ -4905,6 +4907,31 @@ fi
         self.assertIn("byte-ceiling: oversized=z-00-", head)
         self.assertIn("/oversized.bin:2048:2:1", tail)
         self.assertNotIn("\uFFFD", head + tail)
+        self.assertTrue(path.is_dir())
+
+    def test_guard_warnings_cannot_displace_the_oversized_error(self):
+        oversized = Path(*[f"m-{number:02}-{'é' * 55}" for number in range(20)], "oversized.bin")
+        later = Path(*[f"z-{number:02}-{'x' * 110}" for number in range(15)], "near.bin")
+        earlier = Path("a-near.bin")
+        report = self.root / "pre-push-output"
+        path = self.guarded_preservation_host(oversized, warnings=(earlier, later), report=report)
+
+        reply = self.call("close", "--item", "TEST-1", "--preserve-branch")
+        self.assertEqual((reply.returncode, reply.stdout), (3, b""), reply.stderr)
+        hook_output = report.read_bytes().splitlines()
+        error = f"byte-ceiling: oversized={oversized}:2048:2:1".encode()
+        warning_before = f"byte-ceiling: near-ceiling={earlier}:1000:1024:97".encode()
+        warning_after = f"byte-ceiling: near-ceiling={later}:1000:1024:97".encode()
+        self.assertGreater(len(error), 2048)
+        self.assertLess(hook_output.index(warning_before), hook_output.index(error))
+        self.assertLess(hook_output.index(error), hook_output.index(warning_after))
+
+        cause = recorded_cause(reply.stderr)
+        self.assertLessEqual(len(cause), 2048)
+        head, elision, tail = cause.decode().partition(" … ")
+        self.assertTrue(elision, cause)
+        self.assertIn("byte-ceiling: oversized=m-00-", head)
+        self.assertIn("/oversized.bin:2048:2:1", tail)
         self.assertTrue(path.is_dir())
 
     def test_an_interrupted_preservation_retry_cannot_give_way_to_a_keep_close(self):
