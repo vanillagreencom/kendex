@@ -1368,7 +1368,7 @@ pub(crate) fn named_account_room(
             status: "provider-unmeasured".to_owned(),
             detail: "none".to_owned(),
         }),
-        // The chooser's answers to a named account: no judge gives one.
+        // The chooser's answers to a named account cannot come from the judge.
         PickAnswer::None { .. } | PickAnswer::ProviderUnmeasured { .. } => {
             Err(refused("answer-unnamed"))
         }

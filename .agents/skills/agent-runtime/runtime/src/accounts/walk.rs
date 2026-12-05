@@ -1,8 +1,8 @@
 //! The preference walk: the entries of the caller's preference (a lane) or
 //! `AGENT_RUNTIME_CONTROLLER_PREFERENCE` (an overseer's session) in the setting's
 //! order, each entry's model classified through `kendex tier-model` and
-//! its account asked of the accounts judge, the first that names an
-//! account chosen; every passed-over entry is in the reply with the
+//! its account asked of the accounts judge. The first ordinary account
+//! wins, with a paced choice held for fallback. Every passed-over entry is in the reply with the
 //! judge's word. The walk decides nothing the judge owns: the exclusion,
 //! the retirement, the wall and the seat are the judge's words, and the
 //! permission posture an entry may cross to is agent-runtime's table.
@@ -15,13 +15,18 @@ use crate::host::{self, Place};
 use crate::launch::Permission;
 use serde_json::{Value, json};
 
-use super::{Env, Judged, PickAnswer, PickRequest};
+use super::{Env, Judged, PACED, Pace, PickAnswer, PickRequest};
 use crate::accounts;
 use crate::error::{Error, Result};
 use crate::settings::{DEFAULT_CONTROLLER_PREFERENCE, LaunchSettings};
 
 const CLASSIFY_BOUND: Duration = Duration::from_secs(60);
 const LOCAL: &str = "local";
+
+enum Deferred {
+    Paced(Pace, WalkAnswer),
+    Unmeasured(WalkAnswer),
+}
 /// What the walk hands `kendex tier-model` for a Codex or Copilot word, and
 /// for a numeric entry's word on any harness: no managed launch exists for
 /// the read, so the answer is the class alone with the native default.
@@ -736,12 +741,11 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
     let mut unread_hosts: Vec<(String, String)> = Vec::new();
     let mut unverified_classes: Vec<(String, String, &'static str)> = Vec::new();
     let mut unpicked = Vec::new();
-    // A walk that finds no room may still take one unmeasured account
-    // (`keep_unmeasured`): the caller's own, met on its entry, else the
-    // first account an entry's choice kept as its fallback.
+    // A measured paced fallback takes precedence over an unmeasured account.
+    // Among unmeasured accounts the caller's own still has first choice.
     let keep_unmeasured = req.scope == Scope::Overseer && req.keep_unmeasured;
     let mut own: Option<WalkAnswer> = None;
-    let mut refused_unmeasured: Option<WalkAnswer> = None;
+    let mut deferred = None;
     let last = preference.entries.len().saturating_sub(1);
     let caller = req.caller.iter().map(|c| Step::Caller(c.clone()));
     let steps = preference
@@ -1004,7 +1008,26 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             }
         }
         let picked = match &answer {
-            PickAnswer::Lane(j) => Some((j.row.config_dir.clone(), j.record(), false)),
+            PickAnswer::Lane(j) => {
+                if let Some(pace) = j.pace() {
+                    walked.skipped.push(skipped(PACED, Some(&j.row.config_dir)));
+                    if !matches!(&deferred, Some(Deferred::Paced(earlier, _)) if !pace.outranks(*earlier))
+                    {
+                        deferred = Some(Deferred::Paced(
+                            pace,
+                            chosen(
+                                launch,
+                                Some(j.row.config_dir.clone()),
+                                Some(j.record()),
+                                false,
+                            ),
+                        ));
+                    }
+                    None
+                } else {
+                    Some((j.row.config_dir.clone(), j.record(), false))
+                }
+            }
             PickAnswer::Unjudged { cause } => return Err(unjudged(&text, "pick", cause)),
             // An entry the judge could not judge (no record, unmeasured, a
             // lane's provider nothing bills, no repository access) is no
@@ -1051,15 +1074,15 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                     walked.skipped.push(skipped);
                 }
                 if keep_unmeasured
-                    && refused_unmeasured.is_none()
+                    && deferred.is_none()
                     && let Some(j) = fallback
                 {
-                    refused_unmeasured = Some(chosen(
+                    deferred = Some(Deferred::Unmeasured(chosen(
                         launch,
                         Some(j.row.config_dir.clone()),
                         Some(unmeasured_record(j)),
                         true,
-                    ));
+                    )));
                 }
                 None
             }
@@ -1082,11 +1105,12 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             if req.scope == Scope::Lane && preference.last_choice && room.is_none() && i < last {
                 let full = pick(&request(Some(100), named.clone(), req.exclude.clone()));
                 match &full {
-                    PickAnswer::Lane(_) => room = Some(text.clone()),
+                    PickAnswer::Lane(j) if j.pace().is_none() => room = Some(text.clone()),
                     PickAnswer::Unjudged { cause } => {
                         return Err(unjudged(&text, "last-choice", cause));
                     }
-                    PickAnswer::None { .. }
+                    PickAnswer::Lane(_)
+                    | PickAnswer::None { .. }
                     | PickAnswer::Walled(_)
                     | PickAnswer::Reserved(_)
                     | PickAnswer::Retired { .. }
@@ -1138,7 +1162,12 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
         }
         return Err(refused("account-unjudged", &fields));
     }
-    if let Some(answer) = own.or(refused_unmeasured) {
+    let fallback = match deferred {
+        Some(Deferred::Paced(_, answer)) => Some(answer),
+        Some(Deferred::Unmeasured(answer)) => own.or(Some(answer)),
+        None => own,
+    };
+    if let Some(answer) = fallback {
         walked.answer = answer;
     }
     Ok(walked)

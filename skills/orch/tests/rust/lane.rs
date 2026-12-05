@@ -10806,3 +10806,237 @@ fn a_recorded_landing_brings_the_base_checkout_to_the_landed_base() {
         }
     }
 }
+
+#[test]
+fn a_named_paced_account_can_launch_and_reports_its_pace() {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    let account = "/accounts/.copilot";
+    let reset = clock::iso_utc(epoch_now() + 17 * 86_400);
+    fleet.plant_listing(&[json!({
+        "harness": "copilot",
+        "config_dir": account,
+        "status": "ok",
+        "monthly_pct": 46,
+        "resets": {"monthly": reset},
+    })]);
+
+    let model = "gpt-5.2";
+    let mut request = launch("KEN-1", fleet.state_dir());
+    request["harness"] = json!("copilot");
+    request["account"] = json!(account);
+    request["model"] = json!(model);
+    request["effort"] = json!("high");
+    request["judge_account"] = json!(true);
+    let launched = reply(&fleet.op(&request));
+    assert_eq!(launched["ok"], true, "{launched}");
+    assert_eq!(fleet.lane("KEN-1")["account"], account);
+
+    let read = reply(&fleet.run(&[
+        "lane",
+        "pick",
+        "--fleet",
+        "--harness",
+        "copilot",
+        "--native-model",
+        model,
+        "--lane",
+        account,
+    ]));
+    let result = &read["result"];
+    assert_eq!(result["answer"], "lane", "{read}");
+    assert_eq!(result["exit"], 0, "{read}");
+    assert_eq!(result["record"]["verdict"], "paced", "{read}");
+    let paced = result["record"]["paced_headroom_pct"].as_f64().unwrap();
+    assert!((-10.0..0.0).contains(&paced), "{read}");
+}
+
+#[test]
+fn a_worker_reaches_its_headroom_mark_on_a_paced_account() {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    let account = "/accounts/.copilot";
+    let reset = clock::iso_utc(epoch_now() + 17 * 86_400);
+    fleet.plant_listing(&[json!({
+        "harness": "copilot",
+        "config_dir": account,
+        "status": "ok",
+        "monthly_pct": 98,
+        "resets": {"monthly": reset},
+    })]);
+
+    // The worker's turn end asks this named question and reads its exit
+    // and verdict together. The same account can still take a start.
+    let base = [
+        "lane",
+        "pick",
+        "--fleet",
+        "--harness",
+        "copilot",
+        "--lane",
+        account,
+    ];
+    let cases: [(&[&str], &str, i32, &str); 3] = [
+        (&[], "lane", 0, "paced"),
+        (
+            &["--projected", "--min-headroom-pct", "3"],
+            "lane",
+            0,
+            "paced",
+        ),
+        (&["--min-headroom-pct", "3"], "walled", 3, "walled"),
+    ];
+    for (extra, answer, exit, verdict) in cases {
+        let read = reply(&fleet.run(&[&base[..], extra].concat()));
+        let result = &read["result"];
+        assert_eq!(result["answer"], answer, "{extra:?}: {read}");
+        assert_eq!(result["exit"], exit, "{read}");
+        assert_eq!(result["record"]["verdict"], verdict, "{read}");
+        assert_eq!(result["record"]["binding_bucket"], "monthly", "{read}");
+        assert_eq!(result["record"]["wall"], 98, "{read}");
+        assert!(
+            result["record"]["paced_headroom_pct"].as_f64().unwrap() < 0.0,
+            "{read}"
+        );
+    }
+}
+
+#[test]
+fn running_headroom_marks_read_the_balance_of_a_paced_account() {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    let account = "/accounts/.copilot";
+    let reset = clock::iso_utc(epoch_now() + 26 * 86_400);
+    fleet.plant_listing(&[json!({
+        "harness": "copilot",
+        "config_dir": account,
+        "status": "ok",
+        "monthly_pct": 46,
+        "resets": {"monthly": reset},
+    })]);
+    fleet.env.extend([
+        (
+            "AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT".to_owned(),
+            "5".to_owned(),
+        ),
+        ("ORCH_OVERSEER_WALL_MINUTES".to_owned(), "0".to_owned()),
+    ]);
+    let mut record = fleet.fleet();
+    record["controller"] = json!({
+        "generation": 1, "harness": "copilot", "account": account, "server": 1, "pane": "%1",
+    });
+    std::fs::write(fleet.fleet_path(), record.to_string()).unwrap();
+
+    let worker = reply(&fleet.run(&[
+        "lane",
+        "pick",
+        "--fleet",
+        "--harness",
+        "copilot",
+        "--lane",
+        account,
+        "--min-headroom-pct",
+        "3",
+    ]));
+    let controller = reply(&fleet.run(&["marks", "--fleet"]));
+    let worker = &worker["result"];
+    let controller = &controller["result"];
+    assert!(
+        worker["record"]["paced_headroom_pct"].as_f64().unwrap() < 0.0,
+        "{worker}"
+    );
+    assert_eq!(worker["record"]["headroom_pct"], 54, "{worker}");
+    assert_eq!(
+        (worker["exit"].as_i64(), controller["key"].as_str()),
+        (Some(0), Some("below-mark")),
+        "worker={worker}\ncontroller={controller}"
+    );
+    assert_eq!(controller["headroom"], "54", "{controller}");
+}
+
+#[test]
+fn running_headroom_marks_include_the_exact_counted_credit_boundary() {
+    for (remaining, granted, mark) in [(70_000.0, 1_000_000.0, "7"), (5_000.1, 100_002.0, "5")] {
+        assert_local_credit_mark(remaining, granted, mark);
+    }
+}
+
+fn assert_local_credit_mark(remaining: f64, granted: f64, mark: &str) {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    let account = fleet.state_dir().join(".copilot");
+    let bin = fleet.state_dir().join("bin");
+    std::fs::create_dir_all(&account).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(
+        account.join("config.json"),
+        json!({"copilotTokens": "token-counted-mark"}).to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(account_fixtures().join("usage-curl/curl"), bin.join("curl"))
+        .unwrap();
+    std::fs::write(
+        fleet.state_dir().join("token-counted-mark.copilot.json"),
+        json!({
+            "quota_reset_date_utc": clock::iso_utc(epoch_now() + 26 * 86_400),
+            "quota_snapshots": {"premium_interactions": {
+                "entitlement": granted,
+                "remaining": remaining,
+                "token_based_billing": true,
+            }},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = fleet.state_dir().display().to_string();
+    let account = account.display().to_string();
+    fleet.env.extend([
+        ("PATH".to_owned(), tool_path(&[&bin])),
+        ("USAGE_FIXTURE_DIR".to_owned(), state.clone()),
+        ("AGENT_RUNTIME_ACCOUNT_STATE_DIR".to_owned(), state),
+        ("AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(), account.clone()),
+        (
+            "AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT".to_owned(),
+            mark.to_owned(),
+        ),
+        ("ORCH_OVERSEER_WALL_MINUTES".to_owned(), "0".to_owned()),
+    ]);
+    let mut record = fleet.fleet();
+    record["controller"] = json!({
+        "generation": 1, "harness": "copilot", "account": account, "server": 1, "pane": "%1",
+    });
+    std::fs::write(fleet.fleet_path(), record.to_string()).unwrap();
+
+    let worker = reply(&fleet.run(&[
+        "lane",
+        "pick",
+        "--fleet",
+        "--harness",
+        "copilot",
+        "--lane",
+        &account,
+        "--min-headroom-pct",
+        mark,
+    ]));
+    let controller = reply(&fleet.run(&["marks", "--fleet"]));
+    let worker = &worker["result"];
+    let controller = &controller["result"];
+    assert_eq!(worker["record"]["measured_through"], "local", "{worker}");
+    assert_eq!(
+        worker["record"]["credits"]["remaining"].as_f64(),
+        Some(remaining),
+        "{worker}"
+    );
+    assert_eq!(
+        worker["record"]["credits"]["granted"].as_f64(),
+        Some(granted),
+        "{worker}"
+    );
+    assert_eq!(
+        (worker["exit"].as_i64(), controller["key"].as_str()),
+        (Some(3), Some("mark-reached")),
+        "{remaining} of {granted} at {mark}%\nworker={worker}\ncontroller={controller}"
+    );
+    assert_eq!(controller["kind"], "headroom", "{controller}");
+    assert_eq!(controller["value"], mark, "{controller}");
+}
