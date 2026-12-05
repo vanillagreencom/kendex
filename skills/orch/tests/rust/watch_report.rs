@@ -6057,6 +6057,17 @@ fn report_due_answers_without_a_credential_until_its_count() {
     assert_eq!(reply["refusal"]["key"], "auth-failed", "{reply}");
     assert!(!calls().is_empty());
     let rendered = report("render", "0", &[]);
+    let scripts = world.path().join(".agents/skills/github/scripts");
+    let disabled = scripts.with_file_name("scripts-disabled");
+    std::fs::rename(&scripts, &disabled).unwrap();
+    let missing_helper = report("render", "0", &[]);
+    std::fs::rename(disabled, scripts).unwrap();
+    let body = missing_helper["result"]["body"].as_str().unwrap();
+    assert!(
+        body.lines()
+            .any(|line| line == "- Fleet items landed: Could not start gh-auth-ladder for select."),
+        "{body}"
+    );
     // The project's bot token counts the landing where the inherited one is
     // revoked.
     let closed = report_closed_page("owner/repo", 1);
