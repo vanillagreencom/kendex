@@ -703,7 +703,7 @@ for docs_case in code ordinary scoped; do
   REUSE_WT="$(make_worktree "conflict-docs-$docs_case")" || fixture_failed reuse-docs-worktree
   if [[ "$docs_case" == scoped ]]; then
     cat >> "$REUSE_WT/kendex.settings.toml" <<'TOML'
-DEV_VALIDATE_SELECTION_CMD = 'if [ "$DEV_VALIDATE_SCOPED" = true ] && grep -Fxq "docs/authoring/README.md" "$DEV_VALIDATE_PATHS"; then echo "fixture: selector rejects the renamed Markdown path"; exit 1; fi; echo "validate: lanes=docs-worker selection=subset"'
+DEV_VALIDATE_SELECTION_CMD = 'if [ "$DEV_VALIDATE_SCOPED" = true ] && grep -Fxq "docs/restack-replay-fixture.md" "$DEV_VALIDATE_PATHS"; then echo "fixture: selector rejects the renamed Markdown path"; exit 1; fi; echo "validate: lanes=docs-worker selection=subset"'
 TOML
   else
     printf 'DEV_VALIDATE_TEXT_CMD = "true"\n' >> "$REUSE_WT/kendex.settings.toml"
@@ -764,8 +764,8 @@ TOML
   git -C "$REUSE_WT" checkout -q docs-upstream
   docs_path=script.sh
   if [[ "$docs_case" != code ]]; then
-    docs_path=docs/authoring/README.md
-    mkdir -p "$REUSE_WT/docs/authoring"
+    docs_path=docs/restack-replay-fixture.md
+    mkdir -p "$REUSE_WT/docs"
   fi
   git -C "$REUSE_WT" mv guide.md "$docs_path"
   git -C "$REUSE_WT" commit -qm 'move the resolved guide'
