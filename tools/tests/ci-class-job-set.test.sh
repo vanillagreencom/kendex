@@ -125,9 +125,10 @@ skill_shard_row() { # CASE
 orch/references skill-rules
 project-management/templates issue-description-template' ;;
     jarvis-reported)
-      # The paths from merge-group run 47011445437.
-      docs_cases='jarvis/workflows tasks'
-      shards='["guards-commit-tail","jarvis"]' runtimes=true ;;
+      # The paths from merge-group run 47011445437. progress-log prints the
+      # workflow's path and its test names it in a docstring; no Jarvis
+      # suite reads it, so the range starts no Jarvis shard.
+      docs_cases='jarvis/workflows tasks' ;;
     no-reader)
       docs_cases='communication/references reports' ;;
     runtime)

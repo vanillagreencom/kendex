@@ -906,7 +906,7 @@ if [ -n "${FAIL_READ:-}" ] && [[ $program == *'function scan_file('* ]]; then
   while IFS= read -r record; do
     case "$record" in
       'F '*)
-        path=${record#F }; path=${path#* }; path=${path#* }
+        path=${record#F }; path=${path#* }; path=${path#* }; path=${path#* }
         if [ "$path" = "$FAIL_READ" ]; then
           record="${record%"$path"}$path.missing"
           matches=$((matches + 1))
@@ -1181,6 +1181,61 @@ suite_reach "$GUARD" "$deleted"
   && ok "--suite-reach: a removed declared Rust test module keeps the library target" \
   || bad "--suite-reach: a removed declared Rust test module keeps the library target" "path=$deleted rc=$RC reach=$REACH err=$REACH_ERR"
 reset_world
+
+echo "=== --suite-reach reads a Python path literal, not prose naming a document ==="
+# Each row's document has one reader, a test program its own suite runs, and
+# the program names the document once, on the row's line.
+# NAME|DOCUMENT|PYTHON LINE|SELECTED
+PYTHON_DOC_ROWS=(
+  'a docstring|references/hinted.md|"""Checks the line references/hinted.md names."""|'
+  'a printed brief|references/brief.md|BRIEF = "Read references/brief.md and follow it."|'
+  'a JSON value an expected answer quotes|references/quoted.md|WANT = {"entry": '"'"'"references/quoted.md"'"'"'}|'
+  'a fixture writing a file of that name|README.md|(home / "README.md").write_text("mine\\n")|'
+  'a path joined onto the package|references/joined.md|TEXT = (PACKAGE / "references/joined.md").read_text()|yes'
+  'a table of the paths the program reads|SKILL.md|SPEC_FILES = ("SKILL.md", "schemas/table.md")|yes'
+)
+mkdir -p "$R/skills/pydoc/references" "$R/skills/pydoc/tests"
+for i in "${!PYTHON_DOC_ROWS[@]}"; do
+  IFS='|' read -r label doc line _ <<<"${PYTHON_DOC_ROWS[i]}"
+  printf '# %s\n' "$label" >"$R/skills/pydoc/$doc"
+  printf 'from pathlib import Path\nPACKAGE = Path(__file__).resolve().parents[1]\n%s\n' "$line" >"$R/skills/pydoc/tests/doc${i}_test.py"
+  printf '#!/usr/bin/env bash\nexec python3 "${BASH_SOURCE[0]%%/*}/doc%s_test.py"\n' "$i" >"$R/skills/pydoc/tests/doc$i.test.sh"
+done
+for i in "${!PYTHON_DOC_ROWS[@]}"; do
+  IFS='|' read -r label doc line selected <<<"${PYTHON_DOC_ROWS[i]}"
+  want=""
+  verb="does not read"
+  [ -z "$selected" ] || { want="skills/pydoc/tests/doc$i.test.sh"; verb=reads; }
+  suite_reach "$GUARD" "skills/pydoc/$doc"
+  [ "$RC" -eq 0 ] && [ "$REACH" = "$want" ] \
+    && ok "--suite-reach: $label $verb $doc" \
+    || bad "--suite-reach: $label $verb $doc" "rc=$RC reach=$REACH err=$REACH_ERR"
+done
+reset_world
+
+# The merge group of kendex#7841 changed thirteen Jarvis documents and their
+# renders. Of the suites, only command-declarations reads one: its program
+# reads its own package's SKILL.md. The rest only print or compare the
+# paths. docs-audit's program reads the SKILL.md of its own docs-writing
+# copy, and its fixture writes README.md files; the bare names match Jarvis's
+# documents, so the reach may hold docs-audit, and this row neither requires
+# nor forbids it.
+JARVIS_7841="$(printf '%s\n' README.md SKILL.md documentation/HIW-sessions.md documentation/HIW-tasks.md \
+  documentation/HIW-tools.md references/agent-reach.md references/browser.md references/control-host-events.md \
+  references/home-layout.md references/owner-asks.md references/session-command.md workflows/efficiency-audit.md \
+  workflows/tasks.md | sed 's#^#skills/jarvis/#; p; s#^#.agents/#')"
+RC=0
+REACH="$(cd "$REPO" && "$GUARD" --suite-reach --docs-only <<<"$JARVIS_7841" 2>"$TMP/reach-err")" || RC=$?
+unread=""
+for suite in controls owner-asks watch-loop forward session succession succession-controls progress-log \
+  consumer-recovery op-broker presence; do
+  ! grep -qxF "skills/jarvis/tests/$suite.test.sh" <<<"$REACH" || unread="$unread $suite"
+done
+[ "$RC" -eq 0 ] && [ -z "$unread" ] \
+  && grep -qxF skills/jarvis/tests/command-declarations.test.sh <<<"$REACH" \
+  && ok "--suite-reach: the kendex#7841 Jarvis documents keep only the suites that read them" \
+  || bad "--suite-reach: the kendex#7841 Jarvis documents keep only the suites that read them" \
+    "rc=$RC unread:$unread reach=$REACH err=$(cat "$TMP/reach-err")"
 
 for screen in copilot-dialog-trust.txt copilot-idle.txt; do
   REACH_ROOT="$REPO" suite_reach "$GUARD" "skills/orch/tests/fixtures/oversee-watch/$screen"

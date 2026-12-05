@@ -45,6 +45,12 @@ fn copy_unignored(package: &Path, dest: &Path) {
     }
 }
 
+/// The references the fixture writes into its catalog copy for the release
+/// to edit and to remove. They hold the fixture's own text, so the release
+/// stands whatever the live Jarvis references say or are named.
+const EDITED: &str = "references/fixture-notes.md";
+const RETIRED: &str = "references/fixture-retired.md";
+
 #[allow(clippy::unwrap_used)]
 fn installed(home: &Path) -> (PathBuf, PathBuf, String) {
     let catalog = home.join("catalog");
@@ -52,6 +58,14 @@ fn installed(home: &Path) -> (PathBuf, PathBuf, String) {
     let jarvis = crate::test_util::checkout_root().join("skills/jarvis");
     let agents = crate::test_util::checkout_root().join("agents");
     copy_unignored(&jarvis, &catalog.join("skills/jarvis"));
+    write(
+        &catalog.join("skills/jarvis").join(EDITED),
+        "# Notes\nKeep notes in the assistant home.\n",
+    );
+    write(
+        &catalog.join("skills/jarvis").join(RETIRED),
+        "# Retired\nThe next release removes this reference.\n",
+    );
     for name in [
         "cpa",
         "legal",
@@ -150,11 +164,9 @@ fn catalog_render(catalog: &Path, skill_file: &[u8]) -> Vec<(String, Vec<u8>)> {
 /// The installed SKILL.md, which carries the catalog's own body after its
 /// frontmatter.
 #[allow(clippy::unwrap_used)]
-fn installed_skill_file(render: &Path) -> Vec<u8> {
+fn installed_skill_file(catalog: &Path, render: &Path) -> Vec<u8> {
     let installed = fs::read_to_string(render.join("SKILL.md")).unwrap();
-    let authored =
-        fs::read_to_string(crate::test_util::checkout_root().join("skills/jarvis/SKILL.md"))
-            .unwrap();
+    let authored = fs::read_to_string(catalog.join("skills/jarvis/SKILL.md")).unwrap();
     let (_, body) = kendex_core::frontmatter::split(&authored).unwrap();
     let (_, installed_body) = kendex_core::frontmatter::split(&installed).unwrap();
     assert_eq!(installed_body, body);
@@ -163,19 +175,17 @@ fn installed_skill_file(render: &Path) -> Vec<u8> {
 
 #[allow(clippy::unwrap_used)]
 fn release(catalog: &Path) {
-    let references = catalog.join("skills/jarvis/references");
-    let memory = crate::test_util::checkout_root().join("skills/jarvis/references/memory.md");
-    let text = fs::read_to_string(&memory).unwrap();
+    let jarvis = catalog.join("skills/jarvis");
+    let text = fs::read_to_string(jarvis.join(EDITED)).unwrap();
     write(
-        &references.join(memory.file_name().unwrap()),
+        &jarvis.join(EDITED),
         &format!("{text}\nKeep personal notes in memory/.\n"),
     );
     write(
-        &references.join("update.md"),
+        &jarvis.join("references/update.md"),
         "# Update\nRead the release notes.\n",
     );
-    let browser = crate::test_util::checkout_root().join("skills/jarvis/references/browser.md");
-    fs::remove_file(references.join(browser.file_name().unwrap())).unwrap();
+    fs::remove_file(jarvis.join(RETIRED)).unwrap();
     commit(catalog, "Jarvis N+1");
 }
 
@@ -228,7 +238,7 @@ fn refresh_updates_jarvis_and_preserves_the_assistant_home() {
     println!("Install with private operator:\n{install_output}");
     let before = user_files(&project);
     let render = project.join(".agents/skills/jarvis");
-    let skill_file = installed_skill_file(&render);
+    let skill_file = installed_skill_file(&catalog, &render);
     assert_eq!(tree(&render), catalog_render(&catalog, &skill_file));
     release(&catalog);
     let refreshed = kendex(
@@ -270,10 +280,7 @@ fn refresh_holds_and_names_an_edited_jarvis_render() {
     println!("Install with private operator:\n{install_output}");
     let before = user_files(&project);
     let render = project.join(".agents/skills/jarvis");
-    write(
-        &render.join("references/memory.md"),
-        "My edited Jarvis instructions.\n",
-    );
+    write(&render.join(EDITED), "My edited Jarvis instructions.\n");
     let edited = tree(&render);
     let record = fs::read(project.join(".kendex-lock.json")).unwrap();
     release(&catalog);

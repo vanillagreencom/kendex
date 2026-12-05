@@ -183,20 +183,18 @@ run_release() { # BINARY [GUARD [PART [--list]]]
 }
 
 # The merge-group range for #7663 changed this workflow and its render.
-# Both progress-log suites reach the program that emits the workflow link.
+# progress-log prints the workflow's path in an outcome hint and its test
+# names it in a docstring; neither reads it, so no part plans a suite.
 for path in "${task_workflows[@]}"; do
   printf '\nRevised workflow.\n' >> "$path"
 done
 git -C "$R" commit -qam 'docs: change the Jarvis task workflow and render'
-while IFS='|' read -r part expected; do
+for part in 1/2 2/2; do
   run_release "$TMP/released/kendex" "$GUARD" "$part" --list
-  [ "$RC:$RAN:$ENGINE_CALLS" = '0::' ] && [ "$OUT" = "$expected" ] \
-    && ok "Jarvis workflow range selects $expected for part $part" \
+  [ "$RC:$RAN:$ENGINE_CALLS:$OUT" = '0:::' ] \
+    && ok "Jarvis workflow range plans no suite for part $part" \
     || bad "Jarvis workflow range, part $part" "$RC $OUT $(cat "$TMP/plan.err")"
-done <<'ROWS'
-1/2|skills/jarvis/tests/consumer-recovery.test.sh
-2/2|skills/jarvis/tests/progress-log.test.sh
-ROWS
+done
 
 # Fail the committed diff inside the classifier while leaving guard's own
 # working-tree diff readable. The classifier returns false on that read.
@@ -265,7 +263,7 @@ cat > "$TMP/reach-fault/awk" <<'SH'
 set -euo pipefail
 if [[ ${1:-} == *'function scan_file('* ]]; then
   input=$(cat)
-  if [[ $input == *' suite skills/demo/tests/demo.test.sh'* ]]; then
+  if [[ $input == *' suite shell skills/demo/tests/demo.test.sh'* ]]; then
     # A failed read can emit partial output before it exits.
     printf 'N\t0\t/partial\n'
     exit 2
