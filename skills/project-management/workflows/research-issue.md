@@ -59,10 +59,11 @@ Resolve `RESEARCH_WORKFLOW_LABEL` from the project taxonomy and this inventory p
 Build one issue-mode [audit-output.md](../schemas/audit-output.md) row:
 
 - `action: "create"`, `identifier: null`, the research title, and the recommended project.
-- `create_fields`: full validated labels, priority 2, estimate 1, `review_born: false`, `[REACH]` below as `reach`, and the topic and questions as description and recommendation.
+- `create_fields`: full validated labels, priority 2, estimate 1, `review_born: false`, and the topic and questions as description and recommendation. Use what raised the research question, such as an ask, run or decision, as both `reach` and `[REACH]`.
 - Its `supersession` follows that schema from the carried comparison and proposed `supersedes[]`. It is not evidence that those actions already ran.
 - Fill Story and Why this matters following [issue-description-template.md](../templates/issue-description-template.md) § Field Mapping and § Rules.
-- Use the research-specific content below in the body that audit-issues § 7.2 writes. Carry any filled `Owner:` line in `create_fields.description` for the initial filing.
+- Use the research body below in `create_fields.description`. Put the research sections where the issue description template puts Done when and Requirements, before Filing record.
+- Fill `[OWNER]` with the words explicitly authorizing the research from the owner or Jarvis, and cite their source. Omit the line without explicit authorization. The topic's origin, an ordinary run and audit approval to file do not supply that authorization.
 
 Then:
 
@@ -80,9 +81,6 @@ Then:
 - Continue only with the identifier of a successfully created issue and confirmed authorized outcomes from audit-issues.
 - A failed or incomplete disposition stops here with that owner's diagnostic and applied outcomes preserved.
 - The audit writer supplies `[SUPERSESSION]` from its execution result.
-- `[REACH]` names how the research question reached us, such as the ask, run, or decision that raised it.
-- Fill `[OWNER]` with the actual words of the owner or Jarvis explicitly authorizing the research and cite their source. Omit the line when explicit authorization is absent, including when the record gives only the origin of the topic, an ordinary run, or the audit's approval to file.
-- The body keeps the section order of [issue-description-template.md](../templates/issue-description-template.md): the research sections stand where its Done when and Requirements stand, before Filing record.
 
 ```markdown
 > **Story:** [Who needs this research.] [What they cannot decide today.] [What the findings let them decide, and its consequence.]

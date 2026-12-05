@@ -36,7 +36,7 @@ A `PLANNER_HANDOFF` is technical context, not a project-management decision.
 1. Resolve `TEAM` and `TEAM_PREFIX` per [tpm-audit](tpm-audit.md) § 1.1.1 before any Linear read. That one team is the scope of § 1.4 placement and the § 2 comparison, and roadmap-create files into it.
 2. Pass `--team` on every comparison `issues list` to filter on the server.
 3. Drop out-of-scope rows from the § 1.4 project list and the § 1.5 comparison set before comparison.
-4. The removal scope starts as `TEAM`. When `REMOVED_TERMS[]` is nonempty, resolve each `TEAMS` entry with `.agents/skills/linear/scripts/linear.sh teams get [ENTRY]` first, and halt when one resolves none. Add its `name` and `key` only when that `key` differs from `TEAM_PREFIX` and from every key already in the removal scope. Only § 2.1 reads an added team's rows.
+4. Start the removal scope with `TEAM`. If `REMOVED_TERMS[]` is nonempty, resolve every `TEAMS` entry with `.agents/skills/linear/scripts/linear.sh teams get [ENTRY]`. Halt if an entry does not resolve. Add the `name` and `key` for each distinct key other than `TEAM_PREFIX`. Use added teams' rows only in § 2.1.
 
 - § 2 proposes changes only to active rows. Closed rows remain historical comparison evidence per tpm-audit § 1.1.
 - roadmap-create executes the recommendations.
@@ -167,9 +167,9 @@ Where a § 2 `cross_project_findings` action already names the row, its action h
 
 Where the term test gives a skip or descope finding's row `cancel`, turn that finding into a supersede before § 4:
 
-1. Set its `match_type` to `supersedes` and its `recommendation` to `cancel`, and add the removed term to its `reason`.
+1. Set the finding's `match_type` to `supersedes` and `recommendation` to `cancel`. Add the removed term to its `reason`.
 2. Keep the proposal at its full scope. § 5 gives it `supersede` with that row as `target`.
-3. The row then takes `cancel` by the first rule above, as that supersede.
+3. Record `cancel` in the removal review with that supersede as its reason.
 
 Store each team's rows in `removal_review[]` per [roadmap-plan-output.md](../schemas/roadmap-plan-output.md) § removal_review. Its `checked` count is that team's § 1.5 active row count. Write no tracker disposition here.
 

@@ -16,7 +16,7 @@ At every filing and every launch read, judge the approach against the item's own
    - Name the existing owner or the simpler alternative.
    - Say why it meets or fails the same need. A name alone is no answer.
    - Do not force a new requirement into a removal.
-3. Is this a patch around a design flaw: a workaround of a limit, a rule or a tool, or a fix of one symptom that a mechanism, list or design keeps producing? If it is, name that source and the item that fixes it there, and say whether the limit or rule still has a reason.
+3. Does the item work around a limit, rule or tool, or fix one symptom that a mechanism, list or design keeps producing? If so, name the source and the item that fixes it there. Say whether the limit or rule still has a reason.
    - Correct or remove a stale rule at its owning place.
    - Fix the cause: change this item into the fix at the source, or drop it for the open item that already fixes it there.
    - Escalate only a boundary the owner reserves.
@@ -83,7 +83,7 @@ The numeric estimate is a size class within the team: 1 for its smallest work, t
 
 ## Done when
 
-Prove every box the branch can prove before the change is published, by a merge or by a push to the base branch. Write a branch box whenever a check by hand before merge can prove the pass condition, including by running the actual program or service with a made-up input.
+Use a branch box for any pass condition a pre-publication check can prove, including a hand check that runs the actual program or service with a made-up input. Prove those boxes before merge or push to the base branch.
 
 Add a post-merge box on the same item only when all three conditions hold:
 
@@ -116,11 +116,10 @@ Do not create a separate item to carry the verification check.
 
 ## One landing per subsystem
 
-File one approved design or plan as one group: one parent with sub-issues, or one project, whichever fits the work.
+File one approved design or plan as one group when it needs several items.
 
-- File a parent when the design is one deliverable accepted as one thing, the case § Group by project or label, never by parent admits.
+- File a parent with sub-issues when the design is one deliverable accepted as one thing. Apply [Group by project or label, never by parent](#group-by-project-or-label-never-by-parent).
 - File a project when the work is larger: it runs over weeks with its own milestones, or it holds several deliverables. A project Linear does not hold yet takes the `project_needed` route of [project-map.md](project-map.md) § Routing.
-- A parent that only bundles related open work stays forbidden under § Group by project or label, never by parent.
 
 Split the work into items no further than one reasonable pull request:
 

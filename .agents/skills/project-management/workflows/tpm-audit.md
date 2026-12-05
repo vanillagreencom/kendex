@@ -731,7 +731,7 @@ Return per § 13 with the `tmp/audit-project-order-YYYYMMDD-HHMMSS.json` hint an
 
 **Skip if** MODE = project-order: §§ 2-10 built none of these (§ 1.1).
 
-MODE = single checks the team-prefix and proposed-item rows only.
+MODE = single checks the team-prefix rule. For a proposed filing, also check the proposed-item rule below. For `source: "triage"`, check § 14's Triage fields and the [output schema](../schemas/audit-output.md#issue-mode) input coverage rule.
 
 Any invariant failing sends you back before the JSON is built.
 
@@ -764,7 +764,7 @@ File: tmp/audit-[MODE]-YYYYMMDD-HHMMSS.json
 
 ## 14. Single-Item Mode
 
-One filing or one Triage batch: the creation bar, a title-level duplicate check, explicit supersession and relation confirmation, the label set and the placement, then § 12 and § 13. No other section runs: no contracts, no inferred relation or hierarchy analysis, no comparison-set bodies, and no § 6 cancellation sweep.
+Run the checks below for one filing or one Triage batch, then § 12 and § 13. Skip contracts, inferred relation or hierarchy analysis, comparison-set bodies outside step 4's title check, and the § 6 cancellation sweep.
 
 1. **Input.** Read the file as § 1.1 reads `issues` mode.
    - It holds one proposed entry, or for `source: "triage"`, one or more distinct existing Linear identifiers. Neither form takes a `hierarchy_contract`.
@@ -796,7 +796,7 @@ One filing or one Triage batch: the creation bar, a title-level duplicate check,
 
    For Triage, also compare the batch against itself. If two inputs describe the same problem and both clear the bar, choose one to accept and name it as the duplicate target. A duplicate must point to an active kept issue or a batch entry that will be accepted.
 
-   This same read gives a `create` its `create_fields.supersession` in the § 6.1 form: each confirmed `supersedes[]` entry by its `when`, else `none found; searched: [TERMS]`, naming the title terms checked against the open titles.
+   For a proposed `create`, use this read for `create_fields.supersession` in the § 6.1 form: each confirmed `supersedes[]` entry by its `when`, else `none found; searched: [TERMS]` with the title terms checked against the open titles.
 
 5. **Action.** § 10.1, then `create` or `skip`. No other action.
    - A proposed `create` fills `create_fields` per § 10.2.
@@ -811,6 +811,6 @@ One filing or one Triage batch: the creation bar, a title-level duplicate check,
 - Read each item's full live description and source. Judge its opening against rule 6 of [the issue description template](../templates/issue-description-template.md). If either block fails, supply both blocks in plain words as `create_fields.opening`. Otherwise return the existing blocks verbatim in that field.
 - Reserve hierarchy and supersession writes for proposed filings. Do not sweep or make dispositions for the comparison set.
 
-Return per § 13 with `mode: "single"` in [audit-output.md](../schemas/audit-output.md)'s issue-mode shape. The Triage form carries `source: "triage"` and accounts for every input across `issues[]` and `departed[]`.
+Return both forms per § 13 in the [output schema](../schemas/audit-output.md#issue-mode)'s issue-mode shape with `mode: "single"`. Use `source: "triage"` for a Triage batch.
 
 For an authorized single filing, [audit-issues § 4.1](audit-issues.md#41-delegate) runs this section in the filing session: the row goes straight to its § 5, and no file is written.
