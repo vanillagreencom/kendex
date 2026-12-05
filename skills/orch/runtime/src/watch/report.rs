@@ -753,48 +753,66 @@ fn render_headroom(out: &mut String, roster: &Roster, now: u64) {
         (Harness::Pi, "Pi"),
     ] {
         let mut count = 0;
-        let mut missing = 0;
+        let mut read = 0;
+        let mut unread = Vec::new();
         let mut total = 0.0;
         let mut rate_limited = false;
         for account in roster.report_readings(harness, now) {
             count += 1;
-            if account.plan_ended() {
-                // An ended plan contributes no capacity.
-            } else if let Some(room) = account.headroom_pct.filter(|_| account.measured()) {
+            if let Some(room) = account.headroom_pct.filter(|_| account.measured()) {
+                read += 1;
                 total += room;
                 rate_limited |= account.status == "rate_limited";
             } else {
-                missing += 1;
+                let cause = if account.plan_ended() {
+                    "plan ended"
+                } else {
+                    match account.status.as_str() {
+                        "expired" => "sign-in needed",
+                        "no_credentials" => "credentials unavailable",
+                        "no_usage_data" => "no usable usage figures",
+                        "rate_limited" => "rate limited",
+                        _ => "reading failed",
+                    }
+                };
+                let alias = account.alias.replace(['\r', '\n'], " ");
+                unread.push(format!("{alias} ({cause})"));
             }
         }
         if count == 0 {
             continue;
         }
-        let accounts = if count == 1 { "account" } else { "accounts" };
         if roster.provider_failure.is_some() {
+            let accounts = if count == 1 { "account" } else { "accounts" };
             writeln!(
                 out,
                 "- {label}: remaining usage is unavailable after an incomplete provider read ({count} known {accounts})."
             )
             .expect("writing to a String");
-        } else if missing != 0 {
+        } else if read == 0 {
             writeln!(
                 out,
-                "- {label}: usage could not be read for {missing} of {count} {accounts}."
+                "- {label}: no usage readings for {}.",
+                unread.join(", ")
             )
             .expect("writing to a String");
         } else {
-            let average = total / f64::from(count);
+            let average = total / f64::from(read);
+            let accounts = if read == 1 { "account" } else { "accounts" };
             let qualification = if rate_limited {
                 ", using saved readings where refreshes were rate limited"
             } else {
                 ""
             };
-            writeln!(
+            write!(
                 out,
-                "- {label}: {average:.0}% remaining on average ({count} {accounts}){qualification}."
+                "- {label}: {average:.0}% remaining on average ({read} {accounts} read){qualification}."
             )
             .expect("writing to a String");
+            if !unread.is_empty() {
+                write!(out, " No reading for {}.", unread.join(", ")).expect("writing to a String");
+            }
+            out.push('\n');
         }
     }
 }

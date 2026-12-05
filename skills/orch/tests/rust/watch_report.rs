@@ -4780,33 +4780,51 @@ fn report_uses_one_headroom_line_per_provider_and_represents_unread_accounts() {
     for (local_reading, provider_reading, second_reading, expected) in [
         (
             local_ok,
+            "ok room 20 2026-10-05T00:00:00Z",
+            "unreachable unmeasured - -",
+            "- Claude: 20% remaining on average (1 account read). No reading for claude-private2 (reading failed).",
+        ),
+        (
+            local_ok,
             "rate_limited room 20 2026-10-05T00:00:00Z",
             second_ok,
-            "- Claude: 47% remaining on average (2 accounts), using saved readings where refreshes were rate limited.",
+            "- Claude: 47% remaining on average (2 accounts read), using saved readings where refreshes were rate limited.",
         ),
         (
             local_ok,
             "unreachable unmeasured - -",
             second_ok,
-            "- Claude: 67% remaining on average (2 accounts).",
+            "- Claude: 67% remaining on average (2 accounts read).",
         ),
         (
             local_ok,
             "rate_limited unmeasured - -",
             second_ok,
-            "- Claude: 67% remaining on average (2 accounts).",
+            "- Claude: 67% remaining on average (2 accounts read).",
         ),
         (
             "rate_limited room 36 2026-10-05T00:00:00Z",
             "unreachable unmeasured - -",
             second_ok,
-            "- Claude: 55% remaining on average (2 accounts), using saved readings where refreshes were rate limited.",
+            "- Claude: 55% remaining on average (2 accounts read), using saved readings where refreshes were rate limited.",
+        ),
+        (
+            "unreachable unmeasured - -",
+            "unreachable unmeasured - -",
+            "expired unmeasured - -",
+            "- Claude: no usage readings for provider-copy (reading failed), claude-private2 (sign-in needed).",
+        ),
+        (
+            "unreachable unmeasured - -",
+            "no_credentials unmeasured - -",
+            "no_usage_data unmeasured - -",
+            "- Claude: no usage readings for provider-copy (credentials unavailable), claude-private2 (no usable usage figures).",
         ),
         (
             local_ok,
-            "ok room 20 2026-10-05T00:00:00Z",
-            "unreachable unmeasured - -",
-            "- Claude: usage could not be read for 1 of 2 accounts.",
+            "rate_limited room 20 2026-10-05T00:00:00Z",
+            "plan_ended walled 0 -",
+            "- Claude: 20% remaining on average (1 account read), using saved readings where refreshes were rate limited. No reading for claude-private2 (plan ended).",
         ),
     ] {
         let mut first = account_record("claude-private", "local", local_reading);
@@ -4841,10 +4859,10 @@ fn report_uses_one_headroom_line_per_provider_and_represents_unread_accounts() {
                     .collect::<Vec<_>>(),
                 [
                     expected,
-                    "- Codex: usage could not be read for 1 of 1 account.",
-                    "- Pi: usage could not be read for 1 of 1 account.",
+                    "- Codex: no usage readings for codex-private (reading failed).",
+                    "- Pi: no usage readings for pi-private (reading failed).",
                 ],
-                "local={local_reading}, provider={provider_reading}\n{body}"
+                "local={local_reading}, provider={provider_reading}, second={second_reading}\n{body}"
             );
         }
     }
