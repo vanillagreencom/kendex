@@ -55,21 +55,20 @@ pub enum Close {
 }
 
 /// The standalone relaunch command requires the fleet's recorded socket
-/// unless its invocation already carries explicit reach.
+/// or a guarded Herdr controller. The launch still resolves the lane itself.
 pub fn require_controller_socket(settings: &Settings, path: &Path) -> Result<()> {
-    if settings.reach.is_none()
-        && fleet_view(path)?
-            .overseer
-            .as_ref()
-            .and_then(overseer_socket)
-            .is_none()
-    {
-        return Err(refused(
-            "server-socket-unrecorded",
-            &[("field", "server_socket")],
-        ));
+    if settings.reach.is_some() {
+        return Ok(());
     }
-    Ok(())
+    if let Some(controller) = fleet_view(path)?.overseer
+        && (controller.herdr()?.is_some() || overseer_socket(&controller).is_some())
+    {
+        return Ok(());
+    }
+    Err(refused(
+        "server-socket-unrecorded",
+        &[("field", "server_socket")],
+    ))
 }
 
 /// The relaunch of `item`'s local lane from its record, once its session
@@ -183,23 +182,27 @@ pub fn launch_server(
     let lane = fleet.lanes.iter().find(|lane| lane.item == item);
     let route = tmux_launch_route(path, lane, &fleet.intents, &fleet.fleet_log)?;
     let session = super::fleet_tmux_session(path)?;
-    let (server, _) =
-        match super::local_launch_endpoint(&run, route, fleet.overseer.as_ref(), true)? {
-            Some(super::LaunchEndpoint::Exact {
-                server,
-                create_session,
-            }) => run
-                .engine
-                .live_fleet_server(server, session.as_deref(), create_session)?,
-            Some(super::LaunchEndpoint::Restart {
-                previous,
-                controller,
-            }) => run.engine.restart_fleet_server(
-                &previous,
-                controller.as_ref(),
-                session.as_deref(),
-            )?,
-            None => run.engine.fleet_server(None, session.as_deref())?,
-        };
+    let (server, _) = match super::local_launch_endpoint(
+        &run,
+        route,
+        fleet.overseer.as_ref(),
+        &fleet.lane_tmux_servers,
+        true,
+    )? {
+        Some(super::LaunchEndpoint::Exact {
+            server,
+            create_session,
+        }) => run
+            .engine
+            .live_fleet_server(server, session.as_deref(), create_session)?,
+        Some(super::LaunchEndpoint::Restart {
+            previous,
+            controller,
+        }) => {
+            run.engine
+                .restart_fleet_server(&previous, controller.as_ref(), session.as_deref())?
+        }
+        None => run.engine.fleet_server(None, session.as_deref())?,
+    };
     Ok(server)
 }

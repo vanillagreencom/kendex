@@ -71,6 +71,8 @@ pub struct Status {
     pub open_intents: Vec<OpenIntent>,
     #[serde(flatten)]
     pub caller: Option<CallerAnswer>,
+    #[serde(rename = "binding", skip_serializing_if = "Option::is_none")]
+    pub herdr_binding: Option<Binding>,
 }
 
 /// The status of the controller the record at `path` holds; `record-missing`
@@ -81,11 +83,42 @@ pub fn status(
     settings: &EngineSettings,
     caller: Option<&CallerKey>,
 ) -> Result<Status> {
+    status_for(path, settings, caller, None)
+}
+
+pub fn status_herdr(
+    path: &Path,
+    settings: &EngineSettings,
+    terminal: &host::HerdrTerminal,
+) -> Result<Status> {
+    status_for(path, settings, None, Some(terminal))
+}
+
+/// A confined hook can prove its published foreground through its ancestry
+/// without opening a core socket.
+pub fn proves_herdr_hook(
+    binding: &host::HerdrController,
+    settings: &EngineSettings,
+) -> Result<bool> {
+    let binaries = settings.harness_binaries.get()?;
+    binding.serves_hook(&|name| {
+        crate::harness::Harness::ALL.iter().any(|harness| {
+            harness.owns_process_of(binaries.get(harness).map(std::path::PathBuf::as_path), name)
+        })
+    })
+}
+
+fn status_for(
+    path: &Path,
+    settings: &EngineSettings,
+    caller: Option<&CallerKey>,
+    terminal: Option<&host::HerdrTerminal>,
+) -> Result<Status> {
     let doc = record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
         path: path.to_path_buf(),
     })?;
     let overseer = record::field(path, &doc, MEMBER)?;
-    status_of(path, &doc, overseer, settings, caller)
+    status_of(path, &doc, overseer, settings, caller, terminal)
 }
 
 /// Find the pane a recorded tmux session names before checking its server.
@@ -110,7 +143,7 @@ pub fn tmux_status(
     let Some((doc, overseer)) = tmux_record(path, None)? else {
         return Ok(None);
     };
-    status_of(path, &doc, Some(overseer), settings, Some(caller)).map(Some)
+    status_of(path, &doc, Some(overseer), settings, Some(caller), None).map(Some)
 }
 
 fn tmux_record(path: &Path, session: Option<&str>) -> Result<Option<(record::Document, Overseer)>> {
@@ -134,6 +167,7 @@ fn status_of(
     overseer: Option<Overseer>,
     settings: &EngineSettings,
     caller: Option<&CallerKey>,
+    terminal: Option<&host::HerdrTerminal>,
 ) -> Result<Status> {
     let member: Option<Value> = record::field(path, doc, MEMBER)?;
     let open_intents = crate::journal::intents(path, doc)?
@@ -145,9 +179,21 @@ fn status_of(
             target: i.target,
         })
         .collect();
-    let live = match &overseer {
-        Some(overseer) => live(overseer, settings, caller.and_then(|c| c.socket))?,
-        None => false,
+    let live = match (&overseer, terminal) {
+        (Some(overseer), Some(terminal)) => {
+            let binding = overseer
+                .herdr()?
+                .filter(|binding| binding.terminal.matches_named(terminal))
+                .filter(|_| overseer.extra.get("off").is_none_or(Value::is_null))
+                .ok_or_else(|| Error::refused("hc-caller-unproved", &[]))?;
+            if !proves_herdr_hook(&binding, settings)? {
+                return Err(Error::refused("hc-caller-unproved", &[]));
+            }
+            true
+        }
+        (None, Some(_)) => return Err(Error::refused("hc-caller-unproved", &[])),
+        (Some(overseer), None) => live(overseer, settings, caller.and_then(|c| c.socket))?,
+        (None, None) => false,
     };
     let word = |key: &str| member.as_ref().map_or_else(String::new, |m| text(&m[key]));
     let caller = caller.map(|c| {
@@ -187,6 +233,7 @@ fn status_of(
         live,
         open_intents,
         caller,
+        herdr_binding: terminal.map(|_| Binding::Bound),
     })
 }
 

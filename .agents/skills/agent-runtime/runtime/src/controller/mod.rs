@@ -154,6 +154,7 @@ pub const PREDECESSOR_SESSION_KEYS: &[&str] = &[
 /// The keys the succession compare-and-swap requires equal, less
 /// `session_id` and `pending`, which it judges on their own.
 pub const OVERSEER_COMPARE_KEYS: &[&str] = &[
+    HERDR_BINDING,
     "server",
     "server_start",
     "pane",
@@ -191,6 +192,30 @@ pub struct NativeLookup {
 }
 
 impl Overseer {
+    pub fn tmux_identity(&self) -> crate::Result<Option<(u64, Option<u64>)>> {
+        if self.herdr()?.is_some() {
+            return Ok(None);
+        }
+        let number = |key: &str| self.extra.get(key).and_then(crate::effects::pid_value);
+        Ok(number("server").map(|pid| (pid, number("server_start"))))
+    }
+
+    pub fn tmux_endpoint(&self) -> crate::Result<Option<crate::intent::TmuxEndpoint>> {
+        let (Some(socket), Some((pid, Some(start)))) =
+            (crate::effects::overseer_socket(self), self.tmux_identity()?)
+        else {
+            return Ok(None);
+        };
+        let endpoint = crate::intent::TmuxEndpoint { socket, pid, start };
+        if !endpoint.valid() {
+            return Err(crate::Error::refused(
+                "controller-tmux-endpoint-invalid",
+                &[],
+            ));
+        }
+        Ok(Some(endpoint))
+    }
+
     pub fn native_lookup(&self) -> Option<NativeLookup> {
         let word = |key| self.extra.get(key).and_then(Value::as_str);
         let harness = Harness::parse(word("harness")?)?;
@@ -221,17 +246,6 @@ impl Overseer {
                 Err(invalid())
             }
             None => Ok(None),
-        }
-    }
-
-    pub fn require_tmux_actions(&self) -> crate::Result<()> {
-        if self.herdr()?.is_some() {
-            Err(crate::Error::refused(
-                "hc-controller-operation-unsupported",
-                &[],
-            ))
-        } else {
-            Ok(())
         }
     }
 }

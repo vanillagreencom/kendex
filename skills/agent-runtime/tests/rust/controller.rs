@@ -340,6 +340,36 @@ fn a_request_the_hand_over_refuses_before_any_intent_writes_nothing() {
     );
 }
 
+#[test]
+fn malformed_departed_servers_refuse_a_transfer_before_reserving_it() {
+    let world = World::new();
+    let record = world.root().join("workflow-state-oversee.json");
+    let request = write(&world.root().join("request.json"), &dead_transfer());
+    let mut words = args(&["transfer"], &record, Some(&request));
+    words.extend(world.reach());
+    let endpoint = json!({"socket": world.socket(), "pid": 123, "start": 456});
+    let mut conflict = endpoint.clone();
+    conflict["start"] = json!(457);
+    for (retained, expected) in [
+        (
+            json!([{"socket": "", "pid": 123, "start": 456}]),
+            "lane-tmux-endpoint-invalid",
+        ),
+        (json!([endpoint, conflict]), "lane-tmux-endpoint-conflict"),
+        (json!({"socket": world.socket()}), "record-shape"),
+        (Value::Null, "record-shape"),
+    ] {
+        let mut fleet: Value = serde_json::from_str(FLEET).unwrap();
+        fleet["lane_tmux_servers"] = retained;
+        let before = world.record(&record, &serde_json::to_string_pretty(&fleet).unwrap());
+        let (key, _) = refusal(&world.controller(world.root(), &words, &[]));
+        assert_eq!(key, expected);
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), before);
+    }
+    assert!(world.log("tmux.log").is_empty());
+    assert!(world.log("mail.log").is_empty());
+}
+
 /// A request that names no mailbox, or no server where its record names
 /// none, is refused before any intent, job or server: its key names what
 /// is missing, the record keeps its bytes, no server is asked and no notice

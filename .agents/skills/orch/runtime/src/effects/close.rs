@@ -295,7 +295,7 @@ struct LaneSnapshot {
     clippy::disallowed_methods,
     reason = "the close verb's one read of the fleet record before it acts, a snapshot it judges; the close transition re-reads under the lock"
 )]
-fn read_lane(path: &Path, item: &str) -> Result<LaneSnapshot> {
+fn read_lane(path: &Path, item: &str, watch: Option<PathBuf>) -> Result<LaneSnapshot> {
     let snapshot = state::load(path)?.ok_or_else(|| refused("lane-missing", &[("item", item)]))?;
     let fleet = FleetState::view_matching(path, &snapshot.doc, |intent| {
         intent.target == item
@@ -329,12 +329,25 @@ fn read_lane(path: &Path, item: &str) -> Result<LaneSnapshot> {
                             .is_some_and(Value::is_null)
                 }
             };
+            let sockets = fleet.tmux_sockets(watch);
+            let socket = if let Some((server, start)) = lane
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.server.map(|server| (server, launch.server_start)))
+            {
+                match sockets.server(server, start)? {
+                    agent_runtime::effects::Observed::Present(server) => Some(server.socket),
+                    agent_runtime::effects::Observed::Gone { .. }
+                    | agent_runtime::effects::Observed::Unobservable { .. } => {
+                        sockets.candidates(server, start)?.0.first().cloned()
+                    }
+                }
+            } else {
+                sockets.fallback().first().cloned()
+            };
             Ok(LaneSnapshot {
                 lane: (*lane).clone(),
-                socket: fleet
-                    .overseer
-                    .as_ref()
-                    .and_then(agent_runtime::effects::overseer_socket),
+                socket,
                 intents: fleet.intents,
                 valid_mail_root,
                 phase: ops::cycle::phase_window(lane, &fleet.fleet_log),
@@ -363,7 +376,7 @@ pub fn close_lane(
         intents,
         valid_mail_root,
         phase,
-    } = read_lane(path, &r.item)?;
+    } = read_lane(path, &r.item, super::fleet_reach(settings)?.socket)?;
     let who = Identity::of(&lane, &r.identity)?;
     if (r.require_merge || r.recover_close_out) && r.mode != CloseMode::Close {
         return Err(refused(
@@ -694,7 +707,7 @@ struct Close<'a> {
     prechecked: Option<TerminalState>,
     read: CloseRead<'a>,
     lane: &'a Lane,
-    /// The controller record's tmux socket, where the lane's server is
+    /// The lane's recorded tmux socket, where its server is
     /// looked for first.
     socket: Option<PathBuf>,
     journal_root: Option<&'a str>,

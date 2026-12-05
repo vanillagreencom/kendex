@@ -266,6 +266,8 @@ pub(super) fn successor() -> Pending {
 /// `launch.server` is a number.
 pub(super) fn expected() -> OverseerExpected {
     OverseerExpected {
+        runtime: Value::Null,
+        herdr: serde_json::Value::Null,
         server: json!("41020"),
         server_start: json!(1769590000),
         pane: json!("%7"),

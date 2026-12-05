@@ -63,6 +63,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use agent_runtime::clock;
 use agent_runtime::controller::model::{Check, Place, launch_of, record_model_check};
+use agent_runtime::effects::FleetSockets;
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, PANE_DEAD, Pane, PaneFields, PaneState};
 use agent_runtime::observe::{self, IdleTurn, ProcessReading, State, WallAge, WallKind};
@@ -96,7 +97,7 @@ use crate::state::{self, CloseGround, FleetState, Lane, LaneMembers, LaneStatus}
 use agent_runtime::accounts::walk::{self as lane_walk, Chosen, WalkAnswer, WalkRequest, Walked};
 use agent_runtime::accounts::wall::{self as account_wall, AccountWallWrite, WallChannel};
 use agent_runtime::controller::successor::{self as choice, Leaving};
-use agent_runtime::intent::{EffectOp, Obligation, Phase};
+use agent_runtime::intent::{EffectOp, Obligation, TmuxEndpoint};
 
 /// The row kinds this duty keeps, each keyed by the lane's name, pruned
 /// when the lane leaves flight; [`RESTART_ROW`] alone stands until the
@@ -870,7 +871,7 @@ fn ssh_claude_rows(
 fn read_lane<'a>(
     lane: &'a Lane,
     readers: &Readers,
-    sockets: &[PathBuf],
+    sockets: &FleetSockets<'_>,
     host: HostRead,
     account_room: Option<bool>,
     scripts: &Path,
@@ -994,12 +995,15 @@ fn read_lane<'a>(
         });
     };
     let pane_key = Some(format!("{server} {pane_id}"));
-    let pane = match (readers.pane)(
-        sockets,
-        server,
-        launch.and_then(|l| l.server_start),
-        pane_id,
-    ) {
+    let (paths, start) = match sockets.candidates(server, launch.and_then(|l| l.server_start)) {
+        Ok(reach) => reach,
+        Err(error) => {
+            return unread(LaneState::Unreadable {
+                cause: error.key().into(),
+            });
+        }
+    };
+    let pane = match (readers.pane)(paths, server, start, pane_id) {
         Reading::Live(PaneState::Running(fields)) => Reading::Live(fields),
         // A pane its server keeps after its process exited holds no
         // session: a local lane has ended, its kept screen the closing
@@ -1152,13 +1156,7 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         Ok(caps) => (HostRead::of(&scripts, lane, caps), Some(caps.files)),
     };
     let readers = Readers::kernel();
-    let sockets = agent_runtime::effects::fleet_sockets(
-        fleet
-            .overseer
-            .as_ref()
-            .and_then(agent_runtime::effects::overseer_socket),
-        crate::effects::fleet_reach(settings)?.socket,
-    );
+    let sockets = fleet.tmux_sockets(crate::effects::fleet_reach(settings)?.socket);
     let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
@@ -1212,6 +1210,7 @@ pub(crate) fn judge(
     };
     let readers = Readers::kernel();
     let sockets = agent_runtime::effects::fleet_sockets(
+        &[],
         socket.map(Path::to_path_buf),
         crate::effects::fleet_reach(settings)
             .ok()
@@ -1315,6 +1314,10 @@ pub fn watch_state_dir(claim_store: &Path) -> &Path {
 /// host whose capability line could not be read is the pass's failure once,
 /// and its lanes are left unjudged this pass.
 pub fn observe(pass: &Pass) -> Produced {
+    observe_with_runner(pass, None)
+}
+
+pub(super) fn observe_with_runner(pass: &Pass, runner: Option<(&TmuxEndpoint, &str)>) -> Produced {
     let mut out = Produced::default();
     let cap = pass.settings.tail_lines as usize;
     // The hosts of the lanes this pass judges, the in-flight ones alone: a
@@ -1360,13 +1363,7 @@ pub fn observe(pass: &Pass) -> Produced {
     }
     hosted::prune_close_markers(pass, &mut out);
     hosted::complete_parks(pass, &mut out);
-    let sockets = agent_runtime::effects::fleet_sockets(
-        pass.fleet
-            .overseer
-            .as_ref()
-            .and_then(agent_runtime::effects::overseer_socket),
-        pass.server.map(Path::to_path_buf),
-    );
+    let sockets = pass.fleet.tmux_sockets(pass.server.map(Path::to_path_buf));
     let observed: Vec<Observed> = in_flight
         .iter()
         .filter_map(|lane| {
@@ -1451,7 +1448,13 @@ pub fn observe(pass: &Pass) -> Produced {
     };
     let mut unread = BTreeMap::new();
     if let Ok(fleet) = &current {
-        observe_lane_records(&Pass { fleet, ..*pass }, &hosts, &mut unread, &mut out);
+        observe_lane_records(
+            &Pass { fleet, ..*pass },
+            runner,
+            &hosts,
+            &mut unread,
+            &mut out,
+        );
     }
     for mut obs in hosted_exits {
         let cause = match &current {
@@ -1474,6 +1477,7 @@ pub fn observe(pass: &Pass) -> Produced {
 
 fn observe_lane_records(
     pass: &Pass,
+    runner: Option<(&TmuxEndpoint, &str)>,
     hosts: &Hosts,
     unread: &mut BTreeMap<String, String>,
     out: &mut Produced,
@@ -1490,7 +1494,7 @@ fn observe_lane_records(
     handoffs(pass, hosts, unread, out);
     model_facts(pass, hosts, out);
     if let Some(session) = pass.session {
-        strays(session, pass, out);
+        strays(session, pass, runner, out);
     }
 }
 
@@ -3876,7 +3880,11 @@ const STRAY_HELD: &str = "held";
 /// pane not yet recorded, is held one pass: a launch records its pane
 /// before that pass, and a lost launch's window is reported then. An
 /// unreadable listing, receipt set or fleet state reports nothing.
-fn strays(session: &str, pass: &Pass, out: &mut Produced) {
+fn strays(session: &str, pass: &Pass, runner: Option<(&TmuxEndpoint, &str)>, out: &mut Produced) {
+    if !pass.fleet.lane_tmux_servers.is_empty() {
+        strays_on_recorded_servers(session, pass, runner, out);
+        return;
+    }
     let socket = pass
         .fleet
         .overseer
@@ -3896,6 +3904,9 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
     };
     let mut known: BTreeSet<String> = receipts.into_iter().collect();
     known.extend(pass.own_panes.iter().cloned());
+    if let Some((_, pane)) = runner.filter(|(origin, _)| origin.pid == server) {
+        known.insert(pane.to_owned());
+    }
     for lane in &fleet.lanes {
         if let Some(pane) = lane.launch.as_ref().and_then(|l| l.pane.clone()) {
             known.insert(pane);
@@ -3911,17 +3922,11 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
     }
     let mut asked = false;
     for intent in fleet.intents.iter().filter(|i| i.open()) {
-        let pane = match &intent.phase {
-            Some(Phase::Opening { opening }) => opening.pane.clone(),
-            Some(
-                Phase::WindowOpened { opened }
-                | Phase::Delivering { opened, .. }
-                | Phase::Delivered { opened, .. }
-                | Phase::IdentityRead { opened, .. },
-            ) => Some(opened.pane.clone()),
-            Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) | None => None,
-        };
-        known.extend(pane);
+        known.extend(
+            intent
+                .tmux_site()
+                .and_then(|(_, _, pane)| pane.map(str::to_owned)),
+        );
         // A window an effect opened with nothing typed stands in its set
         // before any outcome or phase names it; a window asked stands
         // there until its pane is recorded.
@@ -3938,6 +3943,9 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
+                | Obligation::MixedTransfer { .. }
+                | Obligation::HerdrOpen { .. }
+                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -3947,14 +3955,167 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
             }
         }
     }
+    stray_windows(pass.baseline, server, None, windows, &known, asked, out);
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the stray sweep lists the session on each exact recorded server and reports windows without acting"
+)]
+fn strays_on_recorded_servers(
+    session: &str,
+    pass: &Pass,
+    runner: Option<(&TmuxEndpoint, &str)>,
+    out: &mut Produced,
+) {
+    use agent_runtime::effects::Observed;
+    let mut endpoints = pass.fleet.lane_tmux_servers.clone();
+    if let Some(controller) = &pass.fleet.overseer {
+        match controller.tmux_endpoint() {
+            Ok(Some(server)) => endpoints.push(server),
+            Ok(None) => {}
+            Err(error) => {
+                fail(out, error.to_string());
+                return;
+            }
+        }
+    }
+    let sockets = pass.fleet.tmux_sockets(pass.server.map(Path::to_path_buf));
+    let mut checked = BTreeSet::new();
+    let mut inventories = Vec::new();
+    for endpoint in &endpoints {
+        if !checked.insert((endpoint.pid, endpoint.start)) {
+            continue;
+        }
+        let windows = match sockets.server(endpoint.pid, Some(endpoint.start)) {
+            Ok(Observed::Present(server)) => match host::list_windows(&server, session) {
+                Reading::Live(rows) => rows
+                    .into_iter()
+                    .map(|(window, pane, name)| WindowRow { pane, window, name })
+                    .collect(),
+                Reading::Gone => Vec::new(),
+                Reading::Unreadable { .. } => continue,
+            },
+            Ok(Observed::Gone { .. }) => Vec::new(),
+            Ok(Observed::Unobservable { .. }) | Err(_) => continue,
+        };
+        inventories.push((endpoint, windows));
+    }
+    if inventories.is_empty() {
+        return;
+    }
+    // A lane can have been opened between the first fleet read and tmux's
+    // listing. Judge all the inventories against the newer ownership record.
+    let Ok(fleet) = read_fleet(pass.fleet_path) else {
+        return;
+    };
+    for (endpoint, windows) in inventories {
+        let Some((known, asked)) = stray_ownership(&fleet, endpoint, runner, pass.state_dir) else {
+            continue;
+        };
+        stray_windows(
+            pass.baseline,
+            endpoint.pid,
+            Some(endpoint.start),
+            windows,
+            &known,
+            asked,
+            out,
+        );
+    }
+}
+
+fn stray_ownership(
+    fleet: &FleetState,
+    endpoint: &TmuxEndpoint,
+    runner: Option<(&TmuxEndpoint, &str)>,
+    state_dir: &Path,
+) -> Option<(BTreeSet<String>, bool)> {
+    let mut known = BTreeSet::new();
+    if let Some((_, pane)) =
+        runner.filter(|(server, _)| endpoint.names(server.pid, Some(server.start)))
+    {
+        known.insert(pane.to_owned());
+    }
+    for lane in &fleet.lanes {
+        if let Some(launch) = &lane.launch
+            && launch
+                .server
+                .is_some_and(|pid| endpoint.names(pid, launch.server_start))
+        {
+            known.extend(launch.pane.iter().cloned());
+        }
+    }
+    if let Some(controller) = &fleet.overseer
+        && controller
+            .tmux_identity()
+            .ok()?
+            .is_some_and(|(pid, start)| endpoint.names(pid, start))
+    {
+        known.extend(
+            controller
+                .extra
+                .get("pane")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+    let mut asked = false;
+    for intent in fleet.intents.iter().filter(|i| i.open()) {
+        if let Some((pid, start, pane)) = intent.tmux_site()
+            && endpoint.names(pid, Some(start))
+        {
+            known.extend(pane.map(str::to_owned));
+            match agent_runtime::effects::tmux_receipt_pane(state_dir, &intent.id) {
+                Reading::Live(pane) => {
+                    known.insert(pane);
+                }
+                Reading::Gone => {}
+                Reading::Unreadable { .. } => return None,
+            }
+        }
+        for obligation in intent
+            .obligations
+            .iter()
+            .flat_map(|set| set.standing_obligations())
+        {
+            if let Obligation::Pane {
+                pane,
+                server,
+                server_start,
+            } = obligation
+                && endpoint.names(*server, *server_start)
+            {
+                known.insert(pane.clone());
+            }
+            asked |= matches!(obligation, Obligation::Window { server, server_start }
+                if endpoint.names(*server, Some(*server_start)));
+        }
+    }
+    Some((known, asked))
+}
+
+fn stray_windows(
+    baseline: &Baseline,
+    server: u64,
+    start: Option<u64>,
+    windows: Vec<WindowRow>,
+    known: &BTreeSet<String>,
+    asked: bool,
+    out: &mut Produced,
+) {
+    let prefix = start.map_or_else(
+        || format!("{server} "),
+        |start| format!("{server}:{start} "),
+    );
     let mut seen = BTreeSet::new();
     for window in windows {
         if known.contains(&window.pane) {
             continue;
         }
-        let key = format!("{server} {}", window.pane);
+        let key = format!("{prefix}{}", window.pane);
         seen.insert(key.clone());
-        match pass.baseline.get("stray-window", &key) {
+        match baseline.get("stray-window", &key) {
             None if asked => {
                 out.changes
                     .push(set("stray-window", &key, STRAY_HELD.to_owned()));
@@ -3973,8 +4134,8 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
         out.changes
             .push(set("stray-window", &key, "reported".to_owned()));
     }
-    for key in pass.baseline.identities("stray-window") {
-        if !seen.contains(&key) {
+    for key in baseline.identities("stray-window") {
+        if (start.is_none() || key.starts_with(&prefix)) && !seen.contains(&key) {
             out.changes.push(clear("stray-window", &key));
         }
     }
@@ -4880,6 +5041,105 @@ mod tests {
         doc
     }
 
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the stray inventory fixture owns its valid and unreadable receipt files"
+    )]
+    fn stray_inventory_joins_ownership_by_server_before_using_the_pane_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflow-state-oversee.json");
+        let a = TmuxEndpoint {
+            socket: dir.path().join("a"),
+            pid: 101,
+            start: 10,
+        };
+        let b = TmuxEndpoint {
+            socket: dir.path().join("b"),
+            pid: 202,
+            start: 20,
+        };
+        let runner = Some((&b, "%4"));
+        let intent = "launch-session:ken-2:1-1";
+        let receipt = agent_runtime::record::receipt_path(dir.path(), intent);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(
+            &receipt,
+            json!({
+                "intent": intent, "pane": "%2", "pid": 301, "written_at": "2026-12-01T00:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let raw: Document = serde_json::from_value(json!({
+            "lane_tmux_servers": [a],
+            "controller": {
+                "pane": "%1", "server": b.pid, "server_start": b.start, "server_socket": b.socket,
+            },
+            "lanes": [
+                {"item": "ken-1", "status": "running", "launch": {"pane": "%5", "server": a.pid}},
+            ],
+            "intents": [{
+                "id": intent, "op": "launch-session", "target": "ken-2",
+                "created_at": "2026-12-01T00:00:00Z", "outcome": "not-started",
+                "phase": {
+                    "phase": "opening", "server": b.pid, "server_start": b.start,
+                    "socket": b.socket, "since_ms": 0,
+                },
+                "obligations": {"standing": [
+                    {"kind": "pane", "server": b.pid, "server_start": b.start, "pane": "%3"},
+                    {"kind": "pane-unaddressed", "pane": "%6"},
+                ]},
+            }],
+        }))
+        .unwrap();
+        let fleet = FleetState::view_matching(&path, &raw, |_| true).unwrap();
+        let (known, asked) = stray_ownership(&fleet, &a, runner, dir.path()).unwrap();
+        assert_eq!(known, BTreeSet::from(["%5".into()]));
+        let windows = ["%1", "%2", "%3", "%4", "%5", "%6"]
+            .into_iter()
+            .map(|pane| WindowRow {
+                pane: pane.into(),
+                window: "@1".into(),
+                name: "window".into(),
+            })
+            .collect();
+        let mut out = Produced::default();
+        stray_windows(
+            &Baseline::default(),
+            a.pid,
+            Some(a.start),
+            windows,
+            &known,
+            asked,
+            &mut out,
+        );
+        let panes: Vec<_> = out
+            .events
+            .iter()
+            .filter_map(|event| {
+                if let Event::StrayWindow { pane, server, .. } = event
+                    && *server == a.pid
+                {
+                    Some(pane.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(panes, ["%1", "%2", "%3", "%4", "%6"]);
+        assert_eq!(
+            stray_ownership(&fleet, &b, runner, dir.path()).unwrap().0,
+            BTreeSet::from(["%1".into(), "%2".into(), "%3".into(), "%4".into()]),
+        );
+        std::fs::write(receipt, "unreadable receipt bytes").unwrap();
+        assert!(stray_ownership(&fleet, &b, runner, dir.path()).is_none());
+        assert_eq!(
+            stray_ownership(&fleet, &a, runner, dir.path()).unwrap().0,
+            known
+        );
+    }
+
     /// A suite row: its name, the state, the run index's count and the
     /// five words, or `None` for a refused shape.
     type Row<'a> = (&'a str, &'a str, Option<usize>, Option<[&'a str; 5]>);
@@ -5028,6 +5288,7 @@ mod tests {
         let fleet = FleetState {
             lanes: Vec::new(),
             overseer: None,
+            lane_tmux_servers: Vec::new(),
             fleet_log: Vec::new(),
             triaged: Vec::new(),
             alert_verdicts: Vec::new(),
@@ -5772,6 +6033,7 @@ mod tests {
         let fleet = FleetState {
             lanes: vec![lane.clone()],
             overseer: None,
+            lane_tmux_servers: Vec::new(),
             fleet_log: Vec::new(),
             triaged: Vec::new(),
             alert_verdicts: Vec::new(),

@@ -269,6 +269,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 |---|---|---|---|
 | `lanes` | object[] | `launch-lane`, `close-lane`, `park-lane`, `reserve-lane`, `release-lane`, `admit`, `state merge`, `record-surface-lane`, the watch | One record per lane ([§ Lane records](#lane-records)). |
 | `tmux` | object | `launch-lane` | `{session}`: the tmux session the fleet's lane windows open in. |
+| `lane_tmux_servers` | object[] | agent-runtime's transfer outcome | Retained tmux endpoints `{socket, pid, start}`, newest departure first. |
 | `controller` | object | agent-runtime's controller transitions, `orch-runtime register --fleet` | The overseer session ([§ Controller](#controller)). |
 | `intents` | object[] | agent-runtime's journal | Operation rows with phase, obligations and outcome. The watch prunes settled rows under [§ Prune](#prune). |
 | `handoff` | object | `record-overseer-ledger` entry `handoff` | The overseer's own hand-off: `{handoff_file, pane_key, session_id, context, written_at}`. |
@@ -284,6 +285,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 The members' rules, in the table's order:
 
 - `tmux`: the first launch writes it. Later launches read it where `AGENT_RUNTIME_TMUX_SESSION` names none ([lane-directive.md § Tmux session](../references/lane-directive.md#tmux-session)).
+- `lane_tmux_servers` preserves local lanes when the controller leaves a tmux server. Each endpoint holds the socket path, server PID and tmux `start_time`. An absent member reads as an empty list. The transfer outcome publishes departures with the new controller binding. It can remove a server only after proving its exact identity gone and finding no lane or open obligation that still refers to it.
 - `intents`: `orch-runtime state inspect --fleet` lists the open ones under `open_intents`.
 - `handoff`: `written_at` is stamped under the fleet log's time rule.
 - `last_backlog_audit`: the [heartbeat audit](../references/heartbeat-audit.md) reads it.
@@ -319,7 +321,9 @@ A cloud lane's close writes one more `close` row: `cloud lane closed; session=ID
 
 - its launch identity: `harness`, `account`, `home`, `home_implicit`, `model`, `class`, `effort`, `cwd`, `permission`, `extra_args`;
 - `home_implicit`, for a Claude home: `true` for the implicit default config dir, `false` for a named one, absent when unknown;
-- its pane: `server`, `server_start`, `server_socket`, `pane`, `window`, `session_rows`;
+- for tmux, `server`, `server_start`, `server_socket`, `pane` and `window`;
+- for Herdr, `runtime: "herdr"` and `herdr: {terminal, original, foreground}`. The terminal holds its core identity and local address. A new binding records the core socket. The original program and foreground each hold a process `{pid, start}`;
+- its hook row file, `session_rows`;
 - its process, `harness_pid` and `harness_start`, and its native `session_id`;
 - `generation`, `pending`, `exit`, `off` and `watch`.
 

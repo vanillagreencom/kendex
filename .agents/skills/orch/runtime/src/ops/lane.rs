@@ -42,7 +42,7 @@ use crate::state::{
 };
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime};
 use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
-use agent_runtime::intent::{Intent, LaunchIdentity, OpenedPane};
+use agent_runtime::intent::{Intent, LaunchIdentity, TmuxOpened};
 use agent_runtime::journal::{self, Env, RecordOutcome, intents};
 use agent_runtime::journal::{new_intent, push_intent};
 
@@ -2152,11 +2152,13 @@ pub(crate) fn tmux_launch_route(
                 )
             })
     });
-    let opened = confirmed.and_then(|intent| intent.phase.as_ref()?.opened());
-    if let Some(opened) = opened.filter(|opened| {
-        opened.hosted_mail_root.is_none()
-            && current.is_none_or(|launch| launch_names_opening(launch, opened))
-    }) && let Some(server) = server_in_receipt(opened)
+    let opened = confirmed
+        .and_then(|intent| intent.phase.as_ref()?.opened())
+        .filter(|opened| opened.hosted_mail_root.is_none())
+        .and_then(|opened| opened.tmux());
+    if let Some(opened) =
+        opened.filter(|opened| current.is_none_or(|launch| launch_names_opening(launch, opened)))
+        && let Some(server) = server_in_receipt(opened)
     {
         return Ok(TmuxLaunchRoute::Recorded { server });
     }
@@ -2175,7 +2177,7 @@ pub(crate) fn tmux_launch_route(
     })
 }
 
-fn launch_names_opening(launch: &LaunchIdentity, opened: &OpenedPane) -> bool {
+fn launch_names_opening(launch: &LaunchIdentity, opened: &TmuxOpened) -> bool {
     launch.server == Some(opened.server)
         && launch
             .server_start
@@ -2183,7 +2185,7 @@ fn launch_names_opening(launch: &LaunchIdentity, opened: &OpenedPane) -> bool {
         && launch.pane.as_deref() == Some(opened.pane.as_str())
 }
 
-fn server_in_receipt(opened: &OpenedPane) -> Option<agent_runtime::host::Server> {
+fn server_in_receipt(opened: &TmuxOpened) -> Option<agent_runtime::host::Server> {
     if opened.socket.is_empty() {
         return None;
     }
@@ -3515,7 +3517,11 @@ pub(super) fn record_launch_outcome(
             record::set(lane, "launch", serde_json::to_value(&r.launch)?);
             if local
                 && let Some(launch) = &r.launch
-                && let Some(opened) = intent.phase.as_ref().and_then(Phase::opened)
+                && let Some(opened) = intent
+                    .phase
+                    .as_ref()
+                    .and_then(Phase::opened)
+                    .and_then(|opened| opened.tmux())
                 && launch_names_opening(launch, opened)
                 && let Some(server) = server_in_receipt(opened)
             {
@@ -5460,21 +5466,25 @@ mod tests {
         fs::write(&path, fleet_fixture()).unwrap();
         let id = intend(&path, &transfer(expected()));
         let opened = agent_runtime::intent::OpenedPane {
-            pane: "%12".into(),
-            server: 41020,
-            server_start: 1_769_590_000,
-            server_process_start: Some("ticks:7".into()),
-            socket: "/tmp/tmux-1000/default".into(),
-            since_ms: 1,
-            session_rows_at_launch: None,
-            brief: Some("/h/handoff.md".into()),
-            session_id: Some("0f6e".into()),
-            baseline: Vec::new(),
+            host: agent_runtime::intent::TerminalHost::Tmux(agent_runtime::intent::TmuxOpened {
+                pane: "%12".into(),
+                server: 41020,
+                server_start: 1_769_590_000,
+                server_process_start: Some("ticks:7".into()),
+                socket: "/tmp/tmux-1000/default".into(),
+                idle_shell: None,
+            }),
+            meta: agent_runtime::intent::OpeningMeta {
+                since_ms: 1,
+                session_rows_at_launch: None,
+                brief: Some("/h/handoff.md".into()),
+                session_id: Some("0f6e".into()),
+                baseline: Vec::new(),
+                home: None,
+                home_implicit: false,
+                hosted_mail_root: None,
+            },
             identity: None,
-            home: None,
-            home_implicit: false,
-            idle_shell: None,
-            hosted_mail_root: None,
         };
         let session = agent_runtime::intent::BoundSession {
             session_id: "0f6e".into(),

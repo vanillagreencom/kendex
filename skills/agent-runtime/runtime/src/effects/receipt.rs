@@ -95,6 +95,28 @@ pub(super) fn read(path: &Path, intent_id: &str) -> Result<Reading> {
     }))
 }
 
+/// A stray inventory can use a receipt only after the fleet journal has
+/// established the intent's server.
+pub fn tmux_receipt_pane(state_dir: &Path, intent_id: &str) -> crate::reading::Reading<String> {
+    use crate::reading::Reading as Read;
+    if Path::new(intent_id)
+        .file_name()
+        .and_then(|name| name.to_str())
+        != Some(intent_id)
+        || intent_id == ".."
+    {
+        return Read::Unreadable {
+            cause: "receipt-intent-invalid",
+        };
+    }
+    match read(&record::receipt_path(state_dir, intent_id), intent_id) {
+        Ok(Reading::Absent) => Read::Gone,
+        Ok(Reading::Present(receipt)) => Read::Live(receipt.pane),
+        Ok(Reading::Invalid { cause }) => Read::Unreadable { cause },
+        Err(error) => Read::Unreadable { cause: error.key() },
+    }
+}
+
 fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -178,6 +200,7 @@ fn receipt_line(path: &str, intent: &str, pane: &str) -> String {
 pub struct HerdrReceipt {
     path: PathBuf,
     attempt: String,
+    controller: bool,
 }
 
 #[derive(Deserialize)]
@@ -196,18 +219,19 @@ enum HerdrOutcome {
     SocketDirectoryUnsafe,
 }
 
+pub enum HerdrOpened {
+    Live {
+        terminal: host::HerdrTerminal,
+        original: crate::process::Identity,
+    },
+    Ended {
+        cause: &'static str,
+    },
+}
+
 impl HerdrReceipt {
     pub fn for_record(record: &Path, attempt: &str) -> Result<Self> {
-        // Env::round_id produces two decimal values. A stored id must not
-        // let a record select a receipt outside its own directory.
-        let valid = attempt.split_once('-').is_some_and(|(time, nonce)| {
-            [time, nonce]
-                .iter()
-                .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
-        });
-        if !valid {
-            return Err(crate::Error::refused("receipt-intent-invalid", &[]));
-        }
+        check_attempt(attempt)?;
         let path = std::path::absolute(record)
             .map_err(|e| crate::Error::io("resolve-receipt", record, e))?;
         let dir = path
@@ -216,6 +240,19 @@ impl HerdrReceipt {
         Ok(Self {
             path: record::receipt_path(dir, attempt),
             attempt: attempt.to_owned(),
+            controller: false,
+        })
+    }
+
+    /// The journal already owns the receipt path and its cleanup. The
+    /// reserved token is still what the guard passes to the original.
+    pub(super) fn for_operation(path: &Path, attempt: &str) -> Result<Self> {
+        check_attempt(attempt)?;
+        Ok(Self {
+            path: std::path::absolute(path)
+                .map_err(|e| crate::Error::io("resolve-receipt", path, e))?,
+            attempt: attempt.to_owned(),
+            controller: true,
         })
     }
 
@@ -252,7 +289,7 @@ impl HerdrReceipt {
         &self,
         core: &host::HerdrCore,
         acknowledged: Option<&host::HerdrTerminal>,
-    ) -> Result<Option<(host::HerdrTerminal, crate::process::Identity)>> {
+    ) -> Result<Option<HerdrOpened>> {
         let Some(bytes) = read_bytes(&self.path)? else {
             return Ok(None);
         };
@@ -270,11 +307,17 @@ impl HerdrReceipt {
         }
         match wire.outcome {
             HerdrOutcome::Opened => {
-                let original = terminal.launch_identity(&self.attempt)?;
-                Ok(Some((terminal, original)))
+                let disposition =
+                    terminal.launch_disposition(&self.attempt, wire.pid, self.controller)?;
+                Ok(Some(match disposition {
+                    host::HerdrLaunchDisposition::Live(original) => {
+                        HerdrOpened::Live { terminal, original }
+                    }
+                    host::HerdrLaunchDisposition::Ended(cause) => HerdrOpened::Ended { cause },
+                }))
             }
             HerdrOutcome::SocketDirectoryUnsafe => {
-                if terminal.socket_directory_refused(&self.attempt, wire.pid)? {
+                if terminal.socket_directory_refused(&self.attempt, wire.pid, self.controller)? {
                     Err(crate::Error::refused(
                         crate::confine::HERDR_SOCKET_DIRECTORY_UNSAFE,
                         &[("hint", "use a dedicated private Herdr socket directory")],
@@ -288,6 +331,21 @@ impl HerdrReceipt {
 
     pub fn remove(&self) {
         remove(&self.path);
+    }
+}
+
+fn check_attempt(attempt: &str) -> Result<()> {
+    // Env::round_id produces two decimal values. Other tokens cannot name
+    // a receipt or be interpolated into a receipt's JSON.
+    let valid = attempt.split_once('-').is_some_and(|(time, nonce)| {
+        [time, nonce]
+            .iter()
+            .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(crate::Error::refused("receipt-intent-invalid", &[]))
     }
 }
 

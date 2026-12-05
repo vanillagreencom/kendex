@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::transition::OverseerExpected;
 use super::{Overseer, Pending};
@@ -407,16 +407,33 @@ fn unreadable_account() -> AccountRead {
     }
 }
 
-/// The controller record's fields the duty reads: the server by pid, its
-/// start where recorded, the pane, and the harness identity the watch
-/// start recorded.
+/// The terminal the controller record names. A tmux server start may be
+/// absent on older records. A Herdr binding carries both exact processes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordHost {
+    Tmux {
+        server: u64,
+        server_start: Option<u64>,
+        pane: String,
+        window: String,
+    },
+    Herdr(crate::host::HerdrController),
+}
+
+impl RecordHost {
+    pub fn predecessor_name(&self) -> String {
+        match self {
+            Self::Tmux { pane, .. } => pane.clone(),
+            Self::Herdr(binding) => herdr_name(binding),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
-    pub server: u64,
-    pub server_start: Option<u64>,
-    pub pane: String,
-    pub window: String,
+    pub host: RecordHost,
     pub generation: Option<u64>,
+    pub session_id: Option<String>,
     pub harness: Option<Harness>,
     pub identity: Option<Identity>,
     pub session_rows: Option<PathBuf>,
@@ -455,20 +472,28 @@ impl Record {
     pub fn read(overseer: Option<&Overseer>) -> Option<Record> {
         let overseer = overseer?;
         let raw = &overseer.extra;
-        let server = number(raw.get("server"))?;
-        let pane = text(raw.get("pane"))?;
-        let pid = number(raw.get("harness_pid")).and_then(|p| u32::try_from(p).ok());
-        let start = text(raw.get("harness_start"));
-        let identity = match (pid, start) {
-            (Some(pid), Some(start)) => Some(Identity { pid, start }),
-            (Some(_), None) | (None, Some(_)) | (None, None) => None,
+        let (host, identity) = match overseer.herdr().ok()? {
+            Some(binding) => {
+                let identity = binding.foreground.clone();
+                (RecordHost::Herdr(binding), Some(identity))
+            }
+            None => {
+                let pid = number(raw.get("harness_pid")).and_then(|p| u32::try_from(p).ok());
+                let start = text(raw.get("harness_start"));
+                let identity = pid.zip(start).map(|(pid, start)| Identity { pid, start });
+                let host = RecordHost::Tmux {
+                    server: number(raw.get("server"))?,
+                    server_start: number(raw.get("server_start")),
+                    pane: text(raw.get("pane"))?,
+                    window: text(raw.get("window")).unwrap_or_default(),
+                };
+                (host, identity)
+            }
         };
         Some(Record {
-            server,
-            server_start: number(raw.get("server_start")),
-            pane,
-            window: text(raw.get("window")).unwrap_or_default(),
+            host,
             generation: overseer.generation,
+            session_id: overseer.session_id.clone(),
             harness: text(raw.get("harness")).as_deref().and_then(Harness::parse),
             identity,
             session_rows: text(raw.get("session_rows")).map(PathBuf::from),
@@ -482,8 +507,27 @@ impl Record {
         })
     }
 
-    pub fn pane_key(&self) -> String {
-        format!("{} {}", self.server, self.pane)
+    pub fn terminal_key(&self) -> String {
+        match &self.host {
+            RecordHost::Tmux { server, pane, .. } => format!("{server} {pane}"),
+            RecordHost::Herdr(binding) => herdr_name(binding),
+        }
+    }
+
+    pub fn predecessor_name(&self) -> String {
+        self.host.predecessor_name()
+    }
+
+    pub(super) fn expected_predecessor(&self, requested: &str) -> crate::Result<OverseerExpected> {
+        let mut expected = self.expected();
+        match &self.host {
+            RecordHost::Tmux { .. } => expected.pane = json!(requested),
+            RecordHost::Herdr(binding) if herdr_name(binding) != requested => {
+                return Err(crate::Error::refused("hc-predecessor-mismatch", &[]));
+            }
+            RecordHost::Herdr(_) => {}
+        }
+        Ok(expected)
     }
 
     /// The successor a dead session's recovery replays: the pending the
@@ -529,6 +573,12 @@ impl Record {
     pub fn expected(&self) -> OverseerExpected {
         let get = |key: &str| self.raw.get(key).cloned().unwrap_or(Value::Null);
         OverseerExpected {
+            herdr: get(super::HERDR_BINDING),
+            runtime: if matches!(self.host, RecordHost::Herdr(_)) {
+                get("runtime")
+            } else {
+                Value::Null
+            },
             server: get("server"),
             server_start: get("server_start"),
             pane: get("pane"),
@@ -536,7 +586,11 @@ impl Record {
             generation: self.generation.map_or(Value::Null, Value::from),
             launch_line: get("launch_line"),
             cwd: get("cwd"),
-            session_id: None,
+            session_id: if matches!(self.host, RecordHost::Herdr(_)) {
+                self.session_id.clone()
+            } else {
+                None
+            },
             pending: self
                 .pending
                 .as_ref()
@@ -544,4 +598,8 @@ impl Record {
                 .unwrap_or(Value::Null),
         }
     }
+}
+
+fn herdr_name(binding: &crate::host::HerdrController) -> String {
+    binding.terminal.local_name()
 }

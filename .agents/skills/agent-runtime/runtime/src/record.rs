@@ -891,7 +891,13 @@ impl DocumentRead {
         Ok(Some((doc, Self { text, ordered })))
     }
 
-    pub(crate) fn store(self, path: &Path, doc: &Document, locking: Locking) -> Result<()> {
+    pub(crate) fn store(
+        self,
+        path: &Path,
+        doc: &Document,
+        locking: Locking,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let unchanged = matches_serialized(path, doc, &self.ordered)?;
         drop(self.ordered);
         locked(path, locking, || {
@@ -907,6 +913,7 @@ impl DocumentRead {
             }
             drop(self.text);
             if !unchanged {
+                before_write()?;
                 replace_serialized_atomically(path, doc)?;
             }
             Ok(())

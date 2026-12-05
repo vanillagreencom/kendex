@@ -73,6 +73,7 @@ pub(super) fn stop_effect(
         intent,
         fleet_log,
         overseer,
+        ..
     } = lane_snapshot_for_intent(run.engine.path, intent_id)?;
     let item = &intent.target;
     let members = LaneMembers::of(run.engine.path, &intent)?;
@@ -1628,6 +1629,7 @@ pub(super) fn reconcile_close(
         intent,
         fleet_log,
         overseer,
+        ..
     } = lane_snapshot_for_intent(run.engine.path, &queued.id)?;
     let intent = &intent;
     let item = &intent.target;
