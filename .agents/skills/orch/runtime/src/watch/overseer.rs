@@ -1445,13 +1445,20 @@ pub fn observe(pass: &Pass, slot: &Slot) -> Produced {
 #[derive(Default)]
 pub struct ControllerObservation<'a> {
     engine: Option<&'a EngineSettings>,
+    fleet: Option<&'a Path>,
 }
 
 impl<'a> ControllerObservation<'a> {
     pub fn new(engine: &'a EngineSettings) -> Self {
         Self {
             engine: Some(engine),
+            fleet: None,
         }
+    }
+
+    pub fn with_wake_record(mut self, fleet: &'a Path) -> Self {
+        self.fleet = Some(fleet);
+        self
     }
 
     pub fn read(&self, pass: &Pass, slot: &Slot, reset_wait_secs: u64) -> Produced {
@@ -1580,6 +1587,22 @@ fn pass_verdict(
             .is_some_and(|told| told.split(' ').any(|told| told == WALLED_STATE)),
         Some(_) | None => false,
     };
+    let guarded_reset = match (&record.host, pass.fleet.overseer.as_ref()) {
+        (RecordHost::Herdr(binding), Some(controller)) if pending => {
+            let field = |kind| pass.baseline.get(kind, &key).unwrap_or("unknown");
+            wake::HerdrReset::row(
+                controller,
+                binding,
+                field(WALL_RESET_ROW),
+                field(WALLED_AT_ROW),
+            )
+        }
+        _ => None,
+    };
+    let reset_confirmed = guarded_reset
+        .as_deref()
+        .zip(runtime.fleet)
+        .and_then(|(row, fleet)| wake::HerdrReset::confirmed(fleet, row));
     let with_room = || {
         reads.as_ref().and_then(|reads| {
             Some(
@@ -1697,6 +1720,19 @@ fn pass_verdict(
             text: "announced-wall room=false".to_owned(),
         };
     }
+    // Once input may have reached this binding, a retained usage banner
+    // leaves the decision with the native receipt instead of the wall walk.
+    if reset_confirmed.is_some()
+        && matches!(
+            verdict,
+            Verdict::Walled {
+                kind: WallKind::Usage,
+                ..
+            }
+        )
+    {
+        verdict = Verdict::Live;
+    }
     let held = pending && working;
     let (case, source, passes_needed) = match &verdict {
         Verdict::Exited { source } => (
@@ -1729,11 +1765,20 @@ fn pass_verdict(
         if verdict == Verdict::Live {
             out.changes.push(clear("overseer-dead", &key));
             out.changes.push(clear(DEAD_ALERT_ROW, &key));
-            if resume && resume_key.is_some() {
-                resume_at_reset(&key, pass, out);
-            }
-            if !held && (!resume || resume_key.is_some()) {
-                end_wall(&key, marks_now.as_ref(), pass, out);
+            if let Some(row) = guarded_reset {
+                if reset_confirmed == Some(true) {
+                    end_wall(&key, marks_now.as_ref(), pass, out);
+                } else if resume || reset_confirmed == Some(false) {
+                    out.changes
+                        .push(set(wake::RESUME_KIND, wake::OVERSEER_TARGET, row));
+                }
+            } else {
+                if resume && resume_key.is_some() {
+                    resume_at_reset(&key, pass, out);
+                }
+                if !held && (!resume || resume_key.is_some()) {
+                    end_wall(&key, marks_now.as_ref(), pass, out);
+                }
             }
             let near_reset = matches!(
                 marks_now.as_ref().and_then(|marks| {
@@ -4029,7 +4074,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             )
             .map_err(|e| e.to_string())
         };
-        let runtime = ControllerObservation::new(&ctx.settings.engine);
+        let runtime = ControllerObservation::new(&ctx.settings.engine).with_wake_record(&ctx.path);
         let mut produced = runtime.read(
             &Pass {
                 fleet: &fleet,

@@ -3261,6 +3261,170 @@ fn write_herdr_fixture(path: &Path, script: &str) {
 }
 
 #[test]
+fn a_directly_adopted_herdr_controller_cannot_deliver_after_holder_loss() {
+    use agent_runtime::launch::shell_quote;
+    use agent_runtime::{process, reading::Reading};
+
+    if !has_herdr() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(&dir.path().join("tmux"), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir().canonicalize().unwrap();
+    let record = agent_runtime::record::fleet_path(&home);
+    let input = dir.path().join("adopted-input");
+    let recovery = dir.path().join("recovery");
+    let recovered_input = dir.path().join("recovered-input");
+    let quote = |path: &Path| shell_quote(path.to_str().unwrap());
+    let core = HerdrCore::with_shell(
+        dir.path().join("hc"),
+        &format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"$#\" \"$$\" > {}\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> {}; done\n",
+            quote(&recovery),
+            quote(&recovered_input),
+        ),
+    );
+    let session = "987f12bd-348b-47dd-af27-640724aa2d60";
+    let transcript = plant_claude_session(&home, &home, session);
+    let original_transcript = std::fs::read(&transcript).unwrap();
+    let claude = dir.path().join("claude");
+    write_herdr_fixture(
+        &claude,
+        &format!(
+            "#!/bin/sh\nstty -echo\nprintf '%s\\n' '❯ ' '  ? for shortcuts'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> {}; done\n",
+            quote(&input),
+        ),
+    );
+    let hc_json = |args: &[&str]| serde_json::from_slice::<Value>(&core.run(args).stdout).unwrap();
+    let terminal = hc_json(&[
+        "run",
+        "--json",
+        "--bg",
+        "--keep",
+        "--cwd",
+        home.to_str().unwrap(),
+        "--",
+        claude.to_str().unwrap(),
+    ]);
+    let address = terminal["address"].as_str().unwrap();
+    let command = || {
+        let mut command = std::process::Command::new(agent_runtime());
+        runner.apply_env(&mut command);
+        command.env("HC_SOCKET", core.root.join("hc.sock")).env(
+            "AGENT_RUNTIME_HARNESS_BINARIES",
+            format!("claude={}", claude.display()),
+        );
+        command
+    };
+    let adoption = command()
+        .args([
+            "controller",
+            "adopt",
+            "--terminal",
+            address,
+            "--harness",
+            "claude",
+            "--cwd",
+            home.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+            "--session-id",
+            session,
+            "--record",
+        ])
+        .arg(&record)
+        .output()
+        .unwrap();
+    assert!(adoption.status.success(), "{}", stderr(&adoption));
+    let binding = runner.fleet()["controller"]["herdr"].clone();
+    assert_eq!(binding["terminal"]["address"], address);
+    let original: process::Identity = serde_json::from_value(binding["original"].clone()).unwrap();
+    let holder = hc_json(&["server", "status", "--json"]);
+    assert_eq!(holder["core"]["id"], binding["terminal"]["core"]["id"]);
+    let pid = u32::try_from(holder["holder"]["pid"].as_u64().unwrap()).unwrap();
+    let Reading::Live(holder) = process::identity(pid) else {
+        panic!("private holder ended")
+    };
+    assert!(
+        process::table()
+            .unwrap()
+            .iter()
+            .any(|proc| proc.pid == original.pid && proc.ppid == pid)
+    );
+    let delivery = |line: &str| {
+        let mut command = command();
+        command
+            .args([
+                "deliver",
+                "--controller-generation",
+                "1",
+                "--bound-secs",
+                "5",
+                "--line",
+                line,
+                "--controller-record",
+            ])
+            .arg(&record);
+        command
+    };
+    let pending = "the adopted program accepts input before its holder ends";
+    let child = delivery(pending)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(
+        "the original adopted program accepted input",
+        SETTLE,
+        || std::fs::read_to_string(&input).is_ok_and(|text| text.trim() == pending),
+    );
+    assert!(matches!(process::still_runs(&holder), Reading::Live(_)));
+    assert!(matches!(process::still_runs(&original), Reading::Live(_)));
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_until("the recorded terminal reports holder loss", SETTLE, || {
+        let detail = hc_json(&["get", "--json", address]);
+        detail["reason"] == "holder_lost" && detail["pid"].is_null()
+    });
+    let answer = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&answer.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", stderr(&answer)));
+    assert_eq!(answer["result"]["delivery"], "unconfirmed", "{answer}");
+    assert_eq!(answer["result"]["cause"], "pane-gone", "{answer}");
+
+    core.run(&["server", "restart", "--json"]);
+    let guard = core.root.join(".local/bin/agent-terminal-shell");
+    wait_until(
+        "the exact address relaunched only the recovery guard",
+        SETTLE,
+        || {
+            let detail = hc_json(&["get", "--json", address]);
+            detail["argv"] == json!([guard])
+                && detail["pid"].as_u64().is_some_and(|pid| {
+                    std::fs::read_to_string(&recovery)
+                        .is_ok_and(|line| line.trim() == format!("0 {pid}"))
+                })
+        },
+    );
+    let refused = delivery("fresh input cannot reach the recovery guard")
+        .output()
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&refused.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", stderr(&refused)));
+    assert_eq!(answer["refusal"]["key"], "hc-program-mismatch", "{answer}");
+    assert_eq!(runner.fleet()["controller"]["herdr"], binding);
+    assert_eq!(std::fs::read(&transcript).unwrap(), original_transcript);
+    assert!(!recovered_input.exists());
+}
+
+#[test]
 fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
     if !has_herdr() {
         return;
@@ -11164,6 +11328,186 @@ fn lanes_keep_exact_reach_across_two_tmux_departures() {
     assert_retained_wake_pass(&home, &runner.stub, &ambient(&decoy));
     assert_eq!(launch("KEN-4", &decoy)["tmux_reach"], endpoint(&b));
     assert_eq!(decoy.panes(), untouched);
+}
+
+#[test]
+fn a_real_stray_pass_keeps_equal_pane_ids_on_separate_servers() {
+    use agent_runtime::settings::Roots;
+    use orch_runtime::settings::{self, Flags, WallRelaunch};
+    use orch_runtime::watch::{Baseline, Event, hosted, lanes};
+
+    if !isolated_row("a_real_stray_pass_keeps_equal_pane_ids_on_separate_servers") || !has_herdr() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let a = Server::start(&dir.path().join("a"), "fleet");
+    let b = Server::start(&dir.path().join("b"), "fleet");
+    let decoy = Server::start(&dir.path().join("decoy"), "fleet");
+    let core = HerdrCore::with_shell(dir.path().join("hc"), HERDR_CONTROLLER_GUARD);
+    let hc = core.root.join("hc.sock");
+    let runner = suite_runner(&a, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir().canonicalize().unwrap();
+    let stray = a.open_window("departed-unowned", &home, "exec sleep 120");
+    let start = |server: &Server| {
+        let report = effect_report(&runner.op_fleet_env(
+            &json!({"op": "start-controller", "controller": pending(&home)}),
+            &[
+                ("AGENT_RUNTIME_HOST", "tmux"),
+                ("TMUX", &format!("{},0,0", server.socket.display())),
+            ],
+        ));
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    };
+    start(&a);
+    for (index, (host, server)) in [("hc", &a), ("tmux", &b)].into_iter().enumerate() {
+        let handoff = home.join(format!("stray-handoff-{index}.md"));
+        let brief = home.join(format!("stray-brief-{index}.md"));
+        std::fs::write(
+            &handoff,
+            format!(
+                "Start here: fixture generation={}\n\nWatch the fleet from its next host.",
+                index + 1
+            ),
+        )
+        .unwrap();
+        std::fs::write(&brief, "Review the retained fleet sessions.").unwrap();
+        let mut successor = pending(&home);
+        successor["handoff"] = json!(handoff);
+        let tmux = format!("{},0,0", server.socket.display());
+        let env = [
+            ("AGENT_RUNTIME_HOST", host),
+            ("TMUX", tmux.as_str()),
+            ("HC_SOCKET", hc.to_str().unwrap()),
+        ];
+        let effect = runner.transfer_started_env(
+            &json!({
+                "op": "request-transfer", "cause": "live", "expected": runner.fleet()["controller"],
+                "successor": successor, "brief_file": brief, "session": "fleet",
+            }),
+            &env,
+        );
+        let id = effect["intent"].as_str().unwrap();
+        let intent = runner.wait_intent_settled(id, SETTLE);
+        if intent["outcome"] == "unconfirmed" {
+            assert_eq!(host, "tmux", "{intent}");
+            assert_eq!(
+                intent["observation"]["note"],
+                "predecessor-cleanup-unreadable"
+            );
+            wait_until("Herdr predecessor cleanup is observable", SETTLE, || {
+                let replay = runner.run_env(&["reconcile", "--fleet"], &env);
+                assert!(replay.status.success(), "{}", stderr(&replay));
+                runner.fleet()["controller"]["generation"] == 3
+            });
+        }
+        let intent = runner.wait_intent_settled(id, SETTLE);
+        assert_eq!(intent["outcome"], "confirmed", "{intent}");
+    }
+    assert_eq!(runner.fleet()["controller"]["pane"], stray);
+    assert_eq!(
+        runner.fleet()["controller"]["server_socket"],
+        json!(b.socket)
+    );
+    assert_eq!(
+        runner.fleet()["lane_tmux_servers"],
+        json!([{
+            "socket": a.socket, "pid": a.pid, "start": a.start,
+        }])
+    );
+    let path = agent_runtime::record::fleet_path(&home);
+    let fleet = orch_runtime::state::load(&path)
+        .unwrap()
+        .unwrap()
+        .into_fleet(&path)
+        .unwrap();
+    let settings = settings::load(
+        &Roots {
+            project: home.clone(),
+            common: home.clone(),
+        },
+        &[],
+        &Flags {
+            state_dir: Some(home.clone()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let route = lanes::WallRoute {
+        relaunch: WallRelaunch::Ask,
+        walk: &|_, _| panic!("the stray pass does not walk accounts"),
+        preference: None,
+        host: Ok(None),
+        halted: &|_| Ok(false),
+        exited: &|_| panic!("the stray pass does not relaunch"),
+        start: &|_| panic!("the stray pass does not start jobs"),
+    };
+    let owned_b = b.panes();
+    let prior_a = a.panes();
+    let prior_decoy = decoy.panes();
+    let observed = lanes::observe(&lanes::Pass {
+        fleet: &fleet,
+        fleet_path: &path,
+        readers: &lanes::Readers::kernel(),
+        baseline: &Baseline::default(),
+        settings: &settings.watch.get().unwrap(),
+        now: 1_800_000_000,
+        session: Some("fleet"),
+        own_panes: &[],
+        state_dir: &home,
+        claim_store: &settings.claim_store,
+        account_state: &settings.account_state,
+        scripts: &home,
+        route: &route,
+        wall_pauses: &|_| panic!("there are no walls"),
+        hosted: &hosted::Reads {
+            gh: Path::new("/nonexistent"),
+            roster: &|| panic!("there are no hosted lanes"),
+            project: &home,
+            reads: &settings.reads,
+        },
+        copilot_home: None,
+        server: Some(&decoy.socket),
+    });
+    assert!(observed.failed.is_none(), "{observed:?}");
+    let same_pane: Vec<_> = observed
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::StrayWindow {
+                pane, name, server, ..
+            } if pane == &stray || *server == u64::from(decoy.pid) => {
+                Some((*server, name.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        same_pane,
+        [(u64::from(a.pid), "departed-unowned")],
+        "{observed:?}"
+    );
+    assert_eq!(a.panes(), prior_a);
+    assert_eq!(b.panes(), owned_b);
+    assert_eq!(decoy.panes(), prior_decoy);
+
+    runner.op_fleet(&json!({"op": "stop-controller"}));
+    let stop = runner.wait_intent_settled("stop-controller:", SETTLE);
+    assert_eq!(stop["outcome"], "confirmed", "{stop}");
+    start(&b);
+    let launch = effect_report(&runner.op_fleet_env(
+        &launch_request("KEN-1", &home),
+        &[("TMUX", &format!("{},0,0", decoy.socket.display()))],
+    ));
+    assert_eq!(launch["intent"]["outcome"], "confirmed", "{launch}");
+    assert_eq!(
+        launch["lane"]["tmux_reach"],
+        json!({
+            "socket": b.socket, "pid": b.pid, "start": b.start,
+        })
+    );
+    assert_eq!(a.panes(), prior_a);
+    assert_eq!(decoy.panes(), prior_decoy);
 }
 
 fn assert_retained_wake_pass(home: &Path, stub: &Path, ambient: &str) {

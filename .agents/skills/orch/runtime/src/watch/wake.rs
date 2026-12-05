@@ -124,6 +124,66 @@ const RESUME_READ_ROW: &str = "resume-read-unavailable";
 /// The resume row's cause for a session at a usage wall: typed past the
 /// banner once its account reads room.
 pub const WALL_CAUSE: &str = "usage-limit";
+const HERDR_RESET_PREFIX: &str = "usage-limit|herdr-reset|";
+const HERDR_RESET_RECEIPT: &str = "overseer-herdr-reset";
+
+/// The room decision and the exact native target that can spend it.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct HerdrReset {
+    wake: HerdrWake,
+    account_digest: String,
+    reset_at: String,
+    walled_at: String,
+}
+
+impl HerdrReset {
+    pub(super) fn row(
+        controller: &Overseer,
+        binding: &host::HerdrController,
+        reset_at: &str,
+        walled_at: &str,
+    ) -> Option<String> {
+        let lookup = controller.native_lookup()?;
+        if lookup.harness != Harness::Claude || lookup.home.is_none() {
+            return None;
+        }
+        let reset = Self {
+            wake: HerdrWake {
+                binding: binding.clone(),
+                generation: controller.generation?,
+                lookup,
+            },
+            account_digest: Self::account_digest(controller)?,
+            reset_at: reset_at.to_owned(),
+            walled_at: walled_at.to_owned(),
+        };
+        serde_json::to_string(&reset)
+            .ok()
+            .map(|json| format!("{HERDR_RESET_PREFIX}{json}"))
+    }
+
+    fn account_digest(controller: &Overseer) -> Option<String> {
+        let account = controller.extra.get("account")?.as_str()?;
+        (!account.is_empty()).then(|| agent_runtime::controller::room_account_digest(account))
+    }
+
+    fn from_row(row: &str) -> Option<Self> {
+        serde_json::from_str(row.strip_prefix(HERDR_RESET_PREFIX)?).ok()
+    }
+
+    /// A receipt without a confirmation still owns its one possible send.
+    pub(super) fn confirmed(fleet: &Path, row: &str) -> Option<bool> {
+        let reset = Self::from_row(row)?;
+        let record = load_record(&record_path(fleet)).ok()?;
+        let mark = record.get(HERDR_RESET_RECEIPT)?;
+        if mark.resume.as_deref() != Some(row)
+            || !matches!(&mark.target, WakeTarget::Herdr { herdr } if *herdr == reset.wake)
+        {
+            return None;
+        }
+        Some(matches!(mark.outcome, Some(WakeOutcome::Delivered { .. })))
+    }
+}
 
 pub(super) fn restack_key(item: &str) -> String {
     format!("{RESTACK_CAUSE}:{item}")
@@ -421,6 +481,7 @@ struct Target {
     route: Route,
     prompt_rows: Option<std::result::Result<Capabilities, String>>,
     rows_root: RowsRoot,
+    herdr_room: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -759,6 +820,7 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
         route: Route::Pane,
         prompt_rows: None,
         rows_root: RowsRoot::Recorded,
+        herdr_room: None,
     })
 }
 
@@ -805,6 +867,7 @@ fn overseer_target(
         route: Route::Pane,
         prompt_rows: None,
         rows_root: RowsRoot::Recorded,
+        herdr_room: None,
     })
 }
 
@@ -1287,12 +1350,43 @@ impl Wake {
                 continue;
             }
             if name == OVERSEER_TARGET {
-                let Some(target) = self.controller_target(&fleet)? else {
+                let Some(mut target) = self.controller_target(&fleet)? else {
                     continue;
                 };
-                // The current wall producer names a tmux pane on its server.
-                let WakeTarget::Tmux { pane, server, .. } = &target.key else {
+                if let WakeTarget::Herdr { herdr } = &target.key {
+                    let reset = HerdrReset::from_row(&row).filter(|reset| {
+                        reset.wake == *herdr
+                            && fleet
+                                .overseer
+                                .as_ref()
+                                .and_then(HerdrReset::account_digest)
+                                .as_deref()
+                                == Some(reset.account_digest.as_str())
+                    });
+                    if let Some(reset) = reset {
+                        target.herdr_room = Some(reset.account_digest);
+                        let state =
+                            wake_unread(&unread, &name, record.get(HERDR_RESET_RECEIPT)).to_owned();
+                        if self.herdr_reset(
+                            &target,
+                            &resume,
+                            &state,
+                            tick.wall,
+                            &mut record,
+                            &mut produced,
+                        )? {
+                            covered_unread.insert(name);
+                        }
+                    } else if resume.wall {
+                        // Older rows and moved account or session bindings carry no room.
+                        produced
+                            .changes
+                            .push(super::lanes::clear(RESUME_KIND, &name));
+                    }
                     continue;
+                }
+                let WakeTarget::Tmux { pane, server, .. } = &target.key else {
+                    unreachable!("the Herdr resume was handled above");
                 };
                 let session = format!("{server} {pane}");
                 if resume_cause(&row, &session).is_none() {
@@ -1804,6 +1898,72 @@ impl Wake {
         }
     }
 
+    /// A reset's mark is separate from ordinary mail. If the send may have
+    /// reached the controller, the exact transcript is its only next read.
+    fn herdr_reset(
+        &self,
+        target: &Target,
+        resume: &Resume,
+        unread: &str,
+        at: u64,
+        record: &mut WakeRecord,
+        produced: &mut Produced,
+    ) -> Result<bool> {
+        let standing = record.get(HERDR_RESET_RECEIPT).cloned();
+        let cause = || Some(WALL_CAUSE.to_owned());
+        if let Some(mut mark) = standing.clone().filter(|mark| {
+            mark.resume.as_deref() == Some(resume.row.as_str()) && mark.target == target.key
+        }) {
+            if matches!(mark.outcome, Some(WakeOutcome::Delivered { .. })) {
+                return Ok(mark.unread == unread);
+            }
+            if let Confirmation::Matched { turns_after } = self.confirm(target, &mark)? {
+                mark.outcome = Some(WakeOutcome::Delivered { turns_after });
+                self.write(record, HERDR_RESET_RECEIPT, Some(mark))?;
+                produced.events.extend(delivered(&target.name, cause()));
+            }
+            return Ok(true);
+        }
+
+        let Read::Idle { turns } = self.read(target, true)? else {
+            return Ok(true);
+        };
+        let line = resume.line(&target.name);
+        let mut mark = WakeMark {
+            target: target.key.clone(),
+            unread: unread.to_owned(),
+            turns_before: turns,
+            line_digest: line_digest(&line),
+            at,
+            outcome: None,
+            owner: None,
+            resume: Some(resume.row.clone()),
+        };
+        self.write(record, HERDR_RESET_RECEIPT, Some(mark.clone()))?;
+        match self.paste(target, &line, turns, true)? {
+            Paste::Confirmed { turns_after } => {
+                mark.outcome = Some(WakeOutcome::Delivered { turns_after });
+                produced.events.extend(delivered(&target.name, cause()));
+            }
+            Paste::Unconfirmed { cause: unanswered } => {
+                mark.outcome = Some(WakeOutcome::Unconfirmed {
+                    cause: unanswered.clone(),
+                });
+                produced.events.push(Event::WakeUnconfirmed {
+                    target: target.name.clone(),
+                    cause: unanswered,
+                    resume: cause(),
+                });
+            }
+            Paste::Refused => {
+                self.write(record, HERDR_RESET_RECEIPT, standing)?;
+                return Ok(true);
+            }
+        }
+        self.write(record, HERDR_RESET_RECEIPT, Some(mark))?;
+        Ok(true)
+    }
+
     /// The overseer's follow (module doc, Follow): the claim's waiter read
     /// through the claim's one judge, its start recorded where one runs,
     /// else the follow line typed where a line stands at or past the start
@@ -2267,7 +2427,7 @@ impl Wake {
     fn read(&self, target: &Target, room: bool) -> Result<Read> {
         let mut args = self.target_args(target, room)?;
         args.push("--no-paste".to_owned());
-        match self.call(&args)? {
+        match self.call(target, &args)? {
             Answer::Refused => Ok(Read::Refused),
             Answer::Result(result) => match result.get("delivery").and_then(Value::as_str) {
                 Some("read") => Ok(Read::Idle {
@@ -2296,7 +2456,7 @@ impl Wake {
             "--bound-secs".to_owned(),
             "0".to_owned(),
         ]);
-        match self.call(&args)? {
+        match self.call(target, &args)? {
             Answer::Refused => Ok(Confirmation::Refused),
             Answer::Result(result) => match result.get("delivery").and_then(Value::as_str) {
                 Some("confirmed") => Ok(Confirmation::Matched {
@@ -2367,7 +2527,7 @@ impl Wake {
             args.extend(["--turns-before".to_owned(), turns_before.to_string()]);
         }
         args.extend(["--line".to_owned(), line.to_owned()]);
-        match self.call(&args)? {
+        match self.call(target, &args)? {
             Answer::Refused => Ok(Paste::Refused),
             Answer::Result(result) => match result.get("delivery").and_then(Value::as_str) {
                 Some("confirmed") => Ok(Paste::Confirmed {
@@ -2460,7 +2620,7 @@ impl Wake {
                         key: "wake-lookup-encode",
                         cause: error.to_string(),
                     })?;
-                return Ok(vec![
+                let mut args = vec![
                     "deliver".to_owned(),
                     "--controller-record".to_owned(),
                     self.fleet.display().to_string(),
@@ -2472,7 +2632,11 @@ impl Wake {
                     encoded_lookup,
                     "--session-id".to_owned(),
                     lookup.session_id.clone(),
-                ]);
+                ];
+                if let Some(account) = &target.herdr_room {
+                    args.extend(["--controller-room-account".to_owned(), account.clone()]);
+                }
+                return Ok(args);
             }
             WakeTarget::Tmux {
                 pane,
@@ -2568,7 +2732,7 @@ impl Wake {
 
     /// The wake's run of `deliver`: a result, or the refusal's key; the
     /// mark is recorded before it types.
-    fn call(&self, args: &[String]) -> Result<Answer> {
+    fn call(&self, target: &Target, args: &[String]) -> Result<Answer> {
         // agent-runtime unbuilt under a running watch: the pass fails with
         // the cause the watch's admission gives the same state, which names
         // orch's setup.
@@ -2596,6 +2760,15 @@ impl Wake {
             .ok_or_else(|| protocol_error("neither a result nor a refusal", &reply))?;
         if TARGET_REFUSALS.contains(&key) {
             return Ok(Answer::Refused);
+        }
+        if target.herdr_room.is_some() {
+            return match key {
+                "hc-room-account-moved" | "session-store-unreadable" => Ok(Answer::Refused),
+                _ => Err(Error::Artifact {
+                    key: "herdr-reset-refused",
+                    cause: key.to_owned(),
+                }),
+            };
         }
         Err(protocol_error("refused", &reply))
     }
