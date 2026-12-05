@@ -9,11 +9,33 @@
 #[path = "support.rs"]
 mod support;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
 const PANE: &str = "%3";
 const SESSION: &str = "native-1";
+// Herdr can start a core at a missing socket, but this path cannot hold one.
+const UNAVAILABLE_HERDR_SOCKET: &str = "/dev/null/herdr.sock";
+
+fn unrelated_herdr(tmux: &Value) -> Value {
+    let process = json!({
+        "pid": tmux["harness_pid"].as_str().unwrap().parse::<u32>().unwrap(),
+        "start": tmux["harness_start"],
+    });
+    json!({
+        "runtime": "herdr",
+        "generation": 1,
+        "harness": "copilot",
+        "home": tmux["home"],
+        "cwd": tmux["cwd"],
+        "session_id": "another-native-session",
+        "herdr": {
+            "terminal": {"core": {"id": "unavailable-core"}, "address": "t1"},
+            "original": process,
+            "foreground": process,
+        },
+    })
+}
 
 /// A session on the pane `TMUX_PANE` names, where the server `$TMUX` names
 /// does not answer, has no key its row could carry: its row tells
@@ -80,24 +102,27 @@ fn a_session_whose_server_does_not_answer_tells_its_row_unwritten() {
     assert_eq!(out.code, 0, "outside tmux: {}", out.stderr);
     assert!(out.keyed().is_empty(), "outside tmux: {}", out.stderr);
 
-    let paneless: Vec<_> = env
+    let mut paneless: Vec<_> = env
         .into_iter()
         .filter(|(name, _)| name != "TMUX_PANE")
         .collect();
+    paneless.push(("HC_SOCKET".to_owned(), UNAVAILABLE_HERDR_SOCKET.to_owned()));
     let launch = json!({ "session_id": SESSION, "tool_name": "Agent" }).to_string();
     let mut matching = world.controller(PANE, "claude", &account, SESSION);
     matching["server_socket"] = json!(refused);
     let mut unrelated = matching.clone();
     unrelated["session_id"] = json!("another-native-session");
+    let herdr = unrelated_herdr(&matching);
     for (name, member, expected) in [
         ("unreadable fleet", None, 2),
         ("matching controller", Some(matching), 2),
         ("unrelated controller", Some(unrelated), 0),
+        ("unrelated Herdr controller", Some(herdr), 0),
     ] {
         if let Some(member) = member {
             world.plant_fleet(member);
         } else {
-            world.plant_fleet(serde_json::Value::Null);
+            world.plant_fleet(Value::Null);
             std::fs::write(world.fleet_path(), "{").unwrap();
         }
         let out = world.turn(&world.checkout, "claude", &["halt"], &launch, &paneless);
@@ -128,4 +153,25 @@ fn a_session_whose_server_does_not_answer_tells_its_row_unwritten() {
             );
         }
     }
+}
+
+#[test]
+fn an_attached_launch_on_a_named_tmux_pane_ignores_an_unreachable_herdr_controller() {
+    let world = TurnWorld::new();
+    let account = world.root.join("accounts/claude-1");
+    std::fs::create_dir_all(&account).unwrap();
+    let mut env = world.on_pane(PANE);
+    env.push((
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        account.display().to_string(),
+    ));
+    env.push(("HC_SOCKET".to_owned(), UNAVAILABLE_HERDR_SOCKET.to_owned()));
+    world.plant_fleet(unrelated_herdr(
+        &world.controller(PANE, "claude", &account, SESSION),
+    ));
+
+    let launch = json!({ "session_id": SESSION, "tool_name": "Agent" }).to_string();
+    let out = world.turn(&world.checkout, "claude", &["halt"], &launch, &env);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.keyed().is_empty(), "{}", out.stderr);
 }

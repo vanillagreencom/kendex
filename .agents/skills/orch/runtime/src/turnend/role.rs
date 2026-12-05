@@ -344,11 +344,9 @@ fn recovered(
     controller_pane(turn, vars, &settings, payload)
 }
 
-/// The fleet record's controller pane for this native session: one status
-/// read with no caller names the session's pane, and a second, with that
-/// pane on the caller's own server as the caller, holds it only where the
-/// record binds it there, on its server's start or on none, and its native
-/// identity admits this session.
+/// Check the recorded native session and terminal type before probing
+/// liveness. Then verify that the recovered pane belongs to the caller's
+/// tmux server and the controller binding admits this session.
 fn controller_pane(
     turn: &Turn,
     vars: &Vars,
@@ -356,21 +354,12 @@ fn controller_pane(
     payload: &Payload,
 ) -> Result<Option<TmuxKey>, String> {
     let fleet = record::fleet_path(&settings.state_dir);
-    let named = match status::status(&fleet, &settings.engine, None) {
-        Ok(read) => read.recorded,
-        Err(agent_runtime::error::Error::RecordMissing { .. }) => None,
-        Err(error) => return Err(error.to_string()),
-    };
-    let Some(named) = named else {
+    let Some(pane) =
+        status::tmux_pane(&fleet, &payload.session).map_err(|error| error.to_string())?
+    else {
         return Ok(None);
     };
-    if named["session_id"].as_str() != Some(payload.session.as_str()) {
-        return Ok(None);
-    }
-    let Some(pane) = named["pane"].as_str().filter(|pane| !pane.is_empty()) else {
-        return Ok(None);
-    };
-    let Some(key) = key_on(vars, pane)? else {
+    let Some(key) = key_on(vars, &pane)? else {
         return Ok(None);
     };
     let server = key.server.to_string();
@@ -383,9 +372,9 @@ fn controller_pane(
         home: &home,
         session: &payload.session,
     };
-    let Some(answer) = status::status(&fleet, &settings.engine, Some(&caller))
+    let Some(answer) = status::tmux_status(&fleet, &settings.engine, &caller)
         .map_err(|e| e.to_string())?
-        .caller
+        .and_then(|read| read.caller)
     else {
         return Ok(None);
     };
@@ -661,9 +650,9 @@ fn controller(
         home: &home,
         session: &payload.session,
     };
-    let read = match status::status(&fleet, &settings.engine, Some(&caller)) {
-        Ok(read) => read,
-        Err(agent_runtime::error::Error::RecordMissing { .. }) => return Binding::None,
+    let read = match status::tmux_status(&fleet, &settings.engine, &caller) {
+        Ok(Some(read)) => read,
+        Ok(None) => return Binding::None,
         Err(cause) => {
             return Binding::Unreadable {
                 source: "status",
