@@ -89,7 +89,7 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `overseer-foreign`: launch from that repository's fleet, or list it in `ORCH_CONNECTED_REPOS`, as `route` says.
 - `item-foreign`: file it in its own tracker and follow `route` and [peer-mail.md](peer-mail.md#addressing).
 - `item-ineligible`: leave an issue bound to an owner ask for the owner (`cause=owner-ask`). For a container, select its eligible children.
-- `launch-overlap` lists the shared files and their holders. Launch once those holds clear. A first launch may name shared paths in `in_scope` under [lane-launch.md § Shared files](lane-launch.md#shared-files). A relaunch and its recovery close keep the recorded scope (§ Recovery relaunch).
+- `launch-overlap` lists the shared files and their holders. Launch once those holds clear or name shared paths in `in_scope` under [lane-launch.md § Shared files](lane-launch.md#shared-files). See [§ Recovery relaunch](#recovery-relaunch) for recorded scope.
 - `fleet-watch-version-mismatch` or `fleet-watch-version-unreadable`: the fleet cannot confirm that the live watch uses this command's runtime. Finish replacing the watch or stop it before retrying launch or path admission. Drain old operator commands before deploying the new writer.
 - For `watch-claim-unreadable`, including a live claim with `cause=start-missing`, report the claim to the overseer because the runtime cannot stop a watch whose process identity it cannot confirm.
 - `join-unreachable`: the holder is hosted or a cloud session, which no join reaches.
@@ -327,6 +327,7 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 | `class`, `class_reason` | Both, or neither to keep the record's. |
 | `refresh` | `true` for a refresh lane. |
 | `brief_file` | The continuation (§ Brief file). |
+| `in_scope` | Additional append-only paths under [lane-launch.md § Shared files](lane-launch.md#shared-files). |
 
 - A request naming neither `host` nor `kind` opens a window on this machine and records a local lane.
 - A relaunch without `refresh` drops the record's `refresh`.
@@ -334,8 +335,8 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 - Left out, `tracker`, `repo`, `over_cap` and `obligation` keep the record's value. If `permission` is left out, a confirmed launch keeps the record's word when the destination harness can carry it and clears it otherwise. A failed launch keeps the word.
 - A recorded `desktop` stands whatever the request names, and so does the record's `read_only`, set or not.
 - A relaunch naming no `permission` runs the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture. A confirmed launch clears the record's word if the destination harness cannot carry it. A failed launch keeps the word.
-- A relaunch keeps the record's touched set, scope, [Ancestor gate](skill-rules.md#ancestor-gate) and tier.
-- The set, or the item's Location paths where the record holds none, meets the holders standing now as a running lane's added path does. It is refused `launch-overlap`, `holder-unreadable` or `touched-unreadable`, before any close on a `restart-recovery`, `usage-limit`, `auth-wall`, `model-switch` or `provider-stop` reason. Under `ORCH_DELIVERY=push-base` it passes a local holder in its review.
+- A relaunch keeps the record's touched set, [Ancestor gate](skill-rules.md#ancestor-gate) and tier. The recovery close uses the recorded scope. The relaunch keeps that scope and adds any `in_scope` paths from its request.
+- The relaunch and its recovery close compare the record's touched set, or the item's Location paths where the record holds none, with each current holder. Each holder's own append-only scope applies only to that holder's comparison. A grant owned solely by joined items leaves the holder's overlap in the check. The check can refuse `launch-overlap`, `holder-unreadable` or `touched-unreadable` before any close on a `restart-recovery`, `usage-limit`, `auth-wall`, `model-switch` or `provider-stop` reason. Under `ORCH_DELIVERY=push-base` a relaunch passes a local holder in its review.
 - A record that reads `done` takes the request as the item's next phase, judged as a first launch, its tier read from the new brief.
 
 ### Watch recovery
