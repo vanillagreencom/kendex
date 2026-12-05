@@ -44,7 +44,7 @@ Before any tracker write, require the saved `organized_issues[].supersession` co
 **Skip if** `cross_project_findings` has no `cancel`, `expand`, `descope`, or conflict entries, and `removal_review[]` has no `cancel` or `rewrite` item.
 
 - Take each `removal_review[]` `cancel` or `rewrite` as an action.
-- If `cross_project_findings` also cancels, supersedes or expands that issue, execute the cross-project action once and record both reasons in its comment.
+- If `cross_project_findings` also cancels, supersedes or expands that issue, keep only that cross-project action. Combine both reasons for its comment.
 - Keep the removal action separate for a descope.
 
 Before any write in this section, split the actions by issue team:

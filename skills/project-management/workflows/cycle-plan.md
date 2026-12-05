@@ -27,7 +27,7 @@ This workflow mutates project state; every read below is live, so it acts on the
 
 The JSON carries `completed_project`, `next_projects` (by `sort_order`), `recommended`, `blocked_by_active`, and `actions.mark_complete`.
 
-Run the command without asking when `actions.mark_complete` is set. If it is null, skip the command. Report a set `completed_project` as held open by its `Ends when:` line. If `completed_project` is null, report no active project.
+Run the command without asking when `actions.mark_complete` is set. If it is null, skip the command and report a set `completed_project` as held open by its `Ends when:` line. If `completed_project` is null, report no active project.
 
 ```bash
 .agents/skills/linear/scripts/linear.sh projects update [mark_complete.project_id] --state completed

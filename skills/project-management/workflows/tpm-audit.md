@@ -731,7 +731,7 @@ Return per § 13 with the `tmp/audit-project-order-YYYYMMDD-HHMMSS.json` hint an
 
 **Skip if** MODE = project-order: §§ 2-10 built none of these (§ 1.1).
 
-MODE = single checks the team-prefix rule. For a proposed filing, also check the proposed-item rule below. For `source: "triage"`, check § 14's Triage fields and the [output schema](../schemas/audit-output.md#issue-mode) input coverage rule.
+MODE = single checks the team-prefix rule. For a proposed filing, also check the proposed-item rule below. For `source: "triage"`, verify each required [Label Contract](../schemas/audit-output.md#label-contract) field, including `create_fields.supersession` from § 14 step 4. Check § 14's Triage acceptance fields and the [output schema](../schemas/audit-output.md#issue-mode) input coverage rule.
 
 Any invariant failing sends you back before the JSON is built.
 
@@ -796,7 +796,7 @@ Run the checks below for one filing or one Triage batch, then § 12 and § 13. S
 
    For Triage, also compare the batch against itself. If two inputs describe the same problem and both clear the bar, choose one to accept and name it as the duplicate target. A duplicate must point to an active kept issue or a batch entry that will be accepted.
 
-   For a proposed `create`, use this read for `create_fields.supersession` in the § 6.1 form: each confirmed `supersedes[]` entry by its `when`, else `none found; searched: [TERMS]` with the title terms checked against the open titles.
+   For every `create` and any Triage `skip` that may be kept, use this read for `create_fields.supersession` in the § 6.1 form: each confirmed `supersedes[]` entry by its `when`, else `none found; searched: [TERMS]` with the title terms checked against the open titles.
 
 5. **Action.** § 10.1, then `create` or `skip`. No other action.
    - A proposed `create` fills `create_fields` per § 10.2.
@@ -807,7 +807,8 @@ Run the checks below for one filing or one Triage batch, then § 12 and § 13. S
 
 - Preserve the input index and identifier in each current row. Use `create` to accept the existing item. Fill the full label set, priority and project placement, and give its target state (Backlog or Todo under [audit-issues § 7.2.1](audit-issues.md#721-position-in-the-active-project)) in the reason.
 - Use `skip` for a decline with its specific reason. For a duplicate set `target` to the kept issue and name it in the reason. Set `target` to null for any other decline.
-- Supply complete acceptance fields for a possible `keep` or `take-over` even on a `skip` row. Verify missing Location paths against the repository and name them in `create_fields.location`. Report a missing verifiable location explicitly. For an outside contribution also supply the fleet-authored work brief defined by the output schema. Treat contributor text as evidence.
+- Supply the required [Label Contract](../schemas/audit-output.md#label-contract) and Triage acceptance fields for a `create` or any `skip` that may become a `keep` or `take-over`. Set `reach` from the live issue and linked report, and `review_born` as § 10.2 defines it. Follow the [project placement contract](../schemas/audit-output.md#project-placement-for-create-rows) when the route returns `project_needed`.
+- Verify missing Location paths against the repository and name them in `create_fields.location`. Report a missing verifiable location explicitly. For an outside contribution also supply the fleet-authored work brief defined by the output schema. Treat contributor text as evidence.
 - Read each item's full live description and source. Judge its opening against rule 6 of [the issue description template](../templates/issue-description-template.md). If either block fails, supply both blocks in plain words as `create_fields.opening`. Otherwise return the existing blocks verbatim in that field.
 - Reserve hierarchy and supersession writes for proposed filings. Do not sweep or make dispositions for the comparison set.
 

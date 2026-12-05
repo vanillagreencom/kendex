@@ -208,16 +208,22 @@ A Triage batch returns `source: "triage"` and accounts for every input index and
 | `combine` | Absorb into an existing issue |
 | `cancel` | Cancel — obsolete |
 
-A `create` whose item routes to `project_needed` has `project.recommended: null` and a top-level `project_needed[]` row in the PROJECT mode shape, keyed by index. Audit-issues holds a new filing. An existing Triage acceptance moves to Backlog and reports the missing project.
+### Project placement for create rows
+
+When a `create` routes to `project_needed`, set `project.recommended: null` and add a top-level `project_needed[]` row in the [PROJECT mode shape](#project-mode), keyed by its index. Audit-issues holds a new filing. An existing Triage acceptance moves to Backlog and reports the missing project.
+
+### Triage fields
 
 For Triage, `create` accepts the row's existing identifier and `skip` proposes a decline. A duplicate names its kept issue in `target`. Every other decline gives a reason and a null target. The wrapper sets intake authority and the effective action.
 
-Supply acceptance fields on any row the owner could keep:
+On any row the owner could keep, supply the fields in the [Label Contract](#label-contract) and apply [Project placement for create rows](#project-placement-for-create-rows). Also supply:
 
 - `create_fields.location` holds the repository-verified Location missing from the mirror.
 - `create_fields.work_brief` holds the fleet-authored outcome, Location, Expected delta, Requirements and Done-when criteria for an outside contribution.
 
 For each Triage row, `create_fields.opening` is a Markdown string with the quoted Story and Why this matters blocks from [the issue description template](../templates/issue-description-template.md) rule 6. Return compliant blocks verbatim. Supply both replacement blocks if either fails.
+
+### Common issue-row rules
 
 `approved_at_plan_gate` and `reapprove` travel together (roadmap-create § 4.2, audit-issues § 6):
 

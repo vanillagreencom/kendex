@@ -614,9 +614,9 @@ Report any mismatch with an approved action in § 8.
 For Triage:
 
 - On acceptance, compare the live UUID, destination state, project, complete label set and priority with the bound decision. If Todo was owed, confirm its saved sort order.
-- Verify a reason or contract comment through `linear.sh comments bulk-list [ID] --format=safe`. In the list keyed by the requested issue, match the exact comment ID and decision marker. For an app write, match `bot_actor_id` to the bound credential's author ID. For a human write, require explicit null in `bot_actor_id` and match `user_id`. Match the expected reason or contract body.
-- Read the bound opening from its recorded destination. In a comment, take the two quoted blocks after `Triage contract:` and before the Location or decision marker. Match both blocks to the saved text and run § 7.2's opening check.
+  - Read the bound opening from its recorded destination. Verify any contract comment as described below before taking the two quoted blocks after `Triage contract:` and before the Location or decision marker. Match both blocks to the saved text and run § 7.2's opening check.
 - On decline, confirm Canceled and the bound reason comment.
+- Verify a reason or contract comment through `linear.sh comments bulk-list [ID] --format=safe`. In the list keyed by the requested issue, match the exact comment ID and decision marker. For an app write, match `bot_actor_id` to the bound credential's author ID. For a human write, require explicit null in `bot_actor_id` and match `user_id`. Match the expected reason or contract body.
 - Report failed reads and missing actor provenance in § 8. Keep the durable decision pending on either failure or a mismatch. Count only outcomes verified here.
 
 ---
