@@ -33,9 +33,14 @@ OUTCOME = "Check the vendor receipt"
 ACTION = "Jarvis reads the vendor's [receipt](https://example.org/receipt)."
 OTHER_REQUEST = "C0123ABC:1793515695.587050"
 OTHER_COMMENT = "96b25b81-a5f7-419c-bc42-c5a35cb04249"
+SECOND_COMMENT = "551bb4c4-bc57-4fd9-817d-185fcb2c6994"
+LEGACY_ACTIONS = [
+    {"id": OTHER_COMMENT, "body": "Jarvis next action: Jarvis reads the vendor reply.\n"},
+    {"id": SECOND_COMMENT, "body": "Jarvis next action: The vendor sends the invoice.\n"},
+]
 DELIVERY = "C0123ABC:1793515999.000100"
 NAMED_WRITE = [("issues", "get"), ("issues", "get"), ("issues", "update")]
-NAMED_READBACK = NAMED_WRITE + [("issues", "get"), ("comments", "list")]
+NAMED_READBACK = NAMED_WRITE + [("issues", "get")]
 STORY = "> **Story:** " + OUTCOME + "\n\n> **Why this matters:** The user asked for it.\n\n"
 OPENING = STORY + "## Done when\n\n"
 FILING = "\n## Filing record\n\nJarvis request source: " + OTHER_REQUEST
@@ -262,7 +267,7 @@ class ProgressLogCommands(MailWorld):
         return self.progress(*args, cwd=cwd)
 
     def action_args(self, *, discover=False, action=ACTION, state_key=None, source=REQUEST, ask=1, delivered=None,
-                    item="KEN-1", outcome=OUTCOME):
+                    item="KEN-1", outcome=OUTCOME, retire_comment=None):
         fields = {key: value for key, value in FIELDS.items() if key != "--state-change"}
         fields.update({"--next-action": action, "--source": source, "--ask": str(ask)})
         if discover:
@@ -273,6 +278,8 @@ class ProgressLogCommands(MailWorld):
             fields["--state-key"] = state_key
         if delivered is not None:
             fields["--delivered"] = delivered
+        if retire_comment is not None:
+            fields["--retire-comment"] = retire_comment
         return fields
 
     def next_action(self, *, handoff=None, **action):
@@ -383,7 +390,7 @@ class ProgressLog(ProgressLogCommands):
             *NAMED_READBACK[1:],
             ("issues", "list"), ("comments", "bulk-list"), *NAMED_READBACK[1:],
             ("issues", "list"), ("comments", "bulk-list"), *NAMED_READBACK[1:],
-            ("issues", "list"), ("comments", "bulk-list"), ("issues", "get"), ("comments", "list")])
+            ("issues", "list"), ("comments", "bulk-list"), ("issues", "get")])
 
     def test_create_opening_refusal_preserves_the_original_outcome_for_recovery(self):
         if LINEAR_BASH is None:
@@ -504,11 +511,11 @@ class ProgressLog(ProgressLogCommands):
                     self.assertRegex(result.stderr, r"fix=\S+/workflows/setup-linear\.md#steps\n$")
 
     def test_next_action_refusals(self):
-        changed = NAMED_READBACK[:-1] + NAMED_READBACK[1:-1]
+        changed = NAMED_READBACK + NAMED_READBACK[1:]
         for mode, diagnostic, calls in (
             ("update-unavailable", "tracker-unavailable=issues update", NAMED_WRITE),
             ("lost-update", "tracker-unavailable=issues update", NAMED_WRITE),
-            ("readback-unavailable", "tracker-unavailable=issues get", NAMED_READBACK[:-1]),
+            ("readback-unavailable", "tracker-unavailable=issues get", NAMED_READBACK),
             ("wrong-body", "tracker-body-changed=KEN-1", changed),
         ):
             with self.subTest(mode=mode):
@@ -683,18 +690,29 @@ class ProgressLog(ProgressLogCommands):
                          + box(REQUEST, 1, writes["A"]["action"]) + FILING)
         self.assertEqual(self.world()["comments"], {"KEN-1": OLDER})
 
-    def test_legacy_next_action_retires_after_readback(self):
-        legacy = {"id": OTHER_COMMENT, "body": "Jarvis next action: Jarvis reads the vendor reply.\n"}
+    def test_unnamed_next_action_keeps_both_legacy_comments(self):
+        self.handoff.write_text(state_handoff("- KEN-1: retry\n"))
+        self.action_world(comments={"KEN-1": LEGACY_ACTIONS})
+        result = self.next_action()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_action("KEN-1", ACTION, "remove State KEN-1")
+        self.assertEqual(self.world()["comments"], {"KEN-1": LEGACY_ACTIONS})
+        self.assertEqual(self.action_calls(), NAMED_READBACK)
+
+    def test_named_legacy_next_action_retires_after_readback(self):
+        legacy, sibling = LEGACY_ACTIONS
         retiring = "Retiring comment=%s %s" % (OTHER_COMMENT, legacy["body"].strip())
+        before_comments = OLDER + LEGACY_ACTIONS
+        after_comments = OLDER + [sibling]
         # (mode, exit, comments after, whether the handoff holds the old text)
-        for mode, code, kept, recorded in (("wrong-body", 2, OLDER + [legacy], False), ("", 0, OLDER, True),
-                                           ("lost-delete", 2, OLDER, True)):
+        for mode, code, kept, recorded in (("wrong-body", 2, before_comments, False), ("", 0, after_comments, True),
+                                           ("lost-delete", 2, after_comments, True)):
             with self.subTest(mode=mode or "reads back"):
                 before = state_handoff("- KEN-1: retry\n")
                 self.handoff.write_text(before)
                 self.action_world(issues={"KEN-1": self.issue(body=OPENING + SIBLING + FILING)},
-                                  comments={"KEN-1": OLDER + [legacy]}, mode=mode)
-                result = self.next_action()
+                                  comments={"KEN-1": before_comments}, mode=mode)
+                result = self.next_action(retire_comment=OTHER_COMMENT)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(self.world()["comments"], {"KEN-1": kept})
                 saved = records(self.handoff.read_text())
@@ -705,10 +723,25 @@ class ProgressLog(ProgressLogCommands):
         world = self.world()
         world["mode"] = ""
         self.action_store.write_text(json.dumps(world))
-        result = self.next_action()
+        result = self.next_action(retire_comment=OTHER_COMMENT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("Retiring", records(self.handoff.read_text())[-1]["Observed result and source"])
-        self.assertEqual(self.world()["comments"], {"KEN-1": OLDER})
+        self.assertEqual(self.world()["comments"], {"KEN-1": after_comments})
+
+    def test_retirement_checks_comment_kind_on_the_selected_item(self):
+        before = state_handoff("- KEN-1: retry\n")
+        self.handoff.write_text(before)
+        original = {"KEN-1": OLDER, "KEN-2": LEGACY_ACTIONS}
+        self.action_world(comments=original)
+        result = self.next_action(retire_comment=OLDER[0]["id"])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("tracker-comment-not-next-action=" + OLDER[0]["id"], result.stderr)
+        self.assertEqual(self.handoff.read_text(), before)
+        self.assertEqual(self.action_calls(), [("issues", "get"), ("comments", "list")])
+        result = self.next_action(retire_comment=OTHER_COMMENT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.world()["comments"], original)
+        self.assertNotIn(("comments", "delete"), self.action_calls())
 
     def test_update_refusals_name_their_route(self):
         notes = STORY + "## Notes\n\n- [ ] Call the vendor.\n"
@@ -1144,9 +1177,10 @@ class ProgressLog(ProgressLogCommands):
         with tempfile.TemporaryDirectory(dir=self.root) as folder:
             copy = Path(folder) / 'jarvis'
             shutil.copytree(SCRIPTS.parent / 'scripts', copy / 'scripts')
+            shutil.copytree(REPO / "skills/mailbox", copy.parent / "mailbox")
             script = copy / 'scripts/progress-log'
             source = script.read_text()
-            target = 'return change_state(lines, change, identity), change'
+            target = 'return change_state(lines, change, identity, families=families), change'
             self.assertEqual(source.count(target), 1)
             script.write_text(source.replace(target, 'return list(lines), change'))
             original, self.scripts = self.scripts, copy / 'scripts'
@@ -1156,6 +1190,29 @@ class ProgressLog(ProgressLogCommands):
                     self.assert_state_change('set State KEN-1 Read the reply', [retained, replacement])
             finally:
                 self.scripts = original
+
+    def test_state_key_families_limit_additions(self):
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_STATE_KEY_FAMILIES = "wake="\n')
+        legacy = "- owed=old: held reply\n"
+        before = state_handoff(legacy)
+        self.handoff.write_text(before)
+        refused = self.log(dict(FIELDS, **{"--state-change": "set State owed=x Send a reply"}), cwd=self.handoff.parent)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("state-key-family=owed=x", refused.stderr)
+        # Both routes are part of the refusal contract.
+        self.assertIn("progress reply", refused.stderr)
+        self.assertIn("--next-action --item", refused.stderr)
+        self.assertEqual(self.handoff.read_text(), before)
+        wake = "- wake=main: Wait for wake (record=P-20261018T230501Z)\n"
+        self.assert_state_change("set State wake=main Wait for wake", [legacy, wake])
+        self.assert_state_change("set State owed=old Finish the reply",
+                                 ["- owed=old: Finish the reply (record=P-20261018T230501Z-2)\n", wake])
+        self.assert_state_change("remove State owed=old", [wake])
+
+    def test_state_key_families_unset_preserves_arbitrary_additions(self):
+        self.handoff.write_text(state_handoff(""))
+        self.assert_state_change("set State owed=x Send a reply",
+                                 ["- owed=x: Send a reply (record=P-20261018T230501Z)\n"])
 
     def test_state_change_refusals_write_nothing(self):
         rows = (
@@ -1300,15 +1357,15 @@ class ProgressLog(ProgressLogCommands):
             shutil.copytree(SCRIPTS.parent / "scripts", copy / "scripts")
             script = copy / "scripts/progress-log"
             source = script.read_text()
-            old = ", args.handoff), values)"
+            old = "handoff_path(home, args.handoff), values, home=home,"
             self.assertEqual(source.count(old), 1)
-            script.write_text(source.replace(old, ", DEFAULT_HANDOFF), values)"))
+            script.write_text(source.replace(old, "handoff_path(home, DEFAULT_HANDOFF), values, home=home,"))
             scripts, self.scripts = self.scripts, copy / "scripts"
             try:
+                selected.write_text(HANDOFF)
+                result = self.log(handoff=selected)
+                self.assertEqual(result.returncode, 0, result.stderr)
                 with self.assertRaises(AssertionError):
-                    selected.write_text(HANDOFF)
-                    result = self.log(handoff=selected)
-                    self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(records(selected.read_text())[-1]["at"], STAMP)
             finally:
                 self.scripts = scripts
@@ -1612,6 +1669,8 @@ class ConsumerRecovery(ProgressLogCommands):
         packages = self.root / ".agents/skills"
         package = packages / "jarvis"
         shutil.copytree(SCRIPTS.parent, package, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        mailbox = packages / "mailbox"
+        shutil.copytree(REPO / "skills/mailbox", mailbox, ignore=shutil.ignore_patterns("__pycache__"))
         self.scripts = package / "scripts"
         self.tracker = install_tracker(packages)
         self.store = self.root / "linear-world.json"
@@ -1621,7 +1680,8 @@ class ConsumerRecovery(ProgressLogCommands):
                     "GIT_CEILING_DIRECTORIES": str(self.root.parent)}
         for name in ("CONFIG", "DATA", "STATE", "CACHE"):
             self.env["XDG_" + name + "_HOME"] = str(self.root / name.lower())
-        self.package_paths = {str(path.relative_to(self.root)) for path in (package, *package.rglob("*"))}
+        self.package_paths = {str(path.relative_to(self.root)) for installed in (package, mailbox)
+                              for path in (installed, *installed.rglob("*"))}
         self.handoffs = []
         self.addCleanup(self.check_home)
 

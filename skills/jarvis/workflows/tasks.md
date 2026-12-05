@@ -99,7 +99,7 @@
    - Each write replaces the line and its indented lines.
    - Add `--delivered REF` with the delivery's message id once the result reaches the user.
    - Add `--state-key KEY` when the local entry uses a different key.
-   - An item can still hold an old `Jarvis next action:` comment. Write a line for each outcome it names: the first line that reads back deletes the comment, and its progress record keeps the text.
+   - For an old `Jarvis next action:` comment, write a line for each outcome it names. Add `--retire-comment ID` to the write that retains its last outstanding outcome. The progress record keeps the comment's text before deletion.
    - If the command refuses `tracker-body-changed`, run its `resume=` command after reading the item.
    - If an update refuses `tracker-opening-invalid`, rewrite the item's Story or Why this matters in everyday words through the tracker's update route. Keep the original request and outcome where the item records them. Then run the command again.
    - If it refuses `tracker-box-outside`, move the named box under Done when through the tracker's update route, then run the command again.

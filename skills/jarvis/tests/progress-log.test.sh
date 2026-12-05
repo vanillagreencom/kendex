@@ -6,7 +6,8 @@
 # skills/jarvis/tests/fixtures/runtime_cache.py, skills/agent-runtime/scripts/lib/key.sh,
 # skills/linear/scripts/lib/common.sh, skills/linear/scripts/lib/formatters.sh,
 # skills/linear/scripts/commands/comments.sh, skills/linear/scripts/commands/issues.sh,
-# skills/linear/scripts/commands/auth-check.sh, skills/linear/scripts/lib/issue-validation.sh.
+# skills/linear/scripts/commands/auth-check.sh, skills/linear/scripts/lib/issue-validation.sh,
+# skills/mailbox/scripts/lib/kendex-env.sh.
 set -euo pipefail
 ROOT="$(cd -- "${BASH_SOURCE[0]%/*}/../../.." && pwd -P)"
 export JARVIS_TEST_BASH="$BASH"
