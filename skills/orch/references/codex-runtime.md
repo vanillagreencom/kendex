@@ -4,7 +4,7 @@ Read when orch runs on Codex: a shell refusal, a wait inside a turn, a process-o
 
 ## Shell approval by launch mode
 
-Codex refuses a command for one of three causes: an execpolicy rule match, its built-in `rm -f` check, or the sandbox. The command forms in the probe matrix linked under [Check](#check) ran in every measured mode as far as its sandbox permitted.
+Codex refuses a command for one of three causes: an execpolicy rule match, its built-in `rm -f` check, or the sandbox. See [Check](#check) for the measured successes and refusals in the probe matrix.
 
 | Mode | Where kendex launches it | Probe flags | Sandbox | `rm -f` |
 |---|---|---|---|---|
