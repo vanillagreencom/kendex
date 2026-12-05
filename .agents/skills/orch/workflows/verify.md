@@ -119,6 +119,8 @@ When a box's deadline arrives with no evidence and no proved defect:
    - **Keep waiting, with a date.** Set `Trigger:` to the date in UTC and `Deadline:` within 72 hours of it.
    - **Keep waiting, for an event.**
      1. Record the event as a blocker and write no date: `.agents/skills/linear/scripts/linear.sh issues block [ITEM] --by [EVENT_ITEM]`.
+        - `[EVENT_ITEM]` is a work item, never an owner-ask issue. `linear.sh` refuses an owner-ask issue with `refused=owner-ask`.
+        - Where another home presented the owner's task as an owner ask, `[EVENT_ITEM]` is the waiting work item that already holds that task.
      2. Assign the event's item to the person who waits on it.
 
      While that blocker is open, the box reads `blocked`, never overdue.

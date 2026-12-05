@@ -3033,6 +3033,30 @@ list_relations() {
     esac
 }
 
+# The owner-ask projection owns its issue's state and relations. An outgoing
+# `blocks` relation from the ask that its binding does not name fails the ask's
+# import in commands/owner-ask.sh (relation-binding-conflict), which stops
+# importing its answers; any other relation, of any kind on either side, is
+# refused as policy. Activation and every relation write refuse it before any
+# write.
+# Usage: refuse_owner_ask ISSUE_READ ISSUE_REF, ISSUE_READ holding .issue.
+refuse_owner_ask() {
+    local owner_ask
+    owner_ask=$(jq -r "$ISSUE_RELATION_JQ"'.issue | issue_owner_ask' <<<"$1") || return 1
+    if [[ "$owner_ask" == true ]]; then
+        printf 'linear: refused=owner-ask issue=%s\n' "$2" >&2
+        return 1
+    fi
+}
+
+# One side of a relation write: its UUID, refused for an owner-ask issue.
+relation_issue_id() {
+    local result
+    result=$(issue_read 'query GetIssue($id: String!) { issue(id: $id) { id description } }' "$1") || return 1
+    refuse_owner_ask "$result" "$1" || return 1
+    jq -r '.issue.id' <<<"$result"
+}
+
 add_relation() {
     local issue_ref="$1"
     shift
@@ -3072,13 +3096,8 @@ add_relation() {
         esac
     done
 
-    # Resolve the main issue ID
     local issue_id
-    issue_id=$(resolve_issue_id "$issue_ref")
-    if [ -z "$issue_id" ]; then
-        echo "{\"error\": \"Issue not found: $issue_ref\"}" >&2
-        return 1
-    fi
+    issue_id=$(relation_issue_id "$issue_ref") || return 1
 
     local relation_type=""
     local related_issue_uuid=""
@@ -3105,12 +3124,7 @@ add_relation() {
         return 1
     fi
 
-    # Resolve the other issue ID
-    related_issue_uuid=$(resolve_issue_id "$other_ref")
-    if [ -z "$related_issue_uuid" ]; then
-        echo "{\"error\": \"Issue not found: $other_ref\"}" >&2
-        return 1
-    fi
+    related_issue_uuid=$(relation_issue_id "$other_ref") || return 1
 
     # For blocked-by, swap the IDs (blocker becomes issueId)
     if [ -n "$blocked_by" ]; then
@@ -3418,13 +3432,9 @@ activate_issue() {
         agent_label="agent:$agent"
     fi
 
-    local user_email="${KENDEX_USER_EMAIL:-}" issue_result owner_ask
+    local user_email="${KENDEX_USER_EMAIL:-}" issue_result
     issue_result=$(get_issue "$issue_id" --format=raw) || return 1
-    owner_ask=$(jq -r "$ISSUE_RELATION_JQ"'.issue | issue_owner_ask' <<<"$issue_result") || return 1
-    if [[ "$owner_ask" == true ]]; then
-        printf 'linear: refused=owner-ask issue=%s\n' "$issue_id" >&2
-        return 1
-    fi
+    refuse_owner_ask "$issue_result" "$issue_id" || return 1
 
     linear_scope_workflow_roles || return 1
     local state_id description
