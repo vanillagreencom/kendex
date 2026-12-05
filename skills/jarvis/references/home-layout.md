@@ -26,7 +26,7 @@ Read when setting up a Jarvis home, adding an agent, skill or workstream, choosi
 - Other files under `state/`: an app-managed home limits model file and shell writes to this folder.
 - The controller record: the session runtime and the native SessionStart hook write it. The runtime writes no start-critical record under `state/`.
 - `owner-asks.json`: the [owner-ask operations](owner-asks.md) retain it. Satellites call this main-owned authority and hold no local copy.
-  - A first page reuses a recent complete or partial observation. [Pages](owner-asks.md#pages) gives the cache and retry rules.
+  - See [Pages](owner-asks.md#pages) for first-page cache and retry rules.
 - `.agents/skills/` and the harness directories: kendex renders or links installed skills and agents here. In a home where kendex did not install Jarvis, an assistant app such as VGS can copy a kendex-rendered package to these same paths.
 - `tmp/`: scratch files follow [Scratch files](computer-use.md#scratch-files).
 - The private env file: kendex creates it with mode 600.

@@ -84,7 +84,7 @@
 ## 5. Retain the next action
 
 1. Before settling an owner thread, follow [Bind the request](#2-bind-the-request).
-2. On the outcome's line on its item, keep its next action, the responsible actor, what it waits for, and its evidence or an explicit unknown.
+2. Keep the next action, actor, what it waits for, and evidence or an explicit unknown on the outcome's line.
    - Record a decision, an instruction, a hold, an attempt reference, a check verdict or a receipt as a comment on the item. Never keep current state in a comment.
    - A line for a result owed to the user closes on its delivery to the user, never on the finished work.
    - Exclude the work's next action from the handoff's State.
@@ -95,7 +95,7 @@
    - Update only changed facts; write no periodic timestamp comment to keep work open.
 3. When setting aside Linear work, use `progress-log --operation TEXT --result TEXT --decision TEXT --next-action TEXT --source REF --ask N --item ID`.
    - REF is the request's id and N the outcome's place in it. A later message that revises the outcome keeps the original REF and N.
-   - Give the next action, its actor, what it waits for, and its evidence or an explicit unknown as one line.
+   - For `--next-action`, pass one line of text with the next action, actor, wait condition and evidence or an explicit unknown. Leave the checkbox and request/ask prefix to `progress-log`.
    - Each write replaces the line and its indented lines.
    - Add `--delivered REF` with the delivery's message id once the result reaches the user.
    - Add `--state-key KEY` when the local entry uses a different key.

@@ -122,10 +122,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - A Pi model naming a provider no reader measures, such as an `openai/` model paid by its API key, takes `--account` naming the Pi root that holds the key.
     - The key counts only where the root holds it: a key exported in the caller's environment never reaches the task window.
     - The launch starts where `pi auth check` reads the key ready, and the task record's `reading` is `unmeasured`; on a measured account it is `measured`.
-    - The check reads the names `environment()` keeps for a task window, which hold no provider key, at the values the `task launch` process holds.
-    - The task window takes the values its tmux server held when the server started.
-    - Launched from the managed Jarvis session, which runs inside that server, the check's values match the window's.
-    - Launched from elsewhere, the values can differ, so a `!command` key that reads a kept name, such as the agent socket or the display, can resolve differently in the check than in the window. This gap is declined with its reasons in https://github.com/vanillagreencom/kendex/pull/6890#issuecomment-7123905390.
+    - Launch from the managed Jarvis session when a Pi `!command` key depends on a variable that `environment()` keeps and the task window inherits from tmux, such as `SSH_AUTH_SOCK`. From elsewhere, that inherited value can differ from the caller's value used for the check.
     - Without the key it refuses `account-unmeasured`, and the printed record's `refusal` carries `cause` `provider-key` with Pi's `status` and `reason`.
 - Add `--short` for a task of a few minutes when every account of the harness is past the launch limit.
   - The selector then accepts an account with room left up to its wall (`agent-runtime accounts pick --max-pct 100`).
@@ -152,7 +149,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
      - A succeeded task's scratch is removed, and its cleanup reads `done`.
      - A failed task's scratch stays for inspection, and its cleanup reads `kept`.
      - If complete refuses after it records the outcome, `task status` reads the completion set and cleanup `null`.
-       1. Read the `refused=` reason. Reason `browser-running` names a browser on the task's profile that could not be stopped; close task-owned browser work.
+       1. Read the `refused=` reason. For `browser-running`, close the browser on the task's profile.
        2. Retry `task complete` with the same id. The retry runs the pending teardown on the recorded outcome, whatever `--outcome` it names.
   3. Check the result.
   4. Close task-owned browser work.
