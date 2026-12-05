@@ -437,7 +437,38 @@ fn owed_line(
     )
 }
 
-fn queued_line(item: &str, verdict: crate::error::Result<()>) -> String {
+/// The comparison hint reuses the open pulls already displayed by this pass.
+fn queued_compare(
+    ctx: &Context,
+    reads: &HeartbeatReads,
+    fleet: &FleetState,
+    error: &Error,
+) -> Option<u64> {
+    let (_, holder) = queued_file(error)?;
+    let lane = fleet.lanes.iter().find(|lane| lane.item == holder)?;
+    let repo = lane.repo.as_deref()?;
+    let displayed = ctx
+        .repos
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(repo))?;
+    let listing = reads.listing(&ctx.gh, displayed).ok()?;
+    let primary = ctx.repos.first().map(String::as_str);
+    let mut pulls = listing
+        .iter()
+        .filter(|row| owns_pull(lane, &row.pull, displayed, primary));
+    let pull = &pulls.next()?.pull;
+    if pulls.next().is_some()
+        || fleet
+            .lanes
+            .iter()
+            .any(|other| other.item != holder && owns_pull(other, pull, displayed, primary))
+    {
+        return None;
+    }
+    Some(pull.number)
+}
+
+fn queued_line(item: &str, verdict: crate::error::Result<()>, compare: Option<u64>) -> String {
     let key = verdict.as_ref().err().map_or("ready", |e| e.key());
     let mut line = format!("launch-queue {} verdict={key}", item.escape_debug());
     if let Err(error) = verdict {
@@ -451,6 +482,9 @@ fn queued_line(item: &str, verdict: crate::error::Result<()>) -> String {
             })
         {
             let _ = write!(line, " {field}={}", value.escape_debug());
+        }
+        if let Some(pr) = compare {
+            let _ = write!(line, " compare=pulls/{pr}/files");
         }
     }
     line
@@ -810,7 +844,11 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                             error.key()
                         ));
                     }
-                    body(queued_line(item, verdict));
+                    let compare = verdict
+                        .as_ref()
+                        .err()
+                        .and_then(|error| queued_compare(ctx, &reads, fleet, error));
+                    body(queued_line(item, verdict, compare));
                 }
                 waits.into_iter().for_each(&mut body);
             }
