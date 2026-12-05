@@ -2000,28 +2000,36 @@ reach_runtime() { # TREE
     done <<<"$RUNTIME_FACTS"
   done
 }
+# A file's language, python, shell or other: its extension, or else its #!
+# line, HEADER, which is read from FILE when not given. A FILE it cannot read
+# is other here; the caller's own read of it reports the failure.
+file_language() { # FILE [HEADER] — sets LANGUAGE
+  local header=${2-}
+  LANGUAGE=other
+  case "$1" in
+    *.py) LANGUAGE=python ;;
+    *.sh | *.bash) LANGUAGE=shell ;;
+    *)
+      [ "$#" -eq 2 ] || { IFS= read -r header <"$1"; } 2>/dev/null || :
+      if [[ $header =~ ^\#!.*[/\ ]python[0-9.]*([[:space:]]|$) ]]; then
+        LANGUAGE=python
+      elif [[ $header =~ ^\#!.*[/\ ](ba)?sh([[:space:]]|$) ]]; then
+        LANGUAGE=shell
+      fi
+      ;;
+  esac
+}
 # Source language selects a reader, never suite eligibility. In particular,
 # Jarvis shell suites execute Python whose argv list calls the installed CLI.
 # Status 1 is no call (including empty source); status 2 is unread or unresolved.
 # RELEASE_SCAN_CAUSE distinguishes a parsed but unresolved Python argv.
 release_file_calls_kendex() { # FILE
-  local f=$1 code header language=other command candidates line answer hit=0
+  local f=$1 code command candidates line answer hit=0
   RELEASE_SCAN_CAUSE=
   code=$(cat -- "$f") || return 2
   [ -n "$code" ] || return 1
-  header=${code%%$'\n'*}
-  case "$f" in
-    *.py) language=python ;;
-    *.sh | *.bash) language=shell ;;
-    *)
-      if [[ $header =~ ^\#!.*[/\ ]python[0-9.]*([[:space:]]|$) ]]; then
-        language=python
-      elif [[ $header =~ ^\#!.*[/\ ](ba)?sh([[:space:]]|$) ]]; then
-        language=shell
-      fi
-      ;;
-  esac
-  case "$language" in
+  file_language "$f" "${code%%$'\n'*}"
+  case "$LANGUAGE" in
     python)
       # Match literal argv at any call, including watch.py's checked() wrapper.
       # An argv built elsewhere needs a finding. A shim's filename is not an argv.
@@ -2129,7 +2137,11 @@ scan_load() { # DIR
     SCAN_NAMES+=("")
     SCAN_SOURCED+=("")
     SCAN_INPUTS+=("")
-    scan_parts+=("F $i $role $f$nl")
+    case "$role" in
+      runtime | rust-*) LANGUAGE=rust ;;
+      *) file_language "$f" ;;
+    esac
+    scan_parts+=("F $i $role $LANGUAGE $f$nl")
   done <<<"$files"
   row=-1
   while IFS=$'\t' read -r tree rel path; do
@@ -2211,6 +2223,27 @@ scan_load() { # DIR
       if (lo == hi) return lines[lo]
       mid = int((lo + hi) / 2)
       return join_lines(lines, lo, mid) "\n" join_lines(lines, mid + 1, hi)
+    }
+    # The string literals of a Python line that hold a path alone, each
+    # quoted and followed by a space: one with a space or a quote inside is
+    # text, and so is the rest of the line. A line that writes or makes a
+    # path and reads nothing holds none: a fixture names what it creates.
+    function path_literals(text, out, quote, rest, end, content) {
+      if (text ~ /\.(write_text|write_bytes|touch|mkdir|symlink_to|hardlink_to)[[:space:]]*\(/ &&
+          text !~ /(^|[^[:alnum:]_])(open|read_text|read_bytes|copy|copy2|copyfile|copytree)[[:space:]]*\(/)
+        return ""
+      out = ""
+      rest = text
+      while (match(rest, /["'\'']/)) {
+        quote = substr(rest, RSTART, 1)
+        rest = substr(rest, RSTART + 1)
+        end = index(rest, quote)
+        if (!end) end = length(rest) + 1
+        content = substr(rest, 1, end - 1)
+        rest = substr(rest, end + 1)
+        if (content != "" && content !~ /[[:space:]"'\'']/) out = out quote content quote " "
+      }
+      return out
     }
     function is_source_line(text) {
       return text ~ /(^|[;&|({[:space:]])(source|\.)[[:space:]]/
@@ -2328,9 +2361,9 @@ scan_load() { # DIR
       print_names("S", reader, file_sourced, file_sourced_count)
     }
     $1 == "F" {
-      i = $2; scan_roles[i] = $3
+      i = $2; scan_roles[i] = $3; scan_python[i] = $4 == "python"
       path = $0
-      sub(/^F [^ ]+ [^ ]+ /, "", path)
+      sub(/^F [^ ]+ [^ ]+ [^ ]+ /, "", path)
       scan_paths[i] = path
       scan_count++
       next
@@ -2403,6 +2436,15 @@ scan_load() { # DIR
                   if (text !~ /(include_(str|bytes)![[:space:]]*\(|\.join[[:space:]]*\(|::(read|read_to_string|open)[[:space:]]*\()/)
                     continue
                 }
+                # So can a Python brief, printed hint, docstring or message:
+                # Python spells a path it reads as a string literal of the
+                # path alone. Match only such literals, and none on a line
+                # that writes or makes a path and reads nothing.
+                if (query_paths[q] ~ /\.md$/ && scan_python[reader]) {
+                  if (!((reader, line) in python_paths))
+                    python_paths[reader, line] = path_literals(text)
+                  text = python_paths[reader, line]
+                }
                 if (reader_phase == 0 ? index(text, pattern) : text ~ pattern) {
                   reader_hits[hit_key] = 1
                   break
@@ -2465,7 +2507,11 @@ scan_load() { # DIR
 # file, a directory glob or a path assignment whose variable those lines use. This text scan does not
 # resolve shell scope or control flow.
 # A comment, printed brief or API path reads nothing, nor does a find from
-# any other start or a walk in another language.
+# any other start or a walk in another language. A Rust file reads a doc
+# only on a line with a path expression, and a Python file only through a
+# string literal that holds a path alone: a docstring, a brief, a message or
+# an answer quoting the path holds it among other text. A Python line that
+# writes or makes a path and reads nothing reads none.
 # A ../ repository input uses whole repository paths, a skill's file also
 # `/<name>/<file>`, as a sibling package spells it. Relative directory
 # and skill-root walks apply only inside their own tree; a /skills walk
