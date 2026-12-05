@@ -62,15 +62,14 @@ Write the body to `[WORKTREE_PATH]/tmp/pr-body-[ISSUE_ID]-[TIMESTAMP].md` (`git-
 - Include qualified started bundle children in the child `Closes` lines: this pull request carries their implementation.
 - For a GitHub item, save its live body from `gh issue view [N] --repo [OWNER/REPO] --json body --jq .body` under `tmp/` on every body build. Its classification under [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution) picks `Refs` or `Closes`. A failed read stops the body build.
 
-Before posting a body built or rebuilt here, whatever its template, the agent building it checks the body against the branch diff (two separate commands):
+Before posting any new or updated body, check it against the branch diff. Run these commands separately:
 
 ```bash
 .agents/skills/orch/scripts/resolve-base-branch "[WORKTREE_PATH]"
 git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEAD
 ```
 
-- Each behaviour change the body states, and each part it calls unchanged, matches that diff, under the claim rule of [reviewer SKILL.md § Ethos](../../reviewer/SKILL.md#ethos).
-- Correct or remove each sentence that does not match.
+- Correct or remove each claim about changed or unchanged behaviour that the diff does not support. Follow [reviewer SKILL.md § Ethos](../../reviewer/SKILL.md#ethos).
 - Use the same diff and the repository's release policy to determine whether `## Callers` is required. Report a missing section or missing search evidence as a body defect and correct it before posting.
 - A failed read stops the body build: never post a body that went unchecked.
 

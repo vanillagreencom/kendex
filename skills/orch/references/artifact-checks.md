@@ -27,7 +27,7 @@ Read when a workflow writes, checks or recovers a round's completion artifact, o
 
 - **Exit status.**
   - Exit 3 means host checks were unavailable; name the host cause in the log.
-  - Exit 0 for a pass and another nonzero status for a code defect.
+  - Exit 0 for a pass. Any nonzero status other than 3 marks a code defect.
   - Wrap a test runner that exits with its failure count.
   - `orch-runtime validate entry --help` maps exits to verdicts; [validation.md § No-verdict](../../dev/references/validation.md#no-verdict) owns the `no-verdict` route.
 - **Line.** `validate: lanes=<comma-separated names> selection=all|subset|battery`

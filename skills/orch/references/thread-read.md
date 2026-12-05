@@ -33,7 +33,7 @@ Route the answer:
 
 ## What reads an open thread
 
-Five readers check open threads:
+Readers check open threads at these steps:
 
 - [start.md](../workflows/start.md) § 0, once on a handoff resume where the record names an open pull request, before the record's `remaining` list.
 - This read: from merge-pr § 3.2 before the `not_approved` wait, and from merge-pr § 5 step 1 before every merge call.

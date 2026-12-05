@@ -12,7 +12,7 @@ Once per pass, the watch judges the recorded controller's session, account and c
   - Where the walk answers none, the watch requests nothing, the case is pending, and the owner gets the `dead-pending` notice once, which names the account. Each pass judges the account and walks again, a leaving account still held out, and the watch requests the transfer once it finds an eligible successor by these rules, which can be on an account nothing measured. A transfer it then asks no more sends the `no-successor` notice as well.
   - Where nothing measured the account's room, the watch requests the transfer with the successor on that account.
   - Where the judge cannot read the account, an end that reads as no day included, the watch requests nothing and reads it again on the next pass. So does a walk that cannot answer. Once 30 minutes have passed since the announce, the case is pending and the owner gets the `dead-pending` notice once, with the unread line as its cause.
-  - A running watch reads a stated end at each pick, and an exclusion only at its start. To move a fleet's overseer off an account, exclude the account, restart the watch with `watch stop` and `watch start`, then end the old session.
+  - The watch reads the account end at each pick and exclusions at startup. To move a fleet's overseer off an account, exclude the account, restart the watch with `watch stop` and `watch start`, then end the old session.
 - Walled controller, or live controller on its credit reserve: the watch requests `request-transfer` with `cause: walled`, and the overseer walk excludes the spent account.
 - Under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`, the watch requests no recovery for a dead, walled or reserve controller, and a provider stop is only resumed.
 

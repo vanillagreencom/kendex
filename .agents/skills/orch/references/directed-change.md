@@ -18,7 +18,7 @@ A note from the owner or Jarvis that says "quick change" takes this directive ro
 
 When the overseer app authors a proved quick change's pull request, follow [micro.md § 4](../workflows/micro.md#4-arm-and-wait) for Copilot approval and the repository's merge route.
 
-For an ordinary directive, the overseer makes the change in its own checkout, on the control host or local. The cost of the change's check decides whether the overseer or a lane makes it. The kind of file never decides for an ordinary directive.
+For an ordinary directive, the overseer makes the change in its own checkout, on the control host or local. For this route, use the check cost alone to choose the overseer or a lane.
 
 - If the commit chain checks the change in its diff-scoped pass, the overseer makes it through micro.md.
 - If the check needs a build or a test run, a lane makes the change in its own sandbox. A lane is keyed by a tracker item, so `directive-[ID]` never runs as a lane.

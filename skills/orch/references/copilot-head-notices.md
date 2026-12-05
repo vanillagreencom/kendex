@@ -21,7 +21,7 @@ Write the approval body to `[BODY_PATH]` and the request to `[PATH]`.
 
 A `copilot-declined-unchanged` approval sets `hold_copilot` to `false` and adds `"comment_file":"[COMMENT_PATH]"`, the comment the approval posts first.
 
-For a `copilot-fallback` notice with `cause=quick`, add `"quick_notice":"[FIRST_LINE]"` with the notice's first line exactly as delivered. The line carries `head [SHA] cause=quick base=[BASE_SHA]`. Include the first line even when an older notice lacks the base.
+For a `copilot-fallback` notice with `cause=quick`, pass its first line verbatim as `"quick_notice":"[FIRST_LINE]"`. This includes older notices without `base=[BASE_SHA]`.
 
 Run the request from the trusted consumer checkout, then route `result.status` by § Answers:
 

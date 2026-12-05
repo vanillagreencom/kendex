@@ -163,7 +163,7 @@ The keys' rules, in the table's order:
 
 ## Reports
 
-The report policies in [watch/report.rs](../runtime/src/watch/report.rs) supply defaults and validate these settings when the report or cycle uses them.
+For defaults in [watch/report.rs](../runtime/src/watch/report.rs), read `Policy::read` for reports, `CYCLE_TARGETS` for cycle durations and `repeat_threshold` for the repeat-miss threshold. The report or cycle validates the settings it uses.
 
 | Key | What it changes |
 |---|---|
@@ -172,12 +172,12 @@ The report policies in [watch/report.rs](../runtime/src/watch/report.rs) supply 
 | `ORCH_REPORT_EVERY_ISSUES` | Items finished between reports. `0` turns it off. |
 | `ORCH_REPORT_QUIET_HOURS` | Owner-local hours in which the overseer saves a report with no owner notice, and the Jarvis watch holds its controller notices until the hours end. Empty turns quiet hours off. |
 | `ORCH_OWNER_TIME_ZONE` | The zone the quiet hours and report times read in. |
-| `ORCH_REPORT_RENDER_SECS` | Lane-controlled seconds for a render change. Default `300`. |
-| `ORCH_REPORT_TRIVIAL_SECS` | Lane-controlled seconds for a trivial change. Default `300`. |
-| `ORCH_REPORT_MICRO_SECS` | Lane-controlled seconds for a micro change. Default `1200`. |
-| `ORCH_REPORT_SMALL_SECS` | Lane-controlled seconds for a small change. Default `1800`. |
-| `ORCH_REPORT_STANDARD_SECS` | Lane-controlled seconds for a standard change. Default `5400`. |
-| `ORCH_REPORT_REPEAT_MISSES` | Qualifying misses on one phase that ask for a process issue. Default `3`. Set `0` to turn the request off. |
+| `ORCH_REPORT_RENDER_SECS` | Lane-controlled seconds for a render change. |
+| `ORCH_REPORT_TRIVIAL_SECS` | Lane-controlled seconds for a trivial change. |
+| `ORCH_REPORT_MICRO_SECS` | Lane-controlled seconds for a micro change. |
+| `ORCH_REPORT_SMALL_SECS` | Lane-controlled seconds for a small change. |
+| `ORCH_REPORT_STANDARD_SECS` | Lane-controlled seconds for a standard change. |
+| `ORCH_REPORT_REPEAT_MISSES` | Qualifying misses on one phase that trigger a process-issue request. Set `0` to turn the request off. |
 
 Cycle targets and the repeat-miss threshold take decimal digits for 0 through 4294967295, without a sign or leading zeros. Empty uses the default. A cycle records its target and verdict at close. A malformed target leaves the verdict unmeasured and a malformed threshold suppresses the filing request. Both add a note naming the setting and preserve measured cycle times. Both `cycle report` and `cycle rollup` refuse a malformed target for a class with a recorded cycle. A rollup's `misses` counts recorded misses. Its `miss_share` compares measured lane times with the current target.
 
@@ -290,7 +290,7 @@ See [turnend/marks.rs](../runtime/src/turnend/marks.rs) for the reserve and [age
 | `ORCH_OVERSEER_MEMORY_CGROUP` | The name of the cgroup on the harness process's path, such as `tmux.service`, whose cap the memory mark judges: the nearest group so named. A name no group on the path carries reads the mark unmeasured. |
 | `AGENT_RUNTIME_CONTROLLER_SUCCESSION` | `on` or `off`: whether a controller may ask for its own succession. |
 | `AGENT_RUNTIME_CONTROLLER_PREFERENCE` | The `harness:model:effort` entries a succession walks for the successor. |
-| `AGENT_RUNTIME_CONTROLLER_RESET_WAIT_SECS` | Maximum distance in seconds from the observed binding reset for admitting a Claude overseer's headroom wait when the walk has no successor. Defaults to 600 seconds. The short window limits the time the fleet holds new work while the overseer can still answer lane questions. The same bound caps rechecks after the original reset. [Headroom reset](../workflows/oversee.md#headroom-reset) describes when a measured account reading clears the wait. `0` disables the wait. |
+| `AGENT_RUNTIME_CONTROLLER_RESET_WAIT_SECS` | Maximum distance in seconds from the observed binding reset for admitting a Claude overseer's headroom wait when the walk has no successor. The same limit caps rechecks after the original reset. See `DEFAULT_CONTROLLER_RESET_WAIT_SECS` in [agent-runtime settings](../../agent-runtime/runtime/src/settings.rs) for the default. [Headroom reset](../workflows/oversee.md#headroom-reset) describes when a measured account reading clears the wait. `0` disables the wait. |
 | `AGENT_RUNTIME_ACCOUNT_TOKEN_FILES` | `<account dir>=<token file>` pairs, both absolute: the file each Claude account signs in with. |
 | `ORCH_WAKE_PROCESS`, `ORCH_WAKE_START` | A regular expression over the wake process's command line and the start instruction the check prints for a confirmed absence. See [Watch delivery § Single passes](watch-delivery.md#single-passes) for Copilot's attached waiter and standing wake service. |
 

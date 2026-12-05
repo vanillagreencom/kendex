@@ -1,6 +1,6 @@
 # Design review
 
-Read at a `lane-long` event, at each `heartbeat`, when a launched lane admits its first own-regression blocker, before a recurring fix delegation, before the overseer files a fix item, and before an overseer answer changes a running item's Requirements or Done-when. The lane builds the item's Done-when on the approved design. The overseer reads and directs.
+Read at a `lane-long` event, at each `heartbeat`, when a launched lane admits its first own-regression blocker, before a recurring fix delegation, before the overseer files a fix item, and before an overseer answer changes a running item's Requirements or Done-when. The overseer directs the work. The lane builds the item's Done-when on the approved design.
 
 ## The lane-long counts
 
