@@ -95,7 +95,7 @@
    - Update only changed facts; write no periodic timestamp comment to keep work open.
 3. When setting aside Linear work, use `progress-log --operation TEXT --result TEXT --decision TEXT --next-action TEXT --source REF --ask N --item ID`.
    - REF is the request's id and N the outcome's place in it. A later message that revises the outcome keeps the original REF and N.
-   - Use the outcome line from step 2 as `TEXT` for `--next-action`.
+   - For `--next-action`, pass one line of text with the next action, actor, wait condition and evidence or an explicit unknown. Leave the checkbox and request/ask prefix to `progress-log`.
    - Each write replaces the line and its indented lines.
    - Add `--delivered REF` with the delivery's message id once the result reaches the user.
    - Add `--state-key KEY` when the local entry uses a different key.
