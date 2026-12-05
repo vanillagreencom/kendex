@@ -12,6 +12,6 @@
     "youtube-transcript-plus": "^2.0.1"
   },
   "overrides": {
-    "cross-spawn": "7.1.0"
+    "cross-spawn": "7.1.1"
   }
 }
