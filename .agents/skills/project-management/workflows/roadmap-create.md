@@ -43,15 +43,15 @@ Before any tracker write, require the saved `organized_issues[].supersession` co
 
 **Skip if** `cross_project_findings` has no `cancel`, `expand`, `descope`, or conflict entries, and `removal_review[]` has no `cancel` or `rewrite` item.
 
-- Each `removal_review[]` `cancel` or `rewrite` item is an action here. `keep` items take none.
-- A removal item whose row a `cross_project_findings` cancel, supersede or expand also names executes once, as that action, with both reasons in its comment.
-- A row a descope finding names keeps its removal action as its own action, and executes as that action.
+- Take each `removal_review[]` `cancel` or `rewrite` as an action.
+- If `cross_project_findings` also cancels, supersedes or expands that issue, keep only that cross-project action. Combine both reasons for its comment.
+- Keep the removal action separate for a descope.
 
 Before any write in this section, split the actions by issue team:
 
 1. Resolve the key of the team this run creates in as [tpm-audit](tpm-audit.md) § 1.1.1 does, and halt when none resolves.
 2. An issue whose `removal_review[]` entry's `team`, or whose id prefix, is not that key belongs to another team.
-3. Execute only own-team actions here. Attempt no write on another team's issue.
+3. Execute only actions for the team this run creates in.
 
 - Actions and conflict resolutions unchanged since roadmap-plan § 5 `Approve` execute as presented without re-asking, only under the same provenance as `approved_at_plan_gate`: this wrapper collected that answer in this session on this identical presented set.
 - A plan loaded in a later session, or edited since, presents every action.
@@ -115,7 +115,7 @@ For a new initiative:
 
 **Skip if** § 1 kept a listed project as `PROJECT_ID`.
 
-Complete [initiative-project-template.md](../templates/initiative-project-template.md) § Required inputs if § 3.1 did not collect them. Use those inputs for the project create.
+Complete [initiative-project-template.md](../templates/initiative-project-template.md) § Required inputs if § 3.1 did not collect them.
 
 - Use the plan's project outcome for `[PROJECT_DESC]`.
 - Use the plan's deliverables and acceptance for `[PROJECT_CONTENT]`. Open with the project's [admission lines](../references/project-map.md#admission-lines), with `Admits:` from the plan's scope, `Kind: deliverable`, and `Ends when:` from its acceptance.

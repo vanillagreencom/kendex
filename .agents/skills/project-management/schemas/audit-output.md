@@ -112,7 +112,13 @@ Mode `team` uses this same shape with `project: null`: its input set is the whol
 
 ## ISSUE Mode
 
-Mode `single` uses this shape ([tpm-audit](../workflows/tpm-audit.md) § 14). A proposed filing returns exactly one `issues[]` row. A Triage batch returns `source: "triage"`, one `issues[]` row per current input and a `departed[]` array of `{index, identifier, state}` for inputs verified outside Triage. Each input index and identifier appears exactly once across the two arrays. `issues[]` can be empty when every input has departed. An unread input refuses the whole analysis.
+Mode `single` uses this shape ([tpm-audit](../workflows/tpm-audit.md) § 14). A proposed filing returns exactly one `issues[]` row.
+
+A Triage batch returns `source: "triage"` and accounts for every input index and identifier exactly once:
+
+- `issues[]` has one row per input still in Triage. It can be empty when all inputs have departed.
+- `departed[]` lists `{index, identifier, state}` for inputs verified outside Triage.
+- An unread input refuses the whole analysis.
 
 - A `create` populates `supersedes[]` with the filing's confirmed entries.
 - An identifier absent from the open-titles read is reported as not touched in `reason` and omitted from that array.
@@ -202,11 +208,22 @@ Mode `single` uses this shape ([tpm-audit](../workflows/tpm-audit.md) § 14). A 
 | `combine` | Absorb into an existing issue |
 | `cancel` | Cancel — obsolete |
 
-A `create` whose item routes to `project_needed` has `project.recommended: null` and a top-level `project_needed[]` row in the PROJECT mode shape, keyed by index. Audit-issues holds a new filing. An existing Triage acceptance moves to Backlog and reports the missing project.
+### Project placement for create rows
 
-For Triage, `create` means accept the row's existing identifier and `skip` means propose a decline. A duplicate names its kept issue in `target`; every other decline gives a reason and a null target. Supply acceptance fields on any row that may be kept by owner answer. Use `create_fields.location` for a repository-verified Location missing from the mirror and `create_fields.work_brief` for the fleet-authored outcome, Location, Expected delta, Requirements and Done-when criteria for an outside contribution. Intake authority and the effective action come from the wrapper.
+When a `create` routes to `project_needed`, set `project.recommended: null` and add a top-level `project_needed[]` row in the [PROJECT mode shape](#project-mode), keyed by its index. Audit-issues holds a new filing. An existing Triage acceptance moves to Backlog and reports the missing project.
 
-A Triage row's `create_fields.opening` is a Markdown string with the quoted Story and Why this matters blocks in [the issue description template](../templates/issue-description-template.md) rule 6. Return the existing blocks verbatim when they meet the rule, or supply both replacement blocks.
+### Triage fields
+
+For Triage, `create` accepts the row's existing identifier and `skip` proposes a decline. A duplicate names its kept issue in `target`. Every other decline gives a reason and a null target. The wrapper sets intake authority and the effective action.
+
+On any row the owner could keep, supply the fields in the [Label Contract](#label-contract) and apply [Project placement for create rows](#project-placement-for-create-rows). Also supply:
+
+- `create_fields.location` holds the repository-verified Location missing from the mirror.
+- `create_fields.work_brief` holds the fleet-authored outcome, Location, Expected delta, Requirements and Done-when criteria for an outside contribution.
+
+For each Triage row, `create_fields.opening` is a Markdown string with the quoted Story and Why this matters blocks from [the issue description template](../templates/issue-description-template.md) rule 6. Return compliant blocks verbatim. Supply both replacement blocks if either fails.
+
+### Common issue-row rules
 
 `approved_at_plan_gate` and `reapprove` travel together (roadmap-create § 4.2, audit-issues § 6):
 

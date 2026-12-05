@@ -14,7 +14,7 @@ Planning, research, roadmap and audit files are not repository content.
   - A roadmap lives at `tmp/roadmaps/roadmap-<feature>.md`.
   - None of them lives under a tracked `docs/` path.
 
-For technical plans, see `agents/planner.md` § Plan Artifacts. Research workflows that supply a report path take the caller-supplied path route above.
+For technical plans, see `agents/planner.md` § Plan Artifacts.
 
 `[RESEARCH_DOCS_PATH]`, the directory the research workflows name, is `tmp/plans/research`. A research issue's assets and findings live under `tmp/plans/research/<ISSUE_ID>/`.
 
@@ -26,8 +26,7 @@ An artifact's durable home is its source issue: the issue it already sits on, el
 
 A reader given a cited path reads that file when it exists in its checkout. Otherwise it finds the artifact by the tracker:
 
-- **Linear**: the link in the read issue's `**Artifacts**` list, which names the current copy, else an attachment on the source issue.
-  - Read both through [linear patterns/workflow-actions.md § Resolve a cited artifact](../../linear/patterns/workflow-actions.md#resolve-a-cited-artifact).
+- **Linear**: follow [Resolve a cited artifact](../../linear/patterns/workflow-actions.md#resolve-a-cited-artifact). Use the matching `**Artifacts**` link, or the source issue's attachment when there is no matching link.
 - **GitHub Issues**: the text in the source issue's body, or the latest comment whose first line is the cited path, where [publish-artifacts.md § GitHub](../workflows/publish-artifacts.md#github) puts it.
   - Read both with `gh issue view [N] --repo [OWNER/REPO] --json body,comments`.
 - **No tracker**: the caller's named path, else `tmp/`.

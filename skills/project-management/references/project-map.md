@@ -1,8 +1,6 @@
 # Project Map Reference
 
-Each Linear project states what it admits in its own content, and filing reads the team's projects from Linear at the moment it places an item, so a project created in Linear takes issues at once. `linear.sh projects audit` lists those projects and reports every item and project whose placement the lines do not hold. Labels stay the taxonomy's, [labels.md](labels.md).
-
-A team's project map is its live projects as Linear holds them. A map project is one of them whose content opens with an `Admits:` line (§ Admission lines).
+A team's project map is its live Linear projects. A map project opens its content with an `Admits:` line. Filing uses the live list in [Routing](#routing). See [Audit](#audit) for placement findings and [labels.md](labels.md) for the label taxonomy.
 
 ## Admission lines
 
@@ -91,7 +89,7 @@ A standing project owns one of:
 - A concern: cross-cutting work with no single owning area, such as Tech Debt or Upkeep.
   - An item belongs to it only when no single area owns it.
 
-No line names which one: a standing project's `Admits:` sentence states it. An area's sentence names the Location paths it owns, and a concern's says that no single area owns the work. Read a standing project's role from that sentence.
+Read a standing project's role from its `Admits:` sentence. An area's sentence names the Location paths it owns. A concern's says that no single area owns the work.
 
 An open item of a project is every issue in it whose state type is not one of the closed types `completed`, `canceled` and `duplicate`: Triage, Verifying, In Review, blocked, research and `agent:human` issues included.
 
@@ -125,7 +123,7 @@ The owner judges a partial match, such as "Tech Debt & Bugs" against the `bug` l
 
 ## Routing
 
-Filing places an item from the team's live projects as Linear holds them at that moment: the `projects[]` of the § Audit command, each with the `kind`, `admits` and `ends_when` its admission lines give. A team that serves several repositories gives each of them this one list.
+Read the team's live `projects[]` from [Audit](#audit) when placing an item. A team serving several repositories uses one list.
 
 Place an item with no parent by the first rule that admits it; a child follows its parent, below:
 
@@ -135,7 +133,7 @@ Place an item with no parent by the first rule that admits it; a child follows i
 
 - Judge the item's Location against each project's `admits` sentence in that order, using the project list the route already read.
 - The sentence must name the work at that Location. A project name, label or current assignment alone does not establish a fit.
-- A project whose `admits` is null admits nothing: place no item in it, and name it in the report.
+- Apply [Admission lines](#admission-lines) when a project has `admits: null`.
 
 ### No fit
 
