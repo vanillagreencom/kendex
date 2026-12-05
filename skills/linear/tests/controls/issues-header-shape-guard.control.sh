@@ -2,8 +2,8 @@
 control_expect "a create opening with a **Source**: line exits nonzero"
 control_expect "a create whose first non-empty line is Reached by: exits nonzero"
 control_replace scripts/lib/issue-validation.sh 1 \
-	'		  elif ($opening == null or ($opening.story | opening_value | not) or ($opening.why | opening_value | not)) then' \
-	'		  elif $opening == null then empty elif ($opening.story | opening_value | not) or ($opening.why | opening_value | not) then'
+	'		(if (.parts == null or (.parts.story | opening_value | not) or (.parts.why | opening_value | not)) then' \
+	'		(if .parts == null then empty elif (.parts.story | opening_value | not) or (.parts.why | opening_value | not) then'
 
 # Advisory, not refusal. Refusing on any advisory stops a body the filing bar
 # only advises on from being written.
@@ -28,5 +28,5 @@ control_expect "opening detail story-continuation exits nonzero"
 control_expect "opening detail why-continuation exits nonzero"
 control_expect "create with a path in the opening refuses before any API call"
 control_replace scripts/lib/issue-validation.sh 1 \
-	'		  elif $code != null then' \
-	'		  elif false then'
+	'		 elif .code != null then' \
+	'		 elif false then'
