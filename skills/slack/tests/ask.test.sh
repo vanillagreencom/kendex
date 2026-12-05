@@ -128,6 +128,26 @@ Options: approve, hold. Recommended: approve. $deadline" \
 tracker_ask tracker-bound
 tracker_ask tracker-unavailable unavailable
 
+echo "=== slack task deadline ==="
+TASK_ROOT="$(sk_new_root task-deadline)" || exit 1
+sk_bind "$TASK_ROOT"
+TASK_CHANNEL="$(sk_channel "$TASK_ROOT")" || exit 1
+TASK_ASK="$(sk_lm "$TASK_ROOT" ask --item overseer --to owner --ask-type task \
+  --file "$(sk_text task-deadline 'Mail the letter.')" \
+  --do 'Mail the letter.' --evidence 'Share the receipt.' --wait 60)" || exit 1
+TASK_DATE="$(jq -er --arg id "${TASK_ASK#id=}" \
+  'select(.id == $id) | .deadline | "<!date^\(fromdateiso8601)^{date_short_pretty} at {time}|\(.)>"' \
+  "$(sk_box "$TASK_ROOT")/to-overseer.jsonl")" || exit 1
+sk_poll "$TASK_ROOT"
+TASK_POST="$(sk_state ".messages.${TASK_CHANNEL}[] | select(.user == \"UBOT\") | .text")" || exit 1
+assert_eq "$TASK_POST" "<@U001> <@U002> Task from overseer:
+
+Mail the letter.
+
+Required evidence: Share the receipt.
+
+Due $TASK_DATE." 'a task deadline is posted as a due date without a stand-by line'
+
 echo "=== slack referenced ask ==="
 # A linked ask stays separate from the directive, so its reply answers the ask.
 REFERENCED_QUESTION='Approve referenced action?

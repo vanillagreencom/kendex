@@ -348,11 +348,12 @@ def local_time(at: str) -> str:
 
 
 def deadline_clause(envelope: Dict) -> str:
-    """What an ask's deadline means for the owner: no default for a reserved
-    ask, the recommendation standing for any other; empty with no deadline."""
+    """The owner's deadline wording for a task, reserved ask or decision."""
     if envelope.get("reserved") is True:
         return f"No default: this decision waits for your reply in this thread, due {local_time(str(envelope['deadline']))}."
     if envelope.get("deadline"):
+        if envelope.get("ask_type") == "task":
+            return f"Due {local_time(str(envelope['deadline']))}."
         return f"It stands at {local_time(str(envelope['deadline']))} unless you reply in this thread."
     return ""
 
