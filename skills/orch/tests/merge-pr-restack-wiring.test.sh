@@ -421,6 +421,11 @@ TOML
   git -C "$REUSE_WT" config user.name t
   git -C "$REUSE_WT" config user.email t@example.com
   git -C "$REUSE_WT" config commit.gpgsign false
+  if [[ "$expected_proof" == pending ]]; then
+    git -C "$REUSE_WT" update-index --no-skip-worktree kendex.settings.toml
+    git -C "$REUSE_WT" add kendex.settings.toml
+    git -C "$REUSE_WT" commit -qm 'declare the worker selector'
+  fi
   if [[ "$expected_proof" == complete ]]; then
     ln -s "$REPO_ROOT/skills/commit-guards" "$REUSE_WT/.agents/skills/commit-guards"
     git -C "$REUSE_WT" checkout -qb changelog-base origin/main
@@ -458,6 +463,13 @@ TOML
     reuse_exact="$(RESTACK_HEAD_PIN="$PRIOR_HEAD" RESTACK_BASE_PIN="$PRIOR_BASE" op_live "$RESTACK_DOC" restack-conflict-check "$REUSE_WT" -)" || fixture_failed fallback-exact
     assert_eq "$(jq -r '.result.validation | [.status, .run_dir] | @tsv' <<<"$reuse_exact")" \
       "$(printf 'exact\t%s' "$PRIOR_DIR")" 'a fresh exact range fallback is available with CI declared'
+    reuse_settings="$REUSE_WT/kendex.settings.toml"
+    cp -- "$reuse_settings" "$REUSE_WT/tmp/exact-settings"
+    printf 'DEV_VALIDATE_FINDING_PREFIX = "new-guard: "\n' >> "$reuse_settings"
+    stale_exact="$(RESTACK_HEAD_PIN="$PRIOR_HEAD" RESTACK_BASE_PIN="$PRIOR_BASE" op_live "$RESTACK_DOC" restack-conflict-check "$REUSE_WT" -)" || fixture_failed stale-exact
+    assert_eq "$(jq -r '.result.validation.status' <<<"$stale_exact")" owed \
+      'an exact fallback owes validation after its finding prefix changes'
+    cp -- "$REUSE_WT/tmp/exact-settings" "$reuse_settings"
   fi
   git -C "$REUSE_WT" checkout -qb unrelated origin/main
   if [[ "$expected_proof" == pending ]]; then
@@ -533,10 +545,24 @@ TOML
   assert_eq "$(state_read "$REUSE_WT" /restack_skips '.result.value | last | [.head, .validated_head]')" \
     "[\"$REUSE_HEAD\",\"$PRIOR_HEAD\"]" 'the item records the skip for the rewritten head'
   reuse_tree="$(git -C "$REUSE_WT" rev-parse 'HEAD^{tree}')"
+  if [[ "$expected_proof" == pending ]]; then
+    PROOF_WT="$TMP_ROOT/linked-proof"
+    git -C "$REUSE_WT" worktree add -qb linked-proof "$PROOF_WT" "$REUSE_HEAD"
+    awk '/^DEV_VALIDATE_SELECTION_CMD = / {print "DEV_VALIDATE_SELECTION_CMD = \"echo selection=all\""; n++; next}
+      {print} END {if (n != 1) exit 1}' "$PROOF_WT/kendex.settings.toml" > "$TMP_ROOT/linked-settings"
+    mv -- "$TMP_ROOT/linked-settings" "$PROOF_WT/kendex.settings.toml"
+    git -C "$PROOF_WT" add kendex.settings.toml
+    git -C "$PROOF_WT" commit -qm 'declare a different selector'
+  fi
   for need in restack submit; do
     reuse_proof="$(cd "$REUSE_WT" && "$RUNTIME" --state-dir "$REUSE_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$REUSE_HEAD" --tree "$reuse_tree" --base "$REUSE_BASE")" || fixture_failed reuse-proof
     assert_eq "$(jq -r '.result | [.proof, .skip.head, .rows[0].run_dir, .rows[0].mode] | @tsv' <<<"$reuse_proof")" \
       "$(printf '%s\t%s\t%s\t%s' "$expected_proof" "$REUSE_HEAD" "$PRIOR_DIR" "$expected_mode")" "$need reads the reused $expected_mode validation as $expected_proof for the published head"
+    if [[ "$expected_proof" == pending ]]; then
+      linked_proof="$(cd "$PROOF_WT" && "$RUNTIME" --state-dir "$REUSE_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$REUSE_HEAD" --tree "$reuse_tree" --base "$REUSE_BASE")" || fixture_failed linked-proof
+      assert_eq "$(jq -r '.result | [.proof, .skip.head, .rows[0].run_dir, .rows[0].mode] | @tsv' <<<"$linked_proof")" \
+        "$(printf 'pending\t%s\t%s\tci' "$REUSE_HEAD" "$PRIOR_DIR")" "$need reads pending from the linked checkout with a different tracked selector"
+    fi
   done
   assert_eq "$(find "$REUSE_WT/tmp" -name 'dev-validate-*' -type d | sort)" "$run_dirs_before" 'the probe, publication and proof reads start no new validation run'
   if [[ "$expected_proof" == pending ]]; then

@@ -72,6 +72,21 @@ impl Declaration {
         }
     }
 
+    pub(super) fn admits_conflict(&self, proof: &Proof, coverage: ConflictCoverage) -> bool {
+        let command = if proof.mode == ValidateMode::Ci {
+            self.selector_cmd.as_deref().filter(|_| self.ci_declared)
+        } else {
+            // A range fallback with declared CI can serve the exact worker
+            // snapshot, which already has a bound head, tree and base.
+            let need = match coverage {
+                ConflictCoverage::Exact => Need::Round,
+                ConflictCoverage::Restacked => Need::Restack,
+            };
+            self.admitted(need, proof.mode)
+        };
+        command == Some(proof.cmd.as_str()) && proof.finding_prefix == self.finding_prefix
+    }
+
     /// The narrowest mode the declaration names: what a `missing` answer
     /// lacks.
     fn narrowest(&self) -> ValidateMode {
@@ -334,16 +349,46 @@ fn own_pass(stage: &Stage, declaration: &Declaration, excused_rounds: &[&Stage])
     stage.end.is_some()
         && (stage.outcome == Some(StageOutcome::Pass) || excused(stage, excused_rounds))
         && stage.proof.as_ref().is_some_and(|p| {
-            (p.mode != ValidateMode::Docs || p.docs_only)
+            local_pass_scope(p)
                 && p.reused.is_none()
-                && (!p.scoped || (p.mode == ValidateMode::Docs && p.docs_only))
                 && p.finding_prefix == declaration.finding_prefix
         })
+}
+
+fn local_pass_scope(proof: &Proof) -> bool {
+    match proof.mode {
+        ValidateMode::Docs => proof.docs_only,
+        _ => !proof.scoped,
+    }
 }
 
 /// A docs selector can run different checks for different changed paths.
 pub(super) fn docs_scope_reaches(proof: &Proof, candidate: &str) -> bool {
     !proof.scoped || proof.head == candidate
+}
+
+pub(super) enum ConflictCoverage {
+    Exact,
+    Restacked,
+}
+
+pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
+    let proof = stage.proof.as_ref()?;
+    let scoped = if proof.mode == ValidateMode::Ci {
+        proof.scoped
+    } else {
+        local_pass_scope(proof)
+    };
+    (stage.kind == StageKind::Validate
+        && stage.end.is_some()
+        && stage.outcome == Some(StageOutcome::Pass)
+        && stage.run_dir.as_deref().is_some_and(|dir| !dir.is_empty())
+        && !proof.head.is_empty()
+        && !proof.tree.is_empty()
+        && !proof.cmd.is_empty()
+        && proof.reused.is_none()
+        && scoped)
+        .then_some(proof)
 }
 
 /// Admit the original run for a conflict reuse. Git equivalence and newer
@@ -355,29 +400,12 @@ pub(super) fn conflict_reuse(
     previous_base_matches: impl FnOnce(&str) -> bool,
     candidate_is_docs: impl FnOnce() -> bool,
 ) -> Option<Verdict> {
-    let proof = stage.proof.as_ref()?;
-    if stage.kind != StageKind::Validate
-        || stage.end.is_none()
-        || stage.outcome != Some(StageOutcome::Pass)
-        || stage.run_dir.as_deref().is_none_or(str::is_empty)
-        || proof.head.is_empty()
-        || proof.tree.is_empty()
-        || proof.cmd.is_empty()
-        || proof.reused.is_some()
-        || proof.finding_prefix != declaration.finding_prefix
-    {
+    let proof = conflict_pass(stage)?;
+    if !declaration.admits_conflict(proof, ConflictCoverage::Restacked) {
         return None;
     }
     if proof.mode == ValidateMode::Ci {
-        return (proof.scoped
-            && declaration.ci_declared
-            && declaration.selector_cmd.as_deref() == Some(proof.cmd.as_str()))
-        .then_some(Verdict::Pending);
-    }
-    if !own_pass(stage, declaration, &[])
-        || declaration.admitted(Need::Restack, proof.mode) != Some(proof.cmd.as_str())
-    {
-        return None;
+        return Some(Verdict::Pending);
     }
     let covers = match proof.mode {
         ValidateMode::Full => {

@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::ops::proof::{
     self, Declaration, ProofRead, ReadProof, RestackEvidence, RestackSkip, RestackTrees, Verdict,
 };
-use crate::settings::Settings;
+use crate::settings::{Flags, Settings};
 use crate::state::{self, ItemState};
 use crate::validate;
 
@@ -34,14 +34,29 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
         record::field(&path, &snapshot.doc, "restack_skips")?.unwrap_or_default();
     let worktree: Option<String> = record::field(&path, &snapshot.doc, "worktree")?;
     let worktree = worktree.as_deref().filter(|w| !w.is_empty()).map(Path::new);
-    let declaration = Declaration::of(&settings.validate);
-    let mut tree_of = |commit: &str| named_object(worktree?, commit, "tree").ok().flatten();
-    let mut docs_only =
-        |commit: &str| validate::docs_only(settings, worktree?, commit, request.base.as_deref()?);
     let skip = skips
         .iter()
         .rev()
         .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
+    let lane_settings = worktree
+        .filter(|worktree| {
+            *worktree != settings.roots.project && skip.is_some_and(|skip| skip.conflict.is_some())
+        })
+        .map(|worktree| {
+            validate::entry::resolve_at(
+                worktree,
+                &Flags {
+                    state_dir: Some(settings.state_dir.clone()),
+                    private_env: settings.private_env,
+                },
+            )
+        })
+        .transpose()?;
+    let settings = lane_settings.as_ref().unwrap_or(settings);
+    let declaration = Declaration::of(&settings.validate);
+    let mut tree_of = |commit: &str| named_object(worktree?, commit, "tree").ok().flatten();
+    let mut docs_only =
+        |commit: &str| validate::docs_only(settings, worktree?, commit, request.base.as_deref()?);
     let context = skip.zip(worktree).zip(request.base.as_deref());
     let diagnostic = RefCell::new(None);
     let cached_base = OnceCell::new();
