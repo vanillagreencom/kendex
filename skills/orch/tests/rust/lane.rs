@@ -4409,6 +4409,93 @@ fn a_close_reads_its_lane_on_the_controllers_recorded_server() {
     );
 }
 
+/// A standalone close of a retained dead pane settles only the recorded
+/// lane. A retry stays settled with the sibling lane and the caller's tmux
+/// server, which has the same pane id, still running.
+#[test]
+fn a_standalone_close_settles_a_retained_dead_pane_and_its_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(&dir.path().join("lanes"), "fleet");
+    let decoy = Server::start(&dir.path().join("decoy"), "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let root = runner.state_dir();
+    let target = server.open_window("KEN-DEAD", root, "read line; exit 3");
+    let decoy_pane = decoy.open_idle("KEN-DEAD", root);
+    assert_eq!(target, decoy_pane, "the decoy must have the same pane id");
+    let sibling = server.open_idle("KEN-LIVE", root);
+    let sibling_pid = server.pane_pid(&sibling);
+    let decoy_pid = decoy.pane_pid(&decoy_pane);
+
+    let launch = |pane: &str, pid| {
+        json!({
+            "pane": pane, "server": server.pid, "server_start": server.start,
+            "pid": pid, "start": start_of(pid),
+        })
+    };
+    let pid = server.pane_pid(&target);
+    let mut state = runner.fleet();
+    state["controller"] = json!({"server_socket": server.socket});
+    state["lanes"] = json!([
+        lane("KEN-DEAD", "running", &runner, launch(&target, pid)),
+        lane(
+            "KEN-LIVE",
+            "running",
+            &runner,
+            launch(&sibling, sibling_pid)
+        ),
+    ]);
+    runner.write_fleet(&state);
+    let kept = tmux(
+        &server.socket,
+        &["set-option", "-w", "-t", &target, "remain-on-exit", "on"],
+    );
+    assert!(kept.status.success(), "remain-on-exit: {}", stderr(&kept));
+    server.send_line(&target, "end");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !server.pane_dead(&target) {
+        assert!(Instant::now() < deadline, "the target pane never died");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let caller = format!("{},0,0", decoy.socket.display());
+    let request = json!({"op": "close-lane", "item": "KEN-DEAD", "mode": "keep-sandbox"});
+    let panes_before = server.panes();
+    let expected: Vec<_> = panes_before
+        .into_iter()
+        .filter(|pane| pane != &target)
+        .collect();
+    let decoy_before = decoy.panes();
+    for attempt in ["close", "retry"] {
+        let answer = reply(&runner.op_fleet_env(&request, &[("TMUX", &caller)]));
+        assert_eq!(answer["ok"], true, "{attempt}: {answer}");
+        assert_eq!(answer["result"]["word"], "stopped", "{attempt}: {answer}");
+        let state = runner.fleet();
+        assert_eq!(state["lanes"][0]["status"], "stopped", "{attempt}: {state}");
+        assert_eq!(state["lanes"][1]["status"], "running", "{attempt}: {state}");
+        assert_eq!(
+            server.panes(),
+            expected,
+            "{attempt}: only the target closes"
+        );
+        assert_eq!(decoy.panes(), decoy_before, "{attempt}: decoy panes");
+        assert_eq!(
+            server.pane_pid(&sibling),
+            sibling_pid,
+            "{attempt}: sibling pid"
+        );
+        assert_eq!(
+            decoy.pane_pid(&decoy_pane),
+            decoy_pid,
+            "{attempt}: decoy pid"
+        );
+        assert!(
+            live(sibling_pid) && live(decoy_pid),
+            "{attempt}: other processes live"
+        );
+    }
+}
+
 /// `keep-sandbox` on a hosted lane the shipped provider reads exited, its
 /// led harness ended, ends the attempt and keeps the sandbox: nothing is
 /// stopped or closed through the provider, the record reads stopped with
