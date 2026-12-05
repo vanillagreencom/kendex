@@ -3257,15 +3257,44 @@ fn herdr_copilot_overseer_keeps_its_usage_compaction_and_reserve_checks() {
         fs::create_dir_all(dir).unwrap();
     }
     let core = HerdrCore::start(parent.path().join("hc"));
-    let hc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|path| path.join("hc"))
-        .find(|path| path.is_file())
-        .unwrap();
+    let on_path = |name: &str| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join(name))
+            .find(|path| path.is_file())
+            .unwrap()
+    };
+    let hc = on_path("hc");
     let q = |path: &Path| format!("'{}'", path.display());
+    write_herdr_fixture(
+        &tools.join("git"),
+        &format!(
+            r#"#!/bin/sh
+if [ -n "${{FIXTURE_SETTINGS_CALLS:-}}" ] && [ "$#" -eq 4 ] &&
+    [ "$1" = -C ] && [ "$3" = rev-parse ]; then
+  case "$4" in
+    --show-toplevel|--git-common-dir) printf '%s\n' "$4" >>"$FIXTURE_SETTINGS_CALLS" ;;
+  esac
+fi
+exec {git} "$@"
+"#,
+            git = q(&on_path("git")),
+        ),
+    );
     write_herdr_fixture(
         &tools.join("hc"),
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = connect ] && [ -f {stalled} ]; then\n  read -r request || exit 1\n  printf '%s\\n' \"$request\" >{connected}\n  exec sleep 30\nfi\nexec {hc} \"$@\"\n",
+            r#"#!/bin/sh
+if [ "$1" = connect ] && [ -f {stalled} ]; then
+  if [ "$(cat {stalled})" = refuse ]; then
+    printf 'fixture Herdr relay failed\n' >&2
+    exit 1
+  fi
+  read -r request || exit 1
+  printf '%s\n' "$request" >{connected}
+  exec sleep 30
+fi
+exec {hc} "$@"
+"#,
             stalled = q(&stalled),
             connected = q(&connected),
             hc = q(&hc),
@@ -3287,7 +3316,8 @@ cd {probes} || exit 1
 step=1
 while :; do
   while [ ! -f "$step/arm" ]; do sleep 0.02; done
-  {orch} --no-private-env turn-end --hook-dir {hooks} "$(cat "$step/arm")" \
+  FIXTURE_SETTINGS_CALLS="$PWD/$step/settings-calls" \
+    {orch} --no-private-env turn-end --hook-dir {hooks} "$(cat "$step/arm")" \
     <"$step/input" >"$step/output" 2>"$step/error"
   printf '%s\n' "$?" >"$step/exit"
   mv "$step/exit" "$step/done"
@@ -3427,7 +3457,37 @@ done
     let out = call();
     assert_eq!(out.0, 0, "{out:?}");
     assert!(out.1.contains("lane-mail-check: context=180000"), "{out:?}");
+    let reached_settings = probes.join(step.get().to_string()).join("settings-calls");
+    let out = normal("stop", json!({}));
+    let decision: Value = serde_json::from_str(&out.1).unwrap_or_default();
+    assert_eq!(decision["decision"], "block", "{out:?}");
+    assert!(
+        decision["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("lane-mail-check: context=180000\n"),
+        "{out:?}"
+    );
+    // The independent compaction case below starts with a fresh told record.
+    fs::remove_file(mailbox.join("handoff-told")).unwrap();
+    assert_eq!(
+        fs::read_to_string(reached_settings).unwrap(),
+        "--show-toplevel\n--git-common-dir\n",
+        "a finished tool call reloads its binding's settings"
+    );
     let measured = fs::read(&recorded).unwrap();
+    let stale_key = format!("hc-{}", "0".repeat(64));
+    assert_ne!(key, stale_key);
+    let mut stale_measurement: Value = serde_json::from_slice(&measured).unwrap();
+    stale_measurement["pane_key"] = json!(stale_key);
+    fs::write(&recorded, stale_measurement.to_string()).unwrap();
+    let out = call();
+    assert_eq!(out.0, 0, "{out:?}");
+    assert!(
+        !out.1.contains("lane-mail-check: context=180000"),
+        "{out:?}"
+    );
+    fs::write(&recorded, &measured).unwrap();
     let pending = core
         .root
         .join(".cache/lane-mail/copilot-usage")
@@ -3439,6 +3499,11 @@ done
     assert!(out.3 < TOOL_REPLY, "pending context hook took {:?}", out.3);
     eprintln!("pending context hook took {:?}", out.3);
     assert_eq!(fs::read(&recorded).unwrap(), measured);
+    assert_eq!(
+        fs::read_to_string(probes.join(step.get().to_string()).join("settings-calls")).unwrap(),
+        "--show-toplevel\n--git-common-dir\n",
+        "a pending reading reloads its binding's settings"
+    );
     fs::remove_file(&pending).unwrap();
     fs::write(&stalled, "").unwrap();
     let out = call();
@@ -3508,12 +3573,75 @@ done
     assert_eq!(fs::read(&recorded).unwrap(), measured);
 
     assert_eq!(usage(30_000).0, 0);
+    let lead = core
+        .root
+        .join(".cache/lane-mail/copilot-leads")
+        .join(SESSION);
+    let lead_bytes = fs::read(&lead).unwrap();
+    fs::remove_file(&lead).unwrap();
+    let out = launch();
+    assert_eq!(out.0, 2, "{out:?}");
+    assert!(
+        out.2
+            .contains("lane-mail-check: agent-unobserved=task tokens=30000"),
+        "{out:?}"
+    );
+    fs::write(&fleet, "unreadable fleet JSON").unwrap();
+    let out = launch();
+    assert_eq!(out.0, 2, "{out:?}");
+    assert!(
+        out.2
+            .contains("lane-mail-check: agent-input=controller-binding"),
+        "{out:?}"
+    );
+    assert_eq!(normal("halt", json!({"toolName": "read_agent"})).0, 0);
+    let row_payload = project.join("paneless-row.json");
+    fs::write(
+        &row_payload,
+        json!({"session_id": SESSION, "cwd": project}).to_string(),
+    )
+    .unwrap();
+    let row = isolated()
+        .env("TMUX", format!("{},0,0", server.socket.display()))
+        .env("ORCH_STATE_DIR", &project)
+        .current_dir(&project)
+        .args([
+            "turn-end",
+            "--hook-dir",
+            hooks.to_str().unwrap(),
+            "row",
+            "SessionStart",
+        ])
+        .stdin(fs::File::open(row_payload).unwrap())
+        .output()
+        .unwrap();
+    assert!(row.status.success(), "{}", stderr(&row));
+    assert!(
+        stderr(&row).contains("lane-mail-check: rows-unwritten="),
+        "{}",
+        stderr(&row)
+    );
+    assert!(
+        stderr(&row).contains("workflow-state-oversee.json"),
+        "{}",
+        stderr(&row)
+    );
+    fs::write(&fleet, &fleet_bytes).unwrap();
+    fs::write(&lead, lead_bytes).unwrap();
+
     let out = normal("compact", json!({"trigger": "auto"}));
     assert_eq!(out.0, 0, "{out:?}");
-    let flag: Value =
-        serde_json::from_slice(&fs::read(mailbox.join("compaction.json")).unwrap()).unwrap();
+    let flag_path = mailbox.join("compaction.json");
+    let flag: Value = serde_json::from_slice(&fs::read(&flag_path).unwrap()).unwrap();
     assert_eq!(flag["pane_key"], key);
     assert_eq!(flag["session_id"], SESSION);
+    let mut stale_flag = flag.clone();
+    stale_flag["pane_key"] = json!(stale_key);
+    fs::write(&flag_path, stale_flag.to_string()).unwrap();
+    let out = normal("stop", json!({}));
+    assert_eq!((out.0, out.1.as_str()), (0, ""), "{out:?}");
+    assert!(!out.2.contains("lane-mail-check: compacted="), "{out:?}");
+    fs::write(&flag_path, flag.to_string()).unwrap();
     let out = normal("stop", json!({}));
     let decision: Value = serde_json::from_str(&out.1).unwrap_or_default();
     assert_eq!(decision["decision"], "block", "{out:?}");
@@ -3525,6 +3653,22 @@ done
     assert!(reason.contains("op --fleet --request-json"), "{reason}");
     assert!(!reason.contains("--predecessor"), "{reason}");
 
+    let wake_settings = project.join("kendex.settings.toml");
+    fs::write(
+        &wake_settings,
+        "[env]\nORCH_WAKE_PROCESS = '^herdr-copilot-fixture-unarmed$'\nORCH_WAKE_START = 'true'\n",
+    )
+    .unwrap();
+    let out = normal("stop", json!({}));
+    assert!(out.1.contains("lane-mail-check: wake=unarmed"), "{out:?}");
+    let mut handed: Value = serde_json::from_slice(&fleet_bytes).unwrap();
+    handed["handoff"] = json!({"session_id": SESSION, "pane_key": key});
+    fs::write(&fleet, handed.to_string()).unwrap();
+    let out = normal("stop", json!({}));
+    assert_eq!((out.0, out.1.as_str()), (0, ""), "{out:?}");
+    assert!(!out.2.contains("lane-mail-check: wake=unarmed"), "{out:?}");
+    fs::remove_file(wake_settings).unwrap();
+
     let reading = fs::read(&recorded).unwrap();
     let mut retired: Value = serde_json::from_slice(&fleet_bytes).unwrap();
     retired["controller"]["off"] = json!({"generation": retired["controller"]["generation"]});
@@ -3534,6 +3678,19 @@ done
     assert_eq!(launch().0, 0);
     let out = normal("stop", json!({}));
     assert_eq!((out.0, out.1.as_str()), (0, ""), "{out:?}");
+
+    fs::write(&stalled, "refuse").unwrap();
+    let out = normal("stop", json!({}));
+    assert_eq!((out.0, out.1.as_str()), (0, ""), "{out:?}");
+    assert!(
+        out.2.contains("lane-mail-check: rows-unwritten="),
+        "{out:?}"
+    );
+    assert!(out.2.contains("fixture Herdr relay failed"), "{out:?}");
+    assert!(
+        !out.2.contains("lane-mail-check: controller-unjudged="),
+        "{out:?}"
+    );
 }
 
 /// `orch-runtime register --fleet ARGS` run as from `pane`.

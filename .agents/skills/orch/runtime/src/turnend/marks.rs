@@ -231,8 +231,20 @@ fn attached_launch(harness: Harness, tool: &str) -> bool {
     }
 }
 
-pub(super) fn lead_attached_launch(turn: &Turn, payload: &Payload) -> bool {
-    turn.caller == Caller::Lead && attached_launch(turn.harness, &payload.tool)
+pub(super) fn checks_attached_launch(
+    turn: &Turn,
+    lane: &Lane,
+    vars: &Vars,
+    payload: &Payload,
+) -> bool {
+    // Copilot's lead cache may be absent. For a Herdr overseer the fleet
+    // record and live foreground can still prove a launch caller.
+    (turn.caller == Caller::Lead
+        || turn.caller == Caller::Unknown
+            && turn.harness == Harness::Copilot
+            && lane.item.is_none()
+            && (vars.herdr_terminal || vars.managed_herdr.is_some()))
+        && attached_launch(turn.harness, &payload.tool)
 }
 
 /// An attached launch by a launched lane's lead or the bound overseer:
@@ -245,7 +257,7 @@ pub(super) fn attached_launch_check(
     vars: &Vars,
     payload: &Payload,
 ) -> Flow {
-    if !lead_attached_launch(turn, payload) {
+    if !checks_attached_launch(turn, lane, vars, payload) {
         return Ok(());
     }
     let judge = match mark_gate(turn, lane, vars, payload)? {
@@ -438,20 +450,43 @@ fn mark_gate<'a>(
 /// verb takes, with the caller's environment and the command line's word on
 /// the private env file; the load's notices are kept for the end of the
 /// turn's answer.
+pub(super) struct SettingsSnapshot {
+    root: PathBuf,
+    private_env: bool,
+    read: Result<Settings, String>,
+}
+
 pub(super) fn marks_settings(
     turn: &mut Turn,
     root: &Path,
     private_env: bool,
 ) -> Result<Settings, String> {
+    if let Some(snapshot) = &turn.settings
+        && snapshot.root == root
+        && snapshot.private_env == private_env
+    {
+        return snapshot.read.clone();
+    }
+    let read = read_settings(root, private_env);
+    if let Ok(settings) = &read {
+        turn.keep_skipped(settings);
+    }
+    turn.settings = Some(Box::new(SettingsSnapshot {
+        root: root.to_owned(),
+        private_env,
+        read: read.clone(),
+    }));
+    read
+}
+
+fn read_settings(root: &Path, private_env: bool) -> Result<Settings, String> {
     let roots = agent_runtime::settings::roots(root).map_err(|e| e.to_string())?;
     let environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let flags = Flags {
         state_dir: None,
         private_env,
     };
-    let settings = settings::load(&roots, &environment, &flags).map_err(|e| e.to_string())?;
-    turn.keep_skipped(&settings);
-    Ok(settings)
+    settings::load(&roots, &environment, &flags).map_err(|e| e.to_string())
 }
 
 /// The wall time a reading is recorded at, which the watch's stale rule

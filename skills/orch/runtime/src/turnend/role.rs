@@ -71,7 +71,7 @@ impl TmuxKey {
 pub(super) struct Role {
     pub identity: Option<Identity>,
     pub managed_herdr: Option<String>,
-    herdr_address: Option<host::HerdrAddress>,
+    pub(super) herdr_address: Option<host::HerdrAddress>,
     /// Why no key was made for the pane `TMUX_PANE` names: the server
     /// `$TMUX` names did not answer.
     pub unkeyed: Option<String>,
@@ -187,7 +187,7 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
         Err(cause) => {
             let cause = cause.to_string();
             turn.role = Rc::new(Role {
-                binding: unreadable("terminal", &cause),
+                binding: selector_failure(turn, vars, lane, payload, "terminal", &cause),
                 unkeyed: Some(cause),
                 ..Role::default()
             });
@@ -210,7 +210,7 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
             Ok(key) => key,
             Err(cause) => {
                 role.unkeyed = Some(format!("pane=unkeyed tmux_pane={pane}"));
-                role.binding = unreadable("tmux", cause);
+                role.binding = selector_failure(turn, vars, lane, payload, "tmux", &cause);
                 None
             }
         },
@@ -223,7 +223,13 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
                 Ok(Some(key)) => Some(key),
                 Ok(None) if turn.arm == Some(Arm::Halt) => None,
                 Err(cause) => {
-                    role.binding = unreadable("tmux", cause);
+                    role.binding = selector_failure(turn, vars, lane, payload, "tmux", &cause);
+                    if matches!(role.binding, Binding::None)
+                        && !matches!(turn.arm, Some(Arm::Row { .. } | Arm::Halt))
+                    {
+                        return unjudged(turn, vars, lane, payload, &cause);
+                    }
+                    role.unkeyed = Some(cause);
                     None
                 }
                 Ok(None) => {
@@ -257,6 +263,53 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     }
     turn.role = Rc::new(role);
     Ok(())
+}
+
+/// A broken selector can leave a controller unjudged only where a fleet
+/// member could name the session. The record alone grants no binding.
+fn selector_failure(
+    turn: &mut Turn,
+    vars: &Vars,
+    lane: &Lane,
+    payload: &Payload,
+    source: &'static str,
+    cause: &str,
+) -> Binding {
+    if turn.caller == Caller::Subagent || matches!(turn.arm, Some(Arm::Row { .. })) {
+        return Binding::None;
+    }
+    let Ok(settings) = marks::marks_settings(turn, &lane.root, vars.private_env) else {
+        return Binding::None;
+    };
+    let Ok(Some(doc)) = store::read_if_standing(&record::fleet_path(&settings.state_dir)) else {
+        return Binding::None;
+    };
+    let Some(member) = doc.get("controller").filter(|member| member.is_object()) else {
+        return Binding::None;
+    };
+    let candidate = if member["herdr"].is_object() {
+        source == "terminal"
+    } else {
+        (member["server"].is_string() || member["server"].is_number())
+            && member["pane"]
+                .as_str()
+                .is_some_and(|pane| vars.tmux_pane.as_deref().is_none_or(|named| pane == named))
+            && member["server_socket"]
+                .as_str()
+                .is_none_or(|socket| vars.tmux_socket.as_deref() == Some(Path::new(socket)))
+    };
+    if candidate
+        && member["off"].is_null()
+        && heal::native_match(
+            member,
+            marks::harness_word(turn.harness),
+            &caller_home(turn.harness, vars),
+            &payload.session,
+        )
+    {
+        return unreadable(source, cause);
+    }
+    Binding::None
 }
 
 /// The pane a session that lost `TMUX_PANE` sits on, on the server
@@ -387,8 +440,8 @@ pub(super) fn pane_key(vars: &Vars) -> Option<String> {
     Some(key.record_key())
 }
 
-/// The key of `pane` on the server `$TMUX`'s socket names; `None` outside
-/// tmux or where that server does not answer, which keys no record.
+/// The key of `pane` on the server `$TMUX`'s socket names. With a socket
+/// selector present, return the server read's error to the caller.
 #[allow(
     clippy::disallowed_methods,
     reason = "the turn end's one read of the caller's own server: the pid and start its pane is keyed on, never an effect on it"
@@ -497,7 +550,7 @@ fn read_herdr(
         status::herdr_record(&fleet).map_err(|error| unreadable("status", error.to_string()))?;
     let harness = marks::harness_word(turn.harness);
     let home = caller_home(turn.harness, vars);
-    let address = role.herdr_address.take();
+    let address = role.herdr_address.clone();
     let bound = recorded.filter(|(member, binding)| {
         let candidate = match &address {
             Some(address) => binding.terminal.address == *address,
@@ -517,9 +570,7 @@ fn read_herdr(
         {
             match prove_herdr(turn, &settings, address, None) {
                 Ok(binding) => role.identity = Some(Identity::Herdr(binding)),
-                Err(cause) => {
-                    role.unkeyed.get_or_insert(cause);
-                }
+                Err(cause) => role.unkeyed = Some(cause),
             }
         }
         return Ok(());
