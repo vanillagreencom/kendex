@@ -1866,6 +1866,18 @@ esac
             Reading::Unreadable { cause: PANE_DEAD }
         );
         kill_server(&server).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let reading = super::server(&server.socket);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the tmux server never exited: {reading:?}"
+            );
+            if reading.is_err_and(|error| server_absent(&error)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(
             pane_fields(&server, "%0"),
             Reading::Unreadable {
