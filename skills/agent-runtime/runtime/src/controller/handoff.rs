@@ -52,25 +52,40 @@ pub fn write(
     keep_prior: bool,
     opener: &Opener,
     env: &Env,
+    locking: record::Locking,
 ) -> Result<Written> {
-    let generation = record::read_document(path)?
-        .and_then(|doc| doc.get(MEMBER)?.get("generation")?.as_u64())
-        .ok_or_else(|| {
-            refused(
-                "handoff-stale",
-                &[
-                    ("path", &handoff.display().to_string()),
-                    ("expected", "unknown"),
-                    ("found", "none"),
-                ],
-            )
-        })?;
+    let generation = fleet_generation(path)?.ok_or_else(|| stale(handoff, "unknown", None))?;
     let prior = if keep_prior {
         Prior::Keep
     } else {
         Prior::Replace
     };
-    prepare(body, handoff, generation, prior, opener, env)?.install()
+    let prepared = prepare(body, handoff, generation, prior, opener, env)?;
+    record::locked(path, locking, || {
+        let found = fleet_generation(path)?;
+        if found != Some(generation) {
+            return Err(stale(handoff, &generation.to_string(), found));
+        }
+        prepared.install()
+    })
+}
+
+fn fleet_generation(path: &Path) -> Result<Option<u64>> {
+    Ok(record::read_document(path)?.and_then(|doc| doc.get(MEMBER)?.get("generation")?.as_u64()))
+}
+
+fn stale(path: &Path, expected: &str, found: Option<u64>) -> Error {
+    refused(
+        "handoff-stale",
+        &[
+            ("path", &path.display().to_string()),
+            ("expected", expected),
+            (
+                "found",
+                &found.map_or_else(|| "none".to_owned(), |n| n.to_string()),
+            ),
+        ],
+    )
 }
 
 /// The snapshot a fresh model recovery installs at the fleet commit's
@@ -308,6 +323,88 @@ fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the fixture enters the two real journal commit paths before the explicit writer acquires the fleet lock"
+    )]
+    fn an_explicit_snapshot_rechecks_the_generation_and_a_competing_recovery() {
+        use crate::journal::{commit, commit_with_handoff};
+        use crate::record::Locking;
+
+        for recover in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let fleet = dir.path().join(record::FLEET_FILE_NAME);
+            let snapshot = dir.path().join("handoff.md");
+            let explicit = dir.path().join("explicit.md");
+            let recovery = dir.path().join("recovery.md");
+            let at = Env::system().unwrap();
+            let old = "Start here: prior generation=1\n\nPrevious state.\n";
+            std::fs::write(&fleet, r#"{"controller":{"generation":1}}"#).unwrap();
+            std::fs::write(&snapshot, old).unwrap();
+            std::fs::write(&explicit, "The explicit body.\n").unwrap();
+            std::fs::write(&recovery, "The recovery body.\n").unwrap();
+            let winner = std::cell::RefCell::new(Vec::new());
+            let prepare = Opener {
+                misplaced: &|_| None,
+                amend: &|body| {
+                    if recover {
+                        let opener = Opener {
+                            misplaced: &|_| None,
+                            amend: &|text| Ok(text.to_owned()),
+                        };
+                        commit_with_handoff(&fleet, Locking::FLOCK, &|| {}, |doc| {
+                            doc[MEMBER]["pending"] = serde_json::Value::Bool(true);
+                            Ok::<_, Error>((
+                                (),
+                                Some(prepare_recovery(
+                                    &recovery,
+                                    &snapshot,
+                                    1,
+                                    &serde_json::Value::Null,
+                                    &opener,
+                                    &at,
+                                )?),
+                            ))
+                        })
+                        .unwrap();
+                    } else {
+                        commit::<_, Error>(&fleet, Locking::FLOCK, &|| {}, |doc| {
+                            doc[MEMBER]["generation"] = serde_json::Value::from(2);
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                    *winner.borrow_mut() = std::fs::read(&snapshot).unwrap();
+                    Ok(body.to_owned())
+                },
+            };
+            let refused = write(
+                &fleet,
+                &explicit,
+                &snapshot,
+                false,
+                &prepare,
+                &at,
+                Locking::FLOCK,
+            )
+            .unwrap_err();
+            let actual = std::fs::read(&snapshot).unwrap();
+            assert_eq!(actual, *winner.borrow());
+            if recover {
+                assert_eq!(refused.key(), "handoff-write-failed");
+                assert!(
+                    String::from_utf8(actual)
+                        .unwrap()
+                        .contains("The recovery body.")
+                );
+            } else {
+                assert_eq!(refused.key(), "handoff-stale");
+                assert_eq!(actual, old.as_bytes());
+            }
+        }
+    }
 
     #[test]
     fn an_installed_recovery_body_is_reused_after_a_fleet_write_failure() {

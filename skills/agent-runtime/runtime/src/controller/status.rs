@@ -94,6 +94,20 @@ pub fn status_herdr(
     status_for(path, settings, None, Some(terminal))
 }
 
+/// A confined hook can prove its published foreground through its ancestry
+/// without opening a core socket.
+pub fn proves_herdr_hook(
+    binding: &host::HerdrController,
+    settings: &EngineSettings,
+) -> Result<bool> {
+    let binaries = settings.harness_binaries.get()?;
+    binding.serves_hook(&|name| {
+        crate::harness::Harness::ALL.iter().any(|harness| {
+            harness.owns_process_of(binaries.get(harness).map(std::path::PathBuf::as_path), name)
+        })
+    })
+}
+
 fn status_for(
     path: &Path,
     settings: &EngineSettings,
@@ -121,16 +135,7 @@ fn status_for(
                 .filter(|binding| binding.terminal.matches_named(terminal))
                 .filter(|_| overseer.extra.get("off").is_none_or(Value::is_null))
                 .ok_or_else(|| Error::refused("hc-caller-unproved", &[]))?;
-            let binaries = settings.harness_binaries.get()?;
-            let owns = |name: &str| {
-                crate::harness::Harness::ALL.iter().any(|harness| {
-                    harness.owns_process_of(
-                        binaries.get(harness).map(std::path::PathBuf::as_path),
-                        name,
-                    )
-                })
-            };
-            if !binding.serves_hook(&owns)? {
+            if !proves_herdr_hook(&binding, settings)? {
                 return Err(Error::refused("hc-caller-unproved", &[]));
             }
             true

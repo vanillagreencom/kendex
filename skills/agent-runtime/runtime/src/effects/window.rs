@@ -21,8 +21,8 @@ use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ReceiptEnd};
 use super::{Close, Operation, POLL, Pane, Server, Target, receipt};
 use crate::error::Result;
 use crate::intent::{
-    ControllerOpened, ControllerOpening, ControllerPhase, HerdrAttempt, HerdrOpened, HerdrOpening,
-    Obligation, Role, TerminalHost, TmuxOpening,
+    HerdrAttempt, HerdrOpened, HerdrOpening, Obligation, OpenedPane, Opening, OpeningMeta, Phase,
+    Role, TerminalHost, TmuxOpening,
 };
 use crate::session::{self, BriefProgress};
 use crate::stop::Kind;
@@ -139,7 +139,7 @@ pub(crate) enum ControllerRecovered {
     },
     /// The guarded Herdr opening resolved to the exact terminal and its
     /// original program. The phase now owns the terminal by that proof.
-    Herdr { opened: Box<ControllerOpened> },
+    Herdr { opened: Box<OpenedPane> },
     /// Nothing settled: the intent stays open with `note` and, where one
     /// names the reading, `cause`; the next reconcile reads again.
     Pending {
@@ -189,7 +189,7 @@ pub fn opening_observation(op: &str, note: &str, cause: Option<&str>) -> Value {
 }
 
 /// Close the window of `shell`, the idle shell its session held alone before
-/// `runner`'s window opened beside it ([`ControllerOpening::idle_shell`]), once the
+/// `runner`'s window opened beside it ([`Opening::idle_shell`]), once the
 /// runner is published and its pane kept past its harness: the session then
 /// holds the runner's window alone, and no program held its last window
 /// while the launch could still be abandoned. A shell that no longer stands
@@ -211,7 +211,7 @@ pub fn close_idle_shell(runner: &Pane, shell: &str) -> Option<String> {
 /// Whether the recorded pane may still be about to register at `now`: the
 /// launch bound, from the moment recorded before the window opened. Past
 /// it, a pane with no receipt never ran its line.
-fn within_bound(opening: &ControllerOpening, now: SystemTime, verify: std::time::Duration) -> bool {
+fn within_bound(opening: &Opening, now: SystemTime, verify: std::time::Duration) -> bool {
     let now_ms = now
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -295,7 +295,6 @@ impl Operation<'_> {
         home_implicit: bool,
     ) -> Result<crate::intent::Opening> {
         self.controller_opening(server, floor, brief, home, home_implicit)
-            .map(|opening| opening.into_tmux().expect("a tmux opening"))
     }
 
     pub(crate) fn controller_opening(
@@ -305,7 +304,7 @@ impl Operation<'_> {
         brief: Option<&Path>,
         home: Option<&Path>,
         home_implicit: bool,
-    ) -> std::result::Result<ControllerOpening, crate::Error> {
+    ) -> std::result::Result<Opening, crate::Error> {
         let server_process_start = self.server_process_start(server)?;
         Ok(self.launch_opening(
             TerminalHost::Tmux(TmuxOpening {
@@ -332,7 +331,7 @@ impl Operation<'_> {
         brief: Option<&Path>,
         home: Option<&Path>,
         home_implicit: bool,
-    ) -> ControllerOpening {
+    ) -> Opening {
         self.launch_opening(
             TerminalHost::Herdr {
                 herdr: HerdrOpening { core, asked: None },
@@ -351,26 +350,28 @@ impl Operation<'_> {
         brief: Option<&Path>,
         home: Option<&Path>,
         home_implicit: bool,
-    ) -> ControllerOpening {
+    ) -> Opening {
         let (session_id, baseline) = match floor {
             SessionFloor::Fixed(id) => (Some(id.clone()), Vec::new()),
             SessionFloor::Baseline(ids) => (None, ids.clone()),
         };
-        ControllerOpening {
+        Opening {
             host,
-            since_ms: self
-                .clock
-                .wall()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-            session_rows_at_launch: None,
-            brief: brief.map(|b| b.display().to_string()),
-            session_id,
-            baseline,
-            home: home.map(|h| h.display().to_string()),
-            home_implicit,
-            hosted_mail_root: None,
+            meta: OpeningMeta {
+                since_ms: self
+                    .clock
+                    .wall()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                session_rows_at_launch: None,
+                brief: brief.map(|b| b.display().to_string()),
+                session_id,
+                baseline,
+                home: home.map(|h| h.display().to_string()),
+                home_implicit,
+                hosted_mail_root: None,
+            },
         }
     }
 
@@ -432,7 +433,7 @@ impl Operation<'_> {
         session: &str,
         name: &str,
         command: &LaunchCommand,
-        opening: &ControllerOpening,
+        opening: &Opening,
     ) -> Result<std::result::Result<Pane, OpenRefusal>> {
         self.open_controller_window_with(server, session, name, command, opening, |_| Ok(()))
     }
@@ -451,14 +452,7 @@ impl Operation<'_> {
         opening: &crate::intent::Opening,
         before_line: impl FnOnce(&Pane) -> std::result::Result<(), E>,
     ) -> Result<std::result::Result<Pane, OpenRefusal<E>>> {
-        self.open_controller_window_with(
-            server,
-            session,
-            window,
-            command,
-            &opening.clone().into(),
-            before_line,
-        )
+        self.open_controller_window_with(server, session, window, command, opening, before_line)
     }
 
     pub(crate) fn open_controller_window_with<E>(
@@ -467,7 +461,7 @@ impl Operation<'_> {
         session: &str,
         name: &str,
         command: &LaunchCommand,
-        opening: &ControllerOpening,
+        opening: &Opening,
         before_line: impl FnOnce(&Pane) -> std::result::Result<(), E>,
     ) -> Result<std::result::Result<Pane, OpenRefusal<E>>> {
         let Some(tmux) = opening.tmux() else {
@@ -499,8 +493,8 @@ impl Operation<'_> {
             &command.cwd,
             at,
             |operation, pane| {
-                operation.record_controller_phase(ControllerPhase::Opening {
-                    opening: ControllerOpening {
+                operation.record_phase(Phase::Opening {
+                    opening: Opening {
                         host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpening {
                             pane: pane.map(str::to_owned),
                             ..asked.clone()
@@ -542,9 +536,9 @@ impl Operation<'_> {
     /// A lost response leaves the same attempt for recovery.
     pub(crate) fn open_herdr(
         &mut self,
-        opening: &ControllerOpening,
+        opening: &Opening,
         command: &LaunchCommand,
-    ) -> Result<std::result::Result<ControllerOpened, OpenRefusal>> {
+    ) -> Result<std::result::Result<OpenedPane, OpenRefusal>> {
         let TerminalHost::Herdr { herdr } = &opening.host else {
             return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
                 "opening-host-mismatch",
@@ -552,7 +546,7 @@ impl Operation<'_> {
             ))));
         };
         if herdr.asked.is_some()
-            || !matches!(&self.controller_phase(), Some(ControllerPhase::Opening { opening: saved }) if saved == opening)
+            || !matches!(&self.controller_phase(), Some(Phase::Opening { opening: saved }) if saved == opening)
         {
             return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
                 "hc-opening-reserved",
@@ -571,8 +565,8 @@ impl Operation<'_> {
         let mut reserved = false;
         let mut reservation_failed = false;
         let persist = |op: &mut Self, asked: HerdrAttempt| {
-            op.record_controller_phase(ControllerPhase::Opening {
-                opening: ControllerOpening {
+            op.record_phase(Phase::Opening {
+                opening: Opening {
                     host: TerminalHost::Herdr {
                         herdr: HerdrOpening {
                             core: core.clone(),
@@ -681,11 +675,11 @@ impl Operation<'_> {
 
     fn record_herdr_opening(
         &mut self,
-        opening: &ControllerOpening,
+        opening: &Opening,
         core: &host::HerdrCore,
         asked: &HerdrAttempt,
         exact: HerdrOpened,
-    ) -> Result<ControllerOpened> {
+    ) -> Result<OpenedPane> {
         let role = self.principal_role();
         self.obligations.replace(
             &Obligation::HerdrOpen {
@@ -702,7 +696,7 @@ impl Operation<'_> {
         self.obligations
             .discharge(Discharge::Receipt(ReceiptEnd::Read));
         let opened = opening.opened(TerminalHost::Herdr { herdr: exact }, None);
-        self.record_controller_phase(ControllerPhase::WindowOpened {
+        self.record_phase(Phase::WindowOpened {
             opened: opened.clone(),
         })?;
         Ok(opened)
@@ -710,7 +704,7 @@ impl Operation<'_> {
 
     fn recover_herdr_opening(
         &mut self,
-        opening: &ControllerOpening,
+        opening: &Opening,
         herdr: &HerdrOpening,
     ) -> Result<ControllerRecovered> {
         let Some(asked) = &herdr.asked else {
@@ -1337,27 +1331,25 @@ impl Operation<'_> {
     /// `window-opened` under the recovered identity before the caller goes
     /// on.
     pub fn recover_opening(&mut self, opening: &crate::intent::Opening) -> Result<Recovered> {
-        Ok(
-            match self.recover_controller_opening(&opening.clone().into())? {
-                ControllerRecovered::Adopted {
-                    pane,
-                    identity,
-                    registered,
-                } => Recovered::Adopted {
-                    pane,
-                    identity,
-                    registered,
-                },
-                ControllerRecovered::Failed { note, cause } => Recovered::Failed { note, cause },
-                ControllerRecovered::Pending { note, cause } => Recovered::Pending { note, cause },
-                ControllerRecovered::Herdr { .. } => unreachable!("an item opens on tmux"),
+        Ok(match self.recover_controller_opening(opening)? {
+            ControllerRecovered::Adopted {
+                pane,
+                identity,
+                registered,
+            } => Recovered::Adopted {
+                pane,
+                identity,
+                registered,
             },
-        )
+            ControllerRecovered::Failed { note, cause } => Recovered::Failed { note, cause },
+            ControllerRecovered::Pending { note, cause } => Recovered::Pending { note, cause },
+            ControllerRecovered::Herdr { .. } => unreachable!("an item opens on tmux"),
+        })
     }
 
     pub(crate) fn recover_controller_opening(
         &mut self,
-        opening: &ControllerOpening,
+        opening: &Opening,
     ) -> Result<ControllerRecovered> {
         let tmux = match &opening.host {
             TerminalHost::Tmux(tmux) => tmux,
@@ -1425,7 +1417,7 @@ impl Operation<'_> {
                     self.write()?;
                     return Ok(recovered);
                 };
-                // A shell an earlier runtime typed into ([`ControllerOpening::adopted`])
+                // A shell an earlier runtime typed into ([`Opening::adopted`])
                 // is not the effect's own until its receipt names it: past the
                 // bound the line never ran there, and the shell stands as it
                 // was.
@@ -2026,7 +2018,7 @@ mod tests {
             .unwrap()
             .ok()
             .expect("the wrapper's window opened");
-        let Some(ControllerPhase::Opening { opening }) = operation.controller_phase() else {
+        let Some(Phase::Opening { opening }) = operation.controller_phase().cloned() else {
             panic!("the intent is still opening");
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

@@ -2408,6 +2408,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     &handoff,
                     keep_prior,
                     &Env::system()?,
+                    locking,
                 )?,
                 None => serde_json::json!({"asks": ops::successor::open_asks(&settings, &path)?}),
             }
@@ -4228,13 +4229,28 @@ fn applied_live(
 fn relaunch_lane(
     path: &Path,
     item: &str,
-    settings: Settings,
+    mut settings: Settings,
     host: &ops::Host,
     now: u64,
     locking: Locking,
 ) -> Result<serde_json::Value> {
     let view = agent_runtime::effects::fleet_view(path)?;
-    let settings = on_recorded_server(settings, view.overseer.as_ref())?;
+    let socket = view.lane_socket.or_else(|| {
+        view.overseer
+            .as_ref()
+            .and_then(agent_runtime::effects::overseer_socket)
+    });
+    let Some(socket) = socket else {
+        return Err(agent_runtime::Error::refused(
+            "server-socket-unrecorded",
+            &[("field", "lane_tmux_socket")],
+        )
+        .into());
+    };
+    settings.reach = Some(agent_runtime::effects::Reach {
+        socket: Some(socket),
+        ..effects::fleet_mailbox(&settings)
+    });
     let relaunch = effects::relaunch::composed(&settings, path, item, host, now)?;
     let close = match relaunch.close {
         effects::relaunch::Close::Request(request) => {

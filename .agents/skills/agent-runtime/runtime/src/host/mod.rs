@@ -295,6 +295,10 @@ mod herdr {
     }
 
     impl TerminalRef {
+        pub fn local_name(&self) -> String {
+            format!("{}/{}", self.core.id(), self.address.as_str())
+        }
+
         pub fn named(value: &str) -> Result<Self> {
             let (core, address) = value
                 .split_once('/')
@@ -410,7 +414,8 @@ mod herdr {
                     .candidate_on(rpc, foreground)
                     .map(|(binding, _)| binding)
             };
-            with_selected_socket(read)
+            let socket = endpoint_env("HC_TERMINAL_SOCKET");
+            with_socket(socket.map_or_else(selected_socket, absolute_socket)?, read)
         }
 
         /// Read the original attempt on its reserved core and local address.
@@ -852,7 +857,7 @@ mod herdr {
 
         /// Read a controller's screen only while its exact guarded foreground
         /// holds the recorded terminal. Proved retirement has no screen.
-        pub fn controller_screen(&self) -> Result<Option<String>> {
+        pub(crate) fn controller_screen(&self) -> Result<Option<String>> {
             with_connection(Some(&self.terminal.core), |rpc, _| {
                 let live = |rpc: &mut Rpc| {
                     self.terminal
@@ -1102,29 +1107,33 @@ mod herdr {
     /// crates/herdr-core/src/paths.rs and platform/unix.rs. Subsequent calls
     /// use the saved socket and verify the core's hello before any effect.
     fn selected_socket() -> Result<PathBuf> {
-        let env_path = |key| {
-            std::env::var_os(key)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        let absolute = |path: PathBuf| {
-            std::path::absolute(&path).map_err(|error| Error::io("hc-socket", &path, error))
-        };
-        if let Some(socket) = env_path("HC_SOCKET").or_else(|| env_path("HC_TERMINAL_SOCKET")) {
-            return absolute(socket);
+        if let Some(socket) = endpoint_env("HC_SOCKET") {
+            return absolute_socket(socket);
         }
-        let home = env_path("HOME").unwrap_or_else(|| PathBuf::from("/"));
-        let config = env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+        let home = endpoint_env("HOME").unwrap_or_else(|| PathBuf::from("/"));
+        let config = endpoint_env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
         #[derive(Deserialize)]
         struct Config {
             socket: Option<PathBuf>,
         }
-        if let Some(socket) = std::fs::read_to_string(config.join("herdr-core/config.toml"))
-            .ok()
-            .and_then(|text| toml::from_str::<Config>(&text).ok())
-            .and_then(|config| config.socket)
-        {
-            return absolute(socket);
+        let path = config.join("herdr-core/config.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let config: Config = toml::from_str(&text).map_err(|error| {
+                    Error::refused(
+                        "hc-selector-invalid",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("cause", error.message()),
+                        ],
+                    )
+                })?;
+                if let Some(socket) = config.socket {
+                    return absolute_socket(socket);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io("hc-selector-unreadable", &path, error)),
         }
         let session = std::env::var("HC_SESSION").unwrap_or_default();
         let session = session.trim();
@@ -1141,8 +1150,8 @@ mod herdr {
         {
             return Err(Error::refused("hc-session-invalid", &[]));
         }
-        let state = env_path("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
-        let run = match env_path("XDG_RUNTIME_DIR") {
+        let state = endpoint_env("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
+        let run = match endpoint_env("XDG_RUNTIME_DIR") {
             Some(path) => Some(path),
             None => {
                 let path = Path::new("/run/user").join(super::tmux::own_uid()?);
@@ -1153,7 +1162,17 @@ mod herdr {
             || state.join("herdr-core").join(session),
             |run| run.join("herdr-core"),
         );
-        absolute(dir.join(format!("{session}.sock")))
+        absolute_socket(dir.join(format!("{session}.sock")))
+    }
+
+    fn endpoint_env(key: &str) -> Option<PathBuf> {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn absolute_socket(path: PathBuf) -> Result<PathBuf> {
+        std::path::absolute(&path).map_err(|error| Error::io("hc-socket", &path, error))
     }
 
     fn open_socket(path: &Path) -> Result<UnixStream> {
@@ -1161,7 +1180,13 @@ mod herdr {
     }
 
     fn with_selected_socket<T>(operation: impl FnOnce(&mut Rpc, Core) -> Result<T>) -> Result<T> {
-        let path = selected_socket()?;
+        with_socket(selected_socket()?, operation)
+    }
+
+    fn with_socket<T>(
+        path: PathBuf,
+        operation: impl FnOnce(&mut Rpc, Core) -> Result<T>,
+    ) -> Result<T> {
         checked(open_socket(&path)?, None, |rpc, mut core| {
             core.socket = Some(path);
             operation(rpc, core)

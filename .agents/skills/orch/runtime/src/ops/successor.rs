@@ -641,6 +641,7 @@ pub fn write_handoff(
     handoff: &Path,
     keep_prior: bool,
     env: &agent_runtime::journal::Env,
+    locking: agent_runtime::record::Locking,
 ) -> Result<Value> {
     let asks = std::cell::RefCell::new(Vec::new());
     let amend = |text: &str| -> agent_runtime::Result<String> {
@@ -658,6 +659,7 @@ pub fn write_handoff(
             amend: &amend,
         },
         env,
+        locking,
     )?;
     Ok(json!({
         "path": written.path,

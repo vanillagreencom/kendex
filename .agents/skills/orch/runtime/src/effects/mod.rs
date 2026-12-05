@@ -125,7 +125,7 @@ impl<'a> Run<'a> {
         Ok(Self::with_reach(
             path,
             settings,
-            fleet_reach(settings)?,
+            lane_reach(path, settings)?,
             env,
             locking,
             clock,
@@ -228,6 +228,25 @@ pub fn fleet_reach(settings: &Settings) -> Result<agent_runtime::effects::Reach>
     })
 }
 
+/// Local lane effects follow the independent recorded tmux reach. An old
+/// fleet can still reach its saved controller socket until the lane reach is recorded.
+pub fn lane_reach(path: &Path, settings: &Settings) -> Result<agent_runtime::effects::Reach> {
+    let Some(view) = controller_fleet(path)? else {
+        return fleet_reach(settings);
+    };
+    match view.lane_socket.or_else(|| {
+        view.overseer
+            .as_ref()
+            .and_then(agent_runtime::effects::overseer_socket)
+    }) {
+        Some(socket) => Ok(agent_runtime::effects::Reach {
+            socket: Some(socket),
+            ..fleet_mailbox(settings)
+        }),
+        None => fleet_reach(settings),
+    }
+}
+
 /// The named mailbox and any already named tmux socket. Choosing Herdr
 /// does not probe an ambient tmux server for its opening.
 fn controller_mailbox(settings: &Settings) -> agent_runtime::effects::Reach {
@@ -282,7 +301,8 @@ fn watch_controller_reach(
     host: LaunchHost,
 ) -> Result<agent_runtime::effects::Reach> {
     let socket = recorded
-        .fleet_socket()
+        .lane_socket()
+        .or_else(|| recorded.fleet_socket())
         .or_else(|| recorded.current_socket());
     let reach = controller_reach(settings, socket, host)?;
     if host == LaunchHost::Tmux {
@@ -902,7 +922,8 @@ fn supersede_launch(
             .phase
             .as_ref()
             .and_then(|p| p.opened())
-            .map(|o| o.pane.clone());
+            .and_then(|opened| opened.tmux())
+            .map(|pane| pane.pane.clone());
         // The pane passes to the close that follows, which stops what it
         // holds: nothing is closed or signalled here, so the
         // launch intent ends refused with its handles untouched.

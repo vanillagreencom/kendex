@@ -72,27 +72,26 @@ pub fn expected(file: &Path) -> Result<Value> {
 /// `{server, server_start, pane, generation, launch_line, cwd, session_id}`,
 /// a lane's or an item's `{launch, launched_at}`.
 pub fn launch_of(place: &Place, record: &Value) -> Value {
-    let keys: &[&str] = match place {
-        Place::Controller => MODEL_LAUNCH_KEYS,
-        Place::Item | Place::Lane(_) => &["launch", "launched_at"],
-    };
-    let mut identity = Value::Object(
-        keys.iter()
-            .filter(|key| {
-                **key != super::HERDR_BINDING || record.get(super::HERDR_BINDING).is_some()
-            })
-            .map(|key| {
-                (
-                    (*key).to_owned(),
-                    record.get(*key).cloned().unwrap_or(Value::Null),
-                )
-            })
-            .collect(),
-    );
-    if matches!(place, Place::Controller) && record.get(super::HERDR_BINDING).is_some() {
-        identity["runtime"] = record.get("runtime").cloned().unwrap_or(Value::Null);
+    let field = |key: &str| record.get(key).unwrap_or(&Value::Null);
+    match place {
+        Place::Controller => controller_launch(field),
+        Place::Item | Place::Lane(_) => {
+            json!({"launch": field("launch"), "launched_at": field("launched_at")})
+        }
     }
-    identity
+}
+
+pub(crate) fn controller_launch<'a>(field: impl Fn(&str) -> &'a Value) -> Value {
+    let herdr = !field(super::HERDR_BINDING).is_null();
+    Value::Object(
+        MODEL_LAUNCH_KEYS
+            .iter()
+            .copied()
+            .filter(|key| *key != super::HERDR_BINDING || herdr)
+            .chain(herdr.then_some("runtime"))
+            .map(|key| (key.to_owned(), field(key).clone()))
+            .collect(),
+    )
 }
 
 /// A check standing for the same session and launch answers `duplicate`:

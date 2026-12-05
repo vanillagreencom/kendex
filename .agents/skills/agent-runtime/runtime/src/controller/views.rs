@@ -575,9 +575,5 @@ impl Record {
 }
 
 fn herdr_name(binding: &crate::host::HerdrController) -> String {
-    format!(
-        "{}/{}",
-        binding.terminal.core.id(),
-        binding.terminal.address.as_str()
-    )
+    binding.terminal.local_name()
 }

@@ -30,8 +30,8 @@ use crate::controller::{AdoptController, AdoptionHostRead, AdoptionRead, Control
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{
-    BoundSession, ControllerOpened, ControllerPhase, HerdrOpened, Obligation, OpenedPane, Phase,
-    Role, TerminalHost, TmuxTransfer, TransferAbort, TransferExecution, TransferStop,
+    BoundSession, HerdrOpened, Obligation, OpenedPane, Phase, Role, TerminalHost, TmuxTransfer,
+    TransferAbort, TransferExecution, TransferStop,
 };
 
 #[derive(Clone)]
@@ -440,6 +440,7 @@ fn controller_socket(overseer: &Overseer, named: Option<&Path>) -> crate::Result
 /// before authorizing retirement.
 pub(crate) fn dedicated_tmux_predecessor(
     overseer: &Overseer,
+    dead_recovery: bool,
 ) -> Result<(crate::intent::TmuxDestination, String, Identity)> {
     use crate::intent::TmuxDestination;
     let refuse = |key| Error::refused(key, &[]);
@@ -452,7 +453,9 @@ pub(crate) fn dedicated_tmux_predecessor(
     let socket = controller_socket(overseer, None)?;
     let key = TmuxDestination { socket, pid, start };
     let worker = predecessor_identity(overseer).ok_or_else(|| refuse("predecessor-unrecorded"))?;
-    prove_dedicated_tmux(&key, &pane, &worker)?;
+    if read_dedicated_tmux(&key, &pane, &worker)? == DedicatedTmux::Ended && !dead_recovery {
+        return Err(refuse(host::PANE_DEAD));
+    }
     Ok((key, pane, worker))
 }
 
@@ -482,23 +485,81 @@ pub(crate) fn mixed_predecessor_matches(
     })
 }
 
-fn prove_dedicated_tmux(
+#[derive(PartialEq, Eq)]
+pub(crate) enum DedicatedTmux {
+    Standing,
+    Ended,
+}
+
+fn read_dedicated_tmux(
     key: &crate::intent::TmuxDestination,
     pane: &str,
     worker: &Identity,
-) -> Result<()> {
+) -> Result<DedicatedTmux> {
     let server = checked_transfer_server(key)?;
     let refuse = |key| Error::refused(key, &[]);
-    match host::pane_fields(&server, pane) {
-        Reading::Live(fields) if fields.pid == worker.pid => {}
-        Reading::Live(_) => return Err(refuse("predecessor-pane-not-dedicated")),
+    match host::pane_state(&server, pane) {
+        Reading::Live(host::PaneState::Running(fields)) if fields.pid == worker.pid => {}
+        Reading::Live(host::PaneState::Running(_)) => {
+            return Err(refuse("predecessor-pane-not-dedicated"));
+        }
+        Reading::Live(host::PaneState::Dead(_)) => {
+            return match process::still_runs(worker) {
+                Reading::Gone => Ok(DedicatedTmux::Ended),
+                Reading::Live(_) => Err(refuse("predecessor-foreground-mismatch")),
+                Reading::Unreadable { cause } => Err(refuse(cause)),
+            };
+        }
         Reading::Gone => return Err(refuse("pane-gone")),
         Reading::Unreadable { cause } => return Err(refuse(cause)),
     }
     match observe::foreground(worker.pid, &|_| false, Some(worker)) {
-        ProcessReading::Harness { identity } if identity == *worker => Ok(()),
+        ProcessReading::Harness { identity } if identity == *worker => Ok(DedicatedTmux::Standing),
         ProcessReading::Unread { cause } => Err(refuse(cause)),
         _ => Err(refuse("predecessor-foreground-mismatch")),
+    }
+}
+
+pub(crate) fn herdr_transfer_retirement(
+    binding: &host::HerdrController,
+    settings: &crate::settings::EngineSettings,
+) -> Result<host::HerdrRetirement> {
+    let binaries = settings.harness_binaries.get()?;
+    checked_herdr_retirement(binding, &binaries)
+}
+
+fn checked_herdr_retirement(
+    binding: &host::HerdrController,
+    binaries: &std::collections::BTreeMap<Harness, PathBuf>,
+) -> Result<host::HerdrRetirement> {
+    binding.transfer_retirement(&|name| {
+        Harness::ALL.iter().any(|harness| {
+            harness.owns_process_of(binaries.get(harness).map(PathBuf::as_path), name)
+        })
+    })
+}
+
+/// Observe the published controller under the same exact terminal proof
+/// as a transfer. Lack of a screen alone supplies no retirement authority.
+pub fn observe_herdr_controller(
+    binding: &host::HerdrController,
+    binaries: &std::collections::BTreeMap<Harness, PathBuf>,
+) -> Reading<String> {
+    let unread = |error: Error| Reading::Unreadable { cause: error.key() };
+    match checked_herdr_retirement(binding, binaries) {
+        Ok(host::HerdrRetirement::Standing) => match binding.controller_screen() {
+            Ok(Some(screen)) => Reading::Live(screen),
+            Ok(None) => match checked_herdr_retirement(binding, binaries) {
+                Ok(host::HerdrRetirement::Standing) => Reading::Unreadable {
+                    cause: "hc-foreground-unreadable",
+                },
+                Ok(_) => Reading::Gone,
+                Err(error) => unread(error),
+            },
+            Err(error) => unread(error),
+        },
+        Ok(_) => Reading::Gone,
+        Err(error) => unread(error),
     }
 }
 
@@ -693,7 +754,7 @@ impl Run<'_> {
         named: Option<&str>,
         fallback: Option<&str>,
     ) -> Result<(Server, String)> {
-        self.fleet_server_at(self.reach.socket()?, named, fallback)
+        self.fleet_server_at(self.reach.socket()?, named, fallback, false)
     }
 
     fn fleet_server_at(
@@ -701,19 +762,20 @@ impl Run<'_> {
         socket: &Path,
         named: Option<&str>,
         fallback: Option<&str>,
+        controller: bool,
     ) -> Result<(Server, String)> {
         let session = session_of(named, self.settings.tmux_session.as_deref(), fallback)?;
         let server = match host::server(socket) {
             Ok(server) => server,
             Err(e) => {
-                if !host::server_absent(&e) || !self.recorded_socket(socket)? {
+                if !host::server_absent(&e) || !self.recorded_socket(socket, controller)? {
                     return Err(e);
                 }
                 self.started_server(socket, &session)?
             }
         };
         if !host::session_present(&server, &session)? {
-            if !self.recorded_socket(socket)? {
+            if !self.recorded_socket(socket, controller)? {
                 return Err(crate::Error::refused(
                     "tmux-session-missing",
                     &[
@@ -729,12 +791,15 @@ impl Run<'_> {
 
     /// Whether `socket` is the one the fleet's controller record names, the
     /// server its panes stood on; a fleet with no such record names none.
-    fn recorded_socket(&self, socket: &Path) -> Result<bool> {
-        Ok(super::fleet_view(self.path)?
-            .overseer
-            .as_ref()
-            .and_then(overseer_socket)
-            .is_some_and(|recorded| recorded == socket))
+    fn recorded_socket(&self, socket: &Path, controller: bool) -> Result<bool> {
+        let fleet = super::fleet_view(self.path)?;
+        let saved = fleet.overseer.as_ref().and_then(overseer_socket);
+        Ok(if controller {
+            saved
+        } else {
+            fleet.lane_socket.or(saved)
+        }
+        .is_some_and(|recorded| recorded == socket))
     }
 
     /// `session` made on `server`, which stands on the recorded socket and
@@ -909,14 +974,19 @@ impl Operation<'_> {
             }
             return Ok((server, session));
         }
+        let controller = self.op.on_controller();
         match self
             .obligations
             .record()
             .tmux_transfer()
             .and_then(|transfer| transfer.socket.as_deref())
         {
-            Some(socket) => self.run.fleet_server_at(socket, named, fallback),
-            None => self.run.fleet_server(named, fallback),
+            Some(socket) => self
+                .run
+                .fleet_server_at(socket, named, fallback, controller),
+            None => self
+                .run
+                .fleet_server_at(self.run.reach.socket()?, named, fallback, controller),
         }
     }
 
@@ -1115,23 +1185,22 @@ impl Operation<'_> {
             }
         };
         match self.controller_phase().as_ref() {
-            Some(ControllerPhase::Opening { opening }) => {
+            Some(Phase::Opening { opening }) => {
                 if let Some(tmux) = opening.tmux() {
                     push(PathBuf::from(&tmux.socket));
                 }
             }
             Some(
-                ControllerPhase::WindowOpened { opened }
-                | ControllerPhase::Delivering { opened, .. }
-                | ControllerPhase::Delivered { opened, .. }
-                | ControllerPhase::IdentityRead { opened, .. },
+                Phase::WindowOpened { opened }
+                | Phase::Delivering { opened, .. }
+                | Phase::Delivered { opened, .. }
+                | Phase::IdentityRead { opened, .. },
             ) => {
                 if let Some(tmux) = opened.tmux() {
                     push(PathBuf::from(&tmux.socket));
                 }
             }
-            Some(ControllerPhase::CloudCreate { .. } | ControllerPhase::Preparing { .. })
-            | None => {}
+            Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) | None => {}
         }
         // A socket that cannot be named is no candidate: a key no socket
         // answers for is read by its server's pid.
@@ -1245,13 +1314,7 @@ impl Operation<'_> {
         &mut self,
         binding: &host::HerdrController,
     ) -> Result<std::result::Result<host::HerdrRetirement, &'static str>> {
-        let binaries = self.run.settings.harness_binaries.get()?;
-        let owns = |name: &str| {
-            Harness::ALL.iter().any(|harness| {
-                harness.owns_process_of(binaries.get(harness).map(PathBuf::as_path), name)
-            })
-        };
-        match binding.transfer_retirement(&owns) {
+        match herdr_transfer_retirement(binding, self.run.settings) {
             Ok(disposition) => {
                 if !matches!(disposition, host::HerdrRetirement::Standing) {
                     self.discharge(Discharge::HerdrTerminal {
@@ -1356,7 +1419,7 @@ impl Operation<'_> {
         Ok(read)
     }
 
-    pub(crate) fn observe_runner(&mut self, opened: &ControllerOpened) -> Result<Observed<Runner>> {
+    pub(crate) fn observe_runner(&mut self, opened: &OpenedPane) -> Result<Observed<Runner>> {
         Ok(match &opened.host {
             TerminalHost::Tmux(tmux) => match self.observe_exact_pane(tmux)? {
                 Observed::Present(pane) => Observed::Present(Runner::Tmux(pane)),
@@ -1509,11 +1572,7 @@ impl Operation<'_> {
     /// The recorded phase pane as it reads on its own server; one gone, or
     /// its server with it, discharges the recorded pane by that read.
     pub fn observe_pane(&mut self, opened: &OpenedPane) -> Result<Observed<Pane>> {
-        self.observe_exact_pane(
-            ControllerOpened::from(opened.clone())
-                .tmux()
-                .expect("an item pane names tmux"),
-        )
+        self.observe_exact_pane(opened.tmux().expect("an item pane names tmux"))
     }
 
     fn observe_exact_pane(&mut self, opened: &crate::intent::TmuxOpened) -> Result<Observed<Pane>> {
@@ -2003,6 +2062,18 @@ impl Operation<'_> {
         Ok(true)
     }
 
+    pub(crate) fn read_transfer_tmux(&self) -> Option<Result<DedicatedTmux>> {
+        match self.obligations.record().mixed_reach() {
+            Some(crate::intent::MixedReach::TmuxToHerdr {
+                predecessor,
+                pane,
+                worker,
+                ..
+            }) => Some(read_dedicated_tmux(predecessor, pane, worker)),
+            _ => None,
+        }
+    }
+
     /// Record the stop attempt before spawning the signal command. A
     /// first provably unsent result returns the exact handles in the same
     /// write as the abort. A later unsent result leaves earlier evidence.
@@ -2064,7 +2135,12 @@ impl Operation<'_> {
                 pane,
                 worker,
                 ..
-            }) => prove_dedicated_tmux(predecessor, pane, worker),
+            }) => {
+                read_dedicated_tmux(predecessor, pane, worker).and_then(|reading| match reading {
+                    DedicatedTmux::Standing => Ok(()),
+                    DedicatedTmux::Ended => Err(Error::refused(host::PANE_DEAD, &[])),
+                })
+            }
             Some(
                 crate::intent::MixedReach::HerdrToTmux { predecessor, .. }
                 | crate::intent::MixedReach::HerdrToHerdr { predecessor, .. },
@@ -2324,7 +2400,7 @@ impl Operation<'_> {
         cwd: &Path,
         opened: &OpenedPane,
     ) -> Result<Binding> {
-        self.controller_appeared_session(harness, home, cwd, &opened.clone().into())
+        self.controller_appeared_session(harness, home, cwd, opened)
     }
 
     pub(crate) fn controller_appeared_session(
@@ -2332,7 +2408,7 @@ impl Operation<'_> {
         harness: Harness,
         home: &Path,
         cwd: &Path,
-        opened: &ControllerOpened,
+        opened: &OpenedPane,
     ) -> Result<Binding> {
         let deadline = self.now() + self.run.settings.verify.get()?;
         loop {
@@ -2380,7 +2456,7 @@ impl Operation<'_> {
         cwd: &Path,
         opened: &OpenedPane,
     ) -> Binding {
-        self.controller_appeared_now(harness, home, cwd, &opened.clone().into())
+        self.controller_appeared_now(harness, home, cwd, opened)
     }
 
     pub(crate) fn controller_appeared_now(
@@ -2388,7 +2464,7 @@ impl Operation<'_> {
         harness: Harness,
         home: &Path,
         cwd: &Path,
-        opened: &ControllerOpened,
+        opened: &OpenedPane,
     ) -> Binding {
         let since = std::time::UNIX_EPOCH + Duration::from_millis(opened.since_ms);
         let mut found = match session::new_leads(harness, home, cwd, since, &opened.baseline) {
@@ -2439,12 +2515,12 @@ impl Operation<'_> {
         runner: &Runner,
         identity: Option<&Identity>,
         text: &str,
-        delivering: ControllerPhase,
+        delivering: Phase,
     ) -> Result<Delivery> {
         let herdr = match runner {
             Runner::Tmux(pane) => {
                 return match self.standing_pane(pane.clone()) {
-                    Ok(token) => self.deliver(&token, text, delivering.into()),
+                    Ok(token) => self.deliver(&token, text, delivering),
                     Err(_) => Ok(Delivery::Unsent(Error::refused("pane-not-standing", &[]))),
                 };
             }
@@ -2476,7 +2552,7 @@ impl Operation<'_> {
             .phase
             .clone()
             .ok_or_else(|| Error::refused("hc-delivery-phase-unrecorded", &[]))?;
-        self.record_controller_phase(delivering)?;
+        self.record_phase(delivering)?;
         Ok(
             match herdr.terminal.send(&herdr.original, identity, true, text) {
                 Ok(()) => Delivery::Pasted,

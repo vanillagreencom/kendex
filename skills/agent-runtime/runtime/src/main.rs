@@ -4078,6 +4078,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                     amend: &|text| Ok(text.to_owned()),
                 },
                 &env,
+                record::Locking::FLOCK,
             )?;
             serde_json::to_value(written).map_err(|source| Error::Json {
                 path: record.clone(),

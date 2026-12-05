@@ -1153,11 +1153,13 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
     };
     let readers = Readers::kernel();
     let sockets = agent_runtime::effects::fleet_sockets(
-        fleet
-            .overseer
-            .as_ref()
-            .and_then(agent_runtime::effects::overseer_socket),
-        crate::effects::fleet_reach(settings)?.socket,
+        fleet.lane_socket.clone().or_else(|| {
+            fleet
+                .overseer
+                .as_ref()
+                .and_then(agent_runtime::effects::overseer_socket)
+        }),
+        crate::effects::lane_reach(path, settings)?.socket,
     );
     let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
@@ -1361,10 +1363,12 @@ pub fn observe(pass: &Pass) -> Produced {
     hosted::prune_close_markers(pass, &mut out);
     hosted::complete_parks(pass, &mut out);
     let sockets = agent_runtime::effects::fleet_sockets(
-        pass.fleet
-            .overseer
-            .as_ref()
-            .and_then(agent_runtime::effects::overseer_socket),
+        pass.fleet.lane_socket.clone().or_else(|| {
+            pass.fleet
+                .overseer
+                .as_ref()
+                .and_then(agent_runtime::effects::overseer_socket)
+        }),
         pass.server.map(Path::to_path_buf),
     );
     let observed: Vec<Observed> = in_flight
@@ -3912,15 +3916,14 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
     let mut asked = false;
     for intent in fleet.intents.iter().filter(|i| i.open()) {
         let pane = match &intent.phase {
-            Some(Phase::Opening { opening }) => opening.pane.clone(),
+            Some(Phase::Opening { opening }) => opening.tmux().and_then(|tmux| tmux.pane.clone()),
             Some(
                 Phase::WindowOpened { opened }
                 | Phase::Delivering { opened, .. }
                 | Phase::Delivered { opened, .. }
                 | Phase::IdentityRead { opened, .. },
-            ) => Some(opened.pane.clone()),
-            Some(Phase::CloudCreate { .. } | Phase::Preparing { .. } | Phase::Herdr { .. })
-            | None => None,
+            ) => opened.tmux().map(|tmux| tmux.pane.clone()),
+            Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) | None => None,
         };
         known.extend(pane);
         // A window an effect opened with nothing typed stands in its set
@@ -5032,6 +5035,7 @@ mod tests {
         let fleet = FleetState {
             lanes: Vec::new(),
             overseer: None,
+            lane_socket: None,
             fleet_log: Vec::new(),
             triaged: Vec::new(),
             alert_verdicts: Vec::new(),
@@ -5776,6 +5780,7 @@ mod tests {
         let fleet = FleetState {
             lanes: vec![lane.clone()],
             overseer: None,
+            lane_socket: None,
             fleet_log: Vec::new(),
             triaged: Vec::new(),
             alert_verdicts: Vec::new(),

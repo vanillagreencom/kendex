@@ -28,8 +28,7 @@ use serde_json::{Map, Value, json};
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{
-    ControllerOpened, ControllerPhase, EffectOp, Obligation, ObligationRecord, Phase, Role,
-    TmuxTransfer,
+    EffectOp, Obligation, ObligationRecord, OpenedPane, Phase, Role, TmuxTransfer,
 };
 
 use super::{Operation, pid_value, predecessor_identity};
@@ -62,7 +61,7 @@ impl PaneRef {
     }
 }
 
-pub(super) fn opened_obligation(opened: &ControllerOpened) -> Obligation {
+pub(super) fn opened_obligation(opened: &OpenedPane) -> Obligation {
     match &opened.host {
         crate::intent::TerminalHost::Tmux(tmux) => PaneRef::of_opened(tmux).obligation(),
         crate::intent::TerminalHost::Herdr { herdr } => Obligation::HerdrProgram {
@@ -344,12 +343,9 @@ impl Obligations {
         role: Role,
         harness: Option<Harness>,
     ) -> Obligations {
-        match phase.cloned().map(ControllerPhase::from).as_ref() {
-            None
-            | Some(ControllerPhase::CloudCreate { .. } | ControllerPhase::Preparing { .. }) => {
-                Obligations::none()
-            }
-            Some(ControllerPhase::Opening { opening }) => match &opening.host {
+        match phase {
+            None | Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) => Obligations::none(),
+            Some(Phase::Opening { opening }) => match &opening.host {
                 crate::intent::TerminalHost::Herdr { herdr } => {
                     let Some(attempt) = &herdr.asked else {
                         return Obligations::none();
@@ -394,7 +390,7 @@ impl Obligations {
                     ),
                 },
             },
-            Some(ControllerPhase::IdentityRead { opened, pid, start }) => {
+            Some(Phase::IdentityRead { opened, pid, start }) => {
                 // Written by this runtime from the reader's own `u32`.
                 let Ok(pid) = u32::try_from(*pid) else {
                     unreachable!("an identity-read phase carries a kernel pid, got {pid}")
@@ -411,9 +407,9 @@ impl Obligations {
                 obligations
             }
             Some(
-                ControllerPhase::WindowOpened { opened }
-                | ControllerPhase::Delivering { opened, .. }
-                | ControllerPhase::Delivered { opened, .. },
+                Phase::WindowOpened { opened }
+                | Phase::Delivering { opened, .. }
+                | Phase::Delivered { opened, .. },
             ) => Obligations::of_opened(opened, role, harness),
         }
     }
@@ -423,7 +419,7 @@ impl Obligations {
     /// window is recorded open, so it is not among what `window-opened` on
     /// names.
     pub(super) fn of_opened(
-        opened: &ControllerOpened,
+        opened: &OpenedPane,
         role: Role,
         harness: Option<Harness>,
     ) -> Obligations {
@@ -1730,22 +1726,26 @@ mod tests {
     fn opening(asked: bool, pane: Option<&str>) -> Phase {
         Phase::Opening {
             opening: crate::intent::Opening {
-                server: 4242,
-                server_start: 1,
-                server_process_start: None,
-                socket: String::new(),
-                since_ms: 0,
-                session_rows_at_launch: None,
-                brief: None,
-                session_id: None,
-                baseline: Vec::new(),
-                pane: pane.map(str::to_owned),
-                adopted: false,
-                idle_shell: None,
-                asked,
-                home: None,
-                home_implicit: false,
-                hosted_mail_root: None,
+                host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpening {
+                    server: 4242,
+                    server_start: 1,
+                    server_process_start: None,
+                    socket: String::new(),
+                    pane: pane.map(str::to_owned),
+                    adopted: false,
+                    idle_shell: None,
+                    asked,
+                }),
+                meta: crate::intent::OpeningMeta {
+                    since_ms: 0,
+                    session_rows_at_launch: None,
+                    brief: None,
+                    session_id: None,
+                    baseline: Vec::new(),
+                    home: None,
+                    home_implicit: false,
+                    hosted_mail_root: None,
+                },
             },
         }
     }

@@ -81,13 +81,16 @@ pub use crate::process::{Identity, Stop};
 pub use crate::reading::Reading;
 pub use host::Recorded;
 pub(crate) use host::Runner;
+pub use host::observe_herdr_controller;
 pub use host::{
     Binding, Delivery, Foreground, ProcessRead, Proof, SessionFloor, WindowClose, adopt_controller,
     default_home, fixed_file, fixed_id_file, heal_controller, owner,
 };
 pub use host::{CallerHost, caller_host, herdr_caller, process_var, register_controller};
+pub(crate) use host::{
+    DedicatedTmux, dedicated_tmux_predecessor, herdr_transfer_retirement, mixed_predecessor_matches,
+};
 pub use host::{Observed, fleet_sockets, overseer_socket, proof_of, server_at};
-pub(crate) use host::{dedicated_tmux_predecessor, mixed_predecessor_matches};
 pub use host::{poll_until, server_home, session_owner};
 pub use job::{Claimant, Companion};
 pub use obligations::{EffectOutcome, Published, Wire, Word};
@@ -105,8 +108,7 @@ use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::LaunchIdentity;
 use crate::intent::{
-    ControllerOpened, ControllerPhase, ControllerPhaseHost, EffectOp, Obligation, OpenedPane,
-    Phase, Role, TmuxTransfer,
+    ControllerPhaseHost, EffectOp, Obligation, OpenedPane, Phase, Role, TmuxTransfer,
 };
 use crate::journal::{Env, OutcomeArm, OutcomeWritten, Progress, RecordOutcome, RecordProgress};
 use crate::record::Locking;
@@ -215,6 +217,22 @@ impl Target {
 pub struct FleetView {
     pub intents: Vec<Intent>,
     pub overseer: Option<Overseer>,
+    pub lane_socket: Option<PathBuf>,
+}
+
+/// The tmux server shared by local lanes. The controller's old socket is
+/// the compatibility source for fleets written before it was recorded here.
+pub fn lane_socket(path: &Path, doc: &crate::record::Document) -> Result<Option<PathBuf>> {
+    crate::record::field(path, doc, "lane_tmux_socket")
+}
+
+pub fn remember_lane_socket(doc: &mut crate::record::Document, socket: &Path) {
+    if doc
+        .get("lane_tmux_socket")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        crate::record::set(doc, "lane_tmux_socket", socket.display().to_string());
+    }
 }
 
 /// Recorded controller reach, including the tmux socket a Herdr controller
@@ -222,6 +240,7 @@ pub struct FleetView {
 #[derive(Default)]
 pub struct ControllerReach {
     fleet_socket: Option<PathBuf>,
+    lane_socket: Option<PathBuf>,
     transfer_socket: Option<PathBuf>,
     transfer_host: Option<crate::settings::LaunchHost>,
     bound: Option<crate::settings::LaunchHost>,
@@ -253,6 +272,7 @@ impl ControllerReach {
         });
         Ok(Self {
             fleet_socket: overseer.and_then(overseer_socket),
+            lane_socket: None,
             transfer_socket: open_intent
                 .and_then(Intent::transfer_socket)
                 .map(Path::to_path_buf),
@@ -284,7 +304,11 @@ impl ControllerReach {
     }
 
     pub fn fleet_socket(&self) -> Option<&Path> {
-        self.fleet_socket.as_deref()
+        self.fleet_socket.as_deref().or(self.lane_socket())
+    }
+
+    pub fn lane_socket(&self) -> Option<&Path> {
+        self.lane_socket.as_deref()
     }
 
     pub fn current_socket(&self) -> Option<&Path> {
@@ -323,7 +347,9 @@ impl ControllerReach {
 
 impl FleetView {
     pub fn controller_reach(&self) -> Result<ControllerReach> {
-        ControllerReach::recorded(self.overseer.as_ref(), &self.intents)
+        let mut reach = ControllerReach::recorded(self.overseer.as_ref(), &self.intents)?;
+        reach.lane_socket = self.lane_socket.clone();
+        Ok(reach)
     }
 }
 
@@ -336,6 +362,7 @@ pub fn fleet_view(path: &Path) -> Result<FleetView> {
     Ok(FleetView {
         intents: crate::journal::intents(path, &doc)?,
         overseer: crate::record::field(path, &doc, crate::controller::MEMBER)?,
+        lane_socket: lane_socket(path, &doc)?,
     })
 }
 
@@ -346,6 +373,7 @@ fn fleet_view_matching(path: &Path, matches: impl FnMut(&Intent) -> bool) -> Res
     Ok(FleetView {
         intents: crate::journal::take_intents_matching(path, &mut doc, matches)?,
         overseer: crate::record::field(path, &doc, crate::controller::MEMBER)?,
+        lane_socket: lane_socket(path, &doc)?,
     })
 }
 
@@ -758,12 +786,8 @@ impl<'a> Operation<'a> {
     }
 
     /// Move the intent to `phase`, written before the wait that follows.
-    pub(crate) fn controller_phase(&self) -> Option<ControllerPhase> {
-        self.phase.clone().map(ControllerPhase::from)
-    }
-
-    pub(crate) fn record_controller_phase(&mut self, phase: ControllerPhase) -> Result<()> {
-        self.record_phase(phase.into())
+    pub(crate) fn controller_phase(&self) -> Option<&Phase> {
+        self.phase.as_ref()
     }
 
     pub fn record_phase(&mut self, phase: Phase) -> Result<()> {
@@ -840,17 +864,6 @@ impl<'a> Operation<'a> {
         opened: &mut OpenedPane,
         identity: &Recorded<Identity>,
     ) -> Result<()> {
-        let mut view = ControllerOpened::from(opened.clone());
-        self.record_controller_identity(&mut view, identity)?;
-        *opened = view.into_tmux().expect("an item pane names tmux");
-        Ok(())
-    }
-
-    pub(crate) fn record_controller_identity(
-        &mut self,
-        opened: &mut ControllerOpened,
-        identity: &Recorded<Identity>,
-    ) -> Result<()> {
         let identity = identity.identity();
         opened.identity = Some(identity.clone());
         self.obligations.replace(
@@ -864,7 +877,7 @@ impl<'a> Operation<'a> {
             let end = self.read_receipt_end()?;
             self.obligations.discharge(Discharge::Receipt(end));
         }
-        self.record_controller_phase(ControllerPhase::WindowOpened {
+        self.record_phase(Phase::WindowOpened {
             opened: opened.clone(),
         })
     }
@@ -936,13 +949,13 @@ impl<'a> Operation<'a> {
         identity: &Recorded<Identity>,
         observation: Value,
     ) -> Result<std::result::Result<EffectOutcome, Box<Operation<'a>>>> {
-        self.publish_controller(published, &opened.clone().into(), identity, observation)
+        self.publish_controller(published, opened, identity, observation)
     }
 
     pub(crate) fn publish_controller(
         self,
         published: Published,
-        opened: &ControllerOpened,
+        opened: &OpenedPane,
         identity: &Recorded<Identity>,
         observation: Value,
     ) -> Result<std::result::Result<EffectOutcome, Box<Operation<'a>>>> {

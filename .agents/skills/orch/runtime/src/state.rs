@@ -2287,6 +2287,7 @@ pub(crate) const HELD_TRIAGE_VERDICT: &str = "held";
 pub struct FleetState {
     pub lanes: Vec<Lane>,
     pub overseer: Option<Overseer>,
+    pub lane_socket: Option<PathBuf>,
     pub fleet_log: Vec<Value>,
     pub triaged: Vec<Value>,
     pub alert_verdicts: Vec<Value>,
@@ -2324,6 +2325,7 @@ impl FleetState {
         Ok(FleetState {
             lanes: fleet_lanes(path, doc)?,
             overseer: field(path, doc, "controller")?,
+            lane_socket: agent_runtime::effects::lane_socket(path, doc)?,
             fleet_log: field(path, doc, "fleet_log")?.unwrap_or_default(),
             triaged: field(path, doc, "triaged")?.unwrap_or_default(),
             alert_verdicts: alert_verdicts(doc).to_vec(),
@@ -2614,13 +2616,15 @@ pub fn inspect_start(
             && generation.is_some();
         (current || previous)
             && intent.phase.as_ref().and_then(|phase| match phase {
-                Phase::Opening { opening } => opening
-                    .pane
-                    .as_deref()
-                    .map(|pane| (opening.server, opening.socket.as_str(), pane)),
+                Phase::Opening { opening } => opening.tmux().and_then(|tmux| {
+                    tmux.pane
+                        .as_deref()
+                        .map(|pane| (tmux.server, tmux.socket.as_str(), pane))
+                }),
                 _ => phase
                     .opened()
-                    .map(|opened| (opened.server, opened.socket.as_str(), opened.pane.as_str())),
+                    .and_then(|opened| opened.tmux())
+                    .map(|tmux| (tmux.server, tmux.socket.as_str(), tmux.pane.as_str())),
             }) == Some((server, socket, pane))
     })?;
     let start = intents.last().map(|intent| {

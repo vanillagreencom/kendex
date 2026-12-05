@@ -41,8 +41,7 @@ use crate::error::{Error, Result};
 use crate::harness::Harness;
 use crate::host;
 use crate::intent::{
-    BoundSession, ControllerOpened, ControllerPhase, EffectOp, Intent, LaunchIdentity,
-    TransferAbort, TransferStop,
+    BoundSession, EffectOp, Intent, LaunchIdentity, OpenedPane, Phase, TransferAbort, TransferStop,
 };
 use crate::launch::{
     COPILOT_MODEL_LIST_UNAVAILABLE, ClaudeSignIn, Compaction, LaunchCommand, Permission, Resume,
@@ -190,7 +189,7 @@ fn failed_before_retirement_refused(operation: Operation, e: &Error) -> EffectOu
 /// pane's disappearance.
 fn read_runner(
     operation: &mut Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: Option<&Identity>,
 ) -> Result<()> {
     let mut read = Vec::new();
@@ -206,7 +205,7 @@ fn read_runner(
 
 /// The runner's pane and identity on the wire, so `record-outcome` keeps
 /// them for a reconcile.
-fn runner_wire(opened: &ControllerOpened, identity: Option<&Identity>) -> LaunchIdentity {
+fn runner_wire(opened: &OpenedPane, identity: Option<&Identity>) -> LaunchIdentity {
     LaunchIdentity {
         pane: opened.tmux().map(|tmux| tmux.pane.clone()),
         server: opened.tmux().map(|tmux| tmux.server),
@@ -216,22 +215,14 @@ fn runner_wire(opened: &ControllerOpened, identity: Option<&Identity>) -> Launch
     }
 }
 
-fn held_runner_wire(
-    operation: &Operation,
-    opened: &ControllerOpened,
-    runner: Option<&Identity>,
-) -> Wire {
+fn held_runner_wire(operation: &Operation, opened: &OpenedPane, runner: Option<&Identity>) -> Wire {
     let phase = operation.controller_phase();
-    let opened = phase
-        .as_ref()
-        .and_then(ControllerPhase::opened)
-        .unwrap_or(opened);
-    let identity = phase.as_ref().and_then(recorded_runner);
+    let opened = phase.and_then(Phase::opened).unwrap_or(opened);
+    let identity = phase.and_then(recorded_runner);
     Wire {
         launch: Some(runner_wire(opened, identity.as_ref().or(runner))),
         session_id: phase
-            .as_ref()
-            .and_then(ControllerPhase::bound_session_id)
+            .and_then(Phase::bound_session_id)
             .map(str::to_owned)
             .or_else(|| opened.session_id.clone()),
         server_start: opened.tmux().map(|tmux| tmux.server_start),
@@ -248,7 +239,7 @@ fn held_runner_wire(
 /// reconcile.
 fn abandoned_before_retirement(
     operation: Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     identity: Option<&Identity>,
     pane: &Runner,
     target: Option<&Target>,
@@ -266,7 +257,7 @@ fn abandoned_before_retirement(
 
 fn abandon_runner(
     mut operation: Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     identity: Option<&Identity>,
     pane: &Runner,
     target: Option<&Target>,
@@ -298,7 +289,7 @@ fn abandon_runner(
 /// its note.
 fn abandoned_noting(
     operation: Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: &Identity,
     pane: &Runner,
     target: &Target,
@@ -320,7 +311,7 @@ fn abandoned_noting(
 /// read live or unread holds the intent with it.
 fn runner_gone_before_retirement(
     mut operation: Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: Option<&Identity>,
     note: &str,
     cause: &'static str,
@@ -341,7 +332,7 @@ fn runner_gone_before_retirement(
 /// once every one settles, else the set kept `unconfirmed` with the cause.
 fn successor_exited(
     mut operation: Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: Option<&Identity>,
     session_id: Option<String>,
     retired: &Retired,
@@ -374,7 +365,7 @@ fn successor_exited(
 
 fn failed_after_retirement(
     mut operation: Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: Option<&Identity>,
     session_id: Option<String>,
     retired: &Retired,
@@ -407,7 +398,7 @@ fn failed_after_retirement(
 /// for a reconcile.
 fn unconfirmed_after_retirement(
     operation: Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     identity: Option<&Identity>,
     session_id: Option<String>,
     note: &str,
@@ -502,7 +493,7 @@ fn startup_evidence(note: &str, observation: Value, noted: &Map<String, Value>) 
 fn startup_refusal(
     operation: &Operation,
     successor: &Successor,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     polled: Polled,
     noted: &Map<String, Value>,
 ) -> TransferAbort {
@@ -696,7 +687,7 @@ impl Successor {
     fn opened(
         settings: &Settings,
         pending: &crate::controller::Pending,
-        opened: &ControllerOpened,
+        opened: &OpenedPane,
     ) -> Result<Successor> {
         let (harness, cwd) = Self::checked(pending)?;
         let home = opened
@@ -846,7 +837,7 @@ impl Successor {
     /// one lead session for its cwd that appeared since the window opened
     /// and stood in no baseline before it. A neighbour in the same home and
     /// directory is never a candidate.
-    fn bind_session(&self, operation: &Operation, opened: &ControllerOpened) -> Result<Binding> {
+    fn bind_session(&self, operation: &Operation, opened: &OpenedPane) -> Result<Binding> {
         let Some(id) = &opened.session_id else {
             return operation.controller_appeared_session(
                 self.harness,
@@ -882,7 +873,7 @@ impl Successor {
     /// The runner's harness session id as one read finds it, with no wait:
     /// the id the launch fixed, else the one lead session that appeared since
     /// its window opened. Where neither names one, `session_unread` says why.
-    fn session_now(&self, operation: &Operation, opened: &ControllerOpened) -> Value {
+    fn session_now(&self, operation: &Operation, opened: &OpenedPane) -> Value {
         let unread = |why: Value| json!({"session_id": null, "session_unread": why});
         if let Some(id) = &opened.session_id {
             return json!({"session_id": id});
@@ -984,6 +975,17 @@ fn resolve_predecessor(
             Err(cause) => Err(("predecessor-unreadable", Some(cause))),
         });
     }
+    if mode == Mode::Transfer
+        && let Some(reading) = operation.read_transfer_tmux()
+    {
+        use crate::effects::DedicatedTmux;
+        match reading {
+            Ok(DedicatedTmux::Standing) => {}
+            Ok(DedicatedTmux::Ended) if live => return Ok(Err(("predecessor-not-live", None))),
+            Ok(DedicatedTmux::Ended) => return Ok(Ok(Predecessor::Absent { by: "pane-dead" })),
+            Err(error) => return Ok(Err(("predecessor-unreadable", Some(error.key())))),
+        }
+    }
     Ok(
         match (mode, crate::effects::predecessor_identity(overseer)) {
             (Mode::Transfer, Some(identity)) if live => match operation.read_process(&identity)? {
@@ -1024,7 +1026,7 @@ fn resolve_predecessor(
 /// The runner waiting for its readiness before anything is retired, and
 /// the predecessor the succession would retire for it.
 struct Waiting<'a> {
-    opened: &'a ControllerOpened,
+    opened: &'a OpenedPane,
     runner: &'a Identity,
     pane: &'a Runner,
     target: &'a Target,
@@ -1460,7 +1462,7 @@ fn succeed(
             )
         }
     };
-    operation.record_controller_phase(ControllerPhase::Opening {
+    operation.record_phase(Phase::Opening {
         opening: opening.clone(),
     })?;
     let opened = match &mux {
@@ -1518,7 +1520,7 @@ fn succeed(
     };
     // The tmux receipt still stands after the launch line was typed.
     if pane.tmux().is_some() {
-        operation.record_controller_phase(ControllerPhase::WindowOpened {
+        operation.record_phase(Phase::WindowOpened {
             opened: opened.clone(),
         })?;
     }
@@ -1540,7 +1542,7 @@ fn succeed(
             identity,
             observation,
         } => {
-            operation.record_controller_identity(&mut opened, &identity)?;
+            operation.record_identity(&mut opened, &identity)?;
             return abandon_runner(
                 operation,
                 &opened,
@@ -1580,7 +1582,7 @@ fn succeed(
     // carries it, and the retirement and publication use no other. It is
     // recorded once the runner is ready for its brief: a caller waiting on
     // the effect reads a recorded identity as the runner up.
-    operation.record_controller_identity(&mut opened, &runner)?;
+    operation.record_identity(&mut opened, &runner)?;
 
     // --- Prove the runner ready while the predecessor still runs: the
     // account its launch named read back in its environment, its own
@@ -1943,7 +1945,7 @@ fn complete_transfer(
     successor: &Successor,
     pane: &Runner,
     runner: Option<&Identity>,
-    phase: &ControllerPhase,
+    phase: &Phase,
     retired: Retired,
     watch: Option<Companion>,
     answer_wait: Option<Duration>,
@@ -1958,14 +1960,12 @@ fn complete_transfer(
         .expect("complete_transfer runs past the opening phase");
     let mut gated = None;
     let (turns_before, session) = match phase {
-        ControllerPhase::Opening { .. }
-        | ControllerPhase::CloudCreate { .. }
-        | ControllerPhase::Preparing { .. } => {
+        Phase::Opening { .. } | Phase::CloudCreate { .. } | Phase::Preparing { .. } => {
             unreachable!(
                 "opening is resolved before complete_transfer, and a transfer creates no cloud session and asks no preparation"
             )
         }
-        ControllerPhase::WindowOpened { .. } => {
+        Phase::WindowOpened { .. } => {
             let Some(brief) = &opened.brief else {
                 // No handoff to deliver: the runner idle at its composer
                 // is the successor once its identity is
@@ -2002,7 +2002,7 @@ fn complete_transfer(
                 } => {
                     let id = identity.identity();
                     if answer_wait.is_some() {
-                        operation.record_controller_identity(gated, &identity)?;
+                        operation.record_identity(gated, &identity)?;
                         let abort = abort_with_observation("successor-wrong-account", observation);
                         record_transfer_abort(&mut operation, abort)?;
                         return finish_transfer_abort(
@@ -2066,7 +2066,7 @@ fn complete_transfer(
                     ));
                 }
             };
-            operation.record_controller_identity(gated, &identity)?;
+            operation.record_identity(gated, &identity)?;
             match deliver_brief(&mut operation, successor, pane, gated, Path::new(brief))? {
                 Ok(delivered) => delivered,
                 Err(undelivered) => {
@@ -2086,13 +2086,13 @@ fn complete_transfer(
         // pasted again, and the turn is waited for as after a delivery. One
         // typed before its session could be bound binds it now, by the same
         // rule as before a paste.
-        ControllerPhase::Delivering {
+        Phase::Delivering {
             turns_before,
             session: None,
             ..
         } => match bind_runner_session(&operation, successor, opened)? {
             Ok(session) => {
-                operation.record_controller_phase(ControllerPhase::Delivered {
+                operation.record_phase(Phase::Delivered {
                     opened: opened.clone(),
                     turns_before: *turns_before,
                     session: session.clone(),
@@ -2111,17 +2111,17 @@ fn complete_transfer(
                 ));
             }
         },
-        ControllerPhase::Delivering {
+        Phase::Delivering {
             turns_before,
             session: Some(session),
             ..
         }
-        | ControllerPhase::Delivered {
+        | Phase::Delivered {
             turns_before,
             session,
             ..
         } => (*turns_before, session.clone()),
-        ControllerPhase::IdentityRead { pid, start, .. } => {
+        Phase::IdentityRead { pid, start, .. } => {
             // The last read before publication: the identity stands or the
             // runner is gone, and then its window, the runner's own, is
             // closed by exact id before the failure completes, the whole
@@ -2372,7 +2372,7 @@ fn ready_to_paste(
     operation: &mut Operation,
     successor: &Successor,
     pane: &Runner,
-    opened: &mut ControllerOpened,
+    opened: &mut OpenedPane,
     runner: Option<&Identity>,
     deadline: Instant,
     noted: &mut Map<String, Value>,
@@ -2407,7 +2407,7 @@ fn ready_to_paste(
         Ok(session_id) => {
             if let Some(id) = session_id {
                 opened.session_id = Some(id);
-                operation.record_controller_phase(ControllerPhase::WindowOpened {
+                operation.record_phase(Phase::WindowOpened {
                     opened: opened.clone(),
                 })?;
             }
@@ -2482,7 +2482,7 @@ fn start_record(
     operation: &Operation,
     successor: &Successor,
     pane: &Runner,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     deadline: Instant,
 ) -> std::result::Result<Option<String>, Fallback> {
     let harness = successor.harness;
@@ -2503,15 +2503,10 @@ fn start_record(
     }
     let file = match pane {
         Runner::Tmux(pane) => crate::rows::session_file(&dir, pane.server.pid, &pane.id),
-        Runner::Herdr(herdr) => crate::rows::managed_herdr_session_file(
-            &dir,
-            &format!(
-                "{}/{}",
-                herdr.terminal.core.id(),
-                herdr.terminal.address.as_str()
-            ),
-        )
-        .map_err(|_| Fallback::StartRecordUnreadable)?,
+        Runner::Herdr(herdr) => {
+            crate::rows::managed_herdr_session_file(&dir, &herdr.terminal.local_name())
+                .map_err(|_| Fallback::StartRecordUnreadable)?
+        }
     };
     let since = opened.since_ms / 1000;
     loop {
@@ -2563,7 +2558,7 @@ fn undelivered(note: &str, session_id: Option<String>, observation: Value) -> Un
 fn bind_runner_session(
     operation: &Operation,
     successor: &Successor,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
 ) -> Result<std::result::Result<BoundSession, Undelivered>> {
     Ok(match successor.bind_session(operation, opened)? {
         Binding::Bound(session) => Ok(session),
@@ -2600,7 +2595,7 @@ fn deliver_brief(
     operation: &mut Operation,
     successor: &Successor,
     pane: &Runner,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     brief: &Path,
 ) -> Result<std::result::Result<(u64, BoundSession), Undelivered>> {
     // A fresh session of a harness that writes its file at its first turn
@@ -2641,7 +2636,7 @@ fn deliver_brief(
         pane,
         opened.identity.as_ref(),
         text,
-        ControllerPhase::Delivering {
+        Phase::Delivering {
             opened: opened.clone(),
             turns_before,
             session: bound.clone(),
@@ -2663,7 +2658,7 @@ fn deliver_brief(
             Err(undelivered) => return Ok(Err(undelivered)),
         },
     };
-    operation.record_controller_phase(ControllerPhase::Delivered {
+    operation.record_phase(Phase::Delivered {
         opened: opened.clone(),
         turns_before,
         session: session.clone(),
@@ -2697,7 +2692,7 @@ fn publish(
     successor: &Successor,
     pane: &Runner,
     runner: Option<&Identity>,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     session_id: Option<String>,
     retired: Retired,
     watch: Option<Companion>,
@@ -2750,7 +2745,7 @@ fn publish(
     if session_id.is_some() {
         read.session_id = session_id.clone();
     }
-    operation.record_controller_phase(ControllerPhase::IdentityRead {
+    operation.record_phase(Phase::IdentityRead {
         opened: read,
         pid: identity.identity().pid as u64,
         start: identity.identity().start.clone(),
@@ -2819,6 +2814,7 @@ fn publish(
         "predecessor_window": window_word,
         "note": "successor-confirmed",
     });
+    let mut members = serde_json::Map::new();
     if let Runner::Herdr(herdr) = pane {
         let binding = host::HerdrController {
             terminal: herdr.terminal.clone(),
@@ -2836,6 +2832,13 @@ fn publish(
                 json!({"cause": error.key()}),
             ));
         }
+        let dir = crate::settings::roots(&successor.cwd)?
+            .common
+            .join(crate::rows::OVERSEER_DIR);
+        let rows = crate::rows::managed_herdr_session_file(&dir, &binding.terminal.local_name())?;
+        members.insert("session_rows".to_owned(), json!(rows));
+    } else if let Some(pane) = pane.tmux() {
+        members.insert("tmux_session".to_owned(), json!(pane.session));
     }
     let shell = opened
         .tmux()
@@ -2878,11 +2881,7 @@ fn publish(
                     .and_then(|_| pane.tmux().map(|pane| pane.window.clone())),
                 home: Some(successor.home.display().to_string()),
                 watch: watch_job,
-                members: pane
-                    .tmux()
-                    .into_iter()
-                    .map(|pane| ("tmux_session".to_owned(), json!(pane.session)))
-                    .collect(),
+                members,
             }))
         }
         Err(mut operation) => {
@@ -3287,9 +3286,9 @@ pub fn reconcile_transfer(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
         outcome.annotate("brief_wait", deadline.clone());
     }
     if matches!(
-        intent.controller_phase().as_ref(),
-        Some(ControllerPhase::Delivering { opened, .. } | ControllerPhase::Delivered { opened, .. }
-            | ControllerPhase::IdentityRead { opened, .. }) if opened.brief.is_some()
+        intent.phase.as_ref(),
+        Some(Phase::Delivering { opened, .. } | Phase::Delivered { opened, .. }
+            | Phase::IdentityRead { opened, .. }) if opened.brief.is_some()
     ) && let Some(observation) = &intent.observation
     {
         for key in ["fallback", "paste_screen"] {
@@ -3321,7 +3320,7 @@ fn reconcile_transfer_with_deadline(
     if intent.target != overseer_target(generation) || binding_changed {
         if mode == Mode::Transfer {
             remember_transfer_abort(&mut operation, "target-moved", "target-moved")?;
-            if let Some(ControllerPhase::Opening { opening }) = &intent.controller_phase() {
+            if let Some(Phase::Opening { opening }) = &intent.phase {
                 let opened = match operation.recover_controller_opening(opening)? {
                     Recovered::Adopted { pane, identity, .. } => {
                         let tmux = opening.tmux().expect("a tmux receipt binds a tmux opening");
@@ -3340,7 +3339,7 @@ fn reconcile_transfer_with_deadline(
                             .settle(Word::Failed, opening_observation("transfer", note, cause)));
                     }
                 };
-                operation.record_controller_phase(ControllerPhase::WindowOpened {
+                operation.record_phase(Phase::WindowOpened {
                     opened: opened.clone(),
                 })?;
                 return finish_transfer_abort(
@@ -3354,11 +3353,7 @@ fn reconcile_transfer_with_deadline(
                     true,
                 );
             }
-            if let Some(opened) = intent
-                .controller_phase()
-                .as_ref()
-                .and_then(ControllerPhase::opened)
-            {
+            if let Some(opened) = intent.phase.as_ref().and_then(Phase::opened) {
                 return finish_transfer_abort(
                     operation,
                     run,
@@ -3397,11 +3392,7 @@ fn reconcile_transfer_with_deadline(
             "predecessor-replaced",
             "hc-foreground-replaced",
         )?;
-        if let Some(opened) = intent
-            .controller_phase()
-            .as_ref()
-            .and_then(ControllerPhase::opened)
-        {
+        if let Some(opened) = intent.phase.as_ref().and_then(Phase::opened) {
             return finish_transfer_abort(
                 operation,
                 run,
@@ -3423,10 +3414,7 @@ fn reconcile_transfer_with_deadline(
         // receipt below before letting a later generation bind the terminal.
     }
     if mode == Mode::Transfer
-        && let Some(opened) = intent
-            .controller_phase()
-            .as_ref()
-            .and_then(ControllerPhase::opened)
+        && let Some(opened) = intent.phase.as_ref().and_then(Phase::opened)
     {
         let runner = recorded_runner_of(intent);
         if operation
@@ -3481,11 +3469,7 @@ fn reconcile_transfer_with_deadline(
                     "retired": false,
                 }),
             );
-            if let Some(opened) = intent
-                .controller_phase()
-                .as_ref()
-                .and_then(ControllerPhase::opened)
-            {
+            if let Some(opened) = intent.phase.as_ref().and_then(Phase::opened) {
                 outcome = outcome.with_wire(Wire {
                     launch: Some(runner_wire(opened, recorded_runner_of(intent).as_ref())),
                     ..Wire::default()
@@ -3502,7 +3486,7 @@ fn reconcile_transfer_with_deadline(
         }
     };
     let retired = retirement.is_some();
-    let Some(phase) = &intent.controller_phase() else {
+    let Some(phase) = &intent.phase else {
         let mut observation = json!({"retired": retired, "note": "nothing-opened"});
         if let Some(by) = retirement {
             observation["retired_by"] = json!(by);
@@ -3536,54 +3520,52 @@ fn reconcile_transfer_with_deadline(
     // launch.
     let resolved;
     let mut receipted = None;
-    let phase: &ControllerPhase = match phase {
-        ControllerPhase::Opening { opening } => {
-            match operation.recover_controller_opening(opening)? {
-                Recovered::Adopted {
-                    pane,
-                    identity,
-                    registered,
-                } => {
-                    let opened = opening.opened(
-                        opening.tmux().unwrap().opened(pane.id.clone()),
-                        Some(identity),
-                    );
-                    operation.record_controller_phase(ControllerPhase::WindowOpened {
-                        opened: opened.clone(),
-                    })?;
-                    resolved = ControllerPhase::WindowOpened { opened };
-                    receipted = Some(registered);
-                    &resolved
-                }
-                Recovered::Herdr { opened } => {
-                    receipted = Some(json!({"herdr": opened.host}));
-                    resolved = ControllerPhase::WindowOpened { opened: *opened };
-                    &resolved
-                }
-                Recovered::Pending { note, cause } => {
-                    let mut observation = opening_observation("transfer", note, cause.as_deref());
-                    observation["retired"] = json!(retired);
-                    return Ok(unbound_transfer_unconfirmed(
-                        operation,
-                        generation,
-                        observation,
-                    ));
-                }
-                Recovered::Failed { note, cause } => {
-                    let mut observation = opening_observation("transfer", note, cause);
-                    observation["retired"] = json!(retired);
-                    return Ok(operation.settle(
-                        Word::Failed,
-                        unbound_transfer_observation(generation, observation),
-                    ));
-                }
+    let phase: &Phase = match phase {
+        Phase::Opening { opening } => match operation.recover_controller_opening(opening)? {
+            Recovered::Adopted {
+                pane,
+                identity,
+                registered,
+            } => {
+                let opened = opening.opened(
+                    opening.tmux().unwrap().opened(pane.id.clone()),
+                    Some(identity),
+                );
+                operation.record_phase(Phase::WindowOpened {
+                    opened: opened.clone(),
+                })?;
+                resolved = Phase::WindowOpened { opened };
+                receipted = Some(registered);
+                &resolved
             }
-        }
-        resolved @ (ControllerPhase::WindowOpened { .. }
-        | ControllerPhase::Delivering { .. }
-        | ControllerPhase::Delivered { .. }
-        | ControllerPhase::IdentityRead { .. }) => resolved,
-        ControllerPhase::CloudCreate { .. } | ControllerPhase::Preparing { .. } => {
+            Recovered::Herdr { opened } => {
+                receipted = Some(json!({"herdr": opened.host}));
+                resolved = Phase::WindowOpened { opened: *opened };
+                &resolved
+            }
+            Recovered::Pending { note, cause } => {
+                let mut observation = opening_observation("transfer", note, cause.as_deref());
+                observation["retired"] = json!(retired);
+                return Ok(unbound_transfer_unconfirmed(
+                    operation,
+                    generation,
+                    observation,
+                ));
+            }
+            Recovered::Failed { note, cause } => {
+                let mut observation = opening_observation("transfer", note, cause);
+                observation["retired"] = json!(retired);
+                return Ok(operation.settle(
+                    Word::Failed,
+                    unbound_transfer_observation(generation, observation),
+                ));
+            }
+        },
+        resolved @ (Phase::WindowOpened { .. }
+        | Phase::Delivering { .. }
+        | Phase::Delivered { .. }
+        | Phase::IdentityRead { .. }) => resolved,
+        Phase::CloudCreate { .. } | Phase::Preparing { .. } => {
             unreachable!("a transfer creates no cloud session and asks no preparation")
         }
     };
@@ -3670,7 +3652,7 @@ fn judge_resolved(
     mode: Mode,
     retirement: Option<&'static str>,
     unproven: Option<&'static str>,
-    phase: &ControllerPhase,
+    phase: &Phase,
     watch: Option<Companion>,
     previous_wait: Option<&Value>,
 ) -> Result<EffectOutcome> {
@@ -3699,12 +3681,7 @@ fn judge_resolved(
     }
     let by = match (retirement, phase) {
         (Some(by), _) => by,
-        (
-            None,
-            ControllerPhase::WindowOpened { .. }
-            | ControllerPhase::Delivering { .. }
-            | ControllerPhase::Delivered { .. },
-        ) => {
+        (None, Phase::WindowOpened { .. } | Phase::Delivering { .. } | Phase::Delivered { .. }) => {
             // The runner was opened, its brief typed or not, and the
             // predecessor still runs, or
             // nothing resolves it. Where this intent began the retirement,
@@ -3778,10 +3755,10 @@ fn judge_resolved(
         // and so publishes nothing over a live identity.
         (
             None,
-            ControllerPhase::Opening { .. }
-            | ControllerPhase::CloudCreate { .. }
-            | ControllerPhase::Preparing { .. }
-            | ControllerPhase::IdentityRead { .. },
+            Phase::Opening { .. }
+            | Phase::CloudCreate { .. }
+            | Phase::Preparing { .. }
+            | Phase::IdentityRead { .. },
         ) => "recorded",
     };
     // What retired the predecessor and the handles its record names, settled
@@ -3911,7 +3888,7 @@ fn resume_live_transfer(
     mut operation: Operation,
     run: &Run,
     overseer: &Overseer,
-    phase: &ControllerPhase,
+    phase: &Phase,
     successor: std::result::Result<Successor, &'static str>,
     watch: Option<Companion>,
     previous_wait: Option<&Value>,
@@ -3979,7 +3956,7 @@ fn resume_live_transfer(
     };
     let mut opened = opened.clone();
     let bound = match phase {
-        ControllerPhase::WindowOpened { .. } => {
+        Phase::WindowOpened { .. } => {
             let deadline = operation.verify_deadline()?;
             let mut noted = Map::new();
             let gate = ready_to_paste(
@@ -3993,7 +3970,7 @@ fn resume_live_transfer(
             )?;
             match gate {
                 PasteGate::Pane(Polled::Ready { identity }) => {
-                    operation.record_controller_identity(&mut opened, &identity)?;
+                    operation.record_identity(&mut opened, &identity)?;
                     runner = Some(identity.identity().clone());
                     match deliver_brief(
                         &mut operation,
@@ -4029,7 +4006,7 @@ fn resume_live_transfer(
                             identity,
                             observation,
                         } => {
-                            operation.record_controller_identity(&mut opened, &identity)?;
+                            operation.record_identity(&mut opened, &identity)?;
                             runner = Some(identity.identity().clone());
                             startup_evidence("successor-wrong-account", observation, &noted)
                         }
@@ -4051,13 +4028,13 @@ fn resume_live_transfer(
                 }
             }
         }
-        ControllerPhase::Delivering {
+        Phase::Delivering {
             session: None,
             turns_before,
             ..
         } => match bind_runner_session(&operation, &successor, &opened)? {
             Ok(session) => {
-                operation.record_controller_phase(ControllerPhase::Delivered {
+                operation.record_phase(Phase::Delivered {
                     opened: opened.clone(),
                     turns_before: *turns_before,
                     session: session.clone(),
@@ -4092,22 +4069,20 @@ fn resume_live_transfer(
                 );
             }
         },
-        ControllerPhase::Delivering {
+        Phase::Delivering {
             session: Some(session),
             turns_before,
             ..
         }
-        | ControllerPhase::Delivered {
+        | Phase::Delivered {
             session,
             turns_before,
             ..
         } => (*turns_before, session.clone()),
-        ControllerPhase::IdentityRead { .. } => {
+        Phase::IdentityRead { .. } => {
             return Ok(awaiting(operation, "predecessor-identity-still-live"));
         }
-        ControllerPhase::Opening { .. }
-        | ControllerPhase::CloudCreate { .. }
-        | ControllerPhase::Preparing { .. } => {
+        Phase::Opening { .. } | Phase::CloudCreate { .. } | Phase::Preparing { .. } => {
             unreachable!("live replay has a resolved opening");
         }
     };
@@ -4221,7 +4196,7 @@ fn resume_live_transfer(
 
 fn transfer_successor_end(
     operation: &mut Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: &Identity,
 ) -> Result<Option<&'static str>> {
     let terminal = match operation.observe_runner(opened)? {
@@ -4244,7 +4219,7 @@ fn transfer_successor_end(
 
 fn hold_transfer(
     operation: Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: Option<&Identity>,
     retired: Option<&str>,
     mut observation: Value,
@@ -4272,7 +4247,7 @@ impl TransferDecision {
 fn transfer_turn(
     operation: &mut Operation,
     turn: TurnConfirm,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: Option<&Identity>,
     successor: &Successor,
     pane: &Runner,
@@ -4318,7 +4293,7 @@ fn transfer_turn(
 
 fn transfer_foreground(
     operation: &mut Operation,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: &Identity,
     successor: &Successor,
 ) -> Result<TransferDecision> {
@@ -4437,7 +4412,7 @@ fn finish_transfer_abort(
     mut operation: Operation,
     run: &Run,
     overseer: &Overseer,
-    opened: &ControllerOpened,
+    opened: &OpenedPane,
     runner: Option<&Identity>,
     target: Option<&Target>,
     retired: Option<&str>,
@@ -4559,23 +4534,21 @@ fn finish_transfer_abort(
 
 /// The runner identity the intent's phase recorded, where it has one.
 fn recorded_runner_of(intent: &Intent) -> Option<Identity> {
-    intent.controller_phase().as_ref().and_then(recorded_runner)
+    intent.phase.as_ref().and_then(recorded_runner)
 }
 
 /// The runner identity a phase recorded, once one was read: the last read
 /// before publication, else the one the pane carries since it was adopted or
 /// first judged.
-fn recorded_runner(phase: &ControllerPhase) -> Option<Identity> {
+fn recorded_runner(phase: &Phase) -> Option<Identity> {
     match phase {
-        ControllerPhase::IdentityRead { pid, start, .. } => Some(Identity {
+        Phase::IdentityRead { pid, start, .. } => Some(Identity {
             pid: u32::try_from(*pid).ok()?,
             start: start.clone(),
         }),
-        ControllerPhase::WindowOpened { opened }
-        | ControllerPhase::Delivering { opened, .. }
-        | ControllerPhase::Delivered { opened, .. } => opened.identity.clone(),
-        ControllerPhase::Opening { .. }
-        | ControllerPhase::CloudCreate { .. }
-        | ControllerPhase::Preparing { .. } => None,
+        Phase::WindowOpened { opened }
+        | Phase::Delivering { opened, .. }
+        | Phase::Delivered { opened, .. } => opened.identity.clone(),
+        Phase::Opening { .. } | Phase::CloudCreate { .. } | Phase::Preparing { .. } => None,
     }
 }

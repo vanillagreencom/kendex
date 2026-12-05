@@ -24,8 +24,8 @@ use crate::accounts::wall::canon;
 use crate::error::{Error, Result};
 use crate::harness::Harness;
 use crate::intent::{
-    ControllerPhase, EffectOp, Held, Intent, MixedReach, Obligation, ObligationRecord, Phase,
-    Reconciled, Role, TmuxDestination, TmuxTransfer,
+    EffectOp, Held, Intent, MixedReach, Obligation, ObligationRecord, Phase, Reconciled, Role,
+    TmuxDestination, TmuxTransfer,
 };
 use crate::journal::{
     self, ClaimIntent, Effect, Env, IntentClaimed, ProgressRecorded, RecordOutcome, RecordProgress,
@@ -187,15 +187,7 @@ pub const MODEL_LAUNCH_KEYS: &[&str] = &[
 
 impl Recovery {
     pub fn launch_identity(&self) -> Value {
-        let mut identity: Map<String, Value> = MODEL_LAUNCH_KEYS
-            .iter()
-            .filter(|key| **key != HERDR_BINDING || !self.herdr.is_null())
-            .map(|key| ((*key).to_owned(), self.field(key).clone()))
-            .collect();
-        if !self.herdr.is_null() {
-            identity.insert("runtime".to_owned(), self.runtime.clone());
-        }
-        Value::Object(identity)
+        super::model::controller_launch(|key| self.field(key))
     }
 
     fn field(&self, key: &str) -> &Value {
@@ -204,6 +196,7 @@ impl Recovery {
             "server_start" => &self.server_start,
             "pane" => &self.pane,
             HERDR_BINDING => &self.herdr,
+            "runtime" => &self.runtime,
             "generation" => &self.generation,
             "launch_line" => &self.launch_line,
             "cwd" => &self.cwd,
@@ -411,8 +404,8 @@ fn successor_binding<'a>(intent: &Intent, r: &'a RecordOutcome) -> Result<Succes
         field,
     };
     let launch = r.launch.as_ref().ok_or_else(|| missing("launch"))?;
-    if let Some(Phase::Herdr { state }) = &intent.phase {
-        let ControllerPhase::IdentityRead { opened, pid, start } = state.as_ref() else {
+    if let Some(phase) = intent.phase.as_ref().filter(|phase| phase.is_herdr()) {
+        let Phase::IdentityRead { opened, pid, start } = phase else {
             return Err(missing("identity-read"));
         };
         let herdr = opened.host.herdr().ok_or_else(|| missing("herdr"))?;
@@ -441,13 +434,14 @@ fn successor_binding<'a>(intent: &Intent, r: &'a RecordOutcome) -> Result<Succes
         let Some(Phase::IdentityRead { opened, pid, start }) = &intent.phase else {
             return Err(missing("identity-read"));
         };
-        if opened.pane != pane
-            || opened.server != server
+        let opened_tmux = opened.tmux().ok_or_else(|| missing("tmux"))?;
+        if opened_tmux.pane != pane
+            || opened_tmux.server != server
             || server != destination.pid
-            || opened.server_start != destination.start
+            || opened_tmux.server_start != destination.start
             || r.server_start != Some(destination.start)
-            || std::path::Path::new(&opened.socket) != destination.socket
-            || r.server_socket.as_ref() != Some(&opened.socket)
+            || std::path::Path::new(&opened_tmux.socket) != destination.socket
+            || r.server_socket.as_ref() != Some(&opened_tmux.socket)
             || launch.pid != Some(*pid)
             || launch.start.as_deref() != Some(start)
             || r.session_id != opened.session_id
@@ -635,21 +629,36 @@ fn pending_harness(pending: &Pending) -> Result<()> {
 pub struct TransferReach {
     socket: Option<PathBuf>,
     core: Option<crate::host::HerdrCore>,
+    source: Option<crate::host::HerdrRetirement>,
 }
 
 impl TransferReach {
-    pub fn resolve(host: LaunchHost, socket: Option<PathBuf>, current: &Overseer) -> Result<Self> {
+    pub fn resolve(
+        host: LaunchHost,
+        socket: Option<PathBuf>,
+        current: &Overseer,
+        settings: &crate::settings::EngineSettings,
+    ) -> Result<Self> {
+        let predecessor = current.herdr()?;
         let core = match host {
             LaunchHost::Tmux if socket.is_none() => {
                 return Err(Error::refused("tmux-server-unnamed", &[]));
             }
             LaunchHost::Tmux => None,
-            LaunchHost::Herdr => Some(match current.herdr()? {
+            LaunchHost::Herdr => Some(match &predecessor {
                 Some(binding) => binding.terminal.core.checked_guarded()?,
                 None => crate::host::HerdrCore::local_guarded()?,
             }),
         };
-        Ok(Self { socket, core })
+        let source = predecessor
+            .as_ref()
+            .map(|binding| crate::effects::herdr_transfer_retirement(binding, settings))
+            .transpose()?;
+        Ok(Self {
+            socket,
+            core,
+            source,
+        })
     }
 }
 
@@ -683,7 +692,13 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
             Err(Error::refused("hc-destination-unadmitted", &[]))
         })?;
         let (ready, socket) = prepare(current)?;
-        Ok((ready, TransferReach { socket, core: None }))
+        Ok((
+            ready,
+            TransferReach {
+                socket,
+                ..TransferReach::default()
+            },
+        ))
     })
 }
 
@@ -719,6 +734,16 @@ pub fn request_transfer_routed<'a, E: From<Error>>(
     pending_harness(&r.successor)?;
     refuse_off(path, &current)?;
     check_cause(r, &current)?;
+    if predecessor.is_some() {
+        match reach.source {
+            None => return Err(Error::refused("hc-source-unadmitted", &[]).into()),
+            Some(crate::host::HerdrRetirement::Standing) => {}
+            Some(_) if r.cause == TransferCause::Live => {
+                return Err(Error::refused("predecessor-not-live", &[]).into());
+            }
+            Some(_) => {}
+        }
+    }
     // A model recovery's binding, judged in the same transition that
     // installs the pending, so a recovery whose authorization no longer
     // holds writes nothing.
@@ -777,7 +802,10 @@ pub fn request_transfer_routed<'a, E: From<Error>>(
     };
     let mixed = match (predecessor, reach.core) {
         (None, Some(destination)) => {
-            let (predecessor, pane, worker) = crate::effects::dedicated_tmux_predecessor(&current)?;
+            let (predecessor, pane, worker) = crate::effects::dedicated_tmux_predecessor(
+                &current,
+                r.cause == TransferCause::Dead,
+            )?;
             Some(MixedReach::TmuxToHerdr {
                 predecessor,
                 pane,
@@ -1072,6 +1100,9 @@ fn record_transfer_outcome(
         Outcome::Confirmed => {
             let binding = successor_binding(intent, r)?;
             let generation = overseer(path, doc)?.generation.unwrap_or(0);
+            if let Some(MixedReach::TmuxToHerdr { predecessor, .. }) = intent.mixed_reach() {
+                crate::effects::remember_lane_socket(doc, &predecessor.socket);
+            }
             let record = record::object_mut(path, doc, MEMBER)?;
             let Some(Value::Object(pending)) = record.get("pending").cloned() else {
                 return Err(Error::PendingMissing {
@@ -1193,6 +1224,11 @@ fn record_transfer_outcome(
             for key in PREDECESSOR_SESSION_KEYS {
                 record::delete(record, key);
             }
+            if record.get("runtime") == Some(&json!("herdr"))
+                && let Some(rows) = r.members.get("session_rows").and_then(Value::as_str)
+            {
+                record::set(record, "session_rows", rows);
+            }
             // The successor's own native session, where the confirmation
             // bound it: written as the heal appends it, so the turn-end hook
             // finds the binding rather than filling it later.
@@ -1250,7 +1286,7 @@ fn record_transfer_outcome(
                 let record = record::object_mut(path, doc, MEMBER)?;
                 if let Some(Value::Object(pending)) = record.get_mut("pending") {
                     let mut runner_obj = serde_json::Map::new();
-                    if let Some(Phase::Herdr { state }) = &intent.phase {
+                    if let Some(state) = intent.phase.as_ref().filter(|phase| phase.is_herdr()) {
                         if let Some(herdr) = state.opened().and_then(|opened| opened.host.herdr()) {
                             runner_obj.insert("herdr".to_owned(), json!(herdr));
                         }
@@ -1329,7 +1365,7 @@ pub fn outcome_arm(
                 .retain(|held| !strip(&held.obligation));
             record::set(row, "obligations", value(path, obligations)?);
         }
-        if matches!(intent.phase, Some(Phase::Herdr { .. })) {
+        if intent.phase.as_ref().is_some_and(Phase::is_herdr) {
             intent.phase = None;
             record::delete(row, "phase");
         }
@@ -2126,21 +2162,25 @@ mod tests {
         );
         // A phase recorded: the prior owner opened something.
         let opened = crate::intent::OpenedPane {
-            pane: "%12".into(),
-            server: 41020,
-            server_start: 1_769_590_000,
-            server_process_start: None,
-            socket: "/tmp/tmux-1000/default".into(),
-            idle_shell: None,
-            since_ms: 1,
-            session_rows_at_launch: None,
-            brief: None,
-            session_id: None,
-            baseline: Vec::new(),
+            host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpened {
+                pane: "%12".into(),
+                server: 41020,
+                server_start: 1_769_590_000,
+                server_process_start: None,
+                socket: "/tmp/tmux-1000/default".into(),
+                idle_shell: None,
+            }),
+            meta: crate::intent::OpeningMeta {
+                since_ms: 1,
+                session_rows_at_launch: None,
+                brief: None,
+                session_id: None,
+                baseline: Vec::new(),
+                home: None,
+                home_implicit: false,
+                hosted_mail_root: None,
+            },
             identity: None,
-            home: None,
-            home_implicit: false,
-            hosted_mail_root: None,
         };
         run(
             &path,

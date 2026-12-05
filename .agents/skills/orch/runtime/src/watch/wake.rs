@@ -177,6 +177,22 @@ pub(super) fn resume_cause<'r>(row: &'r str, session: &str) -> Option<&'r str> {
     key.strip_prefix(session)?.starts_with('|').then_some(cause)
 }
 
+pub(super) fn herdr_resume_key(
+    binding: &agent_runtime::host::HerdrController,
+    generation: u64,
+) -> String {
+    format!("{} {generation}", binding.terminal.local_name())
+}
+
+pub(super) fn controller_resume_recorded(fleet: &Path, row: &str) -> bool {
+    load_record(&record_path(fleet)).is_ok_and(|record| {
+        record.get(OVERSEER_TARGET).is_some_and(|mark| {
+            mark.resume.as_deref() == Some(row)
+                && matches!(mark.outcome, Some(WakeOutcome::Delivered { .. }))
+        })
+    })
+}
+
 /// Whether a turn that ended on `cause` can spend a continuation: a
 /// provider stop as agent-runtime names it, from a row word or a
 /// pane-classified API error, or a reading lane's output limit.
@@ -1058,12 +1074,18 @@ impl Wake {
     /// The fleet watch's socket the targets' panes are on: the overseer
     /// record's, else the fleet's reach.
     fn socket(&self, fleet: &FleetState) -> Result<PathBuf> {
-        Ok(match fleet.overseer.as_ref().and_then(overseer_socket) {
-            Some(socket) => socket,
-            None => crate::effects::fleet_reach(&self.settings)?
-                .socket()?
-                .to_path_buf(),
-        })
+        Ok(
+            match fleet
+                .lane_socket
+                .clone()
+                .or_else(|| fleet.overseer.as_ref().and_then(overseer_socket))
+            {
+                Some(socket) => socket,
+                None => crate::effects::fleet_reach(&self.settings)?
+                    .socket()?
+                    .to_path_buf(),
+            },
+        )
     }
 
     fn controller_target(&self, fleet: &FleetState) -> Result<Option<Target>> {
@@ -1077,7 +1099,11 @@ impl Wake {
             return Ok(None);
         };
         let herdr = overseer.herdr()?;
-        let socket = herdr.is_none().then(|| self.socket(fleet)).transpose()?;
+        let socket = if herdr.is_none() {
+            Some(overseer_socket(overseer).map_or_else(|| self.socket(fleet), Ok)?)
+        } else {
+            None
+        };
         Ok(overseer_target(overseer, herdr, socket))
     }
 
@@ -1118,7 +1144,9 @@ impl Wake {
         let Some(fleet) = load_fleet(&self.fleet)? else {
             return Ok(produced);
         };
-        let needs_lane_socket = !pending.is_empty()
+        let needs_lane_socket = pending
+            .iter()
+            .any(|(_, _, resume)| resume.lane != OVERSEER_TARGET)
             || unread
                 .iter()
                 .chain(&resumes)
@@ -1242,17 +1270,19 @@ impl Wake {
                 let Some(target) = self.controller_target(&fleet)? else {
                     continue;
                 };
-                // The current wall producer names a tmux pane on its server.
-                let WakeTarget::Tmux { pane, server, .. } = &target.key else {
-                    continue;
+                let session = match &target.key {
+                    WakeTarget::Tmux { pane, server, .. } => format!("{server} {pane}"),
+                    WakeTarget::Herdr { herdr } if resume.wall => {
+                        herdr_resume_key(&herdr.binding, herdr.generation)
+                    }
+                    WakeTarget::Herdr { .. } => continue,
                 };
-                let session = format!("{server} {pane}");
                 if resume_cause(&row, &session).is_none() {
                     continue;
                 }
                 if let Some(mark) = record
                     .get(&name)
-                    .filter(|m| m.resume.as_deref() == Some(row.as_str()))
+                    .filter(|m| m.resume.as_deref() == Some(row.as_str()) && m.target == target.key)
                     .cloned()
                 {
                     self.repeat(

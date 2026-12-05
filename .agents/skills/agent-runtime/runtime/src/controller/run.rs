@@ -159,6 +159,7 @@ pub fn request(run: &Run, request: &Request) -> Result<Answered> {
                 run.settings.engine.launch_host.get()?,
                 run.engine.reach.socket.clone(),
                 current,
+                run.engine.settings,
             )
         },
     )?;

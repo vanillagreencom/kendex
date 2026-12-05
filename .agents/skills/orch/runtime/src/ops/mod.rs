@@ -908,7 +908,8 @@ pub fn fleet_transition(
                     } else {
                         socket
                     };
-                let reach = controller::TransferReach::resolve(host, socket, current)?;
+                let reach =
+                    controller::TransferReach::resolve(host, socket, current, &settings.engine)?;
                 Ok((std::borrow::Cow::Owned(*launch), reach))
             })?,
         ))),
@@ -1067,6 +1068,11 @@ pub fn outcome_arm(
                 IntentTarget::Current { index } => {
                     if intent.op == EffectOp::LaunchSession {
                         lane::record_launch_outcome(path, doc, intent, r, at, index, recorded)?;
+                        if r.outcome == agent_runtime::protocol::Outcome::Confirmed
+                            && let Some(socket) = &r.server_socket
+                        {
+                            agent_runtime::effects::remember_lane_socket(doc, Path::new(socket));
+                        }
                     } else {
                         lane::record_close_outcome(path, doc, intent, r, at, index, recorded)?;
                     }

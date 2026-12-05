@@ -45,7 +45,6 @@ disallowed-methods = [
     { path = "agent_runtime::host::HerdrTerminal::send", reason = "agent-runtime delivers input only after checking the terminal and exact process" },
     { path = "agent_runtime::host::HerdrTerminal::press", reason = "agent-runtime delivers keys only after checking the terminal and exact process" },
     { path = "agent_runtime::host::HerdrTerminal::stop", reason = "agent-runtime retires only the recorded terminal's original process" },
-    { path = "agent_runtime::host::HerdrController::controller_screen", reason = "the watch reads the recorded controller on its own core" },
     { path = "agent_runtime::host::HerdrController::live", reason = "agent-runtime owns controller observation on the recorded core" },
     # processes
     { path = "agent_runtime::confine::worker_close_on_exec", reason = "only agent-runtime process lead marks the worker's descriptors before exec" },

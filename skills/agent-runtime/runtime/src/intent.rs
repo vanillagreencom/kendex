@@ -216,156 +216,6 @@ impl EffectOp {
     }
 }
 
-/// What an effect recorded around opening its window:
-/// the server a window is about to open on and the floor its native session
-/// is read above, every field of [`OpenedPane`] but the pane, and then the
-/// pane id the creating `new-window` call printed, written before anything
-/// is typed into it. A reconcile at this phase reads the pane's own receipt
-/// first, else judges the recorded pane; a window neither receipted nor
-/// recorded is never adopted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Opening {
-    pub server: u64,
-    pub server_start: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_process_start: Option<String>,
-    pub socket: String,
-    pub since_ms: u64,
-    /// The last line position in the local Claude lane's rows at launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_rows_at_launch: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brief: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub baseline: Vec<String>,
-    /// The pane the effect's own `new-window` created, recorded before the
-    /// launch line is typed into it; `None` until then.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pane: Option<String>,
-    /// `pane` is the session's idle shell, which an earlier runtime typed its
-    /// launch line into instead of opening a window: it becomes the effect's
-    /// only once its receipt names it, so no close of the effect's reaches
-    /// it before the line ran there. Nothing writes it now; an intent such a
-    /// runtime left at `opening` still reads it, so its reconcile never
-    /// closes the shell. Remove it once no fleet can hold such an intent
-    /// open: the first reconcile past the launch bound settles one.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub adopted: bool,
-    /// The session's idle shell, its one pane before the controller's window
-    /// opened beside it, read then since it stands alone only until then:
-    /// the publication closes its window, so the session holds the
-    /// controller's alone. `None` for a lane, a session holding anything
-    /// more, or a record naming a pane on that server, whose window the
-    /// retirement closes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_shell: Option<String>,
-    /// Whether the launcher has been asked for the window: written before
-    /// `new-window` runs, so a phase with no pane and
-    /// `asked` names a window possibly opened, and one without it nothing.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub asked: bool,
-    /// The home the runner's native sessions are read under, as its launch
-    /// prepared it: every reconcile reads the runner there, never a home
-    /// resolved again in its own process.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home: Option<String>,
-    /// The launch named no home: an accountless Claude launch on its
-    /// implicit default config dir, which a resume repeats.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub home_implicit: bool,
-    /// The provider's worktree from the launch reply, when the client opens
-    /// a local window for a hosted lane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hosted_mail_root: Option<String>,
-}
-
-impl Opening {
-    /// The [`OpenedPane`] this opening becomes once its window is found: the
-    /// recorded server and floor with the pane, and the
-    /// identity the pane's receipt proved where a reconcile adopted it.
-    pub fn into_opened(&self, pane: String, identity: Option<Identity>) -> OpenedPane {
-        OpenedPane {
-            pane,
-            server: self.server,
-            server_start: self.server_start,
-            server_process_start: self.server_process_start.clone(),
-            socket: self.socket.clone(),
-            since_ms: self.since_ms,
-            session_rows_at_launch: self.session_rows_at_launch,
-            brief: self.brief.clone(),
-            session_id: self.session_id.clone(),
-            baseline: self.baseline.clone(),
-            identity,
-            home: self.home.clone(),
-            home_implicit: self.home_implicit,
-            idle_shell: self.idle_shell.clone(),
-            hosted_mail_root: self.hosted_mail_root.clone(),
-        }
-    }
-}
-
-/// The pane an effect opened and the floor its native session is read
-/// above: the data every phase after `window-opened` carries. The server is
-/// named by its socket, pid and start, so a reconcile observes the pane on
-/// the recorded server whatever socket its own `$TMUX` names. Another
-/// server answering on that socket, or no server with the recorded server
-/// process gone, proves the pane gone; only an unanswering socket whose
-/// server process still runs is unobservable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpenedPane {
-    pub pane: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hosted_mail_root: Option<String>,
-    pub server: u64,
-    pub server_start: u64,
-    /// The server process's start as the one identity reader records it,
-    /// read when the window opened, so a socket that stops answering can be
-    /// told from a server that is gone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_process_start: Option<String>,
-    pub socket: String,
-    /// Milliseconds since the epoch just before the window opened: the
-    /// floor a native session must be created above to be this launch's.
-    pub since_ms: u64,
-    /// The lane rows boundary carried forward from [`Opening`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_rows_at_launch: Option<usize>,
-    /// The handoff a succession holds for the runner, delivered after
-    /// retirement; a launch spells its brief into the command and holds
-    /// none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brief: Option<String>,
-    /// The session id the launch fixed on the command line, for a harness
-    /// that takes one: the runner's own native file is then known by name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// The lead sessions for the runner's cwd that stood before the window
-    /// opened, for a harness whose launch fixes no id: the runner's own
-    /// file is the one lead that appears and is absent here.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub baseline: Vec<String>,
-    /// The harness identity this attempt runs under, once read: the
-    /// receipt's pid confirmed live at adoption, or the identity the judge
-    /// read in the pane. It is the one identity every later
-    /// read, publication and retirement of the attempt uses; none selects
-    /// another process in its place.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity: Option<Identity>,
-    /// The home the runner's native sessions are read under, as its launch
-    /// prepared it ([`Opening::home`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home: Option<String>,
-    /// The launch named no home ([`Opening::home_implicit`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub home_implicit: bool,
-    /// The session's idle shell the publication closes
-    /// ([`Opening::idle_shell`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_shell: Option<String>,
-}
-
 /// The runner's own native session file, bound once, before the brief is
 /// pasted or, for a harness that writes it only at its first turn, after:
 /// the effect and every reconcile count that file alone, never a neighbour
@@ -376,19 +226,10 @@ pub struct BoundSession {
     pub file: String,
 }
 
-/// What an effect recorded around opening its window:
-/// the server a window is about to open on and the floor its native session
-/// is read above, every field of [`ControllerOpened`] but the pane, and then the
-/// pane id the creating `new-window` call printed, written before anything
-/// is typed into it. A reconcile at this phase reads the pane's own receipt
-/// first, else judges the recorded pane; a window neither receipted nor
-/// recorded is never adopted.
+/// Launch facts the opening and every subsequent progress state carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ControllerOpening {
-    #[serde(flatten)]
-    pub host: TerminalHost<TmuxOpening, HerdrOpening>,
+pub struct OpeningMeta {
     pub since_ms: u64,
-    /// The last line position in the local Claude lane's rows at launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_rows_at_launch: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,19 +238,21 @@ pub struct ControllerOpening {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub baseline: Vec<String>,
-    /// The home the runner's native sessions are read under, as its launch
-    /// prepared it: every reconcile reads the runner there, never a home
-    /// resolved again in its own process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
-    /// The launch named no home: an accountless Claude launch on its
-    /// implicit default config dir, which a resume repeats.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub home_implicit: bool,
-    /// The provider's worktree from the launch reply, when the client opens
-    /// a local window for a hosted lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_mail_root: Option<String>,
+}
+
+/// The named host, before it has proved that the attempt owns a terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opening {
+    #[serde(flatten)]
+    pub host: TerminalHost<TmuxOpening, HerdrOpening>,
+    #[serde(flatten)]
+    pub meta: OpeningMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,79 +306,44 @@ pub struct HerdrAttempt {
     pub acknowledged: Option<crate::host::HerdrAddress>,
 }
 
-impl ControllerOpening {
-    /// The recorded tmux server and launch metadata, available on tmux openings.
+impl Opening {
     pub fn tmux(&self) -> Option<&TmuxOpening> {
         self.host.tmux()
+    }
+
+    pub fn into_opened(
+        &self,
+        pane: String,
+        identity: Option<Identity>,
+    ) -> crate::Result<OpenedPane> {
+        let tmux = self
+            .tmux()
+            .ok_or_else(|| crate::Error::refused("controller-phase-on-item", &[]))?;
+        Ok(self.opened(tmux.opened(pane), identity))
     }
 
     pub fn opened(
         &self,
         host: TerminalHost<TmuxOpened, HerdrOpened>,
         identity: Option<Identity>,
-    ) -> ControllerOpened {
-        ControllerOpened {
+    ) -> OpenedPane {
+        OpenedPane {
             host,
-            since_ms: self.since_ms,
-            session_rows_at_launch: self.session_rows_at_launch,
-            brief: self.brief.clone(),
-            session_id: self.session_id.clone(),
-            baseline: self.baseline.clone(),
+            meta: self.meta.clone(),
             identity,
-            home: self.home.clone(),
-            home_implicit: self.home_implicit,
-            hosted_mail_root: self.hosted_mail_root.clone(),
         }
     }
 }
 
-/// The pane an effect opened and the floor its native session is read
-/// above: the data every phase after `window-opened` carries. The server is
-/// named by its socket, pid and start, so a reconcile observes the pane on
-/// the recorded server whatever socket its own `$TMUX` names. Another
-/// server answering on that socket, or no server with the recorded server
-/// process gone, proves the pane gone; only an unanswering socket whose
-/// server process still runs is unobservable.
+/// The exact terminal an attempt owns, and the process it proved there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ControllerOpened {
+pub struct OpenedPane {
     #[serde(flatten)]
     pub host: TerminalHost<TmuxOpened, HerdrOpened>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hosted_mail_root: Option<String>,
-    /// Milliseconds since the epoch just before the window opened: the
-    /// floor a native session must be created above to be this launch's.
-    pub since_ms: u64,
-    /// The lane rows boundary carried forward from [`ControllerOpening`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_rows_at_launch: Option<usize>,
-    /// The handoff a succession holds for the runner, delivered after
-    /// retirement; a launch spells its brief into the command and holds
-    /// none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brief: Option<String>,
-    /// The session id the launch fixed on the command line, for a harness
-    /// that takes one: the runner's own native file is then known by name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// The lead sessions for the runner's cwd that stood before the window
-    /// opened, for a harness whose launch fixes no id: the runner's own
-    /// file is the one lead that appears and is absent here.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub baseline: Vec<String>,
-    /// The harness identity this attempt runs under, once read: the
-    /// receipt's pid confirmed live at adoption, or the identity the judge
-    /// read in the pane. It is the one identity every later
-    /// read, publication and retirement of the attempt uses; none selects
-    /// another process in its place.
+    #[serde(flatten)]
+    pub meta: OpeningMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
-    /// The home the runner's native sessions are read under, as its launch
-    /// prepared it ([`ControllerOpening::home`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home: Option<String>,
-    /// The launch named no home ([`ControllerOpening::home_implicit`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub home_implicit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -576,90 +384,166 @@ pub struct HerdrOpened {
     pub original: Identity,
 }
 
-impl ControllerOpened {
+impl OpenedPane {
     pub fn tmux(&self) -> Option<&TmuxOpened> {
         self.host.tmux()
     }
 }
 
-/// How far an effect got, written into its intent before each wait so a
-/// `reconcile` completes the effect from the recorded step.
-/// A launch reaches `window-opened` and then its outcome; a succession
-/// passes `delivered` (the brief pasted while the predecessor still runs,
-/// with the runner's own session file and its user-turn count before the
-/// paste), retires the predecessor, which a reconcile reads from the
-/// predecessor itself, and reaches `identity-read` (the runner's own
-/// process identity, the last read before publication).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "kebab-case")]
-pub enum Phase {
-    /// Written before any window opens and again with the
-    /// pane once one is created. A reconcile here adopts the
-    /// pane the intent's receipt names, fails the recorded pane that never
-    /// registered, or fails `nothing-opened` with neither.
-    Opening {
-        #[serde(flatten)]
-        opening: Opening,
-    },
-    WindowOpened {
-        #[serde(flatten)]
-        opened: OpenedPane,
-    },
-    /// Written before the brief is typed: a reconcile
-    /// that finds it reads the brief as possibly delivered and waits for the
-    /// turn, never pasting again.
-    Delivering {
-        #[serde(flatten)]
-        opened: OpenedPane,
-        /// The user turns the bound file held before the paste.
-        turns_before: u64,
-        /// `None` where the brief is typed before any session is bound
-        /// ([`Harness::session_written_at_first_turn`]): a reconcile binds
-        /// the session that appeared since the window opened and confirms
-        /// the brief as its first turn.
-        ///
-        /// [`Harness::session_written_at_first_turn`]: crate::harness::Harness::session_written_at_first_turn
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<BoundSession>,
-        /// The lines the brief holds, as typed.
-        lines: u64,
-    },
-    Delivered {
-        #[serde(flatten)]
-        opened: OpenedPane,
-        /// The user turns the bound file held before the paste.
-        turns_before: u64,
-        session: BoundSession,
-    },
-    IdentityRead {
-        #[serde(flatten)]
-        opened: OpenedPane,
-        pid: u64,
-        start: String,
-    },
-    /// Written before a cloud session's create is asked: a create whose
-    /// answer is lost, the asking process ended included, may have made a
-    /// session nothing here can name, so a reconcile holds the launch
-    /// rather than reading nothing opened. `answer_by` is when the create's
-    /// bound ends: a session it makes may appear until then.
-    CloudCreate {
-        worktree: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        answer_by: Option<String>,
-    },
-    /// Written before a launch asks a preparation whose answer can be lost:
-    /// a hosted provider's `start` and `create` (`step` `host-start` or
-    /// `host-create`, `at` the host; the `wait` after a create included), a
-    /// cloud lane's worktree `create` and branch `push` (`worktree-create`
-    /// at the claim root, `worktree-push` at the worktree). Its effect may
-    /// stand though nothing answered, so a reconcile holds every step until
-    /// a close settles it.
-    Preparing { step: String, at: String },
-    /// Guarded controller progress. Existing lane and tmux records keep their flat phases.
-    Herdr {
-        #[serde(deserialize_with = "herdr_phase")]
-        state: Box<ControllerPhase>,
-    },
+// Access to the shared launch facts is independent of the terminal payload.
+macro_rules! opening_metadata {
+    ($($type:ty),+) => {$ (
+        impl std::ops::Deref for $type {
+            type Target = OpeningMeta;
+            fn deref(&self) -> &Self::Target { &self.meta }
+        }
+
+        impl std::ops::DerefMut for $type {
+            fn deref_mut(&mut self) -> &mut Self::Target { &mut self.meta }
+        }
+    )+};
+}
+opening_metadata!(Opening, OpenedPane);
+
+/// Progress has one definition. The wire enum differs only in serde's
+/// framing, which keeps the old flat tmux phases and fences Herdr on rollback.
+macro_rules! progress {
+    ($(#[$attr:meta])* $name:ident) => {
+        $(#[$attr])*
+        pub enum $name {
+            /// Written before any window opens and again with the
+            /// pane once one is created. A reconcile here adopts the
+            /// pane the intent's receipt names, fails the recorded pane that never
+            /// registered, or fails `nothing-opened` with neither.
+            Opening {
+                #[serde(flatten)]
+                opening: Opening,
+            },
+            WindowOpened {
+                #[serde(flatten)]
+                opened: OpenedPane,
+            },
+            /// Written before the brief is typed: a reconcile
+            /// that finds it reads the brief as possibly delivered and waits for the
+            /// turn, never pasting again.
+            Delivering {
+                #[serde(flatten)]
+                opened: OpenedPane,
+                /// The user turns the bound file held before the paste.
+                turns_before: u64,
+                /// `None` where the brief is typed before any session is bound
+                /// ([`Harness::session_written_at_first_turn`]): a reconcile binds
+                /// the session that appeared since the window opened and confirms
+                /// the brief as its first turn.
+                ///
+                /// [`Harness::session_written_at_first_turn`]: crate::harness::Harness::session_written_at_first_turn
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                session: Option<BoundSession>,
+                /// The lines the brief holds, as typed.
+                lines: u64,
+            },
+            Delivered {
+                #[serde(flatten)]
+                opened: OpenedPane,
+                /// The user turns the bound file held before the paste.
+                turns_before: u64,
+                session: BoundSession,
+            },
+            IdentityRead {
+                #[serde(flatten)]
+                opened: OpenedPane,
+                pid: u64,
+                start: String,
+            },
+            /// Written before a cloud session's create is asked: a create whose
+            /// answer is lost, the asking process ended included, may have made a
+            /// session nothing here can name, so a reconcile holds the launch
+            /// rather than reading nothing opened. `answer_by` is when the create's
+            /// bound ends: a session it makes may appear until then.
+            CloudCreate {
+                worktree: String,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                answer_by: Option<String>,
+            },
+            /// Written before a launch asks a preparation whose answer can be lost:
+            /// a hosted provider's `start` and `create` (`step` `host-start` or
+            /// `host-create`, `at` the host; the `wait` after a create included), a
+            /// cloud lane's worktree `create` and branch `push` (`worktree-create`
+            /// at the claim root, `worktree-push` at the worktree). Its effect may
+            /// stand though nothing answered, so a reconcile holds every step until
+            /// a close settles it.
+            Preparing { step: String, at: String },
+        }
+    };
+}
+
+progress!(
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(try_from = "ProgressWire")]
+    Phase
+);
+
+progress!(
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "Phase", tag = "phase", rename_all = "kebab-case")]
+    FlatProgress
+);
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum HostPhaseTag {
+    Herdr,
+}
+
+#[derive(Serialize)]
+struct TaggedProgressRef<'a> {
+    phase: HostPhaseTag,
+    #[serde(with = "FlatProgress")]
+    state: &'a Phase,
+}
+
+#[derive(Deserialize)]
+struct TaggedProgress {
+    #[serde(rename = "phase")]
+    _phase: HostPhaseTag,
+    #[serde(with = "FlatProgress")]
+    state: Phase,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProgressWire {
+    Tagged(TaggedProgress),
+    Flat(#[serde(with = "FlatProgress")] Phase),
+}
+
+impl Serialize for Phase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.is_herdr() {
+            TaggedProgressRef {
+                phase: HostPhaseTag::Herdr,
+                state: self,
+            }
+            .serialize(serializer)
+        } else {
+            FlatProgress::serialize(self, serializer)
+        }
+    }
+}
+
+impl TryFrom<ProgressWire> for Phase {
+    type Error = &'static str;
+
+    fn try_from(wire: ProgressWire) -> Result<Self, Self::Error> {
+        let (phase, tagged) = match wire {
+            ProgressWire::Tagged(TaggedProgress { state, .. }) => (state, true),
+            ProgressWire::Flat(state) => (state, false),
+        };
+        if phase.is_herdr() != tagged {
+            return Err("the Herdr phase tag and terminal must agree");
+        }
+        Ok(phase)
+    }
 }
 
 pub(crate) enum ControllerPhaseHost {
@@ -668,121 +552,7 @@ pub(crate) enum ControllerPhaseHost {
 }
 
 impl Phase {
-    pub(crate) fn controller_host(&self) -> Option<ControllerPhaseHost> {
-        match self {
-            Self::Herdr { .. } => Some(ControllerPhaseHost::Herdr),
-            Self::Opening { opening } => Some(ControllerPhaseHost::Tmux((&opening.socket).into())),
-            phase => phase
-                .opened()
-                .map(|opened| ControllerPhaseHost::Tmux((&opened.socket).into())),
-        }
-    }
-
-    /// The pane a phase names, or `None` at `opening`, before a window
-    /// exists.
-    pub fn opened(&self) -> Option<&OpenedPane> {
-        match self {
-            Phase::WindowOpened { opened }
-            | Phase::Delivering { opened, .. }
-            | Phase::Delivered { opened, .. }
-            | Phase::IdentityRead { opened, .. } => Some(opened),
-            Phase::Opening { .. }
-            | Phase::CloudCreate { .. }
-            | Phase::Preparing { .. }
-            | Phase::Herdr { .. } => None,
-        }
-    }
-}
-
-/// How far an effect got, written into its intent before each wait so a
-/// `reconcile` completes the effect from the recorded step.
-/// A launch reaches `window-opened` and then its outcome; a succession
-/// passes `delivered` (the brief pasted while the predecessor still runs,
-/// with the runner's own session file and its user-turn count before the
-/// paste), retires the predecessor, which a reconcile reads from the
-/// predecessor itself, and reaches `identity-read` (the runner's own
-/// process identity, the last read before publication).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "kebab-case")]
-pub enum ControllerPhase {
-    /// Written before any window opens and again with the
-    /// pane once one is created. A reconcile here adopts the
-    /// pane the intent's receipt names, fails the recorded pane that never
-    /// registered, or fails `nothing-opened` with neither.
-    Opening {
-        #[serde(flatten)]
-        opening: ControllerOpening,
-    },
-    WindowOpened {
-        #[serde(flatten)]
-        opened: ControllerOpened,
-    },
-    /// Written before the brief is typed: a reconcile
-    /// that finds it reads the brief as possibly delivered and waits for the
-    /// turn, never pasting again.
-    Delivering {
-        #[serde(flatten)]
-        opened: ControllerOpened,
-        /// The user turns the bound file held before the paste.
-        turns_before: u64,
-        /// `None` where the brief is typed before any session is bound
-        /// ([`Harness::session_written_at_first_turn`]): a reconcile binds
-        /// the session that appeared since the window opened and confirms
-        /// the brief as its first turn.
-        ///
-        /// [`Harness::session_written_at_first_turn`]: crate::harness::Harness::session_written_at_first_turn
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<BoundSession>,
-        /// The lines the brief holds, as typed.
-        lines: u64,
-    },
-    Delivered {
-        #[serde(flatten)]
-        opened: ControllerOpened,
-        /// The user turns the bound file held before the paste.
-        turns_before: u64,
-        session: BoundSession,
-    },
-    IdentityRead {
-        #[serde(flatten)]
-        opened: ControllerOpened,
-        pid: u64,
-        start: String,
-    },
-    /// Written before a cloud session's create is asked: a create whose
-    /// answer is lost, the asking process ended included, may have made a
-    /// session nothing here can name, so a reconcile holds the launch
-    /// rather than reading nothing opened. `answer_by` is when the create's
-    /// bound ends: a session it makes may appear until then.
-    CloudCreate {
-        worktree: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        answer_by: Option<String>,
-    },
-    /// Written before a launch asks a preparation whose answer can be lost:
-    /// a hosted provider's `start` and `create` (`step` `host-start` or
-    /// `host-create`, `at` the host; the `wait` after a create included), a
-    /// cloud lane's worktree `create` and branch `push` (`worktree-create`
-    /// at the claim root, `worktree-push` at the worktree). Its effect may
-    /// stand though nothing answered, so a reconcile holds every step until
-    /// a close settles it.
-    Preparing { step: String, at: String },
-}
-
-fn herdr_phase<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Box<ControllerPhase>, D::Error> {
-    let phase = Box::<ControllerPhase>::deserialize(deserializer)?;
-    if !phase.is_herdr() {
-        return Err(serde::de::Error::custom(
-            "the Herdr phase requires a Herdr terminal",
-        ));
-    }
-    Ok(phase)
-}
-
-impl ControllerPhase {
-    fn is_herdr(&self) -> bool {
+    pub fn is_herdr(&self) -> bool {
         match self {
             Self::Opening { opening } => opening.host.herdr().is_some(),
             phase => phase
@@ -791,17 +561,28 @@ impl ControllerPhase {
         }
     }
 
-    /// The pane a phase names, or `None` at `opening`, before a window
-    /// exists.
-    pub fn opened(&self) -> Option<&ControllerOpened> {
+    pub(crate) fn controller_host(&self) -> Option<ControllerPhaseHost> {
+        if self.is_herdr() {
+            return Some(ControllerPhaseHost::Herdr);
+        }
         match self {
-            ControllerPhase::WindowOpened { opened }
-            | ControllerPhase::Delivering { opened, .. }
-            | ControllerPhase::Delivered { opened, .. }
-            | ControllerPhase::IdentityRead { opened, .. } => Some(opened),
-            ControllerPhase::Opening { .. }
-            | ControllerPhase::CloudCreate { .. }
-            | ControllerPhase::Preparing { .. } => None,
+            Self::Opening { opening } => opening
+                .tmux()
+                .map(|tmux| ControllerPhaseHost::Tmux((&tmux.socket).into())),
+            phase => phase
+                .opened()
+                .and_then(OpenedPane::tmux)
+                .map(|tmux| ControllerPhaseHost::Tmux((&tmux.socket).into())),
+        }
+    }
+
+    pub fn opened(&self) -> Option<&OpenedPane> {
+        match self {
+            Self::WindowOpened { opened }
+            | Self::Delivering { opened, .. }
+            | Self::Delivered { opened, .. }
+            | Self::IdentityRead { opened, .. } => Some(opened),
+            Self::Opening { .. } | Self::CloudCreate { .. } | Self::Preparing { .. } => None,
         }
     }
 
@@ -814,204 +595,6 @@ impl ControllerPhase {
             } => Some(&session.session_id),
             _ => self.opened()?.session_id.as_deref(),
         }
-    }
-}
-
-impl From<Phase> for ControllerPhase {
-    fn from(phase: Phase) -> Self {
-        match phase {
-            Phase::Opening { opening } => Self::Opening {
-                opening: opening.into(),
-            },
-            Phase::WindowOpened { opened } => Self::WindowOpened {
-                opened: opened.into(),
-            },
-            Phase::Delivering {
-                opened,
-                turns_before,
-                session,
-                lines,
-            } => Self::Delivering {
-                opened: opened.into(),
-                turns_before,
-                session,
-                lines,
-            },
-            Phase::Delivered {
-                opened,
-                turns_before,
-                session,
-            } => Self::Delivered {
-                opened: opened.into(),
-                turns_before,
-                session,
-            },
-            Phase::IdentityRead { opened, pid, start } => Self::IdentityRead {
-                opened: opened.into(),
-                pid,
-                start,
-            },
-            Phase::CloudCreate {
-                worktree,
-                answer_by,
-            } => Self::CloudCreate {
-                worktree,
-                answer_by,
-            },
-            Phase::Preparing { step, at } => Self::Preparing { step, at },
-            Phase::Herdr { state } => *state,
-        }
-    }
-}
-
-impl From<ControllerPhase> for Phase {
-    fn from(phase: ControllerPhase) -> Self {
-        if phase.is_herdr() {
-            return Self::Herdr {
-                state: Box::new(phase),
-            };
-        }
-        match phase {
-            ControllerPhase::Opening { opening } => Self::Opening {
-                opening: opening.into_tmux().expect("the phase names tmux"),
-            },
-            ControllerPhase::WindowOpened { opened } => Self::WindowOpened {
-                opened: opened.into_tmux().expect("the phase names tmux"),
-            },
-            ControllerPhase::Delivering {
-                opened,
-                turns_before,
-                session,
-                lines,
-            } => Self::Delivering {
-                opened: opened.into_tmux().expect("the phase names tmux"),
-                turns_before,
-                session,
-                lines,
-            },
-            ControllerPhase::Delivered {
-                opened,
-                turns_before,
-                session,
-            } => Self::Delivered {
-                opened: opened.into_tmux().expect("the phase names tmux"),
-                turns_before,
-                session,
-            },
-            ControllerPhase::IdentityRead { opened, pid, start } => Self::IdentityRead {
-                opened: opened.into_tmux().expect("the phase names tmux"),
-                pid,
-                start,
-            },
-            ControllerPhase::CloudCreate {
-                worktree,
-                answer_by,
-            } => Self::CloudCreate {
-                worktree,
-                answer_by,
-            },
-            ControllerPhase::Preparing { step, at } => Self::Preparing { step, at },
-        }
-    }
-}
-
-impl From<Opening> for ControllerOpening {
-    fn from(old: Opening) -> Self {
-        Self {
-            host: TerminalHost::Tmux(TmuxOpening {
-                server: old.server,
-                server_start: old.server_start,
-                server_process_start: old.server_process_start,
-                socket: old.socket,
-                pane: old.pane,
-                adopted: old.adopted,
-                idle_shell: old.idle_shell,
-                asked: old.asked,
-            }),
-            since_ms: old.since_ms,
-            session_rows_at_launch: old.session_rows_at_launch,
-            brief: old.brief,
-            session_id: old.session_id,
-            baseline: old.baseline,
-            home: old.home,
-            home_implicit: old.home_implicit,
-            hosted_mail_root: old.hosted_mail_root,
-        }
-    }
-}
-
-impl ControllerOpening {
-    pub(crate) fn into_tmux(self) -> Option<Opening> {
-        let TerminalHost::Tmux(tmux) = self.host else {
-            return None;
-        };
-        Some(Opening {
-            server: tmux.server,
-            server_start: tmux.server_start,
-            server_process_start: tmux.server_process_start,
-            socket: tmux.socket,
-            pane: tmux.pane,
-            adopted: tmux.adopted,
-            idle_shell: tmux.idle_shell,
-            asked: tmux.asked,
-            since_ms: self.since_ms,
-            session_rows_at_launch: self.session_rows_at_launch,
-            brief: self.brief,
-            session_id: self.session_id,
-            baseline: self.baseline,
-            home: self.home,
-            home_implicit: self.home_implicit,
-            hosted_mail_root: self.hosted_mail_root,
-        })
-    }
-}
-
-impl From<OpenedPane> for ControllerOpened {
-    fn from(old: OpenedPane) -> Self {
-        Self {
-            host: TerminalHost::Tmux(TmuxOpened {
-                pane: old.pane,
-                server: old.server,
-                server_start: old.server_start,
-                server_process_start: old.server_process_start,
-                socket: old.socket,
-                idle_shell: old.idle_shell,
-            }),
-            since_ms: old.since_ms,
-            session_rows_at_launch: old.session_rows_at_launch,
-            brief: old.brief,
-            session_id: old.session_id,
-            baseline: old.baseline,
-            home: old.home,
-            home_implicit: old.home_implicit,
-            hosted_mail_root: old.hosted_mail_root,
-            identity: old.identity,
-        }
-    }
-}
-
-impl ControllerOpened {
-    pub(crate) fn into_tmux(self) -> Option<OpenedPane> {
-        let TerminalHost::Tmux(tmux) = self.host else {
-            return None;
-        };
-        Some(OpenedPane {
-            pane: tmux.pane,
-            server: tmux.server,
-            server_start: tmux.server_start,
-            server_process_start: tmux.server_process_start,
-            socket: tmux.socket,
-            idle_shell: tmux.idle_shell,
-            since_ms: self.since_ms,
-            session_rows_at_launch: self.session_rows_at_launch,
-            brief: self.brief,
-            session_id: self.session_id,
-            baseline: self.baseline,
-            home: self.home,
-            home_implicit: self.home_implicit,
-            hosted_mail_root: self.hosted_mail_root,
-            identity: self.identity,
-        })
     }
 }
 
@@ -1539,10 +1122,6 @@ impl Intent {
         }
     }
 
-    pub(crate) fn controller_phase(&self) -> Option<ControllerPhase> {
-        self.phase.clone().map(ControllerPhase::from)
-    }
-
     pub fn transfer_socket(&self) -> Option<&std::path::Path> {
         if self.op != EffectOp::RequestTransfer {
             return None;
@@ -1559,10 +1138,13 @@ impl Intent {
             .socket
             .as_deref()
             .or_else(|| match self.phase.as_ref()? {
-                Phase::Opening { opening } => Some(std::path::Path::new(&opening.socket)),
+                Phase::Opening { opening } => opening
+                    .tmux()
+                    .map(|tmux| std::path::Path::new(&tmux.socket)),
                 phase => phase
                     .opened()
-                    .map(|opened| std::path::Path::new(&opened.socket)),
+                    .and_then(OpenedPane::tmux)
+                    .map(|tmux| std::path::Path::new(&tmux.socket)),
             })
     }
 
