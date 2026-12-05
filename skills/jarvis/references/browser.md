@@ -8,8 +8,7 @@ Follow these routes in order. For a human check on any route, follow [Bot checks
 
 Start in the assistant's separate automation profile. The user keeps control of their mouse and keyboard and can see the automation window when their home is configured to show it. Move to route 2 if automation is unavailable, the site refuses automation, or the task needs the user's signed-in browser.
 
-- Before using automation, run `agent-browser skills get core`.
-- Read the guide that the installed CLI returns.
+- Before using automation, run `agent-browser skills get core` and read the returned guide.
 
 #### Profile and tabs
 
@@ -73,9 +72,7 @@ When the assistant cannot finish, put the page in front of the user or send a li
 
 ## Forms and captures
 
-- Capture only the element or rectangle under judgement.
-- Open a saved picture only when a model must judge it.
-- Use an absolute capture path under the home's scratch folder in [computer-use.md:Scratch files](computer-use.md#scratch-files).
+- Follow [Scratch files](computer-use.md#scratch-files) for what to capture and when to open it. Use an absolute capture path under the home's scratch folder.
 - Check the site, signed-in account and destination before filling a form.
   - Fill from the approved source values.
   - Leave an unknown value unresolved rather than guessing it.

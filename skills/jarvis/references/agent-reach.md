@@ -118,9 +118,7 @@ The selected root's own mailbox judges whether its overseer exists. Declaring a 
 
 On each remote, `owner-note` discovers roots only from `ssh [HOST] kendex project list --json`, under that SSH user's registration.
 
-- Each declared host needs kendex 1.24.0 or later, the package's kendex floor.
-  - kendex before 1.21.0 refuses `--json`, so every listing, pass and owner-note selection on that host fails.
-  - kendex 1.21.0 through 1.23.x refuses the whole listing while one registration is a folder git cannot classify, and every listing, pass and owner-note selection on that host then fails.
+- Each declared host needs kendex 1.24.0 or later. Before 1.21.0, `--json` is unavailable. Versions 1.21.0 through 1.23.x refuse the whole listing when Git cannot classify one registration. Either refusal blocks listing, passes and owner-note selection on that host.
 - A folder git cannot classify, such as a linked worktree whose main checkout was moved or deleted, is listed with `state` `git-unclassified` and the Git error as its `cause`. owner-note refuses `registration-unclassified`, with the folder and that cause, when the route it would select is that folder, and no other machine takes the note. Such an entry counts as a matching root toward `repo-ambiguous`, whose refusal names no Git cause. Every other `REPO` selects as before. Jarvis renews no presence hold for such a folder, so Slack posts its notices while Jarvis runs ([Presence](control-host-events.md#presence)).
 - When the control host's overseers run as another account, set `JARVIS_CONTROL_USER` to it. Listing and sending on `JARVIS_CONTROL_HOST`, and the event source's passes there, then run as that account through `sudo -n`. The SSH user needs passwordless sudo to it.
 - A root qualifies only when its entry's `state` is `ok`, its `worktree` is null and its last path segment matches `REPO` or its declared alias target.
@@ -168,9 +166,7 @@ For the saved value:
 
 ### Satellite
 
-A Jarvis satellite runs Jarvis Voice and the local console session, runs the standing watch loop when installed as a systemd user service, and forwards work that needs accounts, the fleet, the home repository or anything outside that computer to Jarvis main.
-
-A Jarvis satellite handles local voice, windows, apps, files, screen and sign-ins. Start the console through the [session command](session-command.md#session-command).
+A satellite handles local voice, console, windows, apps, files, screen and sign-ins. Start its console through the [session command](session-command.md#session-command). Its standing watch loop runs when installed as a systemd user service. Forward work that needs accounts, the fleet, the home repository or anything outside that computer to Jarvis main.
 
 Its watch-loop runs under [Control-host events: Satellite](control-host-events.md#satellite).
 

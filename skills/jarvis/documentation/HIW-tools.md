@@ -17,7 +17,7 @@ Before using your mouse or keyboard, Jarvis describes the action and waits for a
 
 ## The browser and account
 
-Jarvis uses the [browser routes](../references/browser.md#browser-guide) in this order.
+Jarvis tries these browser routes in order.
 
 1. **Assistant automation.** Jarvis opens a separate browser profile. You keep control of your mouse and keyboard. You can watch its window if your setup shows it. Jarvis closes its task tabs when the work ends.
 2. **Browser extension.** If Jarvis needs your signed-in browser or a site refuses automation, it asks before using the extension in your profile. You see the task tabs and keep control of your mouse and keyboard.

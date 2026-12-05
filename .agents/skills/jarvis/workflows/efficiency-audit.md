@@ -6,17 +6,17 @@ Run this workflow when the user requests the weekly efficiency audit or its trac
 
 - Read the user's own instructions and private records for source paths, hosts, accounts, sample size, report path and audit model.
 - Apply [Research: Audits](../references/research.md#audits) to the standard, scope, period and prior audit.
-- Resolve each harness's transcript root from those inputs. When unset, use Claude Code `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`, Codex `${CODEX_HOME:-~/.codex}/sessions` and Copilot CLI `${COPILOT_HOME:-~/.copilot}/session-state`.
-- For Pi, use its configured session directory.
-  - Its [official session documentation](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md#control-session-storage) states the default `~/.pi/agent/sessions/` and the overrides `--session-dir`, `PI_CODING_AGENT_SESSION_DIR` and `sessionDir`.
-  - Check the installed version's configuration before using the default, including a changed `PI_CODING_AGENT_DIR`.
+- Use the transcript roots the user supplies. For other roots, read the harness's configuration on the source host and account.
+  - Claude Code: `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`.
+  - Codex: `${CODEX_HOME:-~/.codex}/sessions`.
+  - Copilot CLI: `${COPILOT_HOME:-~/.copilot}/session-state`.
+  - Pi: check the installed version's [session storage order](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md#control-session-storage). Use `--session-dir`, then `PI_CODING_AGENT_SESSION_DIR`, then `sessionDir`. Otherwise use `sessions/` under the effective Pi agent directory, which defaults to `~/.pi/agent`. Check `--agent-dir` and `PI_CODING_AGENT_DIR`.
 - Read optional overseer transcripts from the control host and lane records only when the consumer names them.
   - Resolve retained and archived lane history from the consumer's own instructions too.
   - With orch installed, current records are the overseer state's `lanes[]` entries and `launched_at`; cleanup can move completed records into archives.
   - Skip an unnamed optional source and list it as skipped.
-- For each named repository with commit-guards installed, read `kendex/lane-data/commit-guards-runs.tsv` and any retained `commit-guards-runs.tsv` under the directory that `git rev-parse --git-common-dir` reports.
-  - Both logs use the six tab-separated fields in commit-guards CHECKS.md § The run log.
-  - Use rows from both logs whose timestamps fall in the audit window.
+- For each named repository with commit-guards installed, use `git rev-parse --git-common-dir`. In that directory, read `kendex/lane-data/commit-guards-runs.tsv` and any retained `commit-guards-runs.tsv`.
+  - Use rows in the audit window from both logs. See commit-guards CHECKS.md § The run log for their six tab-separated fields.
   - If neither log exists, list the repository as unread with that cause.
 - Use the user's sample size per source, or 5 when unset.
 - Use the named audit model, or the session's own model when unset.

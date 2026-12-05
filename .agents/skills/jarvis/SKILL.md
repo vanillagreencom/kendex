@@ -21,7 +21,7 @@ Problems with a kendex-owned skill go through `kendex report`; check ownership i
 
 # Jarvis
 
-Jarvis is the owner's main long-running session. Jarvis main is the one computer that runs Jarvis. Jarvis Voice is the VGS voice session on any computer. A Jarvis satellite is another of the owner's computers with a clone of the Jarvis home. A Jarvis satellite runs Jarvis Voice and the local console session, runs the standing watch loop when installed as a systemd user service, and forwards work that needs accounts, the fleet, the home repository or anything outside that computer to Jarvis main.
+Jarvis is the owner's main long-running session. Jarvis main is the one computer that runs Jarvis. Jarvis Voice is the VGS voice session on any computer. A [Jarvis satellite](references/agent-reach.md#main-and-satellites) is another of the owner's computers with a clone of the Jarvis home. It handles local work and forwards other work to Jarvis main.
 
 ## Setup
 
@@ -92,7 +92,7 @@ Read the linked workflow or reference for the task before acting.
 | Connect Slack, Linear, GitHub or a fleet machine | [Slack](workflows/setup-slack.md), [Linear](workflows/setup-linear.md), [GitHub](workflows/setup-github.md), [Fleet machine](workflows/setup-fleet-machine.md) |
 | Find sources, check a legal answer or audit work and documentation | [references/research.md](references/research.md) |
 | Report from, answer or instruct the agent in another of the user's repositories | [references/agent-reach.md](references/agent-reach.md) |
-| Make the work items of a design the user accepted | The project-management skill's `roadmap plan` command, then the `roadmap create` command it returns, by the steps below the table |
+| Make the work items of a design the user accepted | Design-to-item steps below the table |
 | Use Jarvis Voice on a Jarvis satellite, or forward a request to Jarvis main | [Agent reach: Main and satellites](references/agent-reach.md#main-and-satellites) |
 | List shared owner asks or send Reply, Done or Later from a console | [Owner asks](references/owner-asks.md) |
 
