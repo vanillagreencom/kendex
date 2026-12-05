@@ -48,9 +48,9 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 
 **GitHub read failures.** On a `gh` or `github.sh` failure:
 
-1. Report the error.
-2. Under `auto-recommended`, retry once and log `Retry`. A second failure records the named stop `github-read-failed` per [SKILL.md § The Cycle](../SKILL.md#the-cycle).
-3. Under `ask`, present `Retry` | `Skip step` | `Abort`, with `Retry` recommended.
+- Report the error.
+- Under `auto-recommended`, retry once and log `Retry`. A second failure records the named stop `github-read-failed` per [SKILL.md § The Cycle](../SKILL.md#the-cycle).
+- Under `ask`, present `Retry` | `Skip step` | `Abort`, with `Retry` recommended.
 
 ## 1. Fetch And Parse
 

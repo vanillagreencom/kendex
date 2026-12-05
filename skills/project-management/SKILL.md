@@ -26,9 +26,9 @@ This skill plans tracker work: cycles, issue audits, roadmaps and research decom
 
 These goals decide a case that no workflow step covers:
 
-1. The tracker holds only items that pass the creation bar, and containers that group the parts of one deliverable.
-2. A lane can pick up, land and prove each item alone.
-3. The user decides what work exists, once per decision. The workflow decides the mechanics.
+- The tracker holds only items that pass the creation bar, and containers that group the parts of one deliverable.
+- A lane can pick up, land and prove each item alone.
+- The user decides what work exists, once per decision. The workflow decides the mechanics.
 
 ## Disposition
 

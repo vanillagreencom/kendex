@@ -63,7 +63,7 @@ A re-run keeps the original run's `github.sha`, so it reads that run's merge com
 
 A merge group's `base_sha` is the base its queue built it on: the default branch's tip for the first entry, and the head of the group ahead of it for an entry queued behind another, which holds that entry's changes before they land. The range is then the entry's own change, and the change-class settings and every other read of `--base` come from a tree that lands with it. The changes ahead of it are classified by their own groups, and the queue merges this group only after theirs pass, rebuilding it without any entry ahead that leaves the queue.
 
-Keep each expression on ONE line. A folded scalar (`>-`) whose continuations are indented further than its first line preserves the newlines instead of folding them, and what looks like a wrapped expression is a multi-line one.
+Write endpoint expressions on one logical line. Job gates can use the aligned `>-` form in [Install lane gates](../workflows/install-lane-gates.md#map-outputs-and-gates). YAML folds equally indented continuation lines into spaces. The lane reader normalizes whitespace in the parsed job `if:` before checking its supported forms.
 
 `github.event.after` sits AHEAD of `github.sha`, never instead of it. On a branch-deletion push `after` is the all-zero sha while `github.sha` is the default branch tip, so a bare `github.sha` fallback hands the classifier two real commits and a verdict on a diff nobody asked about; the all-zero sha resolves to no commit and answers `false`. `github.sha` stays last, so an event carrying no `after` still resolves a head and fails closed on the event rather than on a missing endpoint.
 
@@ -367,46 +367,13 @@ This step names no `lanes-from` and passes no `queue-only-default`, so it declar
 
 The producer reads the event's base workflow. Push derivation needs runner proof of the default branch and endpoints. Keep the template's per-lane outputs and job gates. Jobs sharing an output share a verdict. Keep gated prerequisites. On eligible runs, a reasoned claim's match counts as a read of the changed paths it names. A changed path that two lanes read or claim keeps those lanes, not every lane. A changed path one lane's reader cannot rule out keeps every lane where another lane reads, claims or cannot rule out that path too, as do shared root config and checkout attributes. Unreadable per-lane wiring keeps coverage. The docs, trivial and event waivers still apply.
 
-An ordinary lane job that runs on one event only joins a literal event test after the status function: `${{ !cancelled() && github.event_name == 'merge_group' && (needs.changes.result != 'success' || (needs.changes.outputs.lanes != 'false' && needs.changes.outputs.lane_test != 'false')) }}`. The event test limits the events the job runs on and does not change the verdict the reader derives for the lane. The repository-wide scan gate below takes no extra event test. A gate that drops the `result != 'success'` fallback, or a scan gate with an event test, leaves the roster unreadable with `cause=unsupported-lane-gate`.
+An ordinary lane job that runs on one event only joins a literal event test after the status function: `${{ !cancelled() && github.event_name == 'merge_group' && (needs.changes.result != 'success' || (needs.changes.outputs.lanes != 'false' && needs.changes.outputs.lane_test != 'false')) }}`. The event test limits the events the job runs on and does not change the verdict the reader derives for the lane. The [repository-wide scan gate](../workflows/install-lane-gates.md#map-outputs-and-gates) takes no extra event test. A gate that drops the `result != 'success'` fallback, or a scan gate with an event test, leaves the roster unreadable with `cause=unsupported-lane-gate`.
 
 On every other event the job skips while its verdict can read `true`, as it always does on `schedule` and `workflow_dispatch`. Pass `--only-on JOB=EVENT` to `aggregate-needs` beside the job's `--lane`, naming the event its test names. The aggregate reads the run's event from `GITHUB_EVENT_NAME` and accepts the job's skip on every other event. On the named event a skip passes only where `lanes` or the lane's own verdict reads `false`, as for any lane; the `lanes` bullets in [§ Through the composite action](#through-the-composite-action) say where `lanes` reads `false`. A lane job takes one `--only-on`, and a job with no `--lane` takes none. An `--only-on` that names another event than the job's test fails `CI` only on a run of the event it names where `lanes` and the lane's verdict read `true`, and never where the workflow does not run on that event. One left out fails `CI` on each other event where neither `lanes` nor the verdict stands the job down, which is every run on `schedule` and `workflow_dispatch`.
 
 A job with the classifier as its only prerequisite can add an `||` term to run on a non-render merge group or when the classifier job's `declaration_changed` output reads `true`. The workflow condition can run the job with a false derived lane verdict.
 
-A guards job with the classifier as its only prerequisite can skip on a proved render. Map `change_class` and `lanes_cause` directly from the classifier step. This job's gate reads no lane verdict.
-
-```yaml
-if: >-
-  ${{ !cancelled() && (needs.changes.result != 'success' ||
-  needs.changes.outputs.change_class != 'render' || needs.changes.outputs.lanes != 'false' ||
-  needs.changes.outputs.lanes_cause != 'render') }}
-```
-
-Map the job's `lanes` output directly from the classifier. To narrow it with a Boolean step output, use `${{ steps.markdown.outputs.markdown_only == 'true' && 'false' || steps.classify.outputs.lanes }}`. Use the IDs and output names from your workflow.
-
-Bind `LANE_VERDICTS` to the classifier's `lane_verdicts` output and forward it with `printf '%s\n' "$LANE_VERDICTS" >>"$GITHUB_OUTPUT"`. Map each `lane_<name>` job output from that step. The step can follow the forwarding line with this queue deferral block. Bind `QUEUE_ONLY` to the classifier's `queue_only` output and `EVENT` to `github.event_name`. Use literal lane names in the overrides.
-
-```bash
-printf '%s\n' "$LANE_VERDICTS" >>"$GITHUB_OUTPUT"
-deferred=false
-if [ "$EVENT" = pull_request ] && [ "$QUEUE_ONLY" = true ] && grep -q '^lane_[a-z0-9_-]*=false$' <<<"$LANE_VERDICTS"; then
-  deferred=true
-  echo 'lane_scan=false' >>"$GITHUB_OUTPUT"
-fi
-echo "queue_deferred=$deferred" >>"$GITHUB_OUTPUT"
-```
-
-For a repository-wide scan, map the narrowing flag, the classifier's `change_class` and the forwarding step's `queue_deferred` as job outputs. Use the status and verdict terms in this gate to retain the scan's Markdown merge-group and non-render exceptions.
-
-Keep the scan's direct and indirect prerequisites available when the workflow publishes `lanes=false`. Except for the classifier, give each prerequisite a status-only `if: ${{ !cancelled() }}` or `if: ${{ always() }}`. The scan can run on a Markdown merge group whose ordinary lane gate is closed. When deriving lane verdicts, the reader refuses scan wiring that depends on jobs with another gate.
-
-```yaml
-if: >-
-  ${{ !cancelled() && (needs.changes.result != 'success' ||
-  (needs.changes.outputs.markdown_only == 'true' && github.event_name == 'merge_group') ||
-  (needs.changes.outputs.markdown_only != 'true' && ((needs.changes.outputs.change_class != 'render' &&
-  needs.changes.outputs.queue_deferred != 'true') || needs.changes.outputs.lane_scan != 'false'))) }}
-```
+Use [Install lane gates](../workflows/install-lane-gates.md#map-outputs-and-gates) for the output map and the supported guards and repository-wide scan gates. The guards render waiver requires the classifier as the only prerequisite and direct `change_class` and `lanes_cause` outputs. The scan uses the narrowing flag, class, queue deferral and its own verdict. Its other prerequisites must use a status-only gate or the scan wiring is unreadable. The scan preserves its Markdown merge-group and non-render exceptions.
 
 **Workflow shape**
 
@@ -441,63 +408,11 @@ if: >-
 - npm command-line options keep the lane eligible when the reader cannot prove which command or package they select. The script-free `npm ci --no-audit` form follows the claim rule in **Exception and legacy declarations** below.
 - A literal `vercel build` in a workflow run step keeps the lane eligible even when an earlier step cannot be read. Vercel can obtain settings and environment from a linked project, and the selector cannot prove those inputs from the committed tree.
 - Use literal shell commands and paths. The shell reader follows `bash FILE`, `./FILE`, `source ./FILE` and `. ./FILE` through their literal reads. A directory the path enters and a later `..` then leaves is an input too, so a change under it keeps the lane. An installed package reader also runs when another file the install record lists for that package changes, in any harness directory and whether the installation is on or switched off. Each graph must rule out a path on its own evidence.
-- Invoke a tracked executable Bash runner as `PATH/TO/RUNNER --lane NAME`. The reader recognizes the literal lane table and function dispatch below. Write each quoted lane entry's step names on their own lines. A mark such as `+isolated` may share its line. Give each step a `step_<name>` function with underscores in place of hyphens. The reader follows the selected lane's steps in the job's working directory, so their functions hold the literal shell commands above. An unresolved dispatch refuses the job and reports the job and runner command.
+- Invoke a tracked executable Bash runner as `PATH/TO/RUNNER --lane NAME`. The reader recognizes the literal lane table and [function dispatch](../workflows/install-lane-gates.md#add-a-bash-runner). Write each quoted lane entry's step names on their own lines. A mark such as `+isolated` may share its line. Give each step a `step_<name>` function with underscores in place of hyphens. The reader follows the selected lane's steps in the job's working directory, so their functions hold the literal shell commands above. An unresolved dispatch refuses the job and reports the job and runner command.
 - The reader ends each step function at its first line that is `}` alone and checks every step, including unselected steps, to prove that boundary. For the brace check it first removes each plain `${…}` expansion, one that holds no brace, quote, blank, backslash or shell operator. A remaining brace counts even in a string or comment. A trailing backslash or `<<` also leaves the boundary unproved, including the `<<` in a here-string's `<<<`. On lines that do not start with `#`, the reader refuses an unclosed single or double quote and any occurrence of `$'`, a backtick or `$(`. The reader refuses every job that invokes the runner with `reason=runner-function-boundary-unproved function=NAME` when any step fails this rule.
 - A lane is derived only when its commands are written literally. A command line that splits into words, but holds a word the reader cannot read literally, refuses the job. In a job's step it reports `cause=computed-command`. In the selected lane's step functions it reports `cause=unresolved-lane-dispatch` with the runner command and `reason=computed-command`. If the reader cannot split a workflow `run:` line or a line in a script it follows, it reports the splitter's message. Examples include `No escaped character` for a final unescaped backslash and `No closing quotation` for an open quote. In a runner step function, the boundary check refuses any final backslash or open quote first with `reason=runner-function-boundary-unproved`.
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-lane_table=(
-  "check-links:
-    markdown-refs
-  "
-)
-step_markdown_refs() {
-  bash ./bin/check-links.sh
-}
-case ${1-} in
-  --lane) run=$2 ;;
-  *) exit 2 ;;
-esac
-for entry in "${lane_table[@]}"; do
-  name=${entry%%:*}
-  [ "$name" = "$run" ] || continue
-  for member in ${entry#*:}; do
-    case $member in
-      @*|+host|+isolated) ;;
-      *) "step_${member//-/_}" ;;
-    esac
-  done
-done
-```
-
-To also run each lane's fixture files, end the runner with this dispatch in place of the one above. A lane entry may then also name `.sh` and `.py` files, which only carry marks. The reader takes every path a change adds, removes or edits under `bin/fixtures/NAME/` as an input of lane `NAME`, and follows each tracked `.sh` file directly in that directory as `bash FILE`. A `.py` file there refuses the job with `reason=runner-fixture-opaque fixture=PATH`. A `.sh` or `.py` file whose name holds a newline refuses the job with `reason=runner-fixture-name-newline folder=PATH`, since the dispatch reads the list by line.
-
-```bash
-case ${1-} in
-  --lane) run=$2 ;;
-  *) exit 2 ;;
-esac
-for entry in "${lane_table[@]}"; do
-  name=${entry%%:*}
-  [ "$name" = "$run" ] || continue
-  for member in ${entry#*:}; do
-    case $member in
-      @*|+host|+isolated|*.sh|*.py) ;;
-      *) "step_${member//-/_}" ;;
-    esac
-  done
-  [ -d "bin/fixtures/$name" ] || continue
-  fixtures=$(find "bin/fixtures/$name" -mindepth 1 -maxdepth 1 -type f \( -name '*.sh' -o -name '*.py' \) | LC_ALL=C sort)
-  while IFS= read -r fixture <&3; do
-    case $fixture in
-      *.sh) bash "$fixture" ;;
-      *.py) python3 "$fixture" ;;
-    esac
-  done 3<<<"$fixtures"
-done
-```
+With the [fixture dispatch](../workflows/install-lane-gates.md#add-a-bash-runner), a lane entry may name `.sh` and `.py` files, which only carry marks. The reader takes every path a change adds, removes or edits under `bin/fixtures/NAME/` as an input of lane `NAME`, and follows each tracked `.sh` file directly in that directory as `bash FILE`. A `.py` file there refuses the job with `reason=runner-fixture-opaque fixture=PATH`. A `.sh` or `.py` file whose name holds a newline refuses the job with `reason=runner-fixture-name-newline folder=PATH`, since the dispatch reads the list by line.
 
 Install Python 3.11 or later and PyYAML in the classifier job. Cargo and Vitest must be available there for their respective readers. A missing tool keeps the affected lanes eligible.
 

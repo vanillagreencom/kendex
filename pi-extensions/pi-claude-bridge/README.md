@@ -41,8 +41,7 @@ Fable 5.1 requires [Claude Code 2.1.255 or later](https://code.claude.com/docs/e
 
 ## Memory use
 
-- The bridge releases a Claude Code query's tool-call data when the query ends. An idle session retains none of that data.
-- The bridge tracks at most one unanswered result per forwarded tool call. It releases that tracking when the result arrives or the query ends.
+The bridge retains at most one unanswered result per forwarded tool call during a query. An idle session retains no tool-call data from completed queries.
 
 ## Prompt context
 

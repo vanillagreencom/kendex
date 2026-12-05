@@ -41,7 +41,7 @@ An optional `Near-ceiling:` line, one per binary blob, is a `byte-ceiling` recor
 
 With no line, no binary blob is known to be within reach of the ceiling.
 
-An optional `Admitted paths:` line bounds the paths the fixes may change. Check every fix's paths against it under [dev SKILL.md § Round Contract](../SKILL.md#round-contract) before the first edit. A path outside it ends the round by that section's steps 3 and 4, never by an item's Blocked decision.
+Check every fix's paths under [Admitted paths](dev-implement.md#241-admitted-paths) before the first edit. A path outside the delegation's set takes that route's stop.
 
 Decide each item:
 

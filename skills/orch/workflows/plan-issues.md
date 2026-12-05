@@ -53,15 +53,17 @@ Before each accepted item's create, run [start-new.md § 2](start-new.md#2-creat
 
 **Linear only.**
 
-1. Give every item a priority from 1 to 4 by the plan's order, 3 where the plan states none.
-2. Give it an estimate of 1 to 5 points for its one pull request.
-3. Create in dependency order:
+- Give every item a priority from 1 to 4 by the plan's order, 3 where the plan states none.
+- Give it an estimate of 1 to 5 points for its one pull request.
+Create in dependency order.
+
+1. Create the next item.
 
    ```bash
    .agents/skills/linear/scripts/linear.sh issues create --state "Backlog" --title "[TITLE]" --description-file [BODY_FILE] --project "[PROJECT]" --labels "[LABELS]" --priority [PRIORITY] --estimate [ESTIMATE] --format=ids
    ```
 
-4. Attach each item's blocking relations right after its own create, never after all the creates:
+2. Attach that item's blocking relations before creating the next item.
 
    ```bash
    .agents/skills/linear/scripts/linear.sh issues block [BLOCKED_ID] --by [BLOCKER_ID] --reason "Plan dependency"

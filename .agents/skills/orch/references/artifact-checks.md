@@ -26,10 +26,10 @@ Read when a workflow writes, checks or recovers a round's completion artifact, o
 `DEV_VALIDATE_CMD` or `DEV_VALIDATE_RANGE_CMD` may print one line naming the checks it ran. `orch-runtime validate entry --record` reads that line from the run's log; its `--help` states which line wins and what a missing one records.
 
 - **Exit status.**
-  1. Exit 3 means host checks were unavailable; name the host cause in the log.
-  2. Exit 0 for a pass and another nonzero status for a code defect.
-  3. Wrap a test runner that exits with its failure count.
-  4. `orch-runtime validate entry --help` maps exits to verdicts; [validation.md § No-verdict](../../dev/references/validation.md#no-verdict) owns the `no-verdict` route.
+  - Exit 3 means host checks were unavailable; name the host cause in the log.
+  - Exit 0 for a pass and another nonzero status for a code defect.
+  - Wrap a test runner that exits with its failure count.
+  - `orch-runtime validate entry --help` maps exits to verdicts; [validation.md § No-verdict](../../dev/references/validation.md#no-verdict) owns the `no-verdict` route.
 - **Line.** `validate: lanes=<comma-separated names> selection=all|subset|battery`
 - **Names.** Non-empty ASCII names of letters, digits, `.`, `_` or `-`; no empty element.
 - **`selection`.**

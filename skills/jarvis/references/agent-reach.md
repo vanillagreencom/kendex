@@ -50,16 +50,9 @@ Answering needs no registered session.
 
 A directive carries the user's authority. Before sending, apply [Decisions: Authority](decisions.md#authority) to its exact text and repository.
 
-1. Write the directive to a file. Text crosses in a file, never in a command argument.
-2. End FILE with the reply form `lane-mail notice --item overseer --to owner --ref [DIRECTIVE_ID] --file [PATH]`. The receiving agent fills `[DIRECTIVE_ID]` with its directive id.
-3. Show the user the repository and the exact sent text.
-   - Send only after approval.
-   - With `owner-note`, the sent text is FILE, a blank line and the verification footer; show all of it. FILE still ends with step 2's reply form.
-4. Run `[LANE_MAIL] send --item overseer --directive --file [PATH]`, or `owner-note` for the selected machine.
-5. Confirm that stdout includes `lane-mail: sent item=overseer id=[DIRECTIVE_ID]`.
-   - Without that receipt, nothing was sent.
-   - The receipt proves landing, not reading.
-   - The agent answers with a notice whose `ref` is `[DIRECTIVE_ID]`.
+1. Write the directive to a file ending with `lane-mail notice --item overseer --to owner --ref [DIRECTIVE_ID] --file [PATH]`. The receiving agent fills in its directive ID.
+2. Show the user the repository and exact text. For `owner-note`, include the blank line and verification footer that follow the file. Wait for approval.
+3. Send with `[LANE_MAIL] send --item overseer --directive --file [PATH]`, or use `owner-note` for the selected machine. Require `lane-mail: sent item=overseer id=[DIRECTIVE_ID]` on stdout to confirm delivery. The agent's reply is a separate notice with that ID as its `ref`.
 
 ## Findings
 
@@ -103,11 +96,9 @@ Offer the command for the reach needed, run in the repository's main checkout. `
 
 The directive install brings orch, mailbox and the hooks lane-mail-check requires. On Copilot CLI, add `--hook lane-mail-start`.
 
-1. Before approval, say what the command installs, that it writes the checkout and commits nothing, and that a directive install can need a session restart before its hooks reach the running agent.
-2. After approval, install.
-3. Then repeat the judgment in [Reachable repositories](../SKILL.md#reachable-repositories).
-4. After a directive install, the agent must still run `orch-runtime register --fleet`.
-5. Call the agent instructable only after a directive send prints its receipt.
+Before asking for approval, say what the command installs, that it writes the checkout and commits nothing, and that directive delivery can require a session restart.
+
+After approval, install and repeat the [Reachable repositories](../SKILL.md#reachable-repositories) judgment. A directive install also requires the agent to run `orch-runtime register --fleet`. Call the agent instructable only after a directive send prints its receipt.
 
 ## Control host setup
 

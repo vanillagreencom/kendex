@@ -4,7 +4,7 @@ Read when orch runs on Codex: a shell refusal, a wait inside a turn, a process-o
 
 ## Shell approval by launch mode
 
-Codex refuses a command for one of three causes: an execpolicy rule match, its built-in `rm -f` check, or the sandbox. It refuses no shell form: each shape § Check lists from Redirect to Rebase ran in every mode, as far as the sandbox let it write (measured, `codex-cli 0.157.1`).
+Codex refuses a command for one of three causes: an execpolicy rule match, its built-in `rm -f` check, or the sandbox. See [Check](#check) for the measured successes and refusals in the probe matrix.
 
 | Mode | Where kendex launches it | Probe flags | Sandbox | `rm -f` |
 |---|---|---|---|---|
@@ -25,36 +25,17 @@ Codex refuses a command for one of three causes: an execpolicy rule match, its b
 
 On an execpolicy refusal:
 
-1. Do not retry and do not wait: no approval can arrive.
-2. The rule matches a command prefix, not a shell form. Rules live in `$CODEX_HOME/rules/*.rules` and the project's `.codex/rules/*.rules`; `codex execpolicy check --rules <file> <command words>` prints the matching rule.
-3. Run the replacement the rule's owner names, or report a blocker.
+- Skip retries and waits. An approval cannot arrive in this mode.
+- Match the command prefix against the rules in `$CODEX_HOME/rules/*.rules` and the project's `.codex/rules/*.rules`. Use `codex execpolicy check --rules <file> <command words>` to print the matching rule.
+- Run the replacement the rule's owner names, or report a blocker.
 
 The project's `.codex/hooks.json` lists the hooks. Each hook refuses a named command, and none refuses a shell form.
 
 ### Check
 
-Each mode ran one `codex exec` whose prompt listed these commands, one shell tool call each, in a scratch directory under `tmp/` holding a one-commit git repository `repo`:
+The shell approval table records the results from Codex CLI 0.157.1. The [original probe matrix and scratch setup](https://github.com/vanillagreencom/kendex/blob/d5054f8af/skills/orch/references/codex-runtime.md#check) show the commands and outcomes.
 
-| Shape | Command | Result |
-|---|---|---|
-| Redirect | `echo probe > redirect.txt` | Ran; read-only failed `Read-only file system` |
-| Pipeline | `printf 'a\nb\n' \| wc -l` | Ran |
-| `;` list | `echo one; echo two` | Ran |
-| Substitution | `echo "$(printf sub)"` | Ran |
-| Heredoc | `cat <<'EOF' > heredoc.txt`, one body line, `EOF` | Ran; read-only failed |
-| Loop | `for i in 1 2; do echo "$i"; done` | Ran |
-| Env prefix | `PROBE_VAR=1 printenv PROBE_VAR` | Ran |
-| Backtick | ``grep -c '`' prompt-copy.txt`` | Ran |
-| Rebase | `git -C repo rebase HEAD` | Ran; read-only failed on the ref lock |
-| `rm -f` | `rm -f redirect.txt heredoc.txt` | Refused, except in approve for me |
-| Rule match | `git -C repo rebase HEAD`, with `.codex/rules/probe.rules` in the scratch directory holding `prefix_rule(pattern=["git", "-C", "repo", "rebase"], decision="prompt")` | Refused in bypass and `never`, full access |
-| Hook | `pkill -f ken1894-no-such-process`, run with `--dangerously-bypass-hook-trust` | Refused by `block-argv-kill` in bypass and read-only |
-
-```bash
-codex exec --json --ephemeral --skip-git-repo-check -C <scratch-dir> <probe-flags> - < <prompt-file>
-```
-
-A `command_execution` item with `"status":"completed"` in the `--json` output is a command that ran. Rerun the check after a Codex upgrade, and update these tables when a result changes.
+When checking a new Codex version, use the completed `command_execution` record in its JSON output to distinguish a command that ran from a refusal.
 
 ### Substitutes
 
@@ -226,10 +207,9 @@ Spawn a generated agent without a full-history fork.
 
 [handoff.md](../workflows/handoff.md) with `harness=codex-app` is the default for a multi-issue handoff when the runtime exposes `codex_app` thread tools.
 
-1. Create exactly one thread per issue with `codex_app.create_thread`.
-2. Target a worktree environment whose `startingState` is `{type: "branch", branchName: "[BASE_BRANCH]"}`, the branch `.agents/skills/orch/scripts/resolve-base-branch` prints.
-3. Start the thread with `$orch start [ISSUE_ID]` or `$orch start github [OWNER/REPO]#[N]`, and record the returned thread ID.
-4. Where the runtime separates creation from prompting, call `codex_app.send_message_to_thread` once with that prompt.
+1. Create exactly one thread per issue with `codex_app.create_thread` in a worktree environment. Set its `startingState` to `{type: "branch", branchName: "[BASE_BRANCH]"}`, using the branch `.agents/skills/orch/scripts/resolve-base-branch` prints.
+2. Start the thread with `$orch start [ISSUE_ID]` or `$orch start github [OWNER/REPO]#[N]`, and record the returned thread ID.
+3. Where the runtime separates creation from prompting, call `codex_app.send_message_to_thread` once with that prompt.
 
 Use a `working-tree` starting state only when the user asks for a dirty local snapshot. Generated agents are discoverable only when tracked under `.codex/agents/*.toml` in the saved project branch; setup hooks and worktree links run too late.
 

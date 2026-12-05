@@ -120,8 +120,25 @@ Blocked → **§ 3**, then STOP. No change needed → § 9.1, then § 10. Clear 
 
 - Linear only, when scope differs from the estimate: request the estimate change through [Static SSH tracker writes](../../orch/workflows/start-worktree.md#static-ssh-tracker-writes) or, in a local lane, run `.agents/skills/linear/scripts/linear.sh issues update [ISSUE_ID] --estimate N`. Use a relative size class from 1, smallest, through 5, largest (project-management references/filing.md § Estimate).
 - **If bundled**: order sub-issues by dependency and overlap.
-- A delegation's `Admitted paths:` line bounds the paths the plan may change: check the plan against it under [dev SKILL.md § Round Contract](../SKILL.md#round-contract) before any edit. A path outside the set takes that section's steps 3 and 4, then STOP; § 3 does not apply.
+- Check the plan against [Admitted paths](#241-admitted-paths) before editing. A path outside the set takes that route's stop.
 - A required command the delegation names runs in the shape orch's SKILL.md § Harness-Safe Shell admits. A command whose environment this session cannot satisfy is a blocker to report, never a license to run it under the wrong environment.
+
+### 2.4.1 Admitted paths
+
+Use these steps before editing in an implementation or fix round. Read [Round Contract](../SKILL.md#round-contract) for how the delegation's JSON bounds the paths.
+
+1. Before the first edit, list every repository path the round adds or changes, companions included: module declarations, tests, generated copies, docs and callers.
+2. A listed path outside the set is a blocker, except a `changelog.d/` fragment, which the judge never counts.
+3. On a blocker, make no edit to that path. Write every such path, one per line with the reason the change needs it, to `[WORKTREE_PATH]/tmp/paths-ask-[ARTIFACT_KEY]-[DEV_ROUND_ID].md`.
+4. Commit nothing, write no receipt, and return `Blocked: paths outside the admitted set: [FILE]`. The orchestrator asks for every path at once and delegates a fresh round with the widened set.
+
+A path the round finds after its first edit is the same blocker, before its edit. Before returning, put the tree back as the round found it, never to HEAD: a round can start dirty, after a `--directive-unconfirmed` recover or a stalled-round redelegate, on an earlier round's uncommitted edits.
+
+- Before the first edit, record the starting index and tree. `git -C [WORKTREE_PATH] write-tree` prints the starting index as `[START_INDEX]`.
+  - Then run `git -C [WORKTREE_PATH] read-tree [START_INDEX]`, `git -C [WORKTREE_PATH] add -A` and `git -C [WORKTREE_PATH] write-tree`, all three under the same `GIT_INDEX_FILE=[WORKTREE_PATH]/tmp/start-index-[ARTIFACT_KEY]-[DEV_ROUND_ID]` prefix. The last prints `[START_TREE]`.
+- Describe the edits already made in the ask file, so the fresh round can make them again.
+- Restore each changed path's index entry with `git -C [WORKTREE_PATH] reset -q [START_INDEX] -- [PATH]`, then its file with `git -C [WORKTREE_PATH] restore --source=[START_TREE] --worktree -- [PATH]`. Remove only a file `git -C [WORKTREE_PATH] cat-file -e [START_TREE]:[PATH]` finds absent from the starting tree. Name each path literally.
+- A clean start leaves the tree clean. A dirty start leaves the earlier round's edits standing, and the ask file names that dirty start as the restack blocker, since a restack refuses a dirty tree.
 
 ### 2.5 Domain Setup
 

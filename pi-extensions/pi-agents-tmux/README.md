@@ -42,16 +42,11 @@ Streamed tool rows keep only the static call preview in the transcript.
 
 ## Memory and disk use
 
-- All dispatch modes share `maxConcurrency`.
-  - At most 256 tasks wait for a slot.
-  - Cancellation removes queued work before it launches.
-  - Session shutdown cancels and drains queued or active dispatch actions and owned commands, and it stops the persistent pane inbox poller before any drain waits.
-  - Persistent pane agents can continue after their dispatch action returns.
-  - Command capture keeps the last 1,048,576 UTF-16 code units per output stream, with additional failure and signal diagnostics in stderr.
-  - Pane title updates keep one active command and the latest pending title.
+- All dispatch modes share `maxConcurrency` and a queue of up to 256 waiting tasks. Cancellation removes queued work. Session shutdown cancels queued or active dispatch actions and owned commands. Persistent pane agents can continue after their dispatch action returns.
+- Command capture keeps the last 1,048,576 UTF-16 code units per output stream, with additional failure and signal diagnostics in stderr. Pane title updates keep one active command and the latest pending title.
 
 - The Agents popup retains the current prompt display and the 16 most recently viewed task traces. Closing it releases them. Saving a managed agent allows up to 120 seconds for refresh; Pi remains responsive during the wait.
-- Agent lists are retained for at most 8 project and user-source combinations in one Pi process. Changes are checked every 250 ms and appear in the next tool-call preview after detection.
+- Agent lists are retained for at most 8 project and user-source combinations in one Pi process. Changes appear in the next tool-call preview after detection.
 
 - Task information is retained for only the most recently used runtime and released when the session ends. Changes made outside that runtime appear on the next poll or task update.
 

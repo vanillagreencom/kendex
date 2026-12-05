@@ -16,9 +16,10 @@ This workflow mutates project state; every read below is live, so it acts on the
    </delegation_format>
 
 2. **Materialize the artifact.** The agent returns a `File:` hint and fenced JSON.
-   1. With inline JSON present, write it to that path under the current repo root.
-   2. Without inline JSON, use the path only if it is already readable. If it is not, halt and request a rerun with inline JSON.
-   3. Read the file.
+   - With inline JSON present, write it to that path under the current repo root.
+   - Without inline JSON, use the path only if it is already readable. If it is not, halt and request a rerun with inline JSON.
+
+   Read the resulting file.
 
 3. **Route on `status`**: `project_complete` → § 2, `plan_ready` → § 3.
 

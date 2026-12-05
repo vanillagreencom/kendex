@@ -25,30 +25,12 @@ You configure credentials and the target team. Each command sends its reads and 
 
 Requires Bash 4.0 or newer, curl and jq.
 
-1. Set the credentials in the project's private env file.
-2. Set `LINEAR_TEAM` in `kendex.settings.toml`.
-3. Run the installed `scripts/linear.sh auth-check --strict`.
+- Set credentials in the project's private env file, `.env.local` unless `KENDEX_ENV_FILE` selects another. A personal key can also be set on this package's Customize tab in kendex.
+- Set `LINEAR_TEAM` in the project's `kendex.settings.toml` under `[env]`. [Team Target](SKILL.md#team-target) describes the write policy.
 
-A personal key can also be set in the kendex app, on this package's Customize tab.
+After both settings are in place, run the installed `scripts/linear.sh auth-check --strict`.
 
-Set non-secret keys in committed `kendex.settings.toml` under `[env]`; the key list with each default and what leaving it unset means is [kendex.settings.toml.example](kendex.settings.toml.example).
-
-| Variable | Purpose |
-|----------|---------|
-| `LINEAR_APP_TOKEN` | Pre-minted application token, in the private env file or a secret store via `op://` |
-| `LINEAR_CLIENT_ID` | OAuth application client ID, in the project's private env file |
-| `LINEAR_CLIENT_SECRET` | OAuth application client secret, in the project's private env file |
-| `LINEAR_API_KEY` | Personal API key fallback, in the project's private env file |
-| `LINEAR_TEAM` | Team target |
-| `LINEAR_JOURNAL_ITEM` | Known carrying issue identifier or `owner/repo#number` |
-| `KENDEX_USER_EMAIL` | Your Linear account email address, in the project's private env file |
-
-- `LINEAR_TEAM` targets creates and writes that do not address an issue. [Team Target](SKILL.md#team-target) explains how to choose the issue-write policy.
-- Configure renamed states and labels under [Workflow roles](SKILL.md#workflow-roles).
-- An absent or invalid `LINEAR_JOURNAL_ITEM` stays unread.
-
-- Set application credentials in `.env.local` unless `KENDEX_ENV_FILE` names another private file.
-- Enable client credentials tokens in the application's Linear settings.
+The [settings example](kendex.settings.toml.example) lists the credential keys, the committed settings and their defaults. Configure renamed states and labels under [Workflow roles](SKILL.md#workflow-roles). Use [Request journal](references/request-journal.md) to choose a carrying issue.
 
 Credential selection and precedence, expiry and attribution: [references/authentication.md](references/authentication.md).
 

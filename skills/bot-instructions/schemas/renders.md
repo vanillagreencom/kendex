@@ -34,8 +34,8 @@ Read when selecting `--output local` for `render`, `check` or `adopt`.
 
 **Marker.** Every file the generator owns whole, and the one region it owns inside `AGENTS.md`, carries a marker: the file's **first comment**, preceded only by a prologue the format requires. There are exactly two such prologues:
 
-1. YAML frontmatter at byte 0 in a markdown output that carries it (a `.instructions.md` file and a `.macroscope/correctness/<surface>.md`).
-2. The `yaml-language-server` schema line at the top of `.coderabbit.yaml`.
+- YAML frontmatter at byte 0 in a markdown output that carries it (a `.instructions.md` file and a `.macroscope/correctness/<surface>.md`).
+- The `yaml-language-server` schema line at the top of `.coderabbit.yaml`.
 
 **Ownership is that the first line IS the marker**, not the marker anywhere in the file.
 

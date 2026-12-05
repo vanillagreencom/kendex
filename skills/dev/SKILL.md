@@ -88,18 +88,7 @@ Code standards are [`../code-quality/SKILL.md`](../code-quality/SKILL.md): corre
 
 **Admitted paths.** A delegation's `Admitted paths:` line carries the JSON set of paths the lane may change. An array lists the admitted entries. An object lists those entries in `include` and the released entries in `exclude`. Each entry covers the name and paths beneath it, with or without a trailing `/`, as defined by `covers` in `skills/orch/runtime/src/ops/admission.rs`. Use the most specific entry covering the edit. An exclusion wins if include and exclude name the same path. An empty `include` allows no edits. A delegation with no such line sets no bound.
 
-1. Before the first edit, list every repository path the round adds or changes, companions included: module declarations, tests, generated copies, docs and callers.
-2. A listed path outside the set is a blocker, except a `changelog.d/` fragment, which the judge never counts.
-3. On a blocker, make no edit to that path. Write every such path, one per line with the reason the change needs it, to `[WORKTREE_PATH]/tmp/paths-ask-[ARTIFACT_KEY]-[DEV_ROUND_ID].md`.
-4. Commit nothing, write no receipt, and return `Blocked: paths outside the admitted set: [FILE]`. The orchestrator asks for every path at once and delegates a fresh round with the widened set.
-
-A path the round finds after its first edit is the same blocker, before its edit. Before returning, put the tree back as the round found it, never to HEAD: a round can start dirty, after a `--directive-unconfirmed` recover or a stalled-round redelegate, on an earlier round's uncommitted edits.
-
-- Before the first edit, record the starting index and tree. `git -C [WORKTREE_PATH] write-tree` prints the starting index as `[START_INDEX]`.
-  - Then run `git -C [WORKTREE_PATH] read-tree [START_INDEX]`, `git -C [WORKTREE_PATH] add -A` and `git -C [WORKTREE_PATH] write-tree`, all three under the same `GIT_INDEX_FILE=[WORKTREE_PATH]/tmp/start-index-[ARTIFACT_KEY]-[DEV_ROUND_ID]` prefix. The last prints `[START_TREE]`.
-- Describe the edits already made in the ask file, so the fresh round can make them again.
-- Restore each changed path's index entry with `git -C [WORKTREE_PATH] reset -q [START_INDEX] -- [PATH]`, then its file with `git -C [WORKTREE_PATH] restore --source=[START_TREE] --worktree -- [PATH]`. Remove only a file `git -C [WORKTREE_PATH] cat-file -e [START_TREE]:[PATH]` finds absent from the starting tree. Name each path literally.
-- A clean start leaves the tree clean. A dirty start leaves the earlier round's edits standing, and the ask file names that dirty start as the restack blocker, since a restack refuses a dirty tree.
+Check the planned paths and record the starting tree before editing. Follow [Admitted paths](workflows/dev-implement.md#241-admitted-paths) for the pre-edit check, stop and rollback in either kind of round.
 
 A session keeps the rule text it loaded, and a push, `worktree create --reuse` or a restack can rebase the branch onto a base that changed that text. A session that already ran a round on this branch takes these steps before the round's first step:
 

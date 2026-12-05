@@ -153,8 +153,8 @@ A request naming `read_only: true` launches a lane that ships no repository chan
 
 The effect's refusal settles the launch intent `failed` and records the lane `stopped`, with the key as the observation's `cause`. Under `--effect-exit` the reply's `settled` intent carries that observation; `.agents/skills/orch/scripts/orch-runtime state inspect --fleet` shows it.
 
-1. Fix what it names before retrying.
-2. If a failed cloud launch leaves an item worktree claim, resolve that claim with its owner before sending the request again.
+- Fix what it names before retrying.
+- If a failed cloud launch leaves an item worktree claim, resolve that claim with its owner before sending the request again.
 
 These causes need more:
 

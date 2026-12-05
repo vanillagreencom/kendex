@@ -150,38 +150,12 @@ A lane posts each proposal as a tracker comment and reports it with a `Proposal 
 - At a mark it refuses the turn end and tells the lane to write its handoff record. [skill-rules.md § Round Closure](skill-rules.md#round-closure) names the marks, the record and when the lane writes it.
 - The refusal is given once a session: a later turn end without the record ends the turn, and the hook sends the overseer a `lane-stopped` notice from the lane.
 
-The overseer judges the same marks between turn ends, and for a lane whose hook refuses nothing:
+Between turn ends, use the lane's own current `context.json` under its recorded mail root. For a hosted lane, read it through `orch-runtime host --host [HOST] cat --item [ITEM] [PATH]`. The [watch's lane-context reader](../runtime/src/watch/context.rs) owns the session and staleness rules. A missing, foreign, stale or unreadable reading leaves the mark unknown.
 
-1. Read `tmp/lane-mail/[ITEM]/context.json` under the lane's `mail_root`.
-   - For a hosted lane, run `.agents/skills/orch/scripts/orch-runtime host --host [HOST] cat --item [ITEM] [PATH]`, with `[HOST]` from the lane record.
-   - A record whose `harness` or `session_id` differs from the lane record's is another session's.
-   - A reading older than an hour is stale while `session-rows.jsonl` beside it holds a later Stop row.
-2. Judge a current reading with the hook's own judge, `orch-runtime marks --item [ITEM] --context [TOKENS]:[WINDOW]`.
-   - A lane reaches its context mark at `ORCH_HANDOFF_CONTEXT_TOKENS` tokens used, or past `ORCH_HANDOFF_CONTEXT_PCT` of its window. For the defaults, see `load` in [the orch runtime settings](../runtime/src/settings.rs).
-   - A reading with no window and fewer tokens than that count has unknown capacity: direct the lane to write its handoff record.
-3. Read the account mark with `.agents/skills/orch/scripts/orch-runtime lane pick --fleet --lane [ACCOUNT] --harness [HARNESS] --min-headroom-pct [ORCH_HANDOFF_HEADROOM_PCT]`, with `[ACCOUNT]` the lane record's `account`.
-   - A Claude or Pi lane adds `--native-model [MODEL]`, the lane record's `model`.
-   - In the reply's `answer`, `lane` is room and `walled` is the mark reached.
-   - A `lane` or `walled` answer whose `record.status` is `rate_limited` is a usage read the provider refused: the mark is reached, as at the turn end.
-   - The read names the account, so an account `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names is judged on its room ([settings.md](settings.md)).
-   - `reserved` or `retired` means its owner's setting refused the account: tell the owner.
-   - Any other answer leaves the mark unknown.
-4. Treat no record, another session's record, an unreadable or stale one, and an unknown mark as unknown, never as room.
-5. Where a mark is reached and no handoff record stands, send the lane a directive ([oversee-lanes.md § Talking to a lane](oversee-lanes.md#talking-to-a-lane)) to reach its next safe point: a pushed head, a landed merge or a held pull request.
-   - The lane writes the request below to `tmp/handoff-request-[ITEM].json` in its worktree with the harness file tool.
-   - It fills in the placeholders and sets `open_pr` to the open pull request's number, if any ([workflow-state.md § Handoff](../schemas/workflow-state.md#handoff) holds the fields).
+- For a current context reading, use `orch-runtime marks --item [ITEM] --context [TOKENS]:[WINDOW]`. A lane reaches its context mark at `ORCH_HANDOFF_CONTEXT_TOKENS` tokens used or strictly past `ORCH_HANDOFF_CONTEXT_PCT` of its context window. The [context judge](../runtime/src/watch/overseer.rs) caps the window share at 90 percent. Use an empty window when capacity is unknown. A `due` answer reaches the mark. Direct the lane to record a handoff on an `unmeasured` answer as well.
+- For the account, use `orch-runtime lane pick --fleet --lane [ACCOUNT] --harness [HARNESS] --min-headroom-pct [ORCH_HANDOFF_HEADROOM_PCT]`. Add `--native-model [MODEL]` on Claude or Pi. The [turn-end account judge](../runtime/src/turnend/model.rs) owns the reply meanings. A `walled` answer or a `lane` answer with `record.status=rate_limited` reaches the mark. Other `lane` answers mean room. Tell the owner on `reserved` or `retired`. All other answers leave the mark unknown.
 
-   ```json
-   {"op":"record-handoff","merged":["[PR]"],"remaining":["[STEP]"],"branch":"[BRANCH]","worktree":"[WORKTREE_PATH]","open_pr":null,"traps":["[TRAP]"]}
-   ```
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [ITEM] --request tmp/handoff-request-[ITEM].json
-   ```
-
-   After the write succeeds, the lane sends `lane-mail notice --item [ITEM] --file [PATH]` with a file naming what is left, then ends its session.
-
-6. On the lane's `handoff` line, relaunch the item as § `handoff` says.
+When a handoff is due and no record stands, use [Record a lane handoff](#record-a-lane-handoff).
 
 The hook refuses a new attached launch near the mark: the attached-launch reserve, `ORCH_HANDOFF_AGENT_RESERVE_TOKENS`.
 
@@ -194,6 +168,22 @@ A handoff record names any in-flight foreground validation in `traps`.
 - It gives the run and recovery details [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) requires.
 
 On a hosted fleet, also read `.agents/skills/orch/scripts/orch-runtime host list`. A row whose item has no `running` lane record is a sandbox no lane claims: tell the owner.
+
+#### Record a lane handoff
+
+Send a [directive](oversee-lanes.md#talking-to-a-lane) asking the lane to reach its next safe point after a push, merge or pull request hold.
+
+At that point, the lane writes `tmp/handoff-request-[ITEM].json` in its worktree using the [handoff fields](../schemas/workflow-state.md#handoff). Fill in the request below. Set `open_pr` to the current open pull request number as a JSON number, or to `null` when there is none.
+
+```json
+{"op":"record-handoff","merged":["[PR]"],"remaining":["[STEP]"],"branch":"[BRANCH]","worktree":"[WORKTREE_PATH]","open_pr":null,"traps":["[TRAP]"]}
+```
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --item [ITEM] --request tmp/handoff-request-[ITEM].json
+```
+
+Require an `ok: true` reply to `record-handoff` before sending the notice or ending the session. The lane sends `lane-mail notice --item [ITEM] --file [PATH]` with a file naming the remaining work, then ends its session. Use the [`handoff` event](#handoff) for relaunch.
 
 ### Direct-push cycle records
 
@@ -712,7 +702,7 @@ Take the first arm that matches the new reading:
 3. `verdict=unmeasured`: nothing measured the account. Launch nothing new on it, and handle its status per [lane-directive.md § No lane has room](lane-directive.md#no-lane-has-room).
 4. `verdict=walled`: launch nothing on it before `binding_resets_at`. With `binding_bucket=credits`:
    - The account is a grant at or below its credit floor, which no reset reopens.
-   - Launch nothing on it, and direct each live lane on it to write its handoff record by § Hand off a lane before it runs out step 5.
+   - Launch nothing on it. For each live lane on it without a standing handoff record, follow [Record a lane handoff](#record-a-lane-handoff).
 5. `verdict=room`: resume any launch the judge refused for want of an account. Wake a lane parked on this account only where its `usage-limit` carried no `resets=`.
 
 [agent-runtime's accounts judge](../../agent-runtime/runtime/src/accounts/mod.rs) owns the verdict rules, the buckets and the credit floors.

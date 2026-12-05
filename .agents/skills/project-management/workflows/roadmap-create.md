@@ -115,11 +115,11 @@ For a new initiative:
 
 **Skip if** § 1 kept a listed project as `PROJECT_ID`.
 
-1. Complete [initiative-project-template.md](../templates/initiative-project-template.md) § Required inputs if § 3.1 did not collect them.
-2. Following that template, use the plan's project outcome for `[PROJECT_DESC]`.
-3. Following that template, use the plan's deliverables and acceptance for `[PROJECT_CONTENT]`.
-   - It opens with the project's admission lines ([project-map.md § Admission lines](../references/project-map.md#admission-lines)): `Admits:` from the plan's scope, `Kind: deliverable`, and `Ends when:` from its acceptance.
-4. Add `--link "[RESOURCE_LABEL]=[RESOURCE_URL]"` when the project has research or design.
+Complete [initiative-project-template.md](../templates/initiative-project-template.md) § Required inputs if § 3.1 did not collect them. Use those inputs for the project create.
+
+- Use the plan's project outcome for `[PROJECT_DESC]`.
+- Use the plan's deliverables and acceptance for `[PROJECT_CONTENT]`. Open with the project's [admission lines](../references/project-map.md#admission-lines), with `Admits:` from the plan's scope, `Kind: deliverable`, and `Ends when:` from its acceptance.
+- Add `--link "[RESOURCE_LABEL]=[RESOURCE_URL]"` when the project has research or design.
 
 ```bash
 .agents/skills/linear/scripts/linear.sh projects create --name "[PROJECT_NAME]" --team "[TEAM_KEY_OR_NAME]" --description "[PROJECT_DESC]" --content "[PROJECT_CONTENT]" --state "planned" --lead "[LEAD_EMAIL_OR_ID]" --labels "[PROJECT_LABELS]"

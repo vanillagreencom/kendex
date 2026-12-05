@@ -116,42 +116,13 @@ The loop prints one batch pointer without its body; the [session workflow](../wo
 
 ## Adoption from an earlier reader
 
-Run `watch-loop --home HOME --initial-pass PASS_FILE` once to start fresh continuing state from a complete, reconciled public `vm-watch.sh` pass.
+Keep the same absolute Jarvis home, log directory, destination declarations and stable SSH aliases. If `batch.json` or `events.log` already exists, restart normally and preserve the state.
 
-- Repeat `--initial-pass PASS_FILE` for each destination to adopt.
-- The command saves state and exits before it acquires mail, sends a batch or schedules work.
-- Then launch the ordinary `watch-loop --home HOME`.
-- Keep initialization flags out of `ORCH_WAKE_START` and restart commands.
-
-1. Keep the same absolute Jarvis home, log directory, destination declarations and stable SSH aliases through the switch.
-   - Confirm that the log directory holds neither `batch.json` nor `events.log`, not even an empty one.
-   - If either exists, restart in the ordinary way.
-   - Never remove state to meet this precondition.
-2. Finish the earlier reader's final drain.
-   - Hand its results and outstanding delivery obligations to the continuing session.
-   - Stop the earlier reader through its process owner.
-   - Confirm it stopped.
-   - Do not edit its private offsets.
-   - Adoption imports no pending send or reminder ledger; finish those obligations, or keep their explicit consumer handoff.
-3. Capture a successful, complete public pass for each destination to adopt.
-   - Locally, run `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --side local > PASS_FILE`.
-   - For each remote destination, use the authorized SSH alias on Jarvis main. Run `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --side ssh:ALIAS --remote-home REMOTE_HOME > PASS_FILE`. Use the destination's actual absolute home for `REMOTE_HOME`.
-   - The command uses the loop's SSH route, including `JARVIS_CONTROL_USER` when it is set for the control host. Jarvis main reads its own ask records after the remote read and emits the public pass.
-   - If capture fails, stop adoption or keep ordinary from-beginning acquisition.
-4. Reconcile every event in the captured outputs against the earlier reader's final results, by mail identity.
-   - Hand every unhandled result to the session before adoption.
-   - A pass begins with kept history, so its output can include mail already handled.
-   - Resolve a failed root read; a failed root is not an empty successful root.
-   - Then capture the pass again.
-5. From the Jarvis home, run the native `lane-mail inbox --item overseer` for the final home inbox handoff.
-   - A local home pass records positions but prints no ordinary home to-lane mail as `EVENT mail`, so the pass alone does not prove the session received those rows.
-6. Initialize once with those unchanged pass files.
-   - On a refusal, keep the files.
-   - Fix the prerequisite the refusal names.
-   - Never edit a footer.
-   - Never force a reset.
-   - After success, start the packaged loop under the [session workflow](../workflows/session.md#control-host-events).
-   - Record the consumer's adoption and the private reader's retirement on the consumer's tracker.
+1. Finish the earlier reader's drain. Hand its results and any outstanding delivery obligations to the continuing session. Stop the earlier reader through its process owner and confirm it stopped. Preserve its private offsets.
+2. Capture one complete public `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --side local > PASS_FILE` pass locally. From Jarvis main, use `--side ssh:ALIAS --remote-home REMOTE_HOME` for each remote destination you will adopt. Use the authorized alias and actual absolute remote home. Resolve failed captures or root reads and capture complete replacement passes before proceeding. If capture still fails, use ordinary acquisition from the beginning.
+3. Reconcile each complete pass, replacement passes included, against the earlier reader's final results by mail identity. Hand every unhandled result from those passes to the continuing session. From the Jarvis home, use the native `lane-mail inbox --item overseer` for the final home inbox handoff. A local public pass records positions and omits ordinary home to-lane mail.
+4. Run `watch-loop --home HOME --initial-pass PASS_FILE` once with those same unchanged, reconciled passes. Repeat `--initial-pass` for each destination. On refusal, keep the files and resolve the named prerequisite. If you replace a pass, reconcile its results and complete the handoff in step 3 before using it. Preserve the footer and avoid a forced reset.
+5. After successful initialization, start the ordinary loop through the [session workflow](../workflows/session.md#control-host-events). Keep initialization flags out of restart commands and `ORCH_WAKE_START`. Record adoption and retirement of the earlier reader on the consumer's tracker.
 
 Unsupplied destinations and newly discovered roots start from the beginning, and can replay kept history. On a satellite, initialization admits only `local`.
 

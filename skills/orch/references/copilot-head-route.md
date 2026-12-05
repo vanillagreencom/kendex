@@ -48,25 +48,7 @@ No bot other than Copilot holds the read.
 
 ## Copilot head route
 
-**Skip if** workflow state `pr_order` reads `open-first-returned`, `push-first` or `push-first-returned`: send no notice and no request.
-
-- For `push-first-returned`, first complete [submit-pr.md § 2](../workflows/submit-pr.md#2-push-and-submit) step 4's **Push-first ready head** block, a head already ready included. That block changes the order to `push-first-pushed` before this route's call.
-- The other skipped orders still hold the lane's `Review:` line pending, and take submit-pr's publication route.
-
-1. Run § Current-head Copilot wait and route its reply by that section's table. Keep the reply as `[COPILOT_WAIT]`.
-2. Bind `[REVIEW_BASE_CHECKOUT]` per [Gate-mode routing](gates.md#gate-mode-routing).
-   - Run [the review call](gates.md#the-review-call) once, from `[WORKTREE_PATH]`, with `[MARK_READY]` `false`. Keep its reply as `[REVIEW_READ]`.
-   - Where the call's `head` differs from `[COPILOT_WAIT]`'s, run the wait again, then the call.
-3. Route the reply:
-   - A refusal ends this route. Report its keyed line.
-   - A reply whose `status` is `unreadable` ends it too, with or without a `mode`. Report its `reason` and `detail`.
-   - A `pending` reply whose `reason` opens `head-moved` restarts this route from its Copilot wait.
-4. Under either gate mode, bind the reply's `head` as `[HEAD_SHA]` before any approval-only exit.
-5. Read every review of the pull request, oldest first, one id, login, `commit_id`, `state` and body per line:
-
-   ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh api --paginate 'repos/{owner}/{repo}/pulls/[PR_NUMBER]/reviews' --jq '.[] | [.id, .user.login, .commit_id, .state, .body] | @tsv'
-   ```
+Use the [Copilot head workflow](../workflows/copilot-head-route.md#read-and-bind-the-head) to dispatch and bind the head. The current-head wait and the body check below define its accepted reads.
 
 ### Body findings
 
@@ -103,17 +85,7 @@ env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "
 
 ### Routes
 
-1. `off` ends this route once the body check exits `0`, per [Gate-mode routing](gates.md#gate-mode-routing).
-2. Under `approval`, the route ends once the body check exits `0`, where neither a thread nor a review-body item this triage handled is Copilot's.
-3. A reviews line whose `commit_id` is `[HEAD_SHA]` and whose `state` is `APPROVED` ends this route after the body check's exit `0`: the head is approved.
-4. Otherwise every Copilot thread is answered and resolved by now. The route turns on whether the head moved since the last head Copilot read, the `commit_id` of the last `copilot-pull-request-reviewer[bot]` line:
-   - **Head unmoved.** Send the notice below with the first line `copilot-declined-unchanged PR #[PR_NUMBER] head [HEAD_SHA]`.
-     - Under it, add one line per thread that `github.sh pr-threads [PR_NUMBER]` lists with `author` `copilot-pull-request-reviewer`. Each line gives the thread's `id`, its location and the reply that answered it, a decline's reason included.
-     - Request no Copilot re-review. The overseer approves the head under [copilot-head-notices.md](copilot-head-notices.md).
-   - **Head moved**, by a push for any reviewer's thread or body finding. Route `[REVIEW_READ]`'s `request` by [Copilot requests](gates.md#copilot-requests).
-     - `requested` or `existing` takes the wait below.
-     - `fallback` starts no wait, and takes that section's fallback route.
-     - This route sends none of the notices the reply's `notices` names.
+After the body check, use the workflow's [routes](../workflows/copilot-head-route.md#routes). They bind the decision to the reviewed head and choose whether to send a notice or wait on a moved head.
 
 ### The wait on a moved head
 
@@ -150,10 +122,4 @@ On a `complete` reply, compare its `head` with `[HEAD_SHA]`.
 
 ### Notice
 
-In a lane, write the notice with the harness file tool to `[WORKTREE_PATH]/tmp/copilot-head-[ISSUE_ID].md`, then send it:
-
-```bash
-.agents/skills/mailbox/scripts/lane-mail notice --item [ISSUE_ID] --file [WORKTREE_PATH]/tmp/copilot-head-[ISSUE_ID].md
-```
-
-Outside a lane no overseer reads a notice, and the caller's own review wait decides the head.
+Use the workflow's [notice step](../workflows/copilot-head-route.md#notice). The [body findings rules](#body-findings) specify the evidence the notices carry.

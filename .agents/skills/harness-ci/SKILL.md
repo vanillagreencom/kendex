@@ -29,7 +29,7 @@ Run the classifier to decide whether CI can skip product checks:
 
 Commit `.kendex-generated.json` with the renders after `kendex refresh`.
 
-Consumer setup and the workflow shapes to copy are in [references/wiring.md](references/wiring.md).
+For consumer setup and workflow shapes, see [Wiring](references/wiring.md). For the gate and Bash runner examples, see [Install lane gates](workflows/install-lane-gates.md).
 
 ## Scripts
 

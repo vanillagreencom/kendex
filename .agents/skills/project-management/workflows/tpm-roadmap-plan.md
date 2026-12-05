@@ -113,9 +113,9 @@ Before § 2:
 
 **Skip if** `RESEARCH_PATH` is null.
 
-1. Read `RESEARCH_READ_PATH` and extract the technical findings, recommendations, and constraints.
-2. In spec mode, also extract its phases and per-phase deliverables, which bound § 3 and § 4.
-3. Keep `RESEARCH_PATH` and `RESEARCH_SOURCE_ISSUE` for output under [planning-artifacts.md](../references/planning-artifacts.md).
+- Read `RESEARCH_READ_PATH` and extract the technical findings, recommendations, and constraints.
+- In spec mode, also extract its phases and per-phase deliverables, which bound § 3 and § 4.
+- Keep `RESEARCH_PATH` and `RESEARCH_SOURCE_ISSUE` for output under [planning-artifacts.md](../references/planning-artifacts.md).
 
 ---
 

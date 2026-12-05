@@ -316,7 +316,7 @@ Record whether `autoMergeRequest` is set.
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-pr-progress","step":"order","order":"open-first-pushed"}'
    ```
 
-   **Published-head route.** Run [copilot-head-route.md § Copilot head route](../references/copilot-head-route.md#copilot-head-route) from its current-head Copilot wait.
+   **Published-head route.** Run [the Copilot head workflow](copilot-head-route.md#read-and-bind-the-head).
 
    - Keep `[REVIEW_READ]` for its **Head moved** route.
    - Keep its body checks, its policy and refusal handling, and its **Head unmoved** notice for a completed review on the unchanged head.

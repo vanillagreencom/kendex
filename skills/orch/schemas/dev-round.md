@@ -59,10 +59,10 @@ The optional `finding_occurrences` holds the `result` of the pre-stamp `orch-run
 
 The rules below hold for `--items-file` and inline `--item` text alike:
 
-1. Stored `text` starts with `#[N] | [AGENT] | [LOCATION]` on its first line.
-2. Copy the header and that item's fields verbatim.
-3. Where the finding has an `owner`, put `Owner: [OWNER]` after `Recommendation:`; otherwise leave the line out.
-4. Leave out outer `---` separators, leading blank lines, code fences and delegation headings.
+- Stored `text` starts with `#[N] | [AGENT] | [LOCATION]` on its first line.
+- Copy the header and that item's fields verbatim.
+- Where the finding has an `owner`, put `Owner: [OWNER]` after `Recommendation:`; otherwise leave the line out.
+- Leave out outer `---` separators, leading blank lines, code fences and delegation headings.
 
 Every item needs a `reach`, on both routes. It names what reaches the finding: a command a person runs, a file a shipped writer emits, a test in the tree. An item with no reach is a `Declined:` reply, not a fix.
 

@@ -68,13 +68,7 @@ Before enabling automatic refresh, wire the consumer's CI through harness-ci's r
 - GitHub can delay, drop or disable scheduled runs.
 - Every scheduled, dispatched and manual run takes the full refresh path.
 
-A run can hold the refresh group while it waits on its selected environment gate:
-
-- A run still waiting 30 minutes after its last state change holds the refresh group, so the next run's release job force-cancels it before that run's refresh asks for the group.
-- On a first-attempt automatic dispatch from the fleet app, an adopted caller can skip the release job when the sender proves no run is waiting.
-- For a waiting run, unreadable proof, an older caller, a rerun, or a manual or daily event, the release job must succeed before refresh joins the group.
-- If that job's API call fails or times out, refresh stays outside the group.
-- The job re-reads each run just before its cancel and skips one no longer waiting. GitHub offers no cancel conditioned on status, so a run released in the instant between that re-read and the cancel can still be cancelled.
+The release job clears a refresh that has waited on its environment gate for over 30 minutes. A first-attempt fleet dispatch can skip this job with proof that no run is waiting. Other refreshes wait for a successful release job. The shipped `.github/workflows/refresh-release.yml` owns cancellation and refusal handling.
 
 ### Release and catalog
 
@@ -325,7 +319,7 @@ Commit the workflow and the inventory removal with the installed skill.
 - Adoption writes no inventory record for `.github/workflows/kendex-refresh.yml`, and removes any earlier one, including when the release checkout sits inside the consumer.
 - The adopter reads `kendex-refresh.yml` beside itself. `--templates-dir DIR` reads `DIR/kendex-refresh.yml` instead.
 
-The [caller adoption contract](#caller-adoption-contract) uses both paths kendex has shipped the caller template from, review-gate's former `templates/` copy and `refresh/kendex-refresh.yml`, in kendex's default-branch ancestry as shipment evidence. The adopter fetches that history from `https://github.com/vanillagreencom/kendex.git` as data only. Consumer history and adoption records supply no replacement permission.
+The [caller adoption contract](#caller-adoption-contract) accepts the caller template from either of its shipped paths. The adopter reads shipment evidence from kendex's own default-branch history.
 
 | File safety check | Refresh result |
 |---|---|
@@ -343,21 +337,12 @@ The [caller adoption contract](#caller-adoption-contract) uses both paths kendex
 
 A held render edit prints `refresh-error=render-edited value=COUNT`, followed by its held records. COUNT is the distinct item count, not the harness-row count.
 
-The committed settings scan runs read-only from the kendex release tree's settings library, with only `PATH` and `HOME` in its environment.
+The run reports consumer settings from the committed settings. A failed settings read stops publication and auto-merge.
 
-- Only the running refresh script, the kendex release tree, consumes its output.
-- A failed extraction stops publication and auto-merge.
-- The scan skips comments, other tables and private overrides.
-- A clean parse leaves the body unchanged.
-- A run that reports current or retains an unchanged head appends the same settings report to its run summary.
-- `refresh/tests/refresh-consumer.test.sh` in the kendex repository checks committed settings and no-change summaries.
+The pull request carries the selected review outputs under the [review package's output modes](../../github-repository-settings/schemas/renders.md#local-output).
 
-After the refresh, the run stages it and asks kendex to render the selected review-file owner once. The pull request carries the selected outputs. A full render removes retired marked whole files. Local mode updates the `AGENTS.md` region under the [review package's output modes](../../github-repository-settings/schemas/renders.md#local-output).
-
-- No setup record is read or written.
-- The render runs with only `PATH`, `HOME` and `KENDEX_UI` in its environment.
-- Where it renders nothing, the run prints the render's own output, then a summary line: `refresh-render=skipped package=bot-instructions cause=absent` where the package is not installed, or `refresh-render=skipped package=bot-instructions cause=unconfigured` where the package reports `unconfigured`, which github-repository-settings' `schemas/validators.md` § `orphan` defines.
-- Any other failure prints `refresh-error=bot-instructions-render value=STATUS`, and stops publication and auto-merge.
+- `refresh-render=skipped package=bot-instructions cause=absent` or `cause=unconfigured` means the review render had no configured owner. An installation in that state can still refresh.
+- `refresh-error=bot-instructions-render value=STATUS` stops publication and auto-merge. Read the render's diagnostic for the cause.
 
 The refresh pull request also carries the one-line `schema` edit when the engine's schema is one above the committed value. Any other mismatch stops the run at refresh with `refresh-error=refresh`.
 
