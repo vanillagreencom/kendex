@@ -1048,7 +1048,7 @@ sys.exit(task.main())
         self.assertIsNone(json.loads(vanished_record.read_text())["completion"])
         before_sweep = time.time()
         expired = records["expired"]["id"]
-        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [expired]})
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [expired], "kept": []})
         self.assertEqual(self.call("status", "--id", expired)["cleanup"]["state"], "done")
         running = records["running"]
         self.assertEqual(json.loads((tasks / (running["id"] + ".json")).read_text()), running)
@@ -1062,9 +1062,9 @@ sys.exit(task.main())
                 self.assertEqual(Path(record["scratch"]).is_dir(), name != "expired")
                 self.assertEqual(Path(record["result_path"]).read_text(), "Output: " + name + "\n")
 
-        observed["completion"]["at"] -= 73 * 3600
+        observed["terminal_closed_at"] -= 73 * 3600
         vanished_record.write_text(json.dumps(observed))
-        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [vanished["id"]]})
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [vanished["id"]], "kept": []})
         self.assertFalse(Path(vanished["scratch"]).exists())
         self.assertEqual(Path(vanished["result_path"]).read_text(), "Output: vanished\n")
 
@@ -1072,29 +1072,42 @@ sys.exit(task.main())
         # can still have the prior failure record on disk.
         self.assertFalse((tasks / "launches" / vanished_record.name).exists())
         vanished_record.write_text(json.dumps(observed))
-        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [vanished["id"]]})
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [vanished["id"]], "kept": []})
         self.assertEqual(json.loads(vanished_record.read_text())["cleanup"]["state"], "done")
         self.assertEqual(Path(vanished["result_path"]).read_text(), "Output: vanished\n")
-        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [], "kept": []})
 
-    def test_expiry_reuses_kept_teardown_after_the_launch_record_is_removed(self):
-        task = self.launch("claude", suffix=" kept after terminal loss")
+    def test_expiry_distinguishes_verified_completion_from_legacy_kept(self):
+        task = self.launch("claude", suffix=" kept after completion")
         output = Path(task["result_path"])
         output.write_text("Output: kept\n")
-        self.tmux("kill-window", "-t", task["terminal"]["window"])
-        retained = self.call("complete", "--id", task["id"], "--outcome", "failed")
-        self.assertEqual(retained["failure"]["reason"], "controller-ended")
-        self.assertEqual(retained["cleanup"]["state"], "kept")
         task_path = self.record_path.parent / "tasks" / (task["id"] + ".json")
-        self.assertFalse((task_path.parent / "launches" / task_path.name).exists())
+        launch = task_path.parent / "launches" / task_path.name
+        launch_record = launch.read_bytes()
+        retained = self.call("complete", "--id", task["id"], "--outcome", "failed")
+        self.assertEqual(retained["cleanup"]["state"], "kept")
+        self.assertGreaterEqual(retained["terminal_closed_at"], retained["completion"]["at"])
+        self.assertFalse(launch.exists())
+        # Retry after proof is recorded but before the launch is removed.
+        launch.write_bytes(launch_record)
+        self.assertEqual(self.call("complete", "--id", task["id"], "--outcome", "failed"), retained)
+        self.assertFalse(launch.exists())
 
         scratch = Path(task["scratch"])
-        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [], "kept": []})
         self.assertTrue(scratch.is_dir())
         self.assertEqual(output.read_text(), "Output: kept\n")
         retained["completion"]["at"] -= 73 * 3600
+        legacy = dict(retained)
+        del legacy["terminal_closed_at"]
+        task_path.write_text(json.dumps(legacy))
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [], "kept": [task["id"]]})
+        self.assertEqual(json.loads(task_path.read_text()), legacy)
+        self.assertTrue(scratch.is_dir())
+        self.assertEqual(output.read_text(), "Output: kept\n")
+
         task_path.write_text(json.dumps(retained))
-        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [task["id"]]})
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [task["id"]], "kept": []})
         self.assertEqual(json.loads(task_path.read_text())["cleanup"]["state"], "done")
         self.assertFalse(scratch.exists())
         self.assertEqual(output.read_text(), "Output: kept\n")
@@ -1120,7 +1133,7 @@ sys.exit(task.main())
         finally:
             os.kill(server, signal.SIGCONT)
         self.assertIn("refused=terminal-unread id=" + running["id"], sweep.stderr)
-        self.assertEqual(json.loads(sweep.stdout), {"cleaned": [expired["id"]]})
+        self.assertEqual(json.loads(sweep.stdout), {"cleaned": [expired["id"]], "kept": [running["id"]]})
         self.assertEqual(task_path.read_bytes(), before)
         self.assertEqual(json.loads(launch_path.read_text())["pane"], pane)
         self.assertFalse(Path(expired["scratch"]).exists())
@@ -1128,20 +1141,35 @@ sys.exit(task.main())
         # A recorded outcome can precede teardown, or an old reader can
         # have reported terminal loss during a timeout.
         window = running["terminal"]["window"]
+        result = Path(running["result_path"])
+        result.write_text("Output: old failure\n")
         completion = {"at": time.time() - 73 * 3600, "outcome": "failed"}
         for failed in (dict(running, state="completed", completion=completion),
                        dict(running, state="failed", completion=completion,
                             failure={"reason": "controller-ended", "detail": ""})):
             task_path.write_text(json.dumps(failed))
-            self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
+            self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [], "kept": [running["id"]]})
             self.assertEqual(json.loads(task_path.read_text()), failed)
             self.assertEqual(json.loads(launch_path.read_text())["pane"], pane)
             self.assertTrue(Path(running["scratch"]).is_dir())
             self.assertIn(window, self.tmux("list-windows", "-F", "#{window_id}").stdout.splitlines())
 
         self.tmux("kill-window", "-t", window)
-        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [running["id"]]})
+        before_observation = time.time()
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [], "kept": []})
+        observed = json.loads(task_path.read_text())
+        self.assertGreaterEqual(observed["terminal_closed_at"], before_observation)
+        self.assertEqual(observed["completion"], completion)
+        self.assertTrue(Path(running["scratch"]).is_dir())
+        self.assertEqual(result.read_text(), "Output: old failure\n")
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [], "kept": []})
+        self.assertEqual(json.loads(task_path.read_text()), observed)
+
+        observed["terminal_closed_at"] -= 73 * 3600
+        task_path.write_text(json.dumps(observed))
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [running["id"]], "kept": []})
         self.assertFalse(Path(running["scratch"]).exists())
+        self.assertEqual(result.read_text(), "Output: old failure\n")
 
     def test_cleanup_front_window(self):
         # The owner reads the other task, then the shown one. Closing the
@@ -1381,8 +1409,8 @@ sys.exit(task.main())
                 'SERVER_ENDED = {"server-gone"}'),), "test_a_task_whose_server_ended_reads_controller_ended"),
             ("rollback-browser", "task.py", (("self.stop_browser(record)\n                    shutil.rmtree(scratch)",
                 "shutil.rmtree(scratch)"),), "test_failed_browser_launch_stops_its_browser"),
-            ("cleanup-browser", "task.py", (("self.stop_browser(record)\n                if not scratch_already_removed and scratch.exists():",
-                "if not scratch_already_removed and scratch.exists():"),), "test_failed_browser_launch_stops_its_browser"),
+            ("cleanup-browser", "task.py", (("self.stop_browser(record)\n                if scratch.exists():",
+                "if scratch.exists():"),), "test_failed_browser_launch_stops_its_browser"),
             ("complete-teardown", "task.py", (('            if not record["cleanup"]:\n', "            if False:\n"),),
              "test_complete_closes_the_task_s_window_and_browser"),
             ("complete-retry", "task.py", (
@@ -1548,12 +1576,14 @@ sys.exit(task.main())
         status = self.call("status", "--id", record["id"])
         self.assertEqual(status["completion"]["outcome"], "failed")
         self.assertIsNone(status["cleanup"])
+        self.assertNotIn("terminal_closed_at", status)
         self.assertTrue(Path(record["scratch"]).is_dir())
         wrapper.unlink()
         retried = self.call("complete", "--id", record["id"], "--outcome", "failed")
         self.assertEqual(self.tmux("list-windows", "-t", "=jarvis", "-F", "#{window_id}").stdout.splitlines(),
                          [self.terminal["window"]])
         self.assertEqual((retried["cleanup"] or {}).get("state"), "kept")
+        self.assertGreaterEqual(retried["terminal_closed_at"], retried["completion"]["at"])
         self.assertTrue(Path(record["scratch"]).is_dir())
         self.assertEqual(self.call("cleanup", "--id", record["id"])["cleanup"]["state"], "done")
         self.assertFalse(Path(record["scratch"]).exists())

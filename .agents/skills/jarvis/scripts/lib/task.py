@@ -134,7 +134,9 @@ class Task(Session):
             if ended:
                 # The task ran in that window. Its harness or its server has
                 # ended, so nothing remains to complete it.
-                record.update(state="failed", completion={"at": time.time(), "outcome": "failed"},
+                closed_at = time.time()
+                record.update(state="failed", completion={"at": closed_at, "outcome": "failed"},
+                              terminal_closed_at=closed_at,
                               failure={"reason": "controller-ended", "detail": ""})
                 self.write(record)
         return record
@@ -500,14 +502,18 @@ class Task(Session):
                     shutil.rmtree(record["scratch"])
                 record["cleanup"] = {"at": time.time(), "state": "done" if outcome == "succeeded" else "kept"}
                 self.write(record)
-                if self.launched.exists():
+            if self.launched.exists() and record["cleanup"]["state"] in ("done", "kept"):
+                if record.get("terminal_closed_at") is None:
                     try:
                         self.close_window(record)
                     except BaseException:
                         record["cleanup"] = None
                         self.write(record)
                         raise
-                    self.launched.unlink()
+                    # A retry can retire the launch once the closure is durable.
+                    record["terminal_closed_at"] = time.time()
+                    self.write(record)
+                self.launched.unlink()
             return record
 
     def finish_worker(self, record, outcome):
@@ -584,8 +590,7 @@ class Task(Session):
             record = self.read(require_terminal=automatic)
             completion = record["completion"]
             done = record["cleanup"] and record["cleanup"]["state"] == "done"
-            if automatic and (record["v"] != 1 or not completion or done
-                              or completion["outcome"] != "failed" or completion["at"] > expired_before):
+            if automatic and (record["v"] != 1 or not completion or done or completion["outcome"] != "failed"):
                 return None
             if completion is None:
                 raise Refusal("task-not-completed")
@@ -594,16 +599,19 @@ class Task(Session):
             if not done:
                 has_launch = self.launched.exists()
                 scratch = Path(record["scratch"])
-                scratch_already_removed = False
                 if automatic:
-                    # Old controller-ended verdicts could come from a tmux
-                    # timeout. Complete removes its launch record after teardown.
-                    lost = (record.get("failure") or {}).get("reason") == "controller-ended"
-                    kept = record["cleanup"] and record["cleanup"]["state"] == "kept"
-                    if has_launch or (lost and not kept):
-                        scratch_already_removed = not has_launch and not scratch.exists()
-                        if not scratch_already_removed and not self.ended(self.inspected(), require_read=True):
-                            return None
+                    closed_at = record.get("terminal_closed_at")
+                    if closed_at is None:
+                        if not has_launch or not self.ended(self.inspected(), require_read=True):
+                            return record
+                        closed_at = time.time()
+                        record["terminal_closed_at"] = closed_at
+                        self.write(record)
+                    # A legacy controller-ended stamp can predate actual absence.
+                    controller_ended = (record.get("failure") or {}).get("reason") == "controller-ended"
+                    age_from = closed_at if controller_ended else completion["at"]
+                    if age_from > expired_before:
+                        return None
                 result = Path(record["result_path"])
                 contains_result = result == scratch or scratch in result.parents
                 if not contains_result:
@@ -614,7 +622,7 @@ class Task(Session):
                 if has_launch and not automatic:
                     self.close_window(record)
                 self.stop_browser(record)
-                if not scratch_already_removed and scratch.exists():
+                if scratch.exists():
                     shutil.rmtree(scratch)
                 if has_launch:
                     self.launched.unlink()
@@ -629,18 +637,22 @@ class Task(Session):
             paths = sorted(tasks.iterdir())
         except FileNotFoundError:
             paths = []
-        cleaned, failed = [], False
+        cleaned, kept, failed = [], [], False
         for path in paths:
             if path.suffix != ".json":
                 continue
             try:
                 task = cls(home, path.stem)
-                if task.cleanup(expired_before=now - FAILED_SCRATCH_SECS) is not None:
-                    cleaned.append(task.path.stem)
+                record = task.cleanup(expired_before=now - FAILED_SCRATCH_SECS)
+                if record is not None:
+                    cleanup = record["cleanup"]
+                    (cleaned if cleanup and cleanup["state"] == "done" else kept).append(task.path.stem)
             except TASK_ERRORS as error:
+                if isinstance(error, Refusal) and error.reason == "terminal-unread":
+                    kept.append(path.stem)
                 report_failure(error, path.stem)
                 failed = True
-        return {"cleaned": cleaned}, int(failed)
+        return {"cleaned": cleaned, "kept": kept}, int(failed)
 
 
 def main():
