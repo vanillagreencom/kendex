@@ -63,3 +63,25 @@ test("SSE transport sends compressed tool choice and applies nullable header ove
 	assert.equal(payload.tool_choice, "required");
 });
 
+for (const row of [
+	{ name: "uses the model account ID with an opaque token", stream: { apiKey: "test-opaque-token" }, accountId: "acct_model" },
+	{ name: "prefers the caller account ID regardless of header case", stream: { apiKey: "test-opaque-token", headers: { "ChatGPT-Account-ID": "acct_caller" } }, accountId: "acct_caller" },
+	{ name: "falls back to the JWT after the caller deletes the model header", stream: { headers: { "ChatGPT-Account-ID": null } }, accountId: "acct_test" },
+]) {
+	test(`SSE transport ${row.name}`, async (t) => {
+		providerWorld(t);
+		const requests: Headers[] = [];
+		t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init?: RequestInit) => {
+			requests.push(new Headers(init?.headers));
+			return successSseResponse();
+		});
+
+		const result = await runCodexProvider(row.stream, { headers: { "chatgpt-account-id": "acct_model" } });
+
+		assert.equal(result.stopReason, "stop");
+		assert.equal(requests.length, 1);
+		assert.equal(requests[0].get("chatgpt-account-id"), row.accountId);
+		if (row.stream.apiKey !== undefined) assert.equal(requests[0].get("authorization"), `Bearer ${row.stream.apiKey}`);
+	});
+}
+

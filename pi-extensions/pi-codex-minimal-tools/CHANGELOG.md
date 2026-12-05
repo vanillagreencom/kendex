@@ -2,8 +2,9 @@
 
 ## Consumer-impacting changes
 
-### Unreleased
+### 2.2.0
 
+- Codex model turns and `/image-gen` accept an opaque bearer token when `models.json` supplies `providers.openai-codex.headers["chatgpt-account-id"]`. Without that header, both use the account ID from the JWT as before.
 - Pi 1.7.0 parity. On a model that takes mid-conversation effort, a Codex request now carries as its own effort the thinking level of the earliest reply that same model gave in the conversation, or the selected level when that model has not replied yet. Each later level change travels as a `configuration_update` item, sent only when the level differs from the one before. Replies from another model do not count. Before, every request carried `medium` as its effort and the level as an update item, so the backend could reason less than the selected level.
 - A replayed tool call carries `status: "completed"`, as OpenAI returns it. Before, after an idle Codex WebSocket closed and the history was sent again, GPT-6.2 could drop its earlier reasoning as `prefix_mismatch`.
 - The provider and `/image-gen` read Codex server-sent events in time linear in their size. Before, one 2 MB event that arrived in 1 KB chunks took seconds of processor time. `/image-gen` also reads events that end with CRLF or CR, and a last event that has no blank line after it.

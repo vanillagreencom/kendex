@@ -11,11 +11,11 @@ import {
 	buildGeneratedImageDisplayText,
 	IMAGE_SAVE_DISPLAY_MESSAGE_TYPE,
 	readSseData,
+	resolveCodexAccountId,
 	saveOpenAICodexGeneratedImage,
 } from "./provider-shim.js";
 
 const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
-const JWT_CLAIM_PATH = "https://api.openai.com/auth";
 const BACKGROUND_IMAGE_INSTRUCTIONS = "Generate or edit images with the hosted image_generation tool. Use the user's prompt and any provided reference images. Return the image_generation_call result.";
 const IMAGE_GEN_STATUS_KEY = "codex-image-gen";
 const IMAGE_GEN_ERROR_MESSAGE_TYPE = "codex-image-generation-error";
@@ -281,19 +281,6 @@ function resolveCodexUrl(baseUrl: string | undefined): string {
 	return `${normalized}/codex/responses`;
 }
 
-function extractAccountId(token: string): string {
-	try {
-		const parts = token.split(".");
-		if (parts.length !== 3) throw new Error("Invalid token");
-		const payload = JSON.parse(Buffer.from(parts[1] ?? "", "base64").toString("utf8"));
-		const accountId = payload?.[JWT_CLAIM_PATH]?.chatgpt_account_id;
-		if (!accountId) throw new Error("No account ID in token");
-		return accountId;
-	} catch {
-		throw new Error("Failed to extract accountId from Codex OAuth token");
-	}
-}
-
 // Pi resolves provider headers as `ProviderHeaders` (`Record<string, string | null>`),
 // where a `null` value is a deletion marker rather than a value to send. Headers.set()
 // would stringify it and transmit the literal "null", so delete instead.
@@ -304,7 +291,7 @@ export function buildHeaders(model: Model<Api>, apiKey: string, extraHeaders?: R
 		else headers.set(key, value);
 	}
 	headers.set("Authorization", `Bearer ${apiKey}`);
-	headers.set("chatgpt-account-id", extractAccountId(apiKey));
+	headers.set("chatgpt-account-id", resolveCodexAccountId(headers, apiKey));
 	headers.set("originator", "pi");
 	headers.set("OpenAI-Beta", "responses=experimental");
 	headers.set("accept", "text/event-stream");
