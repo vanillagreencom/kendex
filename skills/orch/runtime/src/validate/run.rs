@@ -192,7 +192,7 @@ fn execute_reading_tree(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let merge_group_path = if worker_scoped_ci(&start) && field("ci-event") == "merge_group" {
+    let merge_group_path = if scoped_ci(&start) && field("ci-event") == "merge_group" {
         let path = std::path::absolute(run_dir.join(MERGE_GROUP_CONTEXT_FILE))
             .map_err(|e| fail("merge-group-context", e.to_string()))?;
         let verified = MergeGroupContext::read(&path).and_then(|context| {
@@ -419,11 +419,16 @@ fn stop_tree(members: Vec<Member>) -> Result<()> {
     }
 }
 
-fn worker_scoped_ci(start: &std::collections::BTreeMap<String, String>) -> bool {
+fn scoped_ci(start: &std::collections::BTreeMap<String, String>) -> bool {
     let field = |key: &str| start.get(key).map(String::as_str).unwrap_or("");
-    field("validate-mode") == "ci"
-        && field("scoped") == "true"
-        && field("restack-conflict-base").is_empty()
+    field("validate-mode") == "ci" && field("scoped") == "true"
+}
+
+fn worker_scoped_ci(start: &std::collections::BTreeMap<String, String>) -> bool {
+    scoped_ci(start)
+        && start
+            .get("restack-conflict-base")
+            .is_none_or(String::is_empty)
 }
 
 /// The run's sentinel line: its exit and end, then what the memory cap

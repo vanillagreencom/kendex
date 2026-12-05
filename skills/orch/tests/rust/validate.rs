@@ -5288,7 +5288,10 @@ fn ambiguous_selector_answers_do_not_admit_ci() {
 const CI_READING_SELECTOR: &str = r#"
     set -e
     if [ "$DEV_VALIDATE_CI_EVENT" = merge_group ]; then
-        case "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" in /*) ;; *) exit 1 ;; esac
+        case "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" in
+            /*) ;;
+            *) echo 'selector: no absolute merge-group context path' >&2; exit 1 ;;
+        esac
         if [ "$DEV_VALIDATE_SCOPED" = true ]; then
             cp "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" tmp/executed-context.json
         else
@@ -5396,6 +5399,75 @@ fn the_merge_group_preview_and_detached_run_read_the_same_context() {
             assert!(run_file(missing, "log").contains("merge-group-context: cause="));
         }
     }
+}
+
+#[test]
+fn a_merge_group_conflict_restack_selector_reads_the_pinned_context() {
+    let w = World::new();
+    let (path, replies, log) = ci_world(&w, "queue-required");
+    let base = w.restack_onto(
+        &w.head(),
+        &[
+            ("queue.rs", "pub fn upstream() {}\n"),
+            ("upstream-only.rs", "pub fn on_base() {}\n"),
+        ],
+        &[("queue.rs", "pub fn resolved() {}\n")],
+    );
+    let out = w.local(
+        &[
+            "--validate-mode",
+            "ci",
+            "--base",
+            &base,
+            "--restack",
+            "--restack-conflict",
+        ],
+        &[
+            ("PATH", &path),
+            ("GH_FAKE_REPLIES", &replies),
+            ("GH_FAKE_LOG", &log),
+            ("GH_REPO", "o/r"),
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_SELECTION_CMD", CI_READING_SELECTOR),
+        ],
+    );
+    let dir = directory(&out);
+    assert!(
+        out.status.success(),
+        "{} {}\n{}",
+        text(&out),
+        stderr(&out),
+        run_file(&dir, "log")
+    );
+    let record = read_record(&w, &dir);
+    let start = run_file(&dir, "start");
+    for (key, value) in [
+        ("validate-mode", "ci"),
+        ("verdict", "pending"),
+        ("scoped", "true"),
+        ("ci-event", "merge_group"),
+        ("class-base", base.as_str()),
+    ] {
+        assert_eq!(field(&record, key), value, "{key}: {record}");
+    }
+    assert_eq!(
+        field(&start, "tree"),
+        git(&w.worktree, &["rev-parse", "HEAD^{tree}"])
+    );
+    assert_eq!(run_file(&dir, "paths"), "queue.rs\n");
+    let executed = fs::read_to_string(w.worktree.join("tmp/executed-context.json")).unwrap();
+    assert_eq!(executed, run_file(&dir, "merge-group-context.json"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&executed).unwrap(),
+        json!({
+            "version": 1,
+            "base": field(&start, "class-base"),
+            "tree": field(&start, "tree"),
+            "paths": ["queue.rs"],
+            "change_class": field(&start, "class")
+        }),
+    );
 }
 
 #[test]

@@ -1316,6 +1316,9 @@ fn settle(
                 ci_event = event;
                 if req.restack || settings.validate.selection_cmd.is_none() {
                     mode = ValidateMode::Ci;
+                    if req.restack_conflict && ci_event == "merge_group" {
+                        merge_group = Some(MergeGroupContext::from_class(&class));
+                    }
                 } else {
                     previewed = true;
                     ci_fallback = Some("selection-unread".to_owned());
